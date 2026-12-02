@@ -4009,7 +4009,7 @@ window.fetch = (path, options = {}) => {
             self.assertEqual([item.id for item in investigation.records(OWNER)], [saved.id])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_enhancement_fits_a_desktop_window_and_keeps_three_lines_in_a_short_one(self) -> None:
+    def test_enhancement_text_box_keeps_its_place_when_the_body_scrolls(self) -> None:
         probe = r"""
 const nativeFetch = window.fetch;
 const dialog = document.querySelector('#review-new-item');
@@ -4030,15 +4030,43 @@ window.fetch = (path, options) => {
  await Promise.all(document.getAnimations().map(animation => animation.finished));
  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
  const words = dialog.querySelector('textarea'), body = dialog.querySelector('.new-item-body');
- const box = words.getBoundingClientRect(), view = body.getBoundingClientRect();
+ const mockup = dialog.querySelector('[data-mockup]');
+ const box = words.getBoundingClientRect();
  const style = getComputedStyle(words), line = parseFloat(style.lineHeight);
- const shown = Math.min(box.bottom, view.bottom) - Math.max(box.top, view.top)
-   - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom) - 2;
+ const insets = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
+   + parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth);
  const short = __SHORT__, overflow = body.scrollHeight - body.clientHeight;
- if (short && overflow <= 0) failures.push('The window must be short enough to scroll the body.');
- if (!short && overflow > 0) failures.push('The window scrolls by ' + overflow + ' px at 1440 by 900.');
- if (shown + 0.5 < 3 * line) failures.push('The text box shows ' + (shown / line).toFixed(2) + ' lines.');
- if (dialog.querySelector('[data-mockup]').hidden) failures.push('An Enhancement shows the Mockup line.');
+ if (mockup.hidden) failures.push('An Enhancement shows the Mockup line.');
+ if (short) {
+  if (overflow <= 0) failures.push('The body scrolls in a short window.');
+  if (box.height - insets + 0.5 < 3 * line) failures.push('The text box has room for three lines.');
+  if (style.position !== 'static') failures.push('The text box has a static position.');
+  body.scrollTop = body.scrollHeight;
+  await new Promise(resolve => requestAnimationFrame(resolve));
+  if (body.scrollTop <= 0 || Math.abs(body.scrollTop - overflow) > 1)
+   failures.push('The body scrolls to its end.');
+  const scrolled = words.getBoundingClientRect();
+  if (mockup.getBoundingClientRect().bottom > scrolled.top)
+   failures.push('The text box stays below the Mockup line.');
+  for (let section = words.nextElementSibling; section; section = section.nextElementSibling) {
+   const bounds = section.getBoundingClientRect();
+   if (bounds.height > 0 && bounds.top < scrolled.bottom)
+    failures.push('The text box stays above ' + section.tagName + '.');
+  }
+  const windowBounds = dialog.getBoundingClientRect();
+  const bodyEnd = body.getBoundingClientRect().bottom;
+  for (const button of dialog.querySelectorAll('[data-cancel], button[type="submit"]')) {
+   const bounds = button.getBoundingClientRect();
+   if (bounds.height <= 0 || bounds.top < bodyEnd || bounds.bottom > windowBounds.bottom
+       || bounds.left < windowBounds.left || bounds.right > windowBounds.right)
+    failures.push(button.textContent + ' stays at the bottom of the window.');
+  }
+ } else {
+  const view = body.getBoundingClientRect();
+  const shown = Math.min(box.bottom, view.bottom) - Math.max(box.top, view.top) - insets;
+  if (overflow > 0) failures.push('The body scrolls by ' + overflow + ' px at ' + innerWidth + ' by ' + innerHeight + '.');
+  if (shown + 0.5 < 3 * line) failures.push('The text box shows ' + (shown / line).toFixed(2) + ' lines.');
+ }
  await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
 })();
 """
