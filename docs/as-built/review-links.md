@@ -48,6 +48,7 @@ The `server_port` setting starts at 8765.
 For example, a rendered link is `http://192.0.2.254:8765/k3x9qa/herdr-issue-draft.html`.
 The URL of a `.md` input names its rendered `<stem>.html`.
 The host comes from `tailscale ip -4`, parsed as IPv4.
+Every tailscale command is built by `scripts/lib/tailscale.py`. On macOS it adds `--socket=/var/run/tailscaled.socket`, so the command asks the nix-darwin `tailscaled` and not the Tailscale app.
 The `tailscale_timeout_seconds` setting starts at 10.
 Empty output, an IPv6 address, a host name, or a nonzero exit refuses the run.
 
@@ -4480,7 +4481,7 @@ Before you give a link, fetch it on the machine that printed it:
 curl -s -o /dev/null -w '%{http_code}' '<URL>'
 ```
 
-Give the link only if the result is `200`. To see the page title too, run `curl -s '<URL>' | grep -o '<title>[^<]*</title>'`. To check from the other machine, run the same `curl` there, for example from natedev: `ssh mac "curl -s -o /dev/null -w '%{http_code}' '<URL>'"`. If a link fails, compare the URL host with `tailscale ip -4`, and check that the service is active.
+Give the link only if the result is `200`. To see the page title too, run `curl -s '<URL>' | grep -o '<title>[^<]*</title>'`. To check from the other machine, run the same `curl` there, for example from natedev: `ssh mac "curl -s -o /dev/null -w '%{http_code}' '<URL>'"`. If a link fails, compare the URL host with `tailscale ip -4` (on the Mac, `tailscale --socket=/var/run/tailscaled.socket ip -4`), and check that the service is active.
 
 
 ## Configuration

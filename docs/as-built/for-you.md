@@ -111,7 +111,7 @@ These fields include the assignment, branch, adhoc count, and For you row.
 On a miss, `assignment.py` reads the current sources.
 It saves the session fields only after a complete read with unchanged sources and a valid deadline.
 The Mac requests the rebuild machines and counts from the console host without command text.
-The Mac resolves the peer in `console.conf` setting `for_you.host` with `tailscale ip -4`.
+The Mac resolves the peer in `console.conf` setting `for_you.host` with `tailscale --socket=/var/run/tailscaled.socket ip -4` (`scripts/lib/tailscale.py`).
 The status line omits a known zero count.
 When only the needs scan is incomplete, the status line keeps the valid rebuild names and shows a count such as `1+ actions`.
 For other incomplete reads, it shows `Unavailable`.
