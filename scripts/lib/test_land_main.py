@@ -1,8 +1,8 @@
 """Land commits and retry hooks against a private local origin."""
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import redirect_stderr
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, redirect_stderr
 from datetime import datetime, timezone
 import io
 import json
@@ -14,11 +14,10 @@ from typing import cast, override
 from unittest import mock
 import unittest
 
-from scripts.agents.remote import local_machine
-from scripts.lib import copy_record, finished_output, land_main, main_push_lock, unit_runs
+from scripts.lib import finished_output, land_main, main_push_lock, unit_runs
 from scripts.lib.rerun_test_support import SCRIPTS, ScriptRepositoryTestCase
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
-from scripts.production import behavior_check, staff
+from scripts.production import behavior_check
 from scripts.worktree import worktree_records
 
 
@@ -101,42 +100,37 @@ if [ -f "$TEST_HOOK_FAIL" ]; then exit 9; fi
                 self.assertEqual(self.hook_runs(), expected)
                 self.assertEqual(self.completion().read_text(), commit + "\n")
 
+    @contextmanager
+    def capture_sweep_submissions(self, *, exit_status: int = 0) -> Generator[list[list[str]]]:
+        run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+        submissions: list[list[str]] = []
+
+        def submit_or_run(argv: list[str], **keywords: object) -> subprocess.CompletedProcess[str]:
+            if argv[0] != "systemd-run":
+                return run(argv, **keywords)
+            submissions.append(argv)
+            if exit_status:
+                raise subprocess.CalledProcessError(exit_status, argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with (mock.patch.object(sys, "platform", "linux"),
+              mock.patch.object(subprocess, "run", side_effect=submit_or_run)):
+            yield submissions
+
     def test_a_main_push_from_a_linked_worktree_submits_the_sweep(self) -> None:
         commit = self.next_commit()
         linked = self.root / "linked"
         _ = self.git("worktree", "add", "--detach", str(linked), commit)
-        run_git = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
-        submissions: list[list[str]] = []
-        workspace = self.root / "worktrees"
-        parent_id = staff.StaffId("33333333-3333-4333-8333-333333333333")
-        unit_id = staff.StaffId("22222222-2222-4222-8222-222222222222")
-        parent = staff.StaffRow(parent_id, "showrunner", "showrunner", staff.STAFF_ROOT, current_session=parent_id)
-        unit = staff.StaffRow(unit_id, "unit", "fixture", staff.ReportsTo(parent_id), current_session=unit_id,
-                              worktree=staff.RemovedWorktree(local_machine(), workspace / "remote/fixture/home"),
-                              unit_type=staff.UnitDetails("direct"))
-        record = staff.StaffSnapshot((parent, unit))
-
-        def submit_or_run(argv: list[str], **keywords: object) -> subprocess.CompletedProcess[str]:
-            if argv[0] == "systemd-run":
-                submissions.append(argv)
-                raise subprocess.CalledProcessError(1, argv)
-            return run_git(argv, **keywords)
-
         with (mock.patch.object(worktree_records, "main_checkout_path", return_value=self.repo),
-              mock.patch.object(copy_record, "worktree_root", return_value=workspace),
-              staff.supplied_snapshot(record),
-              mock.patch.object(sys, "platform", "linux"),
-              mock.patch.object(subprocess, "run", side_effect=submit_or_run),
+              self.capture_sweep_submissions(exit_status=1) as submissions,
               redirect_stderr(io.StringIO()) as errors):
             result = land_main.land(linked, commit, retry_source=self.repo)
             self.assertIsInstance(land_main.land(linked, commit).push, land_main.AlreadyLanded)
-            finished_output.submit_unused_folder_sweep(
-                linked, owner=finished_output.RetiringUnitOwner("showrunner", "fixture"))
         self.assertIsInstance(result.push, land_main.Pushed)
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
         command = ["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--",
                    sys.executable, "-u", str(SCRIPTS / "lint/sweep.py"), "--unused-folders", "--repo", str(self.repo)]
-        self.assertEqual(submissions, [command, [*command, "--unit", "fixture", "--retirement-record", record.encode()]])
+        self.assertEqual(submissions, [command])
         self.assertIn("lint sweep: submission failed:", errors.getvalue())
 
     @unittest.skipUnless(sys.platform == "linux", "requires systemd submission")
@@ -178,6 +172,35 @@ with Path({str(log)!r}).open("a") as out:
         result = subprocess.run(command, cwd=clone, env=env, capture_output=True, text=True, check=False, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(log.read_text().splitlines(), submissions)
+
+    def test_a_main_push_uses_the_push_url_to_select_the_sweep_repository(self) -> None:
+        clone = self.root / "clone"
+        _ = self.git("clone", str(self.remote), str(clone))
+        fork = self.root / "renamed-fork.git"
+        _ = self.git("clone", "--bare", str(self.remote), str(fork))
+        _ = self.git("-C", str(clone), "remote", "set-url", "--push", "origin", str(self.remote))
+        _ = self.git("-C", str(clone), "remote", "set-url", "origin", str(fork))
+        commit = self.next_commit()
+        _ = self.git("-C", str(clone), "fetch", str(self.repo), commit)
+        config = config_environment(self.root / "config")
+        _ = write_config_fixture(Path(config["CONF_DIR"]) / "build_folders.conf",
+                                 f"main_checkout.remote={self.repo}\n")
+        with mock.patch.dict(os.environ, config), self.capture_sweep_submissions() as submissions:
+            _ = land_main.push_to_origin(clone, f"{commit}:refs/heads/main", land_main.checked_git)
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
+        self.assertEqual(len(submissions), 1)
+        self.assertEqual(submissions[0][-3:], ["--unused-folders", "--repo", str(self.repo)])
+
+    def test_retirement_submits_the_same_repository_sweep_as_a_main_push(self) -> None:
+        commit = self.next_commit()
+        with (mock.patch.object(worktree_records, "main_checkout_path", return_value=self.repo),
+              self.capture_sweep_submissions() as submissions):
+            _ = land_main.push_to_origin(self.repo, f"{commit}:refs/heads/main", land_main.checked_git)
+            finished_output.submit_unused_folder_sweep(self.repo)
+
+        command = ["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--",
+                   sys.executable, "-u", str(SCRIPTS / "lint/sweep.py"), "--unused-folders", "--repo", str(self.repo)]
+        self.assertEqual(submissions, [command, command])
 
     def test_an_unchanged_tip_with_a_completion_record_skips_the_push_and_hook(self) -> None:
         self.install_hook()

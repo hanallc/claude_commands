@@ -745,11 +745,9 @@ class LifecycleTests(LifecycleFixture):
     def test_legacy_open_and_wrap_submit_sweeps_after_main_pushes(self) -> None:
         submitted: list[str] = []
 
-        def record_submission(source: Path, *, owner: finished_output.RetiringUnitOwner | finished_output.AnyCopyOwner
-                              = finished_output.ANY_COPY_OWNER) -> None:
-            if isinstance(owner, finished_output.AnyCopyOwner):
-                self.assertEqual(source, self.checkout)
-                submitted.append(self.git("rev-parse", "refs/heads/main", cwd=self.origin))
+        def record_submission(source: Path) -> None:
+            self.assertEqual(source, self.checkout)
+            submitted.append(self.git("rev-parse", "refs/heads/main", cwd=self.origin))
 
         with mock.patch.object(finished_output, "submit_unused_folder_sweep", side_effect=record_submission):
             with self.subTest(action="open"):

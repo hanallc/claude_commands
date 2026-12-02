@@ -17,8 +17,7 @@ import sys
 import time
 from typing import Literal, TypeGuard, cast, overload, override
 
-from scripts.agents.remote import local_machine
-from scripts.buildlog.repository import checkout_git_environment, remote_identity
+from scripts.buildlog.repository import build_repository_name, checkout_git_environment, remote_identity
 from scripts.lib import build_copies, build_folder_lock, build_folders, conf, copy_record, git_files, machines, removal_guard
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.cargo_target_config import NoCargoManifest, cargo_build_folder, cargo_folder_settings, cargo_home_folder
@@ -27,7 +26,6 @@ from scripts.lib.display_text import display_field
 from scripts.lib.process_start import ProcessStart, proc_table_start
 from scripts.lib.sizes import gib
 from scripts.mac_test.mirror_root import MacMirrorRoot
-from scripts.production import staff
 from scripts.worktree import worktree_records
 
 
@@ -68,62 +66,6 @@ class RepositorySweep:
         object.__setattr__(self, "word", word)
 
 
-@dataclass(frozen=True)
-class RetiringUnitOwner:
-    """Names from the retiring unit's submission."""
-
-    showrunner: str
-    unit: str
-
-
-@dataclass(frozen=True, init=False)
-class RetiringUnitSweep(RepositorySweep):
-    """One unit of the repository identified by its configured checkout."""
-
-    showrunner: str = field(init=False)
-    unit: str = field(init=False)
-
-    def __init__(self, checkout: Path, *, unit_home: Path, staff_record: staff.StaffSnapshot) -> None:
-        super().__init__(checkout)
-        member = staff_record.unit_by_worktree(local_machine(), unit_home)
-        parent = staff_record.parent_of(member) if member is not None else None
-        if (member is None or parent is None or parent.kind != "showrunner"
-                or unit_home.resolve().parent != copy_record.worktree_root().resolve() / self.word / member.name
-                or not removal_guard.NAME.fullmatch(member.name) or member.name in ("main", "ci")
-                or ".." in member.name):
-            raise ValueError(f"{unit_home}: expected the staff checkout of a unit in {self.checkout}")
-        object.__setattr__(self, "showrunner", parent.name)
-        object.__setattr__(self, "unit", member.name)
-
-    def owns_copy(self, path: Path, root: Path) -> bool:
-        if path.parent != root / self.word / self.unit:
-            return False
-        try:
-            lease = build_folders.folder_lease_fields(path)
-        except (OSError, ValueError):
-            return False
-        return lease.get("showrunner") == self.showrunner and lease.get("unit") == self.unit
-
-
-def retirement_member(repository: RepositorySweep, unit: str, record: staff.StaffSnapshot) -> staff.StaffRow:
-    """Find the staff row of the unit in the selected repository."""
-    unit_folder = copy_record.worktree_root().resolve() / repository.word / unit
-    machine = local_machine()
-    members = [row for row in record.rows if row.kind == "unit" and row.name == unit
-               and isinstance(row.worktree, (staff.PresentWorktree, staff.RemovedWorktree))
-               and row.worktree.machine == machine
-               and row.worktree.path.resolve().parent == unit_folder]
-    if len(members) != 1:
-        raise ValueError(f"{unit_folder}: expected one unit staff record")
-    return members[0]
-
-
-@dataclass(frozen=True)
-class AnyCopyOwner:
-    """The sweep can select copies of any owner."""
-
-
-ANY_COPY_OWNER = AnyCopyOwner()
 ALL_SWEEP_FOLDERS = AllSweepFolders()
 SweepScope = AllSweepFolders | RepositorySweep
 
@@ -138,37 +80,42 @@ def push_origin_identities(checkout: Path, *, push: bool) -> frozenset[str]:
     return frozenset(remote_identity(url, str(checkout)) for url in reply.stdout.splitlines() if url)
 
 
-def submit_unused_folder_sweep(source: Path, *, owner: RetiringUnitOwner | AnyCopyOwner = ANY_COPY_OWNER) -> None:
-    """Start the sweep on this host and report a failed submission."""
+def _submit_repository_sweep(repository: Path) -> None:
+    script = Path(__file__).resolve().parents[1] / "lint/sweep.py"
+    command = [sys.executable, "-u", str(script), "--unused-folders", "--repo", str(repository)]
+    if sys.platform == "linux":
+        _ = subprocess.run(["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--", *command],
+                           check=True, timeout=build_folders.repository_git_timeout())
+    else:
+        folder = Path.home() / removal_guard.LIST_DIRECTORY
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (folder / "unused-folders.log").open("a", encoding="utf-8") as log:
+            _ = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log,
+                                 stderr=subprocess.STDOUT, start_new_session=True, cwd=repository)
+
+
+def submit_unused_folder_sweep(source: Path) -> None:
+    """Submit a sweep for each managed repository that an origin push URL names."""
     try:
         checkout = git_files.locate(source).toplevel
-        configured = worktree_records.main_checkout_path(build_folders.repo_word(checkout))
-        if not (configured / ".git").is_dir() or configured.is_symlink():
-            return
-        scope = RepositorySweep(configured.resolve())
-        repository = scope.checkout
-        script = Path(__file__).resolve().parents[1] / "lint/sweep.py"
-        command = [sys.executable, "-u", str(script), "--unused-folders", "--repo", str(repository)]
-        if isinstance(owner, RetiringUnitOwner):
-            record = staff.snapshot()
-            member = retirement_member(scope, owner.unit, record)
-            parent = record.parent_of(member)
-            if parent is None or parent.kind != "showrunner" or parent.name != owner.showrunner:
-                raise ValueError(f"{member.name}: the retirement showrunner differs from the staff record")
-            command.extend(("--unit", member.name, "--retirement-record", staff.StaffSnapshot((parent, member)).encode()))
-        elif not push_origin_identities(checkout, push=True) & push_origin_identities(repository, push=False):
-            return
-        if sys.platform == "linux":
-            _ = subprocess.run(["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--", *command],
-                               check=True, timeout=build_folders.repository_git_timeout())
-        else:
-            folder = Path.home() / removal_guard.LIST_DIRECTORY
-            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with (folder / "unused-folders.log").open("a", encoding="utf-8") as log:
-                _ = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log,
-                                     stderr=subprocess.STDOUT, start_new_session=True, cwd=repository)
-    except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused, staff.StaffRefused) as error:
+        destinations = push_origin_identities(checkout, push=True)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"lint sweep: submission failed: {removal_guard.single_line(error)}", file=sys.stderr, flush=True)
+        return
+    submitted: set[Path] = set()
+    for destination in sorted(destinations):
+        try:
+            word = build_repository_name(destination.rsplit("/", 1)[-1])
+            configured = worktree_records.main_checkout_path(word)
+            if not (configured / ".git").is_dir() or configured.is_symlink():
+                continue
+            repository = RepositorySweep(configured.resolve()).checkout
+            if repository in submitted or destination not in push_origin_identities(repository, push=False):
+                continue
+            _submit_repository_sweep(repository)
+            submitted.add(repository)
+        except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused) as error:
+            print(f"lint sweep: submission failed: {removal_guard.single_line(error)}", file=sys.stderr, flush=True)
 
 
 class SweepFailureKind(Enum):
@@ -1077,7 +1024,6 @@ class FinishedNumberedCopy:
     """A numbered copy selected for the guarded removal check."""
 
     path: Path
-    owner: RetiringUnitSweep | AnyCopyOwner = ANY_COPY_OWNER
 
 
 @dataclass(frozen=True)
@@ -1097,8 +1043,7 @@ def scoped_build_units(root: Path, scope: RepositorySweep) -> Iterator[Path]:
     if (repository.name in build_folders.BUILD_ROOT_EXCEPTIONS or repository.name in removal_guard.PROTECTED_TOP
             or repository.name.startswith("old-") or not removal_guard.is_real_directory(repository)):
         return
-    entries = (repository / scope.unit,) if isinstance(scope, RetiringUnitSweep) else sorted(repository.iterdir())
-    yield from (entry for entry in entries if removal_guard.is_real_directory(entry))
+    yield from (entry for entry in sorted(repository.iterdir()) if removal_guard.is_real_directory(entry))
 
 
 def saved_copy_removals(units: Sequence[Path]) -> Iterator[build_folders.NumberedCopyRemovalPending]:
@@ -1120,28 +1065,23 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
                            on_assess: Callable[[Path], None] = ignore_sweep_path,
                            on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure) -> FinishedBuildFolders:
     """List saved copy removals and expired folders for review, and assess finished worktree output."""
-    owner = scope if isinstance(scope, RetiringUnitSweep) else ANY_COPY_OWNER
     if isinstance(scope, AllSweepFolders):
         records = build_folders.numbered_copy_records()
         forms = build_folders.form_folders(root, removal_guard.PROTECTED_TOP)
     else:
         units = tuple(scoped_build_units(root, scope))
         records = saved_copy_removals(units)
-        forms = (entry for unit in units for entry in build_folders.unit_folder_forms(unit))
+        forms = build_folders.repository_folder_forms(root / scope.word) if units else ()
     copy_paths: set[Path] = set()
     for record in records:
         if isinstance(record, build_folders.NumberedCopyRemovalPending):
             path = record.copy.path
-            if isinstance(owner, RetiringUnitSweep) and not owner.owns_copy(path, root):
-                continue
             copy_paths.add(path)
             print(f"kept for a manual removal list: {path} (sweep, saved numbered copy removal)")
             if isinstance(plan, removal_guard.RemovalList):
                 _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "saved numbered copy removal")
     finished: list[Path] = []
     for path, form in forms:
-        if isinstance(form, build_folders.BuildCopy) and isinstance(owner, RetiringUnitSweep) and not owner.owns_copy(path, root):
-            continue
         on_assess(path)
         if (isinstance(form, build_folders.WorktreeOutput)
                 and build_folders.worktree_removed(form, copy_record.worktree_root())):
@@ -1166,16 +1106,13 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
             uses = process_uses([str(path) for path in finished])
             for path in finished:
                 assess_whole_folder(guard, path, plan, FINISHED_REASON, uses, on_failure=on_failure)
-    return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path, owner) for path in sorted(copy_paths)))
+    return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path) for path in sorted(copy_paths)))
 
 
 def assess_finished_numbered_copy(row: FinishedNumberedCopy, on_failure: Callable[[Path, SweepFailure], None]) -> None:
     """Run the removal claim checks without removing the copy."""
-    if isinstance(row.owner, RetiringUnitSweep) and not row.owner.owns_copy(row.path, build_folders.build_root()):
-        return
     try:
-        borrower_unit = row.path.parent if isinstance(row.owner, RetiringUnitSweep) else None
-        with build_copies.claim_unused_build_folder(row.path, borrower_unit=borrower_unit):
+        with build_copies.claim_unused_build_folder(row.path):
             pass
     except build_copies.BuildFolderGuardRefusal as error:
         on_failure(row.path, SweepFailure(SweepFailureKind.GUARD_REFUSAL, removal_guard.single_line(error)))
@@ -1189,25 +1126,16 @@ def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float,
     path = str(row.path)
     status = 0
     try:
-        with ExitStack() as allocation:
-            if isinstance(row.owner, RetiringUnitSweep):
-                try:
-                    _ = allocation.enter_context(build_folders.unit_allocation_lock(row.path.parent, exclusive=True))
-                except BlockingIOError as error:
-                    print(f"kept {path!r}: {removal_guard.single_line(error)}")
-                    return 1
-                if not row.owner.owns_copy(row.path, build_folders.build_root()):
-                    return 0
-            size = _folder_file_bytes(path)
-            try:
-                borrower_unit = row.path.parent if isinstance(row.owner, RetiringUnitSweep) else None
-                _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff, borrower_unit=borrower_unit)
-            except build_copies.CopyGitFailure as error:
-                print(f"kept Git entry for {path!r}: {removal_guard.single_line(error)}")
-                on_failure(row.path, SweepFailure(SweepFailureKind.INCOMPLETE_REMOVAL, removal_guard.single_line(error)))
-                status = 1
-            else:
-                print(f"removed numbered copy {path!r}")
+        size = _folder_file_bytes(path)
+        try:
+            _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff)
+        except build_copies.CopyGitFailure as error:
+            detail = removal_guard.single_line(error)
+            print(f"kept Git entry for {path!r}: {detail}")
+            on_failure(row.path, SweepFailure(SweepFailureKind.INCOMPLETE_REMOVAL, detail))
+            status = 1
+        else:
+            print(f"removed numbered copy {path!r}")
     except build_copies.CopyNoLongerExpired as error:
         print(f"kept {path!r}: {error}")
         return 0

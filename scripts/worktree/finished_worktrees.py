@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import platform
 import shlex
-import stat
 import subprocess
 import sys
 
@@ -149,25 +148,9 @@ def belongs_to_unit(path: Path, unit_folder: Path, unit: str, snapshot: staff.St
     return path.parent == unit_folder
 
 
-def matches_repository(path: Path, common_dir: Path, *, require_registration: bool = False) -> bool:
+def matches_repository(path: Path, common_dir: Path) -> bool:
     try:
-        checkout = git_files.at(path)
-        if checkout.common_dir != common_dir:
-            return False
-        if not require_registration:
-            return True
-        registrations = common_dir / "worktrees"
-        if checkout.git_dir.parent != registrations:
-            return False
-        pointer = os.open(checkout.git_dir / "gitdir", os.O_RDONLY | os.O_NONBLOCK)
-        try:
-            if not stat.S_ISREG(os.fstat(pointer).st_mode):
-                return False
-            with os.fdopen(pointer, encoding="utf-8", errors="surrogateescape", closefd=False) as stream:
-                target = stream.read().removesuffix("\n")
-        finally:
-            os.close(pointer)
-        return bool(target) and (checkout.git_dir / target).resolve() == (checkout.toplevel / ".git").resolve()
+        return git_files.at(path).common_dir == common_dir
     except (OSError, ValueError, RuntimeError):
         return False
 
@@ -206,11 +189,11 @@ def finished_worktrees(source: Path, destination: Path, unit: str, snapshot: sta
 def finished_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
                             read_directories: Callable[[], ProcessDirectoriesRead | ProcessDirectoriesUnreadable]
                             = process_directories, paths: tuple[Path, ...] | None = None,
-                            keep_unstarted: bool = False, unit_folder_only: bool = False) -> tuple[Path, ...]:
+                            keep_unstarted: bool = False) -> tuple[Path, ...]:
     """Return each finished worktree of the unit."""
     return tuple(row.path for row in assess_unit_worktrees(
         source, unit_folder, unit, snapshot, read_directories=read_directories, paths=paths,
-        keep_unstarted=keep_unstarted, unit_folder_only=unit_folder_only) if isinstance(row, FinishedWorktree))
+        keep_unstarted=keep_unstarted) if isinstance(row, FinishedWorktree))
 
 
 class WorktreeKeepReason(Enum):
@@ -238,14 +221,11 @@ class FinishedWorktree:
 def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
                           read_directories: Callable[[], ProcessDirectoriesRead | ProcessDirectoriesUnreadable]
                           = process_directories, paths: tuple[Path, ...] | None = None,
-                          keep_unstarted: bool = False, unit_folder_only: bool = False,
+                          keep_unstarted: bool = False,
                           ) -> tuple[FinishedWorktree | KeptWorktree, ...]:
     """Run the finished-worktree checks and retain each reason a worktree stays."""
     unit_folder = unit_folder.resolve()
-    if unit_folder_only:
-        with os.scandir(unit_folder) as entries:
-            paths = tuple(Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False))
-    elif paths is None:
+    if paths is None:
         paths = tuple(tree.path for tree in worktrees.linked_trees(source))
     if not paths:
         return ()
@@ -257,7 +237,7 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
     clean_landed: list[Path] = []
     for path in paths:
         path = path.resolve()
-        if not matches_repository(path, common_dir, require_registration=unit_folder_only):
+        if not matches_repository(path, common_dir):
             continue
         if not belongs_to_unit(path, unit_folder, unit, snapshot):
             continue

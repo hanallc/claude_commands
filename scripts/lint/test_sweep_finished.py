@@ -19,15 +19,14 @@ from typing import cast, override
 from unittest import mock
 
 from scripts.agents.remote import local_machine
-from scripts.lib import build_copies, build_folders, conf, copy_record, finished_output, git_files, removal_guard
+from scripts.lib import build_copies, build_folders, conf, finished_output, removal_guard
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lib.git_test_support import commit_repository
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
 from scripts.lint import sweep
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lint.test_removal_bwrap import CANARY
-from scripts.production import staff
-from scripts.worktree import finished_worktrees, worktree_records
+from scripts.worktree import finished_worktrees
 
 HOLD = """
 import os
@@ -235,30 +234,7 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.assertTrue((units / "landed/.git").exists())
 
 
-    def test_retirement_reads_only_worktrees_in_the_selected_unit(self) -> None:
-        unit = self.workspace / "proof/unit"
-        other = unit.with_name("other") / "landed"
-        self.git(self.source, "worktree", "add", "-q", "--detach", str(other), "origin/main")
-        _ = write_config_fixture(self.config, f"roots.workspace={self.workspace}\nmain_checkout.proof={self.source}\n")
-        args = ["--unused-folders", "--repo", str(self.source), "--unit", "unit"]
-        for mode in ("report", "remove"):
-            with self.subTest(mode=mode):
-                _ = write_config_fixture(self.config, f"removal.mode={mode}\n")
-                scan = finished_worktrees.ProcessDirectoriesRead((self.base,))
-                with (mock.patch.object(finished_worktrees, "linux_process_directories", return_value=scan),
-                      mock.patch.object(finished_worktrees, "mac_process_directories", return_value=scan),
-                      mock.patch.object(git_files, "at", wraps=git_files.at) as checkout,
-                      mock.patch.object(worktree_records, "checkout_record", wraps=worktree_records.checkout_record) as record,
-                      mock.patch.object(sweep, "send_sweep_keep"), redirect_stdout(io.StringIO()) as printed):
-                    self.assertEqual(sweep.main(args), 0, printed.getvalue())
-                self.assertTrue(record.call_count)
-                self.assertTrue(all(cast(Path, call.args[0]).parent == unit for call in record.call_args_list))
-                self.assertTrue(all(path == self.source or path.parent == unit
-                                    for path in (cast(Path, call.args[0]) for call in checkout.call_args_list)))
-                self.assertEqual((unit / "landed").is_dir(), mode == "report")
-                self.assertTrue(other.is_dir())
-
-    def test_retirement_keeps_a_home_recorded_through_a_symlink_in_remove_mode(self) -> None:
+    def test_repository_sweep_keeps_a_home_recorded_through_a_symlink_in_remove_mode(self) -> None:
         unit = self.workspace / "proof/unit"
         self.git(unit / "synced", "commit", "-q", "--allow-empty", "-m", "Land the second worktree")
         self.git(unit / "synced", "push", "-q", "origin", "HEAD:main")
@@ -272,23 +248,10 @@ class FinishedWorktreeTests(unittest.TestCase):
         with (mock.patch.object(finished_worktrees, "linux_process_directories", return_value=scan),
               mock.patch.object(finished_worktrees, "mac_process_directories", return_value=scan),
               mock.patch.object(sweep, "send_sweep_keep"), redirect_stdout(io.StringIO()) as printed):
-            self.assertEqual(sweep.main(["--unused-folders", "--repo", str(self.source), "--unit", "unit"]),
+            self.assertEqual(sweep.main(["--unused-folders", "--repo", str(self.source)]),
                              0, printed.getvalue())
         self.assertTrue((unit / "landed/.git").exists(), printed.getvalue())
         self.assertFalse((unit / "synced").exists(), printed.getvalue())
-
-    def test_retirement_accepts_a_symlinked_gitdir_back_pointer(self) -> None:
-        unit = self.workspace / "proof/unit"
-        checkout = unit / "landed"
-        registration = git_files.at(checkout).git_dir
-        pointer = registration / "gitdir"
-        saved = pointer.rename(registration / "gitdir-target")
-        pointer.symlink_to(saved.name)
-        self.assertTrue(finished_worktrees.matches_repository(
-            checkout, git_files.at(self.source).common_dir, require_registration=True))
-        _ = saved.write_text(str(unit / "home/.git") + "\n")
-        self.assertFalse(finished_worktrees.matches_repository(
-            checkout, git_files.at(self.source).common_dir, require_registration=True))
 
 
 class FinishedNumberedCopyTests(unittest.TestCase):
@@ -370,32 +333,6 @@ class FinishedNumberedCopyTests(unittest.TestCase):
             remove.assert_not_called()
         self.assertTrue(protected.is_dir())
 
-    def test_retirement_keeps_a_possible_borrower_without_opening_its_checkout(self) -> None:
-        path = self.idle_copy(1)
-        nested = path / "source"
-        _ = subprocess.run(["git", "clone", str(self.source), str(nested)], check=True, timeout=30)
-        _ = subprocess.run(["git", "-C", str(nested), "remote", "set-url", "origin",
-                            "git@example.invalid:group/proof.git"], check=True, timeout=30)
-        with build_copies.take_copy(nested, self.commit, showrunner="proof", unit="other",
-                                    work="borrower", purpose="test") as copy:
-            borrower = copy.path
-        _ = write_config_fixture(self.settings, f"main_checkout.proof={self.source}\n")
-        home = copy_record.worktree_root() / "proof/unit/home"
-        parent_id = staff.StaffId("33333333-3333-4333-8333-333333333333")
-        unit_id = staff.StaffId("22222222-2222-4222-8222-222222222222")
-        parent = staff.StaffRow(parent_id, "showrunner", "proof", staff.STAFF_ROOT, current_session=parent_id)
-        unit = staff.StaffRow(unit_id, "unit", "unit", staff.ReportsTo(parent_id), current_session=unit_id,
-                             worktree=staff.RemovedWorktree(local_machine(), home))
-        scope = finished_output.RetiringUnitSweep(
-            self.source, unit_home=home, staff_record=staff.StaffSnapshot((parent, unit)))
-        with (mock.patch.object(git_files, "at", wraps=git_files.at) as read,
-              redirect_stdout(io.StringIO()) as printed):
-            result = finished_output.remove_finished_numbered_copy(
-                finished_output.FinishedNumberedCopy(path, scope), cutoff=self.now)
-        self.assertEqual(result, 1, printed.getvalue())
-        self.assertTrue(path.is_dir())
-        self.assertTrue(borrower.is_dir())
-        self.assertTrue(all(cast(Path, call.args[0]) != borrower for call in read.call_args_list))
 
     def test_report_notices_a_repeated_protected_mount_without_removal(self) -> None:
         path = self.idle_copy(1)
@@ -422,7 +359,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
             status, printed = self.run_sweep("remove")
         self.assertEqual(status, 0, printed)
         unused_days = conf.read_or_repository("build_folders").whole("folders.unused_days")
-        remove.assert_called_once_with(path, unused_before=self.now - unused_days * sweep.DAY_SECONDS, borrower_unit=None)
+        remove.assert_called_once_with(path, unused_before=self.now - unused_days * sweep.DAY_SECONDS)
         self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
         for removed in (path, path.with_suffix(".lock"), build_folders.lease_path(path)):
             self.assertFalse(os.path.lexists(removed), removed)
@@ -435,16 +372,15 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         free = self.idle_copy(2)
         claim = build_copies.claim_unused_build_folder
 
-        def claim_copy(path: Path, *, borrower_unit: Path | None = None
-                       ) -> AbstractContextManager[build_copies.ClaimedBuildFolder]:
+        def claim_copy(path: Path) -> AbstractContextManager[build_copies.ClaimedBuildFolder]:
             if path == busy:
                 raise build_copies.BuildFolderInUse("copy started after listing")
-            return claim(path, borrower_unit=borrower_unit)
+            return claim(path)
 
         with mock.patch.object(build_copies, "claim_unused_build_folder", side_effect=claim_copy) as claim_again:
             status, printed = self.run_sweep("remove")
         self.assertEqual(status, 1, printed)
-        self.assertEqual(claim_again.call_args_list, [mock.call(busy, borrower_unit=None), mock.call(free, borrower_unit=None)])
+        self.assertEqual(claim_again.call_args_list, [mock.call(busy), mock.call(free)])
         self.assertIn(f"kept {str(busy)!r}: copy started after listing\n", printed)
         self.assertIn(f"removed numbered copy {str(free)!r}\n", printed)
         self.assertTrue(busy.is_dir())
@@ -457,14 +393,13 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         path = self.idle_copy(1)
         claim = build_copies.claim_unused_build_folder
 
-        def claim_after_use(candidate: Path, *, borrower_unit: Path | None = None
-                            ) -> AbstractContextManager[build_copies.ClaimedBuildFolder]:
+        def claim_after_use(candidate: Path) -> AbstractContextManager[build_copies.ClaimedBuildFolder]:
             os.utime(candidate / build_folders.COPY_USE_STAMP, (self.now, self.now))
-            return claim(candidate, borrower_unit=borrower_unit)
+            return claim(candidate)
 
         with mock.patch.object(build_copies, "claim_unused_build_folder", side_effect=claim_after_use) as claim_again:
             status, printed = self.run_sweep("remove")
-        claim_again.assert_called_once_with(path, borrower_unit=None)
+        claim_again.assert_called_once_with(path)
         self.assertEqual(status, 0, printed)
         self.assertIn(f"kept {str(path)!r}:", printed)
         self.assertIn("expiry cutoff", printed)
@@ -478,7 +413,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
 
         with mock.patch.object(build_copies, "_remove_worktree_entry", side_effect=failure) as cleanup:
             status, printed = self.run_sweep("remove")
-        cleanup.assert_called_once_with(record, frozenset(), borrower_unit=None)
+        cleanup.assert_called_once_with(record, frozenset())
         self.assertEqual(status, 1, printed)
         self.assertFalse(path.exists())
         self.assertTrue(record.git_directory.is_dir())
@@ -685,7 +620,6 @@ class FinishedFolderProofTests(unittest.TestCase):
         records = "".join(path.read_text() for path in sandbox.host_path(sandbox.home / "buildlog").rglob("*.jsonl"))
         self.assertIn('"finished worktree"', records)
         self.assertIn(str(PRIVATE / "gone"), records)
-
 
 
 WORKTREE_PROOF = """

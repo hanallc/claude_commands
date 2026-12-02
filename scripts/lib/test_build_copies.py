@@ -1,9 +1,9 @@
 """Numbered copies retain work, reuse files, and enforce their locks."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, ExitStack, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import fcntl
 import io
 import json
@@ -480,10 +480,27 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
                 _ = build_copies.remove_numbered_copy(copy.path)
             self.assertTrue(copy.path.is_dir())
 
+    def test_manual_copy_removal_retains_the_refusal_when_a_lock_arrives_after_the_claim(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        claim = build_copies.claim_unused_build_folder
+
+        @contextmanager
+        def claim_then_lock(candidate: Path, **_keywords: object) -> Generator[build_copies.ClaimedBuildFolder]:
+            with claim(candidate) as held, build_folders.folder_removal_lease(candidate) as lease:
+                self.assertIsInstance(lease, build_folders.HeldFolderRemovalLease)
+                yield held
+
+        with (mock.patch.object(build_copies, "claim_unused_build_folder", claim_then_lock),
+              self.assertRaises(build_copies.BuildFolderInUse) as refusal):
+            _ = build_copies.remove_numbered_copy(path)
+        self.assertEqual(str(refusal.exception), f"{path}: the guarded removal kept the copy")
+        self.assertTrue(path.is_dir())
+
     def test_sweep_notices_distinguish_copy_guard_refusals_from_a_held_lease(self) -> None:
         cases = (
             ("protected mount", "may_remove_folder_tree", "the folder or a mount is protected"),
-            ("guarded removal", "remove_build_folder_result", "the guarded removal kept the copy"),
+            ("guarded removal", "_remove_build_folder", "the guarded removal kept the copy"),
             ("held lease", None, "a lease lock is active"),
         )
         for number, (case, check, reason) in enumerate(cases, 1):
@@ -495,7 +512,7 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
                     path = copy.path
                 cutoff = (path / build_folders.COPY_USE_STAMP).stat().st_mtime + 1
                 if check is not None:
-                    result = build_folders.FolderRemovalResult.PROTECTED if check == "remove_build_folder_result" else False
+                    result = build_folders.FolderRemovalResult.PROTECTED if check == "_remove_build_folder" else False
                     _ = stack.enter_context(mock.patch.object(build_folders, check, return_value=result))
                 else:
                     _ = stack.enter_context(build_folders.folder_removal_lease(path))

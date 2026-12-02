@@ -2936,45 +2936,27 @@ def remove_copy_pair(path: Path) -> bool:
     return not os.path.lexists(path) and not os.path.lexists(lease_path(path))
 
 
-@dataclass(frozen=True)
-class NumberedCopyCandidate:
-    path: Path
-    directory_present: bool
-
-
-def numbered_copy_candidates(units: Iterable[Path | UnknownFolderLease]
-                             ) -> Iterator[NumberedCopyCandidate | UnknownFolderLease]:
-    """List numbered copies and lease pairs that can still use Git."""
-    for unit in units:
+def numbered_copy_records() -> Iterator[NumberedSourceEvidence]:
+    """List numbered copy records, including interrupted removals and unreadable entries."""
+    for unit in copy_unit_folders(build_root()):
         if isinstance(unit, UnknownFolderLease):
-            yield unit
+            yield UnreadableNumberedCopySource(unit.path, unit.reason)
             continue
         try:
             numbers = copy_numbers(unit)
         except OSError as error:
-            yield UnknownFolderLease(unit, str(error))
+            yield UnreadableNumberedCopySource(unit, str(error))
             continue
         for number in sorted(numbers):
             path = unit / str(number)
             if not numbers[number] and removed_copy_pair(path):
                 continue
-            yield NumberedCopyCandidate(path, numbers[number])
-
-
-def numbered_copy_records(*, unit: Path | None = None) -> Iterator[NumberedSourceEvidence]:
-    """List numbered copy records, including interrupted removals and unreadable entries."""
-    units = copy_unit_folders(build_root()) if unit is None else (unit,)
-    for candidate in numbered_copy_candidates(units):
-        if isinstance(candidate, UnknownFolderLease):
-            yield UnreadableNumberedCopySource(candidate.path, candidate.reason)
-            continue
-        path = candidate.path
-        record = numbered_copy_record(path)
-        if not isinstance(record, NoNumberedCopySource):
-            yield record
-        elif candidate.directory_present and any(os.path.lexists(entry) for entry in (
-                lease_path(path), path.with_suffix(".lock"), path / ".git")):
-            yield UnreadableNumberedCopySource(path, "numbered copy has no source record")
+            record = numbered_copy_record(path)
+            if not isinstance(record, NoNumberedCopySource):
+                yield record
+            elif numbers[number] and any(os.path.lexists(entry) for entry in (
+                    lease_path(path), path.with_suffix(".lock"), path / ".git")):
+                yield UnreadableNumberedCopySource(path, "numbered copy has no source record")
 
 
 def _write_lease(path: Path, directory: int, spec: BuildFolderSpec, *, released: bool = False,
@@ -4400,9 +4382,12 @@ def remove_build_folder(path: Path, *, temporary: bool = True, dir_fd: int | Non
                                 delete=delete, transient_lock=transient_lock, before_stage=before_stage) is FolderRemovalResult.REMOVED
 
 
-def remove_build_folder_result(path: Path, *, wait: bool) -> FolderRemovalResult:
+def remove_build_folder_result(path: Path, *, wait: bool, temporary: bool = True,
+                               delete: RemovalTreeAction | None = None,
+                               before_stage: RemovalTreeAction | None = None) -> FolderRemovalResult:
     """Remove a build folder and report why it stays if removal fails."""
-    return _remove_build_folder(path, wait=wait, detailed_refusal=True)
+    return _remove_build_folder(path, wait=wait, temporary=temporary, delete=delete,
+                                before_stage=before_stage, detailed_refusal=True)
 
 
 def _remove_build_folder(path: Path, *, temporary: bool = True, dir_fd: int | None = None,
@@ -4497,22 +4482,18 @@ def form_folders(root: Path, protected: Container[str]) -> Iterator[tuple[Path, 
     for repo in sorted(_form_children(root)):
         if repo.name in BUILD_ROOT_EXCEPTIONS or repo.name in protected or repo.name.startswith("old-"):
             continue
-        yield from _form_paths(repo)
+        yield from repository_folder_forms(repo)
 
 
-def _form_paths(repo: Path) -> Iterator[tuple[Path, FolderForm]]:
+def repository_folder_forms(repo: Path) -> Iterator[tuple[Path, FolderForm]]:
+    """List the build forms in one repository folder."""
     for entry in _form_children(repo):
-        yield from unit_folder_forms(entry)
-
-
-def unit_folder_forms(unit: Path) -> Iterator[tuple[Path, FolderForm]]:
-    """List build forms in one unit or main folder."""
-    for path in (unit,) if unit.name == "main" else _form_children(unit):
-        form = parse_form(path)
-        if isinstance(form, (WorktreeOutput, BuildCopy, MainOutput, CiOutput)):
-            yield path, form
-        elif isinstance(form, UnverifiedFolderPath):
-            print(f"build folders: {path}: {form.error}", file=sys.stderr)
+        for path in (entry,) if entry.name == "main" else _form_children(entry):
+            form = parse_form(path)
+            if isinstance(form, (WorktreeOutput, BuildCopy, MainOutput, CiOutput)):
+                yield path, form
+            elif isinstance(form, UnverifiedFolderPath):
+                print(f"build folders: {path}: {form.error}", file=sys.stderr)
 
 
 def expired_folder(path: Path, *, cutoff: float) -> bool:
