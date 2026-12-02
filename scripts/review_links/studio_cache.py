@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import html
 import logging
 import math
 import os
@@ -14,11 +15,13 @@ from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.lib import conf
 from scripts.production import record_store
 from scripts.production.staff import StaffSnapshot
+from scripts.review_links import settings_page
 
 type ReadStamps = dict[Path, record_store.FileStamp]
 
@@ -74,16 +77,19 @@ class StudioInputs:
     zone: ZoneInfo
     # The version of the published Review records, or empty while a render reads them from disk.
     reviews: str
+    theme: settings_page.ThemeChoice
 
     def same(self, other: StudioInputs) -> bool:
         # A Review rebuild with no change keeps its version, so it leaves the kept page current.
-        return self.members == other.members and self.zone == other.zone and self.reviews == other.reviews
+        return (self.members == other.members and self.zone == other.zone and self.reviews == other.reviews
+                and self.theme == other.theme)
 
 
 @dataclass(frozen=True)
 class StudioPage:
     body: bytes
     gzip_body: bytes
+    etag: str
     inputs: StudioInputs
     stamps: Mapping[Path, record_store.FileStamp]
     rendered_at: float
@@ -112,7 +118,7 @@ def warm_minutes() -> float:
 
 @dataclass
 class StudioPageCache:
-    """Serve each Studio query from its last render until a file it read, staff, zone or Review record changes."""
+    """Serve the last render of each Studio query while its inputs and sources stay the same."""
     build: Callable[[str], bytes]
     inputs: Callable[[], StudioInputs]
     interval: float = 1.0
@@ -195,7 +201,11 @@ class StudioPageCache:
             started, cpu = time.monotonic(), time.thread_time()
             with recorded_reads() as stamps:
                 body = self.build(query)
-            page = StudioPage(body, gzip.compress(body, compresslevel=1, mtime=0), inputs, stamps,
+            body = settings_page.with_theme(body, inputs.theme)
+            etag = f'W/"{uuid4().hex}"'
+            marker = f'data-page-facts data-studio-etag="{html.escape(etag, quote=True)}"'
+            body = body.replace(b'data-page-facts data-read-at=', f'{marker} data-read-at='.encode(), 1)
+            page = StudioPage(body, gzip.compress(body, compresslevel=1, mtime=0), etag, inputs, stamps,
                               started, time.monotonic() - started)
             if self.report is not None:
                 cpu_seconds = time.thread_time() - cpu
