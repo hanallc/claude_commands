@@ -449,6 +449,8 @@ class WorkerCapacityTests(StaffTestCase):
         self.assertEqual(shutdown_record.read(), [str(self.parent.id)])
 
     def test_a_claude_worker_and_an_idle_closed_codex_worker_get_no_stop_and_no_report(self) -> None:
+        atomic_file.write_text_atomic(self.run_dir / unit_runs.STATE_FILE, json.dumps({"owner_staff_id": self.parent.id}))
+        _ = staff.set_run(self.parent.id, staff.OpenRun(self.run_dir))
         self.assertEqual(self.stop([self.open_worker(self.claude), worker_panes.ClosedWorker(self.codex)]), 0)
         self.active.assert_called_once_with(self.codex.id, self.run_dir)
         self.stop_row.assert_not_called()
