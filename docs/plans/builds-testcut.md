@@ -1215,25 +1215,29 @@ Source: bob through builds, Dec 2 (items a, b and c). No repo change.
 
 **State of the Dec 1 design (phase 23):** levers A, B and C are done (phases 24 to 28). The AWS pairs of B and C gave 16.2 and 23.3 CPU s, against an estimate of 550 to 900. The design did not cover the main script compile or the startup hook.
 
-### Phase 51 — List 643: cut c step 1, one verify seed helper with class bytecode  · status: done
+### Phase 51 — List 643: cut c step 1, one verify seed helper with class bytecode  · status: dropped
 
 #### As-built
-Source: builds 10:49 EST Dec 2 (step 1 only). Tip `testcut-verifyseed-r1` 6a43eb6d95, green --affected (756 modules). The AWS pair is with builds.
+Source: builds 10:49 EST Dec 2 (step 1 only). Tip `testcut-verifyseed-r1` 6a43eb6d95, green --affected (756 modules). No change on main.
+
+- **AWS pair** (builds 12:07 EST, same 148 modules and 2 controls both sides): 2077.94 against 2060.92 CPU s on base b86b18e8de, +17 s. No gain; builds closed it. The estimate was 25 to 35 lower.
 
 - `scripts/lib/helper_tree_test_support.py` adds `FixtureTreeSeed`. It saves the class seed once and restores it at the same path in each test, with the source mtimes kept.
 - `FixtureTreeSeed.python_environment` gives the class one bytecode folder (`PYTHONPYCACHEPREFIX`) and drops `PYTHONDONTWRITEBYTECODE`.
 - The token wait, lint scope, seeded example and final pass fixtures gain a class bytecode folder. The Mac offload, Mac only, fail closed, doc and hold fixtures keep theirs. `ExampleWorkspaceFixture` and `VerifyRunPlaceTests` keep their own setup, because each test has a different root. `TreeWatchFixture` keeps `PYTHONDONTWRITEBYTECODE`.
 - Pair modules: the 148 test modules that use a changed fixture.
-- Step 2 (hard links for the helper files) waits for a gain in this pair with flat controls.
+- Step 2 (hard links for the helper files) does not start: it needed a gain in this pair.
 
 **Gotchas:**
 - CPython checks timestamp bytecode by source size and whole-second mtime. In a shared bytecode folder, a same-size rewrite of an imported source in the same second runs the old code. Give such a rewrite a new mtime second.
 - A bytecode prefix moves all bytecode lookups, stdlib too, into the prefix. The first start in each class compiles the stdlib modules that it imports.
 
-### Phase 52 — List 643: L2, late imports on the tested command path  · status: done
+### Phase 52 — List 643: L2, late imports on the tested command path  · status: dropped
 
 #### As-built
-Source: builds 10:57 EST Dec 2. Tip `testcut-lateimports-r1` 1619a23439, green --affected (764 modules). The AWS pair is with builds.
+Source: builds 10:57 EST Dec 2. Tip `testcut-lateimports-r1` 1619a23439, green --affected (764 modules). No change on main.
+
+- **AWS pair** (builds 12:07 EST, same 24 modules and 2 controls both sides): 452.70 against 457.58 CPU s, −4.9 s (1%), inside noise. builds closed it. The estimate was 10 to 30.
 
 - `build_folders.py` imports `git_files`, `atomic_file`, `cargo_target_config`, `process_start`, `gate_state_paths`, `boot_identity` and `path_within` in the functions that use them. `stable --path`: 148 to 134 modules per start, before the main merge.
 - `models_registry.py` imports `atomic_file` only on its write paths: 114 to 98 modules for a `shell` read.
