@@ -1249,6 +1249,7 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
     def test_browser_studio_saves_title_and_undo_restores_it(self) -> None:
         _ = self.studio_avatars(MORTY.id)
         item = self.add("Review Studio labels", number=1)
+        other = self.add("Review the second title", number=2)
         revised = "Save Studio labels"
         with self.studio_title_browser() as browser:
             _ = self.title_eval(browser, f"""
@@ -1345,6 +1346,25 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
                !document.querySelector('[aria-label="Undo title change"]'))
 """)
                     self.assertEqual(saved_row, [True, True, 1])
+            _ = self.title_eval(browser, """
+ titleRow(2).querySelector('.list-toggle').click();
+ titleRow(2).querySelector('[data-edit-title]').click();
+ titleRow(2).querySelector('[name="title"]').select();
+""")
+            for action, control, expected in (
+                ("cancel", "[data-cancel-title]", other.title),
+                ("save", "[data-title-editor] [type=submit]", "Save the second title"),
+            ):
+                with self.subTest(row=other.number, action=action):
+                    _ = self.title_eval(browser, "titleRow(2).querySelector('[name=title]').value='Save the second title'")
+                    _ = self.title_eval(browser, f"""
+ titleRow(2).querySelector('{control}').click();
+ titleWait(()=>titleText(2)==={json.dumps(expected)} && titleRow(2).querySelector('[data-title-editor]').hidden);
+""")
+                    self.assertEqual(the_list.load(MORTY.id, other.id).title, expected)
+                    self.assertEqual(the_list.load(MORTY.id, item.id).title, item.title)
+                    if action == "cancel":
+                        _ = self.title_eval(browser, "titleRow(2).querySelector('[data-edit-title]').click()")
         restored = the_list.load(MORTY.id, item.id)
         self.assertEqual(restored.title, item.title)
         self.assertEqual(restored.log[-1].source, "nate")
@@ -2197,6 +2217,20 @@ window.fetch=()=>new Promise(resolve=>{
         _ = self.add("Older item", number=2, item_type=the_list.NoItemType.ABSENT)
         page = self.render_card_fixture(self.root / "reviews", include_counts=False, query="type=no-type").decode()
         self.assertRegex(page, r'id="filter-type-no-type" data-filter-value="no-type" aria-pressed="true" data-filter-count="1"')
+
+    def test_two_studio_rows_share_one_type_icon(self) -> None:
+        for title in ("Fix the menu", "Fix the footer"):
+            _ = self.add(title, item_type=the_list.ItemType.BUG)
+        page = list_page.render(self.root / "reviews", include_counts=False).decode()
+        symbol, = re.finditer(r'<symbol id="item-type-bug"[^>]*>(.*?)</symbol>', page, re.DOTALL)
+        paths = [path[0] for path in re.finditer(r'<path d="[^"]+"', symbol[1])]
+        self.assertTrue(paths)
+        for path in paths:
+            self.assertEqual(page.count(path), 1)
+        icons = list(re.finditer(r'<span class="list-type"[^>]+aria-label="Bug"[^>]*>(.*?)</span>', page, re.DOTALL))
+        self.assertEqual(len(icons), 2)
+        for icon in icons:
+            self.assertRegex(icon[1], r'^<svg[^>]*><use href="#item-type-bug"/></svg>$')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_type_row_combines_with_show_and_counts(self) -> None:
