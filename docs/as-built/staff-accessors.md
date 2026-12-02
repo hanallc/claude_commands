@@ -199,6 +199,7 @@ The shared pane launch builder uses `set_home`.
 | `docs/producer/morty-operations.md` | read | staff.json (shell) |
 | `docs/as-built/showrunner-automation.md` | write | agents pause, exit, resume (shell; staff writes through shutdown.py) |
 | `docs/as-built/session-notifier.md` | write | staff.py clear-run (documented shell command) |
+| `docs/as-built/unit-rename.md` | write | staff.py add-former-name (documented shell command) |
 | `docs/production_format.md` | read | staff.py get (shell) |
 | `scripts/accounts/account_faults.py` | read | snapshot (List bug keeper and owner), StaffId |
 | `scripts/accounts/accounts.py` | read | local_snapshot |
@@ -431,6 +432,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/studio_cache.py` | read | The kept Studio page stores the staff snapshot of its render; a changed snapshot renders the page again. |
 | `scripts/review_links/studio_page.py` | read | Active producers get Studio tabs. The snapshot comes from `list_page.render`. |
 | `scripts/agents/clone_session.py` | write | create_session adds the clone with its distinct native ID. |
+| `scripts/agents/code_mode.py` | read | StaffRow supplies the member's CodeMode setting. SessionHome supplies the transcript location. CodeMode and NoCodeMode represent the resume mode. |
 | `scripts/agents/inventory.py` | read | local_snapshot |
 | `scripts/agents/launch_names.py` | read | initial_snapshot |
 | `scripts/agents/member_account.py` | write | StaffRow, SessionHome, set_home; repairs the home from live process evidence |
