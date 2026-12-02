@@ -216,6 +216,14 @@ Your text to nate while he is away follows this import:
     longer needed, wherever the answer came from, the user typing in your own
     pane included. A phone alert for it (<Notify/>) is still yours to send, as
     before.
+  - **A wait for a word only the user can type in your tab** (a go after an
+    auto-mode refusal, an order relayed from a unit tab) goes in For you at
+    once. A question in your own tab alone is not enough: the user may not
+    look there. File it:
+    `~/.claude/scripts/lib/py -m scripts.for_you.action add --title "<name> waits for your word" --command "<exact words> (type in the <name> tab)" --machine <host> --cwd <cwd> --requested-by <staff id> --reason "<why only the user>" --waits "<what waits>" --concerns <production> --dedupe-key <name>-word-<topic>`.
+    Withdraw it the moment the word arrives or the wait ends:
+    `~/.claude/scripts/lib/py -m scripts.for_you.action withdraw --id <key> --requested-by <staff id> --reason "<why>"`
+    (List 1068, 2026-12-01).
   - **A question between productions** (a Mac window, the order of two
     promotions) goes to your parent, not to the root.
   - **Who decides a shared resource:**
@@ -1031,6 +1039,8 @@ Use `cargo-berth sequence` for merge order.
       `needed:` and send it as a <Notify/> `blocked` alert. An auto-mode refusal
       goes as `send.py --to user --need blocked --clears-when "<check>" --text-id auto_mode.refused` with its
       `--value`s. Read the send rule in `send.py --help`.
+      When the word must be typed in your own tab, also file the For you
+      action of "A wait for a word only the user can type in your tab".
       For a Go request, have the item's producer open the ask with
       `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
       Then send `send.py --to user --text-id session.needs_go

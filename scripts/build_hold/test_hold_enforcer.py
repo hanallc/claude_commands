@@ -1539,7 +1539,9 @@ class HoldEnforcerTests(unittest.TestCase):
             self.assertFalse(detached_run_record.confirms_hold_stop(record, record.stem, "other-request"))
             if prune:
                 saved = cast(detached_run_record.RunRecord, json.loads(record.read_text()))
-                saved.update(status="finished", exit_code=143, started_at=saved["started_at"] - 1)
+                # The run ended before the keep age of a director run.
+                saved.update(status="finished", exit_code=143, started_at=saved["started_at"] - 1,
+                             finished_at="2026-11-10T21:00:00+00:00")
                 write_text_atomic(record, json.dumps(saved))
                 self.write_detached_run(runs / "newer.json", command_started=False)
                 with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())):
