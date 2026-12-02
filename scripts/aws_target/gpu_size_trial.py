@@ -2181,6 +2181,11 @@ class GpuTrialWorker:
             box = gpu_box(folder, trial_id, size, attempt)
             box.mkdir(parents=True, exist_ok=True)
             if (box / 'outcome.json').exists():
+                if (isinstance(mode, GpuSizeComparison)
+                        and any(row.attempt == attempt for row in self.open_trial_bookings(trial_id))
+                        and not self.cleanup(folder)):
+                    cloud_gate.save(folder / 'online-result.json', {'trial': trial_id, 'status': 'cleanup pending'})
+                    return
                 continue
             result_path = box / 'result.json'
             previous = next((row for row in self.gates.book.read_snapshot().gate_reservations if row.attempt == attempt), None)
@@ -2204,9 +2209,6 @@ class GpuTrialWorker:
                     return
                 cloud_gate.save(box / 'outcome.json', {'status': 'incomplete', 'reason': 'The service restarted'})
                 continue
-            if isinstance(mode, GpuSizeComparison) and self.open_trial_bookings(trial_id) and not self.cleanup(folder):
-                cloud_gate.save(folder / 'online-result.json', {'trial': trial_id, 'status': 'cleanup pending'})
-                return
             maximum = conf.decimal(str(price))
             if isinstance(mode, HanaGpuRequest):
                 if size not in allowed_types:
