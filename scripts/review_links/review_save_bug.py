@@ -65,7 +65,7 @@ def file_review_save_bug(failure: review_submissions.ReviewSaveFailure, keeper: 
     """Use an open Bug with an open List item or file a new Bug."""
     request_id = f"r1-{failure.attempt}-bug-{keeper}"
     attempt_log = f"Save {failure.attempt}: "
-    title = review_submissions.REVIEW_SAVE_BUG_TITLE
+    title = failure.title
     cause = failure.cause
     matching: list[tuple[investigation.Investigation, Path]] = []
     with investigation.recipient_locks(keeper):
@@ -118,6 +118,7 @@ def _file_source_failure(store: Path, label: str, reason: str) -> None:
     members = staff.snapshot()
     keeper = the_list.producer_id(members, 'morty')
     attempt = hashlib.sha256(repr((store, label, reason)).encode()).hexdigest()[:32]
-    failure = review_submissions.ReviewSaveFailure('/console/review.html', label, reason, '', attempt)
+    failure = review_submissions.ReviewSaveFailure('/console/review.html', label, reason, '', attempt,
+                                                   title=review_submissions.REVIEW_SOURCE_BUG_TITLE)
     with staff.supplied_snapshot(members):
         _ = file_review_save_bug(failure, keeper, members)
