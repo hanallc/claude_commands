@@ -1,6 +1,8 @@
 """Test the agents CLI with private staff rows and temporary repositories."""
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
+
 import fcntl
 import io
 import json
@@ -2248,7 +2250,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
             return subprocess.CompletedProcess(argv, code, output.getvalue(), errors.getvalue())
 
         def request(argv: list[str], *, input: str, timeout: float, **_options: object) -> subprocess.CompletedProcess[str]:
-            self.assertEqual(argv[:6], ["ssh", "-o", "BatchMode=yes", "-o", "Compression=yes", "natedev"])
+            self.assertEqual(argv[:4], ["ssh", "-o", "BatchMode=yes", "natedev"])
             self.assertEqual(timeout, 10.0 if short_timeout else 20.0)
             reply = authority_reply(argv, input)
             self.assertEqual(reply.returncode, 0, reply.stderr)
@@ -3572,10 +3574,10 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         self.assertIn("reservation could not be released", output.getvalue())
 
 
-    def orphan_child(self, session_id: str) -> subprocess.Popen[bytes]:
-        child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
-                                 stdin=subprocess.PIPE, cwd=self.worktree, start_new_session=True,
-                                 env={**os.environ, "CLAUDE_CODE_SESSION_ID": session_id})
+    def orphan_child(self, session_id: str) -> ManagedProcess[bytes]:
+        child = self.enterContext(launch_process([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                 stdin=subprocess.PIPE, cwd=self.worktree,
+                                 env={**os.environ, "CLAUDE_CODE_SESSION_ID": session_id}))
         def cleanup() -> None:
             if child.stdin is not None:
                 child.stdin.close()
@@ -4420,11 +4422,10 @@ fi
                 staff_file = os.environ["STAFF_FILE"]
 
                 def receiver_ssh(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-                    owner = ["ssh", "-o", "BatchMode=yes", "-o", "Compression=yes", "natedev"]
-                    if args[:6] == owner and "staff.py show" in args[-1]:
+                    if args[:4] == ["ssh", "-o", "BatchMode=yes", "natedev"] and "staff.py show" in args[-1]:
                         with mock.patch.dict(os.environ, {"STAFF_FILE": staff_file}):
                             with redirect_stdout(io.StringIO()) as reply:
-                                status = staff.main(["show", "--snapshot", "--json"])
+                                status = staff.main(["show", "--snapshot", "--gzip", "--json"])
                         return subprocess.CompletedProcess(args, status, reply.getvalue(), "")
                     return cast(Callable[..., subprocess.CompletedProcess[str]], run)(args, **kwargs)
 
@@ -4992,6 +4993,24 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         with mock.patch.dict(os.environ, self.env, clear=True):
             _ = production_admission.capture_rollout_inventory([self.production_row().id])
 
+    def test_same_name_repairs_a_log_named_for_another_showrunner(self) -> None:
+        row = self.production_row()
+        assert isinstance(row.showrunner_log, staff.ShowrunnerLog)
+        folder_path = row.showrunner_log.path
+        for filename, expected in (("natedev-log.md", f"{row.name}-log.md"), ("handoff.md", "handoff.md")):
+            with self.subTest(filename=filename):
+                stale = staff.ShowrunnerLog(folder_path.with_name(filename))
+                row = staff.rename(row.id, row.name, showrunner_log=stale)
+                log = read_production(row).log
+                write_text_atomic(log, "Keep this log entry.\n")
+                result = self.run_command(row.name, row.name)
+                self.assert_success(result)
+                repaired = staff.ShowrunnerLog(folder_path.with_name(expected))
+                self.assertEqual(staff.by_id(row.id), replace(row, showrunner_log=repaired))
+                self.assertEqual(read_production(row.id).log.read_text(), "Keep this log entry.\n")
+                self.assertEqual(log.exists(), filename == expected)
+                row = staff.by_id(row.id) or row
+
     def test_same_name_keeps_a_pane_with_another_native_session(self) -> None:
         row = self.production_row()
         displays = support.RenameDisplays(row)
@@ -5401,7 +5420,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
             self.assertIn("| C20 | Kept change |", content)
             recovered = list(folder.glob(source.name + ".backup-*"))
             if action == "join":
-                self.assertIn("| C21 | Joined change |", content)
+                self.assertIn("| C1 | Joined change |", content)
                 self.assertEqual([path.read_text() for path in recovered], [before])
             else:
                 self.assertEqual(recovered, [])
@@ -5409,7 +5428,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
             self.assertEqual(change_review.list_path(self.doc, record=record), target)
             rows = change_review.append_rows(target, pictured_changes([change_review.Visible("Next", "Read", "See")]),
                                              change_review.today(), "", self.doc, record=record)
-            self.assertEqual([change_review.row_id(row) for row in rows], ["C22" if action == "join" else "C21"])
+            self.assertEqual([change_review.row_id(row) for row in rows], ["C21"])
 
     def test_taken_staff_name_refuses_before_sources_change(self) -> None:
         _ = fixture_member("showrunner", name=NEW)
@@ -6522,12 +6541,12 @@ class UnitRenameTests(UnitRenameFixture):
                         document = destination / "docs/plans/alpha.md"
                         self.write(document, document.read_text() + "\n".join((
                             "", "## Production Context", "",
-                            f"- **Merge branch:** `{final_branch}`",
-                            "- **Log:** `production.log`", "",
+                            f"- **Merge branch:** `{final_branch}`", "",
                         )))
                         content = document.read_bytes()
                         promoted = staff.promote_unit(row.id, name="gamma", parent=row.parent.id,
-                            doc=staff.LiveDoc("natedev", document))
+                            doc=staff.LiveDoc("natedev", document),
+                            showrunner_log=staff.ShowrunnerLog(Path("production.log")))
                         with mock.patch.dict(os.environ, self.env, clear=True):
                             _ = production_admission.capture_rollout_inventory([promoted.id])
                         new_document = document.with_name("omega.md")

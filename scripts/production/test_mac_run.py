@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
+
 import json
 import os
 import signal
@@ -28,7 +30,8 @@ from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.lib.python_startup.sitecustomize import DATACLASS_CODE_ROOT_ENV
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.mac_test import claim_state
+from scripts.lib.in_process_test_support import call_main
+from scripts.mac_test import claim_state, mac_test
 
 
 # Script completion deadlines only bound hangs; startup can be slow under load.
@@ -398,6 +401,10 @@ class MacRunTests(unittest.TestCase):
         path.chmod(0o755)
 
     def state_command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        """Run mac_test.py in the test process; test_blocked_mac_exits_nine_without_starting_build keeps the real start."""
+        return call_main(mac_test.main, [MAC_TEST, *arguments], env=self.environment, cwd=self.root)
+
+    def started_state_command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [str(SCRIPT.parents[1] / "lib/py"), str(MAC_TEST), *arguments],
             cwd=self.root,
@@ -423,16 +430,15 @@ class MacRunTests(unittest.TestCase):
 
     def start_mac_run(
         self, *, extra: dict[str, str] | None = None
-    ) -> subprocess.Popen[str]:
-        return subprocess.Popen(
+    ) -> ManagedProcess[str]:
+        return self.enterContext(launch_process(
             ["zsh", str(SCRIPT), str(self.repository), SHA, "0"],
             cwd=self.root,
             env={**self.environment, **(extra or {})},
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            start_new_session=True,
-        )
+        ))
 
     def events(self) -> list[CommandEvent]:
         path = self.stub_state / "events"
@@ -476,7 +482,7 @@ class MacRunTests(unittest.TestCase):
         self.assertEqual([event[0] for event in queue_events], ["place-step", "cancel-placement"])
         self.assertEqual(list((self.home / ".local/state/mac-queue/receipts").iterdir()), [])
 
-    def wait_for_path(self, path: Path, process: subprocess.Popen[str]) -> None:
+    def wait_for_path(self, path: Path, process: ManagedProcess[str] | subprocess.Popen[str]) -> None:
         wait_until(lambda: path.exists() or process.poll() is not None, path.parent, processes=(process,))
         if process.poll() is not None:
             output, errors = process.communicate()
@@ -493,7 +499,7 @@ class MacRunTests(unittest.TestCase):
         self.assert_no_build_started()
 
     def test_blocked_mac_exits_nine_without_starting_build(self) -> None:
-        blocked = self.state_command(
+        blocked = self.started_state_command(
             "block", "--holder", "demo", "--for", "video capture"
         )
         self.assertEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)

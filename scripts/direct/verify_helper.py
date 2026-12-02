@@ -21,7 +21,7 @@ import sysconfig
 import tempfile
 import time
 import traceback
-from types import ModuleType
+from types import FrameType, ModuleType
 from typing import Callable, cast
 
 
@@ -279,6 +279,7 @@ def run_call(call: HelperCall, programs: dict[str, LoadedProgram | SeparateProce
             os.chdir(directory)
             replace_environment(environment)
             tempfile.tempdir = temporary_parent
+            keep_for_cleanup()
         _ = stdout.seek(0)
         _ = stderr.seek(0)
         output, errors = stdout.read(), stderr.read()
@@ -289,6 +290,32 @@ def run_call(call: HelperCall, programs: dict[str, LoadedProgram | SeparateProce
         except OSError:
             pass
     return status, output, errors
+
+
+def signal_marker() -> Path | None:
+    """Name the file, next to the helper lock, where the helper records a group signal."""
+    return Path(sys.argv[1] + ".signal") if len(sys.argv) == 2 else None
+
+
+def keep_for_cleanup() -> None:
+    """Keep serving a placement request; verify.sh stops it after it stops the request.
+
+    The helper shares the verify.sh process group, so it also gets each group signal. Bash can drop a
+    trapped signal, so the helper writes the signal number to the marker and verify.sh sends it again.
+    """
+    marker = signal_marker()
+
+    def record_group_signal(number: int, _frame: FrameType | None) -> None:
+        if marker is None:
+            return
+        try:
+            _ = marker.write_text(f"{number}\n")
+        except OSError:
+            pass
+
+    # A handler, not SIG_IGN: a child process starts with the default action.
+    for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        _ = signal.signal(number, record_group_signal)
 
 
 def stop_when_parent_exits(parent: int) -> None:
@@ -308,6 +335,7 @@ def main() -> int:
             _ = target.write("verify_helper.py\t0\t0\n")
     parent = os.getppid()
     stop_when_parent_exits(parent)
+    keep_for_cleanup()
     programs: dict[str, LoadedProgram | SeparateProcess] = {}
     sources = LoadedSources()
     with os.fdopen(os.dup(0), "rb", buffering=0) as source, os.fdopen(os.dup(1), "wb") as reply:
@@ -328,8 +356,9 @@ def main() -> int:
             sources.record(started)
             _ = reply.write(b"".join(os.fsencode(value) + b"\0" for value in result))
             reply.flush()
-    if len(sys.argv) == 2:
+    if marker := signal_marker():
         Path(sys.argv[1]).unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
     return 0
 
 

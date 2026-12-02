@@ -102,10 +102,9 @@ message text as one JSON line in STATE/log.jsonl:
   KEPT: why      saved during silence or for a producer batch     exit 0
   REFUSED: why   rejected before delivery; not kept              exit 2
   HELD: not sent, failed review; revise and resend, no fallback     exit 4
-        also a free-text push that reports an auto-mode refusal or paid credit use, or asks
-        the user to type a go: the detail gives the auto_mode.refused, quota.paid_credits
-        (quota.paid_credits_queued when a workers move is queued) or session.needs_go call
-        to send instead
+        The detail gives the template for an auto-mode refusal or paid credit use.
+        For a Go request, open the ask with the_list.py ask.
+        Then send session.needs_go with the List item number.
 `retire --to user` forgets the key's last send to the user and removes queued and kept copies without a Question reference.
 It prints the counts, then the result of cancelling emergency repeats for KEY.
   cancelled: the emergency push for KEY stopped                 exit 0
@@ -144,6 +143,7 @@ from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, NoReturn, NotRequired, TextIO, TypedDict, cast, get_args, overload
 
+from scripts.alerts import switch
 from scripts.herdr.place import HerdrPlace
 from scripts.agents import remote as machine_routes
 from scripts.herdr import herdr_types, message_proof as _message_proof
@@ -154,6 +154,7 @@ from scripts.lib import agent_program, conf, file_lock, operation_deadline, proc
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_bytes_atomic
 from scripts.lib.atomic_file import write_text_atomic as write_atomic
 from scripts.notify import decision_priority
+from scripts.notify.push_catalog import NEEDS_GO_ASK, NEEDS_GO_TEXT
 from scripts.message import review_hold, send_budget
 from scripts.message.review_hold import (
     MESSAGE_LINE_BREAK, quote_sender_lines as quote_sender_lines, sent_line as sent_line,
@@ -218,14 +219,15 @@ PAID_CREDITS_HELD = ("not sent: this push reports paid credit use. Send it with 
 # The session that holds the Mac block still pushes.
 # A sent push also stops when the user turns the Mac off: see mac_locked_check.
 MAC_LOCKED_TEXT = "mac.locked"
-NEEDS_GO_TEXT = "session.needs_go"
 NEEDS_GO_CALL = ('~/.claude/scripts/lib/py ~/.claude/scripts/message/send.py --to user --text-id session.needs_go'
-                 + ' --value session=<session> --value machine=<machine> --value "go=<the Go: line to type>"'
-                 + ' --value "why=<why the session waits>" --value "does=<what the go does>"')
-# "type: Go: ...", "until you type", "waits for your go": a free-text push that asks for a go.
-NEEDS_GO_REPORT = re.compile(r"\btype:?\s+[\"'`\u201c]?Go:|\buntil you (allow|type)\b|\bwaits? for your go\b", re.IGNORECASE)
-NEEDS_GO_HELD = ("not sent: this push asks the user to type a go. Send it with the session.needs_go template: "
-                 + NEEDS_GO_CALL)
+                 + ' --value "session=<session>" --value "item=<item number>"')
+NEEDS_GO_REPORT = re.compile(r"\btype:?\s+[\"'`\u201c]?Go:|\buntil you (allow|type)\b|\bwaits? for your go\b"
+                             + r"|\b(?:press|tap|click)\s+(?:the\s+)?go(?:\s+button)?\s+on\s+(?:(?:the|a)\s+)?list\b",
+                             re.IGNORECASE)
+NEEDS_GO_STEPS = ("Open the ask first with " + NEEDS_GO_ASK.format(item="<item number>")
+                  + ". Then send the template with the item number. " + NEEDS_GO_CALL
+                  + '. If the item has several Go boxes, add --value "ask=<ask id>".')
+NEEDS_GO_HELD = "not sent: this push asks for a Go. " + NEEDS_GO_STEPS
 # Registered pushes a session or script sends with --text-id; `send.py --help` lists them.
 SESSION_TEMPLATES = {
     "decision.choices": "a decision with structured choices and a recommendation; see review.py show decision.choices.",
@@ -237,7 +239,7 @@ SESSION_TEMPLATES = {
                         + PAID_CREDITS_CALL),
     PAID_CREDITS_QUEUED_TEXT: ("an account now spends paid credits and the user queued a workers move; workers wait for"
                                + " the move, never go to Claude. " + PAID_CREDITS_QUEUED_CALL),
-    NEEDS_GO_TEXT: "a session is stopped until the user types a go in its pane. " + NEEDS_GO_CALL,
+    NEEDS_GO_TEXT: "a session waits for a Go on a List item. " + NEEDS_GO_STEPS,
     "nate.adhoc": "an update the user asked for with /nate adhoc; see /nate.",
 }
 AUTO_MODE_REPORT = re.compile(r"\bauto[\s-]mode\b", re.IGNORECASE)
@@ -1924,6 +1926,15 @@ def is_once_accepted_skip(detail: str) -> bool:
     return detail in (ONCE_ACCEPTED, "the earlier copy has confirmed delivery")
 
 
+def key_window_skip_reason(key: str, address: str, last: str, minutes: float) -> str:
+    """A keyed repeat window skips a send only after a sent or kept copy of that key."""
+    return f"key {key!r} last sent to {address} at {last}, inside its {minutes:g}-minute window"
+
+
+def is_key_window_skip(detail: str, key: str) -> bool:
+    return detail.startswith(f"key {key!r} last sent to ")
+
+
 def record_once_locked(keys: Iterable[str]) -> None:
     keys = tuple(keys)
     if not keys:
@@ -2073,7 +2084,7 @@ def recorded_delivery(message: Message, repeat: timedelta | None, at: datetime, 
                                                          push=push))
                     minutes = repeat.total_seconds() / 60
                     return RepeatAccepted(
-                        f"key {message.key!r} last sent to {USER if push else address} at {last}, inside its {minutes:g}-minute window")
+                        key_window_skip_reason(message.key, USER if push else address, last, minutes))
     return ClaimGranted()
 
 
@@ -2639,7 +2650,7 @@ def claim(message: Message, recipient: StableRecipient, repeat: timedelta | None
             if live:
                 return RepeatAccepted(still_live(message.key, message.sender, datetime.fromisoformat(last), repeat, push=push))
             minutes = repeat.total_seconds() / 60
-            return RepeatAccepted(f"key {message.key!r} last sent to {recipient.value} at {last}, inside its {minutes:g}-minute window")
+            return RepeatAccepted(key_window_skip_reason(message.key, recipient.value, last, minutes))
         attempt = (codex_pane_attempt if codex_pane_attempt is not None
                    else PendingDelivery(started=at.isoformat(), limit_seconds=delivery_limit))
         if isinstance(message.claude_attempt, ClaudeDeliveryAttempt):
@@ -3920,7 +3931,7 @@ def matching_recipients(
     addressed = to.startswith(("session:", "worker:", "codex:"))
     if observed.problems and not addressed:
         return LocalRosterIncomplete(observed.diagnostics)
-    peer = roster.peer_roster(os.environ)
+    peer = roster.peer_roster(os.environ, roster.peer_authority(membership))
     problems = [*observed.diagnostics, *peer.diagnostics]
     member = NoStaffRecipient() if native else _staff_recipient_match(to, membership, observed=[*observed.entries, *peer.entries])
     if isinstance(member, RecipientLookupFailed):
@@ -4340,7 +4351,7 @@ def _relay_settings(directory: Path, message: Message, payload: str, approved: P
     expected = directory / "expected.json"
     write_atomic(expected, json.dumps({"to": message.to, "message": payload,
                                        "summary": quote_sender_lines(message.summary)}))
-    guard = shlex.join([sys.executable, "-I", "-c", RELAY_TOOL_GUARD, str(expected), str(approved)])
+    guard = shlex.join([sys.executable, "-I", "-S", "-c", RELAY_TOOL_GUARD, str(expected), str(approved)])
     return json.dumps({
         "env": {"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1"},
         "hooks": {"PreToolUse": [{"matcher": "SendMessage",
@@ -4820,7 +4831,7 @@ with TemporaryDirectory(prefix="claude-send-", dir="/tmp") as directory:
     print(directory, flush=True)
     sys.stdin.buffer.read()
 """
-    with subprocess.Popen([sys.executable, "-I", "-c", program], stdin=subprocess.PIPE,
+    with subprocess.Popen([sys.executable, "-I", "-S", "-c", program], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True, start_new_session=True) as cleanup:
         assert cleanup.stdout is not None
         directory = cast(TextIO, cleanup.stdout).readline().strip()
@@ -5650,15 +5661,16 @@ def paid_credits_values(text_id: str, values: dict[str, str], session: str, name
 
 
 def needs_go_values(values: dict[str, str], sender: str) -> dict[str, str]:
-    """The session.needs_go values with the sender filled: this session's own name. The template ends
-    why and does with its own period."""
+    """Use the session's own name as the sender."""
+    from scripts.notify.pushover import validate_needs_go_values
+
     if not sender:
         raise ValueError(NEEDS_GO_TEXT + " is sent by a Claude session: its sender is that session's name,"
                          + " and this run has no session record")
     if "sender" in values:
         raise ValueError(NEEDS_GO_TEXT + " takes no --value sender: it is this session's own name")
-    ends = {key: values[key].strip().rstrip(".") for key in ("why", "does") if key in values}
-    return values | ends | {"sender": sender}
+    validate_needs_go_values(values)
+    return values | {"sender": sender}
 
 
 def reports_auto_mode_refusal(text: str) -> bool:
@@ -5709,6 +5721,8 @@ def parse(argv: list[str]) -> Options:
                                      ),
                                      formatter_class=argparse.RawDescriptionHelpFormatter,
                                      epilog="Also: send.py ack KEY | reopen KEY | pending [NAME]\n\n"
+                                     + "HELD Go request: Open the ask with the_list.py ask.\n"
+                                     + "Then send session.needs_go with the List item number.\n\n"
                                      + "Registered pushes a session or script sends with --text-id:\n"
                                      + "\n".join(f"  {text_id}: {use}" for text_id, use in SESSION_TEMPLATES.items()))
     _ = parser.add_argument(
@@ -5814,7 +5828,10 @@ def parse(argv: list[str]) -> Options:
             elif text_id in (PAID_CREDITS_TEXT, PAID_CREDITS_QUEUED_TEXT):
                 values = paid_credits_values(text_id, values, own_session_name(), optional_str(attr(args, "sender")))
                 raw_values = [f"{key}={item}" for key, item in values.items()]
-            rendered = push_texts.render(text_id, **values)
+            # The List host adds the Go text. Render the title and session here for send accounting.
+            preview = ({key: values[key] for key in ("sender", "session", "item")} | {"what": ""}
+                       if text_id == NEEDS_GO_TEXT else values)
+            rendered = push_texts.render(text_id, **preview)
             # A value must not give a second action: the Action line is the one thing the user does.
             conflicts = action_conflicts(rendered.action, rendered.body)
             if conflicts:
@@ -6073,7 +6090,23 @@ def delivered_text(message: Message, entry_id: str) -> str:
                         "\n\n" + message.text, message.stamp, review_batch=message.review_batch)
 
 
+# The GitHub keys cold and Refused or needs go rows on the Alerts page (scripts/alerts/registry.py).
+KEYS_COLD_ALERT = 34
+REFUSED_ALERT = 41
+SWITCHED_TEXTS = {"github.keys_cold": KEYS_COLD_ALERT, AUTO_MODE_TEXT: REFUSED_ALERT, NEEDS_GO_TEXT: REFUSED_ALERT}
+
+
+def switched_off(options: Options) -> Result | None:
+    """The skip of a user push whose alert the Alerts page switched off, else None."""
+    number = SWITCHED_TEXTS.get(options.text_id) if options.to == USER else None
+    if number is None or switch.allowed(number):
+        return None
+    return Result("skipped", f"the Alerts page switched alert {number} off")
+
+
 def send(options: Options) -> Result:
+    if (off := switched_off(options)) is not None:
+        return off
     try:
         review_hold.sweep_legacy_reviews(staff.local_snapshot)
     except (OSError, ValueError, staff.StaffRefused) as error:
@@ -7349,7 +7382,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     elif not remote_producer and not isinstance(route, CodexPaneRecipient):
         # An undelivered emergency releases its claim for a later attempt.
         # Other queued or kept messages retain their claims until delivery.
-        if (key is not None and not refused and not unproved_claude and held is None
+        # A copy the repeat guard holds keeps its claim, so the key window skips the next copies.
+        guard_held = isinstance(result, RepeatGuardHeld) and not emergency
+        if (key is not None and not refused and not unproved_claude and held is None and not guard_held
                 and isinstance(claim_result, ClaimGranted)
                 and not isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed))
                 and ((emergency and result.outcome != "sent")
@@ -7360,7 +7395,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                 forget_sent(push_identity, started)
         elif (key is not None and not refused and held is None and isinstance(claim_result, ClaimGranted)
               and not isinstance(result, RecordedDeliveryAcceptance)
-              and result.outcome in {"sent", "queued", "kept", "replaced", "skipped"}):
+              and (guard_held or result.outcome in {"sent", "queued", "kept", "replaced", "skipped"})):
             accept_sent(key, attempt_recipient.value, started, delivered=result.outcome == "sent", push=push_identity)
     if message.to == USER and (result.outcome == "failed" or (result.outcome == "held" and isinstance(result.failure, FailedPush))):
         result = user_failure(message, options.action, result, options.need, options.text_id)

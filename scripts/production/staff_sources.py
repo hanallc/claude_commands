@@ -26,7 +26,7 @@ from scripts.production.production_doc import ProductionDocument  # noqa: E402
 from scripts.production import staff, unit_config, session_staff  # noqa: E402
 from scripts.herdr import pane_launch  # noqa: E402
 from scripts.herdr.place import HerdrPlace  # noqa: E402
-from scripts.lib import unit_runs  # noqa: E402
+from scripts.lib import agent_program, unit_runs  # noqa: E402
 from scripts.message import morty_identity, sessions  # noqa: E402
 from scripts.agents import remote  # noqa: E402
 
@@ -122,24 +122,6 @@ def _problem(path: Path | str, error: object, *, pid: int = 0) -> None:
     message = f"staff sources: {path}: {error}".replace("\n", " ").replace("\r", " ")
     if not session_staff.collect_anomaly(f"pid {pid} (codex): {message}" if pid else message, pid=pid):
         print(message, file=sys.stderr)
-
-
-def codex_thread_host(arguments: list[str]) -> bool:
-    """An app-server hosts threads; its inherited staff mark is not a session."""
-    index = 2 if arguments and Path(arguments[0]).name in ("node", "nodejs") else 1
-    while index < len(arguments):
-        option = arguments[index]
-        if option in ("-c", "--config", "--enable", "--disable", "--remote",
-                      "--remote-auth-token-env", "--local-provider", "-m", "--model",
-                      "-p", "--profile", "-s", "--sandbox", "-a", "--ask-for-approval",
-                      "-C", "--cd", "--add-dir", "-i", "--image"):
-            index += 2
-        elif option.startswith("-") and option != "--":
-            index += 1
-        else:
-            return option == "app-server"
-    return False
-
 
 
 def pane_holds_staff_member(record: staff.StaffSnapshot, sources: _MemberSources, pane: str) -> bool:
@@ -321,7 +303,7 @@ class _WorkerSources:
                     self.codex_scan_incomplete = True
                     _problem(f"Codex process scan: pid {process.pid}", error, pid=process.pid)
                     continue
-                if not herdr.is_codex_process(arguments) or codex_thread_host(arguments):
+                if not herdr.is_codex_process(arguments) or agent_program.codex_thread_host(arguments):
                     continue
                 try:
                     environment = herdr.process_environment(process.pid)

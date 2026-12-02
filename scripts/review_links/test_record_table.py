@@ -72,7 +72,7 @@ window.fetch=(path,options={})=>{
    for(const animation of animations) animation.finish();
    await Promise.allSettled(animations.map(animation=>animation.finished));
    row=open(row);
-   const form=action==='works' ? await readyReviewCard(row) : recordDetails(row).querySelector('form');
+   const form=action==='works' ? await readyReviewCard(row) : recordDetails(row).querySelector('[data-feedback-form]');
    const settled=new Promise(resolve=>{
     const observe=new MutationObserver(()=>{
      if(!form.dataset.sending){observe.disconnect();resolve();}

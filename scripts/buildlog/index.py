@@ -25,16 +25,15 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path, PurePath
-from typing import BinaryIO, TypeGuard, TypedDict, cast
+from typing import TYPE_CHECKING, BinaryIO, TypeGuard, TypedDict, cast
 from urllib.parse import quote
 
 from scripts.buildlog import store, parse
 
 from scripts.lib import conf
-from scripts.test_times.gate_record import (
-    TYPE_CHECK_JOB, RecordedConfigReads, RecordedContentReads, RecordedFolderScans,
-    folder_scan_strings, module_read_record,
-)
+
+if TYPE_CHECKING:
+    from scripts.test_times.gate_record import ReadSetField
 
 SCHEMA_VERSION = 45
 
@@ -861,6 +860,27 @@ def read_set_id(connection: sqlite3.Connection, value: str | None) -> int | None
     return row[0]
 
 
+def module_read_set_id(connection: sqlite3.Connection, module: Mapping[str, object], host_folder: Path,
+                       field: ReadSetField, listed: str | None) -> int | None:
+    """Return the read set id of a module from its list, else from the set its digest names.
+
+    A digest the index already keeps needs no file read. A missing or damaged set file is no record,
+    so the module runs on each change.
+    """
+    from scripts.test_times.gate_record import READ_SET_DIGEST, kept_read_set_text
+
+    if field in module:
+        return read_set_id(connection, listed)
+    digest = module.get(field + "_set")
+    if not isinstance(digest, str) or not READ_SET_DIGEST.fullmatch(digest):
+        return None
+    known = cast(tuple[int] | None, connection.execute(
+        "SELECT id FROM gate_read_sets WHERE digest = ?", (bytes.fromhex(digest),)).fetchone())
+    if known is not None:
+        return known[0]
+    return read_set_id(connection, kept_read_set_text(host_folder, field, digest))
+
+
 def pick(record: dict[str, object], columns: list[Column]) -> dict[str, object]:
     row: dict[str, object] = {}
     for name, _, _ in columns:
@@ -1063,6 +1083,9 @@ def nextest_gpu_class(connection: sqlite3.Connection, step_id: str,
 
 def add_gate_run(connection: sqlite3.Connection, record: dict[str, object], src: str) -> None:
     """Replace a gate run and all its suite, module, and test rows."""
+    from scripts.test_times.gate_record import (TYPE_CHECK_JOB, RecordedConfigReads, RecordedContentReads,
+        RecordedFolderScans, folder_scan_strings, module_read_record)
+
     run_id = record.get("id")
     for table in GATE_TABLES[1:]:
         _ = connection.execute(f"DELETE FROM {table} WHERE run_id = ?", (run_id,))
@@ -1089,6 +1112,8 @@ def add_gate_run(connection: sqlite3.Connection, record: dict[str, object], src:
     }
     for suite_row in entries(record, "suites"):
         insert(connection, "gate_suites", pick({**suite_row, **parent}, GATE_SUITE_COLUMNS))
+    # A newer row names each read set by its digest; the set file is in the host folder.
+    host_folder = store.root() / PurePath(src).parent
     for module in module_rows:
         reads = module_read_record(module.get("config_reads"), module.get("folder_scans"), module.get("content_reads"))
         config_reads = json.dumps(sorted(reads.config_reads.stems)) if isinstance(reads.config_reads, RecordedConfigReads) else None
@@ -1098,8 +1123,10 @@ def add_gate_run(connection: sqlite3.Connection, record: dict[str, object], src:
                                                 "module_started_at": module.get("started_at"),
                                                 "module_ended_at": module.get("ended_at"),
                                                 "config_reads": config_reads,
-                                                "folder_scans_set": read_set_id(connection, folder_scans),
-                                                "content_reads_set": read_set_id(connection, content_reads)},
+                                                "folder_scans_set": module_read_set_id(
+                                                    connection, module, host_folder, "folder_scans", folder_scans),
+                                                "content_reads_set": module_read_set_id(
+                                                    connection, module, host_folder, "content_reads", content_reads)},
                                                 GATE_MODULE_COLUMNS))
         owner: GateTestOwner = {
             **parent,

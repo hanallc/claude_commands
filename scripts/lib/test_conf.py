@@ -622,6 +622,14 @@ conf_reads.record('disabled')
             self.assertGreater(parse_settings.call_count, cold_parse_count)
             self.assertEqual(read_text.call_count, 2)
 
+    def test_shift_marks_scan_each_text_one_time(self) -> None:
+        contents = (f"{conf_reads.SHIFT_MARK}42 43\n# whole: 0..\ncount=43 # comment\n"
+                    + f"{conf_reads.SHIFT_MARK}4 9\n# range: 0..\nlimit=5\nplain=1\n")
+        first = conf_reads.shifted_values(contents)
+        self.assertEqual(first, (conf_reads.ShiftedValue("count", "42", "43", 2),))
+        self.assertIs(conf_reads.shifted_values(contents), first)
+        self.assertEqual(conf_reads.shifted_values("# whole: 0..\ncount=43\n"), ())
+
     def test_missing_override_key_refuses_repository_values(self) -> None:
         source = self.directory / "accounts.conf"
         contents = "# whole: 1..\nusage_stale_minutes=23\n"

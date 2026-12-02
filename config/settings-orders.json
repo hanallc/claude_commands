@@ -1,24 +1,36 @@
 {
   "accounts": {
     "claude_credit_accounts": 45,
-    "codex_credit_accounts": 38,
+    "codex_credit_accounts": 63,
     "login_sitting_interval_days": 25
+  },
+  "agent_notes": {
+    "job.timeout_seconds": 61,
+    "parts.quota.timeout_seconds": 60,
+    "parts.vault_save.interval_seconds": 54
   },
   "aws_target": {
     "accounting_zone": 8,
-    "daily_limit_usd": 39
+    "daily_limit_usd": 70,
+    "limit_reserve_usd": 56
   },
   "build_admission": {
-    "head_stall_alert_minutes": 9
+    "cloud_gate_slots": 49,
+    "head_stall_alert_minutes": 9,
+    "max_runs.natedev.claude_commands": 52,
+    "max_runs.natedev.hana": 51
+  },
+  "build_folders": {
+    "roots.gate.mac-linux": 67
   },
   "build_targets": {
     "enabled.mac-linux": 22,
     "notices.mac": 32
   },
   "cloud_gate": {
-    "enabled": 35,
+    "enabled": 53,
     "hana_gpu_route_enabled": 3,
-    "instance_types": 36,
+    "instance_types": 62,
     "max_gate_minutes": 37
   },
   "console": {
@@ -38,7 +50,7 @@
   },
   "mac_test": {
     "free_floor_gib": 27,
-    "offload": 21,
+    "offload": 65,
     "probe_timeout_s": 26
   },
   "send": {
@@ -49,6 +61,9 @@
     "account.claude6": 24,
     "account.claude7": 46,
     "role.worker": 12
+  },
+  "style_reader": {
+    "membership": 68
   },
   "user_zone": {
     "zone": 31

@@ -15,6 +15,11 @@ def cost_limit(value: str, live: str) -> str:
                                    live_note="off" if Decimal(live) == 1 else "")
 
 
+def unlock_days(value: str, live: str) -> str:
+    return setting_controls.slider("unlock", "GitHub unlock", minimum=Decimal(1), maximum=Decimal(90),
+                                   step=Decimal(1), value=Decimal(value), live=Decimal(live), decimals=0, unit="days")
+
+
 def budget() -> str:
     return setting_controls.amount_box("budget", "I am willing to pay up to", "more a month to go faster.",
                                        minimum=Decimal("0"), step=Decimal("0.01"), value=Decimal("31.36"))
@@ -125,6 +130,45 @@ GO_PROBE = r"""<script>
   slider.setValue(2.25);
   send.click();
   check(summary.textContent.startsWith('Change from 2.00 to 2.25.'),'The next confirmation uses the current live value.');
+  const unlock=document.getElementById('unlock'),days=pageSettingControls.connectSlider(unlock);
+  days.setValue(45);
+  days.setLive(60);
+  check(unlock.querySelector('output').value==='45 days' && days.input.getAttribute('aria-valuetext')==='45 days'
+   && unlock.querySelector('.setting-slider-now').textContent==='Now 60 days' && days.format(7)==='7 days',
+   'A slider with a unit shows it after each value.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+
+
+DAYS_PROBE = r"""<script>
+(async()=>{
+ const failures=[];
+ const check=(condition,message)=>{if(!condition) failures.push(message);};
+ const realFetch=window.fetch;
+ try{
+  const root=document.getElementById('days-go'),days=document.getElementById('days');
+  const slider=pageSettingControls.connectSlider(days);
+  const send=root.querySelector('[data-setting-go]'),confirm=root.querySelector('[data-setting-save]');
+  const summary=root.querySelector('[data-setting-summary]');
+  let posted;
+  window.fetch=(path,options)=>{
+   if(!options?.method) return Promise.resolve({ok:true,json:async()=>({token:'fixture-token'})});
+   posted=new URLSearchParams(options.body);
+   return Promise.resolve({ok:true,json:async()=>({state:'saved',live_value:posted.get('value')})});
+  };
+  pageSettingControls.connectGo(root,slider,null,()=>({
+   summary:'Change from '+slider.format(slider.live)+' to '+slider.format(slider.value)+' days.'
+  }));
+  slider.setValue(30);
+  send.click();
+  check(summary.textContent==='Change from 7 to 30 days.','Go without an Amount box shows the given summary.');
+  const saved=new Promise(resolve=>root.addEventListener('setting-saved',resolve,{once:true}));
+  confirm.click();
+  await saved;
+  check(posted.get('value')==='30' && slider.live===30,'Confirm saves the days and moves the live mark.');
+  check(!send.disabled && !slider.input.disabled,'Success restores the controls.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
@@ -142,6 +186,14 @@ class SettingControlsTests(unittest.TestCase):
                 self.assertIn(f'data-slider-value>{choice}</output>', markup)
                 self.assertIn(f'Now {live}' + (', off' if live == "1.00" else '') + '</span>', markup)
 
+    def test_slider_shows_its_unit_after_each_value(self) -> None:
+        markup = unlock_days("30", "7")
+        self.assertIn('data-unit="days"', markup)
+        self.assertIn('min="1" max="90" step="1" value="30" aria-valuetext="30 days"', markup)
+        self.assertIn('data-slider-value>30 days</output>', markup)
+        self.assertIn('>Now 7 days</span>', markup)
+        self.assertIn('data-unit=""', cost_limit("2.00", "2.00"))
+
     def test_amount_box_and_go_render_the_supplied_words(self) -> None:
         self.assertIn('for="budget"', budget())
         self.assertIn('I am willing to pay up to</span>', budget())
@@ -155,8 +207,20 @@ class SettingControlsTests(unittest.TestCase):
     def test_go_confirms_cancels_saves_and_reports_a_refusal(self) -> None:
         markup = page_frame.template(
             '<!doctype html><html lang="en"><head><meta charset="utf-8"><style>' + console_theme.TOKENS
-            + '</style>__PAGE_SETTING_CONTROLS__</head><body>' + cost_limit("1.50", "1.00") + budget() + go() + GO_PROBE + '</body></html>',
+            + '</style>__PAGE_SETTING_CONTROLS__</head><body>' + cost_limit("1.50", "1.00") + budget() + go()
+            + unlock_days("30", "30") + GO_PROBE + '</body></html>',
             "AWS Machines", "aws_machines")
         self.assertEqual(markup.count(setting_controls.SCRIPT), 1)
         self.assertEqual(markup.count(setting_controls.STYLE), 1)
+        self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the shared controls.")
+    def test_go_without_an_amount_box_uses_the_given_summary(self) -> None:
+        days = setting_controls.slider("days", "Days", minimum=Decimal(1), maximum=Decimal(90), step=Decimal(1),
+                                       value=Decimal(7), live=Decimal(7), decimals=0)
+        go_days = setting_controls.go_button("days-go", "Go", page="settings", key="github_unlock_days")
+        markup = page_frame.template(
+            '<!doctype html><html lang="en"><head><meta charset="utf-8"><style>' + console_theme.TOKENS
+            + '</style>__PAGE_SETTING_CONTROLS__</head><body>' + days + go_days + DAYS_PROBE + '</body></html>',
+            "AWS Machines", "aws_machines")
         self.assertEqual(firefox_probe_results(markup.encode()), [[]])

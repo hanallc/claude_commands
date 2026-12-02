@@ -1209,25 +1209,32 @@ def _numbered_borrowers(cache: dict[Path, git_files.AlternateEvidence], deadline
     graphs: dict[Path, tuple[set[Path], set[Path], str]] = {}
     for record in build_folders.numbered_copy_records():
         if isinstance(record, build_folders.UnreadableNumberedCopySource):
-            reason = f"{record.path}: cannot check numbered copy source: {record.reason}"
-            yield _Borrower(record.path, frozenset(), frozenset(), reason, numbered=True)
-            continue
-        copy = record.copy if isinstance(record, build_folders.NumberedCopyRemovalPending) else record
-        stores = {copy.source, copy.git_directory, copy.common_directory}
-        objects = copy.common_directory / "objects"
+            # Another removal can delete the folder during this scan; its lease still names its Git folders.
+            absent = build_folders.absent_copy_stores(record.path)
+            if absent is None:
+                reason = f"{record.path}: cannot check numbered copy source: {record.reason}"
+                yield _Borrower(record.path, frozenset(), frozenset(), reason, numbered=True)
+                continue
+            path, source, common = absent.path, absent.source, absent.common_directory
+            stores = {source, common} if absent.git_directory is None else {source, common, absent.git_directory}
+        else:
+            copy = record.copy if isinstance(record, build_folders.NumberedCopyRemovalPending) else record
+            path, source, common = copy.path, copy.source, copy.common_directory
+            stores = {copy.source, copy.git_directory, copy.common_directory}
+        objects = common / "objects"
         graph = graphs.get(objects)
         if graph is None:
             graph = graphs[objects] = git_files.object_stores(objects, cache, deadline)
         alternates, files, unreadable = graph
         links: set[Path] = set()
         try:
-            _ = git_files.at(copy.source, on_link=links.add)
+            _ = git_files.at(source, on_link=links.add)
             if isinstance(record, build_folders.NumberedCopySource):
-                _ = git_files.at(copy.path, on_link=links.add)
+                _ = git_files.at(path, on_link=links.add)
         except (OSError, ValueError, RuntimeError) as error:
             unreadable = unreadable or str(error)
-        reason = f"{copy.path}: cannot check numbered copy source: {unreadable}" if unreadable else ""
-        yield _Borrower(copy.path, frozenset(stores | alternates), frozenset(files), reason,
+        reason = f"{path}: cannot check numbered copy source: {unreadable}" if unreadable else ""
+        yield _Borrower(path, frozenset(stores | alternates), frozenset(files), reason,
                         git_links=frozenset(links), numbered=True)
 
 

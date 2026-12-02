@@ -41,10 +41,8 @@ from scripts.build_queue import admission_records as records
 from scripts.build_queue import named_machines
 from scripts.build_queue import admission_service as service
 from scripts.build_queue import placement, queue_snapshot
-from scripts.mac_test import claim_state, mac_test
-from scripts.build_hold import build_hold
+from scripts.mac_test import claim_state
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
-from scripts.build_targets import build_targets
 from scripts.build_queue.queue_fixture import blocking_slot, fixture_reservation, write_process, write_scope
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, LauncherHangGuard
 from scripts.lib.socket_test_support import short_socket_directory
@@ -141,12 +139,13 @@ class ObservedAdmissionServer(service.AdmissionServer):
                  check_access: Callable[[str], None], before_admission: Callable[[], None],
                  host_probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] | None = None,
                  job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
-                 caller_role: Callable[[int], named_machines.CallerRole] | None = None) -> None:
+                 caller_role: Callable[[int], named_machines.CallerRole] | None = None,
+                 mac_queue_caller: Callable[[int], bool] | None = None) -> None:
         self.check_access: Callable[[str], None] = check_access
         self.before_admission: Callable[[], None] = before_admission
         self.wake_lock: threading.Lock = threading.Lock()
         super().__init__(state_dir, clock, readings, proc, fault=fault, socket_path=socket_path, host_probe=host_probe,
-                         job_start_reader=job_start_reader, caller_role=caller_role)
+                         job_start_reader=job_start_reader, caller_role=caller_role, mac_queue_caller=mac_queue_caller)
 
     @override
     def close(self) -> None:
@@ -512,6 +511,8 @@ class AdmissionFixture(ExitStack):
             # The test process has no Claude session chain; a test that checks List 845 sets its own role.
             self.caller_role: Callable[[int], named_machines.CallerRole] = (
                 lambda pid: named_machines.ShowrunnerCaller("fixture showrunner"))
+            # The test process runs no mac_queue_run.py; a test of the Mac queue route sets its own answer.
+            self.mac_queue_caller: Callable[[int], bool] = lambda pid: False
             self.server: ObservedAdmissionServer = self.new_server()
         except BaseException:
             self.close()
@@ -523,7 +524,8 @@ class AdmissionFixture(ExitStack):
                                          fault=self.fault, socket_path=self.socket_path, check_access=self.require_loop_turn,
                                          before_admission=self.advance_idle_spacing, host_probe=self.read_provider,
                                          job_start_reader=self.read_job_start,
-                                         caller_role=lambda pid: self.caller_role(pid))
+                                         caller_role=lambda pid: self.caller_role(pid),
+                                         mac_queue_caller=lambda pid: self.mac_queue_caller(pid))
         if start:
             server.start()
         return server
@@ -1180,6 +1182,8 @@ def private_provider_evidence(fixture: AdmissionFixture, key: placement.HostEvid
                               paths: claim_state.StatePaths,
                               eligibility: placement.HostEligibility = PRIVATE_HOST_ALLOWED) -> PrivateHostEvidence:
     """Read only the fixture's provider records and checked local process identities."""
+    from scripts.mac_test import mac_test
+
     adopted: list[placement.AdoptedProviderClaim] = []
     cleanup: list[placement.RetainedCleanupClaim] = []
     with claim_state.locked(paths.lock):
@@ -1189,6 +1193,9 @@ def private_provider_evidence(fixture: AdmissionFixture, key: placement.HostEvid
     diagnostic: placement.BusyProviderDiagnostic | placement.NoProviderDiagnostic = placement.NO_PROVIDER_DIAGNOSTIC
     scope = None
     if key.destination.provider == "local":
+        from scripts.build_hold import build_hold
+        from scripts.build_targets import build_targets
+
         directory = fixture.root / "build-hold"
         owner = key.local_hold_owner
         lineage = (build_targets.read_caller_lineage(fixture.proc.path, owner.pid, owner.start_time)

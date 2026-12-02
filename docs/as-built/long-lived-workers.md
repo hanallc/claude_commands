@@ -393,6 +393,7 @@ Titles use the current staff placement and assignment role.
 ### Staff identity and admission
 
 A worker has one fixed staff id, name, parent and worktree.
+`worker.py` takes the staff id in place of the name. It changes the id to the name before it takes the worker lock.
 Its `role` records its last dispatch. Its `home` records the absolute account folder.
 `KnownWorkerRole | WorkerRoleUnknown` and `SessionHome | HomeUnknown` represent these values.
 Missing keys mean unknown. Serialization omits missing values.
@@ -709,7 +710,7 @@ A failed end retains its transition record for retry.
 `unbind-run` removes the binding without ending the role.
 `list` reports roles and problems without a network request for a local read.
 An ended identity cannot reopen.
-`[roles] new_open=false` in `config/design_roles.conf` preserves existing roles and refuses new ones.
+`new_open=false` in the `roles` group of `config/design_roles.conf` preserves existing roles and refuses new ones.
 
 A design role uses `worker.py` operations.
 `worker.py list all --json` gives each retained worker row `name`, `id`, `current_session`, `state`, `role` and `activity`.
@@ -735,7 +736,7 @@ Older id formats have no creation bound.
 The reader skips invalid lines and keeps history events absent from the current pass slots.
 Stored account history resolves only the unit group and reads its history once.
 
-The authority host comes from `[ownership]` in `config/design_roles.conf`.
+The authority host comes from the `ownership` group in `config/design_roles.conf`.
 The configured authority host owns placement.
 Both roles remain on the design's recorded host.
 Host transfer is unsupported.
@@ -779,6 +780,8 @@ The command prints one line to stderr and exits 2.
 Read-only reviewers run single test functions directly. Send detached run work to a worker with write access.
 A unit director or showrunner gives `detached_runs.py start` its own folder with `--session-dir`.
 The run record saves the caller's staff ID. The supervisor starts in a separate process session.
+After the supervisor starts, the command prints the start line first and then cleans up old runs.
+An error when it finishes old run results or prunes finished runs prints one warning line, and the start still exits 0 (List 433).
 `send.py` uses the saved staff ID to deliver the result to the current session or queue it during a move.
 After the command ends, the supervisor starts `detached_runs.py deliver <record>` in a new Python process.
 This process imports the current delivery code and saves the delivery outcome in the run record.
@@ -786,6 +789,7 @@ The supervisor records the command exit before it starts delivery.
 After the first delivery attempt, it marks the run finished and keeps the latest delivery outcome.
 A failed push saves the send error as pending delivery.
 The finished run leaves the live-run limit and keeps its record and log.
+Pruning keeps a director's finished run for `finished_director_run_keep_seconds` (24 h) after its end, though a newer run started.
 The start lock serializes orphan scans.
 The reaper saves an ended orphan as finished before it makes one delivery attempt.
 The reaper alerts the director if a finished run still has a failed push and its supervisor is gone.
@@ -832,9 +836,12 @@ The record saves the command's process group as `command_group`.
 4. Check that the caller's stop route still applies.
 5. Save the stop reason and pane cancellation if both checks pass.
 6. Send TERM through pidfds to processes that still belong to the run slice.
-7. Give the processes the stop grace to exit.
+7. Give the processes the stop grace to exit. A slice with a registered AWS gate controller adds the longest controller stop limit. The stop prints the full wait.
 8. Write `1` to the slice's `cgroup.kill` if the slice is still populated.
 9. Confirm that `cgroup.events` reports `populated 0` or that the kernel removed the empty slice.
+10. Stop each registered gate controller. Wait for a submission that stops its own unit, up to the controller stop limit. A registry link that its holder removed after the listing counts as ended.
+
+The added wait lets a merge batch roll back and a gate step stop its AWS unit before KILL.
 
 An unreadable slice, a replacement directory, or a slice that stays populated after KILL produces an error.
 The record stays running until the supervisor or recovery can confirm that the slice is empty.

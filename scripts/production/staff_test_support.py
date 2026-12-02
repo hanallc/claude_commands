@@ -13,7 +13,6 @@ import shutil
 import signal
 import socket
 import subprocess
-from subprocess import Popen as start_staff_owner
 from subprocess import run as run_fixture_git
 import sys
 import tempfile
@@ -34,12 +33,8 @@ from typing import Literal, TextIO, TypedDict, cast, override
 from unittest import mock
 from uuid import NAMESPACE_URL, uuid5
 
-from scripts.lib.py_floor_test_support import interpreter_cache_environment
-from scripts.lib import process_group
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.git_test_support import fixture_git_environment
-from scripts.lib.socket_test_support import short_socket_directory
-from scripts.production import fake_ssh, staff
+from scripts.production import staff
 from scripts.herdr import pane_launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.agents import pane_record, remote
@@ -146,7 +141,7 @@ def _prepare_fixture_session(identity: str, backend: staff.ClaudeBackend | staff
 
 def fixture_session(identity: str, backend: staff.ClaudeBackend | staff.CodexBackend) -> None:
     """Create the private session file that supplies the worker family."""
-    path = _prepare_fixture_session(identity, backend)
+    path =_prepare_fixture_session(identity, backend)
     path.touch(exist_ok=True)
     if isinstance(backend, staff.CodexBackend):
         home = fixture_account_home(backend.codex_home)
@@ -283,16 +278,6 @@ def fixture_unit_saved_name(row: staff.StaffRow, name: str) -> staff.StaffRow:
     return replace(row, name=name)
 
 
-def _migrated_log(doc: staff.LiveDoc | staff.WrappedDoc) -> staff.ShowrunnerLog:
-    """Copy a legacy Log line as staff.py migrate-showrunner-logs does; otherwise use the fixture default."""
-    from scripts.production import session_staff
-
-    default = staff.ShowrunnerLog(DEFAULT_SHOWRUNNER_LOG)
-    if not doc.path.is_file():
-        return default
-    return session_staff.showrunner_log_binding(doc.path, staff.SHOWRUNNER_LOG_UNFILLED, default=default)
-
-
 def legacy_producer_fixture(identity: staff.StaffId, profile: str) -> staff.StaffRow:
     """Write a producer mark in the old fixture format."""
     path = staff.record_path()
@@ -327,7 +312,7 @@ def fixture_member(kind: staff.Kind, *, name: str,
     if (kind == "showrunner" and not isinstance(doc, staff.DocUnfilled)
             and isinstance(showrunner_log, staff.ShowrunnerLogUnfilled)
             and all(isinstance(row.showrunner_log, staff.ShowrunnerLogUnfilled) for row in existing)):
-        showrunner_log = _migrated_log(doc)
+        showrunner_log = staff.ShowrunnerLog(DEFAULT_SHOWRUNNER_LOG)
     if kind == "worker":
         if parent_id is None:
             raise staff.StaffRefused("a fixture worker requires a parent")
@@ -561,7 +546,7 @@ def recorded_unit(showrunner: str, unit: str, worktree: Path, doc: Path, *,
 
 def showrunner_launch(row: staff.StaffRow, session_id: str, environment: dict[str, str]) -> None:
     """Pin timer identities when several fixture timers share one production doc."""
-    launch = pane_record.launch(f"fixture:{session_id}", session_id, str(CHECKOUT), {}, ["claude", "-n", row.name])
+    launch =pane_record.launch(f"fixture:{session_id}", session_id, str(CHECKOUT), {}, ["claude", "-n", row.name])
     with mock.patch.object(pane_record, "RECORD_DIR", Path(environment["HERDR_PANE_RECORD_DIR"])):
         pane_record.write("agents", launch)
 
@@ -820,9 +805,8 @@ import sys
 from contextlib import suppress
 from pathlib import Path
 
-parent_pid = int(sys.argv[1])
-if os.getppid() != parent_pid:
-    raise SystemExit
+# The launch guardian is the parent. It ends this server when the test ends, and the server stops when it is gone.
+parent_pid = os.getppid()
 close_token = os.environ.pop('STAFF_TEST_OWNER_CLOSE_TOKEN')
 with open(Path(os.environ['STAFF_TEST_CHECKOUT']) / "scripts/lib/package_root.py") as package_root:
     exec(package_root.read(), {"__file__": package_root.name})
@@ -912,6 +896,8 @@ def owner_ssh_in_process(fake: Path, run: Callable[..., subprocess.CompletedProc
 
     The answer is the one that the fake ssh program gives. The warm owner still runs the staff command in its own child.
     """
+    from scripts.production import fake_ssh
+
     def route(args: object, *positional: object, **options: object) -> subprocess.CompletedProcess[str]:
         stdin = options.get("stdin")
         text = options.get("input")
@@ -942,20 +928,23 @@ class SharedStaffOwner:
 
     @cached_property
     def port(self) -> str:
+        from scripts.lib.process_supervisor import launch as start_staff_owner
+
         close_token = secrets.token_hex()
         script = self.root / "fake-staff-owner.py"
         write_text_atomic(script, STAFF_OWNER_SERVER)
         errors = self.lifetime.enter_context((self.root / "fake-staff-owner.log").open("w"))
         process = self.lifetime.enter_context(start_staff_owner(
-            [sys.executable, str(script), str(os.getpid())], cwd=self.root,
+            [sys.executable, str(script)], cwd=self.root,
             env={**os.environ, "TMPDIR": str(self.root), "STAFF_TEST_OWNER_CLOSE_TOKEN": close_token},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors, text=True,
-            start_new_session=True,
         ))
         self.pid = process.pid
         port = ""
 
         def stop() -> None:
+            from scripts.lib import process_group
+
             deadline = time.monotonic() + TEST_HANG_GUARD_SECS
             try:
                 if port:
@@ -1002,6 +991,9 @@ class StaffTestCase(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        from scripts.lib.git_test_support import fixture_git_environment
+        from scripts.lib.py_floor_test_support import interpreter_cache_environment
+
         _ = self.enterContext(redirect_stdout(io.StringIO()))
         _ = self.enterContext(redirect_stderr(io.StringIO()))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -1297,6 +1289,8 @@ class StaffTestCase(unittest.TestCase):
 
     @contextmanager
     def lock_notice(self, lock: Path) -> Generator[socket.socket]:
+        from scripts.lib.socket_test_support import short_socket_directory
+
         with short_socket_directory() as directory, socket.socket(socket.AF_UNIX) as listener:
             path = Path(directory) / "operation-notice.sock"
             listener.bind(str(path))
@@ -1330,9 +1324,9 @@ class StaffTestCase(unittest.TestCase):
         commands: list[list[str]] = []
         for line in self.ssh_log.read_text().splitlines():
             arguments = cast(list[str], json.loads(line))
-            self.assertEqual(arguments[:4], fake_ssh.STAFF_SSH_OPTIONS)
-            self.assertEqual(arguments[4], "natedev")
-            command = shlex.split(arguments[5]) if len(arguments) == 6 else arguments[5:]
+            self.assertEqual(arguments[:2], ["-o", "BatchMode=yes"])
+            self.assertEqual(arguments[2], "natedev")
+            command = shlex.split(arguments[3]) if len(arguments) == 4 else arguments[3:]
             self.assertEqual(command[:2], ["~/.claude/scripts/lib/py", "~/.claude/scripts/production/staff.py"])
             self.assertIn("--json", command[2:])
             commands.append(command[2:])

@@ -18,6 +18,7 @@ from typing import TextIO, cast
 import unittest
 from unittest import mock
 
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.build_queue import admission_client, admission_protocol as wire
 from scripts.build_queue import queue_place
 from scripts.build_targets import target_config
@@ -117,6 +118,36 @@ sys.stdin.readline()
 raise SystemExit(int(sys.argv[-1]))
 """
 
+FAKE_CARGO_WITH_CLEANUP_CHILDREN = """#!/usr/bin/env python3
+import json
+import os
+import signal
+import sys
+import threading
+
+ready_read, ready_write = os.pipe()
+lingering = os.fork()
+if lingering == 0:
+    stopping = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stopping.set())
+    os.close(ready_read)
+    os.close(ready_write)
+    if stopping.wait(20):
+        print('cleanup started', flush=True)
+        sys.stdin.readline()
+    os._exit(0)
+os.close(ready_write)
+os.read(ready_read, 1)
+os.close(ready_read)
+ending = os.fork()
+if ending == 0:
+    signal.pause()
+    os._exit(0)
+print(json.dumps({'ending': ending}), flush=True)
+sys.stdin.readline()
+raise SystemExit(37)
+"""
+
 DENIED_HOME_FRONT = """
 import faulthandler
 import runpy
@@ -202,9 +233,8 @@ class CargoLifetimeTests(unittest.TestCase):
                     "PYTHONPATH": "job-module-path", "TMPDIR": str(job_temporary),
                     "PATH": os.pathsep.join((str(front_dir), str(devshell_dir), str(shim_dir),
                                               str(cargo_dir), os.environ["PATH"]))}
-                child = subprocess.Popen([str(wrapper), "build"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    text=True, env=environment, cwd=fixture.root)
-                self.addCleanup(self.stop_front, child)
+                child = self.enterContext(launch([str(wrapper), "build"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, env=environment, cwd=fixture.root))
                 data = self.started(child)
                 self.supply_front_memory(fixture, child)
                 with fixture.loop_turn():
@@ -255,7 +285,7 @@ class CargoLifetimeTests(unittest.TestCase):
                     os.close(descriptor)
 
     def start_front(self, fixture: AdmissionFixture, *arguments: str,
-                    cargo_script: str = FAKE_CARGO) -> subprocess.Popen[str]:
+                    cargo_script: str = FAKE_CARGO) -> ManagedProcess[str]:
         cargo = fixture.root / "fake-cargo"
         _ = cargo.write_text(cargo_script)
         cargo.chmod(0o755)
@@ -263,14 +293,11 @@ class CargoLifetimeTests(unittest.TestCase):
             "HOME": str(fixture.root / "runner-home"), "PYTHONDONTWRITEBYTECODE": "1",
             "TMPDIR": str(fixture.root),
             "RUNNER_NAME": "hana-runner-a", "GITHUB_JOB": "compile", "GITHUB_ACTIONS": ""}
-        child = subprocess.Popen([sys.executable, "-c", DENIED_HOME_FRONT,
+        return self.enterContext(launch([sys.executable, "-c", DENIED_HOME_FRONT,
             "--cargo", str(cargo), "--", *arguments], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True, env=environment, cwd=fixture.root)
-        self.addCleanup(self.stop_front, child)
-        return child
+            stderr=subprocess.PIPE, text=True, env=environment, cwd=fixture.root))
 
-    def stop_front(self, child: subprocess.Popen[str]) -> None:
+    def stop_front(self, child: ManagedProcess[str]) -> None:
         if child.poll() is None:
             child.terminate()
         try:
@@ -279,13 +306,13 @@ class CargoLifetimeTests(unittest.TestCase):
             child.kill()
             _ = child.communicate(timeout=3)
 
-    def started(self, child: subprocess.Popen[str]) -> dict[str, object]:
+    def started(self, child: ManagedProcess[str]) -> dict[str, object]:
         stream = cast(TextIO, child.stdout)
         self.assertTrue(select.select([stream], [], [], TEST_HANG_GUARD_SECS)[0],
                         "the Cargo wrapper did not report startup")
         return cast(dict[str, object], json.loads(stream.readline()))
 
-    def supply_front_memory(self, fixture: AdmissionFixture, child: subprocess.Popen[str]) -> None:
+    def supply_front_memory(self, fixture: AdmissionFixture, child: ManagedProcess[str]) -> None:
         with fixture.loop_turn():
             record, = [record for record in fixture.server.reservations.values() if record.owner.pid == child.pid]
             write_process(fixture.proc.path, child.pid, GIB, start=record.owner.start_time)
@@ -431,6 +458,33 @@ class CargoLifetimeTests(unittest.TestCase):
                 stream.flush()
                 output, errors = front.communicate(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(front.returncode, status, output + errors)
+
+    def test_cargo_reaps_an_ended_child_while_another_child_stops(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(program_sample_seconds=0.01, program_stop_seconds=10.0)
+            with fixture.serving(), ExitStack() as cleanup:
+                front = self.start_front(fixture, "build", cargo_script=FAKE_CARGO_WITH_CLEANUP_CHILDREN)
+                ending = cast(int, self.started(front)["ending"])
+                descriptor = os.pidfd_open(ending)
+                _ = cleanup.callback(os.close, descriptor)
+                stream = cast(TextIO, front.stdin)
+                output = cast(TextIO, front.stdout)
+                try:
+                    _ = stream.write("exit cargo\n")
+                    stream.flush()
+                    self.assertTrue(select.select([output], [], [], TEST_HANG_GUARD_SECS)[0])
+                    self.assertEqual(output.readline(), "cleanup started\n")
+                    poller = select.poll()
+                    poller.register(descriptor, select.POLLHUP)
+                    events = poller.poll(3000)
+                    self.assertTrue(events and events[0][1] & select.POLLHUP,
+                                    "the ended child still belongs to the front during cleanup")
+                    self.assertIsNone(front.poll())
+                finally:
+                    _ = stream.write("finish cleanup\n")
+                    stream.flush()
+                    words, errors = front.communicate(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(front.returncode, 37, words + errors)
 
 
 class JobStartTests(unittest.TestCase):

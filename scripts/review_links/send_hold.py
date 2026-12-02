@@ -41,6 +41,7 @@ RESULT_KEEP_SECONDS = 600.0
 RESULT_WAIT_SECONDS = 25.0
 # A handler that runs longer than this gives the "may have left" result.
 REPLAY_TIMEOUT_SECONDS = 300.0
+NO_TRACKED_PATHS: frozenset[str] = frozenset()
 MAY_HAVE_LEFT = "The send may have left. Check before you send again."
 
 class PendingFile(TypedDict):
@@ -145,6 +146,14 @@ class UndoResult(Enum):
     MISSING = "missing"
 
 
+def result_wait(page_limit_seconds: float) -> float:
+    """Return how long a result read waits for a pending send.
+
+    The answer comes before the page time limit ends, so the page knows that the send is still running.
+    """
+    return min(RESULT_WAIT_SECONDS, page_limit_seconds / 2)
+
+
 def new_hold_id() -> str:
     return secrets.token_hex(12)
 
@@ -174,7 +183,7 @@ class Holds:
     """
 
     def __init__(self, folder: Path, replay: Replay, *, record_replay: RecordHoldReplay = replay_response,
-                 tracked_path: str = "") -> None:
+                 tracked_paths: frozenset[str] = NO_TRACKED_PATHS) -> None:
         self._folder: Path = folder
         self._refusals: Path = folder.with_name(f"{folder.name}-refusals")
         self._replay: Replay = replay
@@ -184,7 +193,8 @@ class Holds:
         self._releasing: set[str] = set()
         self._active: dict[str, PendingFile] = {}
         self._list_commits: dict[str, ListCommit] = {}
-        self._tracked_path: str = tracked_path
+        # A replay to one of these paths carries a proof that its handler claims with replay_handler.
+        self._tracked_paths: frozenset[str] = tracked_paths
         self._replay_proofs: dict[str, str] = {}
         self._replay_handlers: set[str] = set()
         # Results that the server could not write; the page reads them from memory.
@@ -409,7 +419,7 @@ class Holds:
                     if saved.get("accepted_list") is True:
                         outcome = self._commit_list(hold_id, path, headers, body)
                     else:
-                        if path == self._tracked_path:
+                        if path in self._tracked_paths:
                             proof = secrets.token_hex(32)
                             with self._lock:
                                 self._replay_proofs[hold_id] = proof

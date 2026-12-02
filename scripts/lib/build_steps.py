@@ -38,8 +38,8 @@ class StepNames:
         return template.format(branch=job.branch, modules=job.modules)
 
     def changes(self, job: StepJob) -> str:
-        """What the job changes: a branch name, or the default text."""
-        template = self.settings.get(f"changes.{job.step}", self.settings.get("changes.default", ""))
+        """Name the branch the job changes, or return empty text when the job only tests."""
+        template = self.settings.get(f"changes.{job.step}", "")
         return template.format(branch=job.branch)
 
 
@@ -204,13 +204,28 @@ def _verify_step(arguments: Sequence[str]) -> StepJob | OtherCommand:
     return StepJob(arguments[index]) if index < len(arguments) else OTHER_COMMAND
 
 
+# `copies.py basedpyright` type checks this branch when it names none.
+TYPE_CHECK_BRANCH = "main"
+
+
+def type_check_command(branch: str, production: str) -> tuple[str, ...]:
+    """The copy's own gate command that `copies.py basedpyright` runs, so the queue can place it on AWS."""
+    return ("./scripts/lib/py", "scripts/production/gate.py", "--types-only",
+            "--merge-branch", branch, "--production", production, "--repo", "{tree}")
+
+
 def copies_run_command(argv: Sequence[str]) -> CopiesRunCommand | OtherCommand:
     """Read the command that the copies.py process supervises."""
     program = parse_command_program(argv)
-    if (isinstance(program, OtherCommand) or program[0] != "copies.py"
-            or not program[1] or program[1][0] not in ("run", "gate-step")):
+    if isinstance(program, OtherCommand) or program[0] != "copies.py" or not program[1]:
         return OTHER_COMMAND
     arguments = program[1]
+    if arguments[0] == "basedpyright":
+        source, production = _option(arguments, "--repo"), _option(arguments, "--production")
+        command = type_check_command(_option(arguments, "--branch") or TYPE_CHECK_BRANCH, production)
+        return CopiesRunCommand(source, command) if source and production else OTHER_COMMAND
+    if arguments[0] not in ("run", "gate-step"):
+        return OTHER_COMMAND
     if "--" not in arguments:
         return OTHER_COMMAND
     separator = arguments.index("--")
@@ -289,7 +304,7 @@ def command_job(argv: Sequence[str]) -> StepJob | OtherCommand:
     if "--affected" in arguments:
         return _test_job(arguments, affected=True)
     branch = _option(arguments, "--merge-branch")
-    if "--nightly" in arguments:
+    if "--nightly" in arguments or "--types-only" in arguments:
         return StepJob("test-nightly", branch=branch)
     if "--promote-only" in arguments:
         return StepJob("promote", branch=branch)

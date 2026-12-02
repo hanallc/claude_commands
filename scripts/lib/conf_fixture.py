@@ -144,7 +144,6 @@ TEST_CONFIG_DEFAULTS = {
         "patterns.legacy-stable={purpose}\n"
         "repo_word.claude_commands=claude\n"
         "roots.gate=/dev/shm\n"
-        "roots.gate.nates-macbook-pro-2023=/private/tmp\n"
         "roots.copies=/tmp/claude/copies\n"
         "roots.session.natedev=/session\n"
         "removal.path_templates.natedev=/build/<repo>/<unit>/<short> /build/<repo>/<unit>/<number> /build/<repo>/ci/<number> /build/<repo>/<unit> /build/<repo> /build/<repo>/main\n"
@@ -343,6 +342,11 @@ TEST_CONFIG_DEFAULTS = {
         "page.disks.title=Disks\n"
         "page.disks.url=python:scripts.disks.disks_page:page_url\n"
         "page.disks.owner=96b016bf-87cf-4a19-af7a-77425852c2e2\n"
+        "page.alerts.label=Alerts\n"
+        "page.alerts.icon=bell\n"
+        "page.alerts.title=Alerts\n"
+        "page.alerts.url=python:scripts.review_links.alerts_page:page_url\n"
+        "page.alerts.owner=8f90aab3-fd40-47ea-8d7a-2858d9c26d6e\n"
         "page.images.label=Images\n"
         "page.images.icon=image\n"
         "page.images.title=Images\n"
@@ -438,7 +442,7 @@ TEST_CONFIG_DEFAULTS = {
     "fast_track.conf": (
         "check_time_limit_seconds=30\n"
         "fetch_lock_wait_seconds=0.5\n"
-        "refused_paths=settings.json scripts/hooks/* scripts/lib/py .local/state/staff/staff.json **/staff.json scripts/production/staff.py scripts/production/staff_sources.py scripts/production/production_lifecycle.py scripts/production/add_unit.py scripts/production/add_showrunner.py scripts/production/promote_showrunner.py scripts/production/showrunner_parent.py scripts/production/staff_move.py scripts/production/transfer_unit.py scripts/production/rename*.py scripts/production/unit_move.py scripts/accounts/moves.py scripts/accounts/next_moves.py scripts/accounts/accounts.py scripts/agents/*.py scripts/production/merge_gate.py scripts/production/gate.py scripts/production/merge_checkpoint.py scripts/direct/verify.sh scripts/production/build_hold.py scripts/production/fast_track.py config/fast_track.conf\n"
+        "refused_paths=settings.json scripts/hooks/* scripts/lib/py .local/state/staff/staff.json **/staff.json scripts/production/staff.py scripts/production/staff_sources.py scripts/production/production_lifecycle.py scripts/production/add_unit.py scripts/production/add_showrunner.py scripts/production/promote_showrunner.py scripts/production/showrunner_parent.py scripts/production/staff_move.py scripts/production/transfer_unit.py scripts/production/rename*.py scripts/production/unit_move.py scripts/accounts/moves.py scripts/accounts/next_moves.py scripts/accounts/accounts.py scripts/agents/*.py scripts/production/gate.py scripts/production/merge_checkpoint.py scripts/direct/verify.sh scripts/production/build_hold.py scripts/production/fast_track.py config/fast_track.conf\n"
     ),
     "gate.conf": (
         "landing_branches=main builds natedev sdlc\n"
@@ -585,12 +589,6 @@ TEST_CONFIG_DEFAULTS = {
         "machine_mac_dark=b5ca72\n"
         "machine_aws_dark=dbaa7d\n"
     ),
-    "merge_gate.conf": (
-        "landing_branches=main builds natedev sdlc\n"
-        "nightly_result_push=on\n"
-        "scan_roots=build_queue/test_queue_evidence.py:scripts/build_queue build_queue/test_queue_evidence.py:scripts/lint build_queue/test_queue_evidence.py:config build_queue/test_queue_place.py:scripts/build_queue build_queue/test_queue_place.py:scripts/lint build_queue/test_queue_place.py:config exclude/test_exclude.py:scripts/exclude feature_log/test_feature_log.py:scripts/feature_log feature_log/test_inventory.py:scripts/feature_log hooks/test_push_gate.py:scripts/hooks hooks/test_push_gate.py:scripts/notify issue_score/test_experiment.py:scripts/issue_score issue_score/test_score_issues.py:scripts/issue_score maintenance/test_vault_commit.py:scripts/maintenance message/test_install_codex_agents.py:scripts/message message/test_install_codex_agents.py:codex new_rust_project/test_rust_generate.py:scripts/new_rust_project new_rust_project/test_rust_generate.py:templates review_links/test_review_link.py:scripts/review_links review_links/test_review_link.py:config usage/test_collect_mac.py:scripts/usage aws_target/test_admin_secrets.py:scripts/aws_target aws_target/test_admin_secrets.py:config aws_target/test_box.py:scripts/aws_target aws_target/test_box.py:config build_hold/test_hold_enforcer.py:scripts/build_hold build_hold/test_hold_enforcer.py:scripts/agents build_hold/test_hold_enforcer.py:scripts/direct build_hold/test_hold_enforcer.py:scripts/production build_hold/test_target_hold.py:scripts/build_hold build_hold/test_target_hold.py:scripts/mac_test build_hold/test_target_hold.py:scripts/build_targets build_hold/test_target_hold.py:config mac_test/test_target_state.py:scripts/mac_test mac_test/test_target_state.py:scripts/build_targets mac_test/test_target_state.py:config message/test_postmaster.py:scripts/message message/test_postmaster.py:config aws_target/test_cloud_gate.py:scripts/aws_target aws_target/test_cloud_gate.py:config notify/test_push_texts.py:scripts/notify notify/test_push_texts.py:scripts/message production/test_merge_checkpoint_batch.py:scripts/production production/test_merge_checkpoint_batch.py:scripts/style issue_score/test_experiment.py:config/issue_score.conf issue_score/test_score_issues.py:config/issue_score.conf maintenance/test_vault_commit.py:config/agent_notes.conf review_links/test_review_link.py:scripts/lib/py usage/test_collect_mac.py:scripts/lib/py\n"
-        "live_state_checks=scripts.build_queue.admission_service\n"
-    ),
     "models.conf": (
         "direct=codex\n"
         "direct.simplify=claude\n"
@@ -639,12 +637,8 @@ TEST_CONFIG_DEFAULTS = {
     ),
     "nightly_review.conf": (
         "state_folder=nightly-review\n"
-        "review_modes=config rust messages\n"
         "note_path=~/rust/hanadocs/nightly improvement list.md\n"
-        "primary_showrunner_name=natedev\n"
-        "sessions_directory=~/.claude/sessions\n"
         "state_directory=~/.local/state\n"
-        "command_path=~/.claude/commands/nightly_review.md\n"
     ),
     "nix_env.conf": (
         "command_timeout_seconds=30\n"
@@ -820,6 +814,8 @@ TEST_CONFIG_DEFAULTS = {
     ),
     "style_reader.conf": (
         "reader=rust\n"
+        "selection=python\n"
+        "membership=python\n"
         "minimum_version=0.1.0\n"
     ),
     "test_times.conf": (
@@ -945,11 +941,21 @@ def config_lines(filename: str, text: str, existing: str = "", overrides: str = 
                  settings: SettingsReader, decimal: NumberReader, explicit: bool = False) -> list[str]:
     """Shift inherited numbers and keep explicit fixture settings."""
     defaults = "" if explicit else TEST_CONFIG_DEFAULTS.get(filename, "")
+    return list(_config_lines(text, defaults, existing, overrides, settings, decimal, explicit))
+
+
+# Each setUp merges the same layers again, so a repeated merge returns the kept lines.
+# The key holds only strings, a flag and the two module-level readers, so no caller can change a cached input.
+@lru_cache(maxsize=256)
+def _config_lines(text: str, defaults: str, existing: str, overrides: str, settings: SettingsReader,
+                  decimal: NumberReader, explicit: bool) -> tuple[str, ...]:
     if explicit:
         lines = text.splitlines()
     else:
         fixture_keys = frozenset(settings("\n".join((defaults, existing, overrides))))
         lines = list(_fixture_template_lines(text, fixture_keys, settings, decimal))
+    # One key for each line, kept in step with the lines, so each search is one list scan.
+    line_keys = [_line_key(line) for line in lines]
     for layer, keep_shifts in ((defaults, False), (existing, True), (overrides, False)):
         previous = before_limit = ""
         for raw in layer.splitlines():
@@ -962,16 +968,24 @@ def config_lines(filename: str, text: str, existing: str = "", overrides: str = 
             key = key.strip()
             if mark and not conf_reads.shifted_original(mark, re.split(r"\s+#", value, maxsplit=1)[0].strip()):
                 mark = ""
-            for index, line in enumerate(lines):
-                if line.partition("=")[0].strip() == key:
-                    start = index
-                    if index and lines[index - 1].strip().startswith(LIMIT_PREFIXES):
-                        start -= 1
-                        limit = limit or lines[start]
-                        if start and lines[start - 1].startswith(conf_reads.SHIFT_MARK):
-                            start -= 1
-                    lines[start:index + 1] = [part for part in (mark, limit, f"{key}={value}") if part]
-                    break
-            else:
-                lines.extend(part for part in (mark, limit, raw) if part)
-    return lines
+            try:
+                index = line_keys.index(key)
+            except ValueError:
+                added = [part for part in (mark, limit, raw) if part]
+                lines.extend(added)
+                line_keys.extend(map(_line_key, added))
+                continue
+            start = index
+            if index and lines[index - 1].strip().startswith(LIMIT_PREFIXES):
+                start -= 1
+                limit = limit or lines[start]
+                if start and lines[start - 1].startswith(conf_reads.SHIFT_MARK):
+                    start -= 1
+            replaced = [part for part in (mark, limit, f"{key}={value}") if part]
+            lines[start:index + 1] = replaced
+            line_keys[start:index + 1] = map(_line_key, replaced)
+    return tuple(lines)
+
+
+def _line_key(line: str) -> str:
+    return line.partition("=")[0].strip()

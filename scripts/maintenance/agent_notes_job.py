@@ -41,10 +41,23 @@ class PartResult:
     output: str = ""
 
 
+def _record_stop(part: Part, cadence: Schedule, deadline: float, started: float, work: str) -> None:
+    """Name the limit that bounded the part: its own limit, or the job limit when that ends first."""
+    from scripts.lib import limit_stops
+
+    if cadence.timeout_seconds <= deadline - started:
+        limit_stops.record(limit_stops.ConfigLimit("agent_notes", f"parts.{part.value}.timeout_seconds"),
+                           cadence.timeout_seconds, work)
+    else:
+        limit_stops.record(limit_stops.ConfigLimit("agent_notes", "job.timeout_seconds"),
+                           settings().job.timeout_seconds, work)
+
+
 def run_part(part: Part, cadence: Schedule, deadline: float) -> PartResult:
     started = time.monotonic()
     remaining = min(cadence.timeout_seconds, deadline - started)
     if remaining <= 0:
+        _record_stop(part, cadence, deadline, started, f"agent-notes part {part.value} not started")
         return PartResult(part, Outcome.TIMED_OUT, 0, 124)
     command = [str(ROOT / "scripts/lib/py"), str(Path(__file__).resolve()), "--part", part.value]
     try:
@@ -58,6 +71,7 @@ def run_part(part: Part, cadence: Schedule, deadline: float) -> PartResult:
                 except ProcessLookupError:
                     pass
                 output, _ = child.communicate()
+                _record_stop(part, cadence, deadline, started, f"agent-notes part {part.value} ended")
                 return PartResult(part, Outcome.TIMED_OUT, time.monotonic() - started, 124, output)
             return PartResult(part, Outcome.SUCCESS if child.returncode == 0 else Outcome.FAILED,
                               time.monotonic() - started, child.returncode, output)
@@ -138,12 +152,23 @@ def _perform(part: Part) -> int:
         if part is Part.NOTES:
             for line in agent_notes.update(include_warnings=False):
                 print(line)
-            from scripts.accounts import role_activity
+            from scripts.accounts import account_faults, accounts, role_activity
             # The notes are written. Any other error fails this part with its traceback, so a defect shows.
+            now = datetime.now(timezone.utc)
             try:
-                role_activity.sample_now(datetime.now(timezone.utc))
+                reading = accounts.read_status(source=accounts.StoredUsageOnly())
+                role_activity.sample(reading, now)
             except (OSError, ValueError) as error:
                 print(f"role activity: {' '.join(str(error).split())}")
+            else:
+                from scripts.agents import remote
+                # The List lives on natedev, so only natedev files fault bugs.
+                if remote.this_machine() == "natedev":
+                    try:
+                        for line in account_faults.run(reading.notes, reading.hand_steps, now, reading.zone):
+                            print(line)
+                    except (OSError, ValueError) as error:
+                        print(f"account faults: {' '.join(str(error).split())}")
         elif part is Part.QUOTA:
             from scripts.accounts import accounts
             from scripts.lib import live_settings, mac_wake
@@ -158,9 +183,13 @@ def _perform(part: Part) -> int:
             reports = saved.reports if isinstance(saved, usage_store.RecentTimerUsage) else []
             observed = saved.observed_at if isinstance(saved, usage_store.RecentTimerUsage) else now
             readings = quota_alert.codex_alert_pass(workers, reports, observed)
-            for line in [*agent_notes.watch_usage(reports, selection, workers, readings),
+            from scripts.agents import stop_resume
+            # An automatic move from this part runs in its own systemd unit, so the part time limit never ends it.
+            with stop_resume.detached_moves():
+                lines = [*agent_notes.watch_usage(reports, selection, workers, readings),
                          *quota_alert.alert(list(note_file.read_notes()), selection=selection, codex_readings=readings),
-                         *live_settings.publish_waiting(), *mac_wake.start()]:
+                         *live_settings.publish_waiting(), *mac_wake.start()]
+            for line in lines:
                 print(line)
         else:
             agent_notes.mark_tier(codex_pacer.tick(list(note_file.read_notes())))

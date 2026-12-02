@@ -1,6 +1,8 @@
 """Background Claude publishes its observed identity before the opening work."""
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import launch as launch_process
+
 from functools import cached_property
 from contextlib import redirect_stderr, suppress
 from dataclasses import dataclass
@@ -27,7 +29,6 @@ from scripts.direct import worker_state
 from scripts.lib import models_registry, nix_env, session_folder
 from scripts.direct import claude_worker
 from scripts.lib.test_models_registry import write_registry
-from scripts.lib.process_group import send_process_group
 from scripts.message import sessions
 from scripts.production import staff, worker_admission
 from scripts.usage import agents_log
@@ -374,8 +375,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
                     "CODEX_HOME": str(backend.codex_home), "FIXTURE_STOPPED": str(stopped),
                     "UNIT_RUN_DIR": str(parent), "PLAN_DELEGATE_BOARD_DIR": str(parent),
                     "PYTHONPATH": os.pathsep.join((str(CHECKOUT / "scripts/lib/python_startup"), str(modules)))}
-                with subprocess.Popen(command, cwd=self.fixture.work, text=True, env=environment,
-                        start_new_session=True,
+                with launch_process(command, cwd=self.fixture.work, text=True, env=environment,
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE) as launcher:
                     try:
                         with gate.accept()[0] as delivery:
@@ -397,7 +397,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
                         output, errors = launcher.communicate(timeout=TEST_HANG_GUARD_SECS)
                     finally:
                         if launcher.poll() is None:
-                            send_process_group(launcher.pid, signal.SIGKILL)
+                            launcher.send_group_signal(signal.SIGKILL)
                             _ = launcher.communicate(timeout=TEST_HANG_GUARD_SECS)
                     self.assertEqual(launcher.returncode, 143 if cancel else 0, output + errors)
                 path = worker_admission.switch_record_path(self.fixture.run_dir, "fresh-impl")

@@ -43,7 +43,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.file_lock import LockAvailability, LockResult, exclusive, probe_existing_exclusive, take_exclusive
 
 from scripts.notify.user_action import (LEGACY_NO_ACTION_LINE, ActionRequired, NoActionRequired, UserAction,
-                         action_conflicts, notification_body, notification_header, notification_message, parse_user_action, read_notification,
+                         action_conflicts, notification_body, notification_header, notification_message, parse_user_action, phone_message, read_notification,
                          NotificationSession, NO_SESSION_LINE, SessionLine, split_session)
 
 if TYPE_CHECKING:
@@ -251,7 +251,8 @@ class QuestionKey:
         return hashlib.sha256((self.name + self.text).encode()).hexdigest()[:16]
 
 
-type CaptionLayout = Literal["single picture", "before and after pair", "picture with two halves"]
+type CaptionLayout = Literal["single picture", "before and after pair", "picture with two halves",
+                             "sequence of images"]
 
 
 @dataclass(frozen=True)
@@ -643,7 +644,7 @@ def length_failures(draft: Draft) -> list[str]:
     failures: list[str] = []
     if len(draft.title) >= 45:
         failures.append("push-title-under-45")
-    if len(notification_message(draft.action, draft.body, draft.session)) >= 500:
+    if len(phone_message(draft.action, draft.body, draft.session)) >= 500:
         failures.append("push-body-under-500")
     return failures
 
@@ -655,7 +656,7 @@ CODE_RULES = ("push-title-under-45", "push-body-under-500", ONE_ACTION_RULE)
 
 def code_failures(draft: Draft) -> list[RuleFailure]:
     """The length failures, and push-one-action when the body gives a second action."""
-    message = notification_message(draft.action, draft.body, draft.session)
+    message = phone_message(draft.action, draft.body, draft.session)
     failures = [RuleFailure(rule, draft.title if rule == "push-title-under-45" else message)
                 for rule in length_failures(draft)]
     conflicts = action_conflicts(draft.action, draft.body)
@@ -665,6 +666,17 @@ def code_failures(draft: Draft) -> list[RuleFailure]:
 
 
 type ConsoleQuoteScope = Literal["draft"] | int
+
+# A reviewer can cite lines from several parts in one quote, joined by "; " or a line break.
+_QUOTE_JOIN = re.compile(r"; |\n")
+
+
+def quote_pieces(quote: str, text: str) -> tuple[str, ...]:
+    """Give the pieces of a quote that are each in the text, or no pieces when one is absent."""
+    if quote and quote in text:
+        return (quote,)
+    pieces = tuple(_QUOTE_JOIN.split(quote))
+    return pieces if len(pieces) > 1 and all(piece.strip() and piece in text for piece in pieces) else ()
 
 
 class UnmatchedConsoleQuote(ValueError):
@@ -690,7 +702,7 @@ def supported_failures(value: object, draft: Draft, *, reply: bool = False,
         rule, quote = _text(record, "rule"), _text(record, "quote")
         if console and not rule.strip():
             raise ValueError("A failed rule needs a name.")
-        matched = bool(quote) and any(quote in text for text in original)
+        matched = any(quote_pieces(quote, text) for text in original)
         if console and not matched:
             raise UnmatchedConsoleQuote(rule, quote, scope)
         if rule in CODE_RULES:
@@ -743,7 +755,7 @@ def validate(value: object, draft: Draft, revision: bool,
                 body = remaining_body.removeprefix("\n")
         if not content_only and len(title) > 250:
             raise ValueError("title exceeds 250")
-        if not content_only and len(notification_message(action, body, session)) > 1024:
+        if not content_only and len(phone_message(action, body, session)) > 1024:
             raise ValueError("message exceeds 1024")
         questions = _strings(record.get("questions"), "questions")
         if not console:
@@ -952,7 +964,7 @@ def console_questions(value: object, body: str, scope: ConsoleQuoteScope = "draf
         text, quote = _text(record, "text"), _text(record, "quote")
         if record.keys() != {"text", "quote"} or not text.strip() or not quote.strip():
             raise ValueError("A Console question needs text and a quote.")
-        if quote not in body:
+        if not quote_pieces(quote, body):
             raise UnmatchedConsoleQuote("question", quote, scope)
         questions.append(ConsoleReviewQuestion(text, quote))
     return tuple(questions)
@@ -1065,11 +1077,12 @@ def line_occurrences(lines: Sequence[str]) -> Generator[tuple[str, int]]:
 
 def quoted_lines(body: str, lines: Sequence[ConsoleDraftLine], quote: str) -> set[int]:
     overlap: set[int] = set()
-    start = body.find(quote)
-    while start >= 0:
-        end = start + len(quote)
-        overlap.update(index for index, line in enumerate(lines) if line.start < end and start < line.end)
-        start = body.find(quote, start + 1)
+    for piece in quote_pieces(quote, body):
+        start = body.find(piece)
+        while start >= 0:
+            end = start + len(piece)
+            overlap.update(index for index, line in enumerate(lines) if line.start < end and start < line.end)
+            start = body.find(piece, start + 1)
     return overlap
 
 
@@ -1273,7 +1286,8 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
             if held_draft_questions:
                 record["draft_question_parts"] = sorted(
                     fingerprints[number] for number, part in pending.items()
-                    if any(item.quote in part["text"] for item in held_draft_questions))
+                    if any(piece in part["text"] for item in held_draft_questions
+                           for piece in quote_pieces(item.quote, draft.body)))
             if question and isinstance(combined, Approved):
                 record["approved_draft"] = draft_fingerprint
             write_text_atomic(path, json.dumps(record) + "\n", new_file_mode=0o600)
@@ -1674,7 +1688,7 @@ def _read_hold(path: Path) -> HoldLookup:
                 != isinstance(held.best_version.action, ActionRequired)):
             raise ValueError("hold action form changed")
         version = held.best_version
-        if len(version.title) > 250 or len(notification_message(version.action, version.body, version.session)) > 1024:
+        if len(version.title) > 250 or len(phone_message(version.action, version.body, version.session)) > 1024:
             raise ValueError("hold transport limits")
         if not 1 <= len(held.questions) <= 3 or any(not question.strip() for question in held.questions):
             raise ValueError("hold questions")

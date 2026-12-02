@@ -10,6 +10,7 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import math
+import os
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import ANY, patch
@@ -358,6 +359,31 @@ class NextMovesTests(unittest.TestCase):
         with self.assertRaises(next_moves.NextMoveError):
             _ = next_moves.set_first_next_move("units", 1, "codex2")
         self.assertEqual(next_moves.read_next_moves(), (runner, changed_percent, later))
+
+    def test_reset_entry_replaces_the_first_entry_round_trips_and_lists_its_time(self) -> None:
+        reset = next_moves.TargetReset(NOW + timedelta(hours=5))
+        _ = next_moves.add_next_move("units", 5, "claude4", next_moves.HalfPointHold(), fallback_targets=("claude2",))
+        entry = next_moves.set_first_next_move("units", 0, "claude3", at_reset=reset)
+        assert isinstance(entry, next_moves.ClaudeGroupMove)
+        self.assertEqual((entry.at_reset, entry.hold_mode, entry.fallback_targets, entry.measure),
+                         (reset, next_moves.FixedHold(0), (), next_moves.QuotaMeasure.ALL_MODELS))
+        self.assertEqual(next_moves.read_next_moves(), (entry,))
+        self.assertIn('"at_reset": "2026-10-17T05:00:00+00:00"', next_moves.encode_next_moves((entry,)))
+        self.assertEqual(next_moves.set_first_next_move("units", 0, "claude3", at_reset=reset), entry)
+        with patch.dict(os.environ, {"USER_ZONE": "UTC"}):
+            self.assertEqual(next_moves.format_next_move_trigger(entry), "claude3 reset Sat 10-17 05:00 UTC")
+        percent = next_moves.set_first_next_move("units", 1, "claude3")
+        assert isinstance(percent, next_moves.ClaudeGroupMove)
+        self.assertEqual(percent.at_reset, next_moves.NO_TARGET_RESET)
+        self.assertNotIn('"at_reset"', next_moves.encode_next_moves((percent,)))
+        with self.assertRaisesRegex(next_moves.NextMoveError, "reset entry takes no percent"):
+            _ = next_moves.ClaudeGroupMove("bad", "units", 1, 0, "claude2", NOW, at_reset=reset)
+        with self.assertRaises(next_moves.NextMoveError):
+            _ = next_moves.TargetReset(datetime(2026, 10, 17))
+        workers = {"id": "w", "group": "workers", "at_percent": 0, "to": "codex2", "added_at": NOW.isoformat(),
+                   "at_reset": reset.at.isoformat()}
+        with self.assertRaisesRegex(next_moves.NextMoveError, "workers entries cannot move at a reset"):
+            _ = next_moves.decode_next_moves(json.dumps([workers]))
 
     def test_remote_set_first_keeps_the_hosts_hold_and_fallback_in_one_write(self) -> None:
         original = next_moves.add_next_move("units", 1, "claude2", next_moves.HalfPointHold(),

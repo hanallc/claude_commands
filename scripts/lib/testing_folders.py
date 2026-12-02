@@ -31,7 +31,7 @@ _prepared_parent: PreparedTestRunsParent | SelectParentFromCheckout = SELECT_PAR
 def prepare_test_runs_parent(checkout: Path) -> PreparedTestRunsParent:
     """Prepare the selected checkout's parent for private test folders."""
     parent = build_folders.test_runs_parent(checkout)
-    parent.mkdir(parents=True, exist_ok=True)
+    build_folders.make_test_runs_parent(parent)
     build_folders.sweep_temporary_build_folders(parent, wait=False)
     return PreparedTestRunsParent(parent)
 
@@ -68,7 +68,7 @@ def _test_run_folder(parent: PreparedTestRunsParent) -> Generator[Path]:
     previous = {name: os.environ.get(name) for name in ("TMPDIR", RUN_FOLDER_ENV, SESSION_ROOT_ENV, STATE_ROOT_ENV)}
     old_tempdir = tempfile.tempdir
     request = build_folders.UniqueBuildFolder("r", build_folders.ExplicitBuildParent(parent))
-    with build_folders.temporary_build_folder(request) as path:
+    with build_folders.temporary_build_folder(request) as path, build_folders.mark_test_run_folder(path):
         os.environ["TMPDIR"] = str(path)
         os.environ[RUN_FOLDER_ENV] = str(path)
         os.environ.update(private_roots(path))

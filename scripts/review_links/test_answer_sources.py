@@ -347,7 +347,7 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertIn(f"  {key} Pick a route -> {KEEPER.id}/L1", applied)
         item, = the_list.records(KEEPER.id)
         self.assertEqual([exchange.exchange_id for exchange in item.filed_exchanges], ["initial"])
-        self.assertIs(item.state, the_list.ItemState.WAITING_FOR_NATE)
+        self.assertIs(item.state, the_list.ItemState.NEEDS_ME)
         self.assertTrue(review_items.on_list(self.review_card(key)))
         before = self.files()
         self.assertEqual(self.move_open(apply=True), (0, "questions to move: 0\n"))
@@ -399,9 +399,7 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual(item.native_question, the_list.NativeQuestionItem(
             the_list.QuestionItemKind.FROM_NATE, f"submission/question/{request}"))
         self.assertIs(item.state, the_list.ItemState.WORKING)
-        self.assertIs(list_page.list_chip(item.state, parked=False, open_question=the_list.has_open_question(item),
-                                          open_followup=the_list.has_open_followup(item), question_item=True),
-                      list_page.ListChip.PRODUCER_ANSWERING)
+        self.assertIs(list_page.list_chip(item.state, parked=False, question=True), list_page.ListChip.ANSWERING)
         self.assertTrue(review_items.on_list(self.review_card(card)))
         before = self.files()
         self.assertEqual(self.move_open(apply=True), (0, "questions to move: 0\n"))
@@ -675,7 +673,9 @@ class AnswerSourceTests(unittest.TestCase):
 
         def read_during_retry(path: Path, content: str, *, new_file_mode: int | None = None) -> None:
             if path.suffix == ".saved":
-                list_html = list_page.render(self.review, include_counts=False)
+                current = the_list.load(KEEPER.id, row.id)
+                list_html = list_page.render_item_detail(self.review, list_page.ListRecord(KEEPER.id, current),
+                    status=change_page.DeliveryStatus(self.review), review_records=list_page.LinkedReviewRead.FROM_DISK)
                 snapshot = review_page.build_snapshot(self.review)
                 observed.append((list_html, {entry["key"] for entry in snapshot.entries}))
             atomic_file.write_text_atomic(path, content, new_file_mode=new_file_mode)
@@ -1457,7 +1457,7 @@ class AnswerSourceTests(unittest.TestCase):
         key = self.native("answered-after-filing", fields)
         self.assertEqual(self.migrate(apply=True)[0], 0)
         before, = the_list.records(KEEPER.id)
-        self.assertIs(before.state, the_list.ItemState.WAITING_FOR_NATE)
+        self.assertIs(before.state, the_list.ItemState.NEEDS_ME)
         self.assertEqual(before.log[-1].what, the_list.FieldChange("Updated", {"state": before.state}))
         command = ["close", "--id", before.id, "--words", "Used plan A.", "--source", ASKER.name]
         with patch.object(staff, "caller_identity", return_value=ASKER.id), redirect_stderr(io.StringIO()):
@@ -1502,6 +1502,31 @@ class AnswerSourceTests(unittest.TestCase):
                                  else None)
                 self.assertEqual(fields.get("question_source_key"), key if isinstance(kind, the_list.QuestionItemKind)
                                  else None)
+
+    def test_question_rules_follow_the_current_type(self) -> None:
+        key = "submission/question/request"
+        asked = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "initial",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which plan?", START, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.QuestionWithoutAnswer.OPEN)
+        with the_list.lock_exchange_source(key) as source:
+            row = the_list.file_exchanges(source, (asked,), asked.question,
+                                          linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=MEMBERS)
+        item = the_list.load(row.keeper, f"L{row.number}")
+        self.assertEqual((item.question_kind, item.state), (the_list.QuestionItemKind.FROM_NATE, the_list.ItemState.WORKING))
+        changes: the_list.ItemChanges = {"item_type": the_list.ItemType.ENHANCEMENT}
+        typed = the_list.update(row.keeper, item.id, changes, source="morty")
+        self.assertIs(typed.question_kind, the_list.NoQuestionItem.ORDINARY)
+        self.assertIsInstance(typed.native_question, the_list.NativeQuestionItem)
+        answered = replace(asked, answer=list_exchange.ExchangeAnswer("Plan A.", FIRST_REPLY, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(key) as source:
+            _ = the_list.file_exchanges(source, (answered,), asked.question,
+                                        linked=investigation.ListDestination(row.keeper, row.number), owner=OWNER.id,
+                                        members=MEMBERS)
+        self.assertIs(the_list.load(row.keeper, item.id).state, the_list.ItemState.WORKING)
+        read = the_list.mark_read(row.keeper, item.id, source="nate")
+        self.assertIs(read.state, the_list.ItemState.WORKING)
+        _ = the_list.close(row.keeper, item.id, "Plan A shipped.", source="nate")
+        self.assertIs(the_list.reopen(row.keeper, item.id, source="nate").state, the_list.ItemState.NEW)
 
     def test_morty_can_close_the_working_question_morty_asked(self) -> None:
         key = "question/staff/morty.md"
@@ -1646,7 +1671,7 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual(self.migrate(apply=True)[0], 0)
         items = {item.filed_exchanges[0].source_key: item for item in the_list.records(KEEPER.id, include_closed=True)}
         closed = items[closed_key]
-        self.assertIs(items[open_key].state, the_list.ItemState.WAITING_FOR_NATE)
+        self.assertIs(items[open_key].state, the_list.ItemState.NEEDS_ME)
         self.assertIs(closed.question_kind, the_list.QuestionItemKind.TO_NATE)
         self.assertIs(closed.state, the_list.ItemState.CLOSED)
         self.assertEqual(closed.log[-1].what, the_list.FieldChange(
@@ -1659,7 +1684,7 @@ class AnswerSourceTests(unittest.TestCase):
             "review_id": "Q1", "review_submission": new_item_dialog.stored_submission(origin("request-1234567890")),
             "followups": [{"followup": "Which plan?", "reply": "Plan A.", "replied_at": FIRST_REPLY.isoformat()}],
         })
-        number = the_list.add_review_item(KEEPER.id, "Which plan?", owner=OWNER.id, producer=OWNER.id, unit="",
+        number = the_list.add_review_item(KEEPER.id, "Which plan?", item_type=the_list.ItemType.QUESTION, owner=OWNER.id, producer=OWNER.id, unit="",
             words="Which plan?", evidence="", review_key=key, source="nate via New item",
             reservation=self.root / "list-number")
         identity = f"L{number}"
@@ -1728,7 +1753,7 @@ class AnswerSourceTests(unittest.TestCase):
         key = self.native("unlinked-first", {"since": FILED, "text": "Which plan?", "question": "Which plan?",
             "review_id": "Q1", "review_submission": new_item_dialog.stored_submission(origin(request)),
             "followup": {"text": "Which plan?", "sent": FILED}})
-        number = the_list.add_review_item(KEEPER.id, "Which plan?", owner=OWNER.id, producer=OWNER.id, unit="",
+        number = the_list.add_review_item(KEEPER.id, "Which plan?", item_type=the_list.ItemType.QUESTION, owner=OWNER.id, producer=OWNER.id, unit="",
             words="Which plan?", evidence="/console/review.html#" + urlencode({"jump": key}), review_key=key,
             source="nate via New item", reservation=self.root / "legacy-number")
         row = the_list.unlink(KEEPER.id, f"L{number}", (key,), source="nate")
@@ -1792,7 +1817,7 @@ class AnswerSourceTests(unittest.TestCase):
             _ = (folder / "list-filing.json").write_text(json.dumps({
                 "keeper": KEEPER.id, "owner": OWNER.id, "producer": OWNER.id, "unit": "", "source": "nate via New item",
             }), encoding="utf-8")
-        number = the_list.add_review_item(KEEPER.id, "Which plan?", owner=OWNER.id, producer=OWNER.id, unit="",
+        number = the_list.add_review_item(KEEPER.id, "Which plan?", item_type=the_list.ItemType.QUESTION, owner=OWNER.id, producer=OWNER.id, unit="",
             words="Which plan?", evidence="/console/review.html#" + urlencode({"jump": key}), review_key=key,
             source="nate via New item", reservation=(folder if reserved else self.root) / "list-number")
         source = record_store.default_question_folder(OWNER.id) / key.rsplit("/", 1)[1]
@@ -1909,7 +1934,7 @@ class AnswerSourceTests(unittest.TestCase):
     def test_unlinked_staff_question_files_on_its_original_item_through_planning_and_final_pass(self) -> None:
         key = self.native("original-staff-question", {"since": FILED, "text": "Choose a plan", "question": "Which plan?"})
         native = the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, key)
-        number = the_list.add_review_item(KEEPER.id, "Choose a plan", owner=OWNER.id, producer=OWNER.id, unit="",
+        number = the_list.add_review_item(KEEPER.id, "Choose a plan", item_type=the_list.ItemType.QUESTION, owner=OWNER.id, producer=OWNER.id, unit="",
             words="Which plan?", evidence="/console/review.html#" + urlencode({"jump": key}), review_key=key,
             source="nate via New item", reservation=self.root / "staff-list-number")
         identity = f"L{number}"
@@ -1929,7 +1954,7 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertIn("staff-question: sources=0 exchanges=0 linked=0 new-rows=0 unchanged=1", output)
         item, = the_list.records(KEEPER.id, include_closed=True)
         self.assertEqual((item.number, item.reviews, item.native_question), (number, (), native))
-        self.assertIs(item.state, the_list.ItemState.WAITING_FOR_NATE)
+        self.assertIs(item.state, the_list.ItemState.NEEDS_ME)
 
     def test_move_review_wait_question_report_keeps_its_destination_and_ordinary_workflow(self) -> None:
         request = f"r6-{'3' * 32}-question-{OWNER.id}"
@@ -2062,7 +2087,7 @@ class AnswerSourceTests(unittest.TestCase):
             ("original", "Which plan?", "Q1", "request-original"),
             ("second", "Which route?", "Q2", "request-second"),
         ))
-        number = the_list.add_review_item(KEEPER.id, "Which plan?", owner=OWNER.id, producer=OWNER.id, unit="",
+        number = the_list.add_review_item(KEEPER.id, "Which plan?", item_type=the_list.ItemType.QUESTION, owner=OWNER.id, producer=OWNER.id, unit="",
             words="Which plan?", evidence="", review_key=first, source="nate via New item",
             reservation=self.root / "list-number")
         item = the_list.link(KEEPER.id, f"L{number}", (second,), source="nate")
@@ -2139,9 +2164,11 @@ class AnswerSourceTests(unittest.TestCase):
         answered = the_list.load(KEEPER.id, item.id)
         self.assertIs(answered.state, the_list.ItemState.ANSWERED)
         self.assertEqual(the_list.unread_answer_ids(answered), {"Q1"})
-        page = list_page.render(self.review, include_counts=False, query="show=answers")
+        page = list_page.render(self.review, include_counts=False, query="show=needs-me")
         self.assertIn(b'data-question-read', page)
-        self.assertIn(b'value="read">Mark read</button>', page)
+        detail = list_page.render_item_detail(self.review, list_page.ListRecord(KEEPER.id, answered),
+            status=change_page.DeliveryStatus(self.review), review_records=list_page.LinkedReviewRead.FROM_DISK)
+        self.assertIn(b'value="read">Mark read</button>', detail)
         read = the_list.mark_read(KEEPER.id, item.id, source=the_list.PAGE_SOURCE)
         self.assertIs(read.state, the_list.ItemState.WORKING)
         self.assertEqual(the_list.unread_answer_ids(read), frozenset())

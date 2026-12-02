@@ -1176,11 +1176,11 @@ def pane_run_use() -> PaneRunUse:
     return PaneRunUse(record, frozenset(row.id for row in parents), frozenset(active), threads, frozenset(ended))
 
 
-def run_pane_owner(folder: Path, use: PaneRunUse) -> staff.StaffRow | unit_runs.RunOwnerUnrecorded:
+def run_pane_owner(folder: Path, use: PaneRunUse) -> staff.StaffRow | unit_runs.RunOwnerUnrecorded | unit_runs.RunOwnerRetired:
     from scripts.production import staff
 
     state = record_object(folder / unit_runs.STATE_FILE)
-    owner = unit_runs.run_owner(state, use.record) if isinstance(state, dict) else unit_runs.RunOwnerUnrecorded("run has no unit staff owner")
+    owner = unit_runs.recorded_run_owner(state, use.record) if isinstance(state, dict) else unit_runs.RunOwnerUnrecorded("run has no unit staff owner")
     if isinstance(owner, staff.StaffRow):
         location = owner.worktree
         if isinstance(location, (staff.PresentWorktree, staff.RemovedWorktree)) and location.machine != remote.local_machine():
@@ -1212,7 +1212,7 @@ def run_folder_guards(roots: Roots, live: frozenset[str] | None,
             state = record_object(Path(folder) / unit_runs.STATE_FILE)
             if not isinstance(state, MissingRecord):
                 if state.get(unit_runs.OWNER_FIELD):
-                    owner = unit_runs.run_owner(state, workers.record)
+                    owner = unit_runs.recorded_run_owner(state, workers.record)
                     if isinstance(owner, staff.StaffRow) and isinstance(owner.worktree, staff.PresentWorktree):
                         state = {**state, "working_dir": str(owner.worktree.path)}
                 working = state.get("working_dir", "")

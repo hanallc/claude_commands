@@ -80,6 +80,24 @@ def run_owner(fields: Mapping[str, object], record: staff.StaffSnapshot) -> staf
     return RunOwnerUnrecorded("run has no unit staff owner")
 
 
+@dataclass(frozen=True)
+class RunOwnerRetired:
+    """A past run's owner has no staff row. Retirement removes the rows of a unit and its workers."""
+
+    owner: str
+
+
+def recorded_run_owner(fields: Mapping[str, object],
+                       record: staff.StaffSnapshot) -> staff.StaffRow | RunOwnerUnrecorded | RunOwnerRetired:
+    """Resolve a run owner for a scan of past runs, where a retired owner is no error."""
+    from scripts.production import staff
+
+    reference = fields.get(OWNER_FIELD)
+    if isinstance(reference, str) and reference and record.by_id(staff.StaffId(reference)) is None:
+        return RunOwnerRetired(reference)
+    return run_owner(fields, record)
+
+
 def read_run_fields(folder: Path) -> dict[str, object]:
     """Read the exact run record. A missing record has no run state."""
     try:
@@ -247,6 +265,11 @@ def state_dir() -> Path:
     return Path.home() / ".local/state"
 
 
+def staff_run_folder(staff_id: str) -> Path:
+    """The run folder of a staff member that has no open run of its own."""
+    return state_dir() / "staff" / "workers" / staff_id
+
+
 def history_root_in(state: Path) -> Path:
     """The history folder inside one state folder, as history_root picks it, for a reader given that folder."""
     return moved_folder(state / HISTORY_NAME, state / FORMER_HISTORY_NAME)
@@ -272,7 +295,7 @@ def report_anomaly(message: str) -> None:
 
 def director(run: Path, *, dependencies: Callable[[Path], None] | None = None,
              record: staff.StaffSnapshot | RunStaffAtUse = RunStaffAtUse.LOCAL) -> str:
-    """Read the run owner's current session from staff."""
+    """Read the run owner's current session from staff. A retired owner directs no run."""
     from scripts.production import staff
 
     if dependencies is not None:
@@ -281,8 +304,15 @@ def director(run: Path, *, dependencies: Callable[[Path], None] | None = None,
     admission = import_module("scripts.production.worker_admission")
     missing_owner = cast(type[ValueError], admission.RunOwnerUnavailable)
     try:
+        snapshot = staff.local_snapshot() if isinstance(record, RunStaffAtUse) else record
+        try:
+            fields = read_run_fields(run)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"{run / STATE_FILE}: {error}") from error
+        if isinstance(recorded_run_owner(fields, snapshot), RunOwnerRetired):
+            return ""
         find_parent = cast(Callable[..., staff.StaffRow], admission.parent)
-        return find_parent(staff.local_snapshot() if isinstance(record, RunStaffAtUse) else record, run=run).current_session
+        return find_parent(snapshot, run=run).current_session
     except missing_owner as error:
         if _has_resumable_workers(run, record=record):
             report_anomaly(f"anomaly: {run}: {error}")

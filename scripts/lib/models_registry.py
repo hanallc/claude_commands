@@ -19,14 +19,12 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, cast, final, get_args
 
-from scripts.lib import conf, conf_reads, names, registry_rows
+from scripts.lib import conf_reads, registry_rows
 from scripts.lib.registry_rows import parse_registry as parse_registry
 from scripts.lib.registry_rows import registry_path as registry_path
 from scripts.lib.operation_environment import OPERATION_ENVIRONMENT as OPERATION_ENVIRONMENT
 from scripts.lib.operation_environment import agent_environment as agent_environment
-from scripts.lib.process_failure import failure_detail
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib import autocompact
 
 if TYPE_CHECKING:
     from scripts.lib import waiting_rows
@@ -260,6 +258,7 @@ def _cli_launch_settings(key: str, family: Literal["claude", "codex", "assigned"
     if selected not in ("claude", "codex"):
         raise ValueError(f"cli.{key}: no valid CLI family in {configuration.path}")
     setting = f"{key}.{selected}.model"
+    from scripts.lib import conf
     token = _cli_launch_catalog.set(configuration)
     try:
         pair = conf.read("cli").text(setting)
@@ -276,6 +275,7 @@ COMPACT_ROLES = cast(tuple[CompactRole, ...], get_args(CompactRole))
 
 def _compact_role_choices() -> str:
     """List registry keys with the configured display names."""
+    from scripts.lib import names
     loaded = names.runtime_names()
     if not isinstance(loaded, names.Names):
         return ", ".join(COMPACT_ROLES)
@@ -300,6 +300,7 @@ def compact_window_arguments(role: CompactRole, *, session_id: str = "", unit_wi
     if role == "unit" and unit_window:
         return ["--autocompact", unit_window]
     if role == "unit" and session_id:
+        from scripts.lib import autocompact
         try:
             recorded = autocompact.recorded(session_id)
         except (autocompact.BadAutocompact, OSError, UnicodeError) as error:
@@ -309,6 +310,7 @@ def compact_window_arguments(role: CompactRole, *, session_id: str = "", unit_wi
             return ["--autocompact", recorded]
     if role not in windows:
         return []
+    from scripts.lib import autocompact
     try:
         value = autocompact.checked(windows[role])
     except autocompact.BadAutocompact as error:
@@ -397,6 +399,7 @@ def configuration_shell(configuration: LaunchModelConfiguration | RegistryEditBa
 def _git(repo: Path, *arguments: str, input_text: str | None = None,
          environment: dict[str, str] | None = None) -> str:
     from scripts.lib import build_folders
+    from scripts.lib.process_failure import failure_detail
     try:
         done = subprocess.run(["git", "-C", str(repo), *arguments], input=input_text, text=True,
                               capture_output=True, env=environment, timeout=60, check=False,
@@ -557,13 +560,18 @@ def _on_main(target: SharedRegistry) -> bool:
     return _git(target.repository, "symbolic-ref", "--short", "HEAD") == "main"
 
 
-def publish_pending(registry: Path) -> bool:
-    """Publish rows that main does not have yet; return False at once when main is busy."""
+def publish_pending(registry: Path, *, leave_to_merge: bool = False) -> bool:
+    """Publish rows that main does not have yet; return False at once when main is busy.
+
+    With `leave_to_merge`, also return False while a merge runs: its push adds the rows to main.
+    """
     from scripts.lib import main_push_lock, waiting_rows
     path = registry.resolve()
     target = _publish_repository(path)
     if (not isinstance(target, SharedRegistry) or path != DEFAULT_PATH.resolve()
             or os.environ.get("MODELS_CONFIG_PUBLISH") == "0"):
+        return False
+    if leave_to_merge and main_push_lock.merge_running(target.repository):
         return False
     head = _git(target.repository, "show", f"HEAD:{REGISTRY_PATH}") + "\n"
     if not waiting_rows.move_marker(target.repository).exists() and not registry_rows.changes(head, registry_text(path)):
@@ -652,6 +660,9 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
         return SavedRegistry(result, changed, RegistryPublication.DEFERRED)
     from scripts.lib import main_push_lock
     try:
+        if main_push_lock.merge_running(target.repository):
+            # Main must not move under a merge; its push publishes the rows.
+            return SavedRegistry(result, changed, RegistryPublication.DEFERRED, "the running merge adds the rows to main")
         with ExitStack() as locks:
             if _on_main(target):
                 locks.enter_context(main_push_lock.main_push_lock(target.repository))
@@ -781,12 +792,14 @@ def main() -> int:
     arguments = parser.parse_args(namespace=Arguments())
     try:
         if arguments.command == "cli-tier":
+            from scripts.lib import conf
             config = conf.read("cli")
             key = f"{arguments.task}.codex.service_tier"
             if config.effective_key(key) in config.keys():
                 print(config.text(key))
             return 0
         if arguments.command == "cli-rows":
+            from scripts.lib import conf
             config = conf.read("cli")
             suffix = f".{arguments.family}.model"
             for key in config.keys():

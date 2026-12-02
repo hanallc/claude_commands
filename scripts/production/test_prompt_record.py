@@ -1,0 +1,181 @@
+"""Tests for the queued and imported lines of the prompt record (List 923)."""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import pwd
+import subprocess
+import tempfile
+import threading
+import unittest
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from importlib import import_module
+from pathlib import Path
+from types import SimpleNamespace
+from typing import cast, override
+from unittest.mock import patch
+
+from scripts.lib import prompt_ledger
+from scripts.production import behavior_request, prompt_record
+
+NOW = datetime(2026, 11, 30, 20, 0, tzinfo=UTC)
+
+
+def typed_row(text: str, moment: datetime) -> dict[str, object]:
+    return {"type": "user", "origin": {"kind": "human"}, "turnOrigin": "human", "promptSource": "typed",
+            "timestamp": moment.isoformat(), "message": {"role": "user", "content": text}}
+
+
+def queued_row(text: str, moment: datetime) -> dict[str, object]:
+    return {"type": "attachment", "isSidechain": False, "timestamp": moment.isoformat(),
+            "attachment": {"type": "queued_command", "prompt": text, "source_uuid": "fixture", "commandMode": "prompt",
+                           "origin": {"kind": "human"}, "timestamp": moment.isoformat(), "humanTurn": True}}
+
+
+def tool_row(text: str) -> dict[str, object]:
+    return {"type": "user", "toolUseResult": text, "message": {"role": "user", "content": text}}
+
+
+class PromptRecordTests(unittest.TestCase):
+    home: Path = Path()
+    folder: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="prompt-record-")))
+        self.home = root / "home"
+        self.folder = root / "ledger"
+        config = root / "config"
+        config.mkdir()
+        _ = (config / "prompt_ledger.conf").write_text(
+            f"# text: nonempty path\ndirectory={self.folder}\n# whole: 1..120\nmatch_seconds=10\n")
+        self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config)}))
+        _ = self.enterContext(patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(self.home))))
+
+    def session(self, name: str, *rows: dict[str, object], account: str = ".claude3") -> Path:
+        path = self.home / account / "projects" / "-fixture" / f"{name}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as stream:
+            _ = stream.write("".join(json.dumps(row) + "\n" for row in rows))
+        return path
+
+    def lines(self) -> list[dict[str, str]]:
+        return [cast(dict[str, str], json.loads(text)) for path in prompt_ledger.month_files(self.folder)
+                for text in path.read_text().splitlines()]
+
+    def sources(self) -> list[tuple[str, str, str]]:
+        return [(line["session_id"], line["prompt_sha256"], line["source"]) for line in self.lines()]
+
+    def test_the_import_adds_the_prompts_of_the_last_days_once(self) -> None:
+        old = NOW - timedelta(days=8)
+        first = self.session("s1", typed_row("old words", old), typed_row("go for it", NOW - timedelta(days=2)),
+                             tool_row("go for it"), queued_row("queued words", NOW - timedelta(hours=1)))
+        second = self.session("s2", typed_row("other words", NOW - timedelta(minutes=5)), account=".claude")
+        stale = self.session("s3", typed_row("stale words", old))
+        os.utime(stale, (old.timestamp(), old.timestamp()))
+        self.assertEqual(prompt_record.import_recent(NOW), 3)
+        self.assertEqual(self.sources(), [("s1", prompt_ledger.digest("go for it"), "imported"),
+                                          ("s1", prompt_ledger.digest("queued words"), "imported"),
+                                          ("s2", prompt_ledger.digest("other words"), "imported")])
+        self.assertTrue(all(line["imported_at"] == "2026-11-30T20:00:00.000+00:00" for line in self.lines()))
+        self.assertEqual(prompt_ledger.chain(self.folder)[0], [])
+        state = cast(object, json.loads((self.folder / prompt_record.STATE_NAME).read_text()))
+        self.assertEqual(state, {"start": NOW.isoformat(), "offsets": {
+            "s1": first.stat().st_size, "s2": second.stat().st_size, "s3": stale.stat().st_size}})
+        index = prompt_ledger.Index.current()
+        self.assertTrue(index.has("s1", "go for it", NOW - timedelta(days=2)))
+        self.assertFalse(index.has("s1", "old words", old))
+        _ = self.session("s1", typed_row("new words", NOW))
+        self.assertEqual(prompt_record.import_recent(NOW + timedelta(days=1)), 0)
+        self.assertEqual(len(self.lines()), 3)
+
+    def test_a_running_import_keeps_a_second_one_out(self) -> None:
+        _ = self.session("s1", typed_row("go for it", NOW))
+        self.folder.mkdir(parents=True)
+        with (self.folder / prompt_record.IMPORT_LOCK_NAME).open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            self.assertEqual(prompt_record.import_recent(NOW), 0)
+        self.assertEqual(self.lines(), [])
+        self.assertFalse((self.folder / prompt_record.STATE_NAME).exists())
+
+    def test_a_quote_check_during_the_import_waits_and_counts_the_quote(self) -> None:
+        path = self.session("s1", typed_row("go for it", NOW - timedelta(minutes=5)))
+        self.folder.mkdir(parents=True)
+        counted: list[list[str]] = []
+        check = threading.Thread(target=lambda: counted.append(
+            [words.text for words in behavior_request.transcript_words(path)]))
+        with (self.folder / prompt_record.IMPORT_LOCK_NAME).open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            check.start()
+            check.join(0.5)
+            self.assertTrue(check.is_alive(), "the check waits while the import runs")
+            run_import = cast(Callable[[Path, datetime, int], int], getattr(prompt_record, "_import"))
+            self.assertEqual(run_import(self.folder, NOW, prompt_record.IMPORT_DAYS), 1)
+        check.join(10)
+        self.assertFalse(check.is_alive())
+        self.assertEqual(counted, [["go for it"]])
+
+    def test_a_quote_check_with_no_import_does_not_wait(self) -> None:
+        path = self.session("s1", typed_row("go for it", NOW - timedelta(minutes=5)))
+        self.assertEqual(list(behavior_request.transcript_words(path)), [])
+
+    def test_queued_words_are_recorded_from_the_offset_once(self) -> None:
+        path = self.session("s1", queued_row("before the import", NOW - timedelta(hours=1)))
+        record_queued = prompt_record.record_queued
+        record_queued(path)
+        self.assertEqual(self.lines(), [], "before the import the record has no start")
+        _ = prompt_record.import_recent(NOW)
+        # A queued row written after the read can carry a time before the start; it is new all the same.
+        _ = self.session("s1", tool_row("tool output"), queued_row("hold the fixture", NOW - timedelta(seconds=30)))
+        with path.open("a") as stream:
+            _ = stream.write(json.dumps(queued_row("half written", NOW))[:40])
+        record_queued(path)
+        record_queued(path)
+        self.assertEqual(self.sources(), [("s1", prompt_ledger.digest("before the import"), "imported"),
+                                          ("s1", prompt_ledger.digest("hold the fixture"), "queued")])
+        with path.open("a") as stream:
+            _ = stream.write(json.dumps(queued_row("half written", NOW))[40:] + "\n")
+        record_queued(path)
+        self.assertEqual(self.sources()[-1], ("s1", prompt_ledger.digest("half written"), "queued"))
+        self.assertEqual(len(self.lines()), 3)
+        self.assertEqual(prompt_ledger.chain(self.folder)[0], [])
+
+    def test_a_session_new_to_the_record_keeps_its_rows_before_the_start_out(self) -> None:
+        _ = prompt_record.import_recent(NOW)
+        path = self.session("s9", queued_row("forged before", NOW - timedelta(minutes=1)),
+                            queued_row("typed after", NOW + timedelta(minutes=1)))
+        prompt_record.record_queued(path)
+        self.assertEqual(self.sources(), [("s9", prompt_ledger.digest("typed after"), "queued")])
+
+    def test_only_a_session_file_in_an_account_is_read(self) -> None:
+        _ = prompt_record.import_recent(NOW)
+        outside = self.home / "elsewhere" / "s1.jsonl"
+        outside.parent.mkdir(parents=True)
+        _ = outside.write_text(json.dumps(queued_row("hold it", NOW + timedelta(minutes=1))) + "\n")
+        prompt_record.record_queued(outside)
+        self.assertEqual(self.lines(), [])
+
+    def test_queued_words_are_recorded_only_from_the_session_transcript(self) -> None:
+        _ = prompt_record.import_recent(NOW)
+        path = self.session("s1", queued_row("hold it", NOW + timedelta(minutes=1)))
+        for session in ("s2", "s1"):
+            self.assertEqual(prompt_record.main(["queued", session, str(path)]), 0)
+        self.assertEqual(self.sources(), [("s1", prompt_ledger.digest("hold it"), "queued")])
+
+    def test_the_stop_hook_starts_the_queued_read_in_its_own_process(self) -> None:
+        hook = import_module("scripts.hooks.stop-conversation-pause")
+        record = cast(Callable[[str, str], None], getattr(hook, "_record_queued"))
+        with patch.object(subprocess, "Popen") as popen:
+            record("s1", "")
+            popen.assert_not_called()
+            record("s1", "/fixture/s1.jsonl")
+        command = cast(list[str], popen.call_args.args[0])
+        self.assertEqual(Path(command[1]).resolve(), Path(prompt_record.__file__).resolve())
+        self.assertEqual(command[2:], ["queued", "s1", "/fixture/s1.jsonl"])
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

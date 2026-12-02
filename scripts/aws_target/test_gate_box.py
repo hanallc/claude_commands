@@ -27,7 +27,7 @@ from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.python_startup import sitecustomize as python_startup
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import gate
-from scripts.test_times import gate_record
+from scripts.test_times import gate_record, module_run
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -35,26 +35,6 @@ TRANSFER_MARKER = 'fixture-transfer-query-marker'
 
 
 class GateBoxTests(unittest.TestCase):
-    def test_old_candidate_reads_both_wire_modes_from_its_commit(self) -> None:
-        repo = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        _ = gate.checked_git(repo, 'init', '-q')
-        runner = repo / 'scripts/production/merge_gate.py'
-        runner.parent.mkdir(parents=True)
-        _ = runner.write_text('''from enum import Enum
-
-class SuiteMode(Enum):
-    MERGE_GATE = "merge-gate"
-    TARGETED_TEST = "targeted-test"
-''')
-        _ = gate.checked_git(repo, 'add', '.')
-        _ = gate.checked_git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
-                             'commit', '-qm', 'Add the old gate layout')
-        candidate = gate.checked_git(repo, 'rev-parse', 'HEAD')
-        runner.unlink()
-        for mode in gate.SuiteMode:
-            with self.subTest(mode=mode):
-                self.assertTrue(cloud_gate.accepts_suite_mode(repo, candidate, mode))
-
     def test_paired_guest_uploads_warm_up_round_and_finish_stages_in_run_order(self) -> None:
         fixture = trial_tests.PairedTrialTests()
         self.addCleanup(fixture.doCleanups)
@@ -190,7 +170,6 @@ subprocess.run = fail_log_put
         self.assertNotIn('basedpyright', gate_box.GUEST)
         startup = repr(inspect.getsource(python_startup))
         self.assertIn(startup, gate_box.GUEST)
-        self.assertNotIn('merge_gate', gate_box.GUEST)
         self.assertIn('gate_runner.SelectedModules', gate_box.CANDIDATE_GUEST)
         self.assertIn("'HEAD^{tree}'", gate_box.GUEST)
         self.assertIn("'update-ref', 'refs/remotes/origin/main', gate_request['origin_main']", gate_box.GUEST)
@@ -471,7 +450,7 @@ subprocess.run = fail_log_put
     def test_candidate_accepts_the_new_suite_mode_values(self) -> None:
         for mode in gate.SuiteMode:
             with self.subTest(mode=mode):
-                self.production_boot_stubs(('transient result upload',), mode=mode, wire=False)
+                self.production_boot_stubs(('transient result upload',), mode=mode)
 
     def test_candidate_without_entry_point_publishes_named_refusal(self) -> None:
         self.production_boot_stubs(('',), candidate_change='missing')
@@ -486,7 +465,6 @@ with mock.patch.object(gate, 'process_memory_mib'):
     compile(gate_box.GUEST, '<bootstrap>', 'exec')
     startup = repr(inspect.getsource(python_startup))
     assert startup in gate_box.GUEST
-    assert 'merge_gate' not in gate_box.GUEST.replace(startup, '')
     assert 'inspect.getsource' not in gate_box.GUEST
 '''
         reply = subprocess.run([sys.executable, '-c', code], cwd=ROOT, capture_output=True, text=True,
@@ -494,7 +472,7 @@ with mock.patch.object(gate, 'process_memory_mib'):
         self.assertEqual(reply.returncode, 0, reply.stdout + reply.stderr)
 
     def production_boot_stubs(self, failures: tuple[str, ...], *, candidate_change: str = '',
-                              mode: gate.SuiteMode = gate.SuiteMode.GATE, wire: bool = True) -> None:
+                              mode: gate.SuiteMode = gate.SuiteMode.GATE) -> None:
         stages = ['boot', 'tool preparation', 'tools ready', 'bwrap ready', 'tools checked',
                   'source ready', 'tests start', 'result upload']
         boot_errors = {
@@ -519,7 +497,7 @@ with mock.patch.object(gate, 'process_memory_mib'):
                 if failure == 'boot error record':
                     box.mkdir()
                     _ = (box / 'boot-error.json').write_text('{"verdict":"error","error":"previous boot"}')
-                for name in ('scripts', 'scripts/production', 'scripts/aws_target', 'scripts/lib', 'config'):
+                for name in ('scripts', 'scripts/production', 'scripts/aws_target', 'scripts/lib', 'scripts/test_times', 'config'):
                     folder = repo / name
                     folder.mkdir(parents=True, exist_ok=True)
                     if name != 'config':
@@ -532,17 +510,27 @@ with mock.patch.object(gate, 'process_memory_mib'):
                     _ = (library / name).write_bytes((ROOT / 'scripts/lib' / name).read_bytes())
                 _ = (library / 'build_folders.py').write_text(
                     'from pathlib import Path\ndef configured_gate_root(): return Path("/fixture/gate-root")\n')
-                _ = (repo / 'config/cloud_gate.conf').write_text('# range: 10..300\nresult_margin_s=60\n')
+                _ = (repo / 'config/cloud_gate.conf').write_text(
+                    '# range: 10..300\nresult_margin_s=60\n# range: 0.001..\ngate_box_module_memory_gib=5.5\n')
+                _ = (repo / 'scripts/test_times/module_run.py').write_text(
+                    f'RECORD_USED_READS = {module_run.RECORD_USED_READS!r}\n')
                 _ = (repo / 'scripts/production/gate.py').write_text(
                     'from __future__ import annotations\nfrom types import SimpleNamespace\nfrom enum import Enum\nfrom typing import override\nimport os\n'
                     + inspect.getsource(gate.SuiteMode)
-                    + 'WholeMachine = lambda times: times\nSelectedModules = tuple\nGateBoxParent = lambda path: f"box {path}"\n'
+                    + 'BoxModuleMemoryStop = lambda gib: SimpleNamespace(gib=gib)\n'
+                    + 'WholeMachine = lambda times, *, module_memory_stop: SimpleNamespace(module_memory_stop=module_memory_stop)\n'
+                    + 'SelectedModules = tuple\nGateBoxParent = lambda path: f"box {path}"\n'
                     + 'gate_record = SimpleNamespace(GateTimeLimit=lambda seconds: seconds, NoGateTimeLimit=lambda reason: reason)\n'
+                    + 'def box_type_dirs(requested, checker): return (*requested, checker)\n'
                     + 'def run_suites(*args, **kwargs):\n'
                     + '    if os.environ["FAIL_STAGE"] == "tests start": raise RuntimeError("fixture tests start failure")\n'
+                    + '    with open(os.environ["FIXTURE"] + "/received-types", "w") as output: output.write(" ".join(args[1]))\n'
                     + '    with open(os.environ["FIXTURE"] + "/received-limit", "w") as output: output.write(str(kwargs["time_limit"]))\n'
                     + '    with open(os.environ["FIXTURE"] + "/received-mode", "w") as output: output.write(kwargs["mode"].value)\n'
                     + '    with open(os.environ["FIXTURE"] + "/received-location", "w") as output: output.write(kwargs["suite_location"])\n'
+                    + '    with open(os.environ["FIXTURE"] + "/received-memory-stop", "w") as output:\n'
+                    + '        output.write(str(kwargs["machine"].module_memory_stop.gib))\n'
+                    + '    with open(os.environ["FIXTURE"] + "/received-record", "w") as output: output.write(os.environ.get("RECORD_USED_READS", ""))\n'
                     + '    return SimpleNamespace(passed=True, jobs=(), seconds=1, peak_memory_mib=0)\n')
                 _ = (repo / 'scripts/aws_target/gate_box.py').write_text(
                     'import json\nfrom pathlib import Path\nfrom typing import cast\n'
@@ -572,13 +560,14 @@ def run_guest(root, links, result):
     raise subprocess.CalledProcessError(22, ['curl', url])
 ''')
                 _ = (root / 'source.py').write_text(gate_box.GUEST)
-                request_mode = mode.wire if wire else mode.value
                 source_fields = ({'source_form': 'current-files', 'origin_main_tree': 'e' * 40}
                                  if failure == 'source rejection upload' else {})
                 _ = (root / 'request.json').write_text(json.dumps({
                     'clone_url': 'https://example.invalid/repo.git', 'origin_main': 'b' * 40, 'modules': [],
-                    'mode': request_mode,
-                    'head': 'e' * 40, 'dirty_paths': ['scripts/fixture/test_one.py'], **source_fields}))
+                    'mode': mode.value, 'type_dirs': ['scripts'], 'type_checker': 'basedpyright==1.39.10',
+                    'head': 'e' * 40, 'dirty_paths': ['scripts/fixture/test_one.py'], **source_fields,
+                    # Only a merge gate request asks the box to record used reads.
+                    **({'record_used_reads': True} if mode is gate.SuiteMode.GATE else {})}))
                 # Isolated mode, no site import and late imports keep each stub start small.
                 stub = '#!' + sys.executable + ' -IS\n' + r'''import os, pathlib, sys
 root = pathlib.Path(os.environ['FIXTURE'])
@@ -717,7 +706,7 @@ elif name == 'runuser':
                     command.chmod(0o700)
                 (tools / 'python3').symlink_to(sys.executable)
                 links = {'production': 'true', 'gate_time_limit_s': '2.5', 'expires': '1800000000', 'step': 'size', 'region': 'us-west-2',
-                         'attempt': 'attempt', 'commit': 'a' * 40, 'tree': 'c' * 40, 'mode': request_mode,
+                         'attempt': 'attempt', 'commit': 'a' * 40, 'tree': 'c' * 40, 'mode': mode.value,
                          'origin': 'https://example.invalid/repo.git', 'guest': 'https://fixture.invalid/requests/attempt.guest.py',
                          'source': 'https://fixture.invalid/source/snapshot.bundle',
                          'request': 'https://fixture.invalid/requests/attempt.json',
@@ -874,6 +863,12 @@ elif name == 'runuser':
                         self.assertEqual(limit, 2.5)
                     self.assertEqual((root / 'received-mode').read_text(), mode.value)
                     self.assertEqual((root / 'received-location').read_text(), 'box /fixture/gate-root')
+                    self.assertEqual((root / 'received-memory-stop').read_text(), '5.5')
+                    recording = mode is gate.SuiteMode.GATE
+                    self.assertEqual((root / 'received-record').read_text(), '1' if recording else '')
+                    self.assertEqual('used reads: recorded for 0 of 0 modules' in (box / 'gate.log').read_text(), recording)
+                    # The box gives the requested type dirs and type checker to its own install step.
+                    self.assertEqual((root / 'received-types').read_text(), 'scripts basedpyright==1.39.10')
                     self.assertEqual(reply.returncode, 0, log + reply.stderr)
                     result = results[-1]
                     self.assertGreaterEqual(float(str(result['nix_ready_at'])), int(str(result['user_data_started_at'])))
@@ -932,10 +927,10 @@ elif name == 'runuser':
         job = gate.GateJobResult("fixture", "test_one.py", 0, 2, "")
         run = gate.GateRun((job,), 2, 0, coverage=ModuleCoverage.SUBSET)
         affected = gate_box.completion_record(
-            run, "attempt", "commit", "tree", "remote-host", 9, 15, "targeted-test")
+            run, "attempt", "commit", "tree", "remote-host", 9, 15, "test-affected")
         self.assertEqual(affected["selection"], "affected")
         self.assertEqual(affected["step"], "test-affected")
-        for mode in ("targeted-test", "merge-gate"):
+        for mode in ("test-affected", "gate"):
             with self.subTest(mode=mode):
                 record = gate_box.completion_record(
                     run, "attempt", "commit", "tree", "remote-host", 9, 15, mode, split=True)
@@ -947,16 +942,15 @@ elif name == 'runuser':
             job = gate.GateJobResult("fixture", "test_one.py", 0, 2, "")
             run = gate.GateRun((job,), 2, 0)
             keys = {"attempt": "attempt", "commit": "commit", "tree": "tree"}
-            guest_record = gate_box.completion_record(run, "attempt", "commit", "tree", "remote-host", 9, 15, "merge-gate")
+            guest_record = gate_box.completion_record(run, "attempt", "commit", "tree", "remote-host", 9, 15, "gate")
             self.assertEqual(guest_record["selection"], "full")
-            guest_record["step"] = "merge-gate"
             row: dict[str, object] = {
                 **keys, "host": "remote-host", "verdict": "pass", "gate": gate_box.encode_run(run),
                 "record": guest_record,
             }
             cloud_gate.save(folder / "outcome.json", {"status": "complete", "result": row})
             _ = (folder / "gate.log").write_text("")
-            for mode, split, selection in (("merge-gate", True, "subset"), ("targeted-test", False, "affected")):
+            for mode, split, selection in (("gate", True, "subset"), ("test-affected", False, "affected")):
                 with self.subTest(mode=mode, split=split):
                     request: dict[str, object] = {
                         **keys, "head": "head", "mode": mode, "modules": ["scripts/fixture/test_one.py"], "split": split,
@@ -1053,9 +1047,14 @@ elif name == 'runuser':
             meminfo = Path(folder) / 'meminfo'
             _ = meminfo.write_text('MemTotal:       131072000 kB\nMemFree:          1000 kB\nMemAvailable:   100000000 kB\n')
             used = subprocess.run(['awk', gate_box.MEMORY_USED_AWK, str(meminfo)], capture_output=True, text=True, check=True)
+            pressure = Path(folder) / 'io'
+            _ = pressure.write_text('some avg10=41.27 avg60=12.00 avg300=3.00 total=900\nfull avg10=30.00 avg60=9.00 avg300=2.00 total=700\n')
+            waited = subprocess.run(['awk', gate_box.IO_WAIT_AWK, str(pressure)], capture_output=True, text=True, check=True)
+        self.assertEqual(waited.stdout, '41.27\n')
         self.assertEqual(int(used.stdout), (131072000 - 100000000) * 1024)
         loop = gate_box.log_push_loop({}, 5)
-        self.assertIn('cpu_busy_percent=%s memory_used_bytes=%s\\n', loop)
+        self.assertIn('io_some_avg10=%s cpu_busy_percent=%s memory_used_bytes=%s\\n', loop)
+        self.assertIn(f'"$(awk {shlex.quote(gate_box.IO_WAIT_AWK)} /proc/pressure/io 2>/dev/null || echo -)"', loop)
         self.assertIn(f'"$(awk {shlex.quote(gate_box.MEMORY_USED_AWK)} /proc/meminfo)"', loop)
         self.assertIn("output.write(f'gate_pid={os.getpid()}\\n')", gate_box.CANDIDATE_GUEST)
 

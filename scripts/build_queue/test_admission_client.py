@@ -92,6 +92,16 @@ def setUpModule() -> None:
 
 
 class ClientTests(unittest.TestCase):
+    def test_disk_event_follows_each_change_of_the_mac_disk_exclusions(self) -> None:
+        for replies, expected in (((("mac",), ("mac",), (), ()), ["disk mac", "disk "]), (((),), [])):
+            with self.subTest(replies=replies):
+                events: list[str] = []
+                output = client.WaitOutput(on_event=events.append)
+                for exclusions in replies:
+                    output.placement_notices(wire.PlacementWait("episode", 0.0, 1, (), WAIT,
+                                                                mac_disk_exclusions=exclusions), placement_events=True)
+                self.assertEqual(events, expected)
+
     def test_stale_outer_markers_do_not_refuse_admission(self) -> None:
         for case in ("other-queue", "dead-holder", "released", "reused-pid"):
             with self.subTest(case=case), AdmissionFixture() as fixture:
@@ -4860,3 +4870,50 @@ class ClientTests(unittest.TestCase):
             request, = transport.requests
             assert isinstance(request, wire.AdmitRequest)
             self.assertIsInstance(request.run, wire.NoRun)
+
+
+class ReloadCommandTests(unittest.TestCase):
+    """`reload` names the actor, the reload time, the revision and the run counts (List 1066)."""
+
+    PRODUCER: staff.StaffRow = staff.StaffRow(staff.StaffId("bob-id"), "producer", "bob", staff.StaffRoot(),
+                              current_session=staff.StaffId("bob-session"))
+
+    @staticmethod
+    def reading(waiting: int, running: int) -> records.QueueRead:
+        view = mock.Mock(waiting=tuple(range(waiting)), running=tuple(range(running)))
+        return cast(records.QueueRead, mock.Mock(view=view))
+
+    def run_reload(self, answer: wire.Ok | wire.Refused, words: str) -> tuple[int, str, str]:
+        _ = self.enterContext(mock.patch.object(staff, "local_snapshot",
+                                                return_value=staff.StaffSnapshot((self.PRODUCER,))))
+        _ = self.enterContext(mock.patch.object(client, "view", side_effect=[self.reading(19, 26), self.reading(19, 26)]))
+        reload = self.enterContext(mock.patch.object(client, "reload_service", return_value=answer))
+        output, errors = io.StringIO(), io.StringIO()
+        with (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "bob-session"}),
+              redirect_stdout(output), redirect_stderr(errors)):
+            status = client.main(["reload", "--words", words])
+        if words.strip():
+            reload.assert_called_once_with("bob-session", words)
+        else:
+            reload.assert_not_called()
+        return status, output.getvalue(), errors.getvalue()
+
+    def test_reload_prints_the_actor_the_time_the_revision_and_the_counts(self) -> None:
+        status, output, _ = self.run_reload(wire.Ok(), "AWS reads stuck since 10:56")
+        self.assertEqual(status, 0)
+        first, second, third = output.splitlines()
+        self.assertRegex(first, r'^Reload requested by bob at \d\d:\d\d:\d\d \S+: "AWS reads stuck since 10:56"\.$')
+        self.assertRegex(second, r"^The service reloaded in \d+\.\d s \(revision \S+\)\.$")
+        self.assertEqual(third, "Waiting runs: 19 before, 19 after. Running runs: 26 before, 26 after.")
+
+    def test_reload_prints_the_refusal_and_exits_2(self) -> None:
+        refusal = wire.Refused(service.RELOAD_REFUSAL)
+        status, output, errors = self.run_reload(refusal, "AWS reads stuck")
+        self.assertEqual((status, output), (2, ""))
+        self.assertEqual(errors, f"Refused: {service.RELOAD_REFUSAL}.\n")
+        self.assertTrue(errors.endswith("Send the reason to your showrunner.\n"))
+
+    def test_reload_without_words_is_refused_before_a_request(self) -> None:
+        status, _, errors = self.run_reload(wire.Ok(), " ")
+        self.assertEqual(status, 2)
+        self.assertIn("a reload needs the reason in words", errors)

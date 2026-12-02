@@ -129,7 +129,7 @@ def _read_run_history(path: Path) -> CompleteRunHistory | IncompleteRunHistory:
     for line in lines:
         try:
             event = cast(object, json.loads(line))
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             event = None
         if not isinstance(event, dict):
             complete = False
@@ -280,7 +280,7 @@ def plan_runs(plan_path: Path, *,
                   else staff.StaffSnapshot(()))
     matches: list[tuple[float, str, Path]] = []
     for path, event in starts:
-        owner = unit_runs.run_owner(event, record)
+        owner = unit_runs.recorded_run_owner(event, record)
         fields = dict(event)
         if isinstance(owner, staff.StaffRow):
             pass_recorder.staff_paths(fields, owner)

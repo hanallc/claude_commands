@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TextIO, TypedD
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from scripts.agents import detached_run_record
+from scripts.alerts import switch
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.user_zone import user_zone
 from scripts.build_hold import owning_session as session_owner
@@ -817,10 +818,16 @@ def holder_address(key: str) -> str:
     return key if member is not None else f"session:{key}"
 
 
+# The Build hold notices row on the Alerts page (scripts/alerts/registry.py).
+NOTICES_ALERT = 65
+
+
 def send_holder_message(key: str, text: str) -> HolderMessageSent | HolderMessageFailed:
-    """Send one holder message within the configured timeout."""
+    """Send one holder message within the configured timeout. A switched-off alert counts as sent."""
     from scripts.lib import conf
 
+    if not switch.allowed(NOTICES_ALERT):
+        return HolderMessageSent()
     try:
         with conf.diagnostics(report=False):
             timeout = conf.read("build_targets").number("hold_sender_timeout_seconds")
@@ -1870,7 +1877,12 @@ def send_release(entry: ReleaseEntry, socket: str, notice: str) -> ReleaseNotice
 
 
 def send_release_to(entries: Sequence[ReleaseEntry], address: str, notice: str) -> ReleaseNoticeResult:
-    """Send the same release text to a session socket or a Codex thread. Name each session of the entries once."""
+    """Send the same release text to a session socket or a Codex thread. Name each session of the entries once.
+
+    A switched-off alert counts as delivered.
+    """
+    if not switch.allowed(NOTICES_ALERT):
+        return ReleaseDelivered()
     sessions = list(dict.fromkeys(entry["session_id"] for entry in entries))
     notice += f" Session {sessions[0]}." if len(sessions) == 1 else f" Sessions {', '.join(sessions)}."
     try:
@@ -2004,6 +2016,8 @@ def run_director(entry: ReleaseEntry, membership: staff.StaffSnapshot | None) ->
 
 
 def send_release_broadcast(notice: str) -> None:
+    if not switch.allowed(NOTICES_ALERT):
+        return
     script = Path(__file__).resolve().parent.parent / "production" / "broadcast.py"
     result = subprocess.run([str(Path(__file__).resolve().parents[1] / "lib/py"), str(script), "--from", "build-hold", "--all", notice],
                             capture_output=True, text=True)
@@ -2132,8 +2146,12 @@ def release_delivery(result: ReleaseNoticeResult, *, run: bool) -> DeliveryOutco
             return "DeliveryFailed"
 
 
-def release_cycle(directory: Path, name: str, *, resume: bool = False,
+HOLD_CONTINUES = "hold continues: its end time is later."
+
+
+def release_cycle(directory: Path, name: str, *, resume: bool = False, ended_by: datetime | None = None,
                   clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> str:
+    """Release the hold of `name`. With `ended_by`, release it only when its end time is at or before that instant."""
     with release_lock(directory) as held:
         path = holder_path(directory, name)
         if not path.is_file():
@@ -2155,6 +2173,8 @@ def release_cycle(directory: Path, name: str, *, resume: bool = False,
             if holds:
                 raise ValueError(resume_refusal(holds))
         holder = read_holder(path)
+        if ended_by is not None and not release_overdue(holder.release, ended_by):
+            return HOLD_CONTINUES
         state = read_holders(directory)
         intent: ReleaseIntent | NoReleaseIntent = NoReleaseIntent()
         if isinstance(state, ActiveHolders) and len(state.holders) == 1:

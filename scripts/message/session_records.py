@@ -387,11 +387,13 @@ def session_liveness(session_id: str, registry: RegistryRead | None = None, *, d
     """Find a running session and its PID within the registry read deadline.
 
     Report unknown liveness if the registry or process identity is unreadable.
+    An incomplete record that proves another conversation, such as one still starting, leaves the answer known.
     Pass one registry read to check multiple sessions."""
     reading = _liveness_registry.get() if registry is None else registry
     if isinstance(reading, ReadCurrentRegistry):
         try:
-            reading = read_registry() if deadline == math.inf else read_registry(deadline=deadline)
+            reading = (read_registry(for_session=session_id) if deadline == math.inf
+                       else read_registry(for_session=session_id, deadline=deadline))
         except RegistryReadExpired as error:
             observed = next(_session_observations(session_id, error.registry), None)
             if observed is None:
@@ -403,7 +405,7 @@ def session_liveness(session_id: str, registry: RegistryRead | None = None, *, d
 def session_processes(session_id: str) -> SessionProcesses | SessionLivenessUnknown:
     """Count all registered processes; incomplete evidence cannot prove a unique process."""
     pids: list[int] = []
-    for observed in _session_observations(session_id, read_registry()):
+    for observed in _session_observations(session_id, read_registry(for_session=session_id)):
         if isinstance(observed, SessionLivenessUnknown):
             return observed
         pids.append(observed.pid)

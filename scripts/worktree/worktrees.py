@@ -660,7 +660,21 @@ def push_destination_heads(repo: Path, url: str, *patterns: str) -> dict[str, st
     return {name: tip for tip, name in (line.split("\t", 1) for line in heads)}
 
 
-def origin_branch_state(record: WorktreeRecord) -> OriginBranchAbsent | OriginBranchRetained | CheckedOriginTip | Kept:
+class OriginHeads:
+    """The heads of each push destination, read once for a scan of many worktrees."""
+
+    def __init__(self) -> None:
+        self._heads: dict[tuple[Path, str], dict[str, str]] = {}
+
+    def tip(self, repo: Path, url: str, ref: str) -> str | None:
+        key = (repo.resolve(), url)
+        if key not in self._heads:
+            self._heads[key] = push_destination_heads(repo, url)
+        return self._heads[key].get(ref)
+
+
+def origin_branch_state(record: WorktreeRecord, heads: OriginHeads | None = None,
+                        ) -> OriginBranchAbsent | OriginBranchRetained | CheckedOriginTip | Kept:
     repo = Path(record.repo)
     ref = f"refs/heads/{record.branch}"
     if reason := origin_retention(ref):
@@ -669,7 +683,7 @@ def origin_branch_state(record: WorktreeRecord) -> OriginBranchAbsent | OriginBr
     if not urls:
         return OriginBranchAbsent()
     url = single_push_url(urls)
-    tip = push_destination_heads(repo, url, ref).get(ref)
+    tip = heads.tip(repo, url, ref) if heads else push_destination_heads(repo, url, ref).get(ref)
     if tip is None:
         return OriginBranchAbsent()
     return check_origin_landing(record, CheckedOriginTip(tip, url))
@@ -907,20 +921,20 @@ def check_landed_record(record: WorktreeRecord, snapshot: staff.StaffSnapshot,
     return None
 
 
-def review_present_record(record: WorktreeRecord) -> Kept:
+def review_present_record(record: WorktreeRecord, heads: OriginHeads | None = None) -> Kept:
     path, repo = Path(record.path), Path(record.repo)
     local = local_branch_tip(repo, record.branch)
     result = landed(record, f"refs/remotes/origin/{record.merge_branch}")
     if isinstance(result, NotLanded):
         detail = " ".join((*result.commits, *result.paths))
         return Kept(path, f"work has not landed: {detail}")
-    origin = origin_branch_state(record)
+    origin = origin_branch_state(record, heads)
     if isinstance(origin, Kept):
         return origin
     if local_branch_tip(repo, record.branch) != local:
         return Kept(path, "the local branch changed after the cleanup check")
-    if isinstance(record.layout, RecordedWorktreeOutput):
-        report_retained_folder(checked_output(record.layout), "the checkout landed")
+    if isinstance(record.layout, RecordedWorktreeOutput) and os.path.lexists(output := checked_output(record.layout)):
+        report_retained_folder(output, "the checkout landed")
     reason = "the checkout landed and requires manual review"
     report_retained_folder(path, reason)
     return Kept(path, reason)
@@ -931,7 +945,7 @@ def worktree_record_revision(path: Path) -> tuple[int, int, int]:
     return status.st_dev, status.st_ino, status.st_ctime_ns
 
 
-def end_absent_record(pending: PendingWorktreeEnd) -> Ended | Kept:
+def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.AdvertisedHeads) -> Ended | Kept:
     from scripts.lib import origin_deletion
 
     record = pending.record
@@ -945,8 +959,8 @@ def end_absent_record(pending: PendingWorktreeEnd) -> Ended | Kept:
     ref = f"refs/heads/{branch}"
     run = partial(git, repo, "--no-replace-objects", check=False)
     try:
-        evidence = merged_branch.read_cleanup_tips(run, branch)
-        merged_branch.require_on_main(run, evidence)
+        evidence = merged_branch.read_cleanup_tips(run, branch, heads)
+        merged_branch.require_on_main(run, evidence, heads=heads)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return Kept(path, f"{branch}: {' '.join(str(error).splitlines())}")
     tips = evidence.branches
@@ -1015,6 +1029,10 @@ def end_landed(repo: Path, merge_branch: str, *, present: bool | None = None) ->
         return [Kept(folder, str(error))]
     results: list[Ended | Kept] = []
     registered: dict[Path, str] | None = None
+    # One read of the origin heads serves every present worktree; the review only keeps or reports them.
+    heads = OriginHeads()
+    # One read per origin URL serves the tips of every absent record; the deletion lease guards a moved tip.
+    absent_heads = merged_branch.AdvertisedHeads()
     for path in records:
         if path.suffix != ".json":
             continue
@@ -1032,20 +1050,20 @@ def end_landed(repo: Path, merge_branch: str, *, present: bool | None = None) ->
                 if record.merge_branch != merge_branch:
                     continue
                 if present is not False:
-                    results.append(check_landed_record(record, snapshot, registered) or review_present_record(record))
+                    results.append(check_landed_record(record, snapshot, registered) or review_present_record(record, heads))
             elif present is not True:
-                results.append(finish_absent_record(PendingWorktreeEnd(record, path, revision)))
+                results.append(finish_absent_record(PendingWorktreeEnd(record, path, revision), absent_heads))
         except (Refused, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as record_error:
             results.append(Kept(tree_path, " ".join(str(record_error).splitlines())))
     return results
 
 
-def finish_absent_record(pending: PendingWorktreeEnd) -> Ended | Kept:
+def finish_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.AdvertisedHeads) -> Ended | Kept:
     """Keep a failed record for the next scan."""
     from scripts.production import staff
 
     try:
-        return end_absent_record(pending)
+        return end_absent_record(pending, heads)
     except (Refused, OSError, ValueError, KeyError, TypeError, staff.StaffRefused, subprocess.SubprocessError) as error:
         return Kept(Path(pending.record.path), " ".join(str(error).splitlines()))
 
@@ -1281,10 +1299,11 @@ def remove_git_checkout(path: Path, repository: Path, *, force: bool = False, re
         raise ValueError(f"{path}: cannot remove the main checkout")
     layout = worktree_output(path)
     reason = "the checkout is selected for removal"
-    output = checked_output(layout) if isinstance(layout, RecordedWorktreeOutput) else UnassignedOutput()
+    output = checked_output(layout) if isinstance(layout, RecordedWorktreeOutput) else None
+    present_output = output is not None and os.path.lexists(output)
 
     def report_output() -> None:
-        if isinstance(output, Path):
+        if output is not None and present_output:
             report_retained_folder(output, reason)
 
     registered = worktree_branches(repository)
@@ -1295,7 +1314,7 @@ def remove_git_checkout(path: Path, repository: Path, *, force: bool = False, re
     retain_checkout = os.path.lexists(path) or _is_registered_worktree(path, repository)
     if before_report is None:
         report_output()
-    if before_report is not None and (isinstance(output, Path) or retain_checkout):
+    if before_report is not None and (present_output or retain_checkout):
         before_report()
         report_output()
     if retain_checkout:

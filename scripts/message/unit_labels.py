@@ -12,12 +12,9 @@ from typing import cast
 from scripts.production import staff, showrunners
 from scripts.production import session_staff
 from scripts.lib import unit_runs
-from scripts.message.owner_role import OwnerRole as OwnerRole
+from scripts.message.owner_role import OWNER_NOT_RECORDED as OWNER_NOT_RECORDED, OwnerRole as OwnerRole
 from scripts.message.sessions import SessionRecord, running_sessions
 from scripts.lib.user_zone import user_zone_name
-
-
-OWNER_NOT_RECORDED = "owner not recorded"
 
 
 @dataclass(frozen=True)
