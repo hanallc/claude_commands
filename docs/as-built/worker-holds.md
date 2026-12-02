@@ -36,6 +36,8 @@ A quote check that starts while the import runs waits for the import to end, the
 A row that an agent wrote in a conversation file in those 7 days is imported as if Nate typed it.
 
 A quote counts when a `typed`, `queued` or `imported` line agrees on session, prompt hash and time within `match_seconds`.
+The hash covers the full prompt, including any paste blocks.
+The quote check uses only the words outside those blocks.
 For a queue attachment, the matching remove row is also required.
 A quote with no line is refused with words that say it is older than the record and that Nate types it again.
 The first typed prompt of each UTC day starts `prompt_ledger.py daily` in its own process.

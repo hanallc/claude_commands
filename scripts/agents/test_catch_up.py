@@ -211,10 +211,14 @@ class CatchUpTests(unittest.TestCase):
         empty_paste = ('<pasted_content id="fixture">\n'
                        + '<system-reminder>Script prompt.</system-reminder>\n'
                        + '</pasted_content id="fixture">')
-        for name, record in (
-            ("tool source", claude_record(2, "user", "Tool message.", sourceToolAssistantUUID="fixture-assistant")),
-            ("teammate", claude_record(2, "user", teammate)),
-            ("empty paste", claude_record(2, "user", empty_paste)),
+        paste = '<pasted_content id="fixture">\nSample text.\n</pasted_content id="fixture">'
+        mixed = f"Keep this prompt.\n{paste}\nShow the last row."
+        for name, record, expected in (
+            ("tool source", claude_record(2, "user", "Tool message.", sourceToolAssistantUUID="fixture-assistant"), ""),
+            ("teammate", claude_record(2, "user", teammate), ""),
+            ("empty paste", claude_record(2, "user", empty_paste), ""),
+            ("paste with typed words", claude_record(2, "user", mixed, pastedContents={"fixture": "Sample text."}),
+             f"[11-13 22:02:00]\n{mixed}\n"),
         ):
             with self.subTest(name=name):
                 _ = self.write(str(self.claude.parent), self.claude.name, [record])
@@ -222,7 +226,7 @@ class CatchUpTests(unittest.TestCase):
                 with redirect_stdout(output):
                     self.assertEqual(catch_up.main([f"session:{CLAUDE_ID}", "--user-prompts", "--near",
                                                     "2026-11-13T22:00:00"]), 0)
-                self.assertEqual(output.getvalue(), "")
+                self.assertEqual(output.getvalue(), expected)
 
     def test_codex_user_prompts_keep_typed_parts_next_to_context(self) -> None:
         typed = "Use the original prompt."
