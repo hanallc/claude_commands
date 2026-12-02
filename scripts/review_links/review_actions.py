@@ -1125,7 +1125,7 @@ def claim_saved_assignee_copy(delivery: change_page.MessageDelivery | change_pag
 def recover_interrupted_list_reports() -> None:
     """Complete native reports even when a delivery claim has no first-message marker."""
     pending = ([investigation.InvestigationPurpose.BUG_REPORT], [investigation.InvestigationPurpose.ENHANCEMENT],
-               [investigation.InvestigationPurpose.LIST_INVESTIGATION])
+               [investigation.InvestigationPurpose.TASK], [investigation.InvestigationPurpose.LIST_INVESTIGATION])
     try:
         owners = record_store.store_owners(record_store.RecordKind.INVESTIGATION, strict=True)
     except OSError as error:

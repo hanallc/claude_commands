@@ -515,6 +515,7 @@ New escalate holds retain their registered template and values.
 ### Repeated machine messages
 
 `repeat_guard` counts a resolved recipient once across send.py and detached result routes. A director fallback counts at the director boundary. The first two exact copies pass. Later exact copies to the same receiver are held. Arbitrary prose compares literally, including times, timestamps, PIDs, socket paths, message IDs and placeholders: these may be meaningful. Counter identity version 2 retires the old masked counters without dropping unfinished notices. Exact-text replay retained all 746 historical watchdog holds, so no producer-specific repeat key is needed.
+A held copy with a `--key` keeps its key claim. Thus the key window skips the next copies with that key, and the sender reads `SKIPPED`.
 
 `config/send_repeat_guard.conf` owns holding policy and notice deadlines.
 The caller uses a fixed 750 ms deadline for checks and events.

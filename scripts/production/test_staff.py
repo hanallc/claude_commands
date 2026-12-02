@@ -158,6 +158,23 @@ class NativeRuntimeIdentityTests(StaffCommandTestCase):
                 self.assertNotIn("unit_type", decoded.unknown_fields)
                 self.assertEqual(staff.unit_command(decoded), f"/unit:{unit_type}")
 
+    def test_set_code_mode_marks_only_a_unit_and_round_trips(self) -> None:
+        runner, unit, worker = self.tree()
+        self.assertNotIn("code_mode", unit.to_json())
+        marked = staff.set_code_mode(unit.id)
+        self.assertEqual(marked.code_mode, staff.CodeMode())
+        self.assertIs(marked.to_json()["code_mode"], True)
+        self.assertEqual(staff.StaffRow.from_json(marked.to_json()), marked)
+        self.assertEqual(staff.by_id(unit.id), marked)
+        self.assertEqual(staff.set_code_mode(unit.id), marked)
+        for row in (runner, worker):
+            with self.subTest(kind=row.kind), self.assertRaisesRegex(staff.StaffRefused, "requires a unit"):
+                _ = staff.set_code_mode(row.id)
+        for row, value in ((unit, False), (unit, "yes"), (runner, True)):
+            with (self.subTest(kind=row.kind, value=value),
+                  self.assertRaisesRegex(staff.StaffUnreadable, "invalid code_mode")):
+                _ = staff.StaffRow.from_json({**row.to_json(), "code_mode": value})
+
     def test_old_unit_defaults_to_direct_and_writes_the_type_on_change(self) -> None:
         _, unit, _ = self.tree()
         document = cast(dict[str, object], json.loads(self.staff_file.read_text()))

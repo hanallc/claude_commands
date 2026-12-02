@@ -25,6 +25,7 @@ from unittest import mock
 from scripts.build_queue import execution_identity
 from scripts.build_targets import build_targets
 from scripts.direct import verify_mac_offload_test_support
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lint import prebuild
 from scripts.lint.memory_test_support import (UNREACHABLE_WAIT_FIXTURE, UNREACHABLE_WAIT_FIXTURE_SECONDS,
                                               write_config_fixture,
@@ -2222,7 +2223,7 @@ select.select([], [], [], 2)
         _ = (self.repository / ".gitignore").write_text("staged-file.rs\n")
         _ = (snapshot / "staged-file.rs").write_text("staged source")
         git_environment = {name: value for name, value in self.environment.items() if not name.startswith("GIT_")}
-        git_environment.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        git_environment.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", **NO_DETACHED_MAINTENANCE})
         git = ["git", "-C", str(snapshot), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                "-c", "core.hooksPath=/dev/null"]
         _ = subprocess.run([*git, "init", "-q"], check=True, env=git_environment)

@@ -1066,7 +1066,10 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
     def test_remote_removal_bounds_claim_readers_and_receipt_checks(self) -> None:
         _ = write_config_fixture(conf.path("mac_test"), "mirror_root=~/mirrors\n")
         config = conf.path("copies")
-        _ = write_config_fixture(config, "git_timeout_seconds=8\n")
+        # The receiver deadline stays 6 s. The sender keeps 6 s, not 2 s, for the start of the fixture ssh and
+        # receiver interpreters, which a loaded gate makes slow (8.019 s of 8.0 s on Dec 1).
+        _ = write_config_fixture(config, "git_timeout_seconds=12\n")
+        _ = self.enterContext(mock.patch.object(copies, "MIRROR_REMOVAL_REPLY_RESERVE_SECONDS", 6.0))
         allowance = copies.load_config().git_timeout_seconds
         with self.subTest(wait="mixed receiver versions"):
             mirror = self.mirror_record(path=self.root / "wire-test")
