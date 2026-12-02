@@ -563,13 +563,19 @@ def mark_test_run_folder(folder: Path) -> Generator[None]:
         _test_run_folder = previous
 
 
+def _current_test_run_folder() -> Path | None:
+    """Return the private folder of the test run in this process, or None outside a test run."""
+    if _test_run_folder is not None:
+        return _test_run_folder
+    inherited = os.environ.get(TEST_RUN_FOLDER_ENV)
+    return Path(inherited).resolve() if inherited else None
+
+
 def _refuse_live_root_in_test(root: Path, configured: str) -> None:
     """Refuse a fixture build root that keeps the template value and holds the test run folder: it is the live root."""
     if "CONF_DIR" not in os.environ:
         return
-    run = _test_run_folder
-    if run is None and (inherited := os.environ.get(TEST_RUN_FOLDER_ENV)):
-        run = Path(inherited).resolve()
+    run = _current_test_run_folder()
     if run is None:
         return
     resolved = root.resolve()
@@ -613,10 +619,15 @@ def _root_for_paths(*paths: Path) -> Path:
 
     A path outside the root does not use the root, so only a path in the root gets the fixture check.
     A test socket folder under roots.system is outside the root (List 431 base red on natedev).
+    A path in the test run folder is private to the test. A direct run on natedev keeps that folder,
+    and its TMPDIR, under /build, so such a path gets no check either.
     """
     root, configured = _configured_build_root(UseConfiguredValue.CURRENT)
     resolved = root.resolve()
-    if configured is not None and any(_claim_locations(path, resolved) or path.resolve() == resolved for path in paths):
+    run = _current_test_run_folder()
+    if configured is not None and any((_claim_locations(path, resolved) or path.resolve() == resolved)
+                                      and not (run is not None and path.resolve().is_relative_to(run))
+                                      for path in paths):
         _refuse_live_root_in_test(root, configured)
     return resolved
 
