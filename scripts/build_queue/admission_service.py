@@ -6907,6 +6907,8 @@ done
             if isinstance(attempt.state, placement.ClosedAssignment)
             and isinstance(report, placement.TerminalAttemptReport)
             and isinstance(report.outcome, BeforeLaunchRefusal)
+            and not (report.outcome == GUEST_SETTLED_WITHOUT_START
+                     and is_mac_linux_guest(attempt.assignment.destination))
             and isinstance(attempt.provider, placement.ProviderClaimReference)
             and attempt.provider.provider == destination.provider and attempt.provider.target == destination.target
             and scopes_overlap(attempt.provider.scope, destination.scope, mac=destination.provider == "mac"))

@@ -3925,6 +3925,29 @@ class LocalHoldPlacementTests(unittest.TestCase):
             self.assertEqual(server.retained_claim_eligibility(request.episode, destination, released, placement.AllowedHost()),
                              placement.AllowedHost())
 
+    def test_settled_guest_without_start_allows_an_earlier_claim_free_reading(self) -> None:
+        from scripts.build_queue.placement_test_support import mac_linux_candidate, placement_request
+
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            destination = mac_linux_candidate().destination
+            request = placement_request(fixture)
+            request = replace(request, constraints=replace(request.constraints,
+                candidates=(placement.PlacementCandidate(destination),)))
+            key = self.open_assignment(fixture, request, request.episode, destination)
+            saved = server.assignments[key]
+            claim = placement.assigned_claim_reference(saved.assignment)
+            allowed = placement.AllowedHost()
+            evidence = placement.FreshHostEvidence(server.host_evidence_key(request, destination),
+                fixture.clock.now(), "fixture-generation", allowed)
+            fixture.clock.advance(1)
+            outcome = service.GUEST_SETTLED_WITHOUT_START
+            report = placement.TerminalAttemptReport(outcome, placement.DispatchPathSettled(), fixture.clock.now())
+            server.assignments[key] = replace(saved, state=placement.ClosedAssignment(outcome.reason),
+                permission=placement.PermissionConsumed(evidence.observed_at), provider=claim, terminal_report=report)
+
+            self.assertEqual(server.retained_claim_eligibility(request.episode, destination, evidence, allowed), allowed)
+
     def test_a_reading_older_than_a_recovered_outage_starts_a_reader(self) -> None:
         from scripts.build_queue.placement_test_support import ManualEvidenceWorker
 
