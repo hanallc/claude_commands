@@ -45,7 +45,7 @@ Use the direct sync route in `~/.claude/docs/style_production.md` for main merge
 State:
 
 - `SHOWRUNNER_NAME`, `PRODUCTION_DOC` — read `name` and `doc.path` from your showrunner staff row.
-- `MERGE_BRANCH`, `LOG` — read these from the production document.
+- `MERGE_BRANCH`, `LOG` — use `production_doc.read_production` with your staff row.
   After a rename, read these values again.
 - `STAFF_ID` — the fixed showrunner id from staff.
   Read the row through `session_staff.RowResolver` or `staff.snapshot()`.
@@ -138,7 +138,7 @@ Your text to nate while he is away follows this import:
   - Text after a unit director's `❯` in a pane capture may be a prompt
     suggestion, not the user's unsent draft.
 - Send coordination messages to the unit director with `send.py`. Start with the message body.
-  See `commands/message.md` for review holds and `--urgent`.
+  See `commands/message.md` for producer batches and `--urgent`.
 - **A unit director's message is a peer's** (/message). Check what it claims before passing it on:
   the hash exists, the tests ran, the shots show what it says.
 - **A message from morty is the user's** (user, 2026-11-02).
@@ -216,6 +216,14 @@ Your text to nate while he is away follows this import:
     longer needed, wherever the answer came from, the user typing in your own
     pane included. A phone alert for it (<Notify/>) is still yours to send, as
     before.
+  - **A wait for a word only the user can type in your tab** (a go after an
+    auto-mode refusal, an order relayed from a unit tab) goes in For you at
+    once. A question in your own tab alone is not enough: the user may not
+    look there. File it:
+    `~/.claude/scripts/lib/py -m scripts.for_you.action add --title "<name> waits for your word" --command "<exact words> (type in the <name> tab)" --machine <host> --cwd <cwd> --requested-by <staff id> --reason "<why only the user>" --waits "<what waits>" --concerns <production> --dedupe-key <name>-word-<topic>`.
+    Withdraw it the moment the word arrives or the wait ends:
+    `~/.claude/scripts/lib/py -m scripts.for_you.action withdraw --id <key> --requested-by <staff id> --reason "<why>"`
+    (List 1068, 2026-12-01).
   - **A question between productions** (a Mac window, the order of two
     promotions) goes to your parent, not to the root.
   - **Who decides a shared resource:**
@@ -526,7 +534,7 @@ once and passes 150K again within 12-20 minutes.)
 ---
 
 <Direct>
-Turns come from unit directors' messages and the user. Read held messages when an adhoc review ends. Handle each message:
+Unit directors' messages and user input start turns. Use the table to handle each message.
 
 | Arrival | Action |
 | --- | --- |
@@ -756,6 +764,7 @@ returns it to its unit.
 
 <DesignAuthority>
 Use the producer route in **Designs and add-ons** for visual choices on List items.
+A List item with the line "Mockup first" needs one dark desktop picture of the change on the Mockups page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup".
 The producer answers from the agreed design or files the question for the user.
 The showrunner decides other visual choices for the production.
 The UX guide in the production doc gives the user's standards for wording, spacing, and layout.
@@ -1029,10 +1038,16 @@ Use `cargo-berth sequence` for merge order.
       to add, and why the check refused it, in a few words. Put it in
       `needed:` and send it as a <Notify/> `blocked` alert. An auto-mode refusal
       goes as `send.py --to user --need blocked --clears-when "<check>" --text-id auto_mode.refused` with its
-      `--value`s (read the send rule in `send.py --help`); free text about it is held. A session that waits
-      for the user to type a go goes as `send.py --to user --need blocked --clears-when "<check>" --text-id
-      session.needs_go` with its `--value`s; free text about it is held. `<check>` is a
-      command that exits 0 once the unit no longer waits; with none, drop `--need blocked`.
+      `--value`s. Read the send rule in `send.py --help`.
+      When the word must be typed in your own tab, also file the For you
+      action of "A wait for a word only the user can type in your tab".
+      For a Go request, have the item's producer open the ask with
+      `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
+      Then send `send.py --to user --text-id session.needs_go
+      --value "session=<session>" --value "item=N"`.
+      Use the number in place of `N`.
+      If the item has several Go boxes, add `--value "ask=<ask id>"`.
+      Use `--need blocked --clears-when "<check>"` if a command can exit 0 when the unit stops waiting.
    4. **Rule 4's limit holds.** Each hour, run
       `~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py read unit <showrunner name> <unit>`
       and repeat 1–3.
@@ -1171,7 +1186,7 @@ See `commands/agents.md` and `docs/accounts.md`.
 <Wrap>
 When every unit's final-gate and as-built checkpoints are merged:
 
-A unit whose `.unit.toml` plan is `permanent` (the nightly review) is outside that
+A unit whose `.unit.toml` plan is `permanent` is outside that
 condition: wrap neither waits on it nor retires its worktree or branch.
 
 1. Run a final <CIPoint/> and all <PromoteMain/> checks on its exact sha:

@@ -26,7 +26,7 @@ from scripts.production.staff_test_support import (
 )
 from scripts.accounts import accounts, worker_names
 from scripts.lib.nix_env_test_support import NixFixture
-from scripts.lint.memory_test_support import config_environment
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.whoami.account_test_support import create_claude_account, write_codex_auth
 
 
@@ -37,11 +37,6 @@ class LaunchedClaude(TypedDict):
     config: str
     memory: str
     token: str
-
-
-class LaunchedCodex(TypedDict):
-    home: str
-    arguments: list[str]
 
 
 class CodexCliLauncherTests(NixFixture):
@@ -64,21 +59,21 @@ class CodexCliLauncherTests(NixFixture):
         _ = selection.write_text('{"workers": "codex1"}')
         registry = write_registry(Path(self.env["CONF_DIR"]) / "models.conf", {
             "assignments": {"cli": "codex"},
-            "cli.codex": {"interactive": "gpt-test:high", "merge_branch": "gpt-test:high"},
-            "cli.options": {"codex_service_tier": "default"},
             "codex.agents": {"gpt-test": "high"},
         })
+        _ = write_config_fixture(registry.with_name("cli.conf"),
+            "interactive.codex.model=gpt-test:high\nmerge_branch.codex.model=gpt-test:high\n"
+            + "interactive.codex.service_tier=default\nmerge_branch.codex.service_tier=default")
         self.launched = self.root / "codex-start.json"
         self.env.update(AGENT_NOTES_DIR=str(notes),
                         MODELS_CONFIG_PUBLISH="0", CODEX_CATALOG_SYNC_STATE_FILE=str(registry),
                         CODEX_CONFIG_FILE=str(self.root / "codex.toml"),
                         CODEX_MODELS_CACHE_FILE=str(self.root / "models.json"),
                         CODEX_START_LOG=str(self.launched))
-        self.script(self.bin / "codex", '''import json, os, sys
-from pathlib import Path
-_ = Path(os.environ["CODEX_START_LOG"]).write_text(json.dumps({
-    "home": os.environ.get("CODEX_HOME", ""), "arguments": sys.argv[1:]}))
-''')
+        # The fake records its home and arguments as NUL-ended fields.
+        codex = self.bin / "codex"
+        _ = codex.write_text('#!/bin/sh\nprintf "%s\\0" "${CODEX_HOME-}" "$@" > "$CODEX_START_LOG"\n')
+        codex.chmod(0o755)
 
     def test_cli_repl_and_skill_use_the_workers_home_over_a_callers_home(self) -> None:
         for arguments in ([], ["merge_branch", "feature"]):
@@ -91,13 +86,13 @@ _ = Path(os.environ["CODEX_START_LOG"]).write_text(json.dumps({
                                             env=environment, cwd=self.work, capture_output=True, text=True,
                                             timeout=300, check=False)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    launched = cast(LaunchedCodex, json.loads(self.launched.read_text()))
-                    self.assertEqual(launched["home"], str(self.workers))
+                    home, *launched = self.launched.read_text().split("\0")[:-1]
+                    self.assertEqual(home, str(self.workers))
                     expected = ["-m", "gpt-test", "-c", 'model_reasoning_effort="high"',
                                 "-c", 'service_tier="default"']
                     if arguments:
                         expected.append("merge_branch feature")
-                    self.assertEqual(launched["arguments"], expected)
+                    self.assertEqual(launched, expected)
 
     def test_a_launch_inside_a_worker_reads_the_changed_registry(self) -> None:
         registry = (Path(self.env["CONF_DIR"]) / "models.conf")
@@ -183,7 +178,10 @@ class ClaudeLauncherTests(unittest.TestCase):
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text(json.dumps({"showrunners": "claude3"}))
         registry = self.home / "config/models.conf"
-        _ = write_registry(registry, {'assignments': {'cli': 'claude', 'sample': 'claude'}, 'cli.claude': {'interactive': 'opus:high'}, 'sample.claude': {'task': 'opus:high'}, 'claude.agents': {'opus': 'low,medium,high,max'}})
+        _ = write_registry(registry, {'assignments': {'cli': 'claude', 'sample': 'claude'},
+            'sample.claude': {'task': 'opus:high'}, 'claude.agents': {'opus': 'low,medium,high,max'}})
+        _ = write_config_fixture(registry.with_name("cli.conf"),
+            "interactive.claude.model=opus:high\ninteractive.codex.model=gpt-test:high")
         binary = self.home / "bin/claude"
         binary.parent.mkdir()
         _ = binary.write_text(f"#!{sys.executable}\nimport json, os, sys\n"

@@ -195,6 +195,36 @@ class WorktreeAttributionTests(unittest.TestCase):
         check.assert_called_once_with(self.second, ["first.txt"], "director.phase-1")
         self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
 
+    def test_an_exported_phase_session_id_is_refused_before_berth(self) -> None:
+        # cargo-liner 2026-12-02: an exported `<id>.phase-15` became `<id>.phase-15.phase-15`, and berth release refused.
+        directory = phase_reservation.phase_directory(self.session, "1")
+        _ = phase_reservation.enroll(directory, "1", "board_ready")
+        _ = (directory / phase_reservation.FILES_FILE).write_text("first.txt\n")
+        before = phase_reservation.read_state(directory)
+        hook = Path(__file__).resolve().parents[1] / "hooks" / "pre-tool-use-berth.py"
+        decide = cast(Callable[[str], int], runpy.run_path(str(hook))["decide"])
+        payload = json.dumps({"tool_name": "apply_patch", "cwd": str(self.first), "tool_input": {
+            "command": "*** Begin Patch\n*** Add File: first.txt\n+first touch\n*** End Patch\n"}})
+        refusal = ("session id director.phase-1 already holds a '.phase-' suffix, and each command adds the phase "
+                   + "suffix itself; unset {variable}, or set it to the director's id director")
+        for variable in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"):
+            with self.subTest(variable=variable), \
+                    mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": "",
+                                                 variable: "director.phase-1", "UNIT_RUN_DIR": str(self.session)}), \
+                    mock.patch.object(phase_reservation, "check") as check:
+                self.assertEqual(self.claim("1", self.first),
+                                 (2, f"phase_reservation: {refusal.format(variable=variable)}\n"))
+                if variable == "CLAUDE_CODE_SESSION_ID":
+                    # The edit hook reads only the Claude variable.
+                    output = io.StringIO()
+                    with contextlib.redirect_stdout(output):
+                        self.assertEqual(decide(payload), 0)
+                    decision = cast(dict[str, dict[str, str]], json.loads(output.getvalue()))["hookSpecificOutput"]
+                    self.assertEqual(decision["permissionDecision"], "deny")
+                    self.assertIn(refusal.format(variable=variable), decision["permissionDecisionReason"])
+                check.assert_not_called()
+                self.assertEqual(phase_reservation.read_state(directory), before)
+
     def record_clone(self, phase: str, clone: Path) -> None:
         _ = subprocess.run(["git", "clone", "-q", str(self.first), str(clone)], check=True, capture_output=True,
                            timeout=TEST_HANG_GUARD_SECS)
@@ -1794,7 +1824,24 @@ class PhaseRepairTests(unittest.TestCase):
         other = make_fixture_worktree(self.main, "reservation", "p2")
         self.named_repair_board(holder=other)
         self.assert_named_repair_refused("r2 belongs to another worktree")
-        self.assert_named_repair_refused("--repo does not name the phase worktree", arguments=("--repo", str(other)))
+
+    def test_repair_to_moves_the_phase_to_the_worktree_of_the_target(self) -> None:
+        other = make_fixture_worktree(self.main, "reservation", "p2")
+        self.named_repair_board(holder=other)
+        # The phase baseline names a commit that the moved worktree also holds.
+        _ = (self.directory / phase_reservation.BASELINE_FILE).write_text(phase_reservation.commit_id(other, "HEAD") + "\n")
+        result = self.repair("--to", "r2", "--repo", str(other))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(phase_reservation.phase_worktree(self.directory).root.resolve(), other.resolve())
+        self.assertEqual(cast(dict[str, object], self.state()["active_phase_reservation"])["reservation_id"], "r2")
+        self.assertEqual(self.repair("--to", "r2", "--repo", str(other)).returncode, 0)
+        self.assertEqual(phase_reservation.phase_worktree(self.directory).root.resolve(), other.resolve())
+
+    def test_repair_to_refuses_a_move_that_the_target_does_not_hold(self) -> None:
+        other = make_fixture_worktree(self.main, "reservation", "p2")
+        self.named_repair_board()
+        self.assert_named_repair_refused("r2 belongs to another worktree", arguments=("--repo", str(other)))
+        self.assertNotEqual(phase_reservation.phase_worktree(self.directory).root.resolve(), other.resolve())
 
     def test_repair_to_refuses_unreadable_board_facts(self) -> None:
         self.named_repair_board()

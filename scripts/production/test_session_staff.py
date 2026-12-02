@@ -59,8 +59,7 @@ class StatusDiscoveryTests(StaffTestCase):
         checkout = fixture.doc.parents[1]
         write_text_atomic(fixture.doc, "# Production\n"
                           + f"- **Repository:** `{checkout}`\n"
-                          + "- **Merge branch:** `merge-from-git`\n"
-                          + "- **Log:** `production.log`\n")
+                          + "- **Merge branch:** `merge-from-git`\n")
         retired = replace(fixture.unit, worktree=staff.RemovedWorktree("natedev", fixture.worktree))
         unfilled = replace(fixture.unit, worktree=staff.WorktreeUnfilled())
         show_worker = replace(fixture.worker, parent=staff.ReportsTo(fixture.runner.id))
@@ -263,7 +262,7 @@ class StatusDiscoveryTests(StaffTestCase):
                                                     sources=labels.MemberSources((launch,)))
         self.assertEqual(errors.getvalue(),
                          "anomaly: pid 910001 (claude) in herdr:agents:w1:p1: "
-                         + "cannot read its thread; staff status may be incomplete\n")
+                         + "cannot read its thread (pid 910001: process exited); staff status may be incomplete\n")
         states = grouped.status_units("show")
         self.assertIsInstance(states["broken"].claude, labels.ClaudeUnknown)
         self.assertIsInstance(states["healthy"].claude, labels.ClaudeNotRunning)
@@ -317,7 +316,7 @@ class StatusDiscoveryTests(StaffTestCase):
                                                         sources=labels.MemberSources(launches))
             if launches:
                 self.assertEqual(lines, [f"anomaly: {labels.holder_text(unknown)}: "
-                                         + "cannot read its thread; staff status may be incomplete"])
+                                         + "cannot read its thread (thread read denied); staff status may be incomplete"])
                 self.assertIsInstance(grouped.status_units("show")[row.name].claude, labels.ClaudeUnknown)
             else:
                 self.assertEqual(lines, [])

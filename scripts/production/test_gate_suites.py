@@ -13,12 +13,15 @@ import resource
 import time
 import subprocess
 import select
+import shutil
 from types import SimpleNamespace
 from dataclasses import replace
 from pathlib import Path
 from typing import cast, final, override
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from unittest import mock
+from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope
+from scripts.aws_target.gate_pin import NO_PIN, GatePin
 from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_records, placement
 from scripts.build_queue.admission_test_support import only_admitted
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
@@ -32,13 +35,30 @@ from scripts.lib import git_index, process_group, scratch
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.test_times import gate_record
 from scripts.production.gate_modules import GateRefused, discover_test_modules, test_module_name
-from scripts.production.gate_test_support import SUITE_MODULE, gate_suites, install_test_runner, wait_for_file
+from scripts.lib.checkout_test_support import copy_runtime
+from scripts.production.gate_test_support import SUITE_MODULE, gate_suites, install_test_runner, seal_runtime, wait_for_file
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.production.test_gate_default_placement import placed
 
 
 @final
 class MergeGateSuitesTests(GateSuitesFixture):
+    @override
+    def install_tool_runtime(self) -> None:
+        shared = self.fixture_snapshot / "runtime"
+        if not shared.is_dir():
+            copy_runtime(shared / "tools")
+            seal_runtime(shared)
+        tools = self.bin.parent
+        tools.mkdir()
+        for folder in ("scripts", "config"):
+            (tools / folder).symlink_to(shared / "tools" / folder, target_is_directory=True)
+
+    @override
+    def save_fixture_seed(self, snapshot: Path) -> None:
+        # Retain the links to the read-only runtime when the fixture takes a snapshot.
+        _ = shutil.copytree(self.fixture_root, snapshot, symlinks=True)
+
     @override
     def setUp(self) -> None:
         environment = {**fixture_git_environment(self.fixture_root.parent), "GIT_CONFIG_SYSTEM": os.devnull}
@@ -148,6 +168,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
         received: list[tuple[str, str]] = []
 
         with (mock.patch.dict(os.environ, self.environment),
+              mock.patch.object(gate, "gate_output_path", return_value="the gate output"),
               isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment)):
             parent = fixture_member("showrunner", name="fixture-production")
             owner = fixture_member("unit", name="fixture-unit", parent=parent.id)
@@ -163,8 +184,9 @@ class MergeGateSuitesTests(GateSuitesFixture):
                         self.assertIsInstance(route, send.QueuedStaffRecipient)
                         if not isinstance(route, send.QueuedStaffRecipient):
                             self.fail("The private owner must resolve through its staff row")
-                        received.append((route.address, send.body_text(arguments)))
-                    self.assertEqual(received[position:position + 1], [(f"session:{owner.current_session}", report)])
+                        received.append((route.address, cast(str, call.kwargs["input"])))
+                    self.assertEqual(received[position:position + 1], [(f"session:{owner.current_session}",
+                                     "time limit: limit 10 s; elapsed 11 s\nFull report: the gate output")])
         self.assertEqual(len(received), 2)
 
     def test_time_limit_notice_uses_caller_when_copy_has_no_owner(self) -> None:
@@ -184,6 +206,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
               mock.patch.object(scratch, "copy_lock", return_value=contextlib.nullcontext()),
               mock.patch.object(gate, "gate_recovery", return_value=contextlib.nullcontext()),
               mock.patch.object(gate, "run_gate_suites", return_value=run),
+              mock.patch.object(gate, "gate_output_path", return_value="the gate output"),
               mock.patch.object(subprocess, "run", return_value=
                                 subprocess.CompletedProcess([], 0, "SENT: fixture caller", "")) as delivery,
               contextlib.redirect_stdout(io.StringIO())):
@@ -192,7 +215,8 @@ class MergeGateSuitesTests(GateSuitesFixture):
         request.assert_called_once_with("")
         delivery.assert_called_once()
         self.assertEqual(delivery.call_args.args, (session_send.send_argv(
-            "--to", f"session:{caller}", "--from", "gate", "--key", f"gate-time-limit:{self.checkout}", "--text", report),))
+            "--to", f"session:{caller}", "--from", "gate", "--key", f"gate-time-limit:{self.checkout}"),))
+        self.assertEqual(delivery.call_args.kwargs["input"], "time limit: limit 10 s; elapsed 11 s\nFull report: the gate output")
 
     def test_cpu_token_wait_returns_to_the_runner_at_its_deadline(self) -> None:
         reader, writer = os.pipe()
@@ -242,10 +266,42 @@ class MergeGateSuitesTests(GateSuitesFixture):
         run = gate.GateRun((failed,), 3, 0, time_limit_report=report)
         self.assertFalse(run.passed)
         from scripts.message import session_send
-        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "SENT: fixture", "")) as tell:
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "SENT: fixture", "")) as tell, \
+                mock.patch.object(gate, "gate_output_path", return_value="/fixture/gate.log"):
             gate.tell_time_limit("fixture", self.checkout, run)
         self.assertEqual(tell.call_args.args, (session_send.send_argv(
-            "--to", "fixture", "--from", "gate", "--key", f"gate-time-limit:{self.checkout}", "--text", report),))
+            "--to", "fixture", "--from", "gate", "--key", f"gate-time-limit:{self.checkout}"),))
+        self.assertEqual(tell.call_args.kwargs["input"], "\n".join((
+            "time limit: limit 2 s; elapsed 3.000 s", "Failed: 1 modules: message/test_red.py",
+            "Full report: /fixture/gate.log")))
+
+    def test_time_limit_notice_with_600_modules_names_ten_of_each_and_fits_one_message(self) -> None:
+        report = "time limit: limit 3081 s; elapsed 3081.314 s; running modules: hooks/test_busy0.py\n" + "x" * 200_000
+        stopped = [gate.GateJobResult("hooks", f"test_busy{index}.py", -15, 3081, "partial", killed_for=report)
+                   for index in range(11)]
+        waiting = [gate.GateJobResult("message", f"test_wait{index:03}.py", 124, 0,
+                                      "did not start before the time limit", killed_for=report) for index in range(600)]
+        failed = [gate.GateJobResult("copies", "test_red.py", 1, 4, "Traceback: fixture failure")]
+        run = gate.GateRun((*stopped, *waiting, *failed), 3081, 0, time_limit_report=report)
+
+        notice = gate.time_limit_notice(run, "/fixture/gate.log")
+
+        lines = notice.split("\n")
+        self.assertEqual(lines[0], "time limit: limit 3081 s; elapsed 3081.314 s")
+        self.assertEqual(lines[1], "Stopped at the limit: 11 modules: "
+                         + ", ".join(f"hooks/test_busy{index}.py" for index in range(10)) + " and 1 more")
+        self.assertEqual(lines[2], "Did not start: 600 modules: "
+                         + ", ".join(f"message/test_wait{index:03}.py" for index in range(10)) + " and 590 more")
+        self.assertEqual(lines[3], "Failed: 1 modules: copies/test_red.py")
+        self.assertEqual(lines[4], "Full report: /fixture/gate.log")
+        self.assertLess(len(notice), 4096)
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "SENT: fixture", "")) as tell, \
+                mock.patch.object(gate, "gate_output_path", return_value="/fixture/gate.log"), \
+                contextlib.redirect_stdout(io.StringIO()) as printed:
+            gate.tell_time_limit("fixture", self.checkout, run)
+        self.assertEqual(tell.call_args.kwargs["input"], notice)
+        self.assertTrue(all(len(argument) < 4096 for argument in cast(list[str], tell.call_args.args[0])))
+        self.assertIn("Gate time limit notice: SENT: fixture", printed.getvalue())
 
     @gate_suites("hooks", "message")
     def test_targeted_selection_precedes_the_assigned_aws_route(self) -> None:
@@ -287,9 +343,14 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
                 def route(repo: Path, *, mode: gate.SuiteMode, full: bool,
                           module_time_limit_s: float, selected: gate.AllModules | gate.TreeSelection,
-                          gate_job: StepJob | GateJobNotRecorded,
-                          assignment: placement.PlacementAssignment) -> gate.GateRun | str:
+                          gate_job: StepJob | GateJobNotRecorded, type_dirs: Sequence[str],
+                          assignment: placement.PlacementAssignment, daily_limit: DailyLimitScope,
+                          pin: GatePin) -> gate.GateRun | str:
+                    # Only a type check run asks the AWS box for the type check.
+                    self.assertEqual(type_dirs, ())
                     self.assertEqual(assignment, aws.assignment)
+                    self.assertEqual(daily_limit, COUNTED_IN_DAILY_LIMIT)
+                    self.assertEqual(pin, NO_PIN)
                     self.assertEqual(gate_job, StepJob("test-affected"))
                     self.assertEqual(repo, self.checkout)
                     self.assertEqual(mode, gate.SuiteMode.TARGETED)
@@ -864,36 +925,45 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
     @gate_suites("lib")
     def test_whole_machine_uses_all_cpus_without_shared_admission_or_holds(self) -> None:
-        self.write(self.state / "barrier", "two")
-        output = io.StringIO()
-        with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(os, "cpu_count", return_value=2),
-              mock.patch.object(os, "getloadavg", side_effect=[(1.25, 4.0, 5.0), (2.5, 6.0, 7.0)]),
-              mock.patch.object(gate, "typecheck_python", return_value=Path(sys.executable)),
-              contextlib.ExitStack() as blocked, contextlib.redirect_stdout(output)):
-            for name in ("BuildHoldWait", "gate_reservation", "queue_place", "shared_cpu_pool",
-                         "suite_scope_prefix", "merge_gate_governor_gib", "SampledRSSAdmission",
-                         "PassedTreeLedger", "clean_test_tree", "process_memory_mib"):
-                _ = blocked.enter_context(mock.patch.object(gate, name, side_effect=AssertionError(name)))
-            run = gate.run_suites(self.checkout, type_dirs=("scripts",), max_running_jobs=1,
-                                       machine=gate.WholeMachine())
-        self.assertTrue(run.passed, output.getvalue())
-        self.assertEqual(len(run.jobs), 3)
-        self.assertIn("at most 2 modules at once", output.getvalue())
-        self.assertIn("One-minute load: start=1.25 max=2.50 end=2.50", output.getvalue())
-        active: set[int] = set()
-        peak = 0
-        for event in self.module_events():
-            if event["event"] == "start":
-                active.add(event["pid"])
-            else:
-                active.remove(event["pid"])
-            peak = max(peak, len(active))
-        self.assertEqual(peak, 2)
-        self.assertEqual(active, set())
-        self.assertFalse(any(call["tool"] in ("systemd-run", "ssh") for call in self.calls()))
-        for job in run.jobs:
-            self.assertIn(f"{job.suite}/{job.module} exit=0 seconds=", output.getvalue())
+        def read_memory(roots: set[int]) -> dict[int, float]:
+            return dict.fromkeys(roots, 6144.0)
+
+        cases = ((gate.WholeMachine(), AssertionError("process_memory_mib")),
+                 (gate.WholeMachine(module_memory_stop=gate.BoxModuleMemoryStop(8)), read_memory))
+        for index, (machine, sample) in enumerate(cases):
+            with self.subTest(machine=machine):
+                if index:
+                    self.restore_fixture(("lib",))
+                self.write(self.state / "barrier", "two")
+                output = io.StringIO()
+                with (mock.patch.dict(os.environ, self.environment),
+                      mock.patch.object(os, "cpu_count", return_value=2),
+                      mock.patch.object(os, "getloadavg", side_effect=[(1.25, 4.0, 5.0), (2.5, 6.0, 7.0)]),
+                      mock.patch.object(gate, "typecheck_python", return_value=Path(sys.executable)),
+                      mock.patch.object(gate, "process_memory_mib", side_effect=sample),
+                      contextlib.ExitStack() as blocked, contextlib.redirect_stdout(output)):
+                    for name in ("BuildHoldWait", "gate_reservation", "queue_place", "shared_cpu_pool",
+                                 "suite_scope_prefix", "gate_memory_limit_gib", "SampledRSSAdmission",
+                                 "PassedTreeLedger", "clean_test_tree"):
+                        _ = blocked.enter_context(mock.patch.object(gate, name, side_effect=AssertionError(name)))
+                    run = gate.run_suites(self.checkout, type_dirs=("scripts",), max_running_jobs=1, machine=machine)
+                self.assertTrue(run.passed, output.getvalue())
+                self.assertEqual(len(run.jobs), 3)
+                self.assertIn("at most 2 modules at once", output.getvalue())
+                self.assertIn("One-minute load: start=1.25 max=2.50 end=2.50", output.getvalue())
+                active: set[int] = set()
+                peak = 0
+                for event in self.module_events():
+                    if event["event"] == "start":
+                        active.add(event["pid"])
+                    else:
+                        active.remove(event["pid"])
+                    peak = max(peak, len(active))
+                self.assertEqual(peak, 2)
+                self.assertEqual(active, set())
+                self.assertFalse(any(call["tool"] in ("systemd-run", "ssh") for call in self.calls()))
+                for job in run.jobs:
+                    self.assertIn(f"{job.suite}/{job.module} exit=0 seconds=", output.getvalue())
 
     @gate_suites("hooks")
     def test_whole_machine_does_not_rerun_a_failed_module(self) -> None:
@@ -990,8 +1060,10 @@ class MergeGateSuitesTests(GateSuitesFixture):
         self.assertEqual(self.gate_run_records(), [])
         self.assertFalse(Path(self.environment["GATE_PASSED_DIR"], "passed-trees.jsonl").exists())
         starts = sorted((event["suite"], event["module"]) for event in self.module_events() if event["event"] == "start")
-        # A red module runs once more alone, as in the gate, so a flake is not a red name.
-        self.assertEqual(starts, [("hooks", "test_first.py"), ("hooks", "test_first.py"), ("lib", "test_second.py")])
+        # A red module runs its failed test once more alone, as in the gate, so a flake is not a red name.
+        # The passing fixture test does not run again.
+        self.assertEqual(starts, [("hooks", "test_first.py"), ("lib", "test_second.py")])
+        self.assertIn("--- hooks/test_first.py rerun alone exit=1 ---", output.getvalue())
         self.assertEqual(checkpoint_gate.red_names(["gate.py"], output.getvalue()), frozenset({"hooks/test_first.py"}))
 
     @gate_suites("lib", "hooks")
@@ -1010,8 +1082,10 @@ class MergeGateSuitesTests(GateSuitesFixture):
                               "--module", "hooks/test_first.py", "--module", "lib/test_second.py"])
         self.assertEqual(code, 1, output.getvalue())
         starts = sorted((event["suite"], event["module"]) for event in self.module_events() if event["event"] == "start")
-        # A red module runs once more alone, as in the gate, so a flake is not a red name.
-        self.assertEqual(starts, [("hooks", "test_first.py"), ("hooks", "test_first.py"), ("lib", "test_second.py")])
+        # A red module runs its failed test once more alone, as in the gate, so a flake is not a red name.
+        # The passing fixture test does not run again.
+        self.assertEqual(starts, [("hooks", "test_first.py"), ("lib", "test_second.py")])
+        self.assertIn("--- hooks/test_first.py rerun alone exit=1 ---", output.getvalue())
         self.assertEqual(checkpoint_gate.red_names(["gate.py"], output.getvalue()), frozenset({"hooks/test_first.py"}))
 
     @gate_suites("lib")
@@ -1325,8 +1399,15 @@ class ChildImports(unittest.TestCase):
         gate_records = [cast(dict[str, object], json.loads(line))
                         for path in caller_log.rglob("*")
                         if path.is_file() and path != caller_log / "keep"
+                        and gate_record.READ_SETS_FOLDER not in path.relative_to(caller_log).parts
                         for line in path.read_text().splitlines()]
         self.assertEqual([record.get("kind") for record in gate_records], ["gate_folder_start", "gate_run"])
+        # Each read set that the gate run row names is readable from its host folder.
+        host_folder = caller_log / str(gate_records[1]["host"])
+        for module in cast(list[dict[str, object]], gate_records[1]["modules"]):
+            for field, set_field in gate_record.READ_SET_FIELDS:
+                if set_field in module:
+                    self.assertIsNotNone(gate_record.kept_read_set_text(host_folder, field, module[set_field]))
         self.assertEqual((caller_log / "keep").read_text(), "caller log")
         self.assertEqual(list((caller_log / "admission").glob("*.reservation")), [])
         self.assertEqual(list((caller_log / "admission").glob("*.waiting")), [])

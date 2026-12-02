@@ -1,4 +1,6 @@
 scripts/agents/worker_lifecycle.py
+scripts/alerts/__init__.py
+scripts/alerts/switch.py
 scripts/aws_target/__init__.py
 scripts/aws_target/hana_generation.py
 scripts/aws_target/hana_guest.py
@@ -55,13 +57,16 @@ scripts/lib/build_copies.py
 scripts/lib/build_steps.py
 scripts/lib/cancellation.py
 scripts/lib/cargo_output.py
+scripts/lib/cargo_target_config.py
 scripts/lib/command_locks.py
 scripts/lib/conf.py
 scripts/lib/conf_fixture.py
 scripts/lib/conf_reads.py
 scripts/lib/copy_record.py
+scripts/lib/descendants.py
 scripts/lib/dev_shell.py
 scripts/lib/file_lock.py
+scripts/lib/gate_state_paths.py
 scripts/lib/git_files.py
 scripts/lib/git_index.py
 scripts/lib/git_rescue.py
@@ -79,9 +84,11 @@ scripts/lib/python_startup/sitecustomize.py
 scripts/lib/release_waiter.py
 scripts/lib/removal_guard.py
 scripts/lib/scratch.py
+scripts/lib/session_call.py
 scripts/lib/session_folder.py
 scripts/lib/session_paths.py
 scripts/lib/showrunner_state.py
+scripts/lib/ssh_text.py
 scripts/lib/suite_runners.py
 scripts/lib/test_hang_guard.py
 scripts/lib/test_phase.py
@@ -104,6 +111,7 @@ scripts/message/process_table.py
 scripts/message/relay_identity.py
 scripts/message/session_records.py
 scripts/message/sessions.py
+scripts/production/gate_modules.py
 scripts/production/production_names.py
 scripts/production/staff.py
 scripts/test_times/gate_record.py

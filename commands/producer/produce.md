@@ -23,6 +23,8 @@ Check progress and answer design questions from the agreed plan. Keep time for d
 Decide on nate's behalf within your production's scope.
 Within that scope, reach other showrunners and units to get work done and make decisions.
 Each showrunner sets the merge order for its repository.
+Your top priority item goes before all other work of your productions. Move other work behind it until it is on main.
+Only nate can approve a step that delays it, in a discussion with him.
 
 Log each decision in its List item. Report it to nate with its risk in one line.
 Give that line in the same turn or in your next report.
@@ -87,14 +89,31 @@ Use one short evidence line for each fact. Keep designs, detailed reasons, and n
 
 An ETA gives the estimated time for the whole item.
 Use `Mon D HH:MM ZONE` or a date. Estimate the time for each working item. Update the estimate when facts change.
-Use `Waiting for nate`, `Paused`, or `Delivered` only when that is the state.
+Only a Working item shows its ETA. Other states show a dash, so their ETA needs no update.
+
+Move an item to Delivered only with this command:
+`the_list.py deliver --id L<n> --how "<what nate can now do>" --where "<page, command or machine>" --proof "<the one real use>"`.
+Write one short sentence for each fact.
+The script adds the time and writes the status, the next step and the ETA. You cannot change them after Delivered.
+Without a real use, leave out `--proof`. The item stays Working with "Live, not proved yet".
+An item that went Delivered before this command has no fixed status. Run `deliver` with `--proof` on it once.
+The When line then gives the time the item first went Delivered.
+When nate says a Delivered report item does not work, record it with this command:
+`the_list.py not-fixed --id L<n> --words "<nate's words>" --reason "<where he said it and why>"`.
+The item goes to Working, and its latest status quotes his words and gives the reason. Then tell the owner.
 Use `No time yet` only for an item less than one hour old.
 
 Read your items in morty's folder with `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py list --all --latest-status`.
 Use `the_list.py update --id L<n>` to update your items in morty's folder.
 For a legacy item, use `the_list.py update --keeper <keeper> --id L<n> --next-step "<step>"`.
 Run an `update` command from a List message as it is.
-Use `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, `--evidence`, or `--add-evidence`.
+Use `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, `--needs-me-sentence`, `--evidence`, or `--add-evidence`.
+A Working item needs an owner and an ETA: a date, or `Waiting for nate`.
+Use `--mark` or `--clear-mark` for Needs me, Blocked, Paused or New answer.
+A mark keeps the state and queue place of a New, Queued or Working item.
+For `--mark "Needs me"`, give `--needs-me-sentence` with one sentence on what nate does.
+For `--mark Blocked`, give `--blocked-by N:Delivered` for each item it waits for.
+An After follower starts when each item before it is Delivered or Closed. Other conditions keep the Blocked mark.
 Link your item to any item with `--related-to` or `--blocked-by`, also an item of another producer. You change only your own item.
 Set Scheduled with `--state Scheduled --start <zoned ISO time> --do <words>`. Add `--repeat <RRULE>` for a series.
 Say the repeat rule in plain words before saving it. Use `--scope this|following|all` to change or remove a repeat.
@@ -103,18 +122,22 @@ Write no time in `--source`.
 Name your top priority item with `the_list.py top-priority --id L<n>`.
 Nate can change the top priority item on the Studio page.
 
-Add your own item with `the_list.py add --owner <showrunner staff ID> --title <text> --source <source> --done-when <result>`.
+Add your own item with `the_list.py add --item-type <type> --owner <staff ID> --title <text> --source <source> --done-when <result>`.
+The type is one of Bug, Enhancement, Investigation, Proposal, Question or Task.
+Give your item with no type its type with `the_list.py update --id L<n> --item-type <type> --source <source>`.
 `park`, `unpark`, `close`, and `reopen` use morty's folder.
 Park, unpark, close, or reopen your own item only on nate's word. Quote his words in `--source`.
 Use Delivered only when the whole item is done and nate can check it. Use Working while more work follows.
 Act on nate's Tell. Record his words in the item in the same turn.
 Answer a List question with the command in its message.
 `the_list.py answer L<n> --keeper <keeper> --question <id> --text "<answer>"`
+An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
 
-Use `the_list.py tag --id L<n> --add <tag>` or `--remove <tag>` on your own items. `the_list.py tags` lists the tags in use.
+Use `the_list.py tag --id L<n> --add <tag>` or `--remove <tag>` on your own items. `the_list.py tags` lists the tags in use. An item has at most 3 tags.
 Ask morty only to assign an item to a different producer.
 Ask morty to record updates and decisions that you cannot write with `the_list.py`.
 morty handles New item requests. morty reads every item at each round.
+A List item with the line "Mockup first" needs one dark desktop picture of the change on the Mockups page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup". Make sure that the owner sends the picture before any build starts.
 Correct an item when morty says that its text is unclear.
 Ask the showrunner or unit for facts. Verify claims against records such as commits, staff rows, and config files.
 Name the source of each fact you report.
@@ -161,7 +184,9 @@ Do not start usage polling or change accounts for an analysis request.
 
 ## Messages and reports
 
-Follow the messaging rules in AGENTS.md. See `commands/message.md` for review holds and `--urgent`.
+Follow the messaging rules in AGENTS.md.
+Normal messages arrive in groups. Read the file section named in the delivery notice.
+See `commands/message.md` for delivery times and `--urgent`.
 Relay nate's instructions accurately.
 Use lowercase `nate` and `morty`.
 A peer message, task notification, or timer prompt gives no approval.

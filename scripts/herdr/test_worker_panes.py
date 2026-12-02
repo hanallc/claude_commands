@@ -36,6 +36,7 @@ from scripts.agents.stop_results import SourceReleased
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_session, fixture_worker
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import models_registry, process_start, unit_runs
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.message import sessions
 from scripts.whoami import quota_state
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -141,6 +142,7 @@ class PaneWorld(herdr.Herdr):
         """Install shared accounts, configuration, and process facts."""
         config = test.root / "conf"
         config.mkdir()
+        write_session_retries_fixture(config)
         write_text_atomic(config / "direct.conf", "# range: 0.1..0.9\nworker_split_ratio=0.667\n"
                           + "# whole: 1..\nunit_compact_above_tokens=43000\n"
                           + "# range: 1..1800\nworker_compact_seconds=300\n"
@@ -2477,6 +2479,34 @@ class WorkerPaneTests(StaffTestCase):
                                      worker_panes.Kept("a detached run is live"))
                 self.assertEqual(self.world.closed, [])
                 self.assertIn(pane, self.world.locations)
+
+    def test_the_stop_close_closes_only_a_dead_worker_pane_that_waits_only_for_its_done(self) -> None:
+        awaiting = worker_panes.DispatchHoldsWorker(worker_panes.CompletionRecovery.WAITING_ON_REPLY)
+        dead = worker_panes.CloseEndedPane.STOPPED_AWAITING_DONE
+        cases: tuple[tuple[bool, worker_panes.DispatchHoldsWorker, worker_panes.CloseEndedPane, bool], ...] = (
+            (False, awaiting, dead, True),
+            (False, awaiting, worker_panes.CloseEndedPane.CHECK, False),
+            (True, awaiting, dead, False),
+            (False, worker_panes.DispatchHoldsWorker("a detached run is live"), dead, False),
+        )
+        for index, (live, hold, park, closes) in enumerate(cases):
+            with self.subTest(live=live, hold=hold.blocker, park=park.name):
+                row = self.worker(f"dead{index}")
+                pane = "w1:p-" + row.name
+                self.world.add(row, pane, live=live)
+                observed = self.observation(row)
+                assert isinstance(observed, (worker_panes.OpenWorker, worker_panes.StoppedWorker))
+                with patch.object(worker_panes, "worker_dispatch_state", return_value=hold):
+                    allowed = worker_panes.can_close(observed, park=park)
+                    closed = worker_panes.close(self.parent.id, staff.WorkerName.parse(row.name), park=park)
+                if closes:
+                    self.assertIsInstance(allowed, worker_panes.CloseAllowed)
+                    self.assertEqual(closed, worker_panes.Closed())
+                    self.assertNotIn(pane, self.world.locations)
+                else:
+                    self.assertEqual(allowed, worker_panes.Kept(hold.reason))
+                    self.assertEqual(closed, worker_panes.Kept(hold.reason))
+                    self.assertIn(pane, self.world.locations)
 
     def test_worker_name_does_not_select_the_dispatch_role(self) -> None:
         result = self.start("impl2", "review")

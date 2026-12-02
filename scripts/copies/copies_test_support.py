@@ -7,7 +7,6 @@ from pathlib import Path
 from unittest import mock
 import unittest
 
-from scripts.build_queue import admission_client, admission_protocol as wire
 from scripts.copies import copies
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lint import memory_test_support
@@ -24,6 +23,8 @@ class AdmissionWaitReached(RuntimeError):
 @contextmanager
 def stop_before_copy(test: unittest.TestCase, copy_root: Path) -> Generator[None]:
     """Check the real copy state when the private service makes the caller wait."""
+    from scripts.build_queue import admission_client, admission_protocol as wire
+
     def observe(reply: wire.Wait) -> None:
         test.assertGreater(reply.snapshot.peak.bytes, 0)
         test.assertFalse(copy_root.exists(), f"the waiting caller created a copy: {copy_root}")

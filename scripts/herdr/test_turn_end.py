@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from scripts.direct import pass_record as pass_recorder
 from scripts.lint.memory_test_support import copy_config_file_fixture
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.checkout_test_support import python_tool_source
 
 import hashlib
@@ -64,14 +65,14 @@ class NativeHookEntryTests(unittest.TestCase):
                     "from scripts.lib.atomic_file import write_text_atomic",
                     "turn_end.handle = lambda event: write_text_atomic(Path(sys.argv[1]), json.dumps(asdict(event)))",
                     "raise SystemExit(turn_end.main(sys.argv[2:]))", ""))))
-                children: list[subprocess.Popen[bytes]] = []
+                children: list[ManagedProcess[bytes]] = []
 
                 def receive(arguments: list[str], *, start_new_session: bool, stdin: int,
-                            stdout: int, stderr: int) -> subprocess.Popen[bytes]:
-                    child = real_popen([arguments[0], str(receiver), str(receipt), *arguments[2:]],
-                        start_new_session=start_new_session, stdin=stdin, stdout=stdout, stderr=stderr)
-                    self.addCleanup(child.wait, timeout=TEST_HANG_GUARD_SECS)
-                    self.addCleanup(child.kill)
+                            stdout: int, stderr: int) -> ManagedProcess[bytes]:
+                    self.assertTrue(start_new_session)
+                    with patch.object(subprocess, "Popen", real_popen):
+                        child = self.enterContext(launch([arguments[0], str(receiver), str(receipt), *arguments[2:]],
+                            stdin=stdin, stdout=stdout, stderr=stderr))
                     children.append(child)
                     return child
 
@@ -2574,6 +2575,36 @@ class TurnEndTests(unittest.TestCase):
         self.assertNotEqual(worker_panes.worker_pass(row, run)["instance_id"], instance)
         self.assertEqual(self.case.fixture.world.closed, [])
 
+    def test_a_closed_pane_ends_the_reply_wait_of_a_stopped_pass(self) -> None:
+        self.case.agent.finish_after = 1
+        self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane = self.case.agent.submitted[-1][0]
+        row = self.case.agent.row(pane)
+        run = self.case.run_dir
+        parent = self.case.fixture.parent
+        passed = worker_panes.worker_pass(row, run)
+        instance = str(passed["instance_id"])
+        notice = progress_history.stop_dispatch(run, str(passed["team_slot"]), instance, row, parent.id,
+                                               run_id="stopped-run", reason="Stop the worker pass.")
+        self.assertIsInstance(notice, progress_history.StoppedPassNotice)
+        path, result = self.case.detached_record(row, "linked-result")
+        result.update(pane_dispatch_id=instance, delivery=f"sent: worker {row.name} at {pane}")
+        atomic_file.write_text_atomic(path, json.dumps(result))
+        self.case.agent.append(pane, "user", "Detached run: linked-result\nRun finished: verification")
+        self.case.fixture.world.remove_pane(pane)
+        self.assertIsInstance(worker_panes.observe_worker(parent.id, row, staff.snapshot()), worker_panes.ClosedWorker)
+        with worker_panes.worker_lock(parent.id, staff.WorkerName.parse(row.name)) as hold:
+            assert isinstance(hold, worker_panes.WorkerLockHold)
+            self.assertIs(turn_end.recover_completion(row, parent, run, hold, record=staff.snapshot(),
+                                                      pane=worker.KeepCompletedPane.KEEP),
+                          worker.CompletionRecovery.NO_PENDING_NOTICE)
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertIs(worker.restore(parent.id, only=frozenset({row.id})), worker.ExitCode.OK)
+        saved = progress_history.hook_completion(progress_history.pass_for_finalization(run, instance))
+        assert isinstance(saved, progress_history.HookCompletion)
+        self.assertEqual(saved.stopped_reply, progress_history.StoppedReplyDisposition.ENDED_WITHOUT_DONE)
+        self.assertTrue(saved.finished)
+
     def test_detached_result_keeps_an_ended_pass_until_a_later_matching_done(self) -> None:
         self.case.agent.finish_after = 1
         self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
@@ -2635,6 +2666,7 @@ class TurnEndTests(unittest.TestCase):
         self.assertEqual(shutdown_record.read(), [])
 
     def test_later_done_replaces_the_saved_reply_after_the_notice_was_sent(self) -> None:
+        self.write_result_retry_config()
         self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
         pane = self.case.agent.submitted[-1][0]
         row = self.case.agent.row(pane)
@@ -2644,9 +2676,10 @@ class TurnEndTests(unittest.TestCase):
         previous = self.case.reply.read_text()
         instance = str(worker_panes.worker_pass(row, self.case.run_dir)["instance_id"])
         path, record = self.case.detached_record(row, "after-notice")
-        record["delivery"] = f"sent: worker {row.name} at {pane}"
+        record.update(pane_dispatch_id=instance, exit_code=0,
+                      finished_at=datetime.fromtimestamp(record["started_at"], timezone.utc).isoformat())
         atomic_file.write_text_atomic(path, json.dumps(record))
-        self.case.agent.append(pane, "user", "Detached run: after-notice\nRun finished: private verification")
+        self.deliver_completion_result(row, pane, record)
         self.assertEqual(self.case.finish(kind=turn_end.EventKind.RUN_FINISHED), turn_end.TurnOutcome.WAITING_ON_REPLY)
         self.assertEqual(self.case.reply.read_text(), previous)
         self.assertIn(pane, self.case.fixture.world.locations)

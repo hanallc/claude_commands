@@ -16,7 +16,7 @@ import shlex
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, cast, override
@@ -64,35 +64,6 @@ class BriefGiven(NamedTuple):
 class Standby(NamedTuple):
     # A permanent unit is a standby unit that wrap never retires.
     permanent: bool = False
-
-
-class StandardLaunch(NamedTuple):
-    pass
-
-
-class ProfiledLaunch(NamedTuple):
-    """A unit that runs outside its worktree, with flags of its own and one more line of duty."""
-
-    cwd: Path
-    flags: tuple[str, ...]
-    duty: str
-
-
-LaunchProfile = StandardLaunch | ProfiledLaunch
-
-
-def launch_profile(responsibilities: tuple[str, ...]) -> LaunchProfile:
-    """The nightly-review unit reads every repository from ~/rust under its own read-only settings."""
-    if "nightly-review" not in responsibilities:
-        return StandardLaunch()
-    home = Path.home()
-    return ProfiledLaunch(
-        home / "rust",
-        ("--add-dir", "/etc/nixos", "--add-dir", str(home / ".claude"),
-         "--settings", str(SCRIPTS / "nightly_review" / "settings.json")),
-        "You run read-only from ~/rust; your worktree holds no work. Each night the nightly timer sends you "
-        + "the night's review: follow ~/.claude/commands/nightly_review.md for the night and modes it names.",
-    )
 
 
 class NewSession(NamedTuple):
@@ -186,6 +157,7 @@ class UnitLaunchConfiguration:
     timeout: float
     responsibilities: tuple[str, ...] = ()
     unit_type: staff.UnitType = "direct"
+    code_mode: staff.CodeMode | staff.NoCodeMode = field(default_factory=staff.NoCodeMode)
 
     @property
     def plan_path(self) -> Path:
@@ -208,21 +180,15 @@ class UnitLaunchConfiguration:
         return "brief" if isinstance(self.plan, BriefGiven) else self.plan_cell
 
     @property
-    def profile(self) -> LaunchProfile:
-        return launch_profile(self.responsibilities)
-
-    @property
     def unit_id(self) -> str:
         raise NotImplementedError
 
     @property
     def session_cwd(self) -> Path:
-        """Where the session runs: a resumed one where its transcript lives, a new one in the worktree
-        or where its launch profile names."""
+        """Where the session runs: a resumed one where its transcript lives, a new one in the worktree."""
         if isinstance(self.session, ResumedSession):
             return self.session.cwd
-        profile = self.profile
-        return profile.cwd if isinstance(profile, ProfiledLaunch) else self.worktree
+        return self.worktree
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -377,9 +343,12 @@ def launch_request(args: argparse.Namespace, *,
                   and isinstance(member.row.worktree, staff.PresentWorktree)
                   else default_worktree(production, name))
         try:
-            saved_plan = unit_config.default_plan(folder, production.doc, name)
+            saved = unit_config.read(folder, cleanup=False)
         except unit_config.ConfigRefused as error:
             raise Refusal(str(error)) from error
+        if isinstance(saved, unit_config.ConfigMissing):
+            raise Refusal(f"plan default is missing from {folder / '.unit.toml'}")
+        saved_plan = saved.plan
         if isinstance(saved_plan, unit_config.PlanFile):
             given_plan = str(saved_plan.path)
         else:
@@ -424,7 +393,7 @@ def launch_request(args: argparse.Namespace, *,
     member = checked_unit_member(production, name, record,
         identity=session_staff.LiveSession(identity) if identity is not None else session_staff.NO_SESSION)
     worktree = default_worktree(production, name)
-    branch = f"{name}-{worktree.name}"
+    branch = worktrees.main_unit_branch(name)
     if isinstance(member, staff_sources.MemberFound) and isinstance(member.row.worktree, staff.PresentWorktree):
         recorded = unit_lookup.local_worktree(member).path
         if isinstance(session, NewSession) or recorded != worktree or os.path.lexists(recorded):
@@ -438,6 +407,12 @@ def launch_request(args: argparse.Namespace, *,
                     raise Refusal(f"{recorded}: cannot read the recorded worktree branch")
             require_unit_worktree(production, recorded, branch)
             worktree = recorded
+    else:
+        legacy_branch = worktrees.extra_unit_branch(name, worktree.name)
+        if (worktrees.pending_checkout(worktree, production.checkout, legacy_branch)
+                or (os.path.lexists(worktree)
+                    and worktree_records.registered_checkout(worktree, production.checkout, legacy_branch))):
+            branch = legacy_branch
     unit_type = requested_type or "direct"
     if isinstance(member, staff_sources.MemberFound):
         if not isinstance(member.row.unit_type, staff.UnitDetails):
@@ -457,6 +432,7 @@ def launch_request(args: argparse.Namespace, *,
         timeout=timeout,
         responsibilities=tuple(cast(list[str], getattr(args, "responsibility", None) or [])),
         unit_type=unit_type,
+        code_mode=staff.CodeMode() if getattr(args, "code_mode", False) else staff.NoCodeMode(),
     )
 
 
@@ -626,6 +602,7 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount, *,
         timeout=request.timeout,
         responsibilities=request.responsibilities,
         unit_type=request.unit_type,
+        code_mode=request.code_mode,
     )
     if not pending and launch.worktree.exists():
         git_exclude.require_untracked_ignored(launch.worktree, ".unit.toml", planned_pattern="/.unit.toml")
@@ -822,10 +799,8 @@ def prompt_for(request: UnitLaunch) -> str:
                   f"~/.claude/scripts/production/showrunners.py address {production.name}` prints (look it up "
                   "before each message: it changes when the showrunner restarts)")
     if isinstance(request.plan, Standby):
-        profile = request.profile
         kept = " You are permanent: wrap never retires you." if request.plan.permanent else ""
-        place = (f" {profile.duty} Do nothing until it or the showrunner sends you work." if isinstance(profile, ProfiledLaunch)
-                 else f" Work only in your worktree {request.worktree}, branch {request.branch}. "
+        place = (f" Work only in your worktree {request.worktree}, branch {request.branch}. "
                  + "Do nothing until the showrunner sends you work.")
         prompt = (f"You are {request.identity.unit} in production {production.name} (doc {doc}), under "
                   f"{showrunner}, on standby.{kept}{place}")
@@ -909,9 +884,12 @@ def launch_session(
     environment = configuration.environment(environment)
     saved_name = request.identity.session
     session_name = LaunchNames.read().name(session_id, saved_name)
-    profile = request.profile
-    flags = profile.flags if isinstance(profile, ProfiledLaunch) else ("--settings", '{"disableAgentView": true}')
-    arguments.extend(["--remote-control", session_name, "-n", session_name, *flags])
+    if isinstance(request.code_mode, staff.CodeMode):
+        # Code Mode has no remote control, so the session keeps only its name.
+        environment["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] = "1"
+    else:
+        arguments.extend(["--remote-control", session_name])
+    arguments.extend(["-n", session_name, "--settings", '{"disableAgentView": true}'])
     timeout_ms = int(request.timeout * 1000)
     pending = opening_record(request.production, request.unit_id)
     pending.parent.mkdir(parents=True, exist_ok=True)
@@ -921,9 +899,11 @@ def launch_session(
             "unit_type": request.unit_type,
             "prompt": prompt, "launched_at": datetime.now(UTC).isoformat(),
         }) + "\n")
-        _ = ensure_staff_unit(request.production, request.unit_id,
+        row = ensure_staff_unit(request.production, request.unit_id,
             worktree=staff.PresentWorktree(remote.local_machine(), request.worktree.resolve()),
             runtime_id=transcript.session_id, unit_type=request.unit_type)
+        if isinstance(request.code_mode, staff.CodeMode):
+            _ = staff.set_code_mode(row.id)
     host = herdr.shared_session()
     _ = herdr.start_server(host, timeout_ms)
     production = request.production
@@ -1354,7 +1334,7 @@ def checked_unit_member(production: Production, unit: str,
             raise Refusal(f"{unit}: native session conflicts with retained staff identity")
     if isinstance(found, staff_sources.MemberFound):
         if isinstance(found.row.worktree, staff.RemovedWorktree):
-            raise Refusal(f"unit {unit} is retired; resume that unit, or remove it for good to free the name")
+            raise Refusal(f"unit {unit} has a removed worktree. Use agents retire {found.row.id} to free the name.")
         if found.row.parent != staff.ReportsTo(production.owner.id):
             owner = record.by_id(found.row.parent.id) if isinstance(found.row.parent, staff.ReportsTo) else None
             if owner is None or owner.kind != "showrunner":
@@ -1369,7 +1349,7 @@ def ensure_staff_unit(production: Production, unit: str, *,
                       runtime_id: str = "",
                       record: staff.StaffSnapshot | None = None,
                       unit_type: staff.UnitType | None = None) -> staff.StaffRow:
-    """Admit a unit with its location; only agents resume --retired reactivates a removed row."""
+    """Admit a unit with its location."""
     record = staff.initial_snapshot() if record is None else record
     found = checked_unit_member(production, unit, record,
                                 identity=session_staff.LiveSession(runtime_id) if runtime_id else session_staff.NO_SESSION)
@@ -1408,8 +1388,9 @@ def _main(argv: list[str]) -> int:
     _ = parser.add_argument("--model", default="")
     _ = parser.add_argument("--autocompact", default="", help="auto or 100k-1M; kept for every relaunch of --resume; a listed unit only records it")
     _ = parser.add_argument("--config-dir", default="", help=argparse.SUPPRESS)
-    _ = parser.add_argument("--join-recovery-locks", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--cwd")
+    _ = parser.add_argument("--code-mode", action="store_true",
+                            help="start in Code Mode, with no remote control; restarts leave the unit alone")
     args = parser.parse_args(argv)
     staff.validate_unit_name_for_write(cast(str, args.name))
     try:
@@ -1417,8 +1398,7 @@ def _main(argv: list[str]) -> int:
 
         request = launch_request(args)
         session = request.session
-        with (staff.session_operation(session.session_id, native_key=moves.native_row_key(session.session_id),
-                                      join_recovery=cast(bool, args.join_recovery_locks))
+        with (staff.session_operation(session.session_id, native_key=moves.native_row_key(session.session_id))
               if isinstance(session, ResumedSession) else staff.row_operation(request.unit_id)) as locked:
             identity_record = locked if isinstance(locked, staff.StaffSnapshot) else staff.initial_snapshot()
             request = launch_request(args, record=identity_record)
@@ -1528,7 +1508,8 @@ def _main(argv: list[str]) -> int:
                 record(request)
                 print(f"attached {handoff.session_id} as {request.identity.unit}: one process, pid {pid}")
                 return 0
-            _ = wait_for_remote_control(request)
+            if isinstance(request.code_mode, staff.NoCodeMode):
+                _ = wait_for_remote_control(request)
             record(request)
             print(f"{request.identity.unit} started: {attach_hint(request)}")
             return 0

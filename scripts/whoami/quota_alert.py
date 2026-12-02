@@ -48,6 +48,7 @@ from scripts.whoami import mac_fallback_token, note_file, token_expiry
 from scripts.lib import conf, file_lock, models_registry  # noqa: E402
 
 from scripts.lib.user_zone import user_zone
+from scripts.alerts import switch
 from scripts.whoami import agent_accounts
 from scripts.accounts import moves, next_moves, refusals, role_map
 from scripts.whoami import quota_state, run_out, usage_store
@@ -89,6 +90,10 @@ READ_CURRENT_CODEX_READINGS = ReadCurrentCodexReadings()
 UNKNOWN_REFUSAL_WINDOW = refusals.UnknownWindow()
 QUEUED_WORKERS_OUTCOME = "workers wait for their queued move"
 WORKER_OWNER_LOOKUP_SECONDS = 0.25
+# The Low quota row on the Alerts page (scripts/alerts/registry.py).
+LOW_QUOTA_ALERT = 29
+# The Claude login ends row on the Alerts page (scripts/alerts/registry.py).
+CLAUDE_LOGIN_ALERT = 30
 
 
 def codex_alert_pass(home: Path | NoWorkersHome, reports: list[Report], observed_at: datetime) -> CodexAlertPassReadings:
@@ -1917,10 +1922,19 @@ def _push_outcome(delivery: PushDelivery) -> str:
     return f"not delivered: {delivery.why}"
 
 
+def alert_allowed(push_id: str) -> bool:
+    """False when the Alerts page switched off the alert of this push."""
+    if push_id in token_expiry.ALERT_IDS:
+        return token_expiry.allowed(push_id)
+    return switch.allowed(CLAUDE_LOGIN_ALERT if push_id == "quota.claude_expiry" else LOW_QUOTA_ALERT)
+
+
 def tell_user(push: RenderedPush) -> PushDelivery:
     """Convert the sender process result into the user delivery state."""
     from scripts.notify.push_texts import user_send_argv
 
+    if not alert_allowed(push.id):
+        return PushSent()
     expiry = push.id == "quota.claude_expiry"
     needs_confirmation = expiry or push.id in token_expiry.ALERT_IDS
     user_send_timeout = review.user_send_seconds()
@@ -2220,23 +2234,51 @@ def enforce_claude_credit_use(notes: Sequence[AgentNote], selection: ClaudeAccou
         run_moves = cast(PreparedClaudeMoveRunner, import_module("scripts.accounts.refusal_watch").run_auto_moves)
         log.extend(run_moves(now, moved_groups=frozenset(accounts.CLAUDE_GROUPS) - due,
             source_readings={evidence.label: evidence.source for evidence in exhausted.values()}))
-    with ExitStack() as claims:
-        busy_groups: set[role_map.ClaudeGroup] = set()
-        for group in accounts.CLAUDE_GROUPS:
-            try:
-                _ = claims.enter_context(accounts.claim_group_selection(group))
-            except accounts.GroupMoveBusy:
-                busy_groups.add(group)
-        busy = frozenset(busy_groups)
-        if targets:
+    if targets:
+        local_labels = frozenset(target.identity.label for target in targets)
+        with _claim_groups(_groups_on_accounts(local_labels)) as busy:
             protection = _claude_move_protection(busy)
             with state_file(stop_on_mode_entry=False) as state:
                 for target in targets:
                     if target.stop_is_due(clock()):
                         _stop_claude_account(state, target, clock, protection.protects)
-        if mac_available:
-            log.extend(_stop_exhausted_claude_on_mac(exhausted.values(), clock, busy))
+    if mac_available:
+        log.extend(_stop_exhausted_claude_on_mac(exhausted.values(), clock))
     return log
+
+
+def _groups_on_accounts(labels: Collection[str]) -> frozenset[role_map.ClaudeGroup]:
+    """The groups whose sessions run on one of these accounts: selected there, or moving away from there."""
+    selections = cast(Mapping[str, object], role_map.read_role_map(fresh=True).groups)
+    groups: set[role_map.ClaudeGroup] = set()
+    for group in role_map.CLAUDE_GROUPS:
+        selected = cast(role_map.StoredGroupSelection | str | None,
+                        selections.get(role_map.effective_claude_group(selections, group)))
+        if isinstance(selected, str):
+            on_account = selected in labels
+        else:
+            on_account = selected is not None and (selected["label"] in labels
+                                                   or selected.get("source_account", "") in labels)
+        if on_account:
+            groups.add(group)
+    return frozenset(groups)
+
+
+@contextmanager
+def _claim_groups(groups: frozenset[role_map.ClaudeGroup]) -> Generator[frozenset[role_map.ClaudeGroup]]:
+    """Claim the selection of each group for one stop step; give the groups that a running move holds."""
+    from scripts.accounts import accounts
+
+    with ExitStack() as claims:
+        busy: set[role_map.ClaudeGroup] = set()
+        for group in role_map.CLAUDE_GROUPS:
+            if group not in groups:
+                continue
+            try:
+                _ = claims.enter_context(accounts.claim_group_selection(group, moves.GroupLockHolder.QUOTA_CHECK))
+            except accounts.GroupMoveBusy:
+                busy.add(group)
+        yield frozenset(busy)
 
 
 def _claude_move_protection(covered_groups: frozenset[role_map.ClaudeGroup]) -> codex_hard_stop.ClaudeMoveProtection:
@@ -2263,41 +2305,47 @@ def _claude_move_protection(covered_groups: frozenset[role_map.ClaudeGroup]) -> 
     return codex_hard_stop.ClaudeMoveProtection(frozenset(sessions), staff_coverage_unverified=bool(unresolved))
 
 
-def _stop_exhausted_claude_on_mac(exhausted: Collection[ExhaustedClaudeAccount], clock: Callable[[], datetime],
-                                 busy_groups: frozenset[role_map.ClaudeGroup]) -> list[str]:
-    selections = role_map.read_role_map(fresh=True).groups
-    protections: dict[frozenset[role_map.ClaudeGroup], codex_hard_stop.ClaudeMoveProtection] = {}
+def _stop_exhausted_claude_on_mac(exhausted: Collection[ExhaustedClaudeAccount],
+                                 clock: Callable[[], datetime]) -> list[str]:
     log: list[str] = []
     for evidence in exhausted:
-        label = evidence.label
-        prepared: frozenset[role_map.ClaudeGroup] = frozenset(
-            group for group in role_map.CLAUDE_GROUPS
-            if isinstance(selected := cast(role_map.StoredGroupSelection | str | None, selections.get(group)), dict)
-            and selected.get("source_account") == label and selected["label"] != label)
-        covered = busy_groups | prepared
-        if covered not in protections:
-            protections[covered] = _claude_move_protection(covered)
-        for home in (f".{label}", ".claude"):
-            now = clock()
-            reset = evidence.current_reset(now)
-            if not isinstance(reset, refusals.KnownReset):
+        with _claim_groups(_groups_on_accounts((evidence.label,))) as busy:
+            if not _stop_one_exhausted_claude_on_mac(evidence, clock, busy, log):
                 break
-            weekly_zero = codex_hard_stop.WeeklyZero("Claude", evidence.login, evidence.source.weekly.at)
-            request = codex_hard_stop.MacClaudeStopRequest(home, weekly_zero, protections[covered])
-            lease = role_map.RequestChannelLease((reset.at - now).total_seconds())
-            try:
-                text = role_map.ssh_role_map(("claude-stop-local", request.encode()), machine="mac", lease=lease)
-                report = codex_hard_stop.decode_mac_stop_report(text)
-            except role_map.RemoteCommandRefused:
-                log.append(f"quota-alert: {label}: Mac stop not done for {home}; retry next pass.")
-                continue
-            except (OSError, ValueError, subprocess.SubprocessError):
-                log.append(f"quota-alert: {label}: Mac stop not confirmed for {home}; retry next pass.")
-                return log
-            _log_account_stop(f"{label} on mac", report)
-            if report.failures or report.awaiting_exit or report.unverified:
-                log.append(f"quota-alert: {label}: Mac stop incomplete for {home}; retry next pass.")
     return log
+
+
+def _stop_one_exhausted_claude_on_mac(evidence: ExhaustedClaudeAccount, clock: Callable[[], datetime],
+                                     busy_groups: frozenset[role_map.ClaudeGroup], log: list[str]) -> bool:
+    """Stop one account's processes on the Mac; give False when the Mac did not answer."""
+    selections = role_map.read_role_map(fresh=True).groups
+    label = evidence.label
+    prepared: frozenset[role_map.ClaudeGroup] = frozenset(
+        group for group in role_map.CLAUDE_GROUPS
+        if isinstance(selected := cast(role_map.StoredGroupSelection | str | None, selections.get(group)), dict)
+        and selected.get("source_account") == label and selected["label"] != label)
+    protection = _claude_move_protection(busy_groups | prepared)
+    for home in (f".{label}", ".claude"):
+        now = clock()
+        reset = evidence.current_reset(now)
+        if not isinstance(reset, refusals.KnownReset):
+            break
+        weekly_zero = codex_hard_stop.WeeklyZero("Claude", evidence.login, evidence.source.weekly.at)
+        request = codex_hard_stop.MacClaudeStopRequest(home, weekly_zero, protection)
+        lease = role_map.RequestChannelLease((reset.at - now).total_seconds())
+        try:
+            text = role_map.ssh_role_map(("claude-stop-local", request.encode()), machine="mac", lease=lease)
+            report = codex_hard_stop.decode_mac_stop_report(text)
+        except role_map.RemoteCommandRefused:
+            log.append(f"quota-alert: {label}: Mac stop not done for {home}; retry next pass.")
+            continue
+        except (OSError, ValueError, subprocess.SubprocessError):
+            log.append(f"quota-alert: {label}: Mac stop not confirmed for {home}; retry next pass.")
+            return False
+        _log_account_stop(f"{label} on mac", report)
+        if report.failures or report.awaiting_exit or report.unverified:
+            log.append(f"quota-alert: {label}: Mac stop incomplete for {home}; retry next pass.")
+    return True
 
 
 def _worker_cleanup_target(row: staff.StaffRow, record: staff.StaffSnapshot,
@@ -3209,7 +3257,7 @@ def _send_mac_token_login(now: datetime, zone: tzinfo) -> list[str]:
                                   attempted_at=now.isoformat(), delivered=False)
         state["mac_token_login_claim"] = claim
     time = failure.astimezone(zone).strftime(WEEKLY_EMPTY_FORMAT)
-    return _deliver_token_attempt(render("quota.mac_token_login", time=time), claim)
+    return _deliver_token_attempt(render(token_expiry.MAC_LOGIN_ID, time=time), claim)
 
 
 def token_alerts(now: datetime) -> list[str]:

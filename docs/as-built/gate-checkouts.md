@@ -5,10 +5,10 @@
 
 ## Configuration, place, and names
 
-`config/copies.conf` owns the settings. The existing
-`scripts.lint.config_values.config_values` reader reads its key-value settings
-(section headings are organizational); there is no separate parser. `COPIES_CONFIG` can select
-another configuration file, including a private test fixture. Every setting
+`config/copies.conf` owns the settings. `copies.py` reads its
+settings through `conf.read`; there is no separate parser. `CONF_DIR` selects a
+private test fixture folder. With `CONF_DIR` unset, it reads `config/copies.conf`
+of its own checkout. Every setting
 below is required; the implementation has no fallback values.
 
 | Key | Shipped value | Meaning |
@@ -418,24 +418,27 @@ It accepts patch-equivalent commits, merge commits, and commits that change only
 It checks changed paths outside `docs/plans/` when HEAD is not an ancestor of the merge branch.
 Each path must match the merge branch or have a newer change on the merge branch.
 
-After a successful merge-branch push, `merge_checkpoint.py` calls `end_landed(repo, merge_branch)`.
-It reports `Ended` or `Kept` as a `worktrees` step.
+After the merge-branch push, `merge_checkpoint.py` reads the worktree records and reports present worktrees.
+After promotion, it reads the current records and checks the branches of all absent worktrees.
+It checks a present worktree only when its record names this run's merge branch.
+It checks an absent worktree of the same repository whatever merge branch its record names, unless that merge branch is empty.
+A record can name a merge branch that origin no longer has.
+If the production has no promotion, both scans follow the push.
+It reports `Ended` or `Kept` in the `worktrees` step.
 It keeps a staff-held tree, a dirty tree, a different checked-out branch, and work that has not landed.
-It ends an eligible tree whose branch HEAD is an ancestor of the merge branch.
-It keeps a tree whose origin branch has commits that the local branch lacks.
-It also keeps a branch whose only commits outside the merge branch are merges that brought it in.
-A kept tree does not fail the merge.
-An eligible tree ends through origin branch deletion, worktree removal, local branch deletion, then record deletion.
-The origin check returns the checked tip in `CheckedOriginTip` or reports `OriginBranchAbsent`.
-Origin deletion uses `--force-with-lease` with that checked tip.
-Local deletion uses `update-ref -d` with the checked local SHA.
-If the local branch changes during removal, deletion stops and keeps the branch without the folder.
-A retry keeps the record until the new commit satisfies the landing checks.
-After local branch deletion, Git removes its config section.
-If origin rejects deletion, the tree, local branch, and record remain for a retry.
-Missing paths or branches allow a retry to complete an interrupted end.
-Older partial records can lack the folder and local branch while origin's branch remains.
-Their origin tip must be an ancestor of the merge branch before deletion proceeds.
+For a present or registered worktree, it uses the integration branch to check eligibility for manual review.
+It keeps branches in use by Git worktrees and the saved branches of active units.
+For a remote unit, it reads the saved branch on the machine that holds the worktree.
+If the remote read fails, cleanup keeps the branch.
+For an absent worktree, `merged_branch.py` checks the local tip and the tip at each origin URL against main.
+Git must prove that each existing tip is an ancestor of main.
+If a tip fails the check, the report names the branch and the record stays for a retry.
+Origin deletion uses a lease on the checked tip at the push URL.
+The step checks remote branch use and deletes from origin outside the lock that `make` uses.
+It holds that lock while it checks local branch use and the record revision.
+It keeps the local branch and the record if the lock is held or a check fails.
+Under the same hold, it deletes the checked local tip with `update-ref -d`.
+It then removes the branch config and the worktree record.
 The main checkout is the first entry from `git worktree list`.
 
 `/worktree_delete` skips confirmation when `worktrees.py cleanup <path>` proves that deletion preserves all work.

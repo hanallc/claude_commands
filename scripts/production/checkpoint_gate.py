@@ -18,6 +18,7 @@ from pathlib import Path
 from threading import Thread
 from typing import Literal, NamedTuple, TypedDict, cast
 
+from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.copies import copies
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import (
@@ -188,6 +189,11 @@ def gate_program_start(command: Sequence[str]) -> int:
     return start
 
 
+def is_gate_command(command: Sequence[str]) -> bool:
+    """Name gate.py as the program after an env prefix."""
+    return command_program(command[gate_program_start(command):]) in GATE_SCRIPTS
+
+
 def gate_copy_command(command: Sequence[str]) -> list[str]:
     """Point the gate at the copy that copies.py prepares."""
     arguments = list(command)
@@ -201,12 +207,16 @@ def gate_copy_command(command: Sequence[str]) -> list[str]:
     return arguments
 
 
-def gate_step_command(command: list[str], folder: Path, targets: tuple[str, ...], locks: tuple[int, ...]) -> list[str]:
-    """Place a gate in its prepared checkout and keep its environment and lease."""
+def gate_step_command(command: list[str], folder: Path, locks: tuple[int, ...]) -> list[str]:
+    """Place a gate in its prepared checkout and keep its environment and lease.
+
+    gate-step reads the configured targets itself: names passed here would ask the queue
+    for named machines, which only a showrunner can do (List 845).
+    """
     scripts = Path(__file__).resolve().parents[1]
     start = gate_program_start(command)
     return [*command[:start], str(scripts / "lib/py"), str(scripts / "copies/copies.py"), "gate-step",
-            "--repo", str(folder.resolve()), "--targets", ",".join(targets),
+            "--repo", str(folder.resolve()),
             *(word for fd in locks for word in ("--lease-fd", str(fd))),
             "--", *command[start:]]
 
@@ -301,14 +311,14 @@ def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
     submitted = command
     scripts = Path(__file__).resolve().parents[1]
     start = gate_program_start(command)
-    use_copy = bool(merge_head) and command_program(command[start:]) in GATE_SCRIPTS
+    use_copy = bool(merge_head) and is_gate_command(command)
     targets = () if use_copy else checkpoint_gate_targets(command, folder)
     if use_copy:
         submitted = [*command[:start], str(scripts / "lib/py"), str(scripts / "copies/copies.py"), "run",
                      "--repo", str(folder.resolve()), "--commit", merge_head, "--",
                      *gate_copy_command(command[start:])]
     elif targets:
-        submitted = gate_step_command(command, folder, targets, locks)
+        submitted = gate_step_command(command, folder, locks)
     try:
         if targets:
             return run_gate_step_command(submitted, folder, locks)
@@ -334,13 +344,13 @@ GATE_RED = re.compile(r"^--- (\S+) (?:rerun alone )?exit=(-?\d+) ---$", re.MULTI
 GATE_GREEN_ALONE = re.compile(r"^--- (\S+) passed on rerun alone; first run exit=", re.MULTILINE)
 
 
-def runs_merge_gate(command: Sequence[str]) -> bool:
+def runs_gate(command: Sequence[str]) -> bool:
     return any(Path(word).name in GATE_SCRIPTS for word in command)
 
 
 def red_names(command: Sequence[str], output: str) -> frozenset[str]:
     """Return the failed modules for a gate command or the failed nextest tests for another command."""
-    if not runs_merge_gate(command):
+    if not runs_gate(command):
         return failed_tests(output)
     green = frozenset(GATE_GREEN_ALONE.findall(output))
     return frozenset(match[1] for match in GATE_RED.finditer(output) if match[2] != "0") - green
@@ -348,7 +358,7 @@ def red_names(command: Sequence[str], output: str) -> frozenset[str]:
 
 def gate_rerun_red(command: Sequence[str], output: str) -> frozenset[str]:
     """Read modules that failed before passing a rerun."""
-    return frozenset(GATE_GREEN_ALONE.findall(output)) if runs_merge_gate(command) else frozenset()
+    return frozenset(GATE_GREEN_ALONE.findall(output)) if runs_gate(command) else frozenset()
 
 
 def gate_command_words(command: Sequence[str]) -> Sequence[str]:
@@ -365,7 +375,7 @@ def batch_module_command(red: RedStep, checkout: Path, probe: Path) -> list[str]
     """Select the red modules. Keep the environment and a checkout of dot."""
     command = red.step.command
     program = parse_command_program(gate_command_words(command), keep_path=True)
-    if isinstance(program, OtherCommand) or Path(program[0]).name not in {"gate.py", "merge_gate.py"} or not red.names:
+    if isinstance(program, OtherCommand) or Path(program[0]).name != "gate.py" or not red.names:
         return None
     options = list(program[1])
     checkout_option: list[str] = []
@@ -374,6 +384,12 @@ def batch_module_command(red: RedStep, checkout: Path, probe: Path) -> list[str]
         checkout_option = options[index:index + 2]
         if checkout_option != ["--checkout", "."]:
             return None
+        del options[index:index + 2]
+    # The probe keeps nate's words, so the queue puts it outside daily_limit_usd as it puts the gate.
+    daily_limit_option: list[str] = []
+    if OUTSIDE_DAILY_LIMIT_FLAG in options:
+        index = options.index(OUTSIDE_DAILY_LIMIT_FLAG)
+        daily_limit_option = options[index:index + 2]
         del options[index:index + 2]
     if any(word not in {"--tests-only", "--affected", "--full"} for word in options):
         return None
@@ -386,7 +402,7 @@ def batch_module_command(red: RedStep, checkout: Path, probe: Path) -> list[str]
     script = Path(program[0])
     if script.is_absolute() and script.is_relative_to(checkout):
         prefix[-1] = str(probe / script.relative_to(checkout))
-    return [*prefix, *checkout_option, "--tests-only",
+    return [*prefix, *checkout_option, "--tests-only", *daily_limit_option,
             *(word for name in sorted(red.names) for word in ("--module", name))]
 
 
@@ -398,7 +414,7 @@ def batch_probe_reproduced(command: Sequence[str], output: str, modules: frozens
 
 def only_tests(command: list[str], names: frozenset[str]) -> list[str]:
     """Restrict the command to the named gate modules, or tests with verify.sh --filter or nextest -E test(=name)."""
-    if runs_merge_gate(command):
+    if runs_gate(command):
         return [*command, *(word for name in sorted(names) for word in ("--module", name))]
     if any(Path(word).name == "verify.sh" for word in command):
         return [*command, *(word for name in sorted(names) for word in ("--filter", name))]
@@ -468,7 +484,7 @@ def stop_test_without_result(step: CheckpointTestStep, result: subprocess.Comple
     if result.returncode == TREE_CHANGED_STATUS:
         raise Stop("test", "cancelled", f"{step.label} cancelled because the tree changed; log {log}",
                    f"resubmit this checkpoint after your edits are done; test log: {log}")
-    if command_program(step.command[gate_program_start(step.command):]) not in GATE_SCRIPTS:
+    if not is_gate_command(step.command):
         return
     if result.returncode == GATE_UNSETTLED_LAUNCH_STATUS:
         raise Stop("test", "blocked", f"{step.label} waits for launch settlement with gate status {result.returncode}. Log {log}",

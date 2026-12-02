@@ -46,9 +46,10 @@ The agent-notes job runs these parts in separate processes:
 9. Vault commits.
 
 `scripts/maintenance/agent_notes_job.py` owns that job.
-`config/agent_notes.toml` supplies its schedules and process limits.
+`config/agent_notes.conf` supplies its schedules and process limits.
 An invalid schedule block fails its part. The other due parts still run.
-Herdr producer recovery, layout saves, and detection rules belong to herdr-upkeep, with `config/herdr_upkeep.toml`.
+Herdr upkeep handles producer recovery, layout saves and detection rules.
+It reads its interval and process limit from `config/herdr_upkeep.conf`.
 Neither job collects recovery snapshots or a desktop session note.
 
 ## Producer folder sizes
@@ -101,7 +102,8 @@ The expiry template needs a current approval and uses the approved text without 
 
 The `Part.LOGINS` timer part calls `login_sittings.run` in its own child process.
 It runs in parallel with the other independent parts.
-`parts.logins` in `config/agent_notes.toml` sets a 120-second interval and a 45-second process limit.
+In `config/agent_notes.conf`, `parts.logins.interval_seconds` sets a 120-second interval.
+`parts.logins.timeout_seconds` sets a 45-second process limit.
 The argument-free `agent_notes.main` path does not call this reminder.
 The Mac usage refresher does not call this reminder.
 The module sends only on `login_sitting_machine`.
@@ -150,6 +152,8 @@ It also holds the last observed end for each machine and account, plus the key a
 When an end moves later, it saves the observation time and the new end.
 The difference gives the login lifetime from the observation time.
 The probe attempt file `login_renewals.json` tracks attempts to recover expired or missing logins.
+Each attempt is `renewed`, `failed` or `refused`. `refused` means the launch check refused the probe: credit use is off and no weekly usage is left. Only `failed` gives the /login step and the blocked-move "Log in by hand" line.
+With a `refused` attempt and an expired or missing token, `renewal_waits_for_reset` makes the row reading current: no problem line, no `*` on the read time, and `read_ok` true.
 An observation removes a named record only when the same machine and account have a different known end date.
 A missing date keeps the named record.
 Cached peer dates remain current evidence until the next successful peer read replaces them.
@@ -164,7 +168,7 @@ The page hides the card when no login is due.
 The action reads the latest saved usage on each machine under the timer lock.
 It skips the wait between timer exchanges.
 A new login appears after that machine's next usage read.
-In `config/agent_notes.toml`, `mac_usage.interval_seconds` sets the Claude usage read interval on the Mac.
+In `config/agent_notes.conf`, `mac_usage.interval_seconds` sets the Claude usage read interval on the Mac.
 On natedev, `parts.notes.interval_seconds` sets the interval for scheduled notes updates, which read usage.
 A busy lock causes the action to refuse the request.
 The action updates the card in place when the read succeeds.
@@ -341,7 +345,9 @@ The timer records its rule's account and threshold apart from its initiator.
 Each batch file has one writer. The parent can record a launch failure only after a confirmed refusal.
 The child adopts the same file and keeps the roster and earlier results.
 Each write replaces the file atomically. A failed write logs one line and the move continues.
-The writer prunes after it saves the end mark. It keeps unended batches and the three newest end marks.
+No age or count limit removes an ended batch. It stays until nate clears it on the Accounts page.
+`moves.clear_moves()` removes one ended batch, or every ended batch. It refuses a running batch with `ActiveMoveNotCleared`.
+An interrupted batch has no live writer, so it is ended and can be cleared.
 If an unended batch loses its writer, unfinished members show as interrupted.
 The Accounts page starts a standard hand move of one failed member to its recorded destination.
 The retry uses the same queue and wait limit as a hand move from a terminal.
@@ -455,6 +461,8 @@ Each member has an independent result.
 The group command prints moved, pending, and failed members by staff name.
 A retry of the selected destination reuses the group transition ID.
 The refusal watcher skips members whose staff rows are busy.
+An automatic move does not wait for a busy row; that member's move fails at once.
+The next refusal pass after the row is free moves that member to the group account.
 The watcher uses one read of the move journal for all members.
 The watcher keeps a member on a different account when its latest individual move was by hand and newer than the group selection.
 Each new move request records a `scope` of `group` or `session`.
@@ -604,6 +612,8 @@ Both stops use the unit name `codex-worker-stop`, so only one stop runs at a tim
 A repeat stop sends a report to a director or to the fault reader only when the text changed in this flag episode.
 A repeat stop whose faults did not change exits 0, so systemd records no failed unit each pass.
 `worker-stop-reports.json` beside the quota state holds a digest of each sent report.
+A stopped worker whose pass waits only for its DONE line, with no live detached run, loses its pane.
+A dead process sends no DONE. The pass and its result records stay.
 At weekly zero with credits off, the quota pass first checks if it can move the workers to an account with room.
 The quota pass checks every Codex account at weekly zero with credits off.
 The quota pass holds the workers move run lock through each stop.
@@ -675,7 +685,7 @@ A refresh that clears the flag reports `notes refreshed; workers-back notice sen
 The flag survives state reloads and suppresses repeated ON notices during the same episode.
 `agent-notes.timer` starts `agent-notes.service` 30 seconds after the preceding service finishes, with one-second timer accuracy.
 `scripts/maintenance/agent_notes_job.py` runs its quota part after the notes part.
-`config/agent_notes.toml` sets the quota and notes intervals to 120 seconds.
+`config/agent_notes.conf` sets the quota and notes intervals to 120 seconds.
 Normal recovery takes about two to three minutes plus reading, restoration, and broadcast time.
 This interval is not a fixed reset-to-notice deadline; stale readings, failed moves, or interrupted jobs can delay OFF.
 Pane workers move under their dispatch lock with fresh pane evidence.
@@ -693,6 +703,8 @@ A live detached run never holds an account move.
 The move stops and resumes its worker on the target account, even when the worker is idle.
 The preview and resume text name each run, its result record, its log, and the command that reads them.
 The detached run continues and delivers its result through the worker's stable staff ID.
+A unit director's or showrunner's typed `copies.py run` and `verify.sh` calls detach in the same way (List 1079).
+A move keeps those runs and their queue places, and the results reach the resumed session through its staff ID.
 The normal delivery route uses the current session or its holder.
 The new-assignment check still refuses a worker with a live run.
 The preview prints `kept open: <reason>;` before its resume text.
@@ -840,6 +852,8 @@ The Accounts table shows the account, weekly quota, hourly rate, run-out time, r
 The Enabled column has a switch for each numbered Claude or Codex account.
 The Claude switch changes `claude_credit_accounts` in `config/accounts.conf`.
 At current weekly zero with credits off, the quota pass checks prepared group moves before it stops Claude.
+The quota pass claims only the groups whose selection, or the source of a prepared move, is an empty account.
+It holds those claims for one stop step: the natedev stop, or the Mac stop of one account.
 Linux uses the same pinned process stop as Codex and matches Claude by `CLAUDE_CONFIG_DIR` or its default directory.
 The scan excludes processes that no longer exist or belong to another user.
 For an unreadable process, the scan uses the executable link to identify Claude or another program.
@@ -918,7 +932,9 @@ Saved reading pairs can supply a partial rate when the weekly balance is stale.
 The last known good rate can appear while the current weekly balance is unavailable.
 The **empty at** cell needs a current weekly balance and uses the displayed rate.
 Both **empty at** and **weekly reset** show the time today, the weekday and time within six days, or the day and month.
+A weekly reset time rounds to the nearest minute, so the table, the move dialog and the Next text show the same time for one reset.
 The **empty at** value uses the **left** percentage color from the same row.
+The **empty at** and **weekly reset** headers and values are right-aligned.
 For Codex with paid credits enabled and a current weekly balance of 0%, both forecast columns use credits.
 The credit rate includes the balance from the usage store at its recorded time.
 A zero Codex credit balance shows a dash and the tooltip **The paid credits are used up.**
@@ -936,7 +952,7 @@ The Roles table has one row per role.
 It shows the selected account for each role.
 Each role has a color swatch and a line of its busy sessions over the last 24 hours.
 `scripts/accounts/role_activity.py` keeps those samples: the time and the busy count of each role.
-`role_activity.sample_now()` records one sample from the stored-usage status read, and the file keeps 24 hours.
+`role_activity.sample()` records one sample from the notes job's stored-usage status read, and the file keeps 24 hours.
 A gap longer than `role_activity.SAMPLE_GAP` (10 minutes) breaks the line. The notes job samples about every 2 minutes.
 The count columns are busy, idle and total. Each shows the total for the role across all accounts.
 A warning icon after the total names the paused and exited sessions of the role.
@@ -979,7 +995,7 @@ Configured accounts and role groups have a color swatch on the console Accounts 
 The swatch opens a color chooser with Try, Save, and Cancel.
 Try changes every label and swatch of that key locally without a request.
 Cancel or Escape restores the saved color.
-Save publishes the color through this checkout's `scripts/lib/tune.py` and refreshes the board.
+Save makes the color live through this checkout's `scripts/lib/tune.py` and refreshes the board; the row waits for main.
 Save records the value and its order in the settings journal before it writes the live value.
 Natedev issues the orders from a persistent counter. The published commit carries them in `config/settings-orders.json`.
 Each pull holds the journal lock from the ancestry check through restore.
@@ -998,6 +1014,7 @@ A board line of a selected Claude group carries its account and group.
 The Accounts table shows each next move beside its role.
 Sorting keeps each next move with its role.
 A selected Claude group shows its first target, or `none`, and an arrow button opens its move dialog.
+A reset entry adds a muted `at reset`; the hover text gives the reset time.
 A selected Codex workers line shows its first target, or `auto`, without a button.
 While it shows `auto`, each spare Codex line also shows `auto`; together these lines are the codex pair.
 `background.codex-pair` in `config/statusline.conf` tints the pair rows on the Accounts page.
@@ -1005,8 +1022,9 @@ Other assignments show a minus icon.
 `StatusReading.first_next_moves` contains each group's first entry or the reason the read failed.
 One queue read supplies those entries and the upcoming list for the text and JSON status output.
 The first entries are unavailable off the role-map host.
-The dialog reads the target, threshold, and quota measure from the group's first queued entry.
+The dialog reads the target, threshold, and quota measure, or the reset time, from the group's first queued entry.
 Save keeps the hold mode, fallback accounts, and queue position.
+A reset save sets a fixed hold of 0 and removes the fallback accounts.
 A change to the target, percent, or measure gives the rule a new ID.
 A change to the group, target, percent, or measure makes an old timer ineligible.
 The timer records these settings, the source account, and the selection ID.
@@ -1018,16 +1036,35 @@ The `measure` field in each Claude entry is `all-models` or `fable`.
 An older entry with no measure uses `all-models`.
 Use `accounts.py next add <group> <percent> <account> --measure fable` for a Fable threshold.
 The text list shows the measure only for a Fable entry.
+A reset entry stores `at_reset`, an ISO 8601 time with a zone, and moves when the target's weekly quota resets.
+It has percent 0, the all-models measure, a fixed hold of 0 and no fallback accounts. Workers entries cannot use it.
+The text list and the watcher lines show its trigger as `<target> reset <time>` in the user's zone.
+The watcher does not start the move before that time.
+After it, the target must have more than 0% left of all models; a group with Fable models also needs Fable room.
+The watcher reads the target again after a passed reset, as for a percent entry.
+A blocked reset entry stays queued, and each pass tries it again with no limit.
+The move gives `<target> reset` as its reason.
 For a Fable threshold, the watcher checks the Fable weekly percent left on both accounts.
 If the source reading is unavailable, it reports `cannot read the Fable weekly window` and leaves the entry queued.
-**Move now** starts the hand group move. The click leaves the next-move log unchanged.
+The **now** choice starts the hand group move and leaves the next-move log unchanged.
 The page checks active moves before launch.
 The role-map authority takes the same group claim for console, terminal, and watcher selections.
 A move on the authority keeps the claim while it requests its members.
 The authority also takes the claim when it receives a selection from the Mac.
 The claim covers the selection change on natedev. The Mac member requests run after the claim ends.
-A busy claim refuses a hand move with **Another move is in progress. Try again when it ends.**
-The Moves card shows this message for a refused console request.
+Each claim holder writes its name into the lock file: `the quota check` for the quota pass, `a move` for all others.
+A hand move refuses with **Another move is in progress. Try again when it ends.** when a move holds the claim, or a console or hand move of the group is active.
+When the quota check holds the claim and no move is active, the hand move waits with no time limit, then starts.
+A lock file with no name gets ten more reads, 50 ms apart, before the hand move refuses.
+While it waits, its progress record has one request row in the `waiting` state with the holder's name.
+The Moves card shows **Now: Waits for the quota check to end.** for that row.
+The record goes when the wait ends; the move then writes its own record.
+A hand move from the Mac sends its selection to natedev, which cannot wait inside the ssh call.
+For a `by hand` selection, natedev refuses with **The quota check holds the group. The move tries again when it ends.** when the quota check holds the claim and no move is active.
+The Mac move then writes its own `waiting` record, prints `<group>: waits for the quota check to end.`, and sends the selection again.
+`role_map_busy_retry_seconds` in `config/accounts.conf` sets the pause between tries (1 second). The tries have no limit.
+Any other refusal from natedev gives the Mac move the **Another move is in progress** refusal.
+The Moves card shows the refusal message for a refused console request.
 A watcher keeps its pending rule or refusal and tries again on its next pass.
 The watcher compares the account and transition under the claim before it writes a group decision.
 The claim does not yet cover inherited selections, member request admission, or the reset refresh.
@@ -1176,6 +1213,44 @@ Account and role changes preserve these boundaries:
 8. Clear only alerts that precede the observation of a live session.
 9. Preserve shared settings and concurrent edits during local-key filtering.
 
+## GitHub unlock
+
+The GitHub unlock table appears above the Accounts table.
+The GitHub unlock, Moves, and Logins cards have the same width.
+It shows the machine, end time in the user's time zone, days left, and state.
+The notes timer saves each local observation in `~/.local/state/github-unlock/<machine>.json`.
+The file name uses the configured workstation name.
+If another timer holds the publish lock, the timer skips this publish without waiting.
+It reads the unlock time and records the shorter of the two configured GPG cache lifetimes.
+It checks the SSH cache without starting the GPG agent.
+A missing agent or unlock file counts as locked. An unreadable unlock file gives an unknown state.
+
+The timer uses SSH to run `scripts.whoami.github_unlock observe` on the other machine and save its observation locally.
+The `github_unlock_remote_read_minutes` key in `config/accounts.conf` sets the interval between SSH attempts.
+The default is five minutes.
+If a peer read fails, the timer keeps the last saved observation and reports one line.
+The page reads the local workstation first and the peer second.
+The page ignores files for other names.
+The page treats an observation as stale after three intervals.
+The page accepts a check time up to 60 seconds after its own time.
+It adds the shorter of the cache lifetime and `github_unlock_days` to the unlock time to calculate the end.
+
+The `github_unlock_days` key in `config/accounts.conf` sets how many days one `github-warmup` unlock lasts, from 1 to 90.
+The default is 30 days. The Settings page changes it with a slider and Go.
+`python3 -m scripts.whoami.github_unlock relock` clears the gpg-agent cache with `RELOADAGENT` once the unlock is older than that.
+It runs no command before then, leaves a cold cache alone, and prints one line: `not due`, `already locked`, or `relocked`.
+It exits 1 when the key is unusable or the reload fails.
+The nixos repo must run the command every five minutes and set the gpg-agent cache ceiling to 90 days.
+Until it does, the shorter gpg-agent cache lifetime ends the unlock, and the page shows that end.
+
+The `github_unlock_notice_days` key in `config/accounts.conf` sets when an unlocked machine first appears.
+The default is seven days.
+The page shows a warning when the unlock has one day or less.
+A locked machine always appears.
+A missing, unreadable, or stale observation shows no row.
+If no machine has a row to show, the page hides the table.
+For a locked row, run `github-warmup` in a terminal on the named machine.
+
 ## Token end dates
 
 The Tokens table appears below Models on the Accounts page.
@@ -1201,8 +1276,9 @@ The `mac_token.account` key in `config/showrunners.conf` sets the Claude account
 A blank or invalid label prompts the user to set the account.
 The relay and timer use no account probe.
 The note stores the token file's modification time and the times of relay results.
-The timer records a fresh observation at most once in 12 hours for the same file: half the 24-hour stale limit (`OBSERVATION_INTERVAL = OBSERVATION_MAX_AGE / 2`).
-The page marks data stale when the observation is more than one day old, missing, or in the future.
+The `note_observation_max_age_hours` key in `config/accounts.conf` sets the stale limit for the Mac fallback token note.
+The default is 24 hours. For the same token file, the write interval is half this value.
+The page marks data stale when the observation exceeds the configured age, is missing, or is in the future.
 Replacing the file starts a new record.
 The page estimates expiry as 365 days after the modification time.
 Copying the file or changing its timestamp can change this estimate.
@@ -1249,3 +1325,31 @@ It prints the account and estimated expiry in the user's zone.
 The relay child holds `CLAUDE_CODE_OAUTH_TOKEN` in its environment.
 Any process that runs as the same user can read the variable.
 The relay has used this design since 2026-10-01.
+
+## Account faults
+
+`StatusReading.hand_steps` holds the notes whose cause kind is in `accounts.HAND_STEP_KINDS`: a login, a sign-in, a home or an account note.
+Every other note is a fault. The Accounts page shows only the hand steps.
+The notes job uses its one stored-usage status read for the Roles samples and for `account_faults.run()`.
+Only natedev runs the fault watch, because the List lives there.
+`account_faults.fault_key()` keeps the words and account names of a note and replaces each other number with `#`, so claude3 and claude5 have different keys.
+`~/.local/state/accounts/account_faults.json` holds the time of the last pass (`checked`).
+It also holds each fault key with its first time, last time, read count, filed flag and bug number.
+A fault that goes away before `fault_bug.after_minutes` (`config/accounts.conf`, 10) leaves the file and makes no bug.
+A fault that stays makes one List bug: owner and producer brain, kept by morty, with no tag.
+Its title is plain words: `Accounts page: <subject> <what is wrong> on <machine>`, without the cause and step clauses.
+The state file keeps the bug number. The watch finds the bug by that number, never by a tag.
+Its evidence line is `<count> reads, first <time>, last <time>: <note>`.
+Each later read rewrites that line through `the_list.refresh_evidence()`, with no log entry and no unread mark.
+When a filed fault is gone from a pass, its bug gets one logged evidence line: `Ended <time>. <evidence>`.
+A filed fault whose note is now a hand step (the same cause, a new step clause) is marked as a hand step and is not ended.
+After that hand step is also gone for `fault_bug.clean_reads_to_close` passes (`config/accounts.conf`, 3), the watch closes the bug with the end time.
+Every other ended bug stays open until its producer closes it with the root cause.
+A fault that comes back while its bug is open takes up its count again and rewrites the evidence line.
+A closed bug and the same fault again start a new hold. The new bug is related to the closed one.
+A bug that cannot be read starts a new hold, and the new bug has no relation.
+An expired or missing login whose renewal probe failed has the cause kind `signed out`, so it is a hand step and not a fault.
+Its step gives the command: `run <label> in a terminal, then /login as <label>`.
+A note that names the Mac makes no fault while `mac_idle.mac_off_on_purpose()` is true.
+`account_faults.active()` gives the faults whose last time equals `checked`, for the Accounts page Active faults dialog.
+The page reads only this file and the List titles. It does not read the Mac setting.

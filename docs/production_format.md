@@ -52,8 +52,7 @@ Launch, resume, account move, rename, and compaction select the command from thi
   Launchers use the run's existing transport pin.
   Pane assignments reuse an idle or resumable worker in role-number order.
   Dispatch reads the transcript before submission and completes on the matching `DONE <dispatch id>` reply.
-  Retire, wrap, and promote stop workers and retain their rows and conversations for restore.
-  Only worker end or permanent unit removal deletes worker rows.
+  Wrap and promote stop workers and keep their rows and conversations for restore.
 - **Reviewer** — a unit's read-only worker, role `review`.
   Its native conversation retains context across phases and plans.
   Its standing instructions are in `config/review/code.md`.
@@ -94,7 +93,6 @@ The showrunner staff row gives its path. The row's `name` is the production name
 - **Parent production:** <path to parent production doc> — style productions only:
   the hand-off destination and the doc used to merge hand-offs while a root
 - **Merge checkout:** <absolute integration worktree path> — enrolled productions only
-- **Log:** <repo-relative path> — git-excluded; one line per event
 - **Merge tests:** <backticked commands for the integration checkout on every merge,
   in addition to the changed packages' tests. The nightly run checks types.
   Exclude type checks from Merge tests.
@@ -178,19 +176,26 @@ Direct units use `style_sync.py` for normal main merges; see `docs/style_product
 The Git top level of the staff document identifies the showrunner folder.
 Git in that folder supplies the repository's main checkout.
 For an enrolled production, the document is in the main checkout on `main`.
-`Merge checkout` names a separate integration worktree in the same repository.
+`Merge checkout` names an integration worktree in the same repository, or the main checkout.
 Git in the integration worktree supplies the branch that receives checkpoints.
 The integration worktree must have a checked out branch.
 The serving merge unit uses a separate staging worktree.
 The live production document uses the name `<old-stem>-live.md`.
-Resolve its relative `Log` path from the main checkout.
+The staff row records the log path in `showrunner_log`.
+Resolve this relative path from the checkout that contains the staff document.
+For a new showrunner, specify `--log` to use a custom path.
+The default is `<showrunner>-log.md` beside the document.
+No reader reads a `Log` field in the document.
+Write one log line per event.
 Keep both files and the production notes untracked and ignored.
 For a legacy production, Git in the showrunner folder supplies the branch that receives checkpoints.
 
-A production doc has no list of units. A unit is its staff row.
-The row gives its name, parent and worktree; git there gives the repository and branch.
-The units appear in staff.json row order. Untracked `.unit.toml` at the worktree root gives
-the plan, app port and short duty names. Responsibilities do not limit changed paths.
+Read production membership from unit staff rows in `staff.json` order.
+Each row gives the unit's name, parent, and worktree.
+Git in that worktree gives the repository and branch.
+The staff row keeps the branch when the unit removes its worktree.
+The untracked `.unit.toml` gives the plan, app port, and short duty names.
+Responsibilities do not limit changed paths.
 
 The staff name names the unit everywhere: in the log, the status table, the waits and
 every tool's arguments. A unit's session name can change, so find the unit at that moment:
@@ -211,20 +216,27 @@ A showrunner rename with a document move preserves staged document bytes separat
 Recovery restores the staged destination entry before removing the source index entry.
 It completes the pending move without staging the working edits.
 
-Run `/agents retire NAME` to remove the unit worktree and branch.
-Uncommitted work or an unmerged checkpoint prevents removal.
-Retire records a removed worktree in staff and parks `.unit.toml` under the fixed staff id.
-It releases holds, reservations, and Mac claims.
-It stops worker agents and retains their rows, native conversations, and stopped panes for restore.
-`/agents resume NAME --retired` restores the worktree and resumes the director and its retained workers.
+Use `/agents retire NAME` to retire an active unit.
+Uncommitted work or an unmerged checkpoint can prevent retirement.
+Retire releases holds, reservations, and Mac claims.
+It removes the unit and worker rows before cleanup.
+The cleanup stops the sessions and closes their panes.
+It removes the checkout and branch after the Git checks pass.
+Conversation files stay on disk for search.
+An origin mismatch keeps the branch and is reported.
+If cleanup fails, use the retry command in the report.
 
-`agents retire NAME --remove-record` removes the records for a retired unit.
+For an old record, use `/agents retire STAFF_ID`.
+The command checks the recorded branch on the unit machine, in the production checkout, and on the fetch origin.
+It keeps the rows if a checkout remains or a branch tip is unmerged or unreadable.
 Removing a retired unit record also removes its worker rows.
-The showrunner asks the user yes or no before it runs `--retired`.
+Under the staff operation lock, it rechecks checkout absence, then the origin tip, then writes the staff record.
+The two checks share a deadline of half the staff operation lock limit.
+The command keeps Git refs, production checkout files, and busy copies.
+It removes idle registered copies after it writes the copy cleanup receipt.
+When the authority cannot confirm the result, run the retry command in the report.
 
-A retired unit keeps its staff row. The status script, the waits and the stall watch
-skip it. A unit's plan run ending retires nothing, because the unit's next plan keeps the same
-reviewer.
+A unit keeps its reviewer when its plan run ends.
 
 ---
 
@@ -271,6 +283,16 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
    put it in front of the user (user, 2026-10-28). Go on with the work that
    does not wait on it, then end the turn on `— decision:`. The answer arrives
    beginning `From the user (via the showrunner):`.
+
+   An order typed into your session for work you do not run (your units,
+   another unit, the production) belongs to your showrunner. Do not act on
+   that order. When the words can also mean your own work (as "you can resume
+   your units" did for a unit), do only your own part. In the same turn, tell
+   the user in one line what you did, what you did not do, and where the rest
+   goes: "That order is for <showrunner name>. Type it in the <showrunner
+   name> tab." Then send the showrunner the user's words with `send.py
+   --urgent`, beginning `The user typed in the <unit> tab:`. That message is
+   news for the showrunner, not the user's go (List 1068, 2026-12-01).
 3. **Commit notices.** The checkpoint hash is mergeable at once. Also send a
    notice after each final-gate and as-built commit. Timing:
    `~/.claude/docs/direct/phase_end.md` → <PhaseEnd/>.
@@ -355,6 +377,8 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
    of one state as one pair, so they show side by side.
    Each shot is dark mode at desktop width; send a light mode or phone width
    shot only when the user asks for it.
+
+   A List item with the line "Mockup first" needs one dark desktop picture of the change on the Images page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup".
 
    Such a notice carries the third line: the verdict of the design check
    (`/unit:direct` → <UXReview/>) given on exactly the shots this notice sends

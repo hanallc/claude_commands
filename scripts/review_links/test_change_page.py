@@ -40,9 +40,10 @@ from uuid import uuid4
 from scripts.review_links.browser_test_support import (
     UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results,
 )
+from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lib import atomic_file, conf, scratch, urgency
+from scripts.lib import atomic_file, conf, limit_stops, scratch, urgency
 from scripts.message import send_result
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
@@ -51,7 +52,7 @@ from scripts.production.cli_fixture import invoke_cli, process_boundary, process
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, production_staff_record
 from scripts.feature_log import feature_log
 from scripts.review_links import change_browser, change_page, serve, image_store, page_frame, review_events, review_link
-from scripts.review_links import new_item_dialog, question_record, reply_tokens, review_actions, review_items, review_submissions
+from scripts.review_links import new_item_dialog, question_record, reply_tokens, review_actions, review_items, review_page, review_submissions
 from scripts.review_links.server_test_support import started_review_server
 from scripts.rebuild import need
 from scripts.statusline import rebuild_row
@@ -766,6 +767,97 @@ class ChangePageTests(unittest.TestCase):
                 self.assertEqual(status.slots(page, row).question,
                                  change_page.AnsweredQuestion(original.question_id, original.text, words))
 
+    def test_answer_question_saves_without_reading_a_bad_unrelated_question(self) -> None:
+        key = self.file_user_question()
+        unrelated = self.file_user_question("Which other layout works?")
+        item = next(item for item in review_items.read(self.root) if item.key == key)
+        other = next(item for item in review_items.read(self.root) if item.key == unrelated)
+        assert isinstance(item.source, review_items.QuestionSource)
+        assert isinstance(other.source, review_items.QuestionSource)
+        path = other.source.record.path
+
+        status = change_page.DeliveryStatus(self.root)
+        question = "Which layout is ready?"
+        delivery, _ = review_actions.question_action(item, "question", question, status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        delivery = review_actions.track_question(delivery, key, question, status)
+        change_page.deliver(delivery, status)
+        slots = status.slots(delivery.page, delivery.row)
+        assert isinstance(slots.question, change_page.OpenQuestion)
+        broken = b"---\n\xff\n"
+        _ = path.write_bytes(broken)
+        answer = "The wide layout is ready."
+        with (patch.object(review, "review_question", return_value=review.QuestionAccepted(answer)),
+              self.assertNoLogs(review_items.__name__, level="WARNING")):
+            self.assertEqual(change_page.main([
+                "answer-question", "--item", key, "--question", slots.question.question_id, "--text", answer,
+            ]), 0)
+        self.assertIn(answer, item.source.record.path.read_text())
+        self.assertEqual(status.slots(delivery.page, delivery.row).question,
+                         change_page.AnsweredQuestion(slots.question.question_id, question, answer))
+        self.assertEqual(path.read_bytes(), broken)
+
+    def test_answer_question_skips_a_bad_change_row_in_the_same_list(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        request = status.ask(self.page, "C1", "Which check passed?")
+        assert isinstance(request, change_page.QuestionDelivery)
+        original = self.review_list.read_text()
+        other = next(line for line in original.splitlines() if line.startswith("| C2 |"))
+        broken = "| C2 | Too few cells |"
+        _ = self.review_list.write_text(original.replace(other, broken))
+
+        _ = change_page.console_folder(self.root)
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertIn("page-owner/C1", snapshot.records)
+        self.assertNotIn("page-owner/C2", snapshot.records)
+        self.assertTrue(any("C2" in notice for notice in snapshot.notices))
+        reply = "The first check passed."
+        with patch.object(review, "review_question", return_value=review.QuestionAccepted(reply)):
+            self.assertTrue(change_page.answer_item("page-owner/C1", reply, request.question_id, status))
+        self.assertIn(reply, self.review_list.read_text())
+        self.assertIn(broken, self.review_list.read_text())
+
+    def test_legacy_question_reply_saves_when_a_neighbor_hides_its_number(self) -> None:
+        key = self.file_user_question()
+        sibling = self.file_user_question("Which other layout works?")
+        items = {item.key: item for item in review_items.read(self.root)}
+        selected, other = items[key].source, items[sibling].source
+        assert isinstance(selected, review_items.QuestionSource)
+        assert isinstance(other, review_items.QuestionSource)
+        record = selected.record
+        record.item["followup"] = update_registration.PendingFollowup(
+            text="Which layout is ready?", sent="2026-11-12T12:01")
+        update_registration.write_question_record(record)
+        _ = other.record.path.write_bytes(b"---\n\xff\n")
+        answer = "The wide layout is ready."
+        with patch.object(review, "review_question", return_value=review.QuestionAccepted(answer)):
+            self.assertEqual(change_page.main(["answer-question", "--item", key, "--text", answer]), 0)
+        saved = update_registration.read_question_record(record.path, record.owner)
+        self.assertNotIn("review_id", saved.item)
+        self.assertNotIn("followup", saved.item)
+        self.assertEqual(saved.item.get("followups"), [{"followup": "Which layout is ready?", "reply": answer}])
+
+    def test_a_reply_written_before_a_join_finds_the_moved_row(self) -> None:
+        from scripts.lib.user_zone import user_zone
+        from scripts.production.issues import Issue, frontmatter
+
+        path = self.temporary / "proposal.md"
+        _ = path.write_text("---\nstatus: open\nstage: backlog\nreview_state: waiting\n---\nThe layout.\n")
+        owner = self.showrunner_id
+        moved = review_items.proposal_item("proposal", Issue(path, frontmatter(path)), owner, owner,
+                                           "The layout", datetime.now(user_zone()), staff.snapshot())
+
+        class Reached(Exception):
+            pass
+
+        status = change_page.DeliveryStatus(self.root)
+        with (patch.object(review_items, "read", side_effect=[[], [moved]]),
+              patch.object(change_review, "joined_key", return_value=moved.key) as joined,
+              patch.object(change_page.DeliveryStatus, "slots", side_effect=Reached)):
+            with self.assertRaises(Reached):
+                _ = change_page.answer_item("before/C1", "Use the new layout.", "Q1", status)
+        joined.assert_called_once_with("before/C1")
+
     def test_native_decision_replies_refuse_a_record_closed_during_review(self) -> None:
         from scripts.lib.user_zone import user_zone
         from scripts.production import proposal_issue
@@ -1015,7 +1107,7 @@ class ChangePageTests(unittest.TestCase):
         self.root = self.temporary / "snapshots"
         configuration = self.temporary / "config"
         configuration.mkdir()
-        for stem in ("change_review", "nix_env", "notify"):
+        for stem in ("change_review", "nix_env", "notify", "the_list"):
             _ = write_config_fixture(configuration / f'{stem}.conf')
         _ = write_config_fixture(configuration / "statusline.conf",
                                  f'role.showrunner=#a379fd\nrebuild.cache={self.temporary / "rebuild-cache"}\n')
@@ -1069,7 +1161,8 @@ class ChangePageTests(unittest.TestCase):
             runner_id = staff.StaffId(fixture_runtime_id("showrunner::page-owner"))
             unit_id = staff.StaffId(fixture_runtime_id(f"unit:{runner_id}:builder-unit"))
             runner = staff.StaffRow(runner_id, "showrunner", "page-owner", staff.StaffRoot(),
-                                    doc=document, current_session=runner_id)
+                                    doc=document, showrunner_log=staff.ShowrunnerLog(Path("progress.log")),
+                                    current_session=runner_id)
             self.unit = staff.StaffRow(unit_id, "unit", "builder-unit", staff.ReportsTo(runner_id),
                                        worktree=worktree, current_session=unit_id, unit_type=staff.UnitDetails("direct"))
             _ = staff.record_path().write_text(staff.StaffSnapshot((runner, self.unit)).encode())
@@ -1708,6 +1801,21 @@ class ChangePageTests(unittest.TestCase):
             failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 1, 0, key="review:fixture")
         self.assertEqual(failures, [change_page.DeliveryFailure(runner.id, "send.py: the roster entry cannot receive messages")])
 
+    def test_the_last_failed_try_records_one_delivery_tries_stop(self) -> None:
+        runner = staff.snapshot().by_path("page-owner")
+        assert runner is not None
+        refused = subprocess.CompletedProcess([], 2, "", "send.py: the roster entry cannot receive messages")
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with (patch.dict(os.environ, {"XDG_STATE_HOME": str(state)}),
+              patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(subprocess, "run", return_value=refused)):
+            _ = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 2, 0, key="review:fixture")
+        # List 1124: the limit that stopped the send writes one line to the shared stop record.
+        line, = (state / limit_stops.RECORD_NAME).read_text(encoding="utf-8").splitlines()
+        stop = cast(dict[str, object], json.loads(line))
+        self.assertEqual((stop["limit"], stop["value"], stop["work"], stop["count"]),
+                         ("review_links.conf delivery_tries", 2, "Review delivery review:fixture", 1))
+
     def test_a_busy_key_or_a_missing_header_alerts_after_the_last_try(self) -> None:
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None
@@ -2209,7 +2317,7 @@ class ChangePageTests(unittest.TestCase):
         """Write a legacy Question fixture without allocating an ID."""
         document = self.production.read_text()
         if "- **Merge branch:**" not in document:
-            _ = self.production.write_text(document + "- **Merge branch:** main\n- **Log:** progress.log\n")
+            _ = self.production.write_text(document + "- **Merge branch:** main\n")
         record = staff.snapshot()
         identities = update_registration.QuestionStaff.for_record(record)
         owner = next(row for row in record.rows if row.name == "page-owner")
@@ -2413,12 +2521,11 @@ class ChangePageTests(unittest.TestCase):
                     "d" * 40, ("/etc/nixos", "main", "natedev", "MacBook-Pro"),
                     "/nix/store/" + "1" * 32 + "-natedev", "/nix/store/" + "2" * 32 + "-mac")
                 running = "/nix/store/running-mac"
-                details = {**asdict(expected), "running_system_probes": {"mac": True},
-                           "running_system_paths": {"mac": running}}
-                _ = cache.write_text(f"rebuild mac\n{2 ** 40}\n{configuration}\n{json.dumps(details)}\n")
+                probes = rebuild_row.RunningSystemProbes(mac=True)
+                details = comparison_cache_details(expected, {"mac": running}, probes)
+                _ = cache.write_text(f"rebuild mac\n{2 ** 40}\n{configuration}\n{details}\n")
                 mac_answer = rebuild_row.RebuildAnswer(
-                    ("mac",), False, expected, compared=("mac",), probes=rebuild_row.RunningSystemProbes(mac=True),
-                    running_paths={"mac": running})
+                    ("mac",), False, expected, compared=("mac",), probes=probes, running_paths={"mac": running})
                 comparison = rebuild_row.ComparedChanges(running, "b" * 40, expected.commit, (
                     rebuild_row.Change("c" * 40, "2026-11-12T10:00:00+00:00", "Apply the Mac settings.", ""),
                     rebuild_row.Change("e" * 40, "2026-11-12T14:30:00+00:00", "memory: <defer> defrag", owner.id),

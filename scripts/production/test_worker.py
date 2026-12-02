@@ -479,7 +479,7 @@ class WorkerCommandTests(unittest.TestCase):
             + "# range: 0.001..\nkill_grace=1\n"
             + "# range: 0.001..\ncaller_margin_seconds=2\n"
             + "# range: 0.001..\nremote_transport_seconds=2\n"
-            + "# one of: on, off\nreview_hold=off\n")
+            + "# range: 0.001..\nproducer_batch_minutes=15\n")
         _ = write_config_fixture(config.with_name("scratch.conf"),
             "# whole: 1..\nsuffix_length=6\n"
             + "# whole: 1..\nrecord_lock_attempts=3\n"
@@ -4762,15 +4762,15 @@ class WorkerCommandTests(unittest.TestCase):
         atomic_file.write_text_atomic(path, json.dumps(record))
         self.agent.append(pane, "user", "Detached run: after-done\nRun finished: private verification\nResult: FAIL")
         self.agent.append(pane, "assistant", "Run after-done failed. Tests: 0 passed, 0 failed.")
-        self.fixture.world.locations[pane]["agent_status"] = "idle"
+        self.fixture.world.locations[pane]["agent_status"] = "working"
         stopped = (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
                    patch("scripts.production.staff_sources.require_worker_stopped"))
         with stopped[0], stopped[1]:
             code, output, errors = self.command("end", row.name)
         self.assertEqual((code, output), (worker.ExitCode.KEPT, ""))
-        self.assertEqual(errors, "a detached run result awaits a matching DONE. Run worker.py answer "
-                         + f"{row.name} --text TEXT from the {self.fixture.parent.name} session to ask the worker for the DONE.\n")
+        self.assertEqual(errors, f"{row.name}: the worker is in a turn (agent state is working); run end again after the turn ends\n")
         self.assertEqual(staff.by_id(row.id), row)
+        self.fixture.world.locations[pane]["agent_status"] = "idle"
         run = self.fixture.world.run
 
         def accept_followup(*arguments: str, deadline: float = math.inf) -> str:
@@ -4786,6 +4786,17 @@ class WorkerCommandTests(unittest.TestCase):
         self.agent.complete(pane)
         with stopped[0], stopped[1]:
             self.assertEqual(self.command("end", row.name), (0, "done\n", ""))
+        self.assertIsNone(staff.by_id(row.id))
+
+    def test_end_takes_a_worker_staff_id_in_place_of_its_name(self) -> None:
+        # List 354: `end <staff id>` failed with "worker lock does not own this worker".
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane = self.agent.submitted[-1][0]
+        row = self.agent.row(pane)
+        self.agent.complete(pane)
+        with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+              patch("scripts.production.staff_sources.require_worker_stopped")):
+            self.assertEqual(self.command("end", row.id), (0, "done\n", ""))
         self.assertIsNone(staff.by_id(row.id))
 
     def test_answer_forwards_results_that_block_assignment_after_the_pass_ends(self) -> None:
@@ -4877,6 +4888,81 @@ class WorkerCommandTests(unittest.TestCase):
         notice, = self.agent.notices
         self.assertIn("Detached run: late-result\n", notice)
         self.assertEqual(self.command(*assign_next), (0, "submitted\n", ""))
+
+    def test_an_alerted_result_the_idle_worker_never_took_stops_holding_assign(self) -> None:
+        stalled = ("unconfirmed: herdr agent prompt: agent_prompt_stalled: agent prompt produced no observed "
+                   "working or blocked state within 5000 ms; current status is done")
+        row, pane, path, assign_next = self.ended_pass_with_result("interrupted", stalled)
+        backend = staff.backend(row)
+        assert isinstance(backend, (staff.ClaudeBackend, staff.CodexBackend))
+        source = worker_admission.transcript_source(row, backend)
+        record = cast(dict[str, object], json.loads(path.read_text()))
+        record["worker_result_attempt"] = {"session": str(row.current_session), "submitted_at": time.time(),
+                                           "transcript_path": str(source), "transcript_identity": file_lock.device_key(source)}
+        atomic_file.write_text_atomic(path, json.dumps(record))
+        self.assert_assign_waits_for_result_reply(assign_next)
+
+        record["push_alert_attempted"] = True
+        atomic_file.write_text_atomic(path, json.dumps(record))
+        self.assertEqual(self.command(*assign_next), (0, "submitted\n", ""))
+        _, prompt = self.agent.submitted[-1]
+        self.assertIn("next-prompt.md", prompt)
+        self.assertNotIn("Detached run: late-result", prompt)
+
+        # The stalled input arrives late: the worker gets it once, apart from the new prompt.
+        self.agent.append(pane, "user", "Detached run: late-result\nRun finished: private verification")
+        self.agent.complete(pane)
+        self.assertFalse(any("Detached run: late-result" in line for _, line in self.agent.submitted))
+        delivery = pass_recorder.dispatch_delivery(worker_panes.worker_pass(row, self.run_dir))
+        receipt = worker.dispatch_receipt(row, delivery.line, delivery.completion_id, run=self.run_dir)
+        self.assertIsInstance(receipt, worker.DispatchComplete)
+        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], stalled)
+
+    def test_an_alerted_result_still_holds_assign_after_the_transcript_moved(self) -> None:
+        row, pane, path, assign_next = self.ended_pass_with_result(
+            "interrupted", "unconfirmed: the worker transcript has no result receipt")
+        backend = staff.backend(row)
+        assert isinstance(backend, (staff.ClaudeBackend, staff.CodexBackend))
+        source = worker_admission.transcript_source(row, backend)
+        record = cast(dict[str, object], json.loads(path.read_text()))
+        record.update(push_alert_attempted=True, worker_result_attempt={
+            "session": str(row.current_session), "submitted_at": time.time() - 1,
+            "transcript_path": str(source), "transcript_identity": file_lock.device_key(source)})
+        atomic_file.write_text_atomic(path, json.dumps(record))
+        self.agent.append(pane, "assistant", "Working on the result.")
+        self.assert_assign_waits_for_result_reply(assign_next)
+
+    def test_restore_evidence_skips_a_result_the_transcript_proved_without_a_receipt(self) -> None:
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        passed = worker_panes.worker_pass(row, self.run_dir)
+        path, record = self.detached_record(row, "proved-result")
+        observed = worker_panes.observe_worker(self.fixture.parent.id, row, staff.snapshot())
+        assert isinstance(observed, worker_panes.OpenWorker)
+        for delivery, expected in (("already delivered: proved-result", detached_runs.NoCurrentResultDelivery.NONE),
+                                   (f"sent: worker {row.name} at {pane}", None)):
+            with self.subTest(delivery=delivery):
+                record.update(pane_dispatch_id=str(passed["instance_id"]), delivery=delivery, completion_pending=True)
+                atomic_file.write_text_atomic(path, json.dumps(record))
+                evidence = detached_runs.restore_result_evidence(self.run_dir, observed, passed, staff.snapshot())
+                if expected is None:
+                    self.assertIsInstance(evidence, detached_runs.UncertainResultDelivery)
+                else:
+                    self.assertIs(evidence, expected)
+
+    def test_end_closes_a_dead_pane_whose_interrupted_pass_waits_only_for_a_done(self) -> None:
+        row, pane, _, assign_next = self.ended_pass_with_result("interrupted", "sent: worker impl at w1:p1")
+        self.agent.append(pane, "user", "Detached run: late-result\nRun finished: private verification")
+        self.assert_assign_waits_for_result_reply(assign_next)
+        self.assertTrue(self.fixture.world.stop(row, self.fixture.world))
+        self.assertIsInstance(worker_panes.observe_worker(self.fixture.parent.id, row, staff.snapshot()),
+                              worker_panes.StoppedWorker)
+        with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+              patch("scripts.production.staff_sources.require_worker_stopped")):
+            self.assertEqual(self.command("end", row.name), (0, "done\n", ""))
+        self.assertIsNone(staff.by_id(row.id))
+        self.assertNotIn(pane, self.fixture.world.locations)
 
     def save_stop_canceled_worker_runs(self) -> tuple[staff.StaffRow, str, str]:
         self.agent.without_done = True
@@ -5520,8 +5606,9 @@ class WorkerCommandTests(unittest.TestCase):
             with self.subTest(receipt=receipt):
                 self.assertIs(worker.waiting_recovery(receipt), expected)
 
-    def test_end_saves_finished_run_results_without_a_worker_pane(self) -> None:
-        for pane_state in ("closed", "stopped"):
+    def test_end_saves_finished_run_results_when_the_worker_pane_is_gone_or_idle(self) -> None:
+        # List 354: an idle live pane ends like a closed or stopped one; end closes it after it saves the results.
+        for pane_state in ("closed", "stopped", "idle"):
             with self.subTest(pane_state=pane_state):
                 name = f"missing-{pane_state}"
                 self.reply = self.run_dir / f"{name}-reply.txt"
@@ -5541,10 +5628,13 @@ class WorkerCommandTests(unittest.TestCase):
                 worker.save_reply(self.reply, "Earlier pass text.")
                 if pane_state == "closed":
                     self.fixture.world.remove_pane(pane)
-                else:
+                elif pane_state == "stopped":
                     self.assertTrue(self.fixture.world.stop(row, self.fixture.world))
-                self.assertEqual(self.command("answer", row.name, "--text", "Report the result.")[0],
-                                 worker.ExitCode.UNCERTAIN)
+                else:
+                    self.fixture.world.locations[pane]["agent_status"] = "idle"
+                if pane_state != "idle":
+                    self.assertEqual(self.command("answer", row.name, "--text", "Report the result.")[0],
+                                     worker.ExitCode.UNCERTAIN)
                 with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
                       patch("scripts.production.staff_sources.require_worker_stopped")):
                     code, output, errors = self.command("end", row.name)
@@ -5570,17 +5660,22 @@ class WorkerCommandTests(unittest.TestCase):
         record.update(pane_dispatch_id=instance, exit_code=0, delivery="already delivered: old-result")
         atomic_file.write_text_atomic(path, json.dumps(record))
         self.agent.append(pane, "user", "Detached run: old-result\nRun finished: private verification")
-        self.fixture.world.locations[pane]["agent_status"] = "idle"
+        self.fixture.world.locations[pane]["agent_status"] = "working"
         code, _, errors = self.command("end", row.name)
         self.assertEqual(code, worker.ExitCode.KEPT)
-        self.assertIn("Run worker.py answer", errors)
+        self.assertIn("the worker is in a turn (agent state is working)", errors)
         self.assertIn(pane, self.fixture.world.locations)
-        self.fixture.world.remove_pane(pane)
-        with pane_fixtures.live_detached_run(self.run_dir, row):
-            code, _, errors = self.command("end", row.name)
-        self.assertEqual(code, worker.ExitCode.KEPT)
-        self.assertIn("a detached run is live", errors)
-        self.assertNotIn("Run worker.py answer", errors)
+        self.fixture.world.locations[pane]["agent_status"] = "idle"
+        for pane_state in ("idle", "closed"):
+            with self.subTest(pane_state=pane_state):
+                if pane_state == "closed":
+                    self.fixture.world.remove_pane(pane)
+                with pane_fixtures.live_detached_run(self.run_dir, row):
+                    code, _, errors = self.command("end", row.name)
+                self.assertEqual(code, worker.ExitCode.KEPT)
+                self.assertIn("a detached run is live", errors)
+                self.assertNotIn("Run worker.py answer", errors)
+                self.assertEqual(pane in self.fixture.world.locations, pane_state == "idle")
         self.assertEqual(staff.by_id(row.id), row)
         self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "active")
         self.assertFalse(self.reply.exists())
@@ -8116,21 +8211,19 @@ class WorkerCommandTests(unittest.TestCase):
         first, second, _ = self.recorded_list_fixture()
         for root in (None, *worker_panes.parent_run_roots()):
             with self.subTest(root=root), ExitStack() as cleanup:
-                expected_errors: list[str] = []
                 if root is not None:
                     run = root / "retired-owner"
                     owner = fixture_runtime_id("TEST-retired-owner")
                     path = run / unit_runs.STATE_FILE
                     atomic_file.write_text_atomic(path, json.dumps({"owner_staff_id": owner}))
                     _ = cleanup.callback(path.unlink)
-                    expected_errors.append(f"anomaly: {run.resolve()}: run owner {owner}: unit staff row is unavailable")
                 with patch.object(staff, "runtime_id", side_effect=AssertionError("no caller lookup")):
                     code, output, errors = self.command("list", "all", "--json", "--all-parents")
                 self.assertEqual(code, 0, errors)
                 rows = cast(list[dict[str, object]], json.loads(output))
                 self.assertEqual(len(rows), 2)
                 self.assertEqual({row["id"] for row in rows}, {first.id, second.id})
-                self.assertEqual(errors.splitlines(), expected_errors)
+                self.assertEqual(errors, "")
 
     def test_list_all_reads_each_record_once_without_live_calls(self) -> None:
         _first, _second, paths = self.recorded_list_fixture()

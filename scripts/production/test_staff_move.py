@@ -134,7 +134,7 @@ class StaffMoveTests(StaffTestCase):
             self.assertEqual(result.row, replace(self.members["unit"], parent=staff.ReportsTo(self.members["destination"].id)))
             self.assertFalse(self.mac_file.exists())
         self.assertEqual(self.ssh_commands()[before:], [
-            ["show", "--snapshot", "--json"], ["move", self.members["unit"].id, f"--parent={self.members["destination"].id}", "--json"],
+            ["show", "--snapshot", "--gzip", "--json"], ["move", self.members["unit"].id, f"--parent={self.members["destination"].id}", "--json"],
         ])
         self.assertEqual(staff.by_id(self.members["unit"].id), result.row)
         self.place.assert_called_once_with(self.members["unit"].id, record=mock.ANY)

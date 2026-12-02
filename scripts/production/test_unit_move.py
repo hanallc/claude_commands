@@ -14,7 +14,7 @@ import sys
 import time
 import unittest
 from collections.abc import Callable, Generator, Iterable
-from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from functools import cached_property
 from pathlib import Path
@@ -22,8 +22,8 @@ from typing import Literal, cast, final, override
 from unittest import mock
 
 from scripts.accounts import accounts
-from scripts.message import sessions
-from scripts.production import production_admission, production_doc, session_staff, staff, unit_move
+from scripts.message import review_hold, send, sessions
+from scripts.production import fake_unit_host, production_admission, production_doc, session_staff, staff, the_list, unit_move, unit_queue
 from scripts.production.add_unit_test_support import AddUnitTestCase
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.rename_unit_test_support import FolderRenameFixture, FolderSessionFixture
@@ -32,7 +32,7 @@ from scripts.production.rename_rerun_test_support import file_versions, saved_fi
 from scripts.production.rename_test_support import RenameDisplays
 from scripts.production.staff_test_support import fixture_member, fixture_unit_saved_name, fixture_worker
 from scripts.agents import pane_record, restart, shutdown_record
-from scripts.lib import build_folders
+from scripts.lib import build_folders, limit_stops
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr import herdr
@@ -1105,6 +1105,22 @@ class UnitFolderMoveTests(FolderRenameFixture):
             self.assertEqual((backend.stops, backend.starts, backend.live), ([], [], False))
             self.assert_finished_rerun(backend)
 
+    def test_a_stop_wait_at_its_limit_writes_one_stop_line(self) -> None:
+        _ = write_config_fixture(self.configuration, "rename_run_stop_wait_seconds=1\n")
+        backend = FolderSessionFixture(self.owner, live=True)
+        wait_for_rows = cast(Callable[..., bool], getattr(unit_move, "_wait_folder_rows"))
+
+        def stops_never_seen(observe: Callable[[], set[staff.StaffId]], wanted: set[staff.StaffId], *,
+                             running: bool) -> bool:
+            return wait_for_rows(observe, wanted, running=running) if running else False
+
+        with (backend.installed(), mock.patch.object(unit_move, "_wait_folder_rows", side_effect=stops_never_seen),
+              mock.patch.object(limit_stops, "record") as stop):
+            result = self.move_folder()
+        self.assertIn("stop is incomplete", result.stderr)
+        stop.assert_called_once_with(limit_stops.ConfigLimit("production", "rename_run_stop_wait_seconds"), 1.0,
+                                     f"folder move of {self.owner.name}: its sessions did not stop")
+
     def test_incomplete_stop_report_still_starts_a_director_that_has_exited(self) -> None:
         backend = FolderSessionFixture(self.owner, live=True)
         def incomplete(row: staff.StaffRow, client: object) -> bool:
@@ -1211,7 +1227,8 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
 
     @cached_property
     def showrunner(self) -> staff.StaffRow:
-        runner = fixture_member("showrunner", name="runner", doc=staff.LiveDoc(remote.local_machine(), self.doc))
+        runner = fixture_member("showrunner", name="runner", doc=staff.LiveDoc(remote.local_machine(), self.doc),
+                                showrunner_log=staff.ShowrunnerLog(self.log_relative))
         runner = staff.update_current_session(runner.current_session,
                                               staff.native_id("3be190e3-c8c5-4807-859c-8a7832dd80a9"))
         return staff.set_home(runner.id, staff.SessionHome(self.account))
@@ -1230,7 +1247,7 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
         self.doc.parent.mkdir()
         self.document = (
             "# Fixture production\n"
-            f"- **Log:** `{self.log_relative}`\n- **Merge branch:** `fixture-runner`\n"
+            f"- **Merge branch:** `fixture-runner`\n"
             f"\nThe initial checkout was `{self.old_checkout}`.\n"
         )
         _ = self.doc.write_text(self.document)
@@ -1311,6 +1328,52 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
               mock.patch.object(unit_move, "processes_inside", return_value=[])):
             yield
 
+    def test_showrunner_move_names_ended_background_tasks_to_the_restarted_session(self) -> None:
+        # List 921: a move ended four background tasks of the hana session without a word.
+        jobs = (worktree_links.BackgroundJob("bgate", "zsh -c gate.py"),)
+        openings: list[str] = []
+
+        def start(row: staff.StaffRow, _record: staff.StaffSnapshot, _client: herdr.Herdr, *,
+                  target_account: str | accounts.AccountSelection = "",
+                  opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt = restart.NO_RESTART_MESSAGE) -> str:
+            del target_account
+            self.assertEqual(row.id, self.showrunner.id)
+            if isinstance(opening, herdr.OpeningPrompt):
+                openings.append(opening.text)
+            self.live = True
+            return "w1:p1"
+
+        def background(session: str) -> tuple[worktree_links.BackgroundJob, ...]:
+            return jobs if session == str(self.showrunner.current_session) else ()
+
+        with (self.native_session(), mock.patch.object(restart, "start_row", side_effect=start),
+              mock.patch.object(worktree_links, "session_background_jobs", side_effect=background)):
+            result = self.move_showrunner()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("info: runner: the move ends background task bgate: zsh -c gate.py", result.stdout)
+        self.assertEqual(len(openings), 1)
+        self.assertIn("ended its background tasks bgate", openings[0])
+
+    def test_showrunner_move_checks_workers_against_the_moved_document(self) -> None:
+        # List 921: worker checks after the move read the old document path.
+        worker = fixture_worker("idle-worker", self.showrunner.id)
+        failures: list[str] = []
+
+        def observe(rows: Iterable[staff.StaffRow], record: staff.StaffSnapshot) -> list[staff.StaffRow]:
+            for row in rows:
+                try:
+                    _ = shutdown_record.row_folder(row, record)
+                except ValueError as error:
+                    failures.append(str(error))
+            return [row for row in rows if self.live and row.id == self.showrunner.id]
+
+        with self.native_session(), mock.patch.object(restart, "live_members", side_effect=observe):
+            result = self.move_showrunner()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(failures, [])
+        self.assertFalse(self.doc.exists())
+        self.assertEqual(staff.by_id(worker.id), worker)
+
     def test_showrunner_move_stops_the_session_and_timers_before_git(self) -> None:
         relocate = unit_move.relocate_linked_checkout
 
@@ -1345,15 +1408,15 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
         self.assertEqual(staff.by_id(self.showrunner.id), replace(self.showrunner,
             doc=staff.LiveDoc(remote.local_machine(), doc)))
         self.assertEqual(session_staff.showrunner_folder(doc), self.new_checkout)
-        production = production_doc.read_new_production(doc, self.showrunner.name)
+        production = production_doc.read_production(self.showrunner.id)
         self.assertEqual(production.log, self.new_checkout / self.log_relative)
         self.assertEqual(production.log.read_text(), "Keep the production log.\n")
         self.assertEqual(doc.read_bytes(), document_before)
         self.assertEqual({path: path.read_bytes() for path in configs}, configs_before)
         self.assertEqual(self.state_snapshot(), state_before)
 
-    def test_showrunner_move_preserves_an_absolute_log_path_in_the_document(self) -> None:
-        document = self.document.replace(f"`{self.log_relative}`", f"`{self.old_checkout / self.log_relative}`")
+    def test_showrunner_move_preserves_prose_about_the_log(self) -> None:
+        document = self.document + f"Read `{self.old_checkout / self.log_relative}` for the earlier events.\n"
         _ = self.doc.write_text(document)
         before = self.doc.read_bytes()
         with self.native_session():
@@ -1738,35 +1801,42 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                 self.assertEqual(pushes, [])
 
     def test_immediate_staff_rename_recovers_each_git_stage(self) -> None:
-        from scripts.agents import shutdown
-
         cases = ((self.old_name, self.new_name, False), ("alpha", "beta-alpha", False),
                  ("alpha", "beta-alpha", True), ("alpha-beta", "beta", False),
                  ("alpha-beta", "beta", True), ("liner-alpha", "alpha", False))
-        for old_name, new_name, custom_branch in cases:
-            stages = ["staff", "move", "branch", "publication", "cleanup"]
-            if old_name == "alpha" and new_name == "beta-alpha" and not custom_branch:
-                stages.append("new rename")
+        with saved_fixture(self.root) as restore:
+            for old_name, new_name, custom_branch in cases:
+                with ExitStack() as case:
+                    _ = case.callback(restore)
+                    self.assert_immediate_rename_stages(old_name, new_name, custom_branch)
+
+    def assert_immediate_rename_stages(self, old_name: str, new_name: str, custom_branch: bool) -> None:
+        from scripts.agents import shutdown
+
+        owner = self.owner
+        source = self.source
+        destination = self.destination
+        target_branch = "cargo-liner-destination"
+        if old_name != self.old_name:
+            source = self.source.with_name(f"cargo-liner-{old_name}")
+            destination = source.with_name(f"cargo-liner-{new_name}")
+            _ = self.git("worktree", "move", str(self.source), str(source))
+            owner = staff.set_worktree(owner.id, staff.PresentWorktree(remote.local_machine(), source),
+                                      expected=owner.worktree)
+            owner = staff.rename(owner.id, old_name)
+            _ = self.git("branch", "-m", "feature" if custom_branch else f"demo-{old_name}", cwd=source)
+            target_branch = "feature" if custom_branch else f"demo-{new_name}"
+        _ = unit_move.prepare_rename(owner, destination, target_branch, new_name)
+        shutdown.rename_prepare_notice(owner, new_name)
+        renamed = staff.rename(owner.id, new_name)
+        stages = ["staff", "move", "branch", "publication", "cleanup"]
+        if old_name == "alpha" and new_name == "beta-alpha" and not custom_branch:
+            stages.append("new rename")
+        with saved_fixture(self.root) as restore:
             for stage in stages:
                 with (self.subTest(old=old_name, new=new_name, custom=custom_branch, stage=stage),
-                      saved_fixture(self.root) as restore, ExitStack() as recovery):
+                      ExitStack() as recovery):
                     _ = recovery.callback(restore)
-                    owner = self.owner
-                    source = self.source
-                    destination = self.destination
-                    target_branch = "cargo-liner-destination"
-                    if old_name != self.old_name:
-                        source = self.source.with_name(f"cargo-liner-{old_name}")
-                        destination = source.with_name(f"cargo-liner-{new_name}")
-                        _ = self.git("worktree", "move", str(self.source), str(source))
-                        owner = staff.set_worktree(owner.id, staff.PresentWorktree(remote.local_machine(), source),
-                                                  expected=owner.worktree)
-                        owner = staff.rename(owner.id, old_name)
-                        _ = self.git("branch", "-m", "feature" if custom_branch else f"demo-{old_name}", cwd=source)
-                        target_branch = "feature" if custom_branch else f"demo-{new_name}"
-                    _ = unit_move.prepare_rename(owner, destination, target_branch, new_name)
-                    shutdown.rename_prepare_notice(owner, new_name)
-                    renamed = staff.rename(owner.id, new_name)
                     if stage != "staff":
                         _ = self.git("worktree", "lock", "--reason", f"staff:{owner.id}", str(source))
                         _ = self.git("worktree", "move", "--force", "--force", str(source), str(destination))
@@ -2041,14 +2111,14 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
         from scripts.agents import shutdown
 
         with saved_fixture(self.root) as restore:
-            for state in ("idle", "live detached run", "stale detached record"):
+            for state in ("idle", "live detached run", "stale detached record", "snapshot copy", "shell"):
                 with self.subTest(state=state), ExitStack() as scope:
                     restore()
                     _ = (self.source / "kept.txt").write_text("Keep the uncommitted edit.\n")
                     _ = (self.source / "draft.md").write_text("Keep the untracked draft.\n")
                     tip = self.git("rev-parse", "HEAD", cwd=self.source)
                     commands: list[subprocess.Popen[bytes]] = []
-                    if state != "idle":
+                    if state in {"live detached run", "stale detached record"}:
                         run = self.root / "run"
                         records = run / "detached_runs"
                         records.mkdir(parents=True)
@@ -2064,6 +2134,10 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                         _ = path.write_text(json.dumps({"status": "running", "pid": process.pid}))
                         if state == "stale detached record":
                             _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                    if state in {"snapshot copy", "shell"}:
+                        argv = ([sys.executable, "copies.py", "run", "--repo", str(self.source), "--", "true"]
+                                if state == "snapshot copy" else ["sh"])
+                        fake_unit_host.process(self.env, 998201, 1, argv, {}, cwd=self.source)
                     backend = FolderSessionFixture(self.owner, live=True)
                     with backend.installed(), mock.patch.object(shutdown, "rename_repair_displays", return_value=False):
                         result = self.command()
@@ -2075,11 +2149,87 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                             self.assertEqual((backend.starts, backend.stops), ([], []))
                             _ = commands[0].communicate(timeout=TEST_HANG_GUARD_SECS)
                             self.assertEqual(self.command().returncode, 0)
+                        if state in {"snapshot copy", "shell"}:
+                            self.assertIn("rerun rename when idle", result.stdout)
+                            self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name=self.new_name))
+                            self.assertEqual(self.git("branch", "--show-current", cwd=self.source), "cargo-liner-source")
+                            self.assertFalse(self.destination.exists())
+                            self.assertEqual((backend.starts, backend.stops), ([], []))
+                            shutil.rmtree(Path(self.env["HERDR_PROC"]) / "998201")
+                            retried = self.command()
+                            self.assertEqual(retried.returncode, 0, retried.stderr)
+                            self.assertNotIn("rerun rename when idle", retried.stdout)
                     self.assertEqual((self.destination / "kept.txt").read_text(), "Keep the uncommitted edit.\n")
                     self.assertEqual((self.destination / "draft.md").read_text(), "Keep the untracked draft.\n")
                     self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.destination), tip)
                     self.assertEqual((backend.starts, backend.stops), ([], []))
                     self.assertTrue(backend.live)
+
+    def test_rename_moves_the_worktree_with_released_running_and_waiting_runs(self) -> None:
+        from scripts.agents import shutdown
+        from scripts.build_queue import admission_wire
+        from scripts.build_queue.admission_test_support import AdmissionFixture, only_admitted
+        from scripts.build_queue.test_place_take import run_since, unit_request, wait_in_line
+
+        run = self.root / "run"
+        records = run / "detached_runs"
+        records.mkdir(parents=True)
+        _ = (run / "progress_history_state.json").write_text(json.dumps({"owner_staff_id": self.owner.id}))
+        _ = staff.set_run(self.owner.id, staff.OpenRun(run))
+        script = run / "detached_runs.py"
+        _ = script.write_text("import sys\nsys.stdin.buffer.read()\n")
+        backend = FolderSessionFixture(self.owner, live=True)
+        branch = self.git("branch", "--show-current", cwd=self.source)
+        tip = self.git("rev-parse", "HEAD", cwd=self.source)
+        queue_root = self.root / "admission"
+        queue_root.mkdir()
+        rename_environment = dict(os.environ)
+        with ExitStack() as scope, AdmissionFixture(root=queue_root) as queue:
+            running_id = queue.run_owner()
+            running = unit_request(queue, running_id, unit=self.old_name)
+            grant = only_admitted(queue.server.handle_request(running))
+            queue.clock.advance(5)
+            waiting_id = queue.run_owner()
+            waiting = unit_request(queue, waiting_id, unit=self.old_name)
+            wait_in_line(queue, waiting)
+            self.assertEqual(queue.queue_pids(), [waiting.owner.pid])
+            waiting_since = run_since(queue, waiting_id)
+            saved: dict[Path, bytes] = {}
+            supervisors: list[subprocess.Popen[bytes]] = []
+            for label, identity in (("running gate", running_id), ("waiting gate", waiting_id)):
+                path = records / f"{label.replace(' ', '-')}.json"
+                supervisor = subprocess.Popen([sys.executable, str(script), "supervise", str(path)],
+                    cwd=self.checkout, stdin=subprocess.PIPE)
+                _ = scope.callback(supervisor.communicate, timeout=TEST_HANG_GUARD_SECS)
+                supervisors.append(supervisor)
+                _ = path.write_text(json.dumps({
+                    "status": "running", "pid": supervisor.pid, "label": label, "cwd": str(self.source),
+                    "command": [sys.executable, "copies.py", "run", "--repo", str(self.source), "--commit", tip],
+                    "staff_id": self.owner.id, "command_pid": identity.pid,
+                    "command_started": identity.start_time, "copies_source_released": True,
+                }))
+                saved[path] = path.read_bytes()
+            with (backend.installed(), mock.patch.object(shutdown, "rename_repair_displays", return_value=False),
+                  mock.patch.dict(os.environ, rename_environment, clear=True)):
+                result = self.command()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn("rerun rename when idle", result.stdout)
+                row = staff.by_id(self.owner.id)
+                assert row is not None
+                self.assertEqual((row.name, row.worktree, row.run),
+                                 (self.new_name, staff.PresentWorktree(remote.local_machine(), self.destination),
+                                  staff.OpenRun(run)))
+                self.assertFalse(os.path.lexists(self.source))
+                self.assertEqual(self.git("branch", "--show-current", cwd=self.destination),
+                                 branch.removesuffix(self.old_name) + self.new_name)
+                self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.destination), tip)
+                self.assertEqual((backend.starts, backend.stops), ([], []))
+                self.assertEqual({path: path.read_bytes() for path in saved}, saved)
+                self.assertEqual([child.poll() for child in supervisors], [None, None])
+            self.assertEqual(queue.queue_pids(), [waiting.owner.pid])
+            self.assertEqual(run_since(queue, waiting_id), waiting_since)
+            self.assertEqual(queue.server.handle_request(admission_wire.ReleaseRequest("result", grant.reservation, 0)),
+                             [admission_wire.Ok()])
 
     def test_existing_target_refuses_without_overwriting_any_file(self) -> None:
         from scripts.agents import shutdown
@@ -2119,6 +2269,9 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
     def test_stopped_unit_moves_its_row_and_branch_and_stays_stopped(self) -> None:
         from scripts.agents import shutdown
 
+        old_branch = self.git("branch", "--show-current", cwd=self.source)
+        old_tip = self.git("rev-parse", "HEAD", cwd=self.source)
+        _ = self.git("push", "origin", old_branch)
         backend = FolderSessionFixture(self.owner, live=False)
         with backend.installed(), mock.patch.object(shutdown, "rename_repair_displays", return_value=False):
             result = self.command()
@@ -2128,12 +2281,71 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
             self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination",
                 worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
             self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "cargo-liner-destination")
+            self.assertEqual(self.git("ls-remote", "--heads", "origin", old_branch, "cargo-liner-destination").splitlines(),
+                             [f"{old_tip}\trefs/heads/cargo-liner-destination", f"{old_tip}\trefs/heads/{old_branch}"])
             before = file_versions(self.root)
             rerun = self.command()
             self.assertEqual((rerun.returncode, rerun.stdout, rerun.stderr), (0, "unchanged\n", ""))
             self.assertEqual(file_versions(self.root), before)
             self.assertEqual((backend.starts, backend.stops), ([], []))
             self.assertFalse(backend.live)
+
+    def test_rename_keeps_saved_messages_list_assignments_and_queue_dependencies(self) -> None:
+        from scripts.agents import shutdown
+
+        keeper = fixture_member("producer", name="morty")
+        peer = fixture_member("unit", name="peer", parent=self.owner.parent)
+        config = Path(self.env["CONF_DIR"])
+        state = self.root / "state"
+        with (mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / "showrunner"),
+                                          "UNIT_QUEUE_STATE_DIR": str(self.root / "unit-queues"),
+                                          "XDG_STATE_HOME": str(state), "USER_ZONE": "UTC"}),
+              mock.patch.object(send, "STATE", state / "message")):
+            _ = write_config_fixture(config / "console.conf", f"page.list.owner={keeper.id}\n")
+            affected = the_list.add(keeper.id, "Check the result", owner=self.owner.id, source="fixture",
+                                    changes={"unit": self.old_name})
+            legacy = the_list.add(keeper.id, "Check the legacy assignment", owner=staff.StaffId(self.old_name),
+                                  source="fixture", changes={"unit": self.old_name})
+            unrelated = the_list.add(keeper.id, "Check the other result", owner=peer.id, source="fixture",
+                                     changes={"unit": peer.name})
+            for address, body in ((self.old_name, "Monitor the run."), (peer.name, "Keep this message.")):
+                send.enqueue(send.Message(address, "fixture", "", body, None), "offline", send.now())
+            hold = review_hold.DirectorPauseHold(self.owner.id, "fixture-pause", review_hold.PausedDirector())
+            at = send.now().timestamp()
+            held = review_hold.PauseHeldMessage.incoming(review_hold.ReviewMessage("fixture", at, "Held while paused."))
+            hold.keep((held,), at)
+            held_text = hold.path.read_text()
+            self.assertIn("Held while paused.", held_text)
+            dependencies = ("source/3", "source-extra/3", "abc1234")
+            for row, after_values in ((self.owner, dependencies), (peer, dependencies[:1])):
+                with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": row.current_session}),
+                      redirect_stdout(io.StringIO())):
+                    for after in after_values:
+                        self.assertEqual(unit_queue.main(["add", "--text", "Check the result", "--after", after]), 0)
+
+            backend = FolderSessionFixture(self.owner, live=False)
+            with backend.installed(), mock.patch.object(shutdown, "rename_repair_displays", return_value=False):
+                renamed = self.command()
+                self.assertEqual(renamed.returncode, 0, renamed.stdout + renamed.stderr)
+                for item in (affected, legacy):
+                    with self.subTest(item=item.id):
+                        changed = the_list.load(keeper.id, item.id)
+                        self.assertEqual((changed.owner, changed.unit), (self.owner.id, self.new_name))
+                self.assertEqual(the_list.load(keeper.id, unrelated.id), unrelated)
+                messages = send.read_queue(send.queue_for(self.new_name))
+                self.assertEqual([entry["text"] for entry in messages], ["Monitor the run."])
+                self.assertIn(messages[0]["to"], (self.new_name, send.staff_queue_key(self.owner.id)))
+                self.assertEqual(hold.path.read_text(), held_text)
+                self.assertEqual([(entry["to"], entry["text"]) for entry in send.read_queue(send.queue_for(peer.name))],
+                                 [(peer.name, "Keep this message.")])
+                expected = [
+                    unit_queue.QueuedItem("Check the result", after)
+                    for after in ("destination/3", "source-extra/3", "abc1234")
+                ]
+                self.assertEqual(unit_queue.read_items(self.owner.id), expected)
+                self.assertEqual(unit_queue.read_items(peer.id), expected[:1])
+                repeated = self.command()
+                self.assertEqual((repeated.returncode, repeated.stdout, repeated.stderr), (0, "unchanged\n", ""))
 
 
 class FolderRenameConfigTests(FolderRenameFixture):
@@ -2282,11 +2494,14 @@ class FolderMoveReviewTests(FolderRenameFixture):
                     self.assertEqual(staff.by_id(worker.id), worker)
                     self.assertEqual((backend.starts, backend.stops), ([], []))
                     self.assertFalse(backend.live)
-                    for row in (self.owner, worker):
-                        command = f"agents restart --only {row.id}"
-                        lines = [line for line in (result.stdout + result.stderr).splitlines() if command in line]
-                        self.assertEqual(len(lines), 1, result.stdout + result.stderr)
-                        self.assertIn("info", lines[0].lower())
+                    # sdlc 2026-12-02: the rename stops nothing; an idle worker needs a dispatch, not a restart.
+                    output = (result.stdout + result.stderr).splitlines()
+                    director = [line for line in output if f"agents restart --only {self.owner.id}" in line]
+                    self.assertEqual(len(director), 1, result.stdout + result.stderr)
+                    self.assertRegex(director[0], f"^info: .+: was already stopped; agents restart --only {self.owner.id}$")
+                    self.assertEqual([line for line in output if worker.id in line], [])
+                    self.assertEqual([line for line in output if "idle worker" in line],
+                                     ["info: 1 idle worker not running; a dispatch resumes them"])
                     before = file_versions(self.root)
                     rerun = rename_command()
                     self.assertEqual(rerun.returncode, 0, rerun.stderr)

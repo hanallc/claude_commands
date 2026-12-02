@@ -287,7 +287,7 @@ Exit codes are 0 for success, 1 for an absent unit, 2 for usage, and 3 for unava
 - The launcher uses the production workspace and the requested directory.
   `AgentExited` closes the new tab.
 
-Before starting the agent, add_unit saves its exact opening, conversation id, account directory and start time in `add-unit-openings/<unit>.json` in the checkout's Git directory. It clears this pending record only after prompt submission is proved. A rerun with that same marked conversation checks the live transcript and submits an absent opening to its existing pane, including a live `--resume` and a retry through `agents resume NAME --retired`. A pending record for a closed conversation is removed; a different live conversation still refuses. It starts no second session. Brief stubs and unit configuration writes use the shared atomic writer.
+Before starting the agent, add_unit saves the exact opening, conversation ID, account directory, and start time. It saves them in `add-unit-openings/<unit>.json` in the checkout's Git directory. It clears the pending record after it confirms prompt submission. A repeat with the same live conversation checks its transcript and sends a missing opening to the existing pane. This applies to a live `--resume`. A repeat clears the pending record for a closed conversation and refuses a different live conversation. Brief stubs and unit configuration writes use the shared atomic writer.
 
 `add_unit.main` selects the account and runs preflight before it writes launch state.
 A running native session refuses a plain resume and names `--attach` as the next action.
@@ -386,25 +386,17 @@ Use these fixture rules on Linux and macOS:
 - Build a herdr client only in `setUp`, never as a class attribute: the class body runs at import, before any patched environment. The run-wide `HERDR_BIN` hides such a lookup, so check a new fixture once with an empty `PATH` and no `HERDR_BIN`.
 - Pin the local machine in each fixture that stores staff locations on `natedev`. `HERDR_PLATFORM=linux` selects herdr process evidence, not the staff machine. A subprocess launcher uses `add_unit_test_support.LINUX_LAUNCHER_CLI`. A direct call patches the name the module imported, such as `add_showrunner.local_machine`.
 
-Run these suites on the Mac with a temporary home.
-Run the command from the root of a copy of the tree under test.
-The block removes the temporary home when the tests end:
+Run these modules through the queue from the repository root on natedev.
 
 ```sh
-(
-  set -e
-  test_home=$(mktemp -d)
-  trap 'rm -rf "$test_home"' EXIT
-  env -u CLAUDE_CONFIG_DIR -u CLAUDE_CODE_OAUTH_TOKEN -u CODEX_HOME \
-    HOME="$test_home" TMPDIR=/private/tmp HERDR_BIN=/nonexistent/herdr \
-    PYTHONDONTWRITEBYTECODE=1 ./scripts/lib/py -m unittest \
-    scripts.herdr.test_herdr scripts.herdr.test_herdr_sessions \
-    scripts.agents.test_restart scripts.agents.test_account_move \
-    scripts.production.test_add_unit scripts.production.test_add_unit_accounts \
-    scripts.production.test_add_unit_resume scripts.production.test_add_unit_restore \
-    scripts.production.test_add_showrunner \
-    scripts.notify.test_push_texts
-)
+~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
+  --repo "$PWD" --commit HEAD --apply-uncommitted "$PWD" -- \
+  scripts/lib/py scripts/production/gate.py --tests-only \
+  --module herdr/test_herdr.py --module herdr/test_herdr_sessions.py \
+  --module agents/test_restart.py --module agents/test_account_move.py \
+  --module production/test_add_unit.py --module production/test_add_unit_accounts.py \
+  --module production/test_add_unit_resume.py --module production/test_add_unit_restore.py \
+  --module production/test_add_showrunner.py --module notify/test_push_texts.py
 ```
 
 ## Invariants
@@ -486,7 +478,7 @@ Every pane keeps its shell when its agent ends.
 **herdr behavior.**
 
 - herdr 0.9.5 on natedev carries a local input patch (`herdr-mouse.patch`, overlay in `/etc/nixos`, commit 7755470). Over ssh a mouse wheel report can stop right after `ESC [`. herdr's timeout then sent Alt+[, and the rest (`<65;80;73M`) reached the pane as typed text. The patch sets `csi_introducer_recently_flushed` when a timeout flushes `ESC [`, and the next input drops a complete SGR mouse tail or holds a partial one, as herdr already did after a lone ESC. The test is `sgr_wheel_report_split_at_any_byte_after_timeout_never_reaches_the_pane`. The input parser runs in the `herdr session attach` client, so a new attach after the rebuild has the fix and no server restart is needed. It does not reach a program run in a plain ssh shell outside herdr.
-- herdr's downloaded Claude detection rules read a permission dialog as idle when the screen above it holds a stray `─` rule and a `❯` line. The idle rule (`live_prompt_box`, priority 950) takes the text between the last two rules as the input box, and while a dialog is open the last rule is the dialog's top border. Idle then outranks the dialog's blocked rule (`bash_permission_prompt`, 850). Seen 2026-10-21: cargo-liner-style-types sat at a Bash permission dialog from 10:54 to 16:21 AST and herdr showed it idle. `scripts/herdr/detection_rules.py` builds a local override, `~/.config/herdr/agent-detection/claude.toml`, from the downloaded rules (`~/.local/state/herdr/agent-detection/remote/claude.toml`) with two edits. `live_prompt_box` matches only a box that opens with its `❯` line, and a new rule, `live_permission_prompt` (blocked, 980, region `after_last_horizontal_rule`), reads a dialog at the bottom of the screen. The version gets an added `.1` segment (herdr takes only dotted numeric versions). herdr uses an override in place of the downloaded rules as a whole, so each `herdr-upkeep` pass (`scripts/maintenance/herdr_upkeep.py`, scheduled and bounded at runtime by `config/herdr_upkeep.toml`) calls `detection_rules.refresh(running: set[str], reload: Callable[[str], bool]) -> bool` with the running herdr sessions and `herdr.reload_agent_rules`. An upstream rules update gets the edits again within one pass. If upstream changes either edited rule, refresh keeps the old override and writes `kept the old override` on stderr. With no downloaded rules file, refresh does nothing. `herdr agent explain <pane>` (or `--file <screen> --agent claude`) names the rule that set a pane's state and the rules file in use. The upstream issue is a draft, `docs/herdr-issue-draft.md`; nothing is filed until the user approves it.
+- herdr's downloaded Claude detection rules read a permission dialog as idle when the screen above it holds a stray `─` rule and a `❯` line. The idle rule (`live_prompt_box`, priority 950) takes the text between the last two rules as the input box, and while a dialog is open the last rule is the dialog's top border. Idle then outranks the dialog's blocked rule (`bash_permission_prompt`, 850). Seen 2026-10-21: cargo-liner-style-types sat at a Bash permission dialog from 10:54 to 16:21 AST and herdr showed it idle. `scripts/herdr/detection_rules.py` builds a local override, `~/.config/herdr/agent-detection/claude.toml`, from the downloaded rules (`~/.local/state/herdr/agent-detection/remote/claude.toml`) with two edits. `live_prompt_box` matches only a box that opens with its `❯` line, and a new rule, `live_permission_prompt` (blocked, 980, region `after_last_horizontal_rule`), reads a dialog at the bottom of the screen. The version gets an added `.1` segment (herdr takes only dotted numeric versions). Herdr uses the override for the full rule set. Each upkeep pass calls `detection_rules.refresh` with the running herdr sessions and `herdr.reload_agent_rules`. The upkeep pass reads its interval and time limit from `config/herdr_upkeep.conf`. An upstream rules update gets the edits again within one pass. If upstream changes either edited rule, refresh keeps the old override and writes `kept the old override` on stderr. With no downloaded rules file, refresh does nothing. `herdr agent explain <pane>` (or `--file <screen> --agent claude`) names the rule that set a pane's state and the rules file in use. The upstream issue is a draft, `docs/herdr-issue-draft.md`; nothing is filed until the user approves it.
   - **The reload receipt.** A reload resets herdr's per-pane detection: a pane marked `done` (finished, not yet seen) reads `idle` after it. So refresh reloads a session only when that session has not loaded the current override. Beside the override it keeps a receipt, `claude.loaded`. Line 1 is the SHA-256 of the built override, and each next line names a session that reloaded that version.
   - When the override file and the receipt hash both match the build, refresh reloads only the running sessions that are not in the receipt. When no session is missing, refresh changes nothing.
   - When the build differs from the override file, refresh writes the file and reloads every running session. A missing receipt, or a receipt with an old hash, also reloads every running session, also when the override file already matches.
@@ -521,8 +513,8 @@ Every pane keeps its shell when its agent ends.
 - `/tmp` is `/private/tmp`, so compare resolved paths.
 - Patching `sys.platform` after import does not change `herdr._PLATFORM`.
 - `test_support.py` sets the import path before importing `herdr`. Importing first breaks other suites.
-- Run Mac suites from the clone root with `<clone>/scripts/lib/py -m unittest discover -s scripts/<suite> -p 'test_*.py'`.
-  Set no `PYTHONPATH`.
+- The gate needs `/dev/shm`. Run Mac fixture tests through the queue on natedev.
+  Use the queued command above and select each module with `--module <suite>/<test_file>.py`.
 - `list --on` runs the other machine's installed `~/.claude` code, so both machines need the promoted code before a remote list shows a change.
 
 **Trust.**

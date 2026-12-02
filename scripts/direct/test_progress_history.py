@@ -11,6 +11,7 @@ from scripts.lib.stop_injection_test_support import InjectedStop, stop_once
 
 from scripts.lib.test_models_registry import write_registry
 from scripts.lib import atomic_file, conf_reads, git_files, models_registry
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib import unit_runs
 from scripts.usage.agents_log import Assignment
 
@@ -132,6 +133,7 @@ class ProgressHistoryTests(unittest.TestCase):
         # renders from the machine's own direct.conf and local offset, and the
         # expected header would differ per machine.
         self.config_file = self.root / "direct.conf"
+        write_session_retries_fixture(self.config_file.parent)
         self.write_interval(180)
         # The temporary home's registry path. Named so the digest hashes a file
         # the test controls rather than the machine's own models.conf, which
@@ -8566,7 +8568,6 @@ with patch.object(fcntl, "flock", admission):
                     "# Example production",
                     "",
                     "- **Merge branch:** main",
-                    "- **Log:** logs/showrunner.md",
                     "- **User zone:** UTC",
                     "",
                 )
@@ -8645,7 +8646,6 @@ with patch.object(fcntl, "flock", admission):
                     "# Example production",
                     "",
                     "- **Merge branch:** main",
-                    "- **Log:** logs/showrunner.md",
                     "- **User zone:** UTC",
                     "",
                 )
@@ -9736,6 +9736,33 @@ class PublicPhaseHelperTests(unittest.TestCase):
         ):
             self.assertEqual(plan_history.plan_runs(plan), [older, newer])
 
+    def test_plan_runs_reads_past_a_run_of_a_retired_unit(self) -> None:
+        working_dir = self.root / "worktree"
+        plan = working_dir / "docs" / "plan.md"
+        plan.parent.mkdir(parents=True)
+        _ = plan.write_text("# Plan\n", encoding="utf-8")
+        runs_dir = self.root / "history" / "runs"
+        runs_dir.mkdir(parents=True)
+        retired = runs_dir / "retired.jsonl"
+        _ = retired.write_text(json.dumps({"event_type": "run_started", "working_dir": str(self.root / "other"),
+                                           "plan_doc": "docs/other.md", "run_started_at": 50,
+                                           unit_runs.OWNER_FIELD: "da82452f-3640-4dec-b6c5-0c783d77e79f"}) + "\n",
+                               encoding="utf-8")
+        mine = runs_dir / "mine.jsonl"
+        _ = mine.write_text(json.dumps({"event_type": "run_started", "working_dir": str(working_dir),
+                                        "plan_doc": "docs/plan.md", "run_started_at": 100}) + "\n", encoding="utf-8")
+        with patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.root / "history")}):
+            self.assertEqual(plan_history.plan_runs(plan, record=staff.StaffSnapshot(())), [mine])
+
+    def test_checkpoint_readers_read_past_a_run_of_a_retired_unit(self) -> None:
+        retired: dict[str, object] = {unit_runs.OWNER_FIELD: "da82452f-3640-4dec-b6c5-0c783d77e79f",
+                                      "run_id": "run", "phase_id": "1"}
+        checkpoint = {**retired, "event_type": "checkpoint", "checkpoint_commit": "a" * 40}
+        with (patch.object(progress_history, "load_events", return_value=([checkpoint], 0)),
+              patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(()))):
+            self.assertEqual(progress_history.events_for_worktrees((self.root,), frozenset({"checkpoint"})), [])
+        self.assertEqual(pass_recorder.staff_directory(dict(retired), staff.StaffSnapshot(())), retired)
+
     def test_plan_runs_matches_a_plan_saved_under_the_former_worktree(self) -> None:
         from scripts.worktree import worktree_records
 
@@ -10060,6 +10087,19 @@ class LastDispatchTests(StaffTestCase):
 
 
 class StaffProgressHistoryTests(StaffTestCase):
+    def test_run_end_recovery_lists_open_runs_from_the_retained_record(self) -> None:
+        run = self.root / "run"
+        row = replace(fixture_member("showrunner", name="recover"), run=staff.OpenRun(run))
+        recover = cast(Callable[[argparse.Namespace], None], getattr(progress_history, "_recover_run_ends"))
+        for retained in (staff.StaffSnapshot((row,)), staff.StaffAbsent("no retained record")):
+            with self.subTest(retained=type(retained).__name__), \
+                 patch.object(staff, "local_snapshot", side_effect=[retained]), \
+                 patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))) as authority, \
+                 patch.object(progress_history, "end_run", return_value=progress_history.RunEndSettled.OPEN) as ended:
+                recover(argparse.Namespace(root=""))
+            ended.assert_called_once_with(run, progress_history.RetryRunEnd.RECOVER)
+            self.assertEqual(authority.call_count, int(isinstance(retained, staff.StaffAbsent)))
+
     def test_selected_events_follow_staff_for_multiple_worktrees_without_parsing_other_events(self) -> None:
         owner = fixture_member("showrunner", name="records")
         first, second = self.root / "first", self.root / "second"

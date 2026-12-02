@@ -31,7 +31,7 @@ import uuid
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_code, placement, snapshot_codec
 from scripts.build_queue import admission_wire as status_wire
-from scripts.build_queue.admission_wire import REPLACED_REASON
+from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON, WITHDRAWN_REASON
 from scripts.build_queue.admission_wire import assignment_what
 from scripts.build_queue.admission_wire import read_assignment as read_assignment
 from scripts.build_queue.admission_wire import write_assignment as write_assignment
@@ -402,7 +402,6 @@ def _query(request: wire.ViewRequest | wire.ExplainRequest | wire.MineRequest | 
            | wire.ClaimFailure | wire.ConsumePermission | wire.ExecutionReport | wire.PrerequisiteReport
            | wire.CancelPlacement | wire.SettlementRequest
            | status_wire.PlacementStatusRequest, *, wait_for_service: bool = True) -> wire.Reply:
-    from scripts.build_queue import admission_protocol as wire, admission_records as records
     if wait_for_service and _waits_for_live_service(request):
         reply = _call(request, lambda _wait: None, report_refusal=False)
         if isinstance(reply, LeftQueue):
@@ -410,28 +409,29 @@ def _query(request: wire.ViewRequest | wire.ExplainRequest | wire.MineRequest | 
         if isinstance(reply, wire.Refused):
             raise wire.AdmissionUnavailable(reply.reason)
         return reply
-    assert isinstance(request, wire.CallerCode)
+    from scripts.build_queue import admission_protocol as protocol, admission_records as records
+    assert isinstance(request, protocol.CallerCode)
     request = replace(request, code_version=LOADED_ADMISSION_CODE_VERSION)
     timeout = records.read_memory_config().query_timeout_seconds
     deadline = CLOCK.monotonic() + timeout
     try:
         with _connect(_remaining_seconds(deadline)) as connection:
-            outgoing = wire.encode_request(request).encode()
+            outgoing = protocol.encode_request(request).encode()
             connection.settimeout(_remaining_seconds(deadline))
             connection.sendall(outgoing)
             line = _line(connection, bytearray(), deadline)
-            reply = wire.parse_reply(line, request)
-            if isinstance(reply, wire.Refused):
-                raise wire.AdmissionUnavailable(reply.reason)
+            reply = protocol.parse_reply(line, request)
+            if isinstance(reply, protocol.Refused):
+                raise protocol.AdmissionUnavailable(reply.reason)
             return reply
     except FileNotFoundError as error:
-        raise wire.AdmissionUnavailable("no socket") from error
+        raise protocol.AdmissionUnavailable("no socket") from error
     except ConnectionRefusedError as error:
-        raise wire.AdmissionUnavailable("connect refused") from error
+        raise protocol.AdmissionUnavailable("connect refused") from error
     except TimeoutError as error:
-        raise wire.AdmissionUnavailable(f"no answer in {timeout:g} s") from error
+        raise protocol.AdmissionUnavailable(f"no answer in {timeout:g} s") from error
     except (OSError, ValueError) as error:
-        raise wire.AdmissionUnavailable(str(error) or "invalid answer") from error
+        raise protocol.AdmissionUnavailable(str(error) or "invalid answer") from error
 
 
 def placement_status(episode: str, attempt: str) -> status_wire.PlacementStatusReply:
@@ -495,6 +495,8 @@ def request_placement(request: wire.PlacementRequest, *, report_refusal: bool = 
     if isinstance(reply, wire.Refused):
         if (line := replaced_line(reply.reason, request.identity.unit)) is not None:
             raise RunReplaced(line)
+        if reply.reason.startswith(NAMED_MACHINES_RULE):
+            raise NamedMachinesRefused(reply.reason)
         raise wire.AdmissionUnavailable(reply.reason)
     if isinstance(reply, (wire.Assignment, wire.LocalPlacementGranted, wire.PlacementWait, wire.DispatchStatus)):
         return reply
@@ -810,16 +812,22 @@ class RunReplaced(wire.AdmissionUnavailable):
     """A newer run of the unit took the place of this run."""
 
 
+class NamedMachinesRefused(wire.AdmissionUnavailable):
+    """The queue refused the named machines of a caller that is not a showrunner (List 845)."""
+
+
 def replaced_line(reason: str, unit: str) -> str | None:
-    """Give the line for a refusal that ends a replaced run, or None for another refusal."""
-    if reason != REPLACED_REASON:
-        return None
-    return f"Replaced: a newer run of {unit or 'this unit'} took the place of this run."
+    """Give the line for a refusal that ends a replaced or withdrawn run, or None for another refusal."""
+    if reason == WITHDRAWN_REASON:
+        return f"Withdrawn: {unit or 'this unit'} removed this waiting run with queue_place.py withdraw."
+    if reason == REPLACED_REASON:
+        return f"Replaced: a newer run of {unit or 'this unit'} took the place of this run."
+    return None
 
 
 def _refused(reason: str, *, checker: bool = False) -> wire.Refused:
-    # The client of a replaced run knows its unit, so it shows the replaced line itself.
-    if reason != REPLACED_REASON:
+    # The client of a replaced or withdrawn run knows its unit, so it shows that line itself.
+    if reason not in (REPLACED_REASON, WITHDRAWN_REASON):
         text = f"memory admission check failed ({reason}); step refused" if checker else reason
         print(text, file=sys.stderr)
     return wire.Refused(reason)
@@ -1638,6 +1646,62 @@ def move_queue(request: wire.QueueMoveRequest | wire.QueueUndoRequest, timeout: 
     raise CheckerFailure("invalid queue move answer")
 
 
+def end_kept_place(kept_id: str, actor: str, words: str) -> wire.Ok | wire.Refused:
+    """End one kept place; the service records the actor and the words (List 1010)."""
+    return cast(wire.Ok | wire.Refused, _call(wire.KeptPlaceEndRequest(uuid.uuid4().hex, kept_id, actor, words),
+                                              lambda waiting: None))
+
+
+def withdraw_run(run: wire.RunIdentity, unit: str) -> wire.Ok | wire.Refused:
+    """Remove one waiting run of the unit from the line (List 590)."""
+    return cast(wire.Ok | wire.Refused, _call(wire.RunWithdrawRequest(uuid.uuid4().hex, run, unit),
+                                              lambda waiting: None, report_refusal=False))
+
+
+def reload_service(session: str, words: str) -> wire.Ok | wire.Refused:
+    """Ask the service to reload in place; only a producer or a showrunner session can (List 1066)."""
+    return cast(wire.Ok | wire.Refused, _call(wire.ServiceReloadRequest(uuid.uuid4().hex, session, words),
+                                              lambda waiting: None, report_refusal=False))
+
+
+def _print_reload(words: str | wire.WordsNotGiven) -> int:
+    """Reload the service, then show the reload time and the queue counts before and after it."""
+    from scripts.build_queue import admission_records as records
+    from scripts.lib import user_zone
+    from scripts.production import staff
+
+    if isinstance(words, wire.WordsNotGiven) or not words.strip():
+        print('Refused: a reload needs the reason in words, for example /build:reload "AWS reads stuck since 10:56".',
+              file=sys.stderr)
+        return 2
+    before = view().view
+    asked = datetime.now(UTC)
+    started = CLOCK.monotonic()
+    session = records.queue_command_actor()
+    answer = reload_service(session, words)
+    if isinstance(answer, wire.Refused):
+        print(f"Refused: {answer.reason}.", file=sys.stderr)
+        return 2
+    # The old process answers nothing after it accepts the reload, so this answer comes from the new code.
+    after = view().view
+    seconds = CLOCK.monotonic() - started
+    zone = user_zone.user_zone()
+    revision = subprocess.run(["git", "-C", str(Path(__file__).resolve().parents[2]), "rev-parse", "--short=10", "HEAD"],
+                              capture_output=True, text=True, check=False,
+                              timeout=records.read_memory_config().query_timeout_seconds).stdout.strip() or "unavailable"
+    try:
+        row = staff.local_snapshot().by_member_reference(session)
+    except staff.StaffUnreadable:
+        row = None
+    actor = session if row is None else row.name
+    waiting = f"Waiting runs: {len(before.waiting)} before, {len(after.waiting)} after."
+    running = f"Running runs: {len(before.running)} before, {len(after.running)} after."
+    print(f'Reload requested by {actor} at {asked.astimezone(zone).strftime("%H:%M:%S %Z")}: "{words.strip()}".')
+    print(f"The service reloaded in {seconds:.1f} s (revision {revision}).")
+    print(f"{waiting} {running}")
+    return 0
+
+
 def priority_set(unit: str, why: str | wire.WordsNotGiven, actor: str) -> wire.Ok | wire.Refused:
     return _mutation(wire.PrioritySetRequest(uuid.uuid4().hex, unit, why, actor))
 
@@ -1707,6 +1771,56 @@ def first_hana_image_notice() -> bool:
     return True
 
 
+def team_runs_lines(waiting: tuple[records.WaitingStep, ...], run: wire.RunIdentity) -> list[str]:
+    """Name the other waiting runs of this run's unit and repository, and how to combine or withdraw them (List 590)."""
+    from scripts.build_queue import admission_records as records
+    from scripts.build_queue.scope_activity import LiveBuildRun
+
+    places: dict[tuple[int, str], tuple[int, records.WaitingStep]] = {}
+    for place, step in enumerate(waiting, start=1):
+        if isinstance(step.run, LiveBuildRun):
+            _ = places.setdefault((step.run.pid, step.run.start_time), (place, step))
+    own = places.get((run.pid, run.start_time))
+    if own is None or not own[1].unit:
+        return []
+    own_place, mine = own
+    others = [(place, step, f"{pid}:{start}") for (pid, start), (place, step) in places.items()
+              if (pid, start) != (run.pid, run.start_time) and step.unit == mine.unit and step.project == mine.project]
+    if not others:
+        return []
+    runs = "run" if len(others) == 1 else "runs"
+    lines = [f"{mine.unit} has {len(others)} other waiting {runs}; the line holds {len(waiting)} waiting steps."]
+    for place, step, name in others:
+        job = records.run_job_name(step.job, step.verify) or step.step
+        lines.append(f"  Run {name}: {job}, place {place}. Submit with --replace {name} to keep place {min(place, own_place)}.")
+    lines.append("Remove a waiting run with: queue_place.py withdraw <run id>.")
+    return lines
+
+
+@dataclass(frozen=True)
+class NoTeamRunsHint:
+    """This wait names no other runs of its unit."""
+
+    def __call__(self) -> list[str]:
+        return []
+
+
+NO_TEAM_RUNS_HINT = NoTeamRunsHint()
+
+
+@dataclass(frozen=True)
+class TeamRunsHint:
+    """At the first wait of a submitted run, name the other waiting runs of its unit (List 590)."""
+    run: wire.RunIdentity
+
+    def __call__(self) -> list[str]:
+        try:
+            waiting = view().view.waiting
+        except (wire.AdmissionUnavailable, OSError, ValueError):
+            return []
+        return team_runs_lines(waiting, self.run)
+
+
 @dataclass
 class WaitOutput:
     started: float = field(default_factory=lambda: CLOCK.monotonic())
@@ -1719,10 +1833,13 @@ class WaitOutput:
     last_resource: wire.PlacementResourceWait | wire.PlacementEvidenceWait = field(default_factory=wire.PlacementEvidenceWait)
     elapsed_memory_seconds: float = 0.0
     last_provider_diagnostics: tuple[placement.BusyProviderDiagnostic, ...] = ()
+    last_disk_exclusions: tuple[str, ...] = ()
     announced_retries: set[str] = field(default_factory=set)
     announced_hana_image_stale: bool = False
     status_open: bool = False
     local_reason: str = field(default_factory=lambda: os.environ.get("BUILD_QUEUE_LOCAL_REASON", ""))
+    team_hint: TeamRunsHint | NoTeamRunsHint = NO_TEAM_RUNS_HINT
+    team_shown: bool = False
 
     def retry_notices(self, notices: tuple[placement.ProviderRetryNotice, ...], *, placement_events: bool) -> None:
         for retry in notices:
@@ -1754,7 +1871,9 @@ class WaitOutput:
 
         if isinstance(reply, (wire.PlacementWait, wire.Assignment, wire.LocalPlacementGranted)):
             self.provider_diagnostics(reply.provider_diagnostics)
-            if reply.mac_disk_exclusions:
+            # An empty list is sent too, so the step record drops an exclusion when the Mac gets room.
+            if reply.mac_disk_exclusions != self.last_disk_exclusions:
+                self.last_disk_exclusions = reply.mac_disk_exclusions
                 self.on_event("disk " + ",".join(reply.mac_disk_exclusions))
         if isinstance(reply, wire.PlacementWait):
             self.retry_notices(reply.retry_notices, placement_events=placement_events)
@@ -1870,6 +1989,11 @@ class WaitOutput:
                  f"runs on natedev: {self.local_reason}" if self.local_reason else "",
                  "/build:page shows the detail" if first else "")
         self.status(f"{prefix}: " + "; ".join(part for part in parts if part))
+        if first and not self.team_shown:
+            self.team_shown = True
+            if lines := self.team_hint():
+                self.end_status()
+                print("\n".join(lines), file=sys.stderr, flush=True)
 
     def elapsed_seconds(self, *, at: float | None = None) -> int:
         if isinstance(self.last_resource, wire.PlacementResourceWait):
@@ -1926,6 +2050,7 @@ def owned_identity(step: str, worktree: str, owner: records.QueueCaller | record
     identity = records.waiter_identity(step, worktree, owner)
     return wire.Identity(identity["session_id"], identity["session_name"], identity["step"],
                          identity["folder"], identity.get("unit", ""))
+
 
 
 OWNER_REFUSAL = ("build queue refused the step: it does not say who started it ({program}). "
@@ -2001,8 +2126,14 @@ def write_shell_grant(path: Path, grant: wire.Admitted | wire.LaunchAdmitted, el
     _ = path.write_text("".join(f"{key}={shlex.quote(value)}\n" for key, value in values.items()))
 
 
+# The Queue service down row on the Alerts page (scripts/alerts/registry.py).
+DOWN_ALERT = 15
+
+
 def down_alert() -> int:
+    """Tell builds, then the phone, that the queue service does not answer. A switched-off alert sends nothing."""
     from scripts.accounts import outage_alerts
+    from scripts.alerts import switch
     from scripts.build_queue import admission_records as records
     from scripts.message import send_budget, send_result
     from scripts.message.session_send import session_send_argv
@@ -2016,6 +2147,8 @@ def down_alert() -> int:
             if CLOCK.monotonic() - started >= configuration.silence_seconds:
                 break
             CLOCK.sleep(configuration.reconnect_seconds)
+    if not switch.allowed(DOWN_ALERT):
+        return 0
     settings = conf.read("lint")
     claimed = outage_alerts.claim("build-admission")
     if not isinstance(claimed, outage_alerts.AlertClaim):
@@ -2103,9 +2236,11 @@ class ClientArguments(argparse.Namespace):
     assignment_file: Path = Path()
     token: str = "none"
     writes_tree: bool = False
+    memory_kill_retry: bool = False
     local_only: bool = False
     local_reason: str = ""
     mac_only: bool = False
+    mac_queue: bool = False
     pinned_refusals: bool = False
     once: bool = False
     reason: str = ""
@@ -2215,7 +2350,8 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         identity = replace(local.identity, what=assignment_what(args.assignment_file))
         session = OwningSession(args.session_id) if args.session_id else NoOwningSession()
         # A Mac-only step is pinned to the Mac, so the routing rule lets a build leave natedev.
-        selection = (step_selection.Pinned(args.target) if args.target else
+        selection = (step_selection.Pinned(target_config.MAC_TARGET) if args.mac_queue else
+                     step_selection.Pinned(args.target) if args.target else
                      step_selection.Pinned("mac") if args.mac_only else step_selection.ROUTED)
         routing = (target_config.LocalRequired(args.local_reason) if args.local_reason else
                    target_config.LOCAL_CALLER if args.local_only else target_config.ANY_ELIGIBLE_TARGET)
@@ -2240,12 +2376,13 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         request = wire.PlacementRequest(episode, owner, args.since, local.profile, constraints,
             identity=identity, run=local.run,
             local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
-                local.test_width, local.fresh_test, local.token_back_at), prerequisite=prerequisite,
+                local.test_width, local.fresh_test, local.token_back_at,
+                memory_kill_retry=args.memory_kill_retry), prerequisite=prerequisite,
             purpose=placement.SpeculativeCopy(args.parent_episode, args.call_started)
                 if args.parent_episode else placement.NormalStep(),
             route=constrained_step_route(target_config.step_route(
                 local=args.local_only, mac_only=args.mac_only, target=args.target,
-                writes_tree=args.writes_tree, local_reason=args.local_reason), constraints))
+                writes_tree=args.writes_tree, local_reason=args.local_reason, mac_queue=args.mac_queue), constraints))
         if args.request_file is not None:
             write_text_atomic(args.request_file, wire.encode_request(request), new_file_mode=0o600)
             return 0
@@ -2291,7 +2428,8 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                     local = cast(wire.AdmitRequest, _refreshed(local, refresh_local))
                     request = replace(request, profile=local.profile,
                         local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
-                            local.test_width, local.fresh_test, local.token_back_at))
+                            local.test_width, local.fresh_test, local.token_back_at,
+                            memory_kill_retry=args.memory_kill_retry))
                     continue
             if args.once:
                 if answer.eligibility:
@@ -2368,9 +2506,12 @@ def main(argv: list[str] | None = None) -> int:
     _ = placement_parser.add_argument("--request-file", type=Path)
     _ = placement_parser.add_argument("--token", choices=(*TOKEN_REQUIRED_CHOICES, "held", "none"), default="none")
     _ = placement_parser.add_argument("--writes-tree", action="store_true")
+    _ = placement_parser.add_argument("--memory-kill-retry", action="store_true")
     _ = placement_parser.add_argument("--local-only", action="store_true")
     _ = placement_parser.add_argument("--local-reason", default=os.environ.get("BUILD_QUEUE_LOCAL_REASON", ""))
     _ = placement_parser.add_argument("--mac-only", action="store_true")
+    # mac_queue_run.py: the Mac queue route, pinned to the Mac target (List 845).
+    _ = placement_parser.add_argument("--mac-queue", action="store_true")
     _ = placement_parser.add_argument("--once", action="store_true")
     _ = placement_parser.add_argument("--wait-events", action="store_true")
     _ = placement_parser.add_argument("--pinned-refusals", action="store_true")
@@ -2402,7 +2543,8 @@ def main(argv: list[str] | None = None) -> int:
     priority_parser = subcommands.add_parser("priority-set")
     _ = priority_parser.add_argument("unit")
     clear_parser = subcommands.add_parser("priority-clear")
-    for words_parser in (priority_parser, clear_parser):
+    reload_parser = subcommands.add_parser("reload", help="reload the service in place (a producer or a showrunner)")
+    for words_parser in (priority_parser, clear_parser, reload_parser):
         _ = words_parser.add_argument("--words", default=wire.WORDS_NOT_GIVEN, help="the user's words")
     args = parser.parse_args(argv, namespace=ClientArguments())
     if args.command in ("check-nested", "place-step"):
@@ -2452,6 +2594,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command in ("place-step", "cancel-placement"):
             return _place_step(args, output)
+        if args.command == "reload":
+            return _print_reload(args.words)
         def command_actor() -> str:
             from scripts.build_queue import admission_records as records
             return records.queue_command_actor()
@@ -2471,8 +2615,11 @@ def main(argv: list[str] | None = None) -> int:
                 + str(output.elapsed_seconds()) + "\n")
         return 75
     except (_QueueUnreachable, wire.AdmissionUnavailable, ValueError, OSError) as error:
-        if isinstance(error, RunReplaced):
+        if isinstance(error, (RunReplaced, NamedMachinesRefused)):
             reason = error.reason
+            if isinstance(error, NamedMachinesRefused) and not args.pinned_refusals:
+                # The refusal handler already printed this line.
+                return 2
         elif isinstance(error, wire.AdmissionUnavailable):
             reason = f"admission service unavailable: {error.reason}"
             if args.command == "place-step" and not args.pinned_refusals:

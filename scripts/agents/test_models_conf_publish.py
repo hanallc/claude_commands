@@ -14,18 +14,43 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from collections.abc import Callable
 from typing import ClassVar, Literal, final, override
 from unittest import mock
 
+from scripts.lib.in_process_test_support import call_main
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
-from scripts.lib import models_registry, atomic_file, registry_rows  # noqa: E402
+from scripts.lib import live_settings, main_push_lock, models_registry, atomic_file, registry_rows  # noqa: E402
 from scripts.lib.test_models_registry import ExactRows, registry_text, write_registry  # noqa: E402
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS  # noqa: E402
 from scripts.lib.main_push_lock_test_support import publish_after_contender
+from scripts.lint.memory_test_support import write_config_fixture
 
 AGENTS = Path(__file__).resolve().parent
 REPO = AGENTS.parents[1]
 GIT = shutil.which("git") or "git"
+PUBLISH_WAITING_ROWS = """import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import live_settings
+live_settings.publish(Path.cwd(), wait=True)
+"""
+
+
+def publish_waiting_rows() -> None:
+    """The work of PUBLISH_WAITING_ROWS in the test process."""
+    _ = live_settings.publish(Path.cwd(), wait=True)
+
+
+def print_publish_pending() -> None:
+    """The work of the publish_pending program in the test process.
+
+    A new interpreter reads DEFAULT_PATH from the HOME of its environment, so the call reads it the same way.
+    """
+    with mock.patch.object(models_registry, "DEFAULT_PATH", Path("~/.claude/config/models.conf").expanduser()):
+        print(models_registry.publish_pending(models_registry.registry_path()))
+
+
 LIVE_REGISTRY = Path.home() / ".claude/config/models.conf"
 DEFAULTS = registry_text({
     "assignments": ExactRows({"direct": "codex", "production": "claude"}),
@@ -87,7 +112,7 @@ class RegistryFixture(unittest.TestCase):
         self.registry.parent.mkdir(parents=True, exist_ok=True)
         _ = write_registry(self.registry, base_text=DEFAULTS)
         self.environment = {**os.environ, **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.home),
-                            "CONF_DIR": str(self.registry.parent),
+                            "CLAUDE_CONFIG_DIR": str(self.home / ".claude"), "CONF_DIR": str(self.registry.parent),
                             "MODELS_CONFIG_PUBLISH": "1" if publishing else "0",
                             "MODELS_CONFIG_TIER_ONLY": "1", "CODEX_CONFIG_FILE": str(self.root / "codex.toml"),
                             "CODEX_MODELS_CACHE_FILE": str(self.root / "models.json"),
@@ -101,11 +126,19 @@ class RegistryFixture(unittest.TestCase):
 
     def command(self, *arguments: str, cwd: Path | None = None,
                 input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+        self.assert_isolated_registry()
+        return subprocess.run(arguments, cwd=cwd or self.command_directory, env=self.environment, text=True,
+                              input=input_text, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+
+    def in_process(self, main: Callable[[], object]) -> subprocess.CompletedProcess[str]:
+        """Run the work of a `python -c` program in the test process, with the folder and environment of command."""
+        self.assert_isolated_registry()
+        return call_main(main, ["-c", str(REPO)], env=self.environment, cwd=self.command_directory)
+
+    def assert_isolated_registry(self) -> None:
         require_isolated_registry(self.environment)
         configured = models_registry.registry_path(self.environment).resolve()
         self.assertTrue(configured.is_relative_to(self.root), "registry fixture escaped its temporary folder")
-        return subprocess.run(arguments, cwd=cwd or self.command_directory, env=self.environment, text=True,
-                              input=input_text, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS)
 
     def bash(self, operation: str, *arguments: str) -> subprocess.CompletedProcess[str]:
         return self.command("bash", "-c", 'source "$1"; shift; ' + operation,
@@ -118,6 +151,147 @@ class RegistryFixture(unittest.TestCase):
 
     def assert_ok(self, result: subprocess.CompletedProcess[str]) -> None:
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+@final
+class CliPublicationTests(RegistryFixture):
+    cli: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        self.set_up_registry("home/.claude/config/models.conf", publishing=True)
+        checkout = self.registry.parents[1]
+        self.command_directory = checkout
+        self.cli = self.registry.with_name("cli.conf")
+        _ = write_registry(self.registry, {"assignments": {"cli": "codex"}}, update=True)
+        _ = write_config_fixture(self.cli,
+            "merge_branch.codex.model=gpt-a:high\ninteractive.codex.model=gpt-a:high\n"
+            + "merge_branch.claude.model=sonnet:high\ninteractive.claude.model=opus:high")
+        _ = write_config_fixture(self.registry.with_name("live_settings.conf"))
+        ssh = self.root / "ssh"
+        _ = ssh.write_text("#!/bin/sh\nprintf 'rc=0\\n'\n")
+        ssh.chmod(0o755)
+        self.environment.update(ZONE_SSH=str(ssh), ZONE_STATE=str(self.root / "zone.json"),
+                                XDG_STATE_HOME=str(self.root / "state"))
+        remote = self.root / "origin.git"
+        self.assert_ok(self.command(GIT, "init", "-q", "--bare", "--initial-branch=main", str(remote)))
+        self.assert_ok(self.command(GIT, "init", "-q", "--initial-branch=main"))
+        self.assert_ok(self.command(GIT, "add", "config"))
+        self.assert_ok(self.command(GIT, "commit", "-qm", "fixture"))
+        self.assert_ok(self.command(GIT, "remote", "add", "origin", str(remote)))
+        self.assert_ok(self.command(GIT, "push", "-qu", "origin", "main"))
+
+    def default_models(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        return self.command("bash", str(AGENTS / "default_models.sh"), *arguments)
+
+    def committed(self, path: str, *, started: bool = False) -> str:
+        """Return the file on origin/main after the next merge or the notes timer publishes the waiting rows.
+
+        With started, a new interpreter runs PUBLISH_WAITING_ROWS; otherwise the test process publishes.
+        """
+        published = (self.command(sys.executable, "-c", PUBLISH_WAITING_ROWS, str(REPO)) if started
+                     else self.in_process(publish_waiting_rows))
+        self.assert_ok(published)
+        result = self.command(GIT, "show", f"origin/main:{path}")
+        self.assert_ok(result)
+        return result.stdout
+
+    def test_one_cli_model_and_family_switch_write_their_own_files(self) -> None:
+        registry = self.registry.read_bytes()
+        result = self.default_models("cli.merge_branch", "sonnet")
+        self.assert_ok(result)
+        self.assertIn("cli.merge_branch.claude.model — dormant", result.stdout)
+        self.assertIn("task=cli.merge_branch family=claude agent=sonnet effort= active=no", result.stdout)
+        cli = self.committed("config/cli.conf", started=True)
+        self.assertIn("merge_branch.claude.model=sonnet\n", cli)
+        self.assertEqual(self.registry.read_bytes(), registry)
+        self.assert_ok(self.default_models("cli", "claude"))
+        self.assertEqual(self.committed("config/cli.conf"), cli)
+        self.assertEqual(self.committed("config/models.conf").encode(), registry.replace(b"cli=codex", b"cli=claude"))
+
+    def test_tune_refuses_an_unknown_cli_agent_before_writing(self) -> None:
+        original = self.cli.read_text()
+        result = self.command(sys.executable, str(REPO / "scripts/lib/tune.py"),
+                              "cli", "merge_branch.claude.model", "unknown-fixture-agent",
+                              "--why", "Check the fixture limit", "--user-words", "Fixture approval")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("cli.merge_branch.claude.model", result.stderr)
+        self.assertIn("not allowed", result.stderr)
+        self.assertEqual(self.cli.read_text(), original)
+        self.assertEqual(self.committed("config/cli.conf"), original)
+
+    def test_global_model_replacement_validates_both_files_before_writing(self) -> None:
+        original = self.cli.read_text()
+        invalid = original.replace("# agent: codex", "# one of: gpt-a:high", 1)
+        _ = self.cli.write_text(invalid)
+        registry = self.registry.read_bytes()
+        result = self.default_models("gpt-b")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("merge_branch.codex.model", result.stderr)
+        self.assertEqual(self.registry.read_bytes(), registry)
+        self.assertEqual(self.cli.read_text(), invalid)
+        result = self.default_models("cli.merge_branch", "gpt-b:high\u2028extra")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.registry.read_bytes(), registry)
+        self.assertEqual(self.cli.read_text(), invalid)
+        _ = self.cli.write_text(original)
+        self.assert_ok(self.default_models("gpt-b"))
+        self.assertIn("impl=gpt-b:high", self.committed("config/models.conf"))
+        self.assertIn("merge_branch.codex.model=gpt-b:high", self.committed("config/cli.conf"))
+        self.assertIn("interactive.codex.model=gpt-b:high", self.committed("config/cli.conf"))
+
+    def test_retry_after_a_refused_cli_save_keeps_the_published_registry_rows(self) -> None:
+        original = self.cli.read_text()
+        binary = self.root / "git"
+        _ = binary.write_text("""#!/bin/bash
+set -eu
+"$TEST_REAL_GIT" "$@"
+for argument do
+    if [[ "$argument" == push && ! -e "$TEST_RACE_MARK" ]]; then
+        awk '!changed && $0 == "# agent: codex" { $0 = "# one of: gpt-a:high"; changed = 1 } { print }' \
+            "$TEST_CLI" > "$TEST_CLI.race"
+        mv "$TEST_CLI.race" "$TEST_CLI"
+        touch "$TEST_RACE_MARK"
+        break
+    fi
+done
+""")
+        binary.chmod(0o755)
+        self.environment.update(TEST_REAL_GIT=GIT, TEST_CLI=str(self.cli), TEST_RACE_MARK=str(self.root / "race"),
+                                PATH=str(self.root) + os.pathsep + self.environment["PATH"])
+        first = self.default_models("gpt-b")
+        self.assertNotEqual(first.returncode, 0, first.stdout)
+        self.assertIn("Saved models.conf rows:\n[direct.codex] impl", first.stderr)
+        self.assertIn("merge_branch.codex.model", first.stderr)
+        self.assertEqual(self.committed("config/cli.conf"), original)
+        self.assertIn("impl=gpt-b:high", self.committed("config/models.conf"))
+        _ = self.cli.write_text(original)
+        self.assert_ok(self.default_models("gpt-b"))
+        self.assertIn("merge_branch.codex.model=gpt-b:high", self.committed("config/cli.conf"))
+        commits = self.command(GIT, "log", "--format=%s", "--", "config/models.conf")
+        self.assert_ok(commits)
+        self.assertEqual(len(commits.stdout.splitlines()), 2)
+
+    def test_service_tiers_publish_by_task_function_and_all_functions(self) -> None:
+        original = self.cli.read_text()
+        self.assert_ok(self.default_models("cli.merge_branch", "pace"))
+        cli = self.committed("config/cli.conf")
+        self.assertIn("merge_branch.codex.service_tier=pace", cli)
+        self.assertNotIn("interactive.codex.service_tier", cli)
+        self.assert_ok(self.default_models("cli", "flex"))
+        cli = self.committed("config/cli.conf")
+        self.assertIn("merge_branch.codex.service_tier=flex", cli)
+        self.assertIn("interactive.codex.service_tier=flex", cli)
+        self.assert_ok(self.default_models("cli.merge_branch", "inherit"))
+        self.assertNotIn("merge_branch.codex.service_tier", self.committed("config/cli.conf"))
+        self.assert_ok(self.default_models("fast"))
+        cli = self.committed("config/cli.conf")
+        self.assertIn("merge_branch.codex.service_tier=fast", cli)
+        self.assertIn("interactive.codex.service_tier=fast", cli)
+        self.assertIn("codex_service_tier=fast", self.committed("config/models.conf"))
+        self.assert_ok(self.default_models("inherit"))
+        self.assertEqual(self.committed("config/cli.conf"), original)
+        self.assertNotIn("[cli.options]", self.committed("config/models.conf"))
 
 
 @final
@@ -470,10 +644,11 @@ models_registry.store_registry(p, text, text.replace('impl=gpt-a:high', 'impl=gp
         self.assert_ok(self.edit())
         self.assert_published(before)
 
-    def publish_pending(self) -> str:
+    def publish_pending(self, *, started: bool = False) -> str:
         program = ("from scripts.lib import models_registry; "
                    + "print(models_registry.publish_pending(models_registry.registry_path()))")
-        result = self.command(sys.executable, "-c", program)
+        result = (self.command(sys.executable, "-c", program) if started
+                  else self.in_process(print_publish_pending))
         self.assert_ok(result)
         return result.stdout.strip()
 
@@ -489,9 +664,26 @@ models_registry.store_registry(p, text, text.replace('impl=gpt-a:high', 'impl=gp
             self.assertEqual(self.git("--git-dir", str(self.remote), "rev-parse", "main").strip(), self.initial)
             self.assertEqual(self.publish_pending(), "False")
             self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.initial)
-        self.assertEqual(self.publish_pending(), "True")
+        self.assertEqual(self.publish_pending(started=True), "True")
         self.assert_published(before, expected="direct=claude")
         self.assertEqual(self.publish_pending(), "False")
+
+    def test_an_edit_during_a_merge_is_live_and_waits_for_the_merge_push(self) -> None:
+        before = self.dirty_state()
+        common = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir").strip())
+        with (common / f"{main_push_lock.MERGE_LOCK_PREFIX}fixture.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assert_ok(self.edit("agents_set_assignment direct claude"))
+            self.assertEqual(self.value("assignments", "direct"), "claude")
+            self.assertEqual(self.git("--git-dir", str(self.remote), "rev-parse", "main").strip(), self.initial)
+            self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.initial)
+            program = ("from scripts.lib import models_registry; print(models_registry.publish_pending("
+                       + "models_registry.registry_path(), leave_to_merge=True))")
+            left = self.command(sys.executable, "-c", program)
+            self.assert_ok(left)
+            self.assertEqual(left.stdout.strip(), "False")
+            self.assertEqual(self.publish_pending(), "True")
+        self.assert_published(before, expected="direct=claude")
 
     def test_pending_rows_publish_onto_another_writers_registry_commit(self) -> None:
         self.environment["MODELS_CONFIG_PUBLISH"] = "later"

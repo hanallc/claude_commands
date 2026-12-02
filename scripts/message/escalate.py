@@ -34,6 +34,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, TypedDict, cast
 
+from scripts.alerts import switch
 from scripts.lib.process_failure import failure_detail
 from scripts.production.showrunners import load_settings
 from scripts.production import staff
@@ -53,6 +54,8 @@ SEND = Path(os.environ.get("ESCALATE_SEND") or session_send.SEND_SCRIPT)
 NOTIFIER = Path(os.environ.get("ESCALATE_NOTIFIER") or Path(__file__).with_name("notifier.sh"))
 PY = Path(__file__).resolve().parent.parent / "lib" / "py"
 JOB = "escalate"
+# The Held news row on the Alerts page (scripts/alerts/registry.py).
+HELD_NEWS_ALERT = 47
 KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 USAGE = ("usage: escalate.py hold KEY --text-id ID --value KEY=VALUE ... "
          + "[--minutes N] [--question PATH] "
@@ -449,9 +452,15 @@ def close(key: str) -> bool:
         if isinstance(held, NoHeld):
             return False
         if isinstance(held, HeldMessage) and held.outcome == "sent" and held.need == "blocked":
+            reference = held.reference if isinstance(held, RegisteredHold) else push_reference.NO_REFERENCE
+            identity = push_reference.PushIdentity(JOB, user_key(key), reference)
+            command = (session_send.send_argv("question-push-clear", identity.sender, identity.key,
+                                             json.dumps(identity.question.reference), "--emergency", send_script=SEND)
+                       if identity.question is not None
+                       else push_texts.user_retire_argv(identity.sender, identity.key, send_script=SEND))
             try:
-                done = subprocess.run(session_send.send_argv("retire", "--to", "user", "--from", JOB,
-                                       "--key", user_key(key), send_script=SEND), capture_output=True, text=True, check=False, timeout=60)
+                done = subprocess.run(command,
+                                      capture_output=True, text=True, check=False, timeout=60)
                 problem = "" if done.returncode == 0 else (
                     failure_detail(done, lines=1)).replace("\n", "; ")
             except (OSError, subprocess.TimeoutExpired) as error:
@@ -501,15 +510,21 @@ def reconcile_codex_holds(home: Path, login: str) -> None:
 
 
 def deliver(held: HeldMessage, key: str) -> str:
-    """Send one held message to the user; the empty string when sent, else send.py's own line."""
+    """Send one held message to the user; the empty string when sent, else send.py's own line.
+
+    A switched-off alert counts as sent.
+    """
     from scripts.notify import review
 
+    if not switch.allowed(HELD_NEWS_ALERT):
+        return ""
     if not isinstance(held, RegisteredHold):
         return "template revision required"
     rendered = push_texts.render(held.text_id, **dict(held.values))
     command = push_texts.user_send_argv(rendered, sender=JOB, key=user_key(key),
-                                      self_clearing=held.need == "blocked", send_script=SEND,
-                                      question=held.reference["path"] if held.reference["kind"] == "question" else "")
+                                      self_clearing=held.need == "blocked", send_script=SEND)
+    if held.reference["kind"] == "question":
+        command.extend(["--push-reference", json.dumps(held.reference)])
     done = subprocess.run(command, capture_output=True, text=True, check=False,
                           timeout=send_budget.user_seconds(review.user_send_seconds()))
     return "" if done.returncode == 0 else " ".join((done.stdout or done.stderr).split()) or f"exit {done.returncode}"
@@ -573,14 +588,14 @@ def due(now: float) -> list[Settled]:
             if held.reference["kind"] == "question":
                 try:
                     opening = push_reference.read_question(Path(held.reference["path"]))
-                except (OSError, ValueError) as error:
-                    settled.append(Settled(f"{path.stem}: NOT sent: {error}", True))
-                    continue
-                reason = ("question closed" if opening.status == "closed" else
-                          "question reopened" if opening.since != held.reference["since"] else "")
-                if reason:
-                    settled.append(discard_script_hold(path, held, reason))
-                    continue
+                except (OSError, ValueError):
+                    pass
+                else:
+                    reason = ("question closed" if opening.status == "closed" else
+                              "question reopened" if opening.since != held.reference["since"] else "")
+                    if reason:
+                        settled.append(discard_script_hold(path, held, reason))
+                        continue
             if (path.stem == "five-hour-codex" or isinstance(held.owner, KnownCodexAccount)) and isinstance(identity, UnknownCodexAccount):
                 continue
             if (isinstance(identity, KnownCodexAccount)

@@ -25,6 +25,8 @@ from pathlib import Path, PurePosixPath
 from typing import cast, final, override
 from zoneinfo import ZoneInfo
 
+from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, OutsideDailyLimit,
+                                           command_daily_limit)
 from scripts.production import merge_checkpoint
 from scripts.direct import phase_reservation
 from scripts.worktree import worktrees
@@ -51,6 +53,22 @@ def setUpModule() -> None:
     environment["ZONE_STATE"] = str(state)
     unittest.enterModuleContext(mock.patch.dict(os.environ, environment, clear=True))
     configure_test_environment()
+
+
+class ParentProductionTests(unittest.TestCase):
+    def test_parent_production_resolves_the_parent_at_the_time_of_use(self) -> None:
+        # List 921: a batch row read the parent document at its path from before a folder move.
+        captured = cast(production_doc.Production, object())
+        moved = cast(production_doc.Production, object())
+        fields = [None] * len(merge_checkpoint.MergeRequest._fields)
+        request = merge_checkpoint.MergeRequest._make(fields)._replace(staff_parent=captured)
+        with mock.patch.object(production_doc, "current_production", return_value=moved) as current:
+            self.assertIs(request.parent_production, moved)
+        current.assert_called_once_with(captured)
+        refusal = production_doc.Refusal("cannot read production doc: gone")
+        with (mock.patch.object(production_doc, "current_production", side_effect=refusal),
+              self.assertRaisesRegex(OSError, "gone")):
+            _ = request.parent_production
 
 
 class CheckpointTestFolderTests(unittest.TestCase):
@@ -157,18 +175,18 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 # The ignore rule applies to the unit worktree too.
                 checkpoint = self.checkpoint(path, content)
                 live_doc = self.checkout / "docs/plans/example-production-live.md"
-                self.write(self.checkout, str(live_doc.relative_to(self.checkout)), self.doc.read_text().replace(
-                    "- **Log:** `production.log`", "- **Log:** `live/ledger`")
+                self.write(self.checkout, str(live_doc.relative_to(self.checkout)), self.doc.read_text()
                     + f"- **Merge checkout:** `{integration}`\n")
                 self.write(self.checkout, "live/ledger", "live bytes\n")
                 with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as exclude:
                     _ = exclude.write("\n/live/ledger\n")
                 with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
                     if merge_on_main:
-                        _ = recorded_showrunner("other", live_doc)
+                        _ = recorded_showrunner("other", live_doc, log=Path("live/ledger"))
                     else:
                         owner = showrunners.owner_for("example")
                         _ = staff.set_doc(owner.id, staff.LiveDoc(remote.local_machine(), live_doc))
+                        _ = staff.rename(owner.id, owner.name, showrunner_log=staff.ShowrunnerLog(Path("live/ledger")))
                 main = self.git("rev-parse", "main")
                 original_index = self.git("write-tree")
                 original_tip = self.git("rev-parse", "production", cwd=self.origin)
@@ -193,60 +211,105 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                         self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), main)
 
     def test_successful_push_ends_landed_worktrees_and_keeps_dirty_worktrees(self) -> None:
-        checkout = Path(__file__).resolve().parents[2]
-        records = self.root / "worktree-records"
-        config = Path(self.env["CONF_DIR"]) / "staff.conf"
-        _ = copy_config_file_fixture(checkout / "config/staff.conf", config)
-        self.env["WORKTREES_STATE_DIR"] = str(records)
-        _ = self.git("remote", "set-head", "origin", "production")
-        checkpoint = self.checkpoint()
-        workspace = self.root / "workspace"
-        build = self.root / "build"
-        _ = write_config_fixture(self.root / "build_folders.conf",
-                                 f"roots.workspace={workspace}\nroots.build={build}\nroots.build.natedev={build}\n"
-                                 + "locks.probe_wait_seconds=0.05\nlocks.probe_retry_seconds=0.005\n")
-        trees = {f"{unit}-work": workspace / "origin" / unit / "work" for unit in ("landed", "dirty")}
-        for unit in ("landed", "dirty"):
-            branch = f"{unit}-work"
-            tree = trees[branch]
-            with mock.patch.dict(os.environ, self.env):
-                made = worktrees.create_checkout(
-                    tree, self.checkout, build_folders.NewWorktreeBranch(branch, "HEAD"),
-                    worktrees.output_record("origin", unit, "work"), owner=unit, merge_branch="production")
-            self.assertEqual(made, tree)
-            _ = self.git("merge", "--ff-only", checkpoint, cwd=tree)
-            _ = self.git("push", "-u", "origin", branch, cwd=tree)
-        self.write(trees["dirty-work"], "src/alpha.txt", "uncommitted work\n")
-        retained = self.git("rev-parse", "HEAD")
-        _ = self.git("update-ref", "refs/remotes/origin/other-production", retained)
-        with mock.patch.dict(os.environ, self.env):
-            self.assertIsInstance(worktrees.cleanup(trees["dirty-work"]), worktrees.Kept)
-        self.assertEqual(self.git("rev-parse", "refs/remotes/origin/other-production"), retained)
+        for case in ("promote", "promotion fails", "removed during promotion"):
+            with self.subTest(case=case):
+                if case != "promote":
+                    shutil.rmtree(self.root)
+                    _ = shutil.copytree(self.fixture_snapshot, self.root)
+                    self.bind_fixture(self.root)
+                promotion_fails = case == "promotion fails"
+                checkout = Path(__file__).resolve().parents[2]
+                records = self.root / "worktree-records"
+                config = Path(self.env["CONF_DIR"]) / "staff.conf"
+                _ = copy_config_file_fixture(checkout / "config/staff.conf", config)
+                self.env["WORKTREES_STATE_DIR"] = str(records)
+                _ = self.git("remote", "set-head", "origin", "production")
+                _ = self.doc.write_text(self.doc.read_text() + f"\n- **Promote:** {self.promote}\n")
+                if promotion_fails:
+                    _ = self.git("switch", "-c", "promotion-blocked", cwd=self.promote)
+                checkpoint = self.checkpoint()
+                workspace = self.root / "workspace"
+                build = self.root / "build"
+                _ = write_config_fixture(self.root / "build_folders.conf",
+                                         f"roots.workspace={workspace}\nroots.build={build}\nroots.build.natedev={build}\n"
+                                         + "locks.probe_wait_seconds=0.05\nlocks.probe_retry_seconds=0.005\n")
+                trees = {f"{unit}-work": workspace / "origin" / unit / "work" for unit in ("landed", "dirty", "absent")}
+                for unit in ("landed", "dirty", "absent"):
+                    branch = f"{unit}-work"
+                    tree = trees[branch]
+                    with mock.patch.dict(os.environ, self.env):
+                        made = worktrees.create_checkout(
+                            tree, self.checkout, build_folders.NewWorktreeBranch(branch, "HEAD"),
+                            worktrees.output_record("origin", unit, "work"), owner=unit, merge_branch="production")
+                    self.assertEqual(made, tree)
+                    _ = self.git("merge", "--ff-only", checkpoint, cwd=tree)
+                    _ = self.git("push", "-u", "origin", branch, cwd=tree)
+                absent = trees.pop("absent-work")
+                if case == "removed during promotion":
+                    hook = Path(self.git("rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push",
+                                         cwd=self.promote))
+                    command = shlex.join(["git", "-C", str(self.checkout), "worktree", "remove", str(absent)])
+                    self.executable(hook, f"""#!/bin/sh
+while read -r local_ref local_tip remote_ref remote_tip; do
+    if [ "$remote_ref" = refs/heads/main ]; then
+        {command} || exit 1
+    fi
+done
+""")
+                else:
+                    _ = self.git("worktree", "remove", str(absent))
+                self.assertNotIn(checkpoint, self.git("rev-list", "main", cwd=self.origin).splitlines())
+                self.write(trees["dirty-work"], "src/alpha.txt", "uncommitted work\n")
+                retained = self.git("rev-parse", "HEAD")
+                _ = self.git("update-ref", "refs/remotes/origin/other-production", retained)
+                with mock.patch.dict(os.environ, self.env):
+                    self.assertIsInstance(worktrees.cleanup(trees["dirty-work"]), worktrees.Kept)
+                self.assertEqual(self.git("rev-parse", "refs/remotes/origin/other-production"), retained)
 
-        result = self.run_checkpoint(checkpoint).process
+                result = self.run_checkpoint(checkpoint).process
 
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("push: ok", result.stdout)
-        self.assertEqual(self.git("rev-parse", "refs/remotes/origin/other-production"), retained)
-        self.assertIn("worktrees: kept", result.stdout)
-        self.assertIn(f"{trees['landed-work']}: the checkout landed and requires manual review", result.stdout)
-        self.assertIn(str(trees["dirty-work"]), result.stdout)
-        self.assertEqual(self.git("rev-parse", "HEAD"),
-                         self.git("rev-parse", "refs/heads/production", cwd=self.origin))
-        tree_listing = self.git("worktree", "list", "--porcelain")
-        self.assertIn(f"worktree {trees['landed-work']}\n", tree_listing + "\n")
-        self.assertTrue(trees["landed-work"].is_dir())
-        self.assertTrue((build / "origin/landed/work").is_dir())
-        self.assertTrue((build / "origin/dirty/work").is_dir())
-        for folder in (self.checkout, self.origin):
-            branches = self.git("for-each-ref", "--format=%(refname)", "refs/heads", cwd=folder).splitlines()
-            self.assertIn("refs/heads/landed-work", branches)
-            self.assertIn("refs/heads/dirty-work", branches)
-        remaining = [cast(dict[str, object], json.loads(path.read_text()))
-                     for path in (records / "made").glob("*.json")]
-        self.assertEqual({(row["path"], row["branch"]) for row in remaining},
-                         {(str(tree), branch) for branch, tree in trees.items()})
-        self.assertEqual((trees["dirty-work"] / "src/alpha.txt").read_text(), "uncommitted work\n")
+                self.assertEqual(result.returncode, int(promotion_fails), result.stdout + result.stderr)
+                self.assertIn("push: ok", result.stdout)
+                self.assertEqual(self.git("rev-parse", "refs/remotes/origin/other-production"), retained)
+                self.assertIn("worktrees: kept", result.stdout)
+                review = f"{trees['landed-work']}: the checkout landed and requires manual review"
+                self.assertIn(review, result.stdout)
+                promotion = "promote: failed" if promotion_fails else "promote: ok"
+                self.assertLess(result.stdout.index("push: ok"), result.stdout.index(review))
+                self.assertLess(result.stdout.index(review), result.stdout.index(promotion))
+                if case == "removed during promotion":
+                    absent_review = f"{absent}: the checkout landed and requires manual review"
+                    self.assertIn(absent_review, result.stdout)
+                    self.assertLess(result.stdout.index(absent_review), result.stdout.index(promotion))
+                    self.assertFalse(absent.exists())
+                self.assertIn(str(trees["dirty-work"]), result.stdout)
+                ended = f"worktrees: ended — {absent}; branch absent-work"
+                self.assertEqual(ended in result.stdout, not promotion_fails)
+                if promotion_fails:
+                    self.assertIn("is on promotion-blocked, expected main", result.stdout)
+                else:
+                    self.assertLess(result.stdout.index(promotion), result.stdout.index(ended))
+                on_main = checkpoint in self.git("rev-list", "main", cwd=self.origin).splitlines()
+                self.assertEqual(on_main, not promotion_fails)
+                self.assertEqual(self.git("rev-parse", "HEAD"),
+                                 self.git("rev-parse", "refs/heads/production", cwd=self.origin))
+                tree_listing = self.git("worktree", "list", "--porcelain")
+                self.assertIn(f"worktree {trees['landed-work']}\n", tree_listing + "\n")
+                self.assertTrue(trees["landed-work"].is_dir())
+                self.assertTrue((build / "origin/landed/work").is_dir())
+                self.assertTrue((build / "origin/dirty/work").is_dir())
+                for folder in (self.checkout, self.origin):
+                    branches = self.git("for-each-ref", "--format=%(refname)", "refs/heads", cwd=folder).splitlines()
+                    self.assertIn("refs/heads/landed-work", branches)
+                    self.assertIn("refs/heads/dirty-work", branches)
+                    self.assertEqual("refs/heads/absent-work" in branches, promotion_fails)
+                if promotion_fails:
+                    trees["absent-work"] = absent
+                remaining = [cast(dict[str, object], json.loads(path.read_text()))
+                             for path in (records / "made").glob("*.json")]
+                self.assertEqual({(row["path"], row["branch"]) for row in remaining},
+                                 {(str(tree), branch) for branch, tree in trees.items()})
+                self.assertEqual((trees["dirty-work"] / "src/alpha.txt").read_text(), "uncommitted work\n")
 
     def test_merge_uses_the_staff_name_with_a_different_document_name(self) -> None:
         with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
@@ -1098,9 +1161,8 @@ raise SystemExit(1)
                     _ = self.git("worktree", "add", str(other), "alpha-phase")
                     live = self.checkout / "docs/plans/other-production-live.md"
                     self.write(self.checkout, str(live.relative_to(self.checkout)),
-                               f"- **Merge checkout:** `{other}`\n"
-                               + "- **Log:** `other.log`\n")
-                    _ = recorded_showrunner("other", live)
+                               f"- **Merge checkout:** `{other}`\n")
+                    _ = recorded_showrunner("other", live, log=Path("other.log"))
                     target = self.root / "integration"
                     _ = self.git("worktree", "add", str(target), "production")
                     source = self.doc
@@ -1210,7 +1272,7 @@ raise SystemExit(1)
                         self.assertEqual(self.git("rev-parse", "refs/heads/alpha-phase"), sha)
                     reasons = {"live-owner": "uses this unit branch", "recorded-unit": "alpha uses this unit branch",
                                "staff-owner": "beta has a present worktree on this branch",
-                               "linked-rebase": "is rebasing this branch",
+                               "linked-rebase": "a registered worktree holds this branch for a Git operation",
                                "linked-worktree": "uses this branch",
                                "merge-branch": "production merge branch",
                                "enrolled-merge-branch": "other uses this production merge branch",
@@ -1341,7 +1403,7 @@ raise SystemExit(1)
         self.assertFalse(any(".venv" in arg for arg in all_args))
         self.assertIn("test: ok", result.process.stdout)
 
-    def test_red_merge_gate_uses_the_unpushed_tip_and_checks_the_base_after_rollback(self) -> None:
+    def test_red_gate_uses_the_unpushed_tip_and_checks_the_base_after_rollback(self) -> None:
         self.production_doc(merge_tests_line="- **Merge tests:** `env HERDR_BIN=/nonexistent/herdr "
                             + "python3 scripts/production/gate.py --checkout . --tests-only`")
         self.env["BUILDLOG_UNIT"] = "fixture-merge-unit"
@@ -1467,6 +1529,50 @@ raise SystemExit(1)
     def test_blocked_retest_keeps_an_operator_commit(self) -> None:
         self.assert_moved_merge_tip_cancels_publication(move_during_retest=True,
                                                        retest_status=os.EX_TEMPFAIL)
+
+    def gate_words(self, checkpoint: str, *arguments: str,
+                   red: bool = False) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+        """Run the checkpoint with a gate.py merge test, and return the gate words of each submitted gate."""
+        self.production_doc(merge_tests_line="- **Merge tests:** `python3 scripts/production/gate.py "
+                            + "--checkout . --tests-only`")
+        gates: list[list[str]] = []
+
+        def run(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            gates.append(command[command.index("--") + 1:])
+            if red and "--module" not in command:
+                return subprocess.CompletedProcess(command, 1, "--- lib/test_fixture.py exit=1 ---\n", "")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with mock.patch.object(checkpoint_gate, "subprocess", mock.Mock(run=run)):
+            return self.run_checkpoint(checkpoint, *arguments).process, gates
+
+    def test_outside_daily_limit_words_reach_each_gate_command(self) -> None:
+        """The first gate, its rerun and the base check take nate's words (List 1095)."""
+        words = "nate: linus merge runs may break the cap"
+        result, gates = self.gate_words(self.checkpoint(), OUTSIDE_DAILY_LIMIT_FLAG, words, red=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        gate = ["python3", "scripts/production/gate.py", "--checkout", "{tree}", "--tests-only",
+                OUTSIDE_DAILY_LIMIT_FLAG, words]
+        self.assertEqual(gates, [gate, gate, [*gate, "--module", "lib/test_fixture.py"]])
+        for command in gates:
+            self.assertEqual(command_daily_limit(command), OutsideDailyLimit(words))
+
+    def test_a_run_without_outside_daily_limit_keeps_its_gate_words(self) -> None:
+        result, gates = self.gate_words(self.checkpoint())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(gates, [["python3", "scripts/production/gate.py", "--checkout", "{tree}", "--tests-only"]])
+        self.assertEqual(command_daily_limit(gates[0]), COUNTED_IN_DAILY_LIMIT)
+
+    def test_outside_daily_limit_refuses_merge_tests_without_gate_before_the_merge(self) -> None:
+        sha = self.checkpoint()
+        for line, detail in (("- **Merge tests:** `checkpoint-test`", "Merge tests entry `checkpoint-test` is not gate.py"),
+                             ("- **Merge tests:** —", "this production has none")):
+            with self.subTest(line=line):
+                self.production_doc(merge_tests_line=line)
+                result = self.run_checkpoint(sha, OUTSIDE_DAILY_LIMIT_FLAG, "nate: linus merge runs may break the cap")
+                self.assertEqual(result.process.returncode, 1)
+                self.assert_stopped_before_merge(result, "failed", detail)
+
     def test_merge_tests_that_are_not_commands_are_refused_by_name_before_the_merge(self) -> None:
         """cargo-liner wrote packages and a crate directory where the line wants commands."""
         (self.checkout / "crates/tui_pane").mkdir(parents=True)

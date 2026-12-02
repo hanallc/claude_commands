@@ -411,7 +411,7 @@ cmd_status_all() {
 
 cmd_health() {
   local name=$1 dir last=0 line previous='' latest=''
-  local result_pattern='\| exit ([0-9]+) \|' failure_label='last two sends exit'
+  local result_pattern='\| exit ([0-9]+) \|'
   typeset -A conf state
   valid_name "$name"
   if ! require_instance "$name" 2>/dev/null; then
@@ -437,7 +437,6 @@ cmd_health() {
   if [[ -n ${conf[RUN]:-} ]]; then
     # Older run logs omitted successes.
     result_pattern='^[^|]+ \| run result (exit [0-9]+|timeout)$'
-    failure_label='last two runs'
   fi
   if [[ -r $dir/fire.log ]]; then
     while IFS= read -r line; do
@@ -447,8 +446,13 @@ cmd_health() {
       fi
     done < "$dir/fire.log"
   fi
-  if [[ -n $previous && ${previous#exit } != 0 && ${latest#exit } != 0 ]]; then
-    print -r -- "failing: $failure_label $previous, $latest"
+  if [[ -n ${conf[RUN]:-} ]]; then
+    if [[ -n $latest && $latest != 'exit 0' ]]; then
+      print -r -- "failing: last run $latest"
+      return 1
+    fi
+  elif [[ -n $previous && $previous != 0 && $latest != 0 ]]; then
+    print -r -- "failing: last two sends exit $previous, $latest"
     return 1
   fi
   print -r -- ok
@@ -499,6 +503,19 @@ clear_check() {
   (( $? == 0 )) && return 0
   fired=$(fired_stamp)
   log_error "clear-check: ${output//$'\n'/ / }"
+}
+
+question_push_job() {
+  local job=$1 output fired
+  if [[ -n ${NOTIFIER_SEND:-} ]]; then
+    output=$("$NOTIFIER_SEND" "$job" 2>&1)
+  else
+    output=$("$PY" "$SEND" "$job" 2>&1)
+  fi
+  if (( $? != 0 )) && [[ -n $output ]]; then
+    fired=$(fired_stamp)
+    log_error "$job: ${output//$'\n'/ / }"
+  fi
 }
 
 ensure_production_backup() {
@@ -563,6 +580,17 @@ cmd_tick() {
     fi
     launch_job "send-repeat-notices-$$-$RANDOM" "${drain_command[@]}" || log_error "repeat drain launcher unavailable"
 
+  fi
+  local notify_state=${NOTIFY_STATE_DIR:-$HOME/.local/state/notify}
+  if [[ -z ${NOTIFIER_STATE_DIR:-} || -n ${NOTIFY_STATE_DIR:-} ]]; then
+    local question_pushes=$notify_state/question-pushes
+    local -a bindings=("$question_pushes"/*.json(N))
+    if (( ${#bindings} )) || [[ -s $notify_state/silence-kept.jsonl ]]; then
+      question_push_job question-push-drain
+    fi
+    if [[ -s $notify_state/silence-kept.jsonl && ! -e $notify_state/silence.json ]]; then
+      question_push_job question-push-release
+    fi
   fi
   [[ -n $EMERGENCIES && -s $EMERGENCIES ]] && clear_check
   return 0

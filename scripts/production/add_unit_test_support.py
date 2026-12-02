@@ -309,8 +309,6 @@ class AddUnitTestCase(ShutdownTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
-        # The fixture files live in a temporary folder; no test reads their durability on disk.
-        _ = self.enterContext(patch.object(os, "fsync", return_value=None))
         self.staff = StaffTestCase()
         self.addCleanup(self.staff.doCleanups)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -353,8 +351,6 @@ class AddUnitTestCase(ShutdownTestCase):
         self.prompt = self.root / "home/.local/state/showrunner/build-followups/prompt.txt"
         home = self.root / "home"
         (home / ".claude/config").mkdir(parents=True)
-        # The nightly-review unit starts in ~/rust; a launch refuses a missing folder.
-        (home / "rust").mkdir()
         config_root = self.root / "config"
         configuration = config_environment(config_root)
         _ = write_config_fixture(config_root / "build_folders.conf",
@@ -411,7 +407,7 @@ class AddUnitTestCase(ShutdownTestCase):
         messaging.bind(str(socket_path))
         self.env["FAKE_CLAUDE_SOCKET"] = str(socket_path)
         self.env["HERDR_PANE_RECORD_DIR"] = str(self.staff.source_root / "panes")
-        _ = self.staff.record_production("build-followups", self.doc)
+        _ = self.staff.record_production("build-followups", self.doc, log=self.log.relative_to(self.checkout))
         self.herdr_overrides = {}
         fake_path = self.bin / "fake-herdr"
         source = fixture_claude_name_lookup((SCRIPT.parents[1] / "herdr/fake_herdr.py").read_text())
@@ -619,7 +615,6 @@ def submit_command(argv):
     def production_doc(self, merge_branch: str = "build-followups") -> str:
         return ("# Production\n\n"
                 f"- **Merge branch:** `{merge_branch}` — unit checkpoints merge here\n"
-                "- **Log:** `docs/plans/build-followups-log.md` — git-excluded\n"
                 "- **User zone:** America/Los_Angeles — reports use PDT\n")
 
     def git(self, *args: str, cwd: Path | None = None) -> str:
@@ -729,6 +724,7 @@ def submit_command(argv):
         _ = parser.add_argument("--responsibility", action="append", default=[])
         _ = parser.add_argument("--probe", action="store_true")
         _ = parser.add_argument("--source-fallback", action="store_true")
+        _ = parser.add_argument("--code-mode", action="store_true")
         _ = parser.add_argument("--timeout", type=float, default=90)
         parsed = parser.parse_args(args)
         parsed.production = self.production_name
@@ -738,7 +734,7 @@ def submit_command(argv):
             launch = add_unit.UnitLaunch(production=requested.production, branch=requested.branch,
                 worktree=requested.worktree, plan=requested.plan, port=requested.port,
                 session=requested.session, timeout=requested.timeout, responsibilities=requested.responsibilities,
-                unit_type=requested.unit_type,
+                unit_type=requested.unit_type, code_mode=requested.code_mode,
                 identity=add_unit.UnitIdentity(requested.unit, requested.requested_name))
             self.configure_herdr(launch)
         except (Refusal, OSError, ValueError):

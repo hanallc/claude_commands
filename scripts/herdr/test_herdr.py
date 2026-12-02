@@ -43,6 +43,7 @@ from scripts.herdr.fake_herdr import CommandResponse
 from scripts.lib.agent_scope import agents_slice
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import installed_tools, operation_deadline, session_folder
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff, fake_unit_host
@@ -3750,7 +3751,8 @@ with open({str(published)!r}, 'w') as output:
                 cwd.mkdir(exist_ok=True)
                 name = "independent" if case == "unowned" else "boss"
                 arguments = [] if case == "unowned" else ["--resume", str(member.current_session)]
-                environment = {**os.environ, "CLAUDE_CONFIG_DIR": str(account),
+                inherited = {key: value for key, value in os.environ.items() if key != session_folder.FOLDER_ENV}
+                environment = {**inherited, "CLAUDE_CONFIG_DIR": str(account),
                                "PATH": f"{self.root}{os.pathsep}{os.defpath}", "TMPDIR": str(self.root)}
                 prepared = herdr.PreparedAgentEnvironment(cwd, environment)
 
@@ -9342,6 +9344,7 @@ class SavedLayoutTests(unittest.TestCase):
         configuration = self.root / "configuration"
         configuration.mkdir()
         _ = (configuration / "staff.conf").write_text("producer_workspace=producers\n")
+        write_session_retries_fixture(configuration)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
         for kind, name, workspace in cases:
             with self.subTest(kind=kind, name=name):

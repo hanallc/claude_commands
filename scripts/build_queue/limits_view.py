@@ -95,7 +95,7 @@ WORDS: Mapping[str | type[object], str | WaitWords] = {
     records.ReadingUnavailable: WaitWords("1 run waits because the queue cannot check whether it can start.",
         "{count} runs wait because the queue cannot check whether they can start."),
     records.MachineChoiceWait: WaitWords("1 run waits for a machine choice.", "{count} runs wait for a machine choice."),
-    records.NatedevHeld: WaitWords("1 run waits for the hold on natedev to end.",
+    records.HomeHeld: WaitWords("1 run waits for the hold on natedev to end.",
         "{count} runs wait for the hold on natedev to end."),
     records.MemoryPressure: WaitWords("1 run waits while other work on the machine needs memory.",
         "{count} runs wait while other work on the machine needs memory."),
@@ -904,7 +904,8 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                  waits: Sequence[VisibleWait], cloud_names: Mapping[wire.Owner, str],
                  names: Mapping[str, str], saved: Background, zone: tzinfo, *,
                  mac: MacReading | None = None,
-                 facts: machine_facts.SavedFacts | machine_facts.FactsUnread = machine_facts.FactsUnread.VALUE) -> BuildLimits:
+                 facts: machine_facts.SavedFacts | machine_facts.FactsUnread = machine_facts.FactsUnread.VALUE,
+                 cap_bytes: int | None = None) -> BuildLimits:
     explanation = reading.explanation
     occupancy = explanation.local_occupancy
     inputs = replace(explanation.decided_from,
@@ -1177,7 +1178,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
     mac_heading = place_mac_counts(mac, rows, names) if mac is not None else MacHeading()
     room = explanation.room
     memory_used = room.cap_use / records.GIB if isinstance(room, records.MemoryRoom) else None
-    memory_cap = room.cap / records.GIB if isinstance(room, records.MemoryRoom) and isinstance(room.cap, int) else None
+    memory_cap = cap_bytes / records.GIB if cap_bytes is not None else None
     limits = [Metric("memory", memory_used, memory_cap, "GiB", waits=metric_waits.get("memory", {}),
                      unreadable=isinstance(room, records.ReadingUnavailable))]
     disk = inputs.build_space

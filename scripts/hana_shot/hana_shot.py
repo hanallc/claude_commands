@@ -41,13 +41,20 @@ from types import FrameType
 from typing import IO, Literal, NamedTuple, NoReturn, NotRequired, TypedDict, cast, override
 from xml.parsers.expat import ExpatError
 
+from scripts.alerts import switch
 from scripts.lib import build_folders
-from scripts.lib import conf, process_group, process_start, scratch
+from scripts.lib import cancellation, conf, process_group, process_start, scratch
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.process_failure import failure_detail
 from scripts.notify import push_texts
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+# hana's strip tool; it removes the parts of a saved scene that a test copy must not load.
+STRIP_SCENE_TOOL = Path(".local/share/hana-tools/strip_scene.py")
+# Hana writes these when it replaces a saved scene instead of loading it.
+SCENE_LOST_MARKERS = ("Created Screen", "SavedReferencesDropped")
+# The startup warm-up creates each tool kind and logs its result under this target, so its lines are not scene loss.
+WARMUP_LOG_TARGET = "hana::run_log_only"
 # Wakes the remote display and holds it until the run closes this shell's stdin; -t ends it if that never comes.
 
 ORBIT_CAM = "hana_lagrange::orbit_cam::OrbitCam"
@@ -121,9 +128,9 @@ class CaptureTerminated(SystemExit):
         super().__init__(self.status)
 
 
-def terminate_capture(signum: int, _frame: FrameType | None) -> NoReturn:
+def terminate_capture(signum: int, _frame: FrameType | None) -> None:
     _ = signal.signal(signal.SIGTERM, lambda _signum, _frame: None)
-    raise CaptureTerminated(signum)
+    cancellation.stop(CaptureTerminated(signum))
 
 
 class BrpCallError(Failure):
@@ -851,6 +858,8 @@ class MacConsole(StrEnum):
 
 
 MAC_LOCK_TEXT = "hana_shot.mac_locked"
+# The Mac locked row on the Alerts page (scripts/alerts/registry.py).
+MAC_LOCK_ALERT = 5
 SSH_PROBE = ("ssh", "-T", "-o", "BatchMode=yes", "--")
 
 
@@ -984,9 +993,12 @@ class Session:
         self.retire_mac_lock_alert()
 
     def send_mac_lock_alert(self) -> None:
-        """Send the first confirmed lock alert for this run."""
+        """Send the first confirmed lock alert for this run. A switched-off alert counts as sent and leaves no key to retire."""
         from scripts.notify import review
 
+        if not switch.allowed(MAC_LOCK_ALERT):
+            self.mac_lock_alert_sent = True
+            return
         pid = os.getpid()
         identity = process_start.process_start(pid)
         if not isinstance(identity, process_start.Started):
@@ -2660,7 +2672,51 @@ def build_paths_label(paths: list[str], *,
     return label + (f", and {len(paths) - limit} more" if len(paths) > limit else "")
 
 
+@dataclass(frozen=True)
+class SavedScene:
+    """A saved Hana scene, the toolbox beside it, and the tool that strips the scene for a test copy."""
+
+    scene: Path
+    toolbox: Path
+    strip_tool: Path
+
+    @classmethod
+    def at(cls, scene: Path) -> SavedScene:
+        if sys.platform == "darwin":
+            raise Refused("--scene needs Linux: macOS ignores XDG_CONFIG_HOME, so Hana would not read the copy")
+        saved = cls(scene, scene.with_name("toolbox.hana.ron"), Path.home() / STRIP_SCENE_TOOL)
+        for path in (saved.scene, saved.toolbox, saved.strip_tool):
+            if not path.is_file():
+                raise Refused(f"--scene needs {path}")
+        return saved
+
+    def copy_into(self, config: Path) -> None:
+        """Write a stripped scene copy and the toolbox into the launch config; never write the saved files."""
+        folder = config / "Hana"
+        folder.mkdir()
+        stripped = subprocess.run(
+            [sys.executable, str(self.strip_tool), str(self.scene), str(folder / "scene.hana.ron")],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+        )
+        if stripped.returncode != 0:
+            raise Failure(f"{self.strip_tool} exited with {stripped.returncode}: {stripped.stderr.strip()}")
+        _ = shutil.copyfile(self.toolbox, folder / "toolbox.hana.ron")
+
+
+def check_saved_scene_kept(log: Path, port: int) -> None:
+    """Fail when Hana replaced the saved scene instead of loading it, and keep a copy of the log."""
+    lines = log.read_text(errors="replace").splitlines()
+    for number, line in enumerate(lines, start=1):
+        marker = next((marker for marker in SCENE_LOST_MARKERS if marker in line), None)
+        if marker is None or WARMUP_LOG_TARGET in line:
+            continue
+        kept = scratch.new(word=f"hana-shot-{port}-scene-lost") / log.name
+        _ = shutil.copyfile(log, kept)
+        raise Failure(f"Hana did not keep the saved scene: line {number} shows '{marker}': {line.strip()} (log kept at {kept})")
+
+
 def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "", owner: str = "", *,
+    scene: Path | None = None,
     hana_shot_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> tuple[LaunchState, subprocess.Popen[bytes]]:
     """Start a Hana build on a test port with scratch config and wait until the scene shows."""
@@ -2668,6 +2724,7 @@ def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "
         hana_shot_settings = conf.read("hana_shot")
     if not purpose.strip():
         raise Refused("a test Hana launch needs --purpose <feature under test>")
+    saved = SavedScene.at(scene.expanduser().resolve()) if scene is not None else None
     check_port(port, hana_shot_settings=hana_shot_settings)
     if port_answers(port, hana_shot_settings=hana_shot_settings):
         raise Refused(f"something already listens on port {port}; shut it down or pick another port")
@@ -2703,9 +2760,12 @@ def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "
         _ = cleanup.callback(shutil.rmtree, launch_folder, ignore_errors=True)
         config = launch_folder / "config"
         config.mkdir()
+        if saved is not None:
+            saved.copy_into(config)
         log = launch_folder / "hana.log"
         command = [
-            "env", f"XDG_CONFIG_HOME={config}", f"BRP_EXTRAS_PORT={port}",
+            "env", f"XDG_CONFIG_HOME={config}", *([f"HOME={launch_folder}"] if saved is not None else []),
+            f"BRP_EXTRAS_PORT={port}",
             f"HANA_TEST_PURPOSE={purpose.strip()}", f"HANA_TEST_OWNER={owner}",
             f"BEVY_ASSET_ROOT={root / 'crates' / 'hana'}", str(executable),
         ]
@@ -2738,6 +2798,8 @@ def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "
             from scripts.buildlog import record
             _ = record.launch(state_path, root)
             wait_ready(Brp(port, settings=hana_shot_settings), process, log)
+            if saved is not None:
+                check_saved_scene_kept(log, port)
             print(f"hana_shot: Hana pid {process.pid} ready on port {port} in {time.monotonic() - start:.1f} s (log {log})", file=sys.stderr)
             _ = cleanup.pop_all()
             return state, process
@@ -2940,6 +3002,7 @@ def shutdown(port: int, process: subprocess.Popen[bytes] | None = None, *,
 
 @contextmanager
 def instance(port: int, launch_first: bool, shutdown_after: bool, worktree: str | None, binary: str | None, purpose: str = "", owner: str = "", *,
+    scene: Path | None = None,
     hana_shot_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> Generator[Brp]:
     if isinstance(hana_shot_settings, UseConfiguredValue):
@@ -2949,7 +3012,7 @@ def instance(port: int, launch_first: bool, shutdown_after: bool, worktree: str 
         process: subprocess.Popen[bytes] | None = None
         owned_folder: Path | Literal["saved_launch"] = "saved_launch"
         if launch_first:
-            state, process = launch(port, worktree, binary, purpose, owner, hana_shot_settings=hana_shot_settings)
+            state, process = launch(port, worktree, binary, purpose, owner, scene=scene, hana_shot_settings=hana_shot_settings)
             if shutdown_after:
                 owned_folder = Path(state["scratch"])
                 _ = cleanup.callback(shutil.rmtree, owned_folder, ignore_errors=True)
@@ -2992,6 +3055,7 @@ class Arguments(argparse.Namespace):
     remote: str | None = None
     worktree: str | None = None
     binary: str | None = None
+    scene: Path | None = None
     purpose: str = ""
     owner: str = ""
     from_current: bool = False
@@ -3115,7 +3179,7 @@ def command_shot(args: Arguments, invocation: InProgressCaptureInvocation, *,
         shots = [replace(shot, hover=HoverTarget(args.hover)) for shot in shots]
     invocation.orientation = shots[0].orientation
     invocation.shot = shots[0]
-    with instance(args.port, args.launch, args.shutdown, args.worktree, args.binary, args.purpose, args.owner, hana_shot_settings=hana_shot_settings) as brp:
+    with instance(args.port, args.launch, args.shutdown, args.worktree, args.binary, args.purpose, args.owner, scene=args.scene, hana_shot_settings=hana_shot_settings) as brp:
         _ = run_shots(brp, shots, args.out, args.remote, report, invocation)
     return 0
 
@@ -3184,16 +3248,22 @@ def command_targets(args: Arguments, *,
         for tool in tool_rows(session):
             print(f"tool:{tool.kind}  {tool.definition}  id {tool.tool_id}  entity {tool.entity}")
         registered = session.registered_components
-        for path in sorted(item for item in registered if item.endswith("Shield") and "<" not in item):
-            if len(brp.query({"data": {}, "filter": {"with": [path]}})) == 1:
-                print(f"marker:{path}")
+        shields = sorted(item for item in registered if item.endswith("Shield") and "<" not in item)
+        with cancellation.deferred_stops():
+            for path in shields:
+                cancellation.check()
+                rows = cancellation.interruptible(partial(brp.query, {"data": {}, "filter": {"with": [path]}}))
+                if len(rows) == 1:
+                    print(f"marker:{path}")
         names = sorted({
             cast(str, row["components"].get(NAME))
             for row in brp.query({"data": {"components": [NAME]}})
         })
-        for name in names:
-            if "::" not in name:
-                print(f"name:{name}")
+        with cancellation.deferred_stops():
+            for name in names:
+                cancellation.check()
+                if "::" not in name:
+                    print(f"name:{name}")
     return 0
 
 
@@ -3410,7 +3480,7 @@ def views_check(args: Arguments, path: Path, invocation: InProgressCaptureInvoca
         else build_folders.tool_folder("hana-shot-check")
     ) as out:
         with (
-            instance(args.port, args.launch, args.shutdown, args.worktree, args.binary, args.purpose, args.owner, hana_shot_settings=hana_shot_settings) as brp,
+            instance(args.port, args.launch, args.shutdown, args.worktree, args.binary, args.purpose, args.owner, scene=args.scene, hana_shot_settings=hana_shot_settings) as brp,
             closing(Session(brp, args.remote)) as session,
         ):
             _ = session.start_capture()
@@ -3471,7 +3541,7 @@ def views_check(args: Arguments, path: Path, invocation: InProgressCaptureInvoca
 def command_launch(args: Arguments, *,
     hana_shot_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> int:
-    state, _ = launch(args.port, args.worktree, args.binary, args.purpose, args.owner, hana_shot_settings=hana_shot_settings)
+    state, _ = launch(args.port, args.worktree, args.binary, args.purpose, args.owner, scene=args.scene, hana_shot_settings=hana_shot_settings)
     print(json.dumps(state))
     return 0
 
@@ -3516,6 +3586,7 @@ def add_run_flags(parser: argparse.ArgumentParser, port_required: bool = True) -
     _ = parser.add_argument("--remote", help="ssh host of a Hana whose --port is tunnelled here, such as natemccoy@mac")
     _ = parser.add_argument("--worktree")
     _ = parser.add_argument("--binary")
+    _ = parser.add_argument("--scene", type=Path, help="saved scene.hana.ron; Hana starts on a stripped copy and the toolbox beside it")
     _ = parser.add_argument("--purpose", default="", help="feature under test; required when launching Hana")
     _ = parser.add_argument("--owner", default="", help="unit director; defaults to the caller's unit name in staff")
 
@@ -3582,6 +3653,7 @@ def arguments(argv: list[str], *,
     _ = launch_parser.add_argument("--port", type=int, required=True)
     _ = launch_parser.add_argument("--worktree")
     _ = launch_parser.add_argument("--binary")
+    _ = launch_parser.add_argument("--scene", type=Path, help="saved scene.hana.ron; Hana starts on a stripped copy and the toolbox beside it")
     _ = launch_parser.add_argument("--purpose", default="", help="feature under test (required)")
     _ = launch_parser.add_argument("--owner", default="", help="unit director; defaults to the caller's unit name in staff")
 

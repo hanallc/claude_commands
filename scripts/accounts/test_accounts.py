@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from scripts.direct import pass_record as pass_recorder
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lint.memory_test_support import copy_config_file_fixture, config_environment, write_config_fixture
 
@@ -117,11 +118,21 @@ def accounts_reader_calls(source: str) -> dict[str, set[str]]:
                 and isinstance(node.annotation.value, ast.Name)
                 and node.annotation.value.id == "conf" and node.annotation.attr == "ConfigRead"):
             configured_names.add(node.arg)
+    # A module constant such as UNLOCK_DAYS_KEY = "github_unlock_days" names its key.
+    constants = {target.id: statement.value.value for statement in tree.body
+                 if isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Constant)
+                 and isinstance(statement.value.value, str)
+                 for target in statement.targets if isinstance(target, ast.Name)}
     readers: dict[str, set[str]] = {}
     for node in ast.walk(tree):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                and node.args and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args):
+            continue
+        first = node.args[0]
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            key = first.value
+        elif isinstance(first, ast.Name) and first.id in constants:
+            key = constants[first.id]
+        else:
             continue
         receiver = node.func.value
         configured = isinstance(receiver, ast.Name) and receiver.id in configured_names
@@ -136,7 +147,7 @@ def accounts_reader_calls(source: str) -> dict[str, set[str]]:
             kind = node.func.attr
             if kind == "value" and len(node.args) == 2 and isinstance(node.args[1], ast.Name) and node.args[1].id == "str":
                 kind = "text"
-            readers.setdefault(node.args[0].value, set()).add(kind)
+            readers.setdefault(key, set()).add(kind)
     return readers
 
 
@@ -149,6 +160,14 @@ class AccountsConfigurationTests(unittest.TestCase):
     def setUp(self) -> None:
         clear_notes_directory_cache()
         self.addCleanup(clear_notes_directory_cache)
+
+    def test_shipped_trust_row_expands_to_the_same_folders_as_the_old_list(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        row = conf.settings((root / "config/accounts.conf").read_text(encoding="utf-8"))["trust.folders"]
+        temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = write_config_fixture(temporary / "accounts.conf", f"trust.folders={row.value}\n")
+        with patch.dict(os.environ, {"CONF_DIR": str(temporary), "HOME": str(temporary)}):
+            self.assertEqual(accounts.trust_configuration().folders, (str(temporary / "worktrees"),))
 
     def test_each_accounts_key_has_a_typed_reader_and_parses(self) -> None:
         root = Path(__file__).resolve().parents[2]
@@ -355,7 +374,7 @@ class AccountsTests(unittest.TestCase):
         _ = counts_cache.write_text(json.dumps({"machine": remote.other_machine(),
             "at": datetime.now(timezone.utc).isoformat(), "accounts": {}}))
         _ = (self.root / "staff.json").write_text('{"schema": 2, "rows": []}\n')
-        self.trust_config = accounts.trust_settings_file()
+        self.trust_config = Path(os.environ["CONF_DIR"]) / "accounts.conf"
         _ = self.enterContext(patch.object(quota_alert, "STATE", self.root / "quota_alert.json"))
         _ = self.enterContext(patch.object(run_out, "READINGS_LOG", self.root / "pace.jsonl"))
         self.live = {}
@@ -3686,34 +3705,30 @@ with path.with_name(path.name + ".lock").open("a") as lock:
 
     def test_trust_and_seed_read_one_validated_configuration_before_home_locks(self) -> None:
         self.write_main_config()
-        read = Path.read_text
+        write_account_settings(self.trust_config)
+        no_folders = self.trust_config.read_bytes()
         flock = fcntl.flock
         for arguments in (("trust",), ("setup", "claude2")):
             with self.subTest(arguments=arguments):
                 write_account_settings(self.trust_config, folders=("~/worktrees",))
-                reads: list[Path] = []
-
-                def read_settings(
-                    path: Path, encoding: str | None = None, errors: str | None = None,
-                    newline: str | None = None,
-                ) -> str:
-                    if path == self.trust_config:
-                        reads.append(path)
-                    return read(path, encoding=encoding, errors=errors, newline=newline)
 
                 def change_settings_after_validation(descriptor: int, operation: int) -> None:
-                    self.assertEqual(reads, [self.trust_config])
-                    _ = self.trust_config.write_text("[trust]\nfolders = []\n")
+                    read_settings.assert_called_once_with()
+                    _ = self.trust_config.write_bytes(no_folders)
                     flock(descriptor, operation)
 
-                with (patch.object(Path, "read_text", new=read_settings),
+                with (patch.object(accounts, "trust_configuration", wraps=accounts.trust_configuration) as read_settings,
                       patch.object(fcntl, "flock", side_effect=change_settings_after_validation)):
                     code, _output, error = self.run_cli(*arguments)
                 self.assertEqual(code, 0, error)
-                self.assertEqual(reads, [self.trust_config])
+                read_settings.assert_called_once_with()
                 seeded = self.home / ".claude2/.claude.json" if arguments[0] == "setup" else self.home / ".claude.json"
                 projects = cast(dict[str, object], accounts.read_json_object(seeded)["projects"])
                 self.assertEqual(projects[str(self.home / "worktrees")], {"hasTrustDialogAccepted": True})
+
+    def test_an_empty_trust_value_selects_no_folders(self) -> None:
+        write_account_settings(self.trust_config)
+        self.assertEqual(accounts.trust_configuration().folders, ())
 
 
     def test_trust_holds_one_publication_lock_through_preparation_and_sync(self) -> None:
@@ -7588,12 +7603,12 @@ with path.with_name(path.name + ".lock").open("a") as lock:
             self.assertEqual(accounts.renew_login("claude2"),
                              accounts.LoginRenewalFailed("usage still shows no login token"))
 
-    def test_login_renewal_reports_the_probes_weekly_credit_refusal(self) -> None:
+    def test_a_probe_refused_by_the_weekly_credit_check_is_not_a_failed_renewal(self) -> None:
         _ = self.seed_claude_credit_check()
         code, _, reason = self.run_cli("exec", "--probe", "claude3", "-p", "hello")
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
                 [], code, b"private output", b"private detail\n" + reason.encode())) as probe:
-            self.assertEqual(accounts.renew_login("claude3"), accounts.LoginRenewalFailed(reason.rstrip("\n")))
+            self.assertEqual(accounts.renew_login("claude3"), accounts.LoginProbeRefused(reason.rstrip("\n")))
         probe.assert_called_once()
         self.live_reads.assert_not_called()
 
@@ -7610,7 +7625,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                 _ = path.write_text(json.dumps({"claude2": {"at": at.isoformat(), "outcome": "failed",
                     "detail": "probe exited with status 7"}} if failed else {}))
                 cause = "no login token" + ("; a probe session at 08:11 failed" if failed else "")
-                step = "log in on it by hand" if failed else "start a session on it"
+                step = "run claude2 in a terminal, then /login as claude2" if failed else "start a session on it"
                 expected = f"claude2: usage unavailable; {cause}; {step}"
                 for flags in ((), ("--json",)):
                     with self.subTest(platform=platform, failed=failed, flags=flags), patch.object(sys, "platform", platform):
@@ -7649,13 +7664,65 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         path = accounts.login_renewals_file()
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({"claude2": {"at": at.isoformat(), "outcome": "failed", "detail": "probe exited with status 7"}}))
-        note = "claude2: usage unavailable; login token expired; a probe session at 08:11 failed; log in on it by hand"
+        note = ("claude2: usage unavailable; login token expired; a probe session at 08:11 failed; "
+                "run claude2 in a terminal, then /login as claude2")
         code, output, error = self.run_cli("status", "--stored")
         self.assertEqual((code, error), (0, ""))
         self.assertIn("* " + note, output)
+        reading = accounts.read_status(source=accounts.StoredUsageOnly())
+        self.assertIn("* " + note, reading.hand_steps)
         code, output, error = self.run_cli("status", "--stored", "--json")
         self.assertEqual((code, error), (0, ""))
         self.assertIn(note, cast(list[str], cast(dict[str, object], json.loads(output))["problems"]))
+        self.live_reads.assert_not_called()
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_an_expired_token_whose_probe_the_credit_check_refused_shows_no_problem_or_step(self) -> None:
+        self.login_directory("claude2", "idle@example.invalid")
+        at = datetime(2026, 10, 22, 15, 11, tzinfo=timezone.utc)
+        usage_store.save([agent_accounts.Report("Claude", email="idle@example.invalid",
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], at)
+        path = accounts.login_renewals_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        detail = ("accounts: claude2 has credit use off and no weekly usage left. "
+                  "Weekly usage resets at 2026-10-24 12:54 -0400.")
+        attempt = accounts.LoginRenewalAttempt(at, accounts.LoginProbeRefused(detail))
+        _ = path.write_text(json.dumps({"claude2": accounts.login_renewal_record(attempt)}))
+        self.assertEqual(accounts.login_renewal_attempts(), {"claude2": attempt})
+        code, output, error = self.run_cli("status", "--stored")
+        self.assertEqual((code, error), (0, ""))
+        self.assertNotIn("claude2: usage unavailable", output)
+        self.assertNotIn("/login", output)
+        self.assertNotIn("start a session", output)
+        reading = accounts.read_status(source=accounts.StoredUsageOnly())
+        self.assertFalse(any("claude2" in step for step in reading.hand_steps))
+        code, output, error = self.run_cli("status", "--stored", "--json")
+        self.assertEqual((code, error), (0, ""))
+        problems = cast(list[str], cast(dict[str, object], json.loads(output))["problems"])
+        self.assertFalse(any(problem.startswith("claude2:") for problem in problems), problems)
+        self.live_reads.assert_not_called()
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_a_reading_that_a_refused_probe_cannot_renew_counts_as_current(self) -> None:
+        self.login_directory("claude2", "idle@example.invalid")
+        read = datetime.now(timezone.utc) - timedelta(days=2)
+        usage_store.save([self.reading("idle@example.invalid", None,
+                                       agent_accounts.Quota("Weekly", 100, read + timedelta(days=3)))], read)
+        usage_store.save([agent_accounts.Report("Claude", email="idle@example.invalid",
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], read + timedelta(days=1))
+        path = accounts.login_renewals_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for result, current in ((accounts.LoginProbeRefused("refused"), True),
+                                (accounts.LoginRenewalFailed("probe exited with status 7"), False)):
+            attempt = accounts.LoginRenewalAttempt(read + timedelta(days=1), result)
+            _ = path.write_text(json.dumps({"claude2": accounts.login_renewal_record(attempt)}))
+            with self.subTest(result=type(result).__name__):
+                code, output, error = self.run_cli("status", "--stored", "--json")
+                self.assertEqual((code, error), (0, ""))
+                document = cast(accounts.StatusDocument, json.loads(output))
+                row, = (row for row in document["accounts"] if row["label"] == "claude2")
+                self.assertIs(row["read_ok"], current)
+                self.assertEqual(row["weekly_left_percent"], 0)
         self.live_reads.assert_not_called()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
@@ -8863,12 +8930,12 @@ _ = sys.stdin.read()
             _ = agent_accounts.workers_home()
         self.assertEqual(str(refused.exception), message)
 
-    def test_trust_skips_a_relative_folder_and_continues_with_the_other_folders(self) -> None:
+    def test_trust_skips_relative_and_empty_parts_and_keeps_the_other_folders(self) -> None:
         paths = self.write_trust_fixture()
-        write_account_settings(self.trust_config, folders=("relative", "~/worktrees"))
+        write_account_settings(self.trust_config, folders=("relative", "", "~/worktrees"))
         code, _output, error = self.run_cli("trust")
         self.assertEqual(code, 0, error)
-        self.assertIn("anomaly", error)
+        self.assertEqual(error.splitlines(), ["accounts: anomaly: trust folder is not an absolute path"] * 2)
         for path in paths:
             saved = cast(dict[str, object], json.loads(path.read_text()))
             projects = cast(dict[str, dict[str, object]], saved["projects"])
@@ -8957,6 +9024,7 @@ class PaneWorkerMoveTests(unittest.TestCase):
         self.world.add(self.owner, "w1:p0")
         config = self.root / "conf"
         config.mkdir()
+        write_session_retries_fixture(config)
         _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/accounts.conf",
                                      config / "accounts.conf")
         for name in ("detached_runs.conf", "postmaster.conf"):

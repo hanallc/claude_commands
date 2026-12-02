@@ -22,13 +22,14 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from threading import Event, Thread, Timer
+from threading import Event, Lock, Thread, Timer
 import time
 from types import CodeType
-from typing import ClassVar, cast, override
+from typing import ClassVar, Literal, cast, final, override
 import unittest
 from unittest.mock import Mock, call, patch
 
+from scripts.aws_target import cloud_gate
 from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, admission_wire, execution_identity, first_step, mac_run, placement, progress_profile, queue_place
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
@@ -40,14 +41,20 @@ from scripts.copies import copies
 from scripts.lib import atomic_file, build_folders, conf, process_group, process_start, scratch
 from scripts.lib import build_copies_test_support
 from scripts.lib.build_copies import CopyQueuePosition
+from scripts.lib.build_copies_test_support import (FixedRegistrationKillPoint, fixed_registration_snapshot,
+                                                   kill_fixed_registration, private_copy_config)
+from scripts.lib.process_supervisor import run as managed_run
+from scripts.build_queue.queue_fixture import write_process
+from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.python_startup.sitecustomize import DATACLASS_CODE_ROOT_ENV, startup_pythonpath
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture, write_private_build_roots
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
-from scripts.production import affected_modules, checkpoint_gate, gate, land_runs
+from scripts.lib.gate_state_paths import DEFAULT_GATE_STATE_DIR
+from scripts.production import affected_modules, checkpoint_gate, gate
 from scripts.production.gate_modules import GateRefused
-from scripts.production.gate_routes import ALL_MODULES, AllModules, GateJobKind, GateResultUnknown, GateRun, GuestGateBlocked, ModuleCoverage, SuiteMode, TreeSelection
+from scripts.production.gate_routes import ALL_MODULES, AllModules, GateJobKind, GateResultUnknown, GateRun, GuestGateBlocked, ModuleCoverage, NoGateRecord, RecordSelection, SuiteMode, TreeSelection
 from scripts.production.test_checkpoint_gate import GatePlacementFixture
 from scripts.test_times.gate_record import NoGateTimeLimit, WallClockSpan
 
@@ -120,6 +127,11 @@ if scenario == 'offline' or scenario == 'main-probe-failure' and probe and not i
     print('fixture SSH refused the connection', file=sys.stderr)
     sys.exit(255)
 environment = dict(os.environ, HOME=str(home))
+for name in ('GIT_CONFIG_SYSTEM', 'GIT_CONFIG_GLOBAL', 'GIT_TEMPLATE_DIR', 'GIT_WORK_TREE'):
+    if value := os.environ.get('FIXTURE_GUEST_' + name):
+        environment[name] = value
+        if name == 'GIT_CONFIG_SYSTEM':
+            environment.pop('GIT_CONFIG_NOSYSTEM', None)
 if 'FIXTURE_GUEST_PATH' in os.environ:
     environment['PATH'] = os.environ['FIXTURE_GUEST_PATH']
 if 'FIXTURE_GUEST_MACHINE' in os.environ:
@@ -422,6 +434,7 @@ signal.pause()
 
 
 GATE_FIXTURE = '''from dataclasses import dataclass, replace
+import json
 import fcntl
 import os
 from pathlib import Path
@@ -457,11 +470,18 @@ class MacLinuxGuestGateParent:
     account_home: Path
 
 
+def install_type_checker(requirement):
+    return 'fixture uv installs nothing'
+
+
 def run_suites(repo, *, type_dirs, full, mode, machine, selected, module_time_limit_s, time_limit, suite_location):
     assert os.environ['FIXTURE_SANDBOX'] == 'bwrap'
     guest = Path(os.environ['FIXTURE_GUEST_HOME'])
-    build_root = Path(os.environ.get('FIXTURE_GUEST_BUILD_ROOT', guest / 'build'))
-    assert repo == build_root / 'claude' / os.environ['FIXTURE_EXPECTED_UNIT'] / '1', repo
+    build_root = Path(os.environ.get('FIXTURE_GUEST_BUILD_ROOT', guest / os.environ.get('FIXTURE_BUILD_ROOT', 'build')))
+    assert repo == build_root / 'claude/mac-linux', repo
+    lease = json.loads(repo.with_suffix('.lease.json').read_text())
+    assert lease['unit'] == os.environ['FIXTURE_EXPECTED_UNIT']
+    assert lease['machine'] == 'mac-linux'
     assert Path.home().is_relative_to(repo / 'target')
     assert suite_location.account_home == guest
     parent = suite_location.path.resolve()
@@ -486,6 +506,8 @@ def run_suites(repo, *, type_dirs, full, mode, machine, selected, module_time_li
     assert isinstance(machine, WholeMachine)
     assert (Path.home() / '.claude/config').resolve() == repo / 'config'
     assert os.environ['CARGO_TARGET_DIR'] == str(repo / 'target')
+    assert checked_git(repo, 'check-ignore', 'target', '.lint-sweep-used').splitlines() == [
+        'target', '.lint-sweep-used']
     assert Path(os.environ['RUSTUP_HOME']).is_relative_to(repo / 'target')
     with repo.with_suffix('.lock').open('r') as lock:
         descriptor, run_descriptor = copies.COMMAND_LOCKS.get()
@@ -495,7 +517,7 @@ def run_suites(repo, *, type_dirs, full, mode, machine, selected, module_time_li
         except BlockingIOError:
             pass
         else:
-            raise AssertionError('The numbered copy is not locked.')
+            raise AssertionError('The guest build folder is not locked.')
     with (guest / '.claude/.git/mac-linux-run.lock').open() as lock:
         assert os.path.samestat(os.fstat(run_descriptor), os.fstat(lock.fileno()))
         if 'FIXTURE_REAL_BWRAP' not in os.environ:
@@ -607,7 +629,8 @@ from scripts.aws_target import gate_box, ledger
 
 os.chdir(sys.argv[1])
 socket.gethostname = lambda: 'nixos'
-if os.environ['FIXTURE_GUEST_RESULT'] in ('disconnect-before-copy', 'interrupted-before-copy'):
+if ('--check-placement' not in sys.argv
+        and os.environ['FIXTURE_GUEST_RESULT'] in ('disconnect-before-copy', 'interrupted-before-copy')):
     print('fixture pause before take_copy', file=sys.stderr, flush=True)
     signal.pause()
 sys.argv = sys.argv[2:]
@@ -777,6 +800,92 @@ class GuestCheckoutTests(unittest.TestCase):
 
 
 class GuestEntryTests(unittest.TestCase):
+    def test_guest_memory_samples_only_the_gate_tree(self) -> None:
+        proc = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for pid, parent, rss in ((10, 1, 20), (11, 10, 30), (12, 11, 40), (13, 1, 100)):
+            write_process(proc, pid, parent=parent)
+            _ = (proc / str(pid) / 'statm').write_text(f'1000 {rss} 0\n')
+        read_memory = mac_linux.guest_resident_bytes
+        def fixture_memory(_pid: int) -> int | None:
+            return read_memory(10, proc)
+
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+        with (patch.object(mac_linux, 'guest_resident_bytes', fixture_memory),
+              mac_linux.report_guest_memory('fixture-attempt', write_fd, Lock())):
+            self.assertTrue(select.select([read_fd], [], [], 3)[0])
+            line = os.read(read_fd, select.PIPE_BUF).rstrip(b'\n')
+        prefix = mac_linux.GUEST_MEMORY.encode()
+        self.assertTrue(line.startswith(prefix))
+        sample = admission_records.parse_guest_memory_report(line.removeprefix(prefix))
+        self.assertEqual(sample['attempt'], 'fixture-attempt')
+        self.assertEqual(sample['resident_bytes'], 90 * os.sysconf('SC_PAGE_SIZE'))
+        record = cast(dict[str, object], json.loads(line.removeprefix(prefix)))
+        self.assertNotIn('read_at', record)
+        self.assertIsNone(read_memory(99, proc))
+
+    def test_guest_memory_drops_a_sample_when_the_reply_pipe_is_full(self) -> None:
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+        pending = b'x' * fcntl.fcntl(write_fd, fcntl.F_GETPIPE_SZ)
+        self.assertEqual(os.write(write_fd, pending), len(pending))
+        dropped = Event()
+        write = os.write
+        observed: list[bool] = []
+
+        def watch_write(descriptor: int, data: bytes) -> int:
+            blocking = os.get_blocking(descriptor)
+            observed.append(blocking)
+            if blocking:
+                dropped.set()
+                raise AssertionError('The sample uses a blocking writer.')
+            try:
+                return write(descriptor, data)
+            except BlockingIOError:
+                dropped.set()
+                raise
+
+        reply_lock = Lock()
+        with (patch.object(mac_linux, 'guest_resident_bytes', return_value=1),
+              patch.object(os, 'write', side_effect=watch_write),
+              mac_linux.report_guest_memory('fixture-attempt', write_fd, reply_lock)):
+            self.assertTrue(dropped.wait(3))
+            self.assertTrue(os.get_blocking(write_fd))
+        self.assertEqual(observed, [False])
+        self.assertEqual(os.read(read_fd, len(pending)), pending)
+
+    def test_gate_continues_when_guest_memory_thread_cannot_start(self) -> None:
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+        with (patch.object(Thread, 'start', side_effect=RuntimeError('fixture cannot start')) as start,
+              mac_linux.report_guest_memory('fixture-attempt', write_fd, Lock())):
+            _ = os.write(write_fd, b'verdict\n')
+        start.assert_called_once()
+        self.assertEqual(os.read(read_fd, 100), b'verdict\n')
+
+    def test_sandboxed_gate_forwards_the_reply_pipe_and_keeps_the_exit_status(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        parent = root / 'gate'
+
+        def fixture_command(_jobs: int, _runner: Path, _request: Path, fd: int) -> list[str]:
+            code = (f'import os, stat; assert stat.S_ISFIFO(os.fstat({fd}).st_mode); '
+                    f'os.write({fd}, b"sample\\nverdict\\n"); raise SystemExit(7)')
+            return [sys.executable, '-c', code]
+
+        def no_sandbox(_tmp: Path, command: Sequence[str], *, gate_parent: Path) -> Sequence[str]:
+            self.assertEqual(gate_parent, parent)
+            return command
+
+        with (patch.object(mac_linux, 'gate_entry_command', fixture_command),
+              patch.object(mac_linux, 'session_command', no_sandbox),
+              patch.object(sys, 'stdout', io.TextIOWrapper(io.BytesIO(), encoding='utf-8')) as forwarded):
+            self.assertEqual(mac_linux.run_sandboxed_gate(
+                root, 1, root / 'request.json', root, dict(os.environ), gate_parent=parent), 7)
+            self.assertEqual(forwarded.buffer.getvalue(), b'sample\nverdict\n')
+
     def test_gate_entry_gives_the_runner_the_request_and_the_run_copy_word(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         runner = root / mac_linux.RUNNER_PATH
@@ -810,7 +919,7 @@ class GuestFactCacheTests(unittest.TestCase):
         self.home = self.root / 'home'
         self.home.mkdir()
         main = self.root / 'main'
-        state = Path(land_runs.DEFAULT_STATE_DIR)
+        state = Path(DEFAULT_GATE_STATE_DIR)
         self.kept = main / state.name / affected_modules.FACT_CACHE_NAME
         self.run_cache = self.home.joinpath(*state.parts[1:], affected_modules.FACT_CACHE_NAME)
         _ = self.enterContext(patch.object(build_folders, 'leased_build_folder', return_value=nullcontext(main)))
@@ -1212,6 +1321,12 @@ FIXTURE_CLAIM = claim_state.ClaimIdentity(mac_test.MAC_LINUX_CLAIM_ID_PREFIX + '
 class MacLinuxRouteTests(unittest.TestCase):
     bootstrap_cache: ClassVar[Path]
     dataclass_cache: ClassVar[Path]
+    repository_template: ClassVar[Path]
+    git_environment: ClassVar[dict[str, str]] = {
+        'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
+        'GIT_AUTHOR_NAME': 'Fixture', 'GIT_AUTHOR_EMAIL': 'fixture@example.test',
+        'GIT_COMMITTER_NAME': 'Fixture', 'GIT_COMMITTER_EMAIL': 'fixture@example.test',
+    }
     root: Path = Path()
     gate_root: Path = Path()
     guest_home: Path = Path()
@@ -1243,6 +1358,52 @@ class MacLinuxRouteTests(unittest.TestCase):
              + 'from scripts.production import gate_modules, gate_routes\n'
              + 'from scripts.test_times import gate_record\n',
              str(CHECKOUT)], check=True, timeout=20)
+        cls.repository_template = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix='mac-linux-repo-')))
+        cls.prepare_repository_template()
+
+    @classmethod
+    def prepare_repository_template(cls) -> None:
+        repo = cls.repository_template
+        with patch.dict(os.environ, cls.git_environment):
+            _ = cls.git_at(repo, 'init', '-q', '--initial-branch=main')
+            _ = (repo / 'history.txt').write_text('old source\n', encoding='utf-8')
+            _ = cls.git_at(repo, 'add', '.')
+            _ = cls.git_at(repo, 'commit', '-qm', 'base')
+            _ = cls.git_at(repo, 'remote', 'add', 'origin', 'https://example.test/claude_commands.git')
+            for folder in ('config', 'scripts/lib', 'scripts/production', 'scripts/fixture', 'scripts/build_targets'):
+                (repo / folder).mkdir(parents=True)
+            _ = (repo / 'scripts/production/gate.py').write_text(GATE_FIXTURE, encoding='utf-8')
+            # The route reads the SuiteMode values of the candidate commit.
+            _ = shutil.copyfile(CHECKOUT / 'scripts/production/gate_routes.py',
+                                repo / 'scripts/production/gate_routes.py')
+            for module in ('test_first.py', 'test_second.py'):
+                (repo / 'scripts/fixture' / module).touch()
+            package_root = shlex.quote(str(CHECKOUT))
+            cache_option = shlex.quote(f'pycache_prefix={cls.bootstrap_cache}')
+            python = shlex.quote(sys.executable)
+            shim = """#!/usr/bin/env bash
+candidate="$PWD"
+options=()
+if [[ "$1" == "-X" ]]; then
+    options=("$1" "$2")
+    shift 2
+fi
+"""
+            # Run module commands directly. Only the guest entry points need the fixture bootstrap.
+            shim += ('if [[ "$FIXTURE_GUEST_RESULT" == candidate-rerun-limit ]]; then\n'
+                     + '    case "$1" in\n'
+                     + f'        -c|*/scripts/test_times/module_run.py) exec {python} -B "$@" ;;\n'
+                     + '    esac\n'
+                     + 'fi\n')
+            cls.executable(repo / 'scripts/lib/py', shim
+                            # Use the startup hook and a private dataclass code cache for the fixture guest.
+                            + f'cd {package_root}\nexport PYTHONPATH={shlex.quote(startup_pythonpath(""))}:{package_root}\n'
+                            + 'unset CLAUDE_DISABLE_DATACLASS_CODE_CACHE\n'
+                            + f'export {DATACLASS_CODE_ROOT_ENV}={shlex.quote(str(cls.dataclass_cache))}\n'
+                            + f'exec {python} -B "${{options[@]}}" -X {cache_option}'
+                            + f' -c {shlex.quote(GUEST_BOOTSTRAP)} "$candidate" "$@"\n')
+            _ = shutil.copyfile(Path(mac_linux.__file__), repo / mac_linux.RUNNER_PATH)
+            # Each test writes its guest build roots, then commits the main checkout.
 
     def test_route_build_roots_stay_inside_the_fixture(self) -> None:
         config = self.root / 'config/build_folders.conf'
@@ -1271,14 +1432,14 @@ class MacLinuxRouteTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir='/tmp')))
         self.guest_home = self.root / 'guest'
         self.guest_home.mkdir()
         (self.root / 'target-state').mkdir()
         self.trace = self.root / 'ssh.log'
         self.trace.touch()
         self.repo = self.root / 'repository'
-        self.repo.mkdir()
+        _ = shutil.copytree(self.repository_template, self.repo)
         account = pwd.getpwuid(os.getuid()).pw_name
         binaries = self.root / 'bin'
         binaries.mkdir()
@@ -1286,9 +1447,9 @@ class MacLinuxRouteTests(unittest.TestCase):
         _ = guest_hop.write_text(SSH_FIXTURE, encoding='utf-8')
         self.executable(binaries / 'ssh', SSH_MAC_HOP.replace('__PYTHON__', shlex.quote(sys.executable))
                         .replace('__GUEST_HOP__', shlex.quote(str(guest_hop))))
-        self.executable(binaries / 'bwrap', f'#!{sys.executable} -B\n' + BWRAP_FIXTURE)
+        write_stdlib_tool(binaries / 'bwrap', BWRAP_FIXTURE)
         (binaries / 'chromium').symlink_to(sys.executable)
-        self.executable(binaries / 'basedpyright', f'#!{sys.executable} -B\n' + TYPE_CHECK_FIXTURE)
+        write_stdlib_tool(binaries / 'basedpyright', TYPE_CHECK_FIXTURE)
         (binaries / 'uv').symlink_to(sys.executable)
         # The real dbus-run-session starts a bus daemon for each gate; test_valid_guest_reply_uses_completed_run_once
         # keeps the real one.
@@ -1333,10 +1494,10 @@ class MacLinuxRouteTests(unittest.TestCase):
             'BUILDLOG_UNIT': 'caller', 'FIXTURE_EXPECTED_UNIT': 'caller',
             'GH_TOKEN': 'fixture-token', 'SSH_AUTH_SOCK': str(self.root / 'agent.sock'),
             'XDG_CONFIG_HOME': str(self.root / 'outside-config'),
-            'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
-            'GIT_AUTHOR_NAME': 'Fixture', 'GIT_AUTHOR_EMAIL': 'fixture@example.test',
-            'GIT_COMMITTER_NAME': 'Fixture', 'GIT_COMMITTER_EMAIL': 'fixture@example.test',
+            **self.git_environment,
             'ADMISSION_SOCKET': str(self.root / 'no-queue.sock'),
+            # The local SSH fixture inherits variables that the guest does not receive.
+            **dict.fromkeys(('CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR', 'CARGO_BUILD_BUILD_DIR'), ''),
         })))
         self.consumed = ()
 
@@ -1356,46 +1517,11 @@ class MacLinuxRouteTests(unittest.TestCase):
             return wire.DispatchStatus(request.assignment, state, placement.PermissionConsumed(1.0))
 
         _ = self.enterContext(patch.object(mac_linux, 'send_guest_execution', report))
-        _ = self.git('init', '-q', '--initial-branch=main')
-        _ = (self.repo / 'history.txt').write_text('old source\n', encoding='utf-8')
-        _ = self.git('add', '.')
-        _ = self.git('commit', '-qm', 'base')
-        _ = self.git('remote', 'add', 'origin', 'https://example.test/claude_commands.git')
-        for folder in ('config', 'scripts/lib', 'scripts/production', 'scripts/fixture', 'scripts/build_targets'):
-            (self.repo / folder).mkdir(parents=True)
         build_copies_test_support.write_private_build_roots(config / 'build_folders.conf', self.root,
                                                             conf.local_host_key_name())
         guest_config = self.repo / 'config/build_folders.conf'
         _ = shutil.copyfile(config / 'build_folders.conf', guest_config)
         write_private_build_roots(guest_config, Path('~/build'))
-        _ = (self.repo / 'scripts/production/gate.py').write_text(GATE_FIXTURE, encoding='utf-8')
-        for module in ('test_first.py', 'test_second.py'):
-            (self.repo / 'scripts/fixture' / module).touch()
-        package_root = shlex.quote(str(CHECKOUT))
-        cache_option = shlex.quote(f'pycache_prefix={self.bootstrap_cache}')
-        python = shlex.quote(sys.executable)
-        shim = """#!/usr/bin/env bash
-candidate="$PWD"
-options=()
-if [[ "$1" == "-X" ]]; then
-    options=("$1" "$2")
-    shift 2
-fi
-"""
-        # Run module commands directly. Only the guest entry points need the fixture bootstrap.
-        shim += ('if [[ "$FIXTURE_GUEST_RESULT" == candidate-rerun-limit ]]; then\n'
-                 + '    case "$1" in\n'
-                 + f'        -c|*/scripts/test_times/module_run.py) exec {python} -B "$@" ;;\n'
-                 + '    esac\n'
-                 + 'fi\n')
-        self.executable(self.repo / 'scripts/lib/py', shim
-                        # Use the startup hook and a private dataclass code cache for the fixture guest.
-                        + f'cd {package_root}\nexport PYTHONPATH={shlex.quote(startup_pythonpath(""))}:{package_root}\n'
-                        + 'unset CLAUDE_DISABLE_DATACLASS_CODE_CACHE\n'
-                        + f'export {DATACLASS_CODE_ROOT_ENV}={shlex.quote(str(self.dataclass_cache))}\n'
-                        + f'exec {python} -B "${{options[@]}}" -X {cache_option}'
-                        + f' -c {shlex.quote(GUEST_BOOTSTRAP)} "$candidate" "$@"\n')
-        _ = shutil.copyfile(Path(mac_linux.__file__), self.repo / mac_linux.RUNNER_PATH)
         _ = self.git('add', '.')
         _ = self.git('commit', '-qm', 'main checkout')
         _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
@@ -1430,9 +1556,10 @@ fi
                                      'FIXTURE_EXPECTED_MAIN': self.git('rev-parse', 'origin/main')}),
               patch.object(tempfile, 'TemporaryDirectory', snapshot_index),
               patch.object(tempfile, 'TemporaryFile', side_effect=AssertionError('Keep the bootstrap in memory.'))):
+            record = RecordSelection('full') if isinstance(selected, AllModules) else NoGateRecord()
             result = mac_linux.route(self.repo, mode=mode, full=mode is SuiteMode.GATE, selected=selected,
-                                     module_time_limit_s=module_time_limit_s, gate_job=gate_job, assignment=self.placed,
-                                     type_dirs=type_dirs)
+                                     record=record, module_time_limit_s=module_time_limit_s, gate_job=gate_job,
+                                     assignment=self.placed, type_dirs=type_dirs)
         self.assertEqual(self.git('for-each-ref', 'refs/mac-linux'), '')
         return result
 
@@ -1454,14 +1581,21 @@ fi
         return reason
 
     def assert_guest_clean(self, *events: str) -> None:
+        self.assert_guest_files(records=(), markers=())
+        self.assertEqual(self.trace.read_text(encoding='utf-8').splitlines(), list(events))
+
+    def assert_guest_files(self, *, records: tuple[Path, ...], markers: tuple[Path, ...]) -> None:
         main = self.guest_home / '.claude'
         build = self.guest_home / 'build'
         self.assertLessEqual(set(self.guest_home.iterdir()), {main, build})
         self.assertFalse((main / '.git/mac-linux').exists())
         claim_locks = build / '.build-claim-locks'
-        self.assertEqual([path for path in build.rglob('mac-linux*')
-                          if not (path.name == 'mac-linux.lock' and path.is_relative_to(claim_locks))], [])
-        self.assertEqual(self.trace.read_text(encoding='utf-8').splitlines(), list(events))
+        checkout = build / 'claude/mac-linux'
+        persistent = {checkout, checkout.with_suffix('.lock'), build_folders.lease_path(checkout),
+                      claim_locks / 'claude/mac-linux'}
+        self.assertEqual([path for path in build.rglob('mac-linux*') if path not in persistent
+                          and not (path.name == 'mac-linux.lock' and path.is_relative_to(claim_locks))], list(markers))
+        self.assertEqual(list((main / '.git').glob('mac-linux-folder.*')), list(records))
 
     def assert_bundle(self, run: mac_linux.MacLinuxGateRun, form: mac_linux.BundleForm,
                       reason: mac_linux.BundleReason, *forms: str) -> None:
@@ -2706,6 +2840,23 @@ fi
         self.assertEqual(len(reports), 1)
         self.assertEqual(progress_profile.read_counter(sidecar), progress_profile.ProgressCounter('modules', 2, 3))
 
+    def test_guest_memory_stream_stamps_only_the_armed_attempt_with_natedev_time(self) -> None:
+        sidecar = self.root / 'placement.cgroup'
+        now = 200_000.0
+        sample = {'attempt': 'stream-attempt', 'resident_bytes': 2 << 30, 'read_at': now + 120}
+        records = (sample, {**sample, 'attempt': 'old'}, {**sample, 'resident_bytes': -1})
+        reply = '\n'.join(mac_linux.GUEST_MEMORY + json.dumps(record) for record in records)
+        start = mac_linux.run_start_line('stream-attempt')
+        program = (f'import sys; print({start!r}, file=sys.stderr); print({reply!r}); '
+                   'print("reply")')
+        response = wire.DispatchStatus(self.placed, placement.CurrentAssignment(), placement.PermissionConsumed(1.0))
+        with (patch.object(mac_linux, 'send_guest_execution', return_value=response),
+              patch.object(mac_linux, 'time', return_value=now)):
+            result = self.run_guest_stream(program, sidecar)
+        self.assertEqual((result.returncode, result.stdout), (0, b'reply\n'))
+        saved = cast(object, json.loads(admission_records.guest_memory_path(sidecar).read_bytes()))
+        self.assertEqual(saved, {**sample, 'attempt': self.placed.attempt, 'read_at': now})
+
     def test_guest_ignores_progress_lines_in_module_stderr(self) -> None:
         sidecar = self.root / 'placement.cgroup'
         start = mac_linux.run_start_line('stream-attempt')
@@ -2731,7 +2882,21 @@ fi
             result = self.run_guest_stream(program, sidecar)
         self.assertEqual(result.stdout, b'reply\n')
         self.assertEqual(progress_profile.read_counter(sidecar), progress_profile.ProgressCounter('modules', 0, 2))
-        self.assertEqual(remote_use.read(sidecar), remote_use.RemoteUse(8, remote_use.UnknownUse(), 4242, 50.0))
+        reported = remote_use.RemoteUse(8, remote_use.UnknownUse(), 4242, 50.0)
+        self.assertEqual(remote_use.read(sidecar), reported)
+        self.assertEqual(admission_records.read_guest_use(sidecar, self.placed.attempt, consumed_at=49.0), (reported, 8))
+
+    def test_legacy_guest_use_cannot_predate_the_current_launch(self) -> None:
+        from scripts.build_queue import remote_use
+
+        sidecar = self.root / 'placement.cgroup'
+        reported = remote_use.RemoteUse(8, 3 << 30, 4242, 50.0)
+        remote_use.publish(sidecar, reported)
+        unknown = admission_records.GuestCpuCountUnavailable()
+        self.assertEqual(admission_records.read_guest_use(sidecar, self.placed.attempt, consumed_at=50.0),
+                         (reported, unknown))
+        self.assertEqual(admission_records.read_guest_use(sidecar, self.placed.attempt, consumed_at=51.0),
+                         (remote_use.NoRemoteUse('the remote use record predates the guest launch'), unknown))
 
     def test_guest_use_is_total_minus_available_memory(self) -> None:
         meminfo = 'MemTotal:       16000 kB\nMemFree:  1000 kB\nMemAvailable:    6000 kB\n'
@@ -2895,8 +3060,19 @@ fi
 
     def test_a_targeted_run_without_the_natedev_module_list_fails_before_ssh(self) -> None:
         result = mac_linux.route(self.repo, mode=SuiteMode.TARGETED, full=False, selected=ALL_MODULES,
-                                 module_time_limit_s=3, gate_job=GATE_JOB_NOT_RECORDED, assignment=self.placed)
+                                 record=RecordSelection('full'), module_time_limit_s=3,
+                                 gate_job=GATE_JOB_NOT_RECORDED, assignment=self.placed)
         self.assertEqual(result, 'mac-linux: the targeted run has no module list from the natedev selection')
+        self.assert_guest_clean()
+
+    def test_a_candidate_without_the_current_suite_mode_values_fails_before_ssh(self) -> None:
+        routes = self.repo / 'scripts/production/gate_routes.py'
+        _ = routes.write_text(routes.read_text().replace('"gate"', '"other-gate"')
+                              .replace('"test-affected"', '"other-affected"'))
+        _ = self.git('commit', '-qam', 'Use suite mode values this code does not read')
+        result = self.route()
+        self.assertEqual(result, 'mac-linux: ' + cloud_gate.old_candidate_reason(SuiteMode.GATE))
+        self.assertIn('Merge main first.', str(result))
         self.assert_guest_clean()
 
     def test_mac_claim_refuses_another_sessions_block(self) -> None:
@@ -2959,7 +3135,7 @@ fi
         decoded = wire.parse_request(wire.encode_request(reported))
         assert isinstance(decoded, wire.ExecutionReport)
         self.assertEqual(decoded.evidence, execution_identity.ObservedExecution(execution_identity.GuestExecution(
-            mac_linux.TARGET, self.placed.attempt, str(self.guest_home / 'build/claude/caller/1'), str(self.guest_home))))
+            mac_linux.TARGET, self.placed.attempt, str(self.guest_home / 'build/claude/mac-linux'), str(self.guest_home))))
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     def check_folder_report_stream(self, *, arm_requested: bool = False, timeout: int = 2) -> None:
@@ -3371,6 +3547,23 @@ with (patch.object(conf, 'read', read_config),
             self.assertEqual(mac_linux.read_guest_main(settings), mac_linux.GuestMain('a' * 40))
         self.assertEqual(ssh.call_count, 2)
 
+    def test_guest_bundle_retry_launch_error_does_not_start_backoff(self) -> None:
+        settings = mac_linux.read_settings(conf.read(self.registry))
+        refused = subprocess.CompletedProcess(['ssh'], mac_linux.INNER_CONNECT_STATUS, '',
+            f'{mac_linux.INNER_CONNECT_MARKER}\nssh: connect to host fixture port 22: Connection refused\n')
+        launch_error = OSError('fixture retry did not launch')
+        healthy = subprocess.CompletedProcess(['ssh'], 0, '', '')
+        with (patch.object(mac_linux, 'run_guest_ssh', side_effect=[refused, launch_error, healthy]) as ssh,
+              patch.object(mac_linux, 'sleep') as delay):
+            with self.assertRaisesRegex(mac_linux.GuestTookNoRun, 'fixture retry did not launch') as result:
+                _ = mac_linux.guest_bundle(self.repo, settings)
+            self.assertIs(eligibility.read_backoff(time.time(), mac_linux.TARGET), eligibility.NO_BACKOFF)
+            self.assertIs(result.exception.__cause__, launch_error)
+            self.assertEqual(mac_linux.guest_bundle(self.repo, settings),
+                             mac_linux.FullBundle(mac_linux.BundleReason.FIRST_RUN))
+        self.assertEqual(ssh.call_count, 3)
+        delay.assert_called_once_with(mac_linux.CONNECT_RETRY_SECONDS)
+
     def test_guest_main_first_success_clears_backoff(self) -> None:
         settings = mac_linux.read_settings(conf.read(self.registry))
         offload.write_backoff(time.time(), mac_linux.TARGET, strict=True)
@@ -3565,13 +3758,13 @@ with (patch.object(conf, 'read', read_config),
             'import sys',
             'from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED',
             'from scripts.build_targets import mac_linux',
-            'from scripts.production.gate_routes import ALL_MODULES, SuiteMode',
+            'from scripts.production.gate_routes import ALL_MODULES, RecordSelection, SuiteMode',
             'from scripts.build_queue import admission_wire',
             f'mac_linux.__file__ = {str(self.runner_repo / mac_linux.RUNNER_PATH)!r}',
             'mac_linux.consume_launch_permission = lambda claim, assignment: None',
             'mac_linux.report_guest_start = lambda armed, dispatch, **timing: None',
             'mac_linux.route(Path(sys.argv[1]), mode=SuiteMode.GATE, full=True, module_time_limit_s=3,',
-            '                selected=ALL_MODULES, gate_job=GATE_JOB_NOT_RECORDED,',
+            '                selected=ALL_MODULES, record=RecordSelection("full"), gate_job=GATE_JOB_NOT_RECORDED,',
             '                assignment=admission_wire.read_assignment(Path(sys.argv[2])).assignment)'))
         placement_file = self.root / 'assignment.json'
         admission_client.write_assignment(placement_file, wire.Assignment(self.placed))
@@ -3626,9 +3819,8 @@ with (patch.object(conf, 'read', read_config),
 
         source = mac_linux.candidate_source(self.repo, ALL_MODULES)
         shell = mac_linux.run_shell(settings, source, 0, armed)
-        run = subprocess.run(['bash', '-c', shell], env={**os.environ, 'HOME': str(self.guest_home)},
-                             stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
-                             timeout=6, start_new_session=True)
+        run = managed_run(['bash', '-c', shell], env={**os.environ, 'HOME': str(self.guest_home)},
+                          stdin=subprocess.DEVNULL, timeout=6)
         self.assertNotEqual(run.returncode, 0)
         self.assertIn('attempt was cancelled', run.stderr)
         self.assertEqual(self.run_lock().read_bytes(), b'')
@@ -3644,9 +3836,8 @@ with (patch.object(conf, 'read', read_config),
         record = git / f'{mac_linux.ARM_RECORD_PREFIX}.{armed.boot_id}.{armed.deadline_ns}.{armed.attempt}'
         _ = record.rename(git / f'{mac_linux.ARM_RECORD_PREFIX}.{expired.boot_id}.{expired.deadline_ns}.{expired.attempt}')
         shell = mac_linux.run_shell(settings, source, 0, expired)
-        run = subprocess.run(['bash', '-c', shell],
-                             env={**os.environ, 'HOME': str(self.guest_home)}, stdin=subprocess.DEVNULL,
-                             capture_output=True, text=True, check=False, timeout=6, start_new_session=True)
+        run = managed_run(['bash', '-c', shell], env={**os.environ, 'HOME': str(self.guest_home)},
+                          stdin=subprocess.DEVNULL, timeout=6)
         self.assertNotEqual(run.returncode, 0)
         self.assertIn('armed deadline passed', run.stderr)
         self.assertEqual(self.run_lock().read_bytes(), b'')
@@ -3808,7 +3999,8 @@ with (patch.object(conf, 'read', read_config),
                   patch.object(mac_linux, 'prove_guest_end', wraps=mac_linux.prove_guest_end) as proof):
                 with self.assertRaises(mac_linux.GuestEndUnproven) as raised:
                     _ = mac_linux.route(self.repo, mode=SuiteMode.GATE, full=True, module_time_limit_s=3,
-                                        selected=ALL_MODULES, gate_job=GATE_JOB_NOT_RECORDED, assignment=self.placed)
+                                        selected=ALL_MODULES, record=RecordSelection('full'),
+                                        gate_job=GATE_JOB_NOT_RECORDED, assignment=self.placed)
                 first, = attempts
                 failure, = unproven
                 assert isinstance(failure, mac_linux.GuestEndUnproven), failure
@@ -4052,11 +4244,18 @@ with (patch.object(conf, 'read', read_config),
 
         with (patch.object(Path, 'read_text', read_with_delay),
               patch.object(mac_linux, 'monotonic', lambda: started + now),
-              self.assertRaisesRegex(mac_linux.GuestEndUnproven, 'guest unreachable: fixture-guest')):
+              self.assertRaisesRegex(mac_linux.GuestEndUnproven, 'guest unreachable: fixture-guest') as expired):
             _ = self.route('lost-confirmed-reply')
         # The cleanup command reads the helper after the run command. The cleanup read passes the deadline.
         self.assertEqual(now, 2.5)
-        self.assert_guest_clean('probe', 'arm', 'run')
+        self.assertEqual(self.trace.read_text(encoding='utf-8').splitlines(), ['probe', 'arm', 'run'])
+        checkout = self.guest_home / 'build/claude/mac-linux'
+        attempt = expired.exception.armed.attempt
+        record = self.guest_home / '.claude/.git' / f'{mac_linux.GUEST_FOLDER_RECORD_PREFIX}.{attempt}'
+        marker = build_folders.copy_keep_file(checkout)
+        self.assert_guest_files(records=(record,), markers=(marker,))
+        self.assertEqual(record.read_text(encoding='utf-8'), f'{checkout}\n')
+        self.assertEqual(marker.read_text(encoding='utf-8'), f'{record}\n')
 
     def test_failed_guest_verdict_survives_an_answered_cleanup_refusal(self) -> None:
         now = 50.0
@@ -4990,8 +5189,8 @@ with (patch.object(conf, 'read', read_config),
         self.assertEqual(result.module_skips, {'scripts/fixture/test_first.py': 0, 'scripts/fixture/test_second.py': 1})
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
-    def test_guest_direct_runs_keep_the_numbered_copy_test_runs_parent(self) -> None:
-        parent = self.guest_home / 'build/claude/caller/1/target/test-runs'
+    def test_guest_direct_runs_keep_the_fixed_checkout_test_runs_parent(self) -> None:
+        parent = self.guest_home / 'build/claude/mac-linux/target/test-runs'
         with patch.dict(os.environ, {'FIXTURE_DIRECT_TEST_PARENT': str(parent)}):
             result = self.route()
         assert isinstance(result, mac_linux.MacLinuxGateRun), result
@@ -4999,13 +5198,23 @@ with (patch.object(conf, 'read', read_config),
         self.assertTrue(parent.is_dir())
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
+    def test_fixed_guest_checkout_uses_its_relative_gate_parent(self) -> None:
+        build = self.root / 'disk'
+        checkout = build / 'claude/mac-linux'
+        expected = self.gate_root / 'test-runs/claude/mac-linux'
+        with (patch.object(build_folders, 'build_root', return_value=build),
+              patch.object(build_folders, 'build_folder_form',
+                           return_value=build_folders.FixedRepositoryBuildFolders(mac_linux.TARGET))):
+            self.assertEqual(mac_linux.prepare_guest_gate_parent(checkout, self.guest_home), expected)
+        self.assertTrue(expected.is_dir())
+
     def test_guest_gate_uses_a_temporary_parent_outside_home(self) -> None:
         fixture_path = os.environ['PATH'].partition(os.pathsep)[2]
         real_bwrap = shutil.which('bwrap', path=fixture_path)
         if real_bwrap is None:
             self.fail('The guest gate mount test requires Bubblewrap.')
-        copy = self.guest_home / 'build/claude/caller/1'
-        parent = (self.gate_root / 'test-runs/claude/caller/1').resolve()
+        copy = self.guest_home / 'build/claude/mac-linux'
+        parent = (self.gate_root / 'test-runs/claude/mac-linux').resolve()
         with patch.dict(os.environ, {'FIXTURE_REAL_BWRAP': real_bwrap}):
             result = self.route()
         assert isinstance(result, mac_linux.MacLinuxGateRun), result
@@ -5023,13 +5232,14 @@ with (patch.object(conf, 'read', read_config),
         settings = self.repo / 'config/build_folders.conf'
         checkout_settings = settings.read_text(encoding='utf-8')
         host = conf.local_host_key_name()
-        _ = write_config_fixture(settings, f'roots.build={root}\nroots.build.{host}={root}\n')
+        _ = write_config_fixture(settings, f'roots.build={root}\nroots.build.{host}={root}\n'
+                                 + f'roots.gate.mac-linux={self.gate_root}\n')
         _ = self.git('commit', '-qam', 'Set the guest account build root')
         _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
         _ = settings.write_text(checkout_settings, encoding='utf-8')
         _ = self.git('commit', '-qam', 'Keep the candidate build folder settings')
 
-        parent = root / 'claude/caller/1/target/test-runs'
+        parent = root / 'claude/mac-linux/target/test-runs'
         with patch.dict(os.environ, {'FIXTURE_GUEST_BUILD_ROOT': str(root), 'FIXTURE_DIRECT_TEST_PARENT': str(parent)}):
             result = self.route()
         assert isinstance(result, mac_linux.MacLinuxGateRun), result
@@ -5092,6 +5302,23 @@ with (patch.object(conf, 'read', read_config),
         self.assertTrue(result.passed)
         self.assertEqual([job.module for job in result.jobs], ['test_first.py', 'test_second.py'])
         self.assertEqual(list((store.root() / mac_linux.TARGET).glob('*.jsonl')), [])
+
+    def test_affected_guest_run_records_affected_selection(self) -> None:
+        # List 1006: an --affected guest run writes one gate_run with selection "affected".
+        selection = affected_modules.AffectedSelection(
+            affected_modules.CertifiedBase(self.git('rev-parse', 'HEAD'), '2026-12-01T00:00:00Z'),
+            ('scripts/fixture/test_second.py',), (self.repo / 'scripts/fixture/test_second.py',))
+        ledger = Mock(reuse=Mock(return_value=False))
+        with (patch.dict(os.environ, {'FIXTURE_EXPECTED_MAIN': self.git('rev-parse', 'origin/main')}),
+              patch.object(gate, 'select_targeted_modules', return_value=(selection, ledger))):
+            result = gate.run_gate_suites(self.repo, mode=SuiteMode.TARGETED, module_time_limit_s=3,
+                                          target=gate.MacLinuxAssignment(self.placed))
+        self.assertTrue(result.passed)
+        self.assertEqual([job.module for job in result.jobs], ['test_second.py'])
+        row = self.recorded_guest_gate()
+        self.assertEqual((row['host'], row['step'], row['selection']), (mac_linux.TARGET, 'test-affected', 'affected'))
+        self.assertEqual([module['module'] for module in cast(list[dict[str, object]], row['modules'])],
+                         ['test_second.py'])
 
     def test_guest_saves_distinct_start_and_end_mac_load(self) -> None:
         start = time.time() - 2
@@ -5280,6 +5507,666 @@ with (patch.object(conf, 'read', read_config),
         self.assertTrue(retry.passed)
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup', 'probe', 'arm', 'run', 'cleanup', 'probe', 'arm', 'run', 'cleanup')
 
+    def test_run_guest_uses_the_configured_fixed_folder_and_recovers_its_saved_path(self) -> None:
+        name = 'fixture-build'
+        config = self.repo / 'config/build_folders.conf'
+        _ = write_config_fixture(config, f'roots.build=~/{name}\nroots.gate.mac-linux={self.root / "guest-gate-root"}\n')
+        _ = self.git('commit', '-qam', 'configure the guest build root')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        checkout = self.guest_home / name / 'claude/mac-linux'
+        marker = build_folders.copy_keep_file(checkout)
+        guest_config = self.guest_home / '.claude/config/build_folders.conf'
+        finish = mac_linux.GuestEndWait.run
+
+        def change_root_before_proof(wait: mac_linux.GuestEndWait) -> None:
+            record = self.guest_home / '.claude/.git' / f'{mac_linux.GUEST_FOLDER_RECORD_PREFIX}.{wait.armed.attempt}'
+            try:
+                self.assertEqual(record.read_text(encoding='utf-8').strip(), str(checkout))
+                self.assertEqual(marker.read_text(encoding='utf-8').strip(), str(record))
+                _ = write_config_fixture(guest_config, 'roots.build=~/other-build\n')
+            finally:
+                finish(wait)
+            self.assertFalse(record.exists())
+
+        with (patch.dict(os.environ, {'FIXTURE_BUILD_ROOT': name}),
+              patch.object(mac_linux.GuestEndWait, 'run', change_root_before_proof)):
+            result = self.route()
+        assert isinstance(result, GateRun), result
+        self.assertTrue(result.passed)
+        self.assertTrue((checkout / 'target').is_dir())
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.guest_home / 'other-build').exists())
+        self.assertFalse((self.guest_home / 'build').exists())
+
+    def test_run_guest_refuses_a_leftover_before_writing_records(self) -> None:
+        configuration = private_copy_config(self.root)
+        source = self.repo
+        request = self.root / "request.json"
+        _ = request.write_text(json.dumps({"attempt": "retry", "unit": "retry", "commit": self.git("rev-parse", "HEAD")}))
+        with patch.dict(os.environ, configuration.environment), chdir(source):
+            repository = build_folders.repo_word(source)
+            folder = self.root / "build" / repository / mac_linux.TARGET
+            stage = source / ".git/mac-linux-worktree"
+            stage.mkdir()
+            _ = (stage / "data").write_bytes(b"saved work")
+            (folder / "target").mkdir(parents=True)
+            _ = (folder / "target/cache").write_text("Cargo output")
+            _ = (folder / "local-work").write_text("fixed folder work")
+            attempt = source / ".git" / f"{mac_linux.GUEST_FOLDER_RECORD_PREFIX}.retry"
+            smoke = self.root / ".local/state/mac-queue/smoke-folders"
+            before = fixed_registration_snapshot(self.root / "build", source, attempt, smoke)
+            output, errors = io.StringIO(), io.StringIO()
+            with redirect_stdout(output), redirect_stderr(errors):
+                result = mac_linux.run_guest(request)
+            self.assertEqual(result, 1)
+            self.assertEqual(output.getvalue().strip(), mac_linux.run_refused_line("retry"))
+            self.assertIn(f"{folder}: incomplete fixed checkout registration", errors.getvalue())
+            self.assertIn(f"  staging folder: {stage}", errors.getvalue())
+            self.assertEqual(fixed_registration_snapshot(self.root / "build", source, attempt, smoke), before)
+
+    def test_run_guest_refuses_a_registration_killed_after_the_start_mark(self) -> None:
+        self.assert_guest_refuses_killed_registration(FixedRegistrationKillPoint.BEFORE_GIT)
+
+    def test_run_guest_refuses_a_registration_killed_during_rescue(self) -> None:
+        self.assert_guest_refuses_killed_registration(FixedRegistrationKillPoint.DURING_RESCUE)
+
+    def assert_guest_refuses_killed_registration(self, point: FixedRegistrationKillPoint) -> None:
+        configuration = private_copy_config(self.root)
+        source = self.repo
+        request = self.root / "request.json"
+        revision = self.git("rev-parse", "HEAD")
+        _ = request.write_text(json.dumps({"attempt": "retry", "unit": "retry", "commit": revision}))
+        with patch.dict(os.environ, configuration.environment), chdir(source):
+            repository = build_folders.repo_word(source)
+            folder = self.root / "build" / repository / mac_linux.TARGET
+            kill_fixed_registration(source, folder, revision, os.environ, point)
+            attempt = source / ".git" / f"{mac_linux.GUEST_FOLDER_RECORD_PREFIX}.retry"
+            smoke = self.root / ".local/state/mac-queue/smoke-folders"
+            before = fixed_registration_snapshot(self.root / "build", source, attempt, smoke)
+            output, errors = io.StringIO(), io.StringIO()
+            with redirect_stdout(output), redirect_stderr(errors):
+                result = mac_linux.run_guest(request)
+            self.assertEqual(result, 1)
+            self.assertEqual(output.getvalue().strip(), mac_linux.run_refused_line("retry"))
+            self.assertIn(f"  registration start mark: {build_folders.lease_path(folder)}", errors.getvalue())
+            self.assertEqual(fixed_registration_snapshot(self.root / "build", source, attempt, smoke), before)
+
+    def test_run_guest_refuses_a_build_root_inside_its_checkout(self) -> None:
+        config = self.repo / 'config/build_folders.conf'
+        _ = write_config_fixture(config, 'roots.build=~/.claude/build\n')
+        _ = self.git('commit', '-qam', 'configure an invalid guest build root')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+
+        result = self.route()
+
+        self.assertIn('inside a Git checkout', self.not_started(result))
+        self.assertFalse((self.guest_home / '.claude/build').exists())
+        self.assertFalse((self.guest_home / 'build').exists())
+
+    @contextmanager
+    def stop_guest_before(self, statement: str) -> Generator[None]:
+        run_shell = mac_linux.run_shell
+        interrupted = self.root / 'guest-interrupted'
+
+        def interrupted_run(settings: mac_linux.GuestSettings, source: mac_linux.CheckoutSource,
+                            bootstrap_bytes: int, armed: mac_linux.ArmedGuestAttempt) -> str:
+            shell = run_shell(settings, source, bootstrap_bytes, armed)
+            self.assertIn(statement, shell)
+            stop = (f'read -r stopped_group _ < "/proc/$$/fd/{mac_linux.RUN_LOCK_FD}"\n'
+                    + ': > "$FIXTURE_GUEST_INTERRUPT_MARK"\n'
+                    + 'setsid --wait python3 -I -S "$FIXTURE_GROUP_SIGNAL" "$stopped_group" KILL\n')
+            return shell.replace(statement, '\n' + stop + statement, 1)
+
+        with (patch.object(mac_linux, 'run_shell', interrupted_run),
+              patch.dict(os.environ, {'FIXTURE_GUEST_INTERRUPT_MARK': str(interrupted),
+                  'FIXTURE_GROUP_SIGNAL': str(Path(process_group.__file__).resolve())})):
+            yield
+            self.assertTrue(interrupted.is_file(), 'The guest did not reach the interruption point')
+
+    def test_guest_runs_one_fresh_reset_after_a_stop_before_reset(self) -> None:
+        self.assertIsInstance(self.route(), GateRun)
+        main = self.guest_home / '.claude'
+        bootstrap = main / mac_linux.BOOTSTRAP_DIR
+        proof = 'publication-proof.txt'
+        _ = (self.repo / proof).write_text('The interrupted revision.\n')
+        _ = self.git('add', proof)
+        _ = self.git('commit', '-qm', 'add the publication proof file')
+        interrupted = self.git('rev-parse', 'HEAD')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', interrupted)
+
+        with self.stop_guest_before('git reset --hard -q "$origin_main"'):
+            self.assertIn('Guest cleanup: ended', self.unconfirmed(self.route()))
+
+        self.assertFalse(bootstrap.exists())
+        self.assertEqual(self.git_at(main, 'rev-parse', 'HEAD'), interrupted)
+        self.assertEqual(self.git_at(main, 'rev-parse', 'origin/main'), interrupted)
+        self.assertFalse((main / proof).exists())
+
+        _ = (self.repo / proof).write_text('The next revision.\n')
+        _ = self.git('commit', '-qam', 'change the publication proof file')
+        revision = self.git('rev-parse', 'HEAD')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', revision)
+        bootstrap.mkdir()
+        _ = (bootstrap / 'old-data').touch()
+        resets = self.root / 'guest-reset-revisions'
+        run_shell = mac_linux.run_shell
+
+        def record_resets(settings: mac_linux.GuestSettings, source: mac_linux.CheckoutSource,
+                          bootstrap_bytes: int, armed: mac_linux.ArmedGuestAttempt) -> str:
+            shell = run_shell(settings, source, bootstrap_bytes, armed)
+            statement = f'bootstrap="$PWD/{mac_linux.BOOTSTRAP_DIR}"\n'
+            self.assertIn(statement, shell)
+            trace = (
+                'git() {\n'
+                + '    if [[ "$1" == reset ]]; then\n'
+                + '        test ! -e "$bootstrap/old-data" || return 1\n'
+                + '        printf "%s\\n" "$4" >> "$FIXTURE_GUEST_RESET_REVISIONS"\n'
+                + '    fi\n'
+                + '    command git "$@"\n'
+                + '}\n'
+            )
+            return shell.replace(statement, statement + trace, 1)
+
+        with (patch.object(mac_linux, 'run_shell', record_resets),
+              patch.dict(os.environ, {'FIXTURE_GUEST_RESET_REVISIONS': str(resets)})):
+            self.assertIsInstance(self.route(), GateRun)
+
+        self.assertEqual(resets.read_text().splitlines(), [revision])
+        self.assertEqual(self.git_at(main, 'rev-parse', 'HEAD'), revision)
+        self.assertEqual(self.git_at(main, 'rev-parse', 'origin/main'), revision)
+        self.assertEqual((main / proof).read_text(), 'The next revision.\n')
+        self.assertEqual(self.git_at(main, 'status', '--porcelain'), '')
+        self.assertFalse(bootstrap.exists())
+
+    def test_row_206_guest_reset_fails_while_the_index_lock_exists(self) -> None:
+        self.assertIsInstance(self.route(), GateRun)
+        main = self.guest_home / '.claude'
+        bootstrap = main / mac_linux.BOOTSTRAP_DIR
+        index = main / '.git/index'
+        old_index = index.read_bytes()
+        proof = 'lock-proof.txt'
+        _ = (self.repo / proof).write_text('The incoming revision.\n')
+        _ = self.git('add', proof)
+        _ = self.git('commit', '-qm', 'add the reset proof file')
+        revision = self.git('rev-parse', 'HEAD')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', revision)
+        lock = main / '.git/index.lock'
+        _ = lock.write_bytes(b'Fixture stale Git lock.\n')
+
+        reason = self.not_started(self.route())
+
+        self.assertIn('index.lock', reason)
+        self.assertEqual(lock.read_bytes(), b'Fixture stale Git lock.\n')
+        self.assertEqual(index.read_bytes(), old_index)
+        self.assertEqual(self.git_at(main, 'rev-parse', 'HEAD'), revision)
+        self.assertEqual(self.git_at(main, 'rev-parse', 'origin/main'), revision)
+        self.assertFalse((main / proof).exists())
+        self.assertFalse(bootstrap.exists())
+
+        lock.unlink()
+        self.assertIsInstance(self.route(), GateRun)
+        self.assertEqual(self.git_at(main, 'rev-parse', 'HEAD'), revision)
+        self.assertEqual(self.git_at(main, 'rev-parse', 'origin/main'), revision)
+        self.assertEqual((main / proof).read_text(), 'The incoming revision.\n')
+        self.assertFalse(bootstrap.exists())
+
+    def test_rows_23_27_guest_placement_refusal_keeps_the_reset_revision(self) -> None:
+        self.assertIsInstance(self.route(), GateRun)
+        main = self.guest_home / '.claude'
+        old_bootstrap = main / mac_linux.BOOTSTRAP_DIR / 'old-data'
+        old_bootstrap.parent.mkdir()
+        _ = old_bootstrap.write_text('Keep the earlier bootstrap.')
+        config = self.repo / 'config/build_folders.conf'
+        original_config = config.read_bytes()
+        _ = write_config_fixture(config, 'roots.build=~/.claude/build\n')
+        _ = (self.repo / 'history.txt').write_text('The incoming source.\n')
+        _ = self.git('commit', '-qam', 'configure an invalid guest build root')
+        rejected_revision = self.git('rev-parse', 'HEAD')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', rejected_revision)
+
+        result = self.route()
+
+        self.assertIn('inside a Git checkout', self.not_started(result))
+        self.assertEqual(self.git_at(main, 'rev-parse', 'HEAD'), rejected_revision)
+        self.assertEqual(self.git_at(main, 'rev-parse', 'origin/main'), rejected_revision)
+        self.assertFalse((main / mac_linux.BOOTSTRAP_DIR).exists())
+        self.assertEqual((main / 'history.txt').read_text(), 'The incoming source.\n')
+
+        _ = config.write_bytes(original_config)
+        _ = (self.repo / 'history.txt').write_text('old source\n')
+        _ = self.git('commit', '-qam', 'restore a valid guest build root')
+        revision = self.git('rev-parse', 'HEAD')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', revision)
+
+        self.assertIsInstance(self.route(), GateRun)
+        self.assertEqual(self.git_at(main, 'rev-parse', 'HEAD'), revision)
+        self.assertEqual((main / 'history.txt').read_text(), 'old source\n')
+        self.assertFalse((main / mac_linux.BOOTSTRAP_DIR).exists())
+
+    def test_rows_23_27_guest_checks_incoming_cargo_after_reset(self) -> None:
+        self.assertIsInstance(self.route(), GateRun)
+        main = self.guest_home / '.claude'
+        bootstrap = main / mac_linux.BOOTSTRAP_DIR
+        bootstrap.mkdir()
+        old_bootstrap = bootstrap / 'old-data'
+        _ = old_bootstrap.write_text('Keep the earlier bootstrap.')
+        (self.repo / '.cargo').mkdir()
+        _ = (self.repo / '.cargo/config.toml').write_text('[build]\ntarget-dir = "../build"\n')
+        _ = (self.repo / 'history.txt').write_text('The incoming source.\n')
+        _ = self.git('add', '.cargo/config.toml', 'history.txt')
+        _ = self.git('commit', '-qm', 'set incoming Cargo output to the fixed build root')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+
+        result = self.route()
+
+        self.assertIn('inside a Cargo target directory', self.not_started(result))
+        self.assertFalse((main / mac_linux.BOOTSTRAP_DIR).exists())
+        self.assertEqual((main / 'history.txt').read_text(), 'The incoming source.\n')
+        self.assertTrue((main / '.cargo/config.toml').exists())
+
+    def test_rows_23_27_guest_checks_incoming_cargo_output_symlink_after_reset(self) -> None:
+        self.assertIsInstance(self.route(), GateRun)
+        main = self.guest_home / '.claude'
+        old_bootstrap = main / mac_linux.BOOTSTRAP_DIR / 'old-data'
+        old_bootstrap.parent.mkdir()
+        _ = old_bootstrap.write_text('Keep the earlier bootstrap.')
+        (self.repo / '.cargo').mkdir()
+        _ = (self.repo / '.cargo/config.toml').write_text('[build]\ntarget-dir = "output"\n')
+        (self.repo / 'output').symlink_to('../build', target_is_directory=True)
+        _ = self.git('add', '.cargo/config.toml', 'output')
+        _ = self.git('commit', '-qm', 'add a Cargo output link to the fixed build root')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+
+        result = self.route()
+
+        self.assertFalse((main / mac_linux.BOOTSTRAP_DIR).exists())
+        self.assertEqual(self.git_at(main, 'rev-parse', 'HEAD'), self.git('rev-parse', 'HEAD'))
+        self.assertEqual((main / 'output').readlink(), Path('../build'))
+        self.assertTrue((main / '.cargo/config.toml').exists())
+        self.assertIn('inside a Cargo target directory', self.not_started(result))
+
+    def test_rows_23_27_guest_checks_cargo_target_env_after_reset(self) -> None:
+        self.assertIsInstance(self.route(), GateRun)
+        main = self.guest_home / '.claude'
+        old_bootstrap = main / mac_linux.BOOTSTRAP_DIR / 'old-data'
+        old_bootstrap.parent.mkdir()
+        _ = old_bootstrap.write_text('Keep the earlier bootstrap.')
+        checkout = self.guest_home / 'build/claude/mac-linux'
+        _ = (self.repo / 'history.txt').write_text('The incoming source.\n')
+        _ = self.git('commit', '-qam', 'change the incoming source')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+
+        with patch.dict(os.environ, {'CARGO_TARGET_DIR': str(checkout)}):
+            result = self.route()
+
+        self.assertIn(f'inside a Cargo target directory ({checkout})', self.not_started(result))
+        self.assertFalse((main / mac_linux.BOOTSTRAP_DIR).exists())
+        self.assertEqual(self.git_at(main, 'rev-parse', 'HEAD'), self.git('rev-parse', 'HEAD'))
+        self.assertEqual(self.git_at(main, 'rev-parse', 'origin/main'), self.git('rev-parse', 'HEAD'))
+
+    def test_rows_23_27_guest_checks_hidden_cargo_target_alias_after_reset(self) -> None:
+        self.assertIsInstance(self.route(), GateRun)
+        main = self.guest_home / '.claude'
+        old_bootstrap = main / mac_linux.BOOTSTRAP_DIR / 'old-data'
+        old_bootstrap.parent.mkdir()
+        _ = old_bootstrap.write_text('Keep the earlier bootstrap.')
+        checkout = self.guest_home / 'build/claude/mac-linux'
+        hidden = Path(self.enterContext(tempfile.TemporaryDirectory(dir='/dev/shm')))
+        alias = hidden / 'cargo-target'
+        alias.symlink_to(checkout, target_is_directory=True)
+        _ = (self.repo / 'history.txt').write_text('The incoming source.\n')
+        _ = self.git('commit', '-qam', 'change the incoming source')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+
+        with patch.dict(os.environ, {'CARGO_TARGET_DIR': str(alias)}):
+            result = self.route()
+
+        self.assertIn(f'inside a Cargo target directory ({checkout})', self.not_started(result))
+        self.assertEqual(self.git_at(main, 'rev-parse', 'HEAD'), self.git('rev-parse', 'HEAD'))
+        self.assertFalse((main / mac_linux.BOOTSTRAP_DIR).exists())
+
+    def test_rows_23_27_guest_checks_the_repository_from_an_included_git_rewrite(self) -> None:
+        self.assertIsInstance(self.route(), GateRun)
+        main = self.guest_home / '.claude'
+        old_head = self.git_at(main, 'rev-parse', 'HEAD')
+        head_target = self.git_at(main, 'symbolic-ref', 'HEAD')
+        old_url = 'https://example.test/previous/claude_commands.git'
+        _ = self.git_at(main, 'config', 'remote.origin.url', old_url)
+        old_bootstrap = main / mac_linux.BOOTSTRAP_DIR / 'old-data'
+        old_bootstrap.parent.mkdir()
+        _ = old_bootstrap.write_text('Keep the earlier bootstrap.')
+        shared = Path(self.enterContext(tempfile.TemporaryDirectory(dir='/dev/shm')))
+        config = shared / 'rewrite.gitconfig'
+        _ = self.git_at(shared, 'config', '--file', str(config),
+                        'url.https://example.test/rewritten.git.insteadOf', 'https://example.test/claude_commands.git')
+        _ = self.git_at(shared, 'config', '--file', str(config), '--add',
+                        'url.https://example.test/rewritten.git.insteadOf', old_url)
+        _ = self.git_at(main, 'config', '--add', 'include.path', str(config))
+        self.assertEqual(self.git_at(main, 'remote', 'get-url', 'origin'), 'https://example.test/rewritten.git')
+        checkout = self.guest_home / 'build/rewritten/mac-linux'
+        _ = (self.repo / 'history.txt').write_text('The incoming source.\n')
+        _ = self.git('commit', '-qam', 'change the incoming source')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+
+        with patch.dict(os.environ, {'CARGO_TARGET_DIR': str(checkout)}):
+            result = self.route()
+
+        self.assertIn('The guest Git configuration contains an include: local', self.not_started(result))
+        self.assertEqual(self.git_at(main, 'rev-parse', 'HEAD'), old_head)
+        self.assertEqual(self.git_at(main, 'symbolic-ref', 'HEAD'), head_target)
+        self.assertEqual(self.git_at(main, 'rev-parse', 'refs/heads/main'), old_head)
+        self.assertEqual(self.git_at(main, 'config', '--local', 'remote.origin.url'), old_url)
+        self.assertEqual(self.git_at(main, 'rev-parse', 'origin/main'), old_head)
+        self.assertFalse(old_bootstrap.parent.exists())
+
+    def assert_guest_refuses_git_worktree_redirect(self, option: Literal['core.worktree', 'GIT_WORK_TREE']) -> None:
+        self.assertIsInstance(self.route(), GateRun)
+        main = self.guest_home / '.claude'
+        old_revision = self.git_at(main, 'rev-parse', 'HEAD')
+        old_index = (main / '.git/index').read_bytes()
+        external = self.root / 'external-worktree'
+        external.mkdir()
+        proof = 'worktree-proof.txt'
+        _ = (external / proof).write_text('Keep the external file.\n')
+        _ = (self.repo / proof).write_text('The incoming file.\n')
+        _ = self.git('add', proof)
+        _ = self.git('commit', '-qm', 'add the worktree proof file')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+
+        if option == 'core.worktree':
+            config = self.root / 'guest-global.gitconfig'
+            _ = self.git_at(main, 'config', '--file', str(config), option, str(external))
+            environment = {'FIXTURE_GUEST_GIT_CONFIG_GLOBAL': str(config)}
+        else:
+            environment = {'FIXTURE_GUEST_GIT_WORK_TREE': str(external)}
+
+        with patch.dict(os.environ, environment):
+            reason = self.not_started(self.route())
+
+        self.assertIn(f'sets {option}', reason)
+        self.assertEqual((external / proof).read_text(), 'Keep the external file.\n')
+        self.assertEqual(self.git_at(main, 'rev-parse', 'HEAD'), old_revision)
+        self.assertEqual(self.git_at(main, 'rev-parse', 'origin/main'), old_revision)
+        self.assertEqual((main / '.git/index').read_bytes(), old_index)
+        self.assertFalse((main / proof).exists())
+
+    def test_guest_refuses_a_global_core_worktree_before_reset(self) -> None:
+        self.assert_guest_refuses_git_worktree_redirect('core.worktree')
+
+    def test_guest_refuses_git_work_tree_before_reset(self) -> None:
+        self.assert_guest_refuses_git_worktree_redirect('GIT_WORK_TREE')
+
+    def test_guest_refuses_an_include_added_to_a_linked_global_config_by_reset(self) -> None:
+        main = self.guest_home / '.claude'
+        config = self.repo / 'guest.gitconfig'
+        initial = '[user]\n\tname = Guest Fixture\n'
+        _ = config.write_text(initial)
+        _ = self.git('add', config.name)
+        _ = self.git('commit', '-qm', 'add the tracked Git configuration')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        self.assertIsInstance(self.route(), GateRun)
+
+        live_config = main / config.name
+        global_config = self.guest_home / 'global.gitconfig'
+        global_config.symlink_to(live_config)
+        self.assertEqual(global_config.read_text(), initial)
+        updated = '[include]\n\tpath = absent.gitconfig\n'
+        _ = config.write_text(updated)
+        _ = self.git('commit', '-qam', 'add an include to the tracked Git configuration')
+        revision = self.git('rev-parse', 'HEAD')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', revision)
+
+        with patch.dict(os.environ, {'FIXTURE_GUEST_GIT_CONFIG_GLOBAL': str(global_config)}):
+            reason = self.not_started(self.route())
+
+        self.assertIn('The guest Git configuration contains an include: global', reason)
+        self.assertIn('include.path', reason)
+        self.assertEqual(global_config.readlink(), live_config)
+        self.assertEqual(global_config.read_text(), updated)
+        self.assertEqual(self.git_at(main, 'rev-parse', 'HEAD'), revision)
+        self.assertEqual(self.git_at(main, 'rev-parse', 'origin/main'), revision)
+        self.assertFalse((main / mac_linux.BOOTSTRAP_DIR).exists())
+
+    def assert_guest_refuses_git_include(self, key: str, scope: str) -> None:
+        self.assertIsInstance(self.route(), GateRun)
+        main = self.guest_home / '.claude'
+        bootstrap = main / mac_linux.BOOTSTRAP_DIR
+        bootstrap.mkdir()
+        _ = (bootstrap / 'old-data').write_text('Keep the earlier bootstrap.')
+        old_head = self.git_at(main, 'rev-parse', 'HEAD')
+        old_url = self.git_at(main, 'config', '--local', 'remote.origin.url')
+        old_index = (main / '.git/index').read_bytes()
+        environment: dict[str, str] = {}
+        if scope == 'worktree':
+            config = main / '.git/config.worktree'
+        else:
+            config = self.root / f'guest-{scope}.gitconfig'
+            environment['FIXTURE_GUEST_GIT_CONFIG_' + scope.upper()] = str(config)
+        _ = self.git_at(main, 'config', '--file', str(config), '--add', key, 'absent.gitconfig')
+        _ = (self.repo / 'include-proof.txt').touch()
+        _ = self.git('add', 'include-proof.txt')
+        _ = self.git('commit', '-qm', 'add the include proof file')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+
+        with patch.dict(os.environ, environment):
+            reason = self.not_started(self.route())
+
+        self.assertIn('The guest Git configuration contains an include:', reason)
+        self.assertIn(key.lower(), reason.lower())
+        self.assertFalse(bootstrap.exists())
+        self.assertEqual(self.git_at(main, 'rev-parse', 'HEAD'), old_head)
+        self.assertEqual(self.git_at(main, 'rev-parse', 'refs/heads/main'), old_head)
+        self.assertEqual(self.git_at(main, 'rev-parse', 'origin/main'), old_head)
+        self.assertEqual(self.git_at(main, 'config', '--local', 'remote.origin.url'), old_url)
+        self.assertEqual((main / '.git/index').read_bytes(), old_index)
+        self.assertFalse((main / 'include-proof.txt').exists())
+
+    def test_guest_refuses_a_system_git_include_before_reset(self) -> None:
+        self.assert_guest_refuses_git_include('include.path', 'system')
+
+    def test_guest_refuses_a_global_conditional_git_include_before_reset(self) -> None:
+        self.assert_guest_refuses_git_include('includeIf.gitdir:/never/a/guest/.path', 'global')
+
+    def test_guest_refuses_a_worktree_conditional_git_include_before_reset(self) -> None:
+        self.assert_guest_refuses_git_include('includeIf.gitdir:/never/a/guest/.path', 'worktree')
+
+    def test_guest_refuses_an_include_after_initializing_an_existing_git_config(self) -> None:
+        main = self.guest_home / '.claude'
+        git = main / '.git'
+        bootstrap = main / mac_linux.BOOTSTRAP_DIR
+        bootstrap.mkdir(parents=True)
+        _ = (bootstrap / 'old-data').write_text('Keep the earlier bootstrap.')
+        config = git / 'config'
+        original = '[include]\n\tpath = absent.gitconfig\n'
+        _ = config.write_text(original)
+
+        reason = self.not_started(self.route())
+
+        self.assertIn('The guest Git configuration contains an include: local', reason)
+        self.assertIn('include.path', reason)
+        self.assertEqual(self.git_at(main, 'config', '--local', '--no-includes',
+                                     '--get', 'include.path'), 'absent.gitconfig')
+        self.assertEqual(self.git_at(main, 'symbolic-ref', 'HEAD'), 'refs/heads/main')
+        self.assertTrue((git / 'mac-linux-owned').is_file())
+        self.assertEqual(self.git_at(main, 'for-each-ref'), '')
+        self.assertFalse((git / 'index').exists())
+        self.assertFalse(bootstrap.exists())
+
+    def test_guest_refuses_an_include_in_the_git_template_before_reset(self) -> None:
+        main = self.guest_home / '.claude'
+        git = main / '.git'
+        bootstrap = main / mac_linux.BOOTSTRAP_DIR
+        bootstrap.mkdir(parents=True)
+        _ = (bootstrap / 'old-data').write_text('Keep the earlier bootstrap.')
+        template = self.guest_home / 'git-template'
+        template.mkdir()
+        _ = (template / 'config').write_text('[includeIf "gitdir:/never/a/guest/"]\n\tpath = absent.gitconfig\n')
+
+        with patch.dict(os.environ, {'FIXTURE_GUEST_GIT_TEMPLATE_DIR': '../git-template'}):
+            reason = self.not_started(self.route())
+
+        self.assertIn('The guest Git configuration contains an include: local', reason)
+        self.assertIn('includeif.gitdir:/never/a/guest/.path', reason.lower())
+        self.assertEqual(self.git_at(main, 'symbolic-ref', 'HEAD'), 'refs/heads/main')
+        self.assertTrue((git / 'mac-linux-owned').is_file())
+        self.assertEqual(self.git_at(main, 'for-each-ref'), '')
+        self.assertFalse((git / 'index').exists())
+        self.assertFalse(bootstrap.exists())
+
+    def test_rows_23_27_guest_refuses_an_incoming_cargo_config_hidden_by_the_sandbox(self) -> None:
+        self.assertIsInstance(self.route(), GateRun)
+        main = self.guest_home / '.claude'
+        old_bootstrap = main / mac_linux.BOOTSTRAP_DIR / 'old-data'
+        old_bootstrap.parent.mkdir()
+        _ = old_bootstrap.write_text('Keep the earlier bootstrap.')
+        config = self.root / 'cargo.toml'
+        checkout = self.guest_home / 'build/claude/mac-linux'
+        _ = config.write_text(f'[build]\ntarget-dir = "{checkout}"\n')
+        link = self.repo / '.cargo/config.toml'
+        link.parent.mkdir()
+        link.symlink_to(Path(f'/proc/{os.getpid()}/root') / config.relative_to('/'))
+        self.assertEqual(link.read_text(), config.read_text())
+        _ = self.git('add', '.cargo/config.toml')
+        _ = self.git('commit', '-qm', 'add a Cargo config link')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+
+        result = self.route()
+
+        self.assertIn(f'inside a Cargo target directory ({checkout})', self.not_started(result))
+        self.assertEqual((main / '.cargo/config.toml').readlink(), link.readlink())
+        self.assertEqual(self.git_at(main, 'rev-parse', 'HEAD'), self.git('rev-parse', 'HEAD'))
+        self.assertFalse(old_bootstrap.parent.exists())
+
+    def test_rows_23_27_guest_uses_default_cargo_home_for_empty_and_unset_values(self) -> None:
+        self.assertIsInstance(self.route(), GateRun)
+        main = self.guest_home / '.claude'
+        old_bootstrap = main / mac_linux.BOOTSTRAP_DIR / 'old-data'
+        old_bootstrap.parent.mkdir()
+        _ = old_bootstrap.write_text('Keep the earlier bootstrap.')
+        cargo = self.repo / '.cargo/config.toml'
+        cargo.parent.mkdir()
+        _ = cargo.write_text('[build]\nbuild-dir = "{cargo-cache-home}/../build"\n')
+        _ = self.git('add', '.cargo/config.toml')
+        _ = self.git('commit', '-qm', 'set the incoming Cargo build folder')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+
+        for set_empty in (False, True):
+            with self.subTest(set_empty=set_empty), patch.dict(os.environ):
+                if set_empty:
+                    os.environ['CARGO_HOME'] = ''
+                else:
+                    _ = os.environ.pop('CARGO_HOME', None)
+                result = self.route()
+                self.assertIn(
+                    f'inside a Cargo target directory ({self.guest_home / "build"})', self.not_started(result))
+                self.assertFalse(old_bootstrap.parent.exists())
+                self.assertEqual(self.git_at(main, 'rev-parse', 'HEAD'), self.git('rev-parse', 'HEAD'))
+                self.assertEqual(self.git_at(main, 'rev-parse', 'origin/main'), self.git('rev-parse', 'HEAD'))
+                self.assertEqual((main / '.cargo/config.toml').read_text(), cargo.read_text())
+
+    def test_rows_23_27_guest_checks_live_links_and_relative_cargo_home_after_reset(self) -> None:
+        main = self.guest_home / '.claude'
+        settings = self.repo / 'cargo-settings.toml'
+        safe = '[build]\njobs = 2\n'
+        unsafe = '[build]\ntarget-dir = "../build"\n'
+        _ = settings.write_text(safe)
+        _ = self.git('add', settings.name)
+        _ = self.git('commit', '-qm', 'add guest Cargo settings')
+        old_head = self.git('rev-parse', 'HEAD')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', old_head)
+        self.assertIsInstance(self.route(), GateRun)
+
+        old_bootstrap = main / mac_linux.BOOTSTRAP_DIR / 'old-data'
+        old_bootstrap.parent.mkdir()
+        _ = old_bootstrap.write_text('Keep the earlier bootstrap.')
+        cargo_link = main / '.cargo/config.toml'
+        cargo_link.parent.mkdir()
+        cargo_link.symlink_to('../cargo-settings.toml')
+        output = main / 'output'
+        output.symlink_to('../build', target_is_directory=True)
+
+        for case in ('retained config link', 'relative Cargo home', 'build root link'):
+            with self.subTest(case=case):
+                environment: dict[str, str] = {}
+                reason = 'inside a Cargo target directory'
+                if case == 'retained config link':
+                    _ = settings.write_text(unsafe)
+                    _ = self.git('add', settings.name)
+                elif case == 'relative Cargo home':
+                    _ = settings.write_text(safe)
+                    cargo_home = self.repo / 'cargo-home'
+                    cargo_home.mkdir()
+                    _ = (cargo_home / 'config.toml').write_text(unsafe)
+                    _ = self.git('add', settings.name, cargo_home.name)
+                    environment['CARGO_HOME'] = cargo_home.name
+                else:
+                    config = self.repo / 'config/build_folders.conf'
+                    _ = write_config_fixture(config, 'roots.build=~/.claude/output\n')
+                    (self.repo / 'output').mkdir()
+                    _ = (self.repo / 'output/proof').write_text('The incoming directory.')
+                    _ = self.git('add', 'config/build_folders.conf', 'output/proof')
+                    reason = 'inside a Git checkout'
+                _ = self.git('commit', '-qm', case)
+                _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+
+                with patch.dict(os.environ, environment):
+                    result = self.route()
+
+                self.assertIn(reason, self.not_started(result))
+                revision = self.git('rev-parse', 'HEAD')
+                self.assertEqual(self.git_at(main, 'rev-parse', 'HEAD'), revision)
+                self.assertEqual(self.git_at(main, 'rev-parse', 'origin/main'), revision)
+                self.assertFalse(old_bootstrap.parent.exists())
+                self.assertEqual(cargo_link.readlink(), Path('../cargo-settings.toml'))
+                if case == 'retained config link':
+                    self.assertEqual(cargo_link.read_text(), unsafe)
+                else:
+                    self.assertEqual(cargo_link.read_text(), safe)
+                if case == 'relative Cargo home':
+                    self.assertEqual((main / 'cargo-home/config.toml').read_text(), unsafe)
+                if case == 'build root link':
+                    self.assertFalse(output.is_symlink())
+                    self.assertEqual((output / 'proof').read_text(), 'The incoming directory.')
+                else:
+                    self.assertEqual(output.readlink(), Path('../build'))
+
+    def test_run_guest_keeps_output_in_a_folder_without_a_worktree(self) -> None:
+        checkout = self.guest_home / 'build/claude/mac-linux'
+        output = checkout / 'target/fixture-output'
+        output.parent.mkdir(parents=True)
+        _ = output.write_text('warm output\n', encoding='utf-8')
+        inode = output.stat().st_ino
+
+        result = self.route()
+
+        assert isinstance(result, GateRun), result
+        self.assertTrue(result.passed)
+        self.assertEqual(output.read_text(encoding='utf-8'), 'warm output\n')
+        self.assertEqual(output.stat().st_ino, inode)
+        self.assertEqual(self.git_at(checkout, 'rev-parse', 'HEAD'), self.git('rev-parse', 'HEAD'))
+        self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
+
+    def test_guest_gate_replaces_offload_source_and_keeps_its_cargo_output(self) -> None:
+        checkout = self.guest_home / 'build/claude/mac-linux'
+        output = checkout / 'target/fixture-output'
+        output.parent.mkdir(parents=True)
+        _ = output.write_text('offload output\n', encoding='utf-8')
+        inode = output.stat().st_ino
+        _ = (checkout / 'history.txt').write_text('offload source\n', encoding='utf-8')
+        extra = checkout / 'offload-only.txt'
+        _ = extra.write_text('offload source\n', encoding='utf-8')
+
+        result = self.route()
+
+        assert isinstance(result, GateRun), result
+        self.assertTrue(result.passed)
+        self.assertEqual(output.read_text(encoding='utf-8'), 'offload output\n')
+        self.assertEqual(output.stat().st_ino, inode)
+        self.assertEqual((checkout / 'history.txt').read_text(encoding='utf-8'), 'old source\n')
+        self.assertFalse(extra.exists())
+        self.assertEqual(self.git_at(checkout, 'rev-parse', 'HEAD'), self.git('rev-parse', 'HEAD'))
+        self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
+
     def test_copy_uses_the_job_unit(self) -> None:
         with patch.dict(os.environ, {'FIXTURE_EXPECTED_UNIT': 'checkpoint-owner'}):
             result = self.route(gate_job=StepJob('integrate', unit='checkpoint-owner'))
@@ -5415,13 +6302,13 @@ with (patch.object(conf, 'read', read_config),
         self.assertEqual(self.git_at(self.runner_repo, 'status', '--porcelain'), '')
         self.assert_guest_clean()
 
-    def test_delta_updates_main_and_reuses_the_numbered_copy(self) -> None:
+    def test_delta_updates_main_and_reuses_the_fixed_folder(self) -> None:
         main = self.guest_home / '.claude'
-        numbered = self.guest_home / 'build/claude/caller/1'
+        checkout = self.guest_home / 'build/claude/mac-linux'
         first = self.route()
         assert isinstance(first, mac_linux.MacLinuxGateRun), first
         old_main = self.git('rev-parse', 'origin/main')
-        use_stamp = numbered / 'target/fixture-output'
+        use_stamp = checkout / 'target/fixture-output'
         use_stamp.touch()
         (self.repo / 'scripts/fixture/test_first.py').unlink()
         _ = self.git('commit', '-qam', 'advance main')
@@ -5437,12 +6324,12 @@ with (patch.object(conf, 'read', read_config),
         self.assertEqual(self.git_at(main, 'rev-parse', 'HEAD', 'origin/main').splitlines(),
                          [self.git('rev-parse', 'origin/main')] * 2)
         self.assertEqual(self.git_at(main, 'rev-parse', 'HEAD^'), old_main)
-        self.assertEqual(self.git_at(numbered, 'rev-parse', 'HEAD'), self.git('rev-parse', 'HEAD'))
+        self.assertEqual(self.git_at(checkout, 'rev-parse', 'HEAD'), self.git('rev-parse', 'HEAD'))
         self.assertFalse((main / 'scripts/fixture/test_first.py').exists())
         self.assertFalse((main / 'scripts/fixture/test_added.py').exists())
-        self.assertTrue((numbered / 'scripts/fixture/test_added.py').exists())
+        self.assertTrue((checkout / 'scripts/fixture/test_added.py').exists())
         self.assertTrue(use_stamp.is_file())
-        self.assertTrue(numbered.with_suffix('.lease.json').is_file())
+        self.assertTrue(checkout.with_suffix('.lease.json').is_file())
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup', 'probe', 'arm', 'run', 'cleanup')
 
     def test_empty_guest_repository_takes_first_bundle_and_then_empty_delta(self) -> None:
@@ -5516,7 +6403,7 @@ with (patch.object(conf, 'read', read_config),
     def test_copy_rescues_edits_after_main_moves(self) -> None:
         self.assertIsInstance(self.route('leave-edit'), GateRun)
         main = self.guest_home / '.claude'
-        numbered = self.guest_home / 'build/claude/caller/1'
+        checkout = self.guest_home / 'build/claude/mac-linux'
         _ = (self.repo / 'scripts/fixture/test_added.py').touch()
         result = self.route()
         assert isinstance(result, GateRun), result
@@ -5524,7 +6411,7 @@ with (patch.object(conf, 'read', read_config),
                                           'refs/rescue/'], text=True).strip()
         saved = subprocess.check_output(['git', '-C', str(main), 'show', f'{rescue}:history.txt'], text=True)
         self.assertEqual(saved, 'copy edit\n')
-        self.assertEqual((numbered / 'history.txt').read_text(encoding='utf-8'), 'old source\n')
+        self.assertEqual((checkout / 'history.txt').read_text(encoding='utf-8'), 'old source\n')
 
     def test_selected_modules_keep_subset_coverage(self) -> None:
         tree = self.git('rev-parse', 'HEAD^{tree}')
@@ -5660,6 +6547,14 @@ with (patch.object(conf, 'read', read_config),
         self.assertIn('Guest cleanup: ended', reason)
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
+    def test_guest_installs_the_natedev_type_checker_version(self) -> None:
+        environment = {key: value for key, value in os.environ.items() if key != 'GATE_BASEDPYRIGHT'}
+        with (patch.dict(os.environ, environment, clear=True),
+              patch.object(gate, 'type_checker_requirement', return_value='basedpyright==9.9.9')):
+            reason = self.unconfirmed(self.route(type_dirs=('scripts',)))
+        self.assertIn('The guest cannot install basedpyright==9.9.9: fixture uv installs nothing', reason)
+        self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
+
     def test_missing_type_tool_on_guest_and_natedev_ends_the_gate_red(self) -> None:
         fixture = GatePlacementFixture(self)
         self.placed = guest = replace(fixture.guest, attempt=f'{48:032x}')
@@ -5715,9 +6610,9 @@ with (patch.object(conf, 'read', read_config),
         release.assert_called_once_with(gate.LocalGateAssignment(local.grant, guest.owner, sidecar), 1)
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
-    def test_command_request_runs_the_argv_in_the_numbered_copy_and_proves_the_end(self) -> None:
+    def test_command_request_runs_the_argv_in_the_fixed_folder_and_proves_the_end(self) -> None:
         settings = mac_linux.read_settings(conf.read(self.registry))
-        state = Path(land_runs.DEFAULT_STATE_DIR)
+        state = Path(DEFAULT_GATE_STATE_DIR)
         cache = Path(*state.parts[1:], affected_modules.FACT_CACHE_NAME)
         kept = self.guest_home / 'build/claude/main' / state.name / cache.name
         for status in (0, 4):
@@ -5741,7 +6636,7 @@ with (patch.object(conf, 'read', read_config),
                 command.finish()
             self.assertEqual(process.returncode, status, output)
             self.assertEqual(kept.read_bytes(), str(status).encode())
-            self.assertTrue(output.decode().endswith(f'guest ran in {self.guest_home / "build/claude/caller/1"}\n'),
+            self.assertTrue(output.decode().endswith(f'guest ran in {self.guest_home / "build/claude/mac-linux"}\n'),
                             output)
             # start reads the start line, so the process output does not hold it.
             self.assertNotIn(mac_linux.RUN_START.encode(), output)
@@ -5761,7 +6656,7 @@ with (patch.object(conf, 'read', read_config),
         finally:
             command.finish()
         self.assertEqual(process.returncode, 0, output)
-        # The numbered copy keeps target/, so the guest has the file and natedev has none.
+        # The guest retains the file in target/ between runs.
         command = mac_linux.GuestCommand(settings)
         with self.assertRaisesRegex(mac_linux.GuestRefusedCommand, 'The guest refuses the command word target/run.sh: '
                                     + r'the guest has a file at /\S+/target/run\.sh, and natedev read no file there\.'):
@@ -5798,6 +6693,37 @@ with (patch.object(conf, 'read', read_config),
         self.assertTrue(result.passed)
         self.assertEqual([job.module for job in result.jobs], ['test_added.py', 'test_first.py', 'test_second.py'])
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
+
+
+@final
+class GuestTypeCheckerTest(unittest.TestCase):
+    launcher: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        uv = folder / 'uv'
+        _ = uv.write_text('#!/bin/sh\n', encoding='utf-8')
+        uv.chmod(0o755)
+        environment = {key: value for key, value in os.environ.items() if key != 'GATE_BASEDPYRIGHT'}
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {**environment, 'GATE_UV': str(uv)}, clear=True)))
+        self.launcher = folder / 'basedpyright'
+
+    def test_the_installed_launcher_runs_the_type_check(self) -> None:
+        with patch.object(gate, 'install_type_checker', return_value=self.launcher) as install:
+            mac_linux.install_guest_type_checker('basedpyright==1.39.10')
+        install.assert_called_once_with('basedpyright==1.39.10')
+        self.assertEqual(os.environ['GATE_BASEDPYRIGHT'], str(self.launcher))
+
+    def test_a_failed_install_or_no_version_refuses_the_run(self) -> None:
+        with patch.object(gate, 'install_type_checker', return_value='uv exited 2') as install:
+            with self.assertRaisesRegex(mac_linux.GuestUnavailable,
+                                        r'^The guest cannot install basedpyright==1\.39\.10: uv exited 2$'):
+                mac_linux.install_guest_type_checker('basedpyright==1.39.10')
+            with self.assertRaisesRegex(mac_linux.GuestUnavailable, '^The gate request names no basedpyright version'):
+                mac_linux.install_guest_type_checker('')
+        install.assert_called_once_with('basedpyright==1.39.10')
+        self.assertNotIn('GATE_BASEDPYRIGHT', os.environ)
 
 
 if __name__ == '__main__':

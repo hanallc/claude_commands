@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 from collections.abc import Generator, Sequence
-from contextlib import chdir, contextmanager, nullcontext, redirect_stderr
+from contextlib import chdir, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 import io
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -39,7 +40,7 @@ from scripts.lib.git_test_support import commit_repository, fixture_git_environm
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.mac_test.claim_state import WHOLE_MAC
-from scripts.production import gate
+from scripts.production import gate, nightly_run
 from scripts.production.gate_routes import GateResultUnknown, ModuleCoverage
 
 
@@ -116,6 +117,9 @@ def run_held_direct_gate(ready: Path, arguments: list[str]) -> int:
         return gate.main(arguments)
 
 
+MEMORY_ROOT = '/dev/shm'
+
+
 class GateDefaultPlacementTests(unittest.TestCase):
     def test_sigterm_releases_each_direct_placement_after_owner_exit(self) -> None:
         repository = Path(__file__).resolve().parents[2]
@@ -124,7 +128,10 @@ class GateDefaultPlacementTests(unittest.TestCase):
         cases = [(arguments, 'natedev') for arguments in DIRECT_GATE_ARGUMENTS]
         cases.append((('--tests-only',), 'mac-linux'))
         for arguments, target in cases:
-            with self.subTest(arguments=arguments, target=target), AdmissionFixture() as fixture:
+            # A release writes the service state four times, each with fsync. The limit measures pass gaps, so the
+            # state stays in memory: on a disk under write load, one fsync took up to 9 seconds.
+            with (self.subTest(arguments=arguments, target=target), TemporaryDirectory(dir=MEMORY_ROOT) as memory,
+                  AdmissionFixture(root=Path(memory)) as fixture):
                 def available(key: placement.HostEvidenceKey) -> placement.FreshHostEvidence:
                     return placement.FreshHostEvidence(key, fixture.clock.now(),
                         key.configuration_generation, placement.AllowedHost())
@@ -459,7 +466,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
                 + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
 
-            def place(request: wire.PlacementRequest, _reason: str) -> wire.Assignment:
+            def place(request: wire.PlacementRequest, _reason: str, **_options: object) -> wire.Assignment:
                 destination, = (item.destination for item in request.constraints.candidates)
                 self.assertEqual(destination.target, "natedev")
                 self.assertEqual(destination.provider, "local")
@@ -767,7 +774,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                   mock.patch.object(copies, "caller_owner", return_value="fixture"),
                   mock.patch("scripts.copies.copies._command_copy",
                              return_value=nullcontext(copies.DirectCommandCopy(tree))),
-                  mock.patch.object(subprocess, "run", side_effect=launch),
+                  mock.patch.object(copies, "launch_command", side_effect=launch),
                   mock.patch.object(gate, "run_tests_only", return_value=0) as run,
                   mock.patch.object(first_step, "admitted_run") as admit,
                   redirect_stderr(io.StringIO()) as errors):
@@ -893,7 +900,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 'targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n'
                 + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
 
-            def place(request: wire.PlacementRequest, _reason: str) -> wire.Assignment:
+            def place(request: wire.PlacementRequest, _reason: str, **_options: object) -> wire.Assignment:
                 destination, = (item.destination for item in request.constraints.candidates)
                 return wire.Assignment(placement.PlacementAssignment(request.episode, 'attempt', destination,
                     request.constraints.source_key, request.owner, request.constraints.session, request.since))
@@ -989,6 +996,162 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     self.assertEqual(guest.call_args.kwargs['type_dirs'], ('scripts',) if tools else ())
                 self.assertEqual(aws.call_count, int(target == 'aws'))
 
+    def test_guest_type_tools_read_the_printed_word_not_the_exit_status(self) -> None:
+        bash = shutil.which('bash')
+        assert bash is not None
+
+        class ExitZeroSettings:
+            """Like the Mac SSH hop: the command always exits 0."""
+
+            def command(self, shell: str) -> tuple[str, ...]:
+                return (bash, '-c', f'{shell}\nexit 0')
+
+        class FakeGuest:
+            def new_run_settings(self) -> ExitZeroSettings:
+                return ExitZeroSettings()
+
+        with TemporaryDirectory() as directory:
+            tools = Path(directory)
+            launcher = tools / 'basedpyright'
+            # The guest installs basedpyright for each run, so only uv is needed; a set GATE_BASEDPYRIGHT must exist.
+            for name, given, present in (('none', {}, False), ('uv', {}, True),
+                                         ('uv, missing tool named', {'GATE_BASEDPYRIGHT': str(launcher)}, False),
+                                         ('uv, tool named', {'GATE_BASEDPYRIGHT': str(launcher)}, True)):
+                if name == 'uv':
+                    _ = (tools / 'uv').write_text('#!/bin/sh\n')
+                    (tools / 'uv').chmod(0o755)
+                if name == 'uv, tool named':
+                    _ = launcher.write_text('#!/bin/sh\n')
+                    launcher.chmod(0o755)
+                environment = {key: value for key, value in os.environ.items()
+                               if key not in ('GATE_BASEDPYRIGHT', 'GATE_UV')}
+                with (self.subTest(name),
+                      mock.patch.dict(os.environ, {**environment, **given, 'PATH': str(tools)}, clear=True)):
+                    found = gate.guest_has_type_tools(cast(gate.MacLinuxGateRoute, cast(object, FakeGuest())))
+                self.assertEqual(found, present, name)
+
+    def test_types_only_runs_no_test_module_on_each_target(self) -> None:
+        box_types = gate.GateJobResult('types', 'basedpyright', 0, 0, '', kind=gate.GateJobKind.TYPE_CHECK)
+        with TemporaryDirectory() as directory:
+            repo = Path(directory)
+            (repo / 'scripts').mkdir()
+            for target, tools in (('natedev', False), ('mac-linux', True), ('mac-linux', False),
+                                  ('aws', True), ('aws', False)):
+                remote = gate.GateRun((box_types,) if tools else (), 1, 0, selection_certified=True)
+                assignment = placed(target)
+                with (self.subTest(target=target, tools=tools),
+                      mock.patch.object(cloud_gate, 'working_tree', return_value=('tree', set())),
+                      mock.patch.object(gate, 'checked_git', return_value='fixture-commit'),
+                      mock.patch.object(conf, 'read', return_value=mock.Mock(value=mock.Mock(return_value=True))),
+                      mock.patch.object(gate, 'guest_has_type_tools', return_value=tools),
+                      mock.patch.object(mac_linux, 'route', return_value=remote) as guest,
+                      mock.patch.object(cloud_gate, 'route', return_value=remote) as aws,
+                      mock.patch.object(gate, 'run_suites',
+                                        return_value=gate.GateRun((), 1, 0, selection_certified=True)) as local):
+                    run = gate.run_gate_suites(repo, ('scripts',), full=True, nightly_types=True, types_only=True,
+                                               target=gate.placement_target(assignment))
+                self.assertTrue(run.passed)
+                # natedev checks types when the target has no type tools; a target with them returns its own check.
+                self.assertEqual(local.call_count, int(not tools))
+                if local.called:
+                    self.assertEqual(local.call_args.args[1], ('scripts',))
+                    self.assertEqual(local.call_args.kwargs['selected'], gate.SelectedModules(()))
+                for route, name in ((guest, 'mac-linux'), (aws, 'aws')):
+                    self.assertEqual(route.call_count, int(target == name))
+                    if route.called:
+                        self.assertEqual(route.call_args.kwargs['selected'], gate.TreeSelection((), 'tree'))
+                if target == 'aws':
+                    self.assertEqual(aws.call_args.kwargs['type_dirs'], ('scripts',))
+
+    def test_only_a_type_check_run_asks_the_aws_box_for_the_type_check(self) -> None:
+        with TemporaryDirectory() as directory:
+            repo = Path(directory)
+            (repo / 'scripts').mkdir()
+            for types_only in (True, False):
+                with (self.subTest(types_only=types_only),
+                      mock.patch.object(cloud_gate, 'working_tree', return_value=('tree', set())),
+                      mock.patch.object(gate, 'checked_git', return_value='fixture-commit'),
+                      mock.patch.object(conf, 'read', return_value=mock.Mock(value=mock.Mock(return_value=True))),
+                      mock.patch.object(cloud_gate, 'route',
+                                        return_value=gate.GateRun((), 1, 0, selection_certified=True)) as aws,
+                      mock.patch.object(gate, 'run_suites',
+                                        return_value=gate.GateRun((), 1, 0, selection_certified=True)) as local):
+                    _ = gate.run_gate_suites(repo, ('scripts',), full=True, types_only=types_only,
+                                             target=gate.placement_target(placed('aws')))
+                self.assertEqual(aws.call_args.kwargs['type_dirs'], ('scripts',) if types_only else ())
+                # A box result with no type check leaves the check to natedev.
+                self.assertEqual(local.call_args.args[1], ('scripts',))
+
+    def test_box_installs_the_requested_type_checker_with_uv(self) -> None:
+        start = subprocess.run
+        for returncode, expected in ((0, ('scripts',)), (1, ())):
+            with (self.subTest(returncode=returncode), TemporaryDirectory() as directory,
+                  mock.patch.dict(os.environ, {'GATE_UV': 'fixture-uv', 'CONF_DIR': directory}),
+                  mock.patch.object(gate, 'gate_state_dir', return_value=Path(directory))):
+                # A gate run on a guest exports its own GATE_BASEDPYRIGHT; the test reads only the one it installs.
+                _ = os.environ.pop('GATE_BASEDPYRIGHT', None)
+                _ = write_config_fixture(Path(directory) / 'gate.conf', 'type_checker_heap_mib=7168\n')
+                heap_option = f'--max-old-space-size={conf.read("gate").whole("type_checker_heap_mib")}'
+                # The fixture node prints its arguments, so the launcher shows what it starts.
+                node = Path(directory) / 'node'
+                _ = node.write_text('#!/bin/sh\necho "$@"\n')
+                node.chmod(0o755)
+                with (mock.patch.object(shutil, 'which', side_effect={'node': str(node), 'sh': '/bin/sh'}.get),
+                      mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(
+                          [], returncode, '', 'fixture uv failure')) as run, redirect_stdout(io.StringIO()) as output):
+                    self.assertEqual(gate.box_type_dirs(['scripts'], 'basedpyright==1.39.10'), expected)
+                packages = Path(directory) / 'type-checker' / 'packages'
+                self.assertEqual([cast(tuple[list[str]], call.args)[0] for call in run.call_args_list],
+                                 [['fixture-uv', 'pip', 'install', '--no-deps', '--target', str(packages),
+                                   'basedpyright==1.39.10']])
+                installed = os.environ.get('GATE_BASEDPYRIGHT')
+                if returncode:
+                    self.assertIsNone(installed)
+                    self.assertIn('Type checker not installed: stderr: fixture uv failure. natedev runs the type check.',
+                                  output.getvalue())
+                    continue
+                launcher = Path(directory) / 'type-checker' / 'basedpyright'
+                self.assertEqual(installed, str(launcher))
+                self.assertIn('Type checker installed: basedpyright==1.39.10 in ', output.getvalue())
+                self.assertIn(heap_option, launcher.read_text())
+                shown = start([str(installed), '--version'], capture_output=True, text=True, check=True).stdout
+                self.assertEqual(shown, f'{heap_option} {packages / "basedpyright" / "index.js"} --version\n')
+
+    def test_box_with_an_unusable_heap_limit_leaves_the_type_check_to_natedev(self) -> None:
+        reason = 'type_checker_heap_mib has no usable value'
+        settings = mock.Mock(whole=mock.Mock(side_effect=conf.Unusable(reason)))
+        with (TemporaryDirectory() as directory, mock.patch.object(gate, 'gate_state_dir', return_value=Path(directory)),
+              mock.patch.object(shutil, 'which', return_value='/fixture/tool'),
+              mock.patch.object(conf, 'read', return_value=settings), mock.patch.object(shutil, 'rmtree') as remove,
+              mock.patch.object(subprocess, 'run') as run, redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(gate.box_type_dirs(['scripts'], 'basedpyright==1.39.10'), ())
+        remove.assert_not_called()
+        run.assert_not_called()
+        self.assertIn(f'Type checker not installed: {reason}. natedev runs the type check.', output.getvalue())
+
+    def test_box_without_node_leaves_the_type_check_to_natedev(self) -> None:
+        with (mock.patch.object(shutil, 'which', return_value=None), mock.patch.object(subprocess, 'run') as run,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(gate.box_type_dirs(['scripts'], 'basedpyright==1.39.10'), ())
+        run.assert_not_called()
+        self.assertIn('Type checker not installed: node or sh is not on PATH. natedev runs the type check.',
+                      output.getvalue())
+
+    def test_box_installs_nothing_without_type_dirs_or_a_type_checker(self) -> None:
+        with mock.patch.object(gate, 'install_type_checker') as install:
+            self.assertEqual(gate.box_type_dirs([], 'basedpyright==1.39.10'), ())
+            self.assertEqual(gate.box_type_dirs(['scripts'], ''), ())
+        install.assert_not_called()
+
+    def test_type_checker_requirement_names_the_natedev_version(self) -> None:
+        shown = subprocess.CompletedProcess([], 0, 'basedpyright 1.39.10\nbased on pyright 1.1.412\n', '')
+        for result, expected in ((shown, 'basedpyright==1.39.10'), (OSError('no basedpyright'), None),
+                                 (subprocess.CompletedProcess([], 0, 'pyright 1.1.412\n', ''), None)):
+            with (self.subTest(result=result),
+                  mock.patch.object(subprocess, 'run', side_effect=[result]) as run):
+                self.assertEqual(gate.type_checker_requirement(), expected)
+            self.assertEqual(cast(tuple[list[str]], run.call_args.args)[0][1:], ['--version'])
+
     def test_nightly_places_the_fetched_checkout_before_running_suites(self) -> None:
         with TemporaryDirectory() as directory:
             repo = Path(directory)
@@ -1043,7 +1206,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
                       mock.patch.object(gate, '_sweep_nightly_build_folders'),
                       mock.patch.object(gate, 'gate_state_dir', return_value=repo),
                       mock.patch.object(gate, 'nightly_red_lock', side_effect=AssertionError('unexpected nightly red')),
-                      mock.patch.object(gate, 'push_nightly_result') as publish,
+                      mock.patch.object(nightly_run, 'tell_not_run') as publish,
+                      mock.patch.object(nightly_run, 'not_run_reason', wraps=nightly_run.not_run_reason) as reasons,
                       mock.patch.object(gate, 'run_gate_suites', side_effect=error),
                       redirect_stderr(io.StringIO()) as errors):
                     self.assertEqual(gate.main(arguments), status, errors.getvalue())
@@ -1051,9 +1215,10 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     if failed:
                         self.assertIn(f'fixture {failed} cleanup failed', errors.getvalue())
                     publish.assert_called_once()
-                    published = cast(GateResultUnknown | gate.MacLinuxTookNoRun, publish.call_args.args[1])
+                    published = cast(GateResultUnknown | gate.MacLinuxTookNoRun, reasons.call_args.args[0])
                     self.assertEqual(published.status, status)
                     self.assertIn(str(error), str(published))
+                    self.assertEqual(publish.call_args.args[2], nightly_run.not_run_reason(published))
                     self.assertFalse((repo / 'full-required').exists())
 
     def test_prepared_guest_no_run_ends_with_79_without_replacement(self) -> None:

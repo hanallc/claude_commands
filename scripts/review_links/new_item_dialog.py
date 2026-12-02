@@ -155,6 +155,16 @@ class SubmissionKind(StrEnum):
     BUG = "bug"
 
 
+# The server files these List types in the investigation store (List 1114 adds Task).
+type ListKind = Literal["enhancement", "task"]
+LIST_KINDS: tuple[ListKind, ...] = ("enhancement", "task")
+
+
+def list_kind(value: object) -> ListKind | None:
+    """Read an Enhancement or Task kind; other values are not List kinds."""
+    return next((kind for kind in LIST_KINDS if kind == value), None)
+
+
 @dataclass(frozen=True)
 class ByItemId:
     value: str
@@ -414,7 +424,7 @@ class DefaultSubmissionNotice(StrEnum):
 
 @dataclass(frozen=True)
 class SubmissionNotice:
-    kind: SubmissionKind | Literal["feedback", "efficiency", "enhancement"]
+    kind: SubmissionKind | Literal["feedback", "efficiency"] | ListKind
     from_command: bool = False
 
 
@@ -442,7 +452,7 @@ def assignment_id(assignment: Assignment) -> staff.StaffId | None:
 @dataclass(frozen=True)
 class NewItemRequest:
     request_id: str
-    kind: SubmissionKind | Literal["enhancement"]
+    kind: SubmissionKind | ListKind
     recipient_id: staff.StaffId
     words: str
     evidence: Evidence
@@ -452,6 +462,7 @@ class NewItemRequest:
     page_recipient: PageRecipient = PageRecipient.PAGE_OWNER
     notice: Notice = DefaultSubmissionNotice.FILED_KIND_FROM_REVIEW
     assignment: Assignment = ProducerAssigns()
+    mockup_first: bool = True
 
 
 @dataclass(frozen=True)
@@ -822,8 +833,12 @@ def _read_notice(value: object) -> Notice:
     from_command = fields.get("from_command", False)
     if not isinstance(from_command, bool):
         raise SubmissionError("Invalid submission notice source.")
-    if isinstance(kind, str) and (kind == "feedback" or kind == "efficiency" or kind == "enhancement"):
-        return SubmissionNotice(kind, from_command)
+    if kind == "feedback":
+        return SubmissionNotice("feedback", from_command)
+    if kind == "efficiency":
+        return SubmissionNotice("efficiency", from_command)
+    if (listed := list_kind(kind)) is not None:
+        return SubmissionNotice(listed, from_command)
     return SubmissionNotice(read_kind(kind), from_command)
 
 
@@ -833,7 +848,7 @@ def read_request(value: object, *, has_capture: bool = False, limits: NewItemLim
     data = _mapping(value, "New item")
     page = _text(data.get("page", ""), "Console page", 32, allow_empty=True)
     kind_value = data.get("kind")
-    kind = "enhancement" if kind_value == "enhancement" else read_kind(kind_value)
+    kind = list_kind(kind_value) or read_kind(kind_value)
     notice = _read_notice(data.get("notice"))
     if isinstance(notice, SubmissionNotice):
         notice_kind = SubmissionKind.INVESTIGATION if notice.kind in ("feedback", "efficiency") else notice.kind
@@ -850,6 +865,9 @@ def read_request(value: object, *, has_capture: bool = False, limits: NewItemLim
     assignment = _read_assignment(data.get("assignee_id"))
     if isinstance(assignment, ChosenAssignee) and page_recipient != PageRecipient.PRODUCER:
         raise SubmissionError("Select a producer for the assignee.")
+    mockup_first = data.get("mockup_first", True)
+    if not isinstance(mockup_first, bool):
+        raise SubmissionError("Invalid mockup choice.")
     try:
         evidence = read_evidence(data.get("evidence"), limits.page_data)
     except SubmissionError:
@@ -873,7 +891,7 @@ def read_request(value: object, *, has_capture: bool = False, limits: NewItemLim
         read_request_id(data.get("request_id")), kind,
         staff.StaffId(_text(data.get("recipient_id"), "Recipient ID", 128)),
         _text(data.get("words"), "Your words", limits.words_chars),
-        evidence, images, page, page_state, page_recipient, notice, assignment)
+        evidence, images, page, page_state, page_recipient, notice, assignment, mockup_first)
 
 
 def read_image_reference(value: object) -> ImageReference:
@@ -999,12 +1017,25 @@ def read_request_id(value: object) -> str:
 
 
 def read_words(value: object, label: str, maximum: int | None = None, *,
-               kind: SubmissionKind | Literal["enhancement"] | None = None) -> str:
+               kind: SubmissionKind | ListKind | None = None) -> str:
     """Check the user's words before adding the Enhancement prefix."""
     if maximum is None:
         maximum = conf.read("review_links").whole_upper_bound("new_item.max_words_chars")
     words = _text(value, label, maximum)
     return f"Enhancement: {words.lstrip()}" if kind == "enhancement" else words
+
+
+MOCKUP_FIRST = ("Mockup first: register one dark desktop picture for this item on the Mockups page. "
+                + "Build nothing before nate answers it.")
+NO_MOCKUP = "No mockup."
+
+
+def request_words(request: NewItemRequest, maximum: int) -> str:
+    """Check the words, then add the Enhancement prefix and the mockup choice of a Bug or Enhancement."""
+    words = read_words(request.words, "Your words", maximum, kind=request.kind)
+    if request.kind != SubmissionKind.BUG and request.kind != "enhancement":
+        return words
+    return f"{words.rstrip()}\n\n{MOCKUP_FIRST if request.mockup_first else NO_MOCKUP}"
 
 
 def optional_feedback(words: str) -> str:
@@ -1077,23 +1108,12 @@ def read_scheduled_request(fields: dict[str, object]) -> ScheduledSubmission:
                                _read_assignment(fields.get("assignee_id")))
 
 
-_SPARKLES = """<!-- @license lucide-static v0.468.0 - ISC -->
-<svg aria-hidden="true" focusable="false" class="lucide lucide-sparkles"
-    xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"
-    fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-  <path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z" />
-  <path d="M20 3v4" />
-  <path d="M22 5h-4" />
-  <path d="M4 17v2" />
-  <path d="M5 18H3" />
-</svg>"""
-
 KINDS = ((SubmissionKind.BUG, "Bug", "bug"),
          (SubmissionKind.QUESTION, "Question", "circle-help"),
-         ("feedback", "Feedback", "message-circle-question"),
          (SubmissionKind.PROPOSAL, "Proposal", "lamp"),
          (SubmissionKind.INVESTIGATION, "Investigation", "microscope"),
          ("enhancement", "Enhancement", "sparkles"),
+         ("task", "Task", "list-checks"),
          (SCHEDULED_KIND, "Scheduled", "clock-alert"))
 
 
@@ -1102,7 +1122,7 @@ def render() -> str:
     settings = read_new_item_limits()
     chips = "".join(
         f'<label class="new-item-chip" data-kind="{kind}"><input type="radio" name="kind" value="{kind}">'
-        + f'<span data-button-face>{_SPARKLES if icon == "sparkles" else page_frame.icon_svg(icon)}'
+        + f'<span data-button-face>{page_frame.icon_svg(icon)}'
         + f'<span data-kind-label>{label}</span></span></label>'
         for kind, label, icon in KINDS)
     limits = json.dumps({"types": list(IMAGE_FORMATS), "images": settings.images,
@@ -1127,20 +1147,28 @@ def render() -> str:
     <div class="page-state-box">
      <div class="route-steps">
       <div><strong>You</strong></div>{_ROUTE_ARROW}
-      <div><strong data-route-producer></strong><small>tracks it</small></div>{_ROUTE_ARROW}
       <div>
        <div class="route-assignment"><strong data-route-assignee></strong>
         <button type="button" data-route-change aria-expanded="false" hidden>Change {page_frame.icon_svg("chevron-down")}</button>
+        <fieldset class="route-assignees" id="new-item-assignees" data-assignees aria-label="Assignee" tabindex="-1" hidden>
+         <div data-assignee-menu>
+          <button type="button" class="route-assignee-option" data-other-assignees>Other studio personnel</button>
+         </div>
+         <div class="new-item-chips" data-assignee-personnel role="group" aria-label="Other studio personnel" hidden></div>
+        </fieldset>
        </div>
        <small data-route-assigned hidden>assigned</small>
       </div>
      </div>
-     <p data-route-copy aria-live="polite"></p>
-     <fieldset class="route-assignees" id="new-item-assignees" aria-label="Assignee" hidden>
-      <div class="new-item-chips" data-assignees></div>
-     </fieldset>
     </div>
    </section>
+   <fieldset class="new-item-mockup" data-mockup hidden><legend>Mockup</legend>
+    <div class="new-item-chips">
+     <label class="new-item-chip"><input type="radio" name="mockup" value="first" checked><span data-button-face>Mockup first</span></label>
+     <label class="new-item-chip"><input type="radio" name="mockup" value="none"><span data-button-face>No mockup</span></label>
+    </div>
+    <p>You get a picture on the Mockups page before any build.</p>
+   </fieldset>
    <textarea name="words" rows="4" maxlength="{settings.words_chars}" aria-label="Your words"
     placeholder="Type your words. You can paste an image." required></textarea>
    <p data-scheduled-help hidden>Enter the instruction. Then add <code>Start Mon Nov 30 09:00.</code>
@@ -1156,7 +1184,7 @@ def render() -> str:
      <input type="checkbox" name="include_page" checked><span>Include a screenshot</span>
     </label>
     <div class="capture-slot" data-capture-slot hidden>
-     <a data-shot target="_blank" rel="noopener" hidden>
+     <a data-shot data-image-zoom target="_blank" rel="noopener" hidden>
       <img alt="Screenshot of this page">
       <span>Open full size ↗</span>
      </a>
@@ -1244,11 +1272,6 @@ STYLE = '''
  background: #2670c5; color: white; border-color: transparent;
 }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip svg { width: 16px; height: 16px; flex: none; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="question"] { --item-icon: #af90ed; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="proposal"] { --item-icon: #ed7da9; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="investigation"] { --item-icon: #1cc1b5; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="bug"] { --item-icon: #ed876b; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="enhancement"] { --item-icon: #efbd63; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="scheduled"] { --item-icon: #4fd1d9; }
 :is(#review-new-item,[data-new-item-draft]) [data-scheduled-help] { margin: 0; color: var(--ink-2); }
 :is(#review-new-item,[data-new-item-draft]).scheduled-locked .new-item-chip:has(input:disabled:not(:checked)) > span { opacity: .55; cursor: default; }
@@ -1267,29 +1290,75 @@ STYLE = '''
 }
 .new-item-route .route-steps {
  display: grid; gap: 8px;
- grid-template-columns: max-content minmax(16px, 1fr) minmax(0, 1.45fr) minmax(16px, 1fr) minmax(0, 2.8fr);
+ grid-template-columns: max-content 16px minmax(0, 1fr);
 }
 .new-item-route .route-steps strong { font-weight: 650; }
 .new-item-route .route-steps small:not([hidden]) { display: block; color: var(--ink-3); font-size: 12px; }
 .new-item-route .route-steps > svg { justify-self: center; width: 16px; height: 16px; margin-top: 3px; color: var(--ink-3); }
-.new-item-route .route-assignment { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 9px; }
+.new-item-route .route-assignment { position: relative; display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 9px; }
 :is(#review-new-item,[data-new-item-draft]) [data-route-change]:not([hidden]) {
  display: inline-flex; align-items: center; gap: 5px; padding: 0; border: 0; background: none;
  color: var(--accent); font-size: 13px; text-decoration: underline; text-underline-offset: 2px;
 }
 .new-item-route [data-route-change] svg { width: 14px; height: 14px; transform: rotate(-90deg); }
 .new-item-route [data-route-change][aria-expanded="true"] svg { transform: none; }
-.new-item-route [data-route-copy] { margin: 10px 0 0; font-size: 14px; color: var(--ink-2); }
-:is(#review-new-item,[data-new-item-draft]) .route-assignees { margin-top: 12px; max-height: 12rem; overflow: auto; }
+.new-item-mockup p { margin: 8px 0 0; font-size: 13px; color: var(--ink-2); }
+.new-item-mockup:has(input[value="none"]:checked) p { display: none; }
+:is(#review-new-item,[data-new-item-draft]) .route-assignees {
+ position: absolute; z-index: 1; inset-inline-end: 0; inset-block-start: calc(100% + var(--assignee-gap, 6px));
+ inline-size: min(14rem, 65vw);
+ overflow: auto; overscroll-behavior: contain;
+ padding: 4px; border: 1px solid var(--line); border-radius: 8px;
+ background: var(--card); box-shadow: 0 8px 24px #0005;
+}
+:is(#review-new-item,[data-new-item-draft]) .route-assignees[data-above] {
+ inset-block-start: auto; inset-block-end: calc(100% + var(--assignee-gap, 6px));
+}
+.new-item-route .route-assignee-option {
+ display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 6px 8px;
+ border-radius: 4px; cursor: pointer; font-size: 14px; overflow-wrap: anywhere;
+}
+:is(#review-new-item,[data-new-item-draft]) [data-other-assignees] {
+ width: 100%; min-height: 36px; padding: 6px 8px; border: 0; background: none;
+ color: var(--ink); font-size: 14px; text-align: start;
+}
+.new-item-route .route-assignee-option:is(:hover, :focus-within) { background: var(--bg); }
+:is(#review-new-item,[data-new-item-draft]) [data-other-assignees]:focus-visible { outline-offset: -2px; }
+:is(#review-new-item,[data-new-item-draft]) .route-assignees:has([data-assignee-personnel]:not([hidden])) {
+ inline-size: min(20rem, 65vw); padding: 8px;
+}
+:is(#review-new-item,[data-new-item-draft]) [data-assignee-personnel][hidden] { display: none; }
+:is(#review-new-item,[data-new-item-draft]) [data-assignee-personnel] .new-item-chip {
+ border: 1px solid var(--line); border-radius: 999px; padding: 7px 14px;
+ background: transparent; color: var(--ink-2); font-size: 14px; overflow-wrap: anywhere;
+}
+:is(#review-new-item,[data-new-item-draft]) [data-assignee-personnel] .new-item-chip[aria-pressed="true"] {
+ background: #2670c5; color: white; border-color: transparent;
+}
+.new-item-route .route-assignee-option:has(input:focus-visible) {
+ outline: 2px solid var(--accent); outline-offset: -2px;
+}
+:is(#review-new-item,[data-new-item-draft]) .route-assignee-option :is(input:focus-visible, input:focus-visible + span) {
+ outline: none;
+}
+.new-item-route .route-assignee-option input { flex: none; margin: 0; accent-color: var(--accent); }
+.new-item-route .route-assignee-option span { min-width: 0; }
 :is(#review-new-item,[data-new-item-draft]) [data-producer-hint] {
  align-self: center; margin-right: 4px; color: var(--ink-2); font-size: 13px;
 }
 :is(#review-new-item,[data-new-item-draft]) textarea {
  display: block; width: 100%; min-width: 0; margin: 0; padding: 10px 12px; resize: vertical;
  border: 1px solid var(--line, #34332f); border-radius: 8px;
+ min-height: calc(3 * 1.45em + 22px);
  background: var(--bg, #121211); color: inherit; font: 16px/1.45 system-ui, sans-serif;
 }
 :is(#review-new-item,[data-new-item-draft]) textarea::placeholder { color: var(--ink-3, #9a988f); }
+/* In a short window the box stays on the bottom edge of the scrolled body, so three lines always show. */
+#review-new-item .new-item-body { --body-end: 20px; padding-bottom: var(--body-end); }
+#review-new-item textarea {
+ position: sticky; bottom: calc(-1 * var(--body-end)); z-index: 1;
+ box-shadow: 0 0 0 4px var(--card, #1a1a19);
+}
 :is(#review-new-item,[data-new-item-draft])[data-page-bug] textarea { resize: none; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-page-capture:not([hidden]) { display: flex; align-items: center; gap: 9px; margin: 0; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-page-capture input { margin: 0; width: 16px; height: 16px; accent-color: var(--accent); }
@@ -1297,6 +1366,9 @@ STYLE = '''
 :is(#review-new-item,[data-new-item-draft]) .sent-details h4 { margin: 0 0 11px; }
 :is(#review-new-item,[data-new-item-draft]) [data-bug-page-state] { margin: 0 0 12px; padding: 0 0 12px; border-bottom: 1px solid var(--line); }
 :is(#review-new-item,[data-new-item-draft]) [data-bug-page-state] dd { min-width: 0; overflow-wrap: anywhere; }
+:is(#review-new-item,[data-new-item-draft]) [data-bug-page-state] .page-address {
+ white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 :is(#review-new-item,[data-new-item-draft]) .sent-details p { margin: 8px 0 0; font-size: 13px; color: var(--ink-2); }
 :is(#review-new-item,[data-new-item-draft]) .sent-details .new-item-page-capture { font-size: 14px; }
 :is(#review-new-item,[data-new-item-draft]) .sent-details .new-item-previews { margin-top: 10px; }
@@ -1341,7 +1413,7 @@ STYLE = '''
 :is(#review-new-item,[data-new-item-draft]) .new-item-tip p { margin: 3px 0; color: #c3c2b7; white-space: pre-wrap; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-tip h4 { font-weight: 700; }
 :is(#review-new-item,[data-new-item-draft]) .capture-slot {
- position: relative; width: min(320px, 100%); aspect-ratio: 1440 / 1000; margin-top: 10px;
+ position: relative; width: min(240px, 100%); height: 104px; margin-top: 10px;
  overflow: hidden; background: var(--card); border-radius: 7px; border: 1px solid var(--line);
 }
 :is(#review-new-item,[data-new-item-draft]) .capture-slot a, :is(#review-new-item,[data-new-item-draft]) [data-taking] { position: absolute; inset: 0; }
@@ -1352,7 +1424,7 @@ STYLE = '''
 }
 :is(#review-new-item,[data-new-item-draft]) .capture-slot a:is(:hover, :focus-visible) span { border-color: var(--accent); }
 :is(#review-new-item,[data-new-item-draft]) [data-taking]:not([hidden]) {
- display: flex; justify-content: center; align-items: center; gap: 9px; color: var(--ink-2); font-size: 14px;
+ display: flex; justify-content: center; align-items: center; gap: 9px; padding: 10px; color: var(--ink-2); font-size: 13px;
 }
 :is(#review-new-item,[data-new-item-draft]) .capture-spinner {
  width: 14px; height: 14px; border: 2px solid var(--line);
@@ -1386,7 +1458,8 @@ STYLE = '''
  :is(#review-new-item,[data-new-item-draft]) footer { padding-bottom: 14px; }
  :is(#review-new-item,[data-new-item-draft]) .new-item-body { gap: 14px; }
 }
-'''
+''' + "".join(f':is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="{kind}"] {{ --item-icon: {color}; }}\n'
+          for kind, (_, color) in page_frame.ITEM_TYPE_STYLES.items() if kind != "task")
 
 
 SCRIPT = page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
@@ -1469,9 +1542,14 @@ function bindDraft(dialog, fresh = false) {
  const ownerReason = dialog.querySelector('[data-owner-reason]');
  const ownerReasonText = ownerReason.querySelector('span');
  const route = dialog.querySelector('[data-route]'), changeAssignee = dialog.querySelector('[data-route-change]');
- const routeProducer = route.querySelector('[data-route-producer]'), routeAssignee = route.querySelector('[data-route-assignee]');
- const routeAssigned = route.querySelector('[data-route-assigned]'), routeCopy = route.querySelector('[data-route-copy]');
- const assigneeChips = route.querySelector('[data-assignees]'), assigneeGroup = assigneeChips.closest('fieldset');
+ const routeAssignee = route.querySelector('[data-route-assignee]');
+ const routeAssigned = route.querySelector('[data-route-assigned]'), mockup = dialog.querySelector('[data-mockup]');
+ const assigneeGroup = route.querySelector('[data-assignees]');
+ const assigneeMenu = assigneeGroup.querySelector('[data-assignee-menu]');
+ const otherAssignees = assigneeMenu.querySelector('[data-other-assignees]');
+ const personnel = assigneeGroup.querySelector('[data-assignee-personnel]');
+ const assignment = changeAssignee.parentElement;
+ const assigneeMenuResize = new ResizeObserver(placeAssigneeChoices);
  changeAssignee.setAttribute('aria-controls', assigneeGroup.id);
  const words = form.elements.words, previews = dialog.querySelector('[data-previews]');
  const wordsPlaceholder = words.placeholder;
@@ -1498,12 +1576,12 @@ function bindDraft(dialog, fresh = false) {
  const fields = [...form.querySelectorAll('fieldset'), changeAssignee, words, includePage, closeButton,
                  dialog.querySelector('[data-cancel]')];
  let launcher, opening, token, recipients, images = [], sending = false;
- let draftId, keepDraft = false, ownerPage = '', launcherPage = '';
+ let draftId, keepDraft = false, ownerPage = '', launcherPage = '', rowRecipientPage = '';
  const isListPage = (page = ownerPage) => page === 'studio' || page === 'list';
  // Null means the user must choose again. An empty string means the page has no default.
  let selectedRecipient = '';
  let pageOwner = '';
- let assignees, selectedAssignee = null;
+ let assignees, selectedAssignee = null, pageAssignee = '';
  let captureSession, pageContext, savedItem;
  let awaitingEarlierSend = false, awaitingNativeRecovery = false, submittedDraft;
  let separateFromNativeDraft = false, nativeListEdit, separateListEdit;
@@ -1603,12 +1681,14 @@ function bindDraft(dialog, fresh = false) {
   words.readOnly = locked;
   includePage.disabled = sending || locked;
   changeAssignee.disabled = sending || locked;
+  if (changeAssignee.disabled) showAssigneeChoices(false);
   for (const button of previews.querySelectorAll('button')) button.disabled = sending || locked;
   for (const fieldset of form.querySelectorAll('fieldset')) fieldset.disabled = sending || locked;
   send.textContent = sending ? 'Sending…' : recovering ? 'Retry' : 'Send';
   laterButton.hidden = !canEditSeparateListDraft();
   laterButton.disabled = sending;
   sentDetails.hidden = scheduled;
+  mockup.hidden = !isReportKind(form.elements.kind.value);
   scheduledHelp.hidden = !scheduled || !!savedItem;
   words.placeholder = scheduled ? 'Enter the instruction, start time, and repeat.' : wordsPlaceholder;
   for (const input of kindInputs) {
@@ -1625,40 +1705,101 @@ function bindDraft(dialog, fresh = false) {
   else send.setAttribute('aria-describedby', producerHint.id);
  }
 
- function choiceChip(name, choice, selected) {
-  const chip = node('label', '', 'new-item-chip'), input = node('input');
+ function radioChoice(name, choice, selected, className) {
+  const label = node('label', '', className), input = node('input');
   input.type = 'radio';
   input.name = name;
   input.value = choice.id;
   input.checked = choice.id === selected;
   const face = node('span', choice.name);
   face.setAttribute('data-button-face', '');
-  chip.append(input, face);
-  return chip;
+  label.append(input, face);
+  return label;
+ }
+
+ function placeAssigneeChoices() {
+  if (assigneeGroup.hidden) return;
+  const anchor = assignment.getBoundingClientRect(), bounds = body.getBoundingClientRect(), gap = 6;
+  const top = bounds.top + gap, bottom = bounds.bottom - gap;
+  const aboveEdge = Math.min(anchor.top - gap, bottom), belowEdge = Math.max(anchor.bottom + gap, top);
+  const above = Math.max(0, aboveEdge - top), below = Math.max(0, bottom - belowEdge);
+  const scrollTop = assigneeGroup.scrollTop;
+  assigneeGroup.style.maxBlockSize = '';
+  const preferred = assigneeGroup.getBoundingClientRect().height;
+  const opensAbove = below < preferred && above > below;
+  assigneeGroup.toggleAttribute('data-above', opensAbove);
+  assigneeGroup.style.setProperty('--assignee-gap', `${opensAbove ? anchor.top - aboveEdge : belowEdge - anchor.bottom}px`);
+  assigneeGroup.style.maxBlockSize = `${opensAbove ? above : below}px`;
+  assigneeGroup.scrollTop = scrollTop;
+  if (!personnel.hidden) {
+   const focused = document.activeElement;
+   const chip = personnel.contains(focused) ? focused : personnel.querySelector('button[aria-pressed="true"]');
+   if (chip) revealAssigneeChoice(chip);
+  }
  }
 
  function showAssigneeChoices(open) {
+  if (open === !assigneeGroup.hidden) return;
   changeAssignee.setAttribute('aria-expanded', String(open));
   assigneeGroup.hidden = !open;
+  if (open) {
+   placeAssigneeChoices();
+   assigneeMenuResize.observe(body);
+   assigneeMenuResize.observe(assignment);
+  } else {
+   assigneeMenuResize.disconnect();
+   personnel.hidden = true;
+   assigneeMenu.hidden = false;
+  }
+ }
+
+ function revealAssigneeChoice(choice) {
+  const top = assigneeGroup.getBoundingClientRect().top + assigneeGroup.clientTop;
+  const bottom = top + assigneeGroup.clientHeight;
+  const row = choice.getBoundingClientRect();
+  if (row.bottom > bottom) assigneeGroup.scrollTop += Math.ceil(row.bottom - bottom);
+  else if (row.top < top) assigneeGroup.scrollTop += Math.floor(row.top - top);
+ }
+
+ function showStudioPersonnel() {
+  const alphabetical = new Intl.Collator(undefined, {sensitivity: 'base'});
+  const ordered = [...assignees].sort((a, b) => alphabetical.compare(a.name, b.name));
+  const chips = ordered.map(choice => {
+   const chip = node('button', choice.name, 'new-item-chip');
+   chip.type = 'button';
+   chip.value = choice.id;
+   chip.setAttribute('aria-pressed', String(choice.id === pageAssignee));
+   return chip;
+  });
+  personnel.replaceChildren(...chips);
+  personnel.hidden = false;
+  const firstFocus = chips.find(chip => chip.value === pageAssignee) || chips[0];
+  firstFocus.focus({preventScroll: true});
+  assigneeMenu.hidden = true;
+  assigneeGroup.scrollTop = 0;
+  placeAssigneeChoices();
+ }
+
+ function closeAssigneeChoices() {
+  showAssigneeChoices(false);
+  changeAssignee.focus({preventScroll: true});
  }
 
  function showRoute() {
   route.hidden = !assignees;
   if (route.hidden) return;
-  for (const input of assigneeChips.querySelectorAll('input'))
+  for (const input of assigneeMenu.querySelectorAll('input'))
    input.checked = input.value === (selectedAssignee ?? '');
   const producer = recipients.find(choice => choice.id === selectedRecipient);
   const assignee = assignees.find(choice => choice.id === selectedAssignee);
-  const kind = form.elements.kind.value || 'item';
   const subject = producer?.name || 'The producer';
-  routeProducer.textContent = producer?.name || 'a producer';
-  routeAssignee.textContent = assignee?.name || subject + ' assigns it';
-  routeAssigned.hidden = !assignee;
+  // List 1114: the owner of a Task does it, so a Task has no "assigns it" step.
+  const task = form.elements.kind.value === 'task';
+  routeAssignee.textContent = assignee?.name || (task ? subject : subject + ' assigns it');
+  routeAssigned.textContent = task ? 'does it' : 'assigned';
+  routeAssigned.hidden = !assignee && !task;
   changeAssignee.hidden = !producer || !assignees.length;
   if (changeAssignee.hidden) showAssigneeChoices(false);
-  routeCopy.textContent = producer && assignee
-   ? subject + ' tracks this ' + kind + ' and gives it to ' + assignee.name + '.'
-   : subject + ' tracks this ' + kind + ' and assigns it.';
  }
 
  function showRecipients() {
@@ -1675,7 +1816,7 @@ function bindDraft(dialog, fresh = false) {
   }
   recipientChips.replaceChildren();
   for (const recipient of available)
-   recipientChips.append(choiceChip('recipient_id', recipient, selectedRecipient));
+   recipientChips.append(radioChoice('recipient_id', recipient, selectedRecipient, 'new-item-chip'));
   showActionFailure(recipientStatus, selectedRecipient === null
    ? (assignees ? 'The producer you chose is unavailable.' : 'The recipient you chose is not available. Choose a recipient.')
    : available.length ? '' : (assignees ? 'No producers are available.' : 'No recipients are available.'));
@@ -1807,7 +1948,7 @@ function bindDraft(dialog, fresh = false) {
   return data;
  }
 
- async function loadOptions(signal, page = ownerPage) {
+ async function loadOptions(signal, page = rowRecipientPage || ownerPage) {
   const path = page ? endpoint + '?' + new URLSearchParams({page}) : endpoint;
   const response = await fetch(path, {cache: 'no-store', signal, headers: {'X-New-Item-Route': 'producer'}});
   const data = await responseData(response, 'Could not load recipients.');
@@ -1830,23 +1971,28 @@ function bindDraft(dialog, fresh = false) {
   }
  }
 
- function setOptions(data, newDraft = false, recipientName = '') {
+ function setOptions(data, newDraft = false) {
   token = data.token;
   sendNotice.textContent = data.send_disabled || '';
   sendNotice.hidden = !data.send_disabled;
   includePage.closest('label').hidden = !pageContext || !sendNotice.hidden;
   recipients = data.recipients;
-  assignees = ownerPage && Array.isArray(data.assignees) ? data.assignees : null;
+  assignees = ownerPage && Array.isArray(data.assignees)
+   ? [...new Map([...recipients, ...data.assignees].map(choice => [choice.id, choice])).values()] : null;
+  const pageRole = assignees?.find(choice => choice.id === data.page_assignee);
+  pageAssignee = pageRole?.id || '';
   pageOwner = data.page_owner || '';
-  ownerReasonText.textContent = data.page_owner_reason || '';
+  ownerReasonText.textContent = (rowRecipientPage ? data.row_recipient_reason : data.page_owner_reason) || '';
   if (newDraft) {
-   selectedRecipient = ownerPage ? pageOwner : recipients.find(recipient => recipient.name === recipientName)?.id || '';
-   selectedAssignee = assignees ? data.page_assignee || null : null;
+   selectedRecipient = pageOwner;
+   selectedAssignee = pageAssignee || null;
   }
   if (assignees && selectedAssignee !== null && !assignees.some(choice => choice.id === selectedAssignee))
    selectedAssignee = null;
-  const choices = assignees ? [{id:'', name:'None'}, ...assignees] : [];
-  assigneeChips.replaceChildren(...choices.map(choice => choiceChip('assignee_id', choice, selectedAssignee ?? '')));
+  const choices = assignees ? [{id:'', name:'None'}] : [];
+  if (pageRole) choices.push(pageRole);
+  assigneeMenu.replaceChildren(...choices.map(choice =>
+   radioChoice('assignee_id', choice, selectedAssignee ?? '', 'route-assignee-option')), otherAssignees);
   showRecipients();
   showRoute();
   updateSend();
@@ -2124,8 +2270,14 @@ function bindDraft(dialog, fresh = false) {
   ];
   if (state.notices.length) rows.push(['Error lines', state.notices.join('\n'), true]);
   if (state.script_errors.length) rows.push(['Script errors', state.script_errors.map(error => error.message).join('\n'), true]);
-  bugStateBox.querySelector('dl').replaceChildren(...rows.flatMap(([label, value, failed]) =>
-   [node('dt', label), node('dd', value, failed ? 'error-line' : '')]));
+  bugStateBox.querySelector('dl').replaceChildren(...rows.flatMap(([label, value, failed]) => {
+   const cell = node('dd', value, failed ? 'error-line' : '');
+   if (label === 'Address') {
+    cell.classList.add('page-address');
+    cell.title = value;
+   }
+   return [node('dt', label), cell];
+  }));
  }
 
  function hasCaptureSpace(image) {
@@ -2424,6 +2576,7 @@ function bindDraft(dialog, fresh = false) {
   }
   awaitingEarlierSend = true;
   form.elements.kind.value = draft.selectedKind || original.kind;
+  form.elements.mockup.value = original.mockup_first === false ? 'none' : 'first';
   selectedRecipient = original.recipient_id;
   selectedAssignee = original.assignee_id || null;
   words.value = original.words;
@@ -2559,6 +2712,7 @@ function bindDraft(dialog, fresh = false) {
  }
 
  function hideDialog() {
+  showAssigneeChoices(false);
   dialog.close();
   syncNewItemOpen();
   if (launcher?.isConnected) launcher.focus({preventScroll: true});
@@ -2571,7 +2725,7 @@ function bindDraft(dialog, fresh = false) {
   updateSend();
  }
 
- async function open(trigger, page, key, {kind = 'bug', recipientName = '',
+ async function open(trigger, page, key, {kind = 'bug', recipientPage = '',
                                         capture = {kind: 'none'}, shownTip = null} = {}) {
   if (dialog.open) {
    (savedItem ? done : words).focus({preventScroll: true});
@@ -2589,6 +2743,7 @@ function bindDraft(dialog, fresh = false) {
   if (!keepDraft || !submittedDraft) pageContext = ownerPage ? collectPageContext() : null;
   launcher = trigger;
   launcherPage = page;
+  rowRecipientPage = recipientPage;
   token = '';
   if (!draftId && !keepDraft) {
    const stored = isListPage() ? storedListDraft() : storedReportDraft(source);
@@ -2617,7 +2772,7 @@ function bindDraft(dialog, fresh = false) {
     nativeListEdit = undefined;
    }
   }
-  await openDraftForm({focus: keepDraft ? words : heading, newDraft, recipientName, resetScroll: true, initialKind});
+  await openDraftForm({focus: keepDraft ? words : heading, newDraft, resetScroll: true, initialKind});
  }
 
  function canCapturePage() {
@@ -2625,12 +2780,13 @@ function bindDraft(dialog, fresh = false) {
     isListPage() && ['list', 'studio'].includes(launcherPage));
  }
 
- async function openDraftForm({focus, newDraft = false, recipientName = '', resetScroll = false, initialKind = 'bug'}) {
+ async function openDraftForm({focus, newDraft = false, resetScroll = false, initialKind = 'bug'}) {
   token = '';
   sendNotice.hidden = true;
   sendNotice.textContent = '';
   recipients = null;
   assignees = null;
+  showAssigneeChoices(false);
   route.hidden = true;
   recipientChips.replaceChildren();
   pageOwner = '';
@@ -2676,7 +2832,7 @@ function bindDraft(dialog, fresh = false) {
    if (restored) showSubmittedDraft(restored);
    const data = await loadOptions(signal);
    if (signal.aborted) return;
-   setOptions(data, newDraft && !restored, recipientName);
+   setOptions(data, newDraft && !restored);
    if (focus === send && document.activeElement === initialFocus) send.focus({preventScroll: true});
    if (pageCapture.status === 'preparing') await pageCapture.ready;
    if (signal.aborted) return;
@@ -2690,7 +2846,53 @@ function bindDraft(dialog, fresh = false) {
  }
 
  form.addEventListener('input', editDraft);
- changeAssignee.addEventListener('click', () => showAssigneeChoices(assigneeGroup.hidden));
+ body.addEventListener('scroll', placeAssigneeChoices);
+ assignment.addEventListener('mousedown', event => {
+  if (!assigneeGroup.hidden && event.button === 0 &&
+      (changeAssignee.contains(event.target) || event.target.closest('label.route-assignee-option') &&
+       !event.target.matches('input'))) event.preventDefault();
+ });
+ changeAssignee.addEventListener('click', () => {
+  if (!assigneeGroup.hidden) {
+   closeAssigneeChoices();
+   return;
+  }
+  showAssigneeChoices(true);
+  const selected = assigneeMenu.querySelector('input:checked');
+  assigneeGroup.scrollTop = 0;
+  (selected || otherAssignees).focus({preventScroll: true});
+  revealAssigneeChoice(selected ? selected.labels[0] : otherAssignees);
+ });
+ otherAssignees.addEventListener('click', showStudioPersonnel);
+ personnel.addEventListener('click', event => {
+  const chip = event.target.closest('button');
+  if (!chip) return;
+  selectedAssignee = chip.value;
+  storeListDraft();
+  closeAssigneeChoices();
+  editDraft();
+ });
+ assigneeGroup.addEventListener('focusout', event => {
+  if (!assigneeGroup.contains(event.relatedTarget)) showAssigneeChoices(false);
+ });
+ assigneeGroup.addEventListener('click', event => {
+  if (event.target.matches('input')) closeAssigneeChoices();
+ });
+ assigneeGroup.addEventListener('keydown', event => {
+  if (event.key !== 'Enter' || !event.target.matches('input[name="assignee_id"]')) return;
+  event.preventDefault();
+  event.target.click();
+ });
+ dialog.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || assigneeGroup.hidden) return;
+  event.preventDefault();
+  event.stopPropagation();
+  closeAssigneeChoices();
+ });
+ dialog.addEventListener('click', event => {
+  if (!assigneeGroup.hidden && !changeAssignee.contains(event.target) && !assigneeGroup.contains(event.target))
+   showAssigneeChoices(false);
+ });
  bindConsoleDialog(dialog, close);
  dialog.querySelector('[data-cancel]').addEventListener('click', () => close());
  done.addEventListener('click', () => close({acknowledged: true}));
@@ -2699,11 +2901,11 @@ function bindDraft(dialog, fresh = false) {
   if (pending) return pending;
   const type = form.elements.kind.value, recipient = recipientChips.querySelector('input:checked');
   if (!recipient) throw new Error('Select a recipient.');
-  const kind = type === 'feedback' ? 'investigation' : type;
+  const kind = type;
   const payload = {request_id: ensureDraftId(), kind, recipient_id: recipient.value, words: words.value,
                    ...(ownerPage && {page: ownerPage, page_recipient: assignees ? 'producer' : 'selected'}),
                    ...(assignees && {assignee_id: selectedAssignee}),
-                   ...(type === 'feedback' && {notice: {kind: type}})};
+                   ...(isReportKind(type) && {mockup_first: form.elements.mockup.value !== 'none'})};
   if (kind === 'scheduled') return payload;
   if (includesPageCapture() && hasCaptureSpace() && pageCapture.status === 'preparing') {
    await pageCapture.ready;
@@ -2910,8 +3112,8 @@ function bindDraft(dialog, fresh = false) {
   return draft.dialog;
  }
  window.reviewNewItem = {
-  open: ({trigger, kind = 'question', recipientName, evidence: capture, tipPreview: shownTip}) =>
-   openDraft(trigger, '', 'step:' + capture.step_id, {kind, recipientName, capture, shownTip}),
+  open: ({trigger, kind = 'question', recipientPage, evidence: capture, tipPreview: shownTip}) =>
+   openDraft(trigger, '', 'step:' + capture.step_id, {kind, recipientPage, capture, shownTip}),
   evidenceLimits: Object.freeze(limits.buildEvidence)
  };
  document.addEventListener('click', event => {

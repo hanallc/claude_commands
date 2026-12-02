@@ -29,7 +29,9 @@ from scripts.lib import atomic_file, conf, git_exclude, waiting_rows
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import roster, send as message_send, sessions
-from scripts.production import production_admission, production_doc, record_store, showrunners, staff, worker
+from scripts.production import (
+    change_review, production_admission, production_doc, record_store, showrunners, staff, the_list, unit_move, worker,
+)
 from scripts.production.add_showrunner_test_support import write_guard_proof
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 from scripts.production.test_production_doc import enrolled_document
@@ -58,15 +60,17 @@ class EnrolledProductionShutdownTests(StaffTestCase):
         self.integration = self.root / "integration"
         self.environment = {**os.environ, **fixture_git_environment(self.root), "GIT_CONFIG_SYSTEM": os.devnull,
                             "XDG_STATE_HOME": str(self.root / "state"),
+                            "CHANGE_REVIEW_DIR": str(self.root / "change-review"),
                             "SHOWRUNNER_STATE_DIR": str(self.root / "showrunner")}
         self.enterContext(patch.dict(os.environ, self.environment, clear=True))
         _ = subprocess.run(["git", "init", "-qb", "main", str(self.repository)], env=self.environment, check=True)
         _ = commit_repository(self.repository, "Fixture", allow_empty=True, env=self.environment)
         _ = self.git("worktree", "add", "-qb", "integration", str(self.integration))
         self.document = self.repository / "docs/plans/fixture-production-live.md"
-        enrolled_document(self.document, self.integration, log="docs/plans/fixture-log.md")
+        enrolled_document(self.document, self.integration)
         owner = fixture_member(
-            "showrunner", name="fixture", doc=staff.LiveDoc(remote.local_machine(), self.document))
+            "showrunner", name="fixture", doc=staff.LiveDoc(remote.local_machine(), self.document),
+            showrunner_log=staff.ShowrunnerLog(Path("docs/plans/fixture-log.md")))
         self.owner_id = owner.id
 
     @property
@@ -79,7 +83,7 @@ class EnrolledProductionShutdownTests(StaffTestCase):
         return subprocess.run(["git", "-C", str(self.repository), *arguments], env=self.environment, check=True,
                               text=True, capture_output=True).stdout
 
-    def test_retirement_preserves_integration_and_waits_for_worktree_removal(self) -> None:
+    def test_retirement_removes_unit_worktrees_and_preserves_protected_branches(self) -> None:
         origin = self.root / "origin.git"
         _ = subprocess.run(["git", "init", "-q", "--bare", str(origin)], env=self.environment, check=True)
         _ = self.git("remote", "add", "origin", str(origin))
@@ -108,25 +112,111 @@ class EnrolledProductionShutdownTests(StaffTestCase):
             with self.subTest(branch=branch):
                 retiring = shutdown.RetiringUnit(production, unit.name, target, branch, unit)
                 with redirect_stderr(io.StringIO()) as notices:
-                    result = shutdown.retirement_remove(retiring, settings=settings)
+                    checked = shutdown.retirement_check(retiring, settings=settings)
+                    if kept:
+                        with self.assertRaisesRegex(shutdown.RetirementKeptWork, "protected production"):
+                            _ = shutdown.retirement_remove(retiring, checked, settings=settings)
+                    else:
+                        self.assertEqual(shutdown.retirement_remove(retiring, checked, settings=settings), [])
                 if kept:
-                    self.assertIn("protected production", result[0])
                     self.assertEqual(notices.getvalue(), "")
-                else:
-                    self.assertEqual(result, [])
-                    self.assertIn(f"kept for a manual removal list: {target}", notices.getvalue())
-                self.assertTrue(target.is_dir())
-                self.assertTrue(self.git("branch", "--list", branch))
-                self.assertTrue(self.git("ls-remote", "--heads", "origin", branch))
-                if not kept:
-                    _ = self.git("worktree", "remove", str(target))
-                    self.assertEqual(shutdown.retirement_remove(retiring, settings=settings), [])
                 self.assertEqual(target.exists(), kept)
                 self.assertEqual(bool(self.git("branch", "--list", branch)), kept)
                 self.assertEqual(bool(self.git("ls-remote", "--heads", "origin", branch)), keep_origin)
         self.assertTrue(self.integration.is_dir())
         self.assertTrue(self.git("branch", "--list", "integration"))
         self.assertTrue(self.git("ls-remote", "--heads", "origin", "integration"))
+
+    def test_retirement_moves_list_items_before_removal_and_keeps_them_on_retry(self) -> None:
+        parent = self.owner
+        worktree = self.root / "retiring"
+        unit = fixture_member("unit", name="fixture-retires", parent=parent.id,
+                              worktree=staff.PresentWorktree(remote.local_machine(), worktree))
+        first = fixture_member("producer", name="first")
+        second = fixture_member("producer", name="second")
+        config = self.root / "config"
+        _ = write_config_fixture(config / "console.conf", f"page.list.owner={first.id}\n")
+        with patch.dict(os.environ, {"CONF_DIR": str(config), "USER_ZONE": "UTC"}):
+            opened = the_list.add(first.id, "Open item", owner=unit.id, source="fixture", changes={})
+            untouched = the_list.add(first.id, "Other item", owner=parent.id, source="fixture", changes={})
+            _ = write_config_fixture(config / "console.conf", f"page.list.owner={second.id}\n")
+            delivered = the_list.add(second.id, "Delivered item", owner=unit.id, source="fixture",
+                                     changes={"state": the_list.ItemState.DELIVERED})
+            closed = the_list.add(second.id, "Closed item", owner=unit.id, source="fixture", changes={})
+            closed = the_list.close(second.id, closed.id, "Checked.", source="fixture")
+        settings_path = config / "production.conf"
+        _ = write_config_fixture(settings_path, "retire_command_timeout_seconds=5\n")
+        settings = conf.read(settings_path)
+        production = production_doc.read_production(parent)
+        retiring = shutdown.RetiringUnit(production, unit.name, worktree, "fixture", unit)
+        members = staff.authority_snapshot()
+        saved: dict[str, object] = {"pane_only": True, "session": unit.current_session, "worktree": str(worktree),
+                                    "checkout": str(self.integration), "branch": "fixture",
+                                    "pane_id": "", "pane_session": ""}
+        review = Path(self.environment["CHANGE_REVIEW_DIR"]) / "change-review - fixture.md"
+        review.parent.mkdir()
+        original = ("## To review\n| # | Change | Producer |\n| --- | --- | --- |\n"
+                    f"| C1 | Pending | {unit.id} |\n"
+                    "## Reviewed\n| # | Change | Producer | Verdict |\n| --- | --- | --- | --- |\n"
+                    f"| C2 | Reviewed | {unit.id} | works |\n"
+                    f"| C3 | Other owner | {second.id} | works |\n")
+        _ = review.write_text(original, encoding="utf-8")
+        expected = original.replace(str(unit.id), str(parent.id))
+
+        with (patch.object(change_review, "write_bytes_atomic", side_effect=OSError("fixture review write failed")),
+              patch.object(staff, "remove_unit_for_retirement") as remove,
+              self.assertRaisesRegex(shutdown.RetirementBeforeRemoval, "fixture review write failed")):
+            _ = shutdown.retire_local_unit(retiring, settings=settings, record=members, saved=saved)
+        remove.assert_not_called()
+        self.assertEqual(review.read_text(encoding="utf-8"), original)
+
+        def interrupt_removal(*_arguments: object) -> None:
+            self.assertEqual(review.read_text(encoding="utf-8"), expected)
+            raise OSError("fixture interrupted removal")
+
+        with (patch.object(staff, "remove_unit_for_retirement", side_effect=interrupt_removal),
+              self.assertRaisesRegex(shutdown.RetirementBeforeRemoval, "fixture interrupted removal")):
+            _ = shutdown.retire_local_unit(retiring, settings=settings, record=members, saved=saved)
+        self.assertEqual(staff.by_id(unit.id), unit)
+        review_time = review.stat().st_mtime_ns
+        moved: list[tuple[staff.StaffId, the_list.ListItem]] = []
+        for keeper, before in ((first.id, opened), (second.id, delivered), (second.id, closed)):
+            item = the_list.load(keeper, before.id)
+            entry = item.log[-1]
+            self.assertEqual(entry.what, the_list.FieldChange("Updated", {"owner": parent.id}))
+            self.assertEqual(entry.source, "agents retire")
+            self.assertEqual(item, replace(before, owner=parent.id, log=(*before.log, entry)))
+            moved.append((keeper, item))
+        with patch.object(shutdown, "run_retirement_cleanup", return_value=shutdown.RetirementResult.COMPLETE):
+            result = shutdown.retire_local_unit(retiring, settings=settings, record=members,
+                                                saved=shutdown.saved_retirement(unit))
+        self.assertIs(result, shutdown.RetirementResult.COMPLETE)
+        self.assertIsNone(staff.by_id(unit.id))
+        for keeper, item in moved:
+            self.assertEqual(the_list.load(keeper, item.id), item)
+        self.assertEqual(the_list.load(first.id, untouched.id), untouched)
+        self.assertEqual(review.read_text(encoding="utf-8"), expected)
+        self.assertEqual(review.stat().st_mtime_ns, review_time)
+
+    def test_retirement_forwards_the_list_move_before_removing_a_unit_on_mac(self) -> None:
+        parent = self.owner
+        unit = local_unit("fixture-retires", parent.id)
+        with (patch.object(sys, "platform", "darwin"),
+              patch.object(shutdown, "run_remote", return_value=(1, "The List read failed.")) as forward,
+              self.assertRaisesRegex(shutdown.RetirementBeforeRemoval, "The List read failed")):
+            shutdown.retirement_move_list_items(unit.id, parent.id)
+        forward.assert_called_once_with(["_retire-list-owner", unit.id, parent.id])
+
+    def test_retirement_remote_handler_moves_review_rows_for_the_current_showrunner(self) -> None:
+        parent = self.owner
+        unit = local_unit("fixture-retires", parent.id)
+        other = fixture_member("showrunner", name="other")
+        with (patch.object(the_list, "scan_list_records", return_value=()),
+              patch.object(change_review, "move_producer", return_value=[]) as move):
+            self.assertEqual(shutdown.main(["_retire-list-owner", unit.id, other.id]), 1)
+            move.assert_not_called()
+            self.assertEqual(shutdown.main(["_retire-list-owner", unit.id, parent.id]), 0)
+        move.assert_called_once_with(unit.id, parent.id, write=True)
 
     def test_live_rename_resumes_an_interrupted_branch_rename_without_changing_main(self) -> None:
         state = self.root / "showrunner"
@@ -184,6 +274,40 @@ class EnrolledProductionShutdownTests(StaffTestCase):
                                                             document=destination, strict=True))
         self.assertEqual((self.git("branch", "--show-current"), self.git("rev-parse", "HEAD"), index.read_bytes()),
                          ("main\n", head, before))
+
+    def test_unit_rename_records_the_main_and_extra_branch_targets(self) -> None:
+        sources = self.root / "sources"
+        output = self.root / "output"
+        config = self.root / "config"
+        _ = write_config_fixture(config / "build_folders.conf",
+            f"roots.workspace={sources}\nroots.build={output}\nroots.build.natedev={output}\n")
+        cases = (
+            ("pulse_shape", "pulse_wave", "worktree", "pulse_shape", "pulse_wave"),
+            ("synth", "voice", "review", "synth-review", "voice-review"),
+            ("oscillator", "tone", "worktree", "oscillator-worktree", "tone-worktree"),
+        )
+
+        def rename_owner(row: staff.StaffRow, name: str) -> staff.StaffRow:
+            return staff.rename(row.id, name)
+
+        with (patch.dict(os.environ, {"CONF_DIR": str(config)}),
+              patch.object(shutdown, "rename_owner", side_effect=rename_owner),
+              patch.object(shutdown, "rename_repair_displays", return_value=False),
+              patch.object(shutdown, "rename_send_notice"),
+              patch.object(unit_move, "continue_rename", return_value=False),
+              redirect_stdout(io.StringIO())):
+            for old, new, short_name, branch, expected in cases:
+                with self.subTest(branch=branch):
+                    source = sources / "main" / old / short_name
+                    source.parent.mkdir(parents=True)
+                    _ = self.git("worktree", "add", "-qb", branch, str(source))
+                    row = fixture_member("unit", name=old, parent=self.owner_id,
+                                         worktree=staff.PresentWorktree(remote.local_machine(), source))
+
+                    _ = shutdown.rename_apply_unit(shutdown.rename_plan(row.id, new))
+
+                    self.assertEqual(unit_move.pending_rename(row.id), unit_move.PendingRename(
+                        source, sources / "main" / new / short_name, branch, expected, new, branch_change=True))
 
 
 def pending_resume_row(row: staff.StaffRow) -> staff.StaffRow:
@@ -652,16 +776,26 @@ class ProducerCommandsTests(unittest.TestCase):
         case.setUp()
         self.addCleanup(case.doCleanups)
         unit = shutdown.retirement_find_unit("alpha", "alpha")
+        parent = staff.snapshot().parent_of(unit.staff_member)
+        assert parent is not None
         member = replace(unit.staff_member, id=staff.StaffId(fixture_runtime_id("fixed-retiring-holder")))
         self.assertNotEqual(member.id, member.current_session)
         unit = replace(unit, staff_member=member)
+        record = staff.StaffSnapshot((parent, member))
         holds = Path(os.environ["BUILD_HOLD_DIR"])
         fixed_hold = (holds / DIRECTOR).rename(holds / member.id)
-        with patch.object(shutdown, "retirement_remove", return_value=[]) as remove, \
-             patch.object(copies, "remove_trees") as trees, redirect_stdout(io.StringIO()) as output:
-            code = shutdown.retirement_clear_worktree(unit, settings=conf.read("production"),
-                record=staff.StaffSnapshot((member,)), pane_workers=[], pane=herdr.NoPane("alpha"), require_cleanup=True)
-        self.assertEqual(code, 0, output.getvalue())
+        settings = conf.read("production")
+        token = "a" * 32
+        assert isinstance(member.worktree, staff.PresentWorktree)
+        claim = staff.RetirementCheckoutClaim(token, member.worktree.machine, unit.worktree.resolve(), unit.worktree)
+        authority = staff.StaffSnapshot((parent,), retirement_cleanup={member.id: claim})
+        with (patch.object(staff, "authority_snapshot", return_value=authority),
+              patch.object(staff, "require_stopped"),
+              patch.object(shutdown, "retirement_remove", return_value=[]) as remove,
+              patch.object(copies, "remove_trees") as trees, redirect_stdout(io.StringIO()) as output):
+            code = shutdown.retirement_clear_worktree(unit, settings=settings, record=record,
+                pane_workers=[], pane=herdr.NoPane("alpha"), cleanup_token=token)
+        self.assertIs(code, shutdown.RetirementResult.COMPLETE, output.getvalue())
         self.assertIn(["build_hold.py", "release", "--holder", member.id], case.calls)
         self.assertFalse(fixed_hold.exists())
         remove.assert_called_once()

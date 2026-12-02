@@ -33,10 +33,11 @@ UNROUTED_FOLDER = ".review-link-unrouted"
 
 def routing_setting(file: str, key: str, *, sources: list[Path] | None = None) -> str:
     """Read a routing setting. A collector rejects recovery from an unreadable or invalid source."""
+    if sources is not None:
+        sources.append(conf.path(file))
     settings = conf.read(file)
     if sources is None:
         return settings.text(key)
-    sources.append(settings.source)
     result = settings.origin(key, str)
     if isinstance(result, conf.UsableLiveValue):
         return result.value
@@ -113,7 +114,7 @@ ChangeOwner = StaffRoutedChange | ShowrunnerOwnChange | UnroutedChange
 def producer_row(record: staff.StaffSnapshot, identity: staff.StaffId) -> staff.StaffRow | UnroutedChange:
     """Find the unit or showrunner that a Producer cell names.
 
-    The staff record keeps retired producers, so a retired unit still gives its row.
+    An old row with a removed worktree still gives its parent.
     """
     producer = record.by_id(identity)
     if producer is None:
@@ -221,6 +222,20 @@ def _remote_document_route(document: staff.LiveDoc | staff.WrappedDoc, *,
             else ReviewDocumentRoute.REMOTE_LEGACY)
 
 
+class UnroutedAlertPolicy(Enum):
+    SEND_WHEN_UNTRACKED = "send alerts when routing does not track sources"
+    LOG_ONLY = "log without sending alerts"
+
+
+unrouted_alert_policy: UnroutedAlertPolicy = UnroutedAlertPolicy.SEND_WHEN_UNTRACKED
+
+
+def set_unrouted_alert_policy(policy: UnroutedAlertPolicy) -> None:
+    """Set the alert policy for this process."""
+    global unrouted_alert_policy
+    unrouted_alert_policy = policy
+
+
 class StaffRouting:
     """Read fixed producer identities and staff parent edges."""
 
@@ -286,11 +301,11 @@ class StaffRouting:
 
     @cached_property
     def _configured_folder(self) -> Path:
-        return configured_lists_directory().resolve()
+        return configured_lists_directory(sources=self.sources).resolve()
 
     @cached_property
     def _review_root(self) -> Path:
-        return review_root()
+        return review_root(sources=self.sources)
 
     @cached_property
     def _root(self) -> staff.StaffRow | None:
@@ -382,7 +397,9 @@ class StaffRouting:
     def unrouted(self, review_list: Path, row: dict[str, str], note: str, producer: str) -> UnroutedChange:
         list_owner = self.list_owner(review_list)
         print(f"staff: {note[0].lower() + note[1:]} (change {list_owner}/{row['#']})", file=sys.stderr)
-        if self.sources is None and not row.get("Verdict") and _is_real_list(review_list, self._configured_folder) and self.record.production:
+        if (unrouted_alert_policy is UnroutedAlertPolicy.SEND_WHEN_UNTRACKED and self.sources is None
+                and not row.get("Verdict") and _is_real_list(review_list, self._configured_folder)
+                and self.record.production):
             root = self._review_root
             if not waits_for_user(review_list, row, root):
                 return UnroutedChange(note + "; no message goes out")

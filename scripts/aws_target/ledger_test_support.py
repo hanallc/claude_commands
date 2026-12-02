@@ -49,7 +49,7 @@ def numeric_settings(path: Path, values: dict[str, str]) -> None:
         else:
             lines.append(line)
     for key, value in values.items():
-        whole = key == "cost_explorer_unchanged_reads" or key.endswith(("_seconds", "_timeout_s", "_days"))
+        whole = key == "cost_explorer_unchanged_reads" or key.endswith(("_seconds", "_timeout_s", "_days", ".daily_limit"))
         form = "whole" if whole else "range"
         if key in ("connect_timeout_s", "leftover_timeout_s"):
             form = "range"
@@ -247,10 +247,14 @@ class AwsSettingsFixture(unittest.TestCase):
     root: Path = Path()
     settings: Path = Path()
     state: Path = Path()
+    limit_notices: list[ledger.LimitEvent] = []
 
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # A limit refusal sends its notice at once; the fixture keeps it instead of the real sender.
+        self.limit_notices = []
+        _ = self.enterContext(mock.patch.object(ledger, 'send_limit_event', side_effect=self.keep_limit_notice))
         # The fixture state lives in a temporary folder, so a sync to disk only costs time.
         _ = self.enterContext(fsync_skipped())
         self.settings = account_fixture_path(self.root)
@@ -268,6 +272,12 @@ class AwsSettingsFixture(unittest.TestCase):
             del os.environ[name]
         # A test in a detached run must not add gate controllers to the live run slice index.
         _ = os.environ.pop(process_stop.DETACHED_SLICE_ENV, None)
+        # A test tick must not start a real price read process.
+        _ = self.enterContext(mock.patch('scripts.aws_target.aws_target.start_price_read'))
+
+    def keep_limit_notice(self, event: ledger.LimitEvent) -> bool:
+        self.limit_notices.append(event)
+        return True
 
     def fixture_environment(self) -> dict[str, str]:
         return {"CONF_DIR": str(self.root)}

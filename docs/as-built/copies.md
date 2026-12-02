@@ -17,6 +17,20 @@ The repo word and unit select the parent folder under the host's build root.
 The maker takes the lowest free existing number or creates the smallest missing number.
 An identical nested committed proof can reuse its held copy.
 A run can still wait for normal build admission.
+
+`copies.py run` detaches a run that a Claude staff session types in its shell (List 1079).
+`detach_run` starts the same call under `detached_runs.py start` and returns its status at once.
+The run keeps its queue place through a stop of the session, and its result arrives as a message.
+`session_call.typed_by_session` reads the call's parent processes: only shells can stand between the call and `claude`.
+These calls run attached: a call from another program, a Codex call, a call with `UNIT_DETACHED_RUN`, and a call from a session without a staff row.
+A director with no open run keeps its detached records in its staff folder (`unit_runs.staff_run_folder`).
+List 1112 gives the source checkout a shared lock during snapshot preparation.
+A unit rename takes the exclusive lock before it moves the checkout.
+The run releases the source claims and leaves the source directory when its snapshot is ready.
+The detached run records this release before it waits for admission or starts the command.
+The rename keeps the run ID, the queue place, and the numbered copy paths.
+A remote Verify step finds the current checkout through the linked Git admin directory.
+It checks that directory against the identity saved with the snapshot.
 The AWS gate takes its assigned numbered copy under `~/build/hana/aws-hana`.
 
 The Hana AWS guest uses its main checkout at `~/rust/hana` for bundle fetches.
@@ -138,6 +152,48 @@ The check inspects these entries without following symbolic links.
 
 `copies.py list` reads numbered copy leases and remote mirror rows.
 `copies.py remove` removes owned legacy editable copies and remote mirrors.
+It also releases the caller unit's idle numbered copies in each repository, or only in the `--repo` repository (List 1091).
+Each copy is checked under its claim lock with `build_copies.claim_unused_build_folder`.
+A held copy, a copy with a keep file, or a copy with a live borrower stays, and the command prints `kept <path>: <reason>`.
+A released copy loses its folder, its `.lease.json` and `.lock` files, and its `.git/worktrees` entry.
+The lease records the removal before the delete, so a later `remove` finishes an interrupted release.
+Each release prints `removed <path>` and writes one `sweep_trim` build log row with the `copy release` cause and the `whole` extent.
+
+`copies.py remove --copy <path>` removes one numbered copy of the caller's unit, or of a unit that the caller runs as showrunner.
+A showrunner can also remove a copy whose unit name no active staff row holds, an empty unit name included (List 969).
+When removed staff rows name that unit, only the showrunner that the unit reported to can remove the copy.
+It removes the copy and its Git worktree entry under the claim lock, and it refuses a busy, kept, borrowed or unverified copy.
+When the copy folder is gone, it removes only the lock and lease pair, under the free lock.
+The command also accepts a direct test run at `/build/<repo>/<unit>/<short>/test-runs/<name>` or its remaining lock and lease pair.
+It removes the direct test run only when the lease proves that the owner process has ended.
+The command accepts a named gate parent at `/build/test-runs/<repo>/<unit>/<name>` when the name identifies a worktree output.
+It prunes a named gate parent only when it is empty and its worktree output is absent.
+A symbolic link at the output path counts as present.
+The output claim lock prevents output creation during pruning.
+After pruning, it removes the unit parent if it is empty.
+It also checks those parents after it removes an ended gate test run or its remaining lock and lease pair.
+The command accepts an empty build unit folder at `/build/<repo>/<unit>`.
+It holds the unit allocation lock during removal.
+The command removes finished worktree output at `/build/<repo>/<unit>/<short>` even in report mode.
+The command and the sweep share their output checks in `scripts/lib/finished_output.py`.
+The worktree must be absent and the output must pass the sweep's lease, process use, and removal guard checks.
+The guard treats `claude` as a build repository and checks its output against the configured path templates.
+It refuses legacy `claude/scratch` paths because it reserves the unit name `scratch`.
+The command checks again while it holds the worktree move lock, the output claim, and the output lease.
+The command records the output removal in the build log.
+For an absent build unit folder, only the retired unit's showrunner can remove its claim locks and allocation lock.
+Any showrunner can remove those locks if the staff record has no row for the unit.
+An active unit's locks stay.
+Every existing lock must be free.
+The command holds the unit claim lock and allocation lock during cleanup. It creates either lock if it is absent.
+It removes locks that it creates without writing a record or a removal line for them.
+If the lock tree changes before removal starts, the command keeps the locks that it found.
+The command syncs the lock path and caller's staff name to the build log before it unlinks a pre-existing lock.
+It then checks that the file still has the locked inode.
+If the sync or inode check fails, the command keeps that lock and stops.
+The command removes the allocation lock last.
+The command refuses symbolic links in the lock tree.
+Numbered copies, their lock files and their lease files leave only through this command, never by hand.
 `gates_root()` reads the configured build root without creating it.
 The two-day sweep lists idle numbered copies with expired use stamps for manual review.
 See [Build folders](build-folders.md#numbered-copies-and-removal) for the lock and removal rules.
@@ -172,16 +228,48 @@ Cancellation closes its acquired descriptors.
 The lock files retain their inodes.
 
 `copies.py remove` takes the owner from the caller's staff row and includes that owner's remote mirrors within the repository scope.
-Retirement and production cleanup use the same removal path before deleting source trees or production state.
+Retirement and production cleanup use the same removal path.
+Removal of a retired staff record starts copy cleanup after the authority publishes its receipt.
+A pre-check reads the staff owner before copy creation or transfer.
+Publication holds the mirror lease, enters admission, then takes `records.lock`. Retirement holds the staff slots and tries the mirror leases without waiting.
+Publication waits for the staff slot up to `staff.operation_lock_seconds` or the caller's remaining deadline, whichever is shorter.
+After the wait, publication reads the staff owner again even if the slot remains busy.
+Publication refuses a pending cleanup receipt or an absent owner.
+A live owner can publish from either workstation.
+Publication prints one warning if it cannot read the staff authority and proceeds.
+Publication without the slot can race retirement.
+The copyintent follow-up adds a durable creation record so retirement can find the copy.
+Transfers and clone setup use their copy leases.
+When admission refuses publication, the creator leaves the copy and reports its host and path.
+Scratch hand-over keeps the source record when admission refuses the destination owner.
+Admission, discovery, and cleanup treat equivalent UUID spellings as one owner.
+An implicit clone has a local task record.
+The sender saves the mirror lease path before publication.
+If a marker remains after interruption, cleanup checks the host, path, and task in the registry while it holds the mirror lease.
 Busy removal names the holder session and mirror path.
-A host connection failure marks the local mirror record for deferred removal, so retirement can finish.
+A host connection failure marks the local mirror record for deferred removal.
+When a staff receipt authorizes cleanup, the mirror record keeps its token and the staff receipt stays pending.
+Run `agents retire ID` again to retry a mirror that has a receipt token.
 Removal tries an unreachable host only once per call.
-`register_remote` retries deferred removals after the next successful copy or remote clone on that host.
+`register_remote` retries ordinary deferred removals after the next successful copy or remote clone on that host.
 Registration replaces the current path's record first, so reuse clears its removal mark.
 A failed retry keeps the mark and prints one anomaly without failing the copy.
 A successful retry removes the record.
 Removal requires a zero status marker from the remote command before it deletes the local record.
-Authentication failures and remote removal refusals still raise `RemoteMirrorKept` and prevent retirement.
+The caller uses `git_timeout_seconds` for the removal SSH command.
+It reserves time for SSH startup, child termination, and the reply.
+It passes the remaining allowance in `COPIES_REMOVAL_DEADLINE_SECONDS`.
+The receiver starts one monotonic deadline from that allowance.
+Older receivers ignore the environment value.
+The receiver uses its configured timeout when the environment value is absent.
+Both claim readers, the record lock, and the receipt read use the time left.
+An expired deadline keeps the mirror and any pending receipt.
+Authentication failures and remote removal refusals raise `RemoteMirrorKept`.
+Receipt-based mirror removal checks the current authority receipt while it holds the mirror lease.
+A mirror removal measures the tree with `du -sk` first.
+When the tree is gone and the size was not zero, it writes one `sweep_trim` build-log row.
+The row has the `mirror removal` cause and the `whole` extent. A failed write prints one line.
+Mirror hosts that do not own the staff record read it from natedev over SSH.
 A kept local tree prints one line, and retirement continues.
 The tmp sweep lists eligible local trees for vetted manual removal.
 Another owner's records remain.

@@ -142,12 +142,12 @@ An undelivered tick replaces the previous queued tick for that instance.
 | `remove <instance>` | Deletes the instance directory. Exits 0 when it is already gone. |
 | `status <instance>` | Target, interval, enabled or stopped, `next_due`, `last_sent`, `last_restart`, `last_tick`, last five `fire.log` lines. |
 | `status` | One line per instance (`<name> every N min next HH:MM enabled\|stopped`), then `last_tick`. |
-| `health <instance>` | Exit 1 if the instance is missing, the last tick is missing or older than 120 s, or the last two results failed. Print the reason. Otherwise exit 0 with `ok` or `ok: stopped`. |
+| `health <instance>` | Exit 1 if the instance is missing or the last tick is missing or older than 120 s. Print `ok: stopped` for a stopped instance. Check the results of an enabled instance as described below. |
 | `tick` | The job's verb. Always exits 0. |
 
-For a send job, health reports `failing: last two sends exit a, b` when both sends exit nonzero.
-For a run-only job, health reports both results, for example `failing: last two runs exit 3, timeout`.
-Health uses `run result` lines because older run logs omit successes.
+For a send job, health exits 1 with `failing: last two sends exit a, b` when the last two sends exit nonzero.
+For a run-only job, health uses the latest `run result` line. It exits 1 with `failing: last run exit <N>` for a nonzero exit or `failing: last run timeout` for a timeout.
+Health exits 0 with `ok` when the results pass these checks or a run-only job has no `run result` line.
 
 `restart`, `start`, `resume`, `interval`, `fire` and a fresh `new` print exactly one line `next_due=<epoch> (<YYYY-MM-DD HH:MM TZ>)`, in local time.
 
@@ -160,7 +160,7 @@ Health uses `run result` lines because older run logs omit successes.
 - **any other nonzero**: skip, logged as `skip check exit <rc>`.
 - Not finished within `TIMEOUT`: killed, logged as `skip check timeout`.
 
-`production_check.sh <staff id>` reads the document through the showrunner's staff row. It reads `Status: PRODUCTION — <word>` and exits 0 for `running`, 2 for `wrapped`, or 1 otherwise. A missing document or status line also exits 1. For a running production, the check first runs `log_backup.py <staff id>` with the same argument. That command keeps dated copies of the production's LOG; see LOG backups in `docs/as-built/showrunner-automation.md`. A failed copy prints to stderr and does not change the check's exit code.
+`production_check.sh <staff id>` reads the document through the showrunner's staff row. It reads `Status: PRODUCTION — <word>` and exits 0 for `running`, 2 for `wrapped`, or 1 otherwise. A missing document or status line also exits 1. For a running production, the check first runs `log_backup.py <staff id>` with the same argument. That command gets the log path from the showrunner's staff row. It keeps dated copies of the log. See LOG backups in `docs/as-built/showrunner-automation.md`. A failed copy prints to stderr and does not change the check's exit code.
 
 `direct_run.active_run(session_id)` reads the director's open run from staff.
 It returns no run when the row has no pointer or the run has no recent writes.

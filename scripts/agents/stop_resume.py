@@ -42,7 +42,7 @@ from scripts.accounts import accounts, moves
 from scripts.production.staff import STAFF_ROOT
 from scripts.whoami import account as account_reader
 from scripts.whoami import agent_accounts, note_file
-from scripts.lib import agent_program, conf, lock_holder, models_registry, nix_env, operation_deadline, session_folder
+from scripts.lib import agent_program, conf, limit_stops, lock_holder, models_registry, nix_env, operation_deadline, session_folder
 from scripts.lib.probe_session import PROBE_ENV
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
@@ -497,10 +497,14 @@ def _confirm_producer_opening(request: ProducerFirstStart, opening: PendingProdu
                 raise ValueError("a resend requires a malformed Codex rollout line")
             if not resend and isinstance(cursor.readability, UnprovedCodexRollout):
                 raise OSError(reason(cursor.readability))
+            start_seconds = conf.read("shutdown").number("start_seconds")
+            began = monotonic()
             proof = client.submit_opening_prompt(pending.pane, herdr.OpeningPrompt(
                 text, transcript, cursor=cursor, resend_once=resend),
-                opening.since, int(conf.read("shutdown").number("start_seconds") * 1000))
+                opening.since, int(start_seconds * 1000))
             if isinstance(proof, herdr.PromptNotSubmitted):
+                _record_start_spent(start_seconds, start_seconds, began,
+                                    f"opening prompt of producer {request.name}: not confirmed")
                 state = cursor.readability
                 raise OSError(reason(state) if isinstance(state, UnprovedCodexRollout) and not resend else proof.reason)
         _write_producer_reservation(request, replace(pending, opening=ConfirmedProducerOpening(identity)))
@@ -644,11 +648,19 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
             client.run_in_pane(pending.pane, ["eval", herdr.agent_alias_script(kind, {}) + shell_setup], terminal=pending.terminal)
             folder_member = (session_folder.Member(str(member.id), member.name) if isinstance(member, staff.StaffRow)
                              else session_folder.FolderOwner.UNSTAFFED)
-            outcome = herdr.start_agent(client.session, pending.pane, kind,
-                trust_arguments(kind, str(request.folder), arguments), herdr.NoOpeningPrompt(),
-                int(conf.read("shutdown").number("start_seconds") * 1000), agent=request.name,
-                claude_pane=herdr.ClaudePaneLaunch(folder_member, pending.terminal))
+            start_seconds = conf.read("shutdown").number("start_seconds")
+            started_at = monotonic()
+            work = f"first start of producer {request.name}: {kind} start not confirmed"
+            try:
+                outcome = herdr.start_agent(client.session, pending.pane, kind,
+                    trust_arguments(kind, str(request.folder), arguments), herdr.NoOpeningPrompt(),
+                    int(start_seconds * 1000), agent=request.name,
+                    claude_pane=herdr.ClaudePaneLaunch(folder_member, pending.terminal))
+            except Exception:
+                _record_start_spent(start_seconds, start_seconds, started_at, work)
+                raise
             if isinstance(outcome, herdr.PromptNotSubmitted):
+                _record_start_spent(start_seconds, start_seconds, started_at, work)
                 raise OSError(outcome.reason)
         entry = client.producer_admission_launch(pending.pane, kind)
         home = pane_launch.config_home(entry, record=staff.StaffSnapshot(()))
@@ -1258,6 +1270,8 @@ def _stop(session: str, kind: str = "", *,
         else:
             return Stopped(identity, live.pid)
         if _same_process(live.pid, started):
+            limit_stops.record(limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), stop_grace,
+                               f"session {identity} (pid {live.pid}) still ran after SIGTERM")
             try:
                 if not herdr.check_native_target(live.pid, kind, proved):
                     return StopFailed(identity, "process identity changed; no signal sent")
@@ -1294,7 +1308,8 @@ NO_WORKERS_TO_KEEP_RUNNING: frozenset[StaffId] = frozenset()
 def stop_unit_workers(unit: StaffId, record: StaffSnapshot, *,
                       codex: herdr.CodexConversations | None = None,
                       keep_running: frozenset[StaffId] = NO_WORKERS_TO_KEEP_RUNNING,
-                      failures: dict[StaffId, str] | None = None) -> list[str]:
+                      failures: dict[StaffId, str] | None = None,
+                      report_read_failure: bool = True) -> list[str]:
     """Stop the selected workers concurrently and retain every staff row."""
     from scripts.herdr import worker_panes
     from scripts.agents import restart
@@ -1322,7 +1337,8 @@ def stop_unit_workers(unit: StaffId, record: StaffSnapshot, *,
         reason = " ".join(str(error).splitlines())
         unresolved = [f"{unit}: {reason}"]
         failed = {row.id: reason for row in members}
-        print(f"anomaly: {unresolved[0]}", file=sys.stderr)
+        if report_read_failure:
+            print(f"anomaly: {unresolved[0]}", file=sys.stderr)
     if failures is not None:
         failures.update(failed)
     return unresolved
@@ -1540,6 +1556,8 @@ def _start_session(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, a
         if remaining > 0:
             time.sleep(min(0.5, remaining))
     else:
+        limit_stops.record(limit_stops.ConfigLimit("shutdown", "start_seconds"), start_seconds,
+                           f"resume of session {entry['session_id']}: never started")
         raise herdr_types.HerdrFailure("never started")
     if isinstance(live, sessions.SessionLivenessUnknown):
         raise herdr_types.HerdrFailure(live.reason)
@@ -1554,8 +1572,11 @@ def _start_session(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, a
         print(f"{entry['session_id']}: prompt identity anomaly: observed {identity}", file=sys.stderr)
         return live
     opening = herdr.OpeningPrompt(message, transcript, cursor=cursor)
-    outcome = client.submit_opening_prompt(tab.pane_id, opening, launched_at, int(operation_deadline.remaining(start_seconds) * 1000))
+    allowed = operation_deadline.remaining(start_seconds)
+    began = monotonic()
+    outcome = client.submit_opening_prompt(tab.pane_id, opening, launched_at, int(allowed * 1000))
     if isinstance(outcome, herdr.PromptNotSubmitted):
+        _record_start_spent(start_seconds, allowed, began, f"resume message to session {identity}: not confirmed")
         print(f"{identity}: prompt anomaly: {outcome.reason}", file=sys.stderr)
     return live
 
@@ -1747,7 +1768,7 @@ def _resume_from_names(session: str, names: LaunchNames, *, why: str, to: str | 
     record = names.tab_record
     retired = next((row for row in record.retired_producers if session in (row.name, row.id, row.current_session)), None)
     if retired is not None:
-        return ResumeFailed(session, f"{retired.name}: retired; use agents resume {retired.name} --retired")
+        return ResumeFailed(session, f"{retired.name}: old retirement record. Use agents retire {retired.id} to remove the record.")
     member = record.by_member_reference(session)
     matches = [row for row in record.rows if row.name == session or row == member]
     candidates = ", ".join(f"{row.name} ({row.id})" for row in matches[:5])
@@ -1755,6 +1776,8 @@ def _resume_from_names(session: str, names: LaunchNames, *, why: str, to: str | 
         return ResumeFailed(session, f"ambiguous name; candidates: {candidates}")
     if matches:
         member = matches[0]
+        if isinstance(member.worktree, staff.RemovedWorktree):
+            return ResumeFailed(session, f"{member.name} is retired. Use agents retire {member.id} to remove the record.")
         machine = member_machine(member)
         if machine and machine != remote.local_machine():
             route = remote.machine_alias(machine)
@@ -1985,6 +2008,12 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         entry["session_id"] = identity
         entry["cwd"] = str(worktrees.moved_launch_folder(Path(entry["cwd"])))
         entry["environment"] = names.environment(entry)
+        if kind == "claude":
+            from scripts.worktree import worktree_links
+
+            placed = worktree_links.place_conversation(identity, Path(entry["cwd"]))
+            if isinstance(placed, worktree_links.ConversationKept):
+                print(f"{identity}: conversation anomaly: file kept in place: {placed.reason}", file=sys.stderr)
 
         source = pane_launch.config_home(entry, record=names.tab_record)
         source_label = ""
@@ -2102,11 +2131,19 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             if isinstance(prepared, nix_env.Refused):
                 raise OSError(str(prepared))
             attempt_pane = tab.pane_id
-            launched = herdr.launch_prepared_agent(client.session, herdr.ExistingPane(tab.pane_id, ""), prepared, kind,
-                trust_arguments(kind, entry["cwd"], resume_arguments(entry)), herdr.NoOpeningPrompt(),
-                int(operation_deadline.remaining(conf.read("shutdown").number("start_seconds")) * 1000),
-                agent=entry["name"] or identity, client=client)
+            start_seconds = conf.read("shutdown").number("start_seconds")
+            allowed = operation_deadline.remaining(start_seconds)
+            began = monotonic()
+            work = f"resume of Codex session {identity}: start not confirmed"
+            try:
+                launched = herdr.launch_prepared_agent(client.session, herdr.ExistingPane(tab.pane_id, ""), prepared, kind,
+                    trust_arguments(kind, entry["cwd"], resume_arguments(entry)), herdr.NoOpeningPrompt(),
+                    int(allowed * 1000), agent=entry["name"] or identity, client=client)
+            except Exception:
+                _record_start_spent(start_seconds, allowed, began, work)
+                raise
             if isinstance(launched.outcome, herdr.PromptNotSubmitted):
+                _record_start_spent(start_seconds, allowed, began, work)
                 raise herdr_types.HerdrFailure(launched.outcome.reason)
             if message:
                 client.prompt(tab.pane_id, message, target=identity)
@@ -2187,11 +2224,23 @@ def _watch_resume(identity: str, pane: str, account: str,
 
 _STOP_RESUME_PROGRAM = Path(__file__).resolve()
 _DETACHED_START_SECONDS = 15
+_WARN_SEND_SECONDS = 15
 _MOVE_INITIATOR_ENV = "ACCOUNTS_MOVE_INITIATOR"
 
 
 class DetachedStartupUnconfirmed(OSError):
     """The launcher could not confirm whether it released the child."""
+
+
+def _record_detached_start_stop(task: str) -> None:
+    limit_stops.record(limit_stops.CodeLimit("scripts/agents/stop_resume.py _DETACHED_START_SECONDS"),
+                       _DETACHED_START_SECONDS, f"detached {task} start not confirmed")
+
+
+def _record_start_spent(start_seconds: float, allowed: float, began: float, work: str) -> None:
+    """Record a herdr start or prompt that failed after it used the time shutdown start_seconds gave it."""
+    limit_stops.record_spent(limit_stops.ConfigLimit("shutdown", "start_seconds"), start_seconds, allowed,
+                             monotonic() - began, work)
 
 
 def _with_options(command: list[str], *options: str) -> list[str]:
@@ -2209,7 +2258,12 @@ def _launch_mac_with_log(command: list[str], environment: dict[str, str], log_fd
                                  start_new_session=True, stdin=subprocess.DEVNULL, stdout=log_fd, pass_fds=(ready_fd,))
             child.close()
             parent.settimeout(_DETACHED_START_SECONDS)
-            if parent.recv(1) != b"1":
+            try:
+                ready = parent.recv(1)
+            except TimeoutError:
+                _record_detached_start_stop(command[2])
+                raise
+            if ready != b"1":
                 raise OSError("The detached move exited before it confirmed readiness")
             try:
                 parent.sendall(b"1")
@@ -2225,6 +2279,7 @@ def _launch_mac_with_log(command: list[str], environment: dict[str, str], log_fd
         finally:
             os.close(ready_fd)
         if not select.select([read_fd], [], [], _DETACHED_START_SECONDS)[0]:
+            _record_detached_start_stop(command[2])
             raise subprocess.TimeoutExpired(command, _DETACHED_START_SECONDS)
         if not os.read(read_fd, 1):
             raise OSError("The detached process exited before it confirmed the log claim")
@@ -2296,6 +2351,8 @@ def _detach(arguments: list[str], task: str, *, program: Path = _STOP_RESUME_PRO
                                    capture_output=True, text=True, errors="replace" if batch_launch else None,
                                    check=True, timeout=_DETACHED_START_SECONDS)
             except (OSError, subprocess.SubprocessError) as error:
+                if isinstance(error, subprocess.TimeoutExpired):
+                    _record_detached_start_stop(arguments[0])
                 if not batch_launch:
                     if isinstance(error, subprocess.TimeoutExpired):
                         raise DetachedStartupUnconfirmed(str(error)) from error
@@ -2314,10 +2371,14 @@ def _detach(arguments: list[str], task: str, *, program: Path = _STOP_RESUME_PRO
         _ = subprocess.Popen(command, env=environment, start_new_session=True,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
-        _ = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", "--no-block",
-                            "env", "-u", "CLAUDE_CODE_SESSION_ID", *origin, *command],
-                           env=environment, stdin=subprocess.DEVNULL, capture_output=True,
-                           text=True, check=True, timeout=15)
+        try:
+            _ = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", "--no-block",
+                                "env", "-u", "CLAUDE_CODE_SESSION_ID", *origin, *command],
+                               env=environment, stdin=subprocess.DEVNULL, capture_output=True,
+                               text=True, check=True, timeout=_DETACHED_START_SECONDS)
+        except subprocess.TimeoutExpired:
+            _record_detached_start_stop(arguments[0])
+            raise
     return log
 
 
@@ -2406,9 +2467,17 @@ def _send_move_push(push: RenderedPush, key: str) -> bool:
     return True
 
 
+# The Restart failed row on the Alerts page (scripts/alerts/registry.py).
+RESTART_FAILED_ALERT = 40
+
+
 def send_restart_failure(identity: str, notice: RestartFailureNotice) -> bool:
+    """Push the failed restart to nate. A switched-off alert counts as sent."""
+    from scripts.alerts import switch
     from scripts.notify.push_texts import render
 
+    if not switch.allowed(RESTART_FAILED_ALERT):
+        return True
     account = notice["account"]
     generation = notice["generation"]
     key = sha256(f"{identity}\0{account}\0{generation}".encode()).hexdigest()
@@ -2442,7 +2511,7 @@ def _early_exit(identity: str, pane: str, account: str, elapsed: float, *, reque
     notice = None
     if not _move_resume.get() and environment.get(PROBE_ENV) != "1":
         unique = bool(session_name) and len(pane_launch.named_references(session_name, record, entries)) == 1
-        reserved = any(session_name == producer.name for producer in record.retired_producers)
+        reserved = any(session_name == row.name for row in record.retired_producers)
         reference = session_name if unique and not reserved else identity
         notice = unit_watchdog.RestartFailureNotice(account=account, generation=generation,
                                                     session=session_name, reference=reference)
@@ -2473,9 +2542,14 @@ def _warn_session(session: str, target: str, why: str, seconds: int) -> None:
     tab = _tab_of(session)
     if isinstance(tab, SessionNotFound):
         return
-    _ = subprocess.run(session_send.send_argv("--to", f"session:{tab.session_id}", "--from", "shutdown",
-        "--text", f"Account move in {seconds} seconds: {why}. You will resume on {target}; continue your work and workers."),
-        capture_output=True, timeout=15, check=False)
+    try:
+        _ = subprocess.run(session_send.send_argv("--to", f"session:{tab.session_id}", "--from", "shutdown",
+            "--text", f"Account move in {seconds} seconds: {why}. You will resume on {target}; continue your work and workers."),
+            capture_output=True, timeout=_WARN_SEND_SECONDS, check=False)
+    except subprocess.TimeoutExpired:
+        limit_stops.record(limit_stops.CodeLimit("scripts/agents/stop_resume.py _WARN_SEND_SECONDS"),
+                           _WARN_SEND_SECONDS, f"account move warning to {session}")
+        raise
 
 
 def _prepare_move_request(reference: str, plan: MoveStopTarget, target: str, why: str, cause: moves.MoveCause,
@@ -2917,7 +2991,13 @@ def _publish_move_progress(record: moves.TrackedMove, *, ended: bool = False) ->
         print(f"shutdown: could not write move progress ({type(error).__name__})", file=sys.stderr)
 
 
-def _write_move_progress(batch: MoveBatch, session: str, result: MoveResult | moves.MemberMoving, *,
+@dataclass(frozen=True)
+class MemberStopConfirmed:
+    """The member's old session stopped; its start on the target follows."""
+
+
+def _write_move_progress(batch: MoveBatch, session: str,
+                         result: MoveResult | moves.MemberMoving | MemberStopConfirmed, *,
                          confirmed_stopped: bool = False) -> None:
     writer = batch.progress
     if (not isinstance(writer, MoveBatchProgress)
@@ -2928,7 +3008,11 @@ def _write_move_progress(batch: MoveBatch, session: str, result: MoveResult | mo
     row = next((row for row in progress.members if row.member.reference == reference), None)
     if row is None or not isinstance(row.state, (moves.MoveQueued, moves.MemberMoving)):
         return
-    if isinstance(result, moves.MemberMoving):
+    if isinstance(result, MemberStopConfirmed):
+        if not isinstance(row.state, moves.MemberMoving):
+            return
+        state: moves.MoveMemberState = replace(row.state, stopped=True)
+    elif isinstance(result, moves.MemberMoving):
         state = result
     else:
         ended = datetime.now(timezone.utc)
@@ -2952,7 +3036,8 @@ def _write_move_progress(batch: MoveBatch, session: str, result: MoveResult | mo
                 reason = "No saved session was found."
                 failure_kind = moves.MoveFailureKind.NO_SAVED_SESSION
             elif isinstance(result, moves.MoveWaitingForRow):
-                reason = "Another operation held this row."
+                reason = moves.ROW_HELD_REASON
+                failure_kind = moves.MoveFailureKind.ROW_HELD
             else:
                 reason = result.reason
                 failure_kind = moves.refusal_failure_kind(reason)
@@ -2983,7 +3068,7 @@ def record_refused_hand_move(member: str, target: str, reason: str,
 
 
 def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.PaneLaunch]) -> None:
-    from scripts.notify import pushover
+    from scripts.notify.phone_footer import phone_message_limit
     from scripts.notify.push_texts import render
 
     probes = {pane_launch.reference_id(entry) for entry in entries.values() if entry["environment"].get(PROBE_ENV) == "1"}
@@ -3012,7 +3097,7 @@ def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.Pan
                   action=f"Retry pending moves on {machine} with `{moves.RETRY_COMMAND}`.",
                   body=f"These sessions did not finish their move {destination}: " + ", ".join(names) + ".")
     try:
-        needs_shorter_body = len(push.message) > pushover.phone_message_limit(push.sender, push.id)
+        needs_shorter_body = len(push.phone_message) > phone_message_limit(push.sender, push.id)
     except conf.Unusable:
         needs_shorter_body = False
     if needs_shorter_body:
@@ -3433,6 +3518,12 @@ class MoveHolderWatch:
                 stuck_seconds = self.settings.number("move.stuck_seconds")
 
                 def publish(proof: lock_holder.ProvedLockHolder, outcome: lock_holder.HolderEnd) -> None:
+                    if outcome is lock_holder.HolderEnd.ENDED:
+                        holder = proof.record
+                        operation = "restart" if holder.restart else _holder_operation(holder.command)
+                        names = ", ".join(row.member.name or row.session for row in proved[proof])
+                        limit_stops.record(limit_stops.ConfigLimit("shutdown", "move.stuck_seconds"), stuck_seconds,
+                                           f"account move ended a hung {operation} (pid {holder.pid}) that held {names}")
                     for row in proved[proof]:
                         checks[row.session].set_result(HolderRecovery(row, proof.record, outcome, stuck_seconds))
 
@@ -3677,6 +3768,13 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
             failures[session] = failure
         stops = {session: pool.submit(_stop_move, attempt)
                  for session, attempt in attempts.items() if session not in failures}
+        # Count each stop on the Moves card when it ends; no start begins before the last stop.
+        stopping = {future: session for session, future in stops.items()}
+        for future in as_completed(stopping):
+            session = stopping[future]
+            if (future.exception() is None and isinstance(future.result(), (Stopped, NotRunning))
+                    and not isinstance(attempts[session].request, MoveRequestNotRecorded)):
+                _write_move_progress(batch, session, MemberStopConfirmed())
         stopped: list[StopResult] = []
         for session in selected:
             if session in failures:

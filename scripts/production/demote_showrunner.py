@@ -20,8 +20,8 @@ from scripts.accounts import accounts
 from scripts.herdr import herdr_types
 from scripts.herdr import herdr, pane_launch
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.production import add_unit, production_lifecycle, promote_showrunner, session_staff, showrunners, staff, transfer_unit, unit_config, unit_lookup, update_registration
-from scripts.production.production_doc import DEMOTED, EnrolledPaths, Production, Refusal, read_new_production, read_production
+from scripts.production import add_unit, production_lifecycle, promote_showrunner, showrunners, staff, transfer_unit, unit_config, unit_lookup, update_registration
+from scripts.production.production_doc import DEMOTED, EnrolledPaths, Production, Refusal, read_production
 from scripts.agents import pane_record, remote, stop_resume
 from scripts.whoami.account import named_account_environment
 
@@ -33,7 +33,6 @@ class Step(IntEnum):
     QUESTIONS_MOVED = 3
     STOPPED = 4
     CONVERTED = 5
-    DOCUMENTED = 6
     STARTED = 7
     PLACED = 8
     CLEANED = 9
@@ -62,18 +61,16 @@ def check_units(child: Production, record: staff.StaffSnapshot) -> None:
     live = [row.name for row in rows if not isinstance(row.worktree, staff.RemovedWorktree)]
     if live:
         raise Refusal(f"{child.name}: live units: {', '.join(live)}")
-    resolver = session_staff.RowResolver(record)
     unmerged: list[str] = []
     for row in rows:
-        try:
-            branch = production_lifecycle.unit_branch(row, resolver)
-            if not isinstance(branch, session_staff.Branch):
-                print(f"anomaly: {row.name}: {' '.join(branch.reason.splitlines())}", file=sys.stderr)
-                continue
-            if production_lifecycle.branch_merge_state(child, branch.name) is production_lifecycle.BranchMergeState.UNMERGED:
-                unmerged.append(branch.name)
-        except (OSError, ValueError, production_lifecycle.LifecycleStop) as error:
-            print(f"anomaly: {row.name}: {' '.join(str(error).splitlines())}", file=sys.stderr)
+        evidence = production_lifecycle.retirement_branches(child, row)
+        unmerged.extend(branch.name for branch in evidence.branches
+                        if branch.state is production_lifecycle.BranchMergeState.UNMERGED)
+        unknown = (*evidence.unreadable_records, *(branch.reason for branch in evidence.branches
+                   if branch.state is production_lifecycle.BranchMergeState.UNKNOWN))
+        if unknown:
+            reason = " ".join(". ".join(unknown).splitlines())
+            print(f"anomaly: {row.name}: {reason}", file=sys.stderr)
     if unmerged:
         raise Refusal(f"{child.name}: unmerged branches: {', '.join(unmerged)}")
 
@@ -154,6 +151,12 @@ def save(path: Path, fields: dict[str, object], step: Step) -> None:
     write_text_atomic(path, json.dumps(fields) + "\n")
 
 
+def saved_step(fields: dict[str, object]) -> Step:
+    value = int(str(fields["step"]))
+    # Older journals used step 6 for the parent document update.
+    return Step.CONVERTED if value == 6 else Step(value)
+
+
 def move_questions(request: Demotion) -> None:
     identities = update_registration.QuestionStaff.read()
     child, parent = request.child, request.parent
@@ -175,50 +178,6 @@ def move_questions(request: Demotion) -> None:
                 keys.add(key)
         update_registration.write_open_entries(parent, destination, identities)
         update_registration.write_open_entries(child, [item for item in source if "question" not in item], identities)
-
-
-def unit_document(request: Demotion) -> None:
-    """Commit the unit row on the parent's merge branch."""
-    parent = request.parent
-    lines = parent.doc.read_text(encoding="utf-8").splitlines()
-    heading = next((i for i, line in enumerate(lines) if line.strip() == "## Units"), len(lines))
-    if heading == len(lines):
-        lines.extend(["", "## Units", "", "| Unit | Worktree | Branch | Plan |", "| --- | --- | --- | --- |"])
-        heading += 1
-    end = next((i for i in range(heading + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
-    table = [i for i in range(heading + 1, end) if lines[i].startswith("|")]
-    if not table:
-        lines[end:end] = ["", "| Unit | Worktree | Branch | Plan |", "| --- | --- | --- | --- |", ""]
-        table = [end + 1, end + 2]
-    headers = [cell.strip() for cell in lines[table[0]].strip("|").split("|")]
-    rows = [[cell.strip() for cell in lines[i].strip("|").split("|")] for i in table[2:]]
-    for title in ("Unit", "Worktree", "Branch", "Plan"):
-        if title not in headers:
-            headers.append(title)
-    values = {"Unit": request.child.name, "Worktree": str(request.worktree), "Branch": request.branch,
-              "Plan": str(request.plan.relative_to(request.worktree))}
-    if isinstance(request.port, unit_config.AppPort):
-        if "Port" not in headers:
-            headers.append("Port")
-        values["Port"] = str(request.port.number)
-    elif "Port" in headers:
-        values["Port"] = ""
-    unit_index = headers.index("Unit")
-    selected = next((row for row in rows if len(row) > unit_index and row[unit_index].strip("`") == request.child.name), None)
-    if selected is None:
-        selected = list[str]()
-        rows.append(selected)
-    selected.extend([""] * (len(headers) - len(selected)))
-    for title, value in values.items():
-        selected[headers.index(title)] = value
-    rendered = ["| " + " | ".join(headers) + " |", "| " + " | ".join("---" for _ in headers) + " |",
-                *("| " + " | ".join(row + [""] * (len(headers) - len(row))) + " |" for row in rows)]
-    lines[table[0]:table[-1] + 1] = rendered
-    text = "\n".join(lines) + "\n"
-    if text != parent.doc.read_text(encoding="utf-8"):
-        write_text_atomic(parent.doc, text)
-    if not staff.declares_merge_checkout(lines):
-        _ = add_unit.commit_paths(parent, [parent.doc], f"production({parent.name}): add unit {request.child.name}")
 
 
 def launch(request: Demotion) -> int:
@@ -259,7 +218,8 @@ def restore(path: Path) -> int:
         result = stop_resume.stop(source.current_session)
         if not isinstance(result, (stop_resume.Stopped, stop_resume.NotRunning)):
             return 1
-        _ = staff.change_director(source.id, staff.ShowrunnerRole(source.name, source.parent.id, source.doc))
+        _ = staff.change_director(source.id, staff.ShowrunnerRole(source.name, source.parent.id, source.doc,
+                                                                 source.showrunner_log))
         for identity in cast(list[str], fields["directors"]):
             _ = staff.move(staff.StaffId(identity), staff.ReportsTo(source.id))
         entry = pane_record.resume_launch(cast(pane_launch.PaneLaunch, fields["launch"]))
@@ -277,13 +237,13 @@ def restore(path: Path) -> int:
     return 0
 
 
-def finish_demotion(child: staff.StaffRow, doc: Path, parent: Production, plan: Path) -> None:
+def finish_demotion(child: Production, parent: Production, plan: Path) -> None:
     """Remove the completed production's schedule and commit its ended document."""
-    production = read_new_production(doc, child.name).for_owner(child)
+    doc = child.doc
     lines = doc.read_text(encoding="utf-8").splitlines()
     if not any(line.startswith("> **Status: ended") for line in lines):
         status = DEMOTED.format(date=datetime.now(parent.zone).date().isoformat(), child=child.name,
-                                parent=parent.name, plan=plan.relative_to(production.checkout))
+                                parent=parent.name, plan=plan.relative_to(child.checkout))
         for index, line in enumerate(lines):
             if line.startswith("> **Status:"):
                 lines[index] = status
@@ -292,12 +252,12 @@ def finish_demotion(child: staff.StaffRow, doc: Path, parent: Production, plan: 
             lines[1:1] = ["", status]
         write_text_atomic(doc, "\n".join(lines) + "\n")
     if not staff.declares_merge_checkout(lines):
-        _ = add_unit.commit_paths(production, [doc], f"production({child.name}): record the completed demotion")
-    update_registration.remove_updates(child)
+        _ = add_unit.commit_paths(child, [doc], f"production({child.name}): record the completed demotion")
+    update_registration.remove_updates(child.owner)
 
 
 def apply(request: Demotion, path: Path, fields: dict[str, object]) -> int:
-    completed = Step(int(str(fields["step"])))
+    completed = saved_step(fields)
     if completed < Step.DETACHED:
         if showrunners.main(["detach", request.child.name]) != 0:
             return 1
@@ -323,9 +283,6 @@ def apply(request: Demotion, path: Path, fields: dict[str, object]) -> int:
         _ = staff.change_director(request.child.owner.id, staff.UnitRole(request.child.name, request.parent.owner.id,
                                  staff.PresentWorktree(remote.local_machine(), request.worktree), request.unit_type))
         save(path, fields, Step.CONVERTED)
-    if completed < Step.DOCUMENTED:
-        unit_document(request)
-        save(path, fields, Step.DOCUMENTED)
     if completed < Step.STARTED:
         try:
             started = launch(request)
@@ -342,7 +299,7 @@ def apply(request: Demotion, path: Path, fields: dict[str, object]) -> int:
         transfer_unit.place_unit(request.child.name, transfer_unit.UnitTransfer(row, request.parent.owner, request.parent, row.name))
         save(path, fields, Step.PLACED)
     if completed < Step.CLEANED:
-        finish_demotion(request.child.owner, request.child.doc, request.parent, request.plan)
+        finish_demotion(request.child, request.parent, request.plan)
         save(path, fields, Step.CLEANED)
     path.unlink()
     print(f"{request.child.name} is now a unit of {request.parent.name}")
@@ -370,7 +327,7 @@ def _main(argv: list[str]) -> int:
     if path.exists():
         add_unit.require_merge_branch(parent)
         fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
-        if Step(int(str(fields["step"]))) == Step.PLACED:
+        if saved_step(fields) == Step.PLACED:
             source = staff.StaffRow.from_json(fields["source"])
             row = record.by_id(source.id)
             if row is None or row.kind != "unit" or row.parent != staff.ReportsTo(parent.owner.id):

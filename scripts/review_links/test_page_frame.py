@@ -21,7 +21,7 @@ from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
-from scripts.review_links import change_page, list_page, page_frame, record_table, review_items, review_page, review_submissions, serve, staff_names
+from scripts.review_links import accounts_page, change_page, list_page, page_frame, record_table, review_items, review_page, review_submissions, serve, staff_names
 from scripts.review_links.browser_test_support import (STATUS_PAGES, chrome_page_dom, firefox_probe_results,
                                                        firefox_until_complete, shared_firefox, status_configuration)
 
@@ -51,6 +51,20 @@ class CodeBlockTests(unittest.TestCase):
                     self.assertEqual(page_frame.code_block_html(match), page_frame.copy_code_block(code))
 
 
+class ImageZoomAssetTests(unittest.TestCase):
+    def test_a_served_page_gets_the_zoom_once(self) -> None:
+        page = b"<html><head><title>x</title></head><body><p>x</p></body></html>"
+        once = page_frame.with_zoom(page)
+        script, style = page_frame.ZOOM_SCRIPT.encode(), page_frame.ZOOM_STYLE.encode()
+        self.assertEqual((once.count(script), once.count(style)), (1, 1))
+        # The script adds its panel to the body, so it runs at the end of the body.
+        self.assertLess(once.index(style), once.index(b"</head>"))
+        self.assertLess(once.index(b"<p>x</p>"), once.index(script))
+        self.assertLess(once.index(script), once.index(b"</body>"))
+        self.assertEqual(page_frame.with_zoom(once), once)
+        self.assertEqual(page_frame.with_zoom(b"<p>fragment</p>"), b"<p>fragment</p>")
+
+
 class PageStatusTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
@@ -74,10 +88,11 @@ class PageStatusTests(unittest.TestCase):
                 self.assertEqual(page_frame.template(source, page.title(), page).count(page_frame.BUTTON_STATES), 1)
 
     def test_a_change_in_a_shared_part_changes_the_version_of_each_page(self) -> None:
-        from scripts.review_links import (accounts_page, change_browser, images, investigations_page, list_page,
-                                          new_item_dialog, page_version, review_page)
+        from scripts.review_links import (accounts_page, alerts_page, change_browser, images, investigations_page,
+                                          list_page, new_item_dialog, page_version, review_page)
         pages: tuple[tuple[str, tuple[str, ...], str], ...] = (
             ("accounts", accounts_page.VERSION_PARTS, accounts_page.SCRIPT_VERSION),
+            ("alerts", alerts_page.VERSION_PARTS, alerts_page.SCRIPT_VERSION),
             ("change browser", change_browser.VERSION_PARTS, change_browser.SCRIPT_VERSION),
             ("images", images.VERSION_PARTS, images.SCRIPT_VERSION),
             ("investigations", investigations_page.VERSION_PARTS, investigations_page.SCRIPT_VERSION),
@@ -166,6 +181,13 @@ class PageStatusTests(unittest.TestCase):
   const parts=[frozen,...frozen.querySelectorAll('h1,.page-owner,[data-page-status]')];
   const boxes=()=>parts.map(element=>element.getBoundingClientRect());
   const content=document.querySelector('#jump-link');
+  const rootStyle=getComputedStyle(document.documentElement);
+  const padding=parseFloat(rootStyle.scrollPaddingTop);
+  check(padding===stuckPageActionsBottom() &&
+   Math.abs(padding-frozen.getBoundingClientRect().height)<1,
+   'Scroll padding and the action reader use the measured header height.');
+  check(getComputedStyle(content).getPropertyValue('--page-top-height')==='',
+   'Page content does not inherit the measured header height.');
   const before=boxes(), contentTop=content.getBoundingClientRect().top;
   scrollTo({top:600,behavior:'instant'});
   await painted();
@@ -743,6 +765,10 @@ class PageStatusTests(unittest.TestCase):
     await painted();
     const bar=regions.getBoundingClientRect();
     const above=(width<=640 ? frozen.querySelector('.page-heading') : frozen).getBoundingClientRect().bottom;
+    const top=parseFloat(getComputedStyle(regions).top);
+    if(Math.abs(top-above)>=1){
+     failures.push(width+' px, '+state+': the sticky offset must match the frozen top height.');
+    }
     const hit=document.elementFromPoint((bar.left+bar.right)/2,bar.top+1);
     if(scrollY<1000 || Math.abs(bar.top-above)>=1 || bar.bottom>innerHeight || !regions.contains(hit)){
      failures.push(width+' px, '+state+': the region filter must stay in view below the frozen top and take a click at its top.');
@@ -901,6 +927,33 @@ class PageStatusTests(unittest.TestCase):
             page = serve.owned_document(content, "accounts")
         self.assertIn(b'>accounts</span></span>', page)
         self.assertNotIn(b'data-owner-new', page)
+
+    def test_accounts_moves_and_faults_actions_sit_between_the_owner_and_new_item(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = write_config_fixture(root / "review_links.conf")
+        showrunner = staff.StaffRow(staff.StaffId("showrunner"), "showrunner", "natedev", staff.STAFF_ROOT,
+                                    current_session=staff.StaffId("session-showrunner"),
+                                    doc=staff.LiveDoc("natedev", root / "production.md"))
+        unit = staff.StaffRow(staff.StaffId("unit"), "unit", "accounts", staff.ReportsTo(showrunner.id),
+                              current_session=staff.StaffId("session-unit"), unit_type=staff.UnitDetails("direct"))
+        producer = staff.StaffRow(staff.StaffId("producer"), "producer", "producer", staff.STAFF_ROOT,
+                                  current_session=staff.StaffId("session-producer"))
+        _ = (root / "console.conf").write_text(f"page.accounts.owner={unit.id}\n", encoding="utf-8")
+        content = b'<html><head></head><body><main><h1>Accounts</h1></main></body></html>'
+        with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((unit, showrunner, producer))),
+              patch.dict(os.environ, {"CONF_DIR": str(root)})):
+            page = serve.owned_document(content, "accounts", accounts_page.page_actions()).decode()
+        owner = page.index('class="page-owner-name"')
+        action = page.index('data-page-action="accounts-moves"')
+        faults = page.index('data-page-action="accounts-faults"')
+        self.assertLess(owner, action)
+        self.assertLess(action, faults)
+        self.assertLess(faults, page.index("data-owner-new"))
+        self.assertIn('aria-label="Moves" title="Moves" aria-haspopup="dialog" aria-controls="accounts-moves-dialog"', page)
+        self.assertIn('aria-label="Active faults" title="Active faults" aria-haspopup="dialog"'
+                      + ' aria-controls="accounts-faults-dialog"', page)
+        self.assertIn("lucide-arrow-right-left", page)
+        self.assertIn(page_frame.icon_svg("bug"), page)
 
     def test_each_page_uses_the_same_states_and_retains_the_last_good_read(self) -> None:
         for page, *_ in STATUS_PAGES:

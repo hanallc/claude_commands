@@ -49,6 +49,26 @@ class RoutingRuleTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 2)
                     self.assertIn(message, result.stderr)
 
+    def test_gpu_box_flags_need_a_value_and_the_hana_gpu_target(self) -> None:
+        parser = shell_functions(Path(__file__).with_name("verify.sh"), "parse_routing_arguments")
+        script = parser + '\nCMD=test\nparse_routing_arguments "$@"\nprintf "%s|" "${GPU_RUN_FLAGS[@]}" "${ARGS[@]}"'
+        cases = (
+            (("--region",), 2, "--region needs a value."),
+            (("--box-type", "g6.2xlarge", "--target", "mac"), 2,
+             "--box-type, --region and --outside-daily-limit need --target hana-gpu."),
+            (("pkg", "--target", "hana-gpu", "--box-type", "g6.2xlarge", "--region", "eu-west-3",
+              "--outside-daily-limit", "nate allows it"), 0,
+             "--box-type|g6.2xlarge|--region|eu-west-3|--outside-daily-limit|nate allows it|pkg|"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for words, status, text in cases:
+                with self.subTest(words=words):
+                    result = subprocess.run(["bash", "-c", script, "verify-parser", *words],
+                        env=verify_test_environment(), cwd=directory, capture_output=True, text=True,
+                        check=False, timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertIn(text, result.stderr if status else result.stdout)
+
     def test_attached_is_a_build_flag_that_leaves_the_command_words(self) -> None:
         parser = shell_functions(Path(__file__).with_name("verify.sh"), "parse_routing_arguments") + r'''
 VERIFY_CALL_ENVIRONMENT=()
@@ -187,8 +207,11 @@ class RemoteCommandTests(VerifySshTargetsFixture):
         self.environment["TEST_METADATA"] = json.dumps(metadata)
         _ = self.runner.write_text(self.runner.read_text().replace(
             'build_target_directory=target', 'build_target_directory=/remote/cargo output'))
-        result = self.verify("build", "sample", "--target", "mac")
+        result = self.verify("build", "sample", "--target", "mac", extra={"BUILDLOG_RUN": "123:456"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        words, = self.received_arguments()
+        self.assertEqual(words[words.index("--target") + 1], "mac")
+        self.assertEqual(words[words.index("--run-id") + 1], "123:456")
         self.assertIn("binary: mac:/remote/cargo output/debug/sample-cli", result.stdout)
         self.assertEqual([event for event in self.cargo_events() if event["args"][:1] == ["build"]], [])
 
@@ -272,7 +295,12 @@ from scripts.mac_test import eligibility, offload
 parsed = offload.parser().parse_args(namespace=offload.CliArguments())
 request = offload.request_from_arguments(parsed)
 config = eligibility.read_config(Path(parsed.settings))
-command = offload.remote_test_command(config, request, eligibility.KnownRepository("hana"))
+folder = offload.HeldOffloadFolder(Path(os.environ["TEST_RUNNER_STATE"]) / "build/hana/mac")
+token = offload.offload_fixed_folder.set(folder)
+try:
+    command = offload.remote_test_command(config, request, eligibility.KnownRepository("hana"))
+finally:
+    offload.offload_fixed_folder.reset(token)
 with Path(os.environ["TEST_RUNNER_STATE"], "remote-commands").open("a") as output:
     output.write(json.dumps({{"verb": request.verb, "environment": dict(request.environment),
                              "command": command, "copy": parsed.copy}}) + "\\n")

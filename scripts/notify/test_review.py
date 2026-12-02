@@ -417,6 +417,28 @@ class LocalReviewTests(unittest.TestCase):
         assert isinstance(answer, review.StructuredAnswer)
         self.assertEqual(record["reply"], answer.value)
 
+    def test_console_question_accepts_a_quote_that_joins_lines_from_several_parts(self) -> None:
+        title = "Add a Rust version check to Hana CI?"
+        draft = (f"{title}\n\nCI builds with the newest Rust.\n\nRecommended: Yes.\n\n"
+                 + "Choices:\n- Yes, add the check\n- No, keep CI as it is")
+        joined = f"{title}; - Yes, add the check"
+        for quote, absent in ((joined, False), (f"{title}\n- No, keep CI as it is", False),
+                              (f"{title}; - Maybe later", True)):
+            with self.subTest(quote=quote):
+                key = review.QuestionKey("demo", quote)
+                failure = review.RuleFailureRecord(rule="console-standard-3", quote=quote)
+
+                def judge(*_args: object, prompt: str, failure: review.RuleFailureRecord = failure,
+                          **_options: object) -> review.StructuredCall:
+                    return question_batch(question_request(prompt), failures=[failure])
+
+                with mock.patch.object(review, "structured_call", side_effect=judge):
+                    result = review.review_question(key, draft, runner=FakeReviewer(verdict(self.draft)),
+                                                    console_kind="question")
+                reason = f'The reviewer gave a quote that does not match the draft: console-standard-3: "{quote}" (draft)'
+                self.assertEqual(result, review.QuestionReviewFailed(draft, (reason,)) if absent else
+                                 review.QuestionReviewFailed(draft, (), (review.RuleFailure("console-standard-3", quote),)))
+
     def test_console_rewrite_without_failed_rules_holds_the_draft(self) -> None:
         key = review.QuestionKey("demo", "Open the page")
         draft = review.Draft("demo", "0", "", NoActionRequired(), "Open the page.", False)
@@ -1751,7 +1773,7 @@ class LocalReviewTests(unittest.TestCase):
             self.assertEqual(registered_send(["--priority", "2", "--source", draft.source,
                 "--action", cast(ActionRequired, draft.action).text, draft.title, draft.body], keys, post), 0)
         form = urllib.parse.parse_qs(cast(bytes, post.call_args.args[1]).decode())
-        self.assertEqual(form["message"], [with_footer(notification_header(revised.action) + "\n" + revised.body, draft.source, "fixture.admitted")])
+        self.assertEqual(form["message"], [with_footer(notification_header(revised.action) + "\n\n" + revised.body, draft.source, "fixture.admitted")])
         self.assertIn("sent despite failed review", str(self.entries()[0]["detail"]))
 
     def test_texts_reviews_every_example_and_approves_only_unchanged_send_results(self) -> None:
@@ -1968,8 +1990,8 @@ class LocalReviewTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(review.main(["show", "session.needs_go"]), 0)
         shown = output.getvalue()
-        self.assertIn("Title: {sender}: {session} waits for your go\nSession: {session}\n", shown)
-        self.assertIn("Example (typical):\nTitle: natedev: trunk waits for your go\nSession: trunk\n", shown)
+        self.assertIn("Title: {session} waits for your go\nSession: {session}\n", shown)
+        self.assertIn("Example (typical):\nTitle: trunk waits for your go\nSession: trunk\n", shown)
         self.assertNotIn("{", shown.split("Example (typical):")[1])
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(review.main(["show", "shutdown.restart_failed"]), 0)
@@ -2034,7 +2056,7 @@ class LocalReviewTests(unittest.TestCase):
                         self.assertEqual(pushover.deliver(result.version, keys, post), 0)
                     form = urllib.parse.parse_qs(cast(bytes, post.call_args.args[1]).decode())
                     if isinstance(action, ActionRequired):
-                        self.assertEqual(form["message"], [with_footer(header + "\n" + expected_body, draft.source)])
+                        self.assertEqual(form["message"], [with_footer(header + "\n\n" + body, draft.source)])
                         self.assertEqual(form["message"][0].splitlines().count(header), 1)
                     else:
                         self.assertEqual(form["message"], [with_footer(body, draft.source)])
@@ -2147,7 +2169,7 @@ class LocalReviewTests(unittest.TestCase):
 
     def test_length_counts_check_original_and_proposed_text_at_the_boundaries(self) -> None:
         for field, boundary, rule in (("title", 45, "push-title-under-45"),
-                                     ("body", 500 - len(notification_header(self.draft.action) + "\n"),
+                                     ("body", 500 - len(notification_header(self.draft.action) + "\n\n"),
                                       "push-body-under-500")):
             for size in (boundary - 1, boundary):
                 draft = replace(self.draft, **{field: "X" * size})
@@ -2163,7 +2185,7 @@ class LocalReviewTests(unittest.TestCase):
 
     def test_message_length_counts_the_action_header_only_when_present(self) -> None:
         for action in (self.draft.action, NoActionRequired()):
-            prefix = notification_header(action) + "\n" if isinstance(action, ActionRequired) else ""
+            prefix = notification_header(action) + "\n\n" if isinstance(action, ActionRequired) else ""
             for length in (499, 500):
                 with self.subTest(action=action, length=length):
                     draft = replace(self.draft, action=action, priority="0",
@@ -2193,7 +2215,7 @@ class LocalReviewTests(unittest.TestCase):
         self.assertIsInstance(result, review.Unreviewed)
 
     def test_wire_limits_include_the_action_line(self) -> None:
-        available = 1024 - len("Action: " + cast(ActionRequired, self.draft.action).text + "\n")
+        available = 1024 - len("Action: " + cast(ActionRequired, self.draft.action).text + "\n\n")
         maximum = verdict(self.draft, "rewrite", title="T" * 250, body="B" * available)
         self.assertIsInstance(self.reviewed(maximum), review.Failed)
         repeated = verdict(self.draft, "rewrite", action=notification_header(self.draft.action),
@@ -2281,7 +2303,7 @@ class LocalReviewTests(unittest.TestCase):
                 self.assertEqual(len(posted), 1)
                 form = urllib.parse.parse_qs(posted[0].decode())
                 self.assertEqual(form["title"], [self.draft.title])
-                self.assertEqual(form["message"], [with_footer(notification_header(self.draft.action) + "\n" + self.draft.body,
+                self.assertEqual(form["message"], [with_footer(notification_header(self.draft.action) + "\n\n" + self.draft.body,
                                                                self.draft.source, "fixture.admitted")])
                 self.assertIn(outcome.why, str(self.entries()[-1]["verdict"]))
 

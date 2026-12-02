@@ -265,7 +265,7 @@ store._write_all = arm_after_append
 
     @gate_suites("hooks", "notify", "direct")
     def test_record_keeps_each_attempt_and_only_failed_or_slow_tests(self) -> None:
-        self.configure_gate("merge_gate_governor_gib=5.5")
+        self.configure_gate("gate_memory_limit_gib=5.5")
         for suite in self.suites:
             extra = SLOW_TESTS if suite == "direct" else ""
             self.write(self.checkout / "scripts" / suite / "test_first.py", SUITE_MODULE + FIXED_DURATION + extra)
@@ -532,7 +532,7 @@ store._write_all = arm_after_append
         def fail_hold_read_after_finish(job: gate.RunningGateJob, status: int) -> gate.GateJobResult:
             result = finish(job, status)
             finished.append(result)
-            _ = self.enterContext(mock.patch.object(build_hold, "natedev_holds",
+            _ = self.enterContext(mock.patch.object(build_hold, "home_holds",
                                                     side_effect=OSError("fixture hold state is unreadable")))
             return result
 

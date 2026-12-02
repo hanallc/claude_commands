@@ -440,6 +440,29 @@ def page_usage_rate(label: str, current: Reading | WeeklyReadingUnavailable, now
     return PartialWindowRate(since, partial, lookback, prior) if isinstance(partial, ObservedUsage) else prior
 
 
+# The estimate stays one tenth under the next whole reading, so it never shows that reading early.
+ESTIMATE_STEP_LIMIT = 0.9
+
+
+def estimated_weekly_left(readings: Sequence[Reading], current: Reading, points_per_hour: float,
+                          now: datetime) -> float:
+    """Estimate the weekly percent left between two whole readings.
+
+    The estimate starts at the time the reading last changed and uses the page rate. It stays
+    above the next whole value, so the next reading corrects it by less than one point.
+    """
+    changed = current.at
+    for reading in reversed(readings):
+        if reading.at > current.at:
+            continue
+        if reading.used_percent != current.used_percent:
+            break
+        changed = reading.at
+    hours = max((now - changed).total_seconds() / 3600, 0.0)
+    used = current.used_percent + min(max(points_per_hour, 0.0) * hours, ESTIMATE_STEP_LIMIT)
+    return max(100 - used, 0.0) if current.used_percent < 100 else 0.0
+
+
 @dataclass(frozen=True)
 class RunOutAt:
     at: datetime

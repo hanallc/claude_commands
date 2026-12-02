@@ -26,7 +26,7 @@ from unittest import mock
 from datetime import datetime
 from pathlib import Path
 
-from typing import ClassVar, cast, override
+from typing import cast, override
 from zoneinfo import ZoneInfo
 
 from scripts.agents import detached_run_record, detached_runs
@@ -34,8 +34,9 @@ from scripts.build_hold.build_hold_test_support import write_holder
 from scripts.buildlog.test_holds import write_mac_block
 from scripts.lib import unit_runs
 from scripts.lib.test_models_registry import write_registry
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.socket_test_support import short_socket_directory
-from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 
 
 from scripts.production import showrunners, staff
@@ -56,6 +57,7 @@ from scripts.production.test_showrunners import stalled_session_reader
 from scripts.agents import pane_record
 from scripts.production import session_staff, unit_lookup
 from scripts.lib import conf_reads
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
 
@@ -79,6 +81,9 @@ OUTSIDE_PROMPT = (" Bash command\n\n   Write the 212 enrolled state; confirm the
                   + "   rm -f deletes a path that resolves to\n"
                   + f"   {SAVED.replace('.claude1', '.claude')}/b1e4yc8b9.txt, which is outside the\n"
                   + "   allowed working directories.\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n")
+# A full-screen view scrolled up: old transcript and the new messages bar, with the dialog out of view.
+SCROLLED_VIEW = ("● The gate run is green on the tip.\n\n● — holding: waiting on the affected gate\n\n"
+                 + "                               120 new messages\n")
 DELETE_CALL = {"command": f"rm -f {SAVED}/b1e4yc8b9.txt",
                "description": "Write the 212 enrolled state; confirm the prompt names the worktree"}
 
@@ -192,13 +197,6 @@ class FixtureProcessExit:
         return self.output, ""
 
 
-@dataclass(frozen=True)
-class ListeningPeer:
-    """A fixture listener that can serve another case before its deadline."""
-    process: subprocess.Popen[bytes]
-    deadline: float
-
-
 def stop_child(child: subprocess.Popen[bytes]) -> None:
     if child.stdin is not None:
         child.stdin.close()
@@ -216,21 +214,6 @@ def setUpModule() -> None:
 
 
 class StallWatchTests(unittest.TestCase):
-    listener_root: ClassVar[Path]
-    listeners: ClassVar[list[ListeningPeer]]
-
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        cls.listener_root = Path(cls.enterClassContext(short_socket_directory("sw-peers-")))
-        cls.listeners = []
-        cls.addClassCleanup(cls.close_listeners)
-
-    @classmethod
-    def close_listeners(cls) -> None:
-        for listener in cls.listeners:
-            stop_child(listener.process)
-
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
         self.root: Path = Path()
@@ -262,6 +245,7 @@ class StallWatchTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(short_socket_directory("sw-")))
+        write_session_retries_fixture(self.root)
         _ = cast(object, self.enterContext(mock.patch.multiple(
             unit_runs, RUN_ROOT=self.root / "held", FORMER_RUN_ROOT=self.root / "former-held")))
         configuration = {
@@ -494,14 +478,7 @@ always=natedev
         check = f"CHECK=zsh /scripts/production/production_check.sh {owner.id}\n"
         _ = (directory / "conf").write_text(f"TARGET=session:{owner.id}\nPROMPT_FILE={prompt}\n{check}")
 
-    def unit_listener(self, slot: int, peer_path: Path) -> ListeningPeer:
-        reuse_slot = slot < len(self.listeners)
-        if reuse_slot:
-            previous = self.listeners[slot]
-            if wall_monotonic() < previous.deadline and previous.process.poll() is None:
-                return previous
-            stop_child(previous.process)
-            peer_path.unlink(missing_ok=True)
+    def unit_listener(self, peer_path: Path) -> ManagedProcess[bytes]:
         source = """import os, select, socket, sys, time
 path = sys.argv[1]
 deadline = float(sys.argv[2])
@@ -520,23 +497,18 @@ with socket.socket(socket.AF_UNIX) as sock:
         os.unlink(path)
 """
         deadline = wall_monotonic() + TEST_HANG_GUARD_SECS
-        child = subprocess.Popen([sys.executable, "-c", source, str(peer_path), str(deadline)],
-                                 env=self.environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                 stderr=subprocess.DEVNULL)
-        listener = ListeningPeer(child, deadline)
-        if reuse_slot:
-            self.listeners[slot] = listener
-        else:
-            self.listeners.append(listener)
+        child = self.enterContext(launch([sys.executable, "-c", source, str(peer_path), str(deadline)],
+                                        env=self.environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL))
         assert child.stdout is not None
         with child.stdout:
             self.assertEqual(child.stdout.readline(), b"listening\n")
-        return listener
+        return child
 
     def unit(self, name: str) -> tuple[int, Path]:
         socket_path = self.root / f"{unit_session(name)}.sock"
-        peer_path = self.listener_root / str(self.unit_count)
-        pid = self.unit_listener(self.unit_count, peer_path).process.pid
+        peer_path = self.root / f"peer-{self.unit_count}"
+        pid = self.unit_listener(peer_path).pid
         self.unit_count += 1
         socket_path.symlink_to(peer_path)
         pane_pid = 10_000 + len(self.panes)
@@ -665,10 +637,13 @@ runpy.run_path(str(script), run_name='__main__')
             exec(SESSION_LOOKUP_CODE, {})
             return 0
 
-        def start(command: list[str], *arguments: object, **options: object) -> subprocess.Popen[str] | FixtureProcessExit:
-            if not real_ps and command == ["ps", "-eo", "pid=,ppid=,args="]:
-                output = self.ps_file.read_text()
-                return FixtureProcessExit(command, output=output)
+        def start(command: list[str], *arguments: object,
+                  **options: object) -> subprocess.Popen[str] | ManagedProcess[str] | FixtureProcessExit:
+            if command == ["ps", "-eo", "pid=,ppid=,args="]:
+                if real_ps:
+                    self.assertIs(options["start_new_session"], True)
+                    return self.enterContext(launch(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+                return FixtureProcessExit(command, output=self.ps_file.read_text())
             if command[:2] == [sys.executable, str(self.bin / "send.py")] and "STALL_TEST_SEND_BARRIER" not in environment:
                 with mock.patch.object(sys, "argv", command[1:]):
                     try:
@@ -1751,6 +1726,30 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertIn("inspected showrunner/unit-one: permission prompt", result.stdout)
         self.assertEqual([item["to"] for item in self.prompt_followups()], ["user"])
         self.assertFalse(any(item["key"].endswith(":bump") for item in self.sent()))
+
+    def test_a_prompt_in_a_scrolled_view_is_blocked_by_its_waiting_call(self) -> None:
+        """admin-console, Nov 25: its view was scrolled up, so the screen hid the dialog for 5 h."""
+        transcript = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee.jsonl"
+        _ = transcript.write_text(tool_call("Bash", DELETE_CALL, START - 3 * 3600))
+        self.panes["unit-one"].update(agent_status="done", pane=SCROLLED_VIEW)
+        self.tell_prompt_owner(START)
+        result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("inspected showrunner/unit-one: permission prompt", result.stdout)
+        self.assertEqual([item["to"] for item in self.prompt_followups()], ["user"])
+
+    def test_a_helper_call_in_an_idle_session_is_not_a_prompt(self) -> None:
+        """A helper in the background runs its tools while the session is idle."""
+        transcript = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee.jsonl"
+        _ = transcript.write_text(tool_call("Agent", {"prompt": "read"}, START - 600) + tool_result())
+        helpers = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee" / "subagents"
+        helpers.mkdir(parents=True)
+        _ = (helpers / "agent-one.jsonl").write_text(tool_call("Bash", DELETE_CALL, START - 300, "toolu_2"))
+        self.panes["unit-one"].update(agent_status="done", pane=SCROLLED_VIEW)
+        result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("permission prompt", result.stdout)
+        self.assertEqual(self.prompt_followups(), [])
 
     def prompt_state(self) -> Path:
         return self.watches["unit-one"].prompt_path
@@ -3034,6 +3033,19 @@ runpy.run_path(str(script), run_name='__main__')
         _ = self.tick(START + 300)
         self.assertEqual(len(self.sent()), 2)
 
+    def test_process_descendants_stop_at_a_repeated_pid(self) -> None:
+        director = self.unit_one_pid
+        worker = stall_watch.Process(director + 1, director, "bash running")
+        for cycle in (
+            stall_watch.Process(director, director, "claude"),
+            stall_watch.Process(director, worker.pid, "claude"),
+        ):
+            with self.subTest(parent=cycle.parent):
+                # Bound this in-memory scan even when a regression repeats the cycle.
+                guard = LauncherHangGuard("stall-watch process scan", wall_monotonic() - TEST_HANG_GUARD_SECS + 2)
+                with guard.protect():
+                    self.assertEqual(stall_watch.descendants(director, [cycle, worker]), [worker])
+
     def test_subagent_activity_counts_without_a_parent_transcript(self) -> None:
         _ = self.tick(START)
         (self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee.jsonl").unlink()
@@ -3186,7 +3198,7 @@ runpy.run_path(str(script), run_name='__main__')
         original = stall_watch.tick
         for fault in ("timeout", "exit"):
             with self.subTest(fault=fault):
-                executable(self.bin / "ps", "#!/usr/bin/env python3\nimport signal\nsignal.pause()\n"
+                executable(self.bin / "ps", f"#!/usr/bin/env python3\nimport time\ntime.sleep({TEST_HANG_GUARD_SECS})\n"
                            if fault == "timeout" else "#!/bin/sh\nexit 7\n")
                 began = time.monotonic()
                 deadline = began + 1.5
@@ -3233,13 +3245,15 @@ runpy.run_path(str(script), run_name='__main__')
         _ = state.write_text("saved retire state\n")
         _ = self.watch_settings(sender_batch_seconds="0.4", sender_cleanup_seconds="0.4")
         errors = io.StringIO()
-        processes: list[subprocess.Popen[str]] = []
-        original = subprocess.Popen
+        command = [sys.executable, str(script), str(pid_file), str(lifeline)]
+        processes: list[ManagedProcess[str]] = []
+        real_start = cast(Callable[..., subprocess.Popen[str]], subprocess.Popen)
 
-        def start(command: list[str], **keywords: object) -> subprocess.Popen[str]:
-            # Keep the actual process group and inherited pipes; only record the owned pid.
-            child = original(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, start_new_session=bool(keywords["start_new_session"]))
+        def start(argv: list[str], *arguments: object, **options: object) -> subprocess.Popen[str] | ManagedProcess[str]:
+            if argv != command:
+                return real_start(argv, *arguments, **options)
+            self.assertIs(options["start_new_session"], True)
+            child = self.enterContext(launch(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
             processes.append(child)
             self.addCleanup(child.wait, timeout=TEST_HANG_GUARD_SECS)
             return child
@@ -3252,8 +3266,7 @@ runpy.run_path(str(script), run_name='__main__')
             with (mock.patch.dict(os.environ, self.environment), redirect_stderr(errors),
                   mock.patch.object(subprocess, "Popen", side_effect=start),
                   mock.patch.object(stall_watch, "retry_cases")):
-                stall_watch.send_all([stall_watch.Delivery(state, "retire",
-                    [sys.executable, str(script), str(pid_file), str(lifeline)])], START, deadline=deadline)
+                stall_watch.send_all([stall_watch.Delivery(state, "retire", command)], START, deadline=deadline)
             self.assertLessEqual(time.monotonic(), deadline)
             self.assertEqual(errors.getvalue(), "stall-watch: retire: send timeout\n")
             self.assertEqual(state.read_text(), "saved retire state\n")
