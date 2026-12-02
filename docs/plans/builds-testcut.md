@@ -1262,3 +1262,17 @@ Source: builds 12:01 EST Dec 2. No change on main.
 **Gotchas:**
 - Python compiles a `__main__` file from source in each start. The only start forms that use its bytecode are `-m` and a `-c` launcher, and both change the process argument list.
 - Running the script inside the startup hook keeps the argument list, but the process must then end by `os._exit`, which skips interpreter shutdown and can lose unflushed file data.
+
+### Phase 54 — List 643: L3, what the startup hook costs in each start  · status: done
+
+#### As-built
+Source: builds 10:57 and 12:08 EST Dec 2. No repo change. List 643 step 1 closes with this phase.
+
+- One cProfile per start form (natedev, CPython 3.13): the hook costs 8.2 ms in a checkout `lib/py` start, 8.8 ms in a plain `python3` child, 8.6 ms in a fixture copy with a warm class bytecode folder, 18.8 ms in a fixture copy with no bytecode (11 ms of it compiles the hook), and 9.7 ms in a gate test module.
+- Its imports take about half: `collections.abc` 2.3 to 3.1 ms, `importlib.util` 0.9 to 1.3 ms. The hook chain takes 1.5 to 2.4 ms, mostly the Nix hook's `functools` import.
+- Candidate cuts, local, with the AWS top bound at 24,400 starts and the local-to-AWS ratio of about 1/6 that L643 found:
+  1. Defer `collections.abc`: 1.4 to 1.8 ms per start, 6 to 7 AWS CPU s. A tool that imports `collections` later pays most of it back.
+  2. Reuse path checks: 0.15 to 0.35 ms per native start, 1.5 AWS CPU s or less.
+  3. Keep a private class bytecode folder for fixture copies: about 10 ms per cold copy start, 0.3 AWS CPU s at 177 copy starts.
+  4. Load `select` only with a gate pidfd: 0.38 ms or less at the first loader call, 1.5 AWS CPU s or less.
+- The top bound of all four is 9 to 10 AWS CPU s. The payback in cut 1 and the cProfile overhead put the expected gain below it. builds rule 12:08: under 10 closes step 1.
