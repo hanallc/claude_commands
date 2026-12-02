@@ -1906,6 +1906,35 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         tags = ledger.rows(ledger.rows(launch, 'TagSpecifications')[0], 'Tags')
         self.assertIn({'Key': 'ExpiresAt', 'Value': str(stop_at)}, tags)
 
+    def test_hana_nextest_resumes_an_unbooked_trial_with_a_fresh_lifetime(self) -> None:
+        claim = self.prepare_assigned_trial()
+        size = 'g6.2xlarge'
+        self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
+        with (mock.patch.object(self.book, 'reserve_gate', side_effect=InterruptedError('before booking')),
+              self.assertRaisesRegex(InterruptedError, 'before booking')):
+            self.worker.run_trial(self.folder, self.deployment, self.fake.manifest)
+        self.assertEqual(self.book.read_snapshot().gate_reservations, [])
+        self.assertEqual(self.fake.launches, [])
+        box = trial.gpu_box(self.folder, claim, size, trial.gpu_attempt_id(claim, size))
+        stale_stop_at = ledger.instant(trial.read_json(box / 'request.json'), 'stop_at')
+        path = self.folder / 'online.json'
+        online = trial.read_json(path)
+        online['stop_at'] = stale_stop_at
+        trial.write_json(path, online)
+        self.fake.now = stale_stop_at + 1
+
+        self.execute()
+
+        request = trial.read_json(box / 'request.json')
+        lifetime = ledger.instant(online, 'lifetime_minutes') * 60
+        stop_at = stale_stop_at + 1 + lifetime
+        self.assertEqual(ledger.instant(request, 'stop_at'), stop_at)
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertEqual(booking.expires, stop_at + trial.HANA_EXPIRY_MARGIN_SECONDS)
+        launch, = self.fake.launches
+        tags = ledger.rows(ledger.rows(launch, 'TagSpecifications')[0], 'Tags')
+        self.assertIn({'Key': 'ExpiresAt', 'Value': str(stop_at)}, tags)
+
     def test_hana_offer_checks_used_quota_and_rechecks_after_upload(self) -> None:
         size = 'g6.2xlarge'
         first, second, _third = conf.read('cloud_gate').words('spot_candidate_regions')

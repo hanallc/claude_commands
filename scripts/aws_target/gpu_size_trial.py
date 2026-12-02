@@ -2060,8 +2060,6 @@ class GpuTrialWorker:
             selection: dict[str, object] = {}
             if isinstance(mode, HanaGpuRequest):
                 limits = hana_nextest_limits(mode)
-                preparation_deadline = int(self.gates.clock()) + limits.lifetime_minutes * 60
-                self.require_no_open_gpu_trial(preparation_deadline)
             else:
                 limits = settings()
                 regional = self.select_region(deployment, limits)
@@ -2092,6 +2090,19 @@ class GpuTrialWorker:
 
         ranked_offers: tuple[EligibleHanaGpuOffer, ...] = ()
         if isinstance(mode, HanaGpuRequest):
+            if not starting_trial:
+                trial_id = ledger.text(online, 'trial')
+                first_booking = next((
+                    row for row in self.gates.book.read_snapshot().gate_reservations
+                    if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == trial_id
+                ), None)
+                if first_booking is None:
+                    _ = online.pop('stop_at', None)
+                else:
+                    online['stop_at'] = first_booking.expires - HANA_EXPIRY_MARGIN_SECONDS
+            if 'stop_at' not in online:
+                preparation_deadline = int(self.gates.clock()) + ledger.instant(online, 'lifetime_minutes') * 60
+                self.require_no_open_gpu_trial(preparation_deadline)
             if starting_trial:
                 ranked = rank_trial_offers(mode)
                 if isinstance(ranked, NoEligibleHanaGpuOffer):
@@ -2180,9 +2191,6 @@ class GpuTrialWorker:
                     if isinstance(mode, HanaGpuRequest) and isinstance(code, str) and code in HANA_GPU_OFFER_REFUSALS:
                         if isinstance(previous.state, ledger.GateLaunchPending):
                             self.gates.book.resolve_gate(attempt, ledger.GateAbsent(int(self.gates.clock())))
-                        request_path = box / 'request.json'
-                        if 'stop_at' not in online and request_path.is_file():
-                            online['stop_at'] = ledger.instant(read_json(request_path), 'stop_at')
                         raise cloud_gate.AwsServiceFailure('run-instances', code, first_attempt=True)
                     if isinstance(mode, GpuSizeComparison) and result.get('status') == 'refused':
                         if isinstance(previous.state, ledger.GateLaunchPending):
@@ -2233,9 +2241,6 @@ class GpuTrialWorker:
                 stop_at = min(expires - 300, tag_expires - 1)
             if stop_at <= now:
                 raise ValueError('The GPU trial lifetime is too short for the expiry schedule')
-            if isinstance(mode, HanaGpuRequest) and 'stop_at' not in online:
-                online['stop_at'] = stop_at
-                save_online_trial(path, online)
             account = conf.read(self.gates.settings_path)
             root_gib = int(str(online['root_gib']))
             poll_seconds = gate_settings.whole('gpu_size_trial_result_poll_s')
@@ -2262,6 +2267,8 @@ class GpuTrialWorker:
                 print('GPU size trial stopped: ' + reason, flush=True)
                 cloud_gate.save(folder / 'online-result.json', {'trial': online['trial'], 'status': 'budget stop', 'reason': reason})
                 return
+            if isinstance(mode, HanaGpuRequest) and 'stop_at' not in online:
+                online['stop_at'] = decision.reservation.expires - HANA_EXPIRY_MARGIN_SECONDS
             launch_failed = False
             first_error: BaseException | None = None
             try:
