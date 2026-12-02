@@ -3,6 +3,9 @@
 The List tracks work that needs more than one action.
 Each item has a number, owner, producer, and state.
 The owner is a showrunner, a unit or a producer (List 1114).
+The List commands save the unit name when `add` or `update` receives a known unit staff ID.
+The List keeps any other unit text as written.
+Studio and List show the staff name for a stored unit ID when the staff snapshot has that row.
 An After link sets the Blocked mark and keeps the state.
 When only completed After links hold the item, the List clears Blocked and starts the item.
 The List then sends its owner one message with the done items (List 1114). A failed send keeps the item Working.
