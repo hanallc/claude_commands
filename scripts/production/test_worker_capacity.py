@@ -205,7 +205,7 @@ class WorkerCapacityTests(StaffTestCase):
         self.assertEqual(most, 2)
         self.assertIn(f"Stopped: {', '.join(row.name for row in rows)}.", self.sent[0][2])
 
-    def test_a_repeat_stop_sends_only_reports_that_changed(self) -> None:
+    def test_a_repeat_stop_sends_only_changed_reports_and_fails_only_on_new_faults(self) -> None:
         opened = self.open_worker()
         reason = "the stop did not prove that the worker stopped"
         report = (str(self.parent.id), worker_capacity.SENDER, "\n".join([
@@ -214,7 +214,7 @@ class WorkerCapacityTests(StaffTestCase):
             FAULT_HEADING, f"capacity-unit: implementer: not proved stopped: {reason}"]))
         self.assertEqual(self.stop([opened], opened, opened, opened), 1)
         self.assertEqual(self.sent, [report, fault])
-        self.assertEqual(self.stop([opened], opened, opened, opened, repeat=True), 1)
+        self.assertEqual(self.stop([opened], opened, opened, opened, repeat=True), 0)
         self.assertEqual(self.sent, [report, fault])
         stopped = worker_panes.StoppedWorker(self.codex, "p1", "t1")
         self.assertEqual(self.stop([opened], opened, stopped, repeat=True), 0)

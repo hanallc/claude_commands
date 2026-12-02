@@ -108,7 +108,8 @@ from scripts.production.gate_routes import (
     SuiteMode as SuiteMode, TreeSelection as TreeSelection,
 )
 from scripts.production.affected_modules import (  # noqa: E402
-    AffectedSelection, CertifiedBase, FullSuite, NoCertifiedBase, SelectionRun, select_affected,
+    AffectedSelection, CertifiedBase, FullSuite, NoCertifiedBase, RecordsFresh, RecordsTooOld, SelectionRun,
+    select_affected,
 )
 from scripts.lib.release_waiter import local_release_waiter  # noqa: E402
 from scripts.buildlog import store  # noqa: E402
@@ -1959,6 +1960,10 @@ def report_selection(selection: AffectedSelection | FullSuite, total: int) -> No
                    + f"other {run.other_s:.1f} s; lock {run.lock.value})")
     print(f"affected: {len(selection.modules)} of {total} modules (base {selection.base.commit[:12]}, {when}), "
           + f"{len(selection.changed_files)} changed files, selected in {selection_s:.1f} s{details}", flush=True)
+    if isinstance(records := selection.records, RecordsFresh | RecordsTooOld):
+        newest = records.newest.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M %Z")
+        print(f"read records: newest full run {newest}, {records.age_hours()} h old; limit {records.limit_hours} h",
+              flush=True)
     if len(selection.modules) <= 10:
         print(", ".join(f"{path.parent.name}/{path.name}" for path in selection.modules) or "(none)", flush=True)
 

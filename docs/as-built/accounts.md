@@ -601,6 +601,7 @@ While the flag stays on, the quota pass starts `worker_capacity.py stop --repeat
 Both stops use the unit name `codex-worker-stop`, so only one stop runs at a time.
 `no_worker_stop_at` in the quota state records the last start; it is removed when the flag goes off.
 A repeat stop sends a report to a director or to the fault reader only when the text changed in this flag episode.
+A repeat stop whose faults did not change exits 0, so systemd records no failed unit each pass.
 `worker-stop-reports.json` beside the quota state holds a digest of each sent report.
 A stopped worker whose pass waits only for its DONE line, with no live detached run, loses its pane.
 A dead process sends no DONE. The pass and its result records stay.
