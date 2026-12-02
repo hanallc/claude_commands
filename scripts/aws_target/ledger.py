@@ -2856,8 +2856,22 @@ class CostLedger:
         try:
             with self._cost_refresh_lock.open('a') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                data = cast(object, json.loads(self._cost_read_status_path.read_bytes()))
-                return _CostReadStatus.decode(mapping(data))
+                try:
+                    status_file = self._cost_read_status_path.open('rb')
+                except FileNotFoundError:
+                    if not self.path.exists():
+                        return _CostReadStatus()
+                else:
+                    with status_file:
+                        try:
+                            ledger_mtime = self.path.stat().st_mtime_ns
+                        except FileNotFoundError:
+                            ledger_mtime = None
+                        if ledger_mtime is None or os.fstat(status_file.fileno()).st_mtime_ns >= ledger_mtime:
+                            data = cast(object, json.load(status_file))
+                            return _CostReadStatus.decode(mapping(data))
+                with self._locked() as state:
+                    return self._write_cost_read_status(state)
         except (FileNotFoundError, BlockingIOError):
             return _CostReadStatus()
         except (OSError, ValueError) as error:
@@ -2948,16 +2962,15 @@ class CostLedger:
         _ = _decode(document)
         write_text_atomic(self.path, json.dumps(document, sort_keys=True) + "\n")
 
-    def _update_cost_read_status(self, state: LedgerEvidence) -> None:
+    def _write_cost_read_status(self, state: LedgerEvidence) -> _CostReadStatus:
         """Publish the small watch record while the caller holds the ledger lock."""
-        document = json.dumps(asdict(_CostReadStatus.from_evidence(state))) + '\n'
+        status = _CostReadStatus.from_evidence(state)
+        write_text_atomic(self._cost_read_status_path, json.dumps(asdict(status)) + '\n')
+        return status
+
+    def _update_cost_read_status(self, state: LedgerEvidence) -> None:
         try:
-            try:
-                previous = self._cost_read_status_path.read_bytes()
-            except FileNotFoundError:
-                previous = b''
-            if previous != document.encode():
-                write_text_atomic(self._cost_read_status_path, document)
+            _ = self._write_cost_read_status(state)
         except OSError as error:
             print(f'aws_target: cannot save the cost read status: {error}', file=sys.stderr)
 

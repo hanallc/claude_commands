@@ -1202,10 +1202,13 @@ The watch must cover at least `cost_explorer_lookback_days=7`.
 The reader makes one scheduled query each day. Only the hourly account refresh reads; a gate start and a trial reconcile the saved bills and make no paid read.
 A failed read keeps the last good bill, and the next hourly refresh reads again.
 Alerts row 68 reports the first failed read in each failure streak.
-The machine watch checks for an overdue read each minute on natedev.
+The machine watch checks for an overdue read each minute on natedev (List 947).
 The account refresh replaces `cost-read-status.json` atomically under the ledger lock.
 The status holds the latest recorded read attempt, the last success, the failure streak, and the UTC read count.
-The watch uses this file for cost reads. An absent file means no recorded read.
+The watch compares the modification times of the status file and the ledger.
+If the status is current, the watch reads only the status file.
+If the status is missing or older than the ledger, the watch reads the ledger under its lock.
+The watch uses the same atomic writer as the account refresh to save the status before it makes a decision.
 Alerts row 69 sends one notice to `cost_explorer_change_recipient` per overdue streak.
 The due time uses the latest successful or failed read, plus `cost_explorer_interval_seconds` and two ticks.
 The service reads `tick_interval_s` from `hana_aws.conf`.

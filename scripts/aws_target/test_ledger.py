@@ -2302,22 +2302,98 @@ class LedgerTests(CostFixture):
             fetch.assert_not_called()
             self.assertEqual(publications[4], publications[3])
 
-    def test_overdue_watch_never_opens_the_ledger(self) -> None:
+    def test_overdue_watch_only_stats_the_ledger_when_status_is_current(self) -> None:
         self.replace('cost_explorer_interval_seconds', '60')
         _ = self.record_cost_read(self.start)
+        ledger_times = self.book.path.stat()
         _ = self.book.path.write_text('{"charge_refresh_at":0,"decision": broken}')
+        os.utime(self.book.path, ns=(ledger_times.st_atime_ns, ledger_times.st_mtime_ns))
         original_open = cast(Callable[..., object], Path.open)
+        original_stat = Path.stat
+        ledger_stats: list[Path] = []
 
         def open_without_ledger(path: Path, *args: object, **kwargs: object) -> object:
             self.assertNotEqual(path, self.book.path)
             return original_open(path, *args, **kwargs)
 
+        def count_stats(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if path == self.book.path:
+                ledger_stats.append(path)
+            return original_stat(path, follow_symlinks=follow_symlinks)
+
         with (mock.patch.object(Path, 'open', autospec=True, side_effect=open_without_ledger),
+              mock.patch.object(Path, 'stat', autospec=True, side_effect=count_stats),
               mock.patch.object(send, 'once_accepted', return_value=False),
               mock.patch.object(ledger, '_send_cost_notice', return_value=True) as notice):
             self.assertTrue(self.book.check_cost_read_overdue(self.settings, self.start + 600))
+        self.assertEqual(ledger_stats, [self.book.path, self.book.path])
         notice.assert_called_once()
         self.assertEqual(notice.call_args.args[1], f'aws-cost-read-overdue:{self.start}')
+
+    def test_overdue_watch_rebuilds_stale_status_after_receipt_lookup(self) -> None:
+        self.replace('cost_explorer_interval_seconds', '60')
+        _ = self.record_cost_read(self.start)
+        now = self.start + 600
+        status = self.state / 'cost-read-status.json'
+        original_status = status.read_bytes()
+
+        def save_without_status(path: Path, document: str) -> None:
+            if path == status:
+                raise OSError('fixture status write failed')
+            write_text_atomic(path, document)
+
+        def read_receipt(_key: str) -> bool:
+            with mock.patch.object(ledger, 'write_text_atomic', side_effect=save_without_status):
+                _ = self.record_cost_read(now)
+            self.assertEqual(status.read_bytes(), original_status)
+            self.assertLess(status.stat().st_mtime_ns, self.book.path.stat().st_mtime_ns)
+            return False
+
+        with (mock.patch.object(send, 'once_accepted', side_effect=read_receipt) as receipt,
+              mock.patch.object(ledger, '_send_cost_notice', return_value=True) as notice,
+              redirect_stderr(io.StringIO())):
+            self.assertFalse(self.book.check_cost_read_overdue(self.settings, now))
+        receipt.assert_called_once_with(f'aws-cost-read-overdue:{self.start}')
+        notice.assert_not_called()
+        self.assertEqual(json.loads(status.read_bytes()), {
+            'last_attempt_at': now, 'last_success_at': now, 'failure_streak': False,
+            'utc_day_start': self.start, 'reads_in_day': 2,
+        })
+        self.assertGreaterEqual(status.stat().st_mtime_ns, self.book.path.stat().st_mtime_ns)
+
+    def test_overdue_watch_rebuilds_missing_status_from_a_legacy_ledger(self) -> None:
+        self.replace('cost_explorer_interval_seconds', '60')
+        good, failed, now = self.start, self.start + 120, self.start + 600
+        with self.book.transaction() as state:
+            state.charge_refresh_at = good
+            state.charge_read_failures.append(ledger.ChargeReadFailure(failed, 'fixture', Decimal(0)))
+            state.cost_explorer_reads.extend((good, failed))
+        status = self.state / 'cost-read-status.json'
+        self.assertFalse(status.exists())
+        original_read = Path.read_text
+        ledger_reads: list[Path] = []
+
+        def count_reads(path: Path, *args: str | None, **kwargs: str | None) -> str:
+            if path == self.book.path:
+                ledger_reads.append(path)
+            return original_read(path, *args, **kwargs)
+
+        def send_notice(_settings: config.SpendingSettings, _key: str, _text: str) -> bool:
+            self.assertEqual(json.loads(status.read_bytes()), {
+                'last_attempt_at': failed, 'last_success_at': good, 'failure_streak': True,
+                'utc_day_start': self.start, 'reads_in_day': 2,
+            })
+            self.assertGreaterEqual(status.stat().st_mtime_ns, self.book.path.stat().st_mtime_ns)
+            return True
+
+        with (mock.patch.object(Path, 'read_text', autospec=True, side_effect=count_reads),
+              mock.patch.object(send, 'once_accepted', side_effect=[False, True]),
+              mock.patch.object(ledger, '_send_cost_notice', side_effect=send_notice) as notice):
+            self.assertTrue(self.book.check_cost_read_overdue(self.settings, now))
+            self.assertTrue(self.book.check_cost_read_overdue(self.settings, now + 60))
+        self.assertEqual(ledger_reads, [self.book.path])
+        notice.assert_called_once()
+        self.assertEqual(notice.call_args.args[1], f'aws-cost-read-overdue:{failed}')
 
     def test_overdue_watch_releases_the_refresh_lock_before_reading_receipts_and_sending(self) -> None:
         self.replace('cost_explorer_interval_seconds', '60')
