@@ -435,7 +435,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         free = self.idle_copy(2)
         claim = build_copies.claim_unused_build_folder
 
-        def claim_copy(path: Path, *, borrower_unit: Path | None = None)
+        def claim_copy(path: Path, *, borrower_unit: Path | None = None
                        ) -> AbstractContextManager[build_copies.ClaimedBuildFolder]:
             if path == busy:
                 raise build_copies.BuildFolderInUse("copy started after listing")
@@ -457,7 +457,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         path = self.idle_copy(1)
         claim = build_copies.claim_unused_build_folder
 
-        def claim_after_use(candidate: Path, *, borrower_unit: Path | None = None)
+        def claim_after_use(candidate: Path, *, borrower_unit: Path | None = None
                             ) -> AbstractContextManager[build_copies.ClaimedBuildFolder]:
             os.utime(candidate / build_folders.COPY_USE_STAMP, (self.now, self.now))
             return claim(candidate, borrower_unit=borrower_unit)
