@@ -933,8 +933,8 @@ def review_present_record(record: WorktreeRecord, heads: OriginHeads | None = No
         return origin
     if local_branch_tip(repo, record.branch) != local:
         return Kept(path, "the local branch changed after the cleanup check")
-    if isinstance(record.layout, RecordedWorktreeOutput):
-        report_retained_folder(checked_output(record.layout), "the checkout landed")
+    if isinstance(record.layout, RecordedWorktreeOutput) and os.path.lexists(output := checked_output(record.layout)):
+        report_retained_folder(output, "the checkout landed")
     reason = "the checkout landed and requires manual review"
     report_retained_folder(path, reason)
     return Kept(path, reason)
@@ -1299,10 +1299,11 @@ def remove_git_checkout(path: Path, repository: Path, *, force: bool = False, re
         raise ValueError(f"{path}: cannot remove the main checkout")
     layout = worktree_output(path)
     reason = "the checkout is selected for removal"
-    output = checked_output(layout) if isinstance(layout, RecordedWorktreeOutput) else UnassignedOutput()
+    output = checked_output(layout) if isinstance(layout, RecordedWorktreeOutput) else None
+    present_output = output is not None and os.path.lexists(output)
 
     def report_output() -> None:
-        if isinstance(output, Path):
+        if output is not None and present_output:
             report_retained_folder(output, reason)
 
     registered = worktree_branches(repository)
@@ -1313,7 +1314,7 @@ def remove_git_checkout(path: Path, repository: Path, *, force: bool = False, re
     retain_checkout = os.path.lexists(path) or _is_registered_worktree(path, repository)
     if before_report is None:
         report_output()
-    if before_report is not None and (isinstance(output, Path) or retain_checkout):
+    if before_report is not None and (present_output or retain_checkout):
         before_report()
         report_output()
     if retain_checkout:

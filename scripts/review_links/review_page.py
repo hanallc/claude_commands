@@ -605,7 +605,9 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
                     reply_proofs.folder(), root / settings_page.SETTINGS_FILE))
     zone = user_zone()
     token,initial = change_browser.browser_manifest(folder)
-    members = staff.snapshot()
+    sources.extend(for_you.source_paths())
+    actions = for_you.read(skipped_action=lambda path, error: sources.skipped(path, '', error))
+    members = actions.members
     names = staff_names.StaffNames(members)
     sources.extend(urgency.state_dir().glob('*.json'))
     records: dict[str, ReviewItem] = {}
@@ -618,9 +620,7 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
                               include_filed=True, retain_moved_questions=True)
     items.extend(moved_report_evidence(members, sources, zone))
     items = review_items.apply_list_handoffs(items, zone, sources=sources, members=members)
-    sources.extend(for_you.source_paths())
     action_folder = ActionStore().folder
-    actions = for_you.read(members=members, skipped_action=lambda path, error: sources.skipped(path, '', error))
     for row in actions.rows:
         if row.status not in ('done', 'withdrawn'):
             with guard_source(action_folder, sources, entry=row.key):

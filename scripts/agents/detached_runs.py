@@ -650,6 +650,7 @@ def _refuse_builds_slice_stop(path: Path) -> None:
             # The record reader requires the flag while a hold request is pending.
             if not record.get("pending_hold_stop_requests"):
                 _ = record.pop("stop_pass_requested", None)
+                _ = record.pop("self_stop", None)
             _ = record.pop("stop_reason", None)
             # Supervisor cleanup must keep the member check after notice acknowledgment.
             record["scope_error"] = BUILDS_SLICE_STOP_REFUSAL
@@ -696,6 +697,7 @@ def _confirm_slice_end(path: Path, run_slice: process_stop.RunSliceIdentity) -> 
         if builds_refused:
             del record["scope_error"]
             _ = record.pop("stop_pass_requested", None)
+            _ = record.pop("self_stop", None)
         if pending_requests:
             record["hold_stop_requests"] = list(dict.fromkeys([*record.get("hold_stop_requests", []), *pending_requests]))
         if cleanup_pending or pending_requests or builds_refused:
@@ -734,7 +736,7 @@ def _read_slice_end(run_slice: process_stop.RunSliceIdentity, *, retry_seconds: 
 
 def _stop_slice_command(
     path: Path, run_slice: process_stop.RunSliceIdentity, reason: str, *,
-    check: Callable[[], bool], retry_slice_read: bool, stop_notice_id: str, hold_request_id: str,
+    check: Callable[[], bool], self_stop: bool, retry_slice_read: bool, stop_notice_id: str, hold_request_id: str,
 ) -> bool:
     grace, kill_grace = _scope_stop_graces()
     with _scope_stop_lock(path, blocking=True):
@@ -763,6 +765,10 @@ def _stop_slice_command(
                 if refused:
                     del record["scope_error"]
                 record.update(stop_reason=reason, stop_pass_requested=True)
+                if self_stop:
+                    record["self_stop"] = True
+                else:
+                    _ = record.pop("self_stop", None)
                 if stop_notice_id:
                     record["stop_notice_id"] = stop_notice_id
             if new_hold_request:
@@ -829,8 +835,11 @@ def stop_command(
         run_slice = record["command_slice"]
         if not process_stop.is_slice_identity(run_slice):
             raise process_stop.SliceStopFailed("the saved run slice is invalid")
-        return _stop_slice_command(path, run_slice, reason, check=check, retry_slice_read=retry_slice_read,
-                                   stop_notice_id=stop_notice_id, hold_request_id=hold_request_id)
+        self_stop = (stop_pass and not stop_notice_id and not hold_request_id
+                     and _stop_caller_is_owner(record.get("staff_id"), os.environ))
+        return _stop_slice_command(path, run_slice, reason, check=check, self_stop=self_stop,
+                                   retry_slice_read=retry_slice_read, stop_notice_id=stop_notice_id,
+                                   hold_request_id=hold_request_id)
     if stop_notice_id:
         return False
     starting_command = _recorded_group(record)
@@ -925,6 +934,19 @@ def _integer(value: object) -> int:
 
 def _number(value: object, default: float) -> float:
     return float(value) if isinstance(value, (int, float)) else default
+
+
+def _finished_within(path: Path, record: Mapping[str, object]) -> bool:
+    """Keep a director's finished run for the configured age: no receipt proves that the director read it.
+
+    Read the end time, or the record's last write when the end time is absent.
+    """
+    stamp = record.get("finished_at")
+    try:
+        finished = datetime.fromisoformat(stamp).timestamp() if isinstance(stamp, str) else path.stat().st_mtime
+    except ValueError:
+        finished = path.stat().st_mtime
+    return time.time() - finished < conf.read("detached_runs").whole("finished_director_run_keep_seconds")
 
 
 def _group_is_live(
@@ -1641,7 +1663,8 @@ def _prune_finished_locked(runs: Path) -> list[str]:
                                 worker_panes.CloseAllowed)
                 if not settled[member.id]:
                     continue
-        elif (member is not None or not staff_id) and started >= newest[str(raw.get("worker", ""))]:
+        elif (member is not None or not staff_id) and (started >= newest[str(raw.get("worker", ""))]
+                                                       or _finished_within(path, raw)):
             continue
         if not owner_gone and "worker_result_receipt" in raw:
             receipt = read_worker_result_receipt(raw)

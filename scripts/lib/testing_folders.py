@@ -31,7 +31,7 @@ _prepared_parent: PreparedTestRunsParent | SelectParentFromCheckout = SELECT_PAR
 def prepare_test_runs_parent(checkout: Path) -> PreparedTestRunsParent:
     """Prepare the selected checkout's parent for private test folders."""
     parent = build_folders.test_runs_parent(checkout)
-    parent.mkdir(parents=True, exist_ok=True)
+    build_folders.make_test_runs_parent(parent)
     build_folders.sweep_temporary_build_folders(parent, wait=False)
     return PreparedTestRunsParent(parent)
 

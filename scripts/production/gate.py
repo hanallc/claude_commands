@@ -1928,8 +1928,6 @@ class PassedTreeLedger:
                 (gate_state_dir() / "full-required").unlink(missing_ok=True)
 
     def append_aws_pass(self, passed: ValidatedTestPass, run: AwsGateRun, selected: Sequence[str]) -> None:
-        from scripts.production.land_runs import GateStateMoveRequired
-
         attempt = run.aws_attempt
         if (self.unavailable or not run.passed or run.tests_reused or run.earlier_box_lost or not selected
                 or not attempt.attempt or not attempt.host or attempt.host == host_name()):
@@ -1952,7 +1950,7 @@ class PassedTreeLedger:
                 if isinstance(passed.selection, AffectedSelection):
                     record["modules"] = modules
                 self.append_record(record)
-        except (GateStateMoveRequired, OSError, ValueError) as error:
+        except (OSError, ValueError) as error:
             self.report_error(error)
 
     def pass_record(self, passed: ValidatedTestPass, host: str) -> dict[str, object]:
@@ -2238,7 +2236,7 @@ def gate_suite_parent(repo: Path, location: GateSuiteLocation) -> PreparedTestRu
         if build_folders.gate_parent_in_checkout(parent):
             raise GateRefused(f"{parent}: the gate folder is inside a Git checkout")
         if isinstance(location, (CheckoutTestRuns, MacLinuxGuestGateParent)):
-            parent.mkdir(parents=True, exist_ok=True)
+            build_folders.make_test_runs_parent(parent)
     except (OSError, RuntimeError, build_folders.InvalidFolderForm, git_files.GitFilesError) as error:
         raise GateRefused(f"cannot prepare the test-runs parent for {repo}: {error}") from error
     if not parent.is_dir() or not os.access(parent, os.W_OK):
@@ -2913,8 +2911,6 @@ def live_file_refusal(repo: Path, target: str) -> str:
 def live_state_refusal(tree: Path, target: str) -> str:
     """Check that the target code can read live state."""
     settings = tree / "config" / "gate.conf"
-    if not settings.exists():
-        settings = tree / "config" / "merge_gate.conf"
     if not settings.exists():
         return ""
     # A target tree from before these checks names none.
