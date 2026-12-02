@@ -42,7 +42,7 @@ from scripts.accounts import accounts, moves
 from scripts.production.staff import STAFF_ROOT
 from scripts.whoami import account as account_reader
 from scripts.whoami import agent_accounts, note_file
-from scripts.lib import agent_program, conf, limit_stops, lock_holder, models_registry, nix_env, operation_deadline, session_folder
+from scripts.lib import agent_program, conf, file_lock, limit_stops, lock_holder, models_registry, nix_env, operation_deadline, session_folder
 from scripts.lib.probe_session import PROBE_ENV
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
@@ -2537,7 +2537,9 @@ def _early_exit(identity: str, pane: str, account: str, elapsed: float, *, reque
         reference = session_name if unique and not reserved else identity
         notice = unit_watchdog.RestartFailureNotice(account=account, generation=generation,
                                                     session=session_name, reference=reference)
-    exited = unit_watchdog.ExitRecovery(identity, notice)
+    exited = unit_watchdog.ExitRecovery(identity, notice, origin=(
+        unit_watchdog.WatchdogResumeExit(unit, account) if unit and why == unit_watchdog.RECOVERY_REASON
+        else unit_watchdog.OtherResumeExit()))
     if unit:
         try:
             recovery = unit_watchdog.run(datetime.now(timezone.utc), dry_run=False, exited=exited)
@@ -4126,9 +4128,16 @@ def main(argv: list[str] | None = None) -> int:
     # Even a directly invoked batch must not hand itself off a second time.
     _ = os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
     if cast(str, args.command) == "stay":
+        identity = cast(str, args.session)
+        locks = shutdown_state_root() / "stays"
+        locks.mkdir(parents=True, exist_ok=True)
+        path = locks / (sha256(identity.encode()).hexdigest() + ".lock")
         log = cast(Path, args.log)
-        with log.open("a", encoding="utf-8") as output, redirect_stdout(output):
-            cause = _check_stay(cast(str, args.session), cast(str, args.pane), cast(str, args.account),
+        with file_lock.exclusive(path, wait=False) as lock, log.open("a", encoding="utf-8") as output, redirect_stdout(output):
+            if lock is file_lock.LockResult.BUSY:
+                _ = output.write(f"{identity}: a stay check already holds this session\n")
+                return 0
+            cause = _check_stay(identity, cast(str, args.pane), cast(str, args.account),
                                 cast(int, args.pid), cast(str, args.generation), cast(str, args.requester), cast(str, args.why))
             _ = output.write(cause + "\n")
         return int(bool(cause))
