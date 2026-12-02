@@ -29,6 +29,19 @@ import time
 from typing import TYPE_CHECKING, Literal, Protocol, cast, final, overload, override
 from unicodedata import normalize
 
+from scripts.buildlog.repository import (
+    BUILD_FOLDER_SIDECAR as _METADATA,
+    CLAIM_LOCKS as _CLAIM_LOCKS,
+    UNIT_LOCKS as _UNIT_LOCKS,
+    InvalidFolderForm as InvalidFolderForm,
+    build_folder_component as _form_name,
+    build_repository_name as build_repository_name,
+    check_build_folder_component as _check_name,
+    checkout_git_environment,
+    metadata_folder_name as metadata_folder_name,
+    repository_git_timeout as repository_git_timeout,
+    word_from_checkout,
+)
 from scripts.lib import atomic_file, build_folder_lock, cargo_target_config, git_files, process_start
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.conf import HostOverride, Unusable, UseConfiguredValue
@@ -373,11 +386,6 @@ def _parent(parent: BuildFolderParent) -> Path:
     return parent.path
 
 
-def _check_name(name: str) -> None:
-    if name in (".", "..") or "/" in name or "\x00" in name:
-        raise ValueError("a build folder name must be one path component")
-
-
 BuildFolderKind = Literal["temporary", "gate", "standing", "editable", "main", "mirror", "target",
                           "scratch", "legacy-unique", "legacy-stable", "tool", "copy", "fixed-repository"]
 
@@ -422,10 +430,6 @@ def _settings() -> ConfigRead:
     from scripts.lib import conf
 
     return conf.read_or_repository("build_folders")
-
-
-class InvalidFolderForm(ValueError):
-    """A value cannot identify a folder in the build layout."""
 
 
 @final
@@ -493,33 +497,12 @@ class UnverifiedFolderPath:
 
 ParsedFolder = FolderForm | OutsideFolderLayout | InvalidFolderComponents | UnverifiedFolderPath
 _DECIMAL_NAME = re.compile(r"[0-9]+")
-_METADATA = re.compile(r"(.+)\.(?:lock|lease\.json(?:\.[0-9a-f]{16}\.tmp)?)")
 _HIDDEN_REMOVAL = re.compile(r"\.removing-[0-9]+-[0-9a-f]{16}")
-_UNIT_LOCKS = ".unit-locks"
-_CLAIM_LOCKS = ".build-claim-locks"
 _RENAME_NOREPLACE = 1
 _RENAME_EXCL = 4
 _unit_lock_claims: set[tuple[int, Path]] = set()
 _unit_lock_claims_guard = Lock()
 _shared_folder_claims: ContextVar[Mapping[Path, int]] = ContextVar("shared_folder_claims", default={})
-
-
-def metadata_folder_name(name: str) -> str:
-    """Return the folder name for a sidecar, or the unchanged name."""
-    match = _METADATA.fullmatch(name)
-    return match[1] if match else name
-
-
-def _form_name(name: str) -> str:
-    if not name:
-        raise InvalidFolderForm("a build folder name must not be empty")
-    if metadata_folder_name(name) != name or name in (_UNIT_LOCKS, _CLAIM_LOCKS):
-        raise InvalidFolderForm(f"{name!r} is reserved for build folder metadata")
-    try:
-        _check_name(name)
-    except ValueError as error:
-        raise InvalidFolderForm(str(error)) from error
-    return name
 
 
 def _unit_name(unit: str) -> str:
@@ -990,46 +973,8 @@ def _root_for_paths(*paths: Path) -> Path:
 
 
 def repo_word(repository: Path) -> str:
-    """Read the repository name from origin and apply its configured alias."""
-    try:
-        timeout = repository_git_timeout()
-    except (OSError, ValueError) as error:
-        raise InvalidFolderForm(f"{repository}: cannot read the Git timeout setting for the origin URL: {error}") from error
-    try:
-        origin = subprocess.run(
-            ["git", "-C", str(repository), "remote", "get-url", "origin"],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
-            timeout=timeout,
-        ).stdout.rstrip("\n")
-    except subprocess.CalledProcessError as error:
-        detail = (cast(str | None, error.stderr) or "").strip() or str(error)
-        raise InvalidFolderForm(f"{repository}: Git could not read the origin URL: {detail}") from error
-    except subprocess.TimeoutExpired as error:
-        stderr = error.stderr
-        detail = stderr.decode(errors="replace").strip() if stderr else ""
-        message = f"{repository}: Git timed out after {timeout:g} s while reading the origin URL"
-        raise InvalidFolderForm(f"{message}: {detail}" if detail else message) from error
-    except (OSError, subprocess.SubprocessError, ValueError) as error:
-        raise InvalidFolderForm(f"{repository}: cannot run Git to read the origin URL: {error}") from error
-    try:
-        if "://" in origin:
-            from urllib.parse import urlsplit
-
-            location = urlsplit(origin).path
-        else:
-            location = re.sub(r"^(?:[^/:]+@)?(?:\[[^\]]+\]|[^/:]+):", "", origin, count=1)
-    except ValueError as error:
-        raise InvalidFolderForm(f"{repository}: invalid origin URL: {error}") from error
-    return build_repository_name(location.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git"))
-
-
-def build_repository_name(name: str) -> str:
-    """Apply the configured alias to a repository name."""
-    word = _form_name(name)
-    if word != word.lower():
-        return word  # A configuration key is lower case, so this word has no alias.
-    key = f"repo_word.{word}"
-    return _form_name(_settings().values(key).get(key, word))
+    """Read the origin and apply the configured repository alias."""
+    return word_from_checkout(repository)
 
 
 def worktree_path(repo: str, unit: str, short_name: str) -> Path:
@@ -1364,13 +1309,6 @@ def gate_parent_in_checkout(parent: Path) -> bool:
     except git_files.NotACheckout:
         return False
     return True
-
-
-def repository_git_timeout() -> float:
-    """Keep the copies Git deadline when the maker creates a numbered copy."""
-    from scripts.lib import conf
-
-    return conf.read_or_repository("copies").number("git_timeout_seconds")
 
 
 def repository_key_for(name: str, identity: str) -> str:
@@ -2403,7 +2341,7 @@ def numbered_copy_envrc(envrc: Path, *, trusted_source: Callable[[Path], bool]) 
             if not stat.S_ISREG(identity.st_mode):
                 return NumberedCopyEnvrc.NEEDS_APPROVAL
             command = ["git", "--git-dir", str(record.common_directory)]
-            environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+            environment = checkout_git_environment()
             timeout = repository_git_timeout()
             entry = subprocess.run([*command, "ls-tree", record.commit, "--", ".envrc"],
                 cwd=record.source, env=environment, capture_output=True, check=True, timeout=timeout)

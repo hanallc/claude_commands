@@ -1216,10 +1216,10 @@ class ProcessUseTests(SweepCase):
 
 
 class ReclamationTests(SweepCase):
-    def guard(self, root: Path) -> removal_guard.RemovalGuard:
+    def guard(self, root: Path, *, repo: str = "repo") -> removal_guard.RemovalGuard:
         self.declare_output_root(root)
         return removal_guard.read(build_top=root, mount_reader=lambda: (Path("/"), root),
-                                  names=removal_guard.KnownNames(frozenset({"repo"}), frozenset({"unit"})))
+                                  names=removal_guard.KnownNames(frozenset({repo}), frozenset({"unit"})))
 
     def candidate(self, name: str, mtime: float) -> Path:
         folder = self.output_root / "repo" / "unit" / name
@@ -1230,6 +1230,21 @@ class ReclamationTests(SweepCase):
     def approve(self, plan: removal_guard.RemovalList, guard: removal_guard.RemovalGuard) -> str:
         with mock.patch.object(sweep, "form_folder_use", return_value=""):
             return self.apply_review(plan, guard)
+
+    def test_sweep_lists_claude_output_under_the_build_layout(self) -> None:
+        legacy = self.output_root / "cargo"
+        legacy.mkdir()
+        repo = self.output_root / "claude"
+        candidate = repo / "unit" / "gone"
+        _ = write(candidate / "output")
+        guard = self.guard(self.output_root, repo="claude")
+        plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
+        printed = io.StringIO()
+        with mock.patch.object(sweep, "form_folder_use", return_value=""), redirect_stdout(printed):
+            sweep.assess_form_folders(guard, plan)
+        self.assertIn(f"review {legacy}: legacy build folder", printed.getvalue())
+        self.assertNotIn(f"review {repo}: legacy build folder", printed.getvalue())
+        self.assertEqual(list(plan.rows), [legacy, candidate])
 
     def test_review_orders_whole_folders_by_last_use(self) -> None:
         now = time.time()
