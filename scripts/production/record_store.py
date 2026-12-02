@@ -1418,17 +1418,20 @@ class NumberedRecords:
         return self.error_type(f"{identity}: invalid {self.noun}: {error}")
 
     def read(self, identity: str, *, sources: list[Path] | None = None, path: Path | None = None) -> RecordText:
+        return self.parse_text(identity, self.text(identity, sources=sources, path=path))
+
+    def text(self, identity: str, *, sources: list[Path] | None = None, path: Path | None = None) -> str:
+        """Read the saved text of one record."""
         path = self.path(identity) if path is None else path
         if sources is not None:
             sources.append(path)
         try:
             with path.open(encoding="utf-8", newline="") as stream:
-                text = stream.read()
+                return stream.read()
         except FileNotFoundError:
             raise self.error_type(f"{identity}: no {self.noun} for owner {self.owner}") from None
         except UnicodeDecodeError as error:
             raise self.invalid(identity, error) from None
-        return self.parse_text(identity, text)
 
     def parse_text(self, identity: str, text: str) -> RecordText:
         try:

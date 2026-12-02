@@ -107,6 +107,16 @@ class OutsidePart(TypedDict):
     label: str
 
 
+class LateBillData(TypedDict):
+    # Empty when no settled day changed later; the page then hides the section.
+    summary: str
+    # Day, first amount, newest amount and change, oldest day first.
+    rows: list[list[str]]
+
+
+NO_LATE_BILL: LateBillData = {'summary': '', 'rows': []}
+
+
 class SpendData(TypedDict):
     # Empty when the spend is available.
     unavailable: str
@@ -273,7 +283,9 @@ class PageData(TypedDict):
     render_seconds: float
     launch_state: LaunchState
     spend: SpendData
-    settled_notes: list[str]
+    # A Spend line for each day that a late bill change put over the daily limit.
+    limit_notes: list[str]
+    late_bill: LateBillData
     # Every region a table shows, for the region filter.
     regions: list[str]
     region_names: dict[str, str]
@@ -588,7 +600,8 @@ GATE_SWITCH_ON = aws_config.AwsOn()
 
 def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
               placement_readings: Sequence[ledger.SpotPlacementReading] = (), *,
-              launch_records: Sequence[Mapping[str, object]] = (), settled_notes: Sequence[str] = (),
+              launch_records: Sequence[Mapping[str, object]] = (), limit_notes: Sequence[str] = (),
+              late_bill: LateBillData = NO_LATE_BILL,
               gate_switch: aws_config.AwsSwitch = GATE_SWITCH_ON,
               saved_amounts: quota_amounts.Amounts | None = None) -> PageData:
     # The billed hours table can add a region that is no longer a candidate.
@@ -608,7 +621,8 @@ def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
         'render_seconds': 0.0,
         'launch_state': launch_state(launch_records, gate_switch),
         'spend': spend,
-        'settled_notes': list(settled_notes),
+        'limit_notes': list(limit_notes),
+        'late_bill': late_bill,
         'regions': sorted(regions, key=region_filter_key),
         'region_names': {region: AWS_REGION_NAMES[region] for region in regions if region in AWS_REGION_NAMES},
         'quota_amounts': saved_amounts or quota_amounts.empty(),
@@ -645,22 +659,31 @@ def quota_help() -> str:
     return '<ol>' + ''.join(steps) + f'</ol>\n<p>{escape(console_help.WRONG_ACCOUNT)}</p>'
 
 
-def settled_amount_notes(watched: Sequence[ledger.WatchedChargeDay]) -> tuple[str, ...]:
-    unchanged = 0
-    changes: list[str] = []
-    for day in watched:
-        settlement = day.settlement
-        if isinstance(settlement, ledger.SettledChargeUnchanged):
-            unchanged += 1
-        elif isinstance(settlement, ledger.SettledChargeChanged):
-            changes.append(settlement.display_line(day.day))
-    settled = unchanged + len(changes)
-    if not settled:
-        return ()
-    checked = datetime.fromtimestamp(max(day.checked_at for day in watched), UTC)
-    summary = (f'Settled AWS amounts: {unchanged} of {settled} did not change after they settled '
-               + f'(checked {checked:%b} {checked.day}).')
-    return (summary, *changes)
+def changed_days(watched: Sequence[ledger.WatchedChargeDay]) -> list[tuple[str, ledger.SettledChargeChanged]]:
+    return sorted((day.day, settlement) for day in watched
+                  if isinstance(settlement := day.settlement, ledger.SettledChargeChanged))
+
+
+def late_bill_data(watched: Sequence[ledger.WatchedChargeDay]) -> LateBillData:
+    """Summarize the settled days that AWS changed later; nate approved the section on Dec 1 (List 1085)."""
+    changed = changed_days(watched)
+    if not changed:
+        return NO_LATE_BILL
+    settled = sum(isinstance(day.settlement, (ledger.SettledChargeUnchanged, ledger.SettledChargeChanged))
+                  for day in watched)
+    total = sum((change.difference_usd for _, change in changed), Decimal(0))
+    largest_day, largest = max(changed, key=lambda item: abs(item[1].difference_usd))
+    return {'summary': f'{len(changed)} of {settled} settled days changed later: {total:+.2f} in total, '
+                       + f'the largest {largest.difference_usd:+.2f} on {largest_day}.',
+            'rows': [[day, f'{change.settled_usd:.2f}', f'{change.newest_usd:.2f}', f'{change.difference_usd:+.2f}']
+                     for day, change in changed]}
+
+
+def late_limit_notes(watched: Sequence[ledger.WatchedChargeDay], limit: Decimal) -> list[str]:
+    """Name each day that a late bill change put over the daily limit: the one late change with an action."""
+    return [f'{day} went over the daily limit after AWS settled it: USD {change.newest_usd:.2f} against '
+            + f'{limit:.2f}. Look at the AWS bill for that day.'
+            for day, change in changed_days(watched) if change.settled_usd <= limit < change.newest_usd]
 
 
 def waiting_quota_requests(directory: Path) -> str:
@@ -704,9 +727,11 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
     read = aws_spend.read_spend(settings_path or conf.path('aws_target'), directory, now, today)
     spend = spend_data(read, now, configuration.whole('spend_pace_days'))
     try:
-        watched = ledger.CostLedger(directory).read_charge_watch(aws_config.read_settings(configuration), now)
+        spending = aws_config.read_settings(configuration)
+        watched = ledger.CostLedger(directory).read_charge_watch(spending, now)
+        limit_notes = late_limit_notes(watched, spending.daily_limit_usd)
     except (OSError, ValueError):
-        watched = ()
+        watched, limit_notes = (), []
     try:
         placement = ledger.read_spot_placement_scores(directory)
     except (OSError, ValueError, KeyError) as error:
@@ -721,7 +746,8 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
         print(f'aws_page: saved quota request amounts unavailable: {error}', file=sys.stderr)
         saved_amounts = None
     data = page_data(tables, spend, now, placement, launch_records=gate_pricing.launch_records,
-                     settled_notes=settled_amount_notes(watched), gate_switch=aws_config.aws_switch(values),
+                     limit_notes=limit_notes, late_bill=late_bill_data(watched),
+                     gate_switch=aws_config.aws_switch(values),
                      saved_amounts=saved_amounts)
     comparisons = run_cost.gate_comparisons(directory, now, values, configuration, gate_pricing=gate_pricing)
     gate_time_price = table_data(gate_time_price_table(comparisons))

@@ -150,8 +150,8 @@ def staff_directory(fields: dict[str, object], record: staff.StaffSnapshot, *,
     """
     if fields.get("event_type"):
         return fields
-    row = unit_runs.run_owner(fields, record)
-    if isinstance(row, unit_runs.RunOwnerUnrecorded):
+    row = unit_runs.recorded_run_owner(fields, record)
+    if not isinstance(row, staff.StaffRow):
         return fields
     staff_paths(fields, row)
     if not isinstance(row.worktree, staff.WorktreeUnfilled):
