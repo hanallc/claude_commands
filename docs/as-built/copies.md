@@ -160,6 +160,8 @@ The lease records the removal before the delete, so a later `remove` finishes an
 Each release prints `removed <path>` and writes one `sweep_trim` build log row with the `copy release` cause and the `whole` extent.
 
 `copies.py remove --copy <path>` removes one numbered copy of the caller's unit, or of a unit that the caller runs as showrunner.
+A showrunner can also remove a copy whose unit name no active staff row holds, an empty unit name included (List 969).
+When removed staff rows name that unit, only the showrunner that the unit reported to can remove the copy.
 It removes the copy and its Git worktree entry under the claim lock, and it refuses a busy, kept, borrowed or unverified copy.
 When the copy folder is gone, it removes only the lock and lease pair, under the free lock.
 The command also accepts a direct test run at `/build/<repo>/<unit>/<short>/test-runs/<name>` or its remaining lock and lease pair.
