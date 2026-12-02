@@ -30,7 +30,7 @@ from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.scope_activity import LiveBuildRun
 from scripts.buildlog import store
 from scripts.buildlog.parse import CARGO_BUILD_VERBS
-from scripts.lib import atomic_file, boot_identity, conf, process_start, process_stop
+from scripts.lib import atomic_file, boot_identity, conf, limit_stops, process_start, process_stop
 from scripts.lib.build_steps import (GATE_STEPS, RECORDED_VERBS, VERIFY_VERBS, StepNames, command_program,
                                      live_process_arguments, read_step_names)
 from scripts.lib.user_zone import user_zone
@@ -561,6 +561,8 @@ def stop_outside_tree(
             tree.send(members, signal.SIGTERM, grace)
             remaining = wait_outside_tree(tree, members, signal.SIGTERM, grace)
             if remaining:
+                limit_stops.record(limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), grace,
+                                   f"{run.step} command (pid {run.row_pid}) still ran after SIGTERM")
                 remaining = wait_outside_tree(tree, set(), signal.SIGKILL, kill_grace)
     except OutsideBranchUnconfirmed as error:
         return OutsideIdentityUnconfirmed(str(error))

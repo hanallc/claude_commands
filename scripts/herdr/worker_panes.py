@@ -881,6 +881,11 @@ class PassRuns:
             raise ValueError(f"worker {row.name}: run is unknown")
         return self.with_primary(row, found[0])
 
+    def dispatches(self, row: staff.StaffRow) -> tuple[
+            progress_history.ActiveDispatch | progress_history.NoActiveDispatch | progress_history.ActiveDispatchUnavailable, ...]:
+        """Return the active pass state of the worker in each of its pass runs."""
+        return tuple(progress_history.active_dispatch(row.id, run, record=self._record, read=self._read) for run in self.of(row))
+
     def with_primary(self, row: staff.StaffRow, primary: Path) -> tuple[Path, ...]:
         """Return this primary run and every other run that has a pass for the worker."""
         return (primary, *(run for run in self._directories.by_worker.get(row.id, ())

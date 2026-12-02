@@ -689,7 +689,7 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
                      governor_mib: int = 4096,
                      type_dirs: tuple[str, ...] = ()) -> AdmissionRun:
         """Hold real jobs until a controlled sample, then release them through fixture events."""
-        self.configure_gate(f"merge_gate_governor_gib={governor_mib / 1024}")
+        self.configure_gate(f"gate_memory_limit_gib={governor_mib / 1024}")
         self.write(self.state / "concurrency-barrier", "held")
         if type_dirs:
             self.write(self.state / "types-hold", "held")

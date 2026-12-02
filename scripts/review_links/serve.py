@@ -50,7 +50,7 @@ from scripts.production import change_routing, change_review, investigation, rec
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
-from scripts.review_links import version_notice
+from scripts.review_links import org_chart, version_notice
 from scripts.whoami import agent_accounts, usage_store
 
 # A restart passes the listening socket to the new process in this variable.
@@ -723,23 +723,36 @@ class MissingUsageStore(Enum):
     ABSENT = "usage store absent"
 
 
-class UsageStoreRevisionUnavailable(OSError):
-    """The server cannot check for a change in the usage store."""
+@dataclass(frozen=True)
+class AccountsRevision:
+    """The usage store and the move progress records; a change in either renders the page again."""
+
+    usage: UsageStoreRevision | MissingUsageStore
+    moves: tuple[tuple[str, int, int], ...]
 
 
-def _usage_store_revision() -> UsageStoreRevision | MissingUsageStore:
+class AccountsRevisionUnavailable(OSError):
+    """The server cannot check for a change in the Accounts data."""
+
+
+def _accounts_revision() -> AccountsRevision:
     try:
         info = usage_store.store_file().stat()
     except FileNotFoundError:
-        return MissingUsageStore.ABSENT
+        usage: UsageStoreRevision | MissingUsageStore = MissingUsageStore.ABSENT
     except OSError as error:
-        raise UsageStoreRevisionUnavailable("Cannot check the usage store file.") from error
-    return UsageStoreRevision(info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+        raise AccountsRevisionUnavailable("Cannot check the usage store file.") from error
+    else:
+        usage = UsageStoreRevision(info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+    try:
+        return AccountsRevision(usage, moves.progress_revision())
+    except OSError as error:
+        raise AccountsRevisionUnavailable("Cannot check the move progress files.") from error
 
 
 @dataclass(frozen=True)
 class AccountsRenderAttempt:
-    revision: UsageStoreRevision | MissingUsageStore
+    revision: AccountsRevision
     response: Future[bytes]
     following_response: Future[bytes] = field(default_factory=Future[bytes])
 
@@ -754,7 +767,7 @@ class AccountsPageCache:
 
     page: bytes = b""
     rendered_at: float = 0.0
-    page_revision: UsageStoreRevision | MissingUsageStore = MissingUsageStore.ABSENT
+    page_revision: AccountsRevision | None = None
     render_failed: bool = False
     recent_times: deque[float] = field(default_factory=lambda: deque(maxlen=10))
     rendering: bool = False
@@ -769,13 +782,13 @@ class AccountsPageCache:
                 return self._read_error(error, "The Accounts refresh setting could not be read.")
         try:
             return self._get_for_period(refresh_seconds)
-        except UsageStoreRevisionUnavailable as error:
+        except AccountsRevisionUnavailable as error:
             with self.condition:
-                return self._read_error(error, "The Accounts usage store could not be checked.")
+                return self._read_error(error, "The Accounts data could not be checked.")
 
     def _get_for_period(self, refresh_seconds: float) -> bytes:
         with self.condition:
-            revision = _usage_store_revision()
+            revision = _accounts_revision()
             previous = self.render_attempt
             current = (bool(self.page) and self.page_revision == revision
                        and time.monotonic() - self.rendered_at <= refresh_seconds)
@@ -797,20 +810,20 @@ class AccountsPageCache:
             return self._render(attempt)
         if attempt.revision == revision:
             page = attempt.response.result()
-            if revision == _usage_store_revision():
+            if revision == _accounts_revision():
                 return page
         return self._render_after(attempt)
 
     def _render_after(self, previous: AccountsRenderAttempt) -> bytes:
         with self.condition:
             _ = self.condition.wait_for(lambda: not self.rendering or self.render_attempt is not previous)
-            attempt = (self._begin_render(_usage_store_revision()) if self.render_attempt is previous
+            attempt = (self._begin_render(_accounts_revision()) if self.render_attempt is previous
                        else NoAccountsRender.YET)
         if isinstance(attempt, AccountsRenderAttempt):
             return self._render(attempt)
         return previous.following_response.result()
 
-    def _begin_render(self, revision: UsageStoreRevision | MissingUsageStore) -> AccountsRenderAttempt:
+    def _begin_render(self, revision: AccountsRevision) -> AccountsRenderAttempt:
         previous = self.render_attempt
         # Give requests that waited for the previous attempt this render's response.
         response = previous.following_response if isinstance(previous, AccountsRenderAttempt) else Future[bytes]()
@@ -848,7 +861,7 @@ class AccountsPageCache:
         print(f"review-links accounts: {error}", file=sys.stderr)
         return self._page_with_error(message)
 
-    def _replace(self, revision: UsageStoreRevision | MissingUsageStore) -> bytes:
+    def _replace(self, revision: AccountsRevision) -> bytes:
         try:
             rendered = accounts_page.render_with_facts()
             with self.condition:
@@ -877,6 +890,10 @@ class CodeChanged(RuntimeError):
 
 class FixtureStoreRemoved(Exception):
     """The List fixture folder was removed."""
+
+
+def journal_line(line: str) -> None:
+    print(f"review-links {line}", file=sys.stderr, flush=True)
 
 
 class ServerMode(Enum):
@@ -3211,6 +3228,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if "item-state" in fields:
             self.list_action_state(fields)
             return
+        if path == studio_page.PAGE_PATH and studio_page.CHART_QUERY in fields:
+            self.org_chart_document(fields)
+            return
         if path == list_page.PAGE_PATH:
             self.redirect(studio_page.PAGE_PATH + (f"?{query}" if query else ""))
             return
@@ -3236,6 +3256,43 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.html_response(503, change_page.document(f"<p>{studio_page.TITLE} page is not available.</p>"))
             return
         self.html_response(200, content, delivery_pending=delivery, prepared=prepared, cache_gzip=bool(prepared))
+
+    def org_chart_document(self, fields: dict[str, list[str]]) -> None:
+        """Serve the org chart of the Studio and the queue of the open person (List 1103)."""
+        if self.tailscale_refusal() or not self.same_origin():
+            self.send_error(403)
+            return
+        server = cast(ReviewLinksServer, self.server)
+        try:
+            with server.list_store_access(), server.staff_read_scope():
+                body = org_chart.fragment(server.root, fields.get(studio_page.PERSON_QUERY, [""])[0])
+        except (OSError, ValueError) as error:
+            self.browser_failure(503, "The org chart cannot be read. Try again.", error)
+            return
+        self.html_response(200, body.encode())
+
+    def save_queue_action(self, server: ReviewLinksServer, body: str) -> None:
+        """Save a queue action of the org chart view. A fixture saves to its own copy and sends nothing."""
+        try:
+            with server.list_store_access():
+                delivery = org_chart.save(server.root, body)
+        except ValueError as error:
+            self.browser_failure(400, str(error), error)
+            return
+        except OSError as error:
+            self.browser_failure(503, "The queue could not be saved. Try again.", error)
+            return
+        if server.mode is ServerMode.LIST_FIXTURE or isinstance(delivery, change_page.NoMessageDelivery):
+            self.json_response(200, {"state": "saved", "delivery_pending": False})
+            return
+        with server.item_delivery(True) as check:
+            try:
+                self.json_response(200, {"state": "saved", "delivery_pending": True, "delivery": check})
+            finally:
+                try:
+                    list_page.deliver(delivery)
+                except OSError as error:
+                    print(f"review-links queue start message: {error}", file=sys.stderr)
 
     def version_list_document(self, query: str, key: str, delivery: bool, *, detail_only: bool) -> None:
         """Serve one List item or its detail."""
@@ -4001,6 +4058,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         quota_fields = {"quota_account", "quota_level", "quota_reset"}
         retry_fields = {"retry_move", "member"}
         save_fields = {"group", "to", "percent", "measure"}
+        reset_fields = {"group", "to", "reset"}
         clear_fields = {"group", "clear"}
         move_fields = {"group", "move_now"}
         credit_fields = {"credit_account", "credit_use"}
@@ -4017,8 +4075,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.accounts_post_failure(400, str(error), {"reason": str(error)})
             return
         action = set(fields)
-        if (action not in (color_fields, quota_fields, retry_fields, save_fields, clear_fields, move_fields, credit_fields,
-                          login_fields, clear_moves_fields)
+        if (action not in (color_fields, quota_fields, retry_fields, save_fields, reset_fields, clear_fields, move_fields,
+                           credit_fields, login_fields, clear_moves_fields)
                 or any(len(values) != 1 for values in fields.values())
                 or (action == clear_fields and fields["clear"] != ["first"])
                 or (action == login_fields and fields["read_logins"] != ["now"])):
@@ -4052,6 +4110,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             result = accounts_page.move_group_now(fields["group"][0], fields["move_now"][0])
         elif action == clear_fields:
             result = accounts_page.clear_next_move(fields["group"][0])
+        elif action == reset_fields:
+            result = accounts_page.save_reset_move(fields["group"][0], fields["to"][0], fields["reset"][0])
         else:
             result = accounts_page.save_next_move_settings(fields["group"][0], fields["to"][0],
                                                            fields["percent"][0], fields["measure"][0])
@@ -4067,7 +4127,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             status = 400 if isinstance(result, accounts_page.Refused) else 503
             if action == move_fields:
                 self.accounts_post_failure(status, result.reason, {})
-            elif action in (save_fields, clear_fields, clear_moves_fields):
+            elif action in (save_fields, reset_fields, clear_fields, clear_moves_fields):
                 self.accounts_post_failure(status, result.reason, {"reason": result.reason})
             else:
                 self.json_response(status, {"reason": result.reason})
@@ -4230,6 +4290,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         fixture = server.mode is ServerMode.LIST_FIXTURE
         action = fields.get("action", [""])[0]
         hold_id: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE
+        if action in org_chart.QUEUE_ACTIONS:
+            self.save_queue_action(server, body)
+            return
         try:
             if not fixture and fields.get("action") == ["retry-words"]:
                 self.list_words_result(server, fields, retry=True)
@@ -4858,10 +4921,12 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.accounts_cache: AccountsPageCache = AccountsPageCache()
         self.review_cache: review_page.ReviewSnapshotCache = ConsoleReviewSnapshotCache(
             self.root, start_worker=False, initialize_on_start=initialize_review and mode is ServerMode.LIVE,
-            staff_scope=self.staff_read_scope)
+            staff_scope=self.staff_read_scope, report=journal_line if initialize_review and mode is ServerMode.LIVE
+            else None)
         self.list_review_cache: list_page.LinkedReviewCache = list_page.LinkedReviewCache()
         self.studio_cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(
-            self.studio_build, self.studio_inputs, warm_start=initialize_review and mode is ServerMode.LIVE)
+            self.studio_build, self.studio_inputs, warm_start=initialize_review and mode is ServerMode.LIVE,
+            report=journal_line if initialize_review and mode is ServerMode.LIVE else None)
         self.new_item_token: str = secrets.token_urlsafe()
         self.kill_actions: kill_action.KillActions = kill_action.KillActions(
             self.store_folder, memory_feed.live_outside_kill_targets)

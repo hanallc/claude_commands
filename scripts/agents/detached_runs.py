@@ -607,6 +607,8 @@ def stop_builds_slice(run_slice: process_stop.RunSliceIdentity, grace: float, ki
 
 
 def _stop_builds_slice_processes(run_slice: process_stop.RunSliceIdentity, grace: float, kill_grace: float) -> None:
+    from scripts.lib import limit_stops
+
     if process_stop.slice_processes_end_by(run_slice, time.monotonic()):
         return
     path = process_stop.CGROUP_ROOT / Path(run_slice["path"]).relative_to("/")
@@ -618,6 +620,8 @@ def _stop_builds_slice_processes(run_slice: process_stop.RunSliceIdentity, grace
         _ = _signal_frozen_builds_slice(directory, signal.SIGTERM, grace)
         if process_stop.slice_processes_end_by(run_slice, time.monotonic() + grace):
             return
+        limit_stops.record(limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), grace,
+                           f"run slice {run_slice['unit']} still ran after SIGTERM")
         checked = _signal_frozen_builds_slice(directory, signal.SIGKILL, kill_grace)
         if process_stop.slice_processes_end_by(run_slice, time.monotonic() + kill_grace):
             return
