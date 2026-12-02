@@ -51,6 +51,7 @@ if TYPE_CHECKING:
 WAIT_S = float(os.environ.get("ADD_SHOWRUNNER_WAIT_S") or 180)
 # The session registry has no notification interface; callers may choose its retry interval.
 POLL_S = float(os.environ.get("ADD_SHOWRUNNER_POLL_S") or 2.0)
+SESSION_DID_NOT_START = 2
 SESSION_NOT_READY = 3
 
 
@@ -383,7 +384,7 @@ def _main(argv: list[str]) -> int:
                     pass
     except (Refusal, OSError, ValueError, herdr_types.HerdrFailure) as refusal:
         print(f"add_showrunner: {refusal}", file=sys.stderr)
-        return 2
+        return SESSION_DID_NOT_START
     if cast(bool, args.check):
         print(f"check: ok — would start {child.name} in {where} and attach it to {caller}")
         return 0
@@ -420,9 +421,12 @@ def _main(argv: list[str]) -> int:
                 outcome = herdr.Herdr(place.session).submit_opening_prompt(
                     place.pane, herdr.OpeningPrompt(prompt, transcript, may_type=False), identity.started_at, 90_000)
         else:
-            outcome = launch(child, model, effort, resume, where, selected,
-                             identity=identity, before_prompt=published, configuration=configuration,
-                             enable_code_mode=enable_code_mode)
+            with herdr.caller_reports_code_mode_refusal():
+                outcome = launch(child, model, effort, resume, where, selected,
+                                 identity=identity, before_prompt=published, configuration=configuration,
+                                 enable_code_mode=enable_code_mode)
+            if isinstance(outcome, herdr.ClaudeCodeModeNotPrepared):
+                raise code_mode.CodeModeRefused(outcome.reason)
     except herdr.AgentNotReady as error:
         print(f"add_showrunner: the session is not ready:\n{error.screen}", file=sys.stderr)
         return SESSION_NOT_READY
@@ -430,9 +434,9 @@ def _main(argv: list[str]) -> int:
         said = cast(object, error.stderr) if isinstance(error, subprocess.CalledProcessError) else None
         detail = said.strip() if isinstance(said, str) and said.strip() else str(error)
         print(f"add_showrunner: the session did not start: {detail}", file=sys.stderr)
-        return 2
+        return SESSION_DID_NOT_START
     if isinstance(outcome, herdr.ClaudeTrustNotWritten):
-        return SESSION_NOT_READY
+        return SESSION_DID_NOT_START
     if outcome.publication_error is not None:
         print(f"add_showrunner: {child.name}: staff publication failed: {outcome.publication_error}", file=sys.stderr)
         return 1 if outcome.state == "confirmed" else SESSION_NOT_READY

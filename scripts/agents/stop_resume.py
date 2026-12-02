@@ -3027,6 +3027,17 @@ def _is_request(current: moves.LatestMoveRequest | moves.NoLatestMoveRequest, re
     return isinstance(current, moves.LatestMoveRequest) and current.request_id == request_id
 
 
+def _retry_matches_request(retry: moves.PendingMoveRequest, member: ResolvedMoveMember, identity: str,
+                           current: moves.LatestMoveRequest | moves.NoLatestMoveRequest) -> bool:
+    """Check the saved request while holding the claim lock."""
+    source = retry.member.reference
+    if source == identity:
+        return current == retry.request
+    return (isinstance(current, moves.NoLatestMoveRequest)
+            and _retained_move_member(source, retry.request) == member.reference
+            and moves.read_latest_request(source) == retry.request)
+
+
 def _move_lock_command(batch: MoveBatch, identity: str, target: str) -> str:
     # The child of a user command removes its claim at the limit, so a retry finds nothing; it gives the batch command.
     if isinstance(batch.origin, NewMoveRequest) or (batch.user_command and isinstance(batch.origin, DetachedMoveRequest)):
@@ -3098,8 +3109,12 @@ def _hold_row(session: str, member: ResolvedMoveMember, identity: str, target: s
                 return held
             if isinstance(current, moves.LatestMoveRequest) and current.request_id != batch.request_id and moves.claim_is_live(current):
                 return held
-            if isinstance(retry, moves.PendingMoveRequest) and current != retry.request:
-                return moves.MoveSuperseded(identity)
+            if isinstance(retry, moves.PendingMoveRequest):
+                if not _retry_matches_request(retry, member, identity, current):
+                    return moves.MoveSuperseded(identity)
+                if retry.member.reference != identity:
+                    # Keep the original request until the row is free.
+                    return held
             name = retry.member.name if isinstance(retry, moves.PendingMoveRequest) else member.name
             moves.write_latest_request(identity, claim, name=name)
         batch.claimed.add(identity)
@@ -3653,15 +3668,9 @@ def _claim_move_request(row: LockedMoveRow, batch: MoveBatch, target: str, *, ne
             else:
                 superseded = False
                 if isinstance(retry, moves.PendingMoveRequest):
-                    source = retry.member.reference
-                    if source == row.identity:
-                        superseded = current != retry.request
-                    else:
-                        owner = _retained_move_member(source, retry.request)
-                        superseded = (owner != row.member.reference or not isinstance(current, moves.NoLatestMoveRequest)
-                                      or moves.read_latest_request(source) != retry.request)
-                        if not superseded:
-                            replaced = source
+                    superseded = not _retry_matches_request(retry, row.member, row.identity, current)
+                    if not superseded and retry.member.reference != row.identity:
+                        replaced = retry.member.reference
             if new and not superseded:
                 name = retry.member.name if isinstance(retry, moves.PendingMoveRequest) else row.member.name
                 moves.write_latest_request(row.identity, claim, name=name)
@@ -4296,7 +4305,11 @@ def _print_retry_result(result: MoveResult) -> int:
     if isinstance(result, moves.MoveSuperseded):
         print(f"not moved: {result.reason}")
         return 0
-    if isinstance(result, (moves.MoveWaitingForRow, moves.MoveInProgress)) and result.command:
+    if isinstance(result, moves.MoveWaitingForRow) and result.command:
+        reason = " ".join(result.reason.splitlines())
+        print(f"Move pending: {reason}. Run again: {result.command}")
+        return 1
+    if isinstance(result, moves.MoveInProgress) and result.command:
         print(f"Move pending. Run again: {result.command}")
         return 1
     if isinstance(result, (ClaudeUp, MoveHandedOff)):
@@ -4403,8 +4416,9 @@ def _pending_move_command(command: str, request_id: str) -> int:
                 print("The retry starts a new move request.")
                 announced = True
             retained = _retained_move_member(identity, request.request)
-            result, = move_sessions([retained or identity], state.account, why="retry account move", request=request, intent=state.intent,
-                                    user_command=True)
+            staff_members = () if retained is None else (retained,)
+            result, = move_sessions([retained or identity], state.account, why="retry account move",
+                                    request=request, intent=state.intent, staff_members=staff_members, user_command=True)
             code |= _print_retry_result(result)
 
     try:

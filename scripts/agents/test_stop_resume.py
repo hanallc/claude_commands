@@ -3836,6 +3836,64 @@ class StopResumeTests(unittest.TestCase):
         self.detach.assert_not_called()
         self.assertEqual(pane_record.record_path("agents").read_bytes(), before)
 
+        cases = ((True, False), (False, False), (False, True))
+        for index, (replacement_is_staff_id, superseded) in enumerate(cases):
+            with self.subTest(replacement_is_staff_id=replacement_is_staff_id, superseded=superseded):
+                row = staff.set_code_mode(fixture_member("showrunner", name=f"held-runner-{index}").id)
+                if replacement_is_staff_id:
+                    original = staff.native_id(fixture_runtime_id("before-held-takeover"))
+                    row = staff.update_current_session(row.current_session, original)
+                    replacement = row.id
+                else:
+                    original = row.current_session
+                    replacement = staff.native_id(fixture_runtime_id(f"held-takeover-{index}"))
+                request = moves.LatestMoveRequest(f"{index:032x}", "claude4")
+                newer = moves.LatestMoveRequest("b" * 32, "claude3")
+                moves.write_latest_request(original, request, name=row.name)
+                home = self.root / ".claude3"
+                opening = stop_resume.code_mode_opening(row, staff.initial_snapshot(), self.root, home,
+                    code_mode.CodeModeSwitch(self.root / "old.jsonl"), role_opening="Resume the showrunner.")
+                _ = opening.before_prompt(herdr.SessionTranscript(home, replacement))
+                current = staff.by_id(row.id)
+                assert current is not None
+                takeover = stop_resume.pending_director_opening(current)
+                assert isinstance(takeover, code_mode.PendingDirectorOpening)
+                takeover.confirm()
+                shutdown_record.save([row.id])
+
+                def read_replacement(member: stop_resume.ResolvedMoveMember, identity: str,
+                                     record: staff.StaffSnapshot, *, check_presence: bool) -> stop_resume.StoppedMoveSource:
+                    self.assertEqual(member.staff_row(record), current)
+                    self.assertEqual(identity, replacement)
+                    self.assertTrue(check_presence)
+                    if superseded:
+                        moves.write_latest_request(original, newer, name=row.name)
+                    return stop_resume.StoppedMoveSource()
+
+                output = io.StringIO()
+                with (shutdown_record.active_operation(),
+                      patch.object(stop_resume, "_read_move_source", side_effect=read_replacement),
+                      patch.object(stop_resume, "_await_row_operation", return_value=False),
+                      patch.object(stop_resume, "_stop") as stopped,
+                      redirect_stdout(output)):
+                    status = stop_resume.main(["retry", request.request_id])
+                self.assertEqual(status, 0 if superseded else 1, output.getvalue())
+                stopped.assert_not_called()
+                self.assertEqual(shutdown_record.read(), [row.id])
+                if superseded:
+                    self.assertIn("not moved: a newer move ran", output.getvalue())
+                    self.assertEqual(moves.read_latest_request(original), newer)
+                else:
+                    self.assertIn("a restart holds this row", output.getvalue())
+                    self.assertEqual(moves.pending_move_requests(),
+                                     (moves.PendingMoveRequest(moves.MoveMember(original, row.name), request),))
+                    saved = moves.read_latest_request(original)
+                    assert isinstance(saved, moves.LatestMoveRequest)
+                    self.assertIsNone(saved.owner)
+                self.assertIsInstance(moves.read_latest_request(replacement), moves.NoLatestMoveRequest)
+                saved, = moves.pending_move_requests()
+                moves.remove_latest_request(saved.member.reference, saved.request.request_id)
+
 
     def test_shutdown_resume_with_an_explicit_target_finishes_a_pending_move_and_reruns_with_one_line(self) -> None:
         for state in ("pending move", "paused account change"):

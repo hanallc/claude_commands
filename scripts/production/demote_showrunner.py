@@ -214,9 +214,16 @@ def restore(path: Path) -> int:
     fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
     source = staff.StaffRow.from_json(fields["source"])
     assert isinstance(source.parent, staff.ReportsTo) and isinstance(source.doc, staff.LiveDoc)
-    with staff.operation():
-        result = stop_resume.stop(source.current_session)
+    with staff.operation(), staff.row_operation(source.id):
+        current = staff.by_id(source.id)
+        if current is None:
+            print(f"{source.name}: staff row is unavailable", file=sys.stderr)
+            return 1
+        result = stop_resume.stop(current.current_session)
         if not isinstance(result, (stop_resume.Stopped, stop_resume.NotRunning)):
+            return 1
+        if result.session_id != current.current_session:
+            print(f"{source.name}: the current conversation did not stop", file=sys.stderr)
             return 1
         restored = staff.change_director(source.id, staff.ShowrunnerRole(source.name, source.parent.id, source.doc,
                                                                         source.showrunner_log))
@@ -224,8 +231,15 @@ def restore(path: Path) -> int:
             _ = staff.move(staff.StaffId(identity), staff.ReportsTo(source.id))
         entry = pane_record.resume_launch(cast(pane_launch.PaneLaunch, fields["launch"]))
         environment = code_mode.launch_environment(restored.code_mode, entry["environment"])
-        if isinstance(source.home, staff.SessionHome):
-            environment.update(named_account_environment(source.home.path))
+        replaced = restored.current_session != source.current_session
+        account_home = restored.home if replaced else source.home
+        if isinstance(account_home, staff.SessionHome):
+            environment.update(named_account_environment(account_home.path))
+        if replaced:
+            entry["session_id"] = restored.current_session
+            entry["environment"] = environment
+            if isinstance(account_home, staff.SessionHome):
+                entry["config_dir"] = str(account_home.path)
         record = staff.StaffSnapshot((restored,))
         arguments = pane_record.resume_arguments(entry, record=record)
         opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt = herdr.NoOpeningPrompt()

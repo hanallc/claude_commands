@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import sys
 import unittest
-from contextlib import redirect_stderr
+from contextlib import nullcontext, redirect_stderr
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -24,7 +24,7 @@ from uuid import UUID
 
 
 from scripts.accounts import accounts
-from scripts.agents import worker_lifecycle
+from scripts.agents import code_mode, worker_lifecycle
 from scripts.production import add_showrunner
 from scripts.production.production_doc import ProductionDocument, read_new_production, read_production
 from scripts.production.production_names import GUARD_READY_FILE, MERGE_CHECKOUT_FIELD
@@ -794,28 +794,45 @@ class AddShowrunnerTests(AddShowrunnerFixture):
 
     def test_unsubmitted_showrunner_is_named_and_never_attached_even_if_live(self) -> None:
         _ = self.doc("kid")
-        for outcome in (herdr.PromptNotSubmitted("fixture lost input"), herdr.PromptSubmissionNotRequired()):
+        trust_refusal = "fixture-account: trust anomaly: PermissionError"
+        code_mode_refusal = "fixture-account: cannot prepare Code Mode: PermissionError"
+        for outcome in (herdr.PromptNotSubmitted("fixture lost input"), herdr.PromptSubmissionNotRequired(),
+                        herdr.ClaudeTrustNotWritten(trust_refusal), herdr.ClaudeCodeModeNotPrepared(code_mode_refusal)):
+            trust = (patch.object(herdr, "trust_claude_launch", side_effect=herdr_types.HerdrFailure(outcome.reason))
+                     if type(outcome) is herdr.ClaudeTrustNotWritten else nullcontext())
+            prepare = (patch.object(code_mode, "ensure_launch", side_effect=code_mode.CodeModeRefused(outcome.reason))
+                       if isinstance(outcome, herdr.ClaudeCodeModeNotPrepared) else nullcontext())
             with (self.subTest(outcome=outcome), patch.dict(os.environ, self.env, clear=True),
                   patch.object(showrunners, "own_name", return_value="top"),
                   patch.object(add_showrunner, "checked"),
                   patch.object(herdr, "shared_session", return_value="agents"),
-                  patch.object(herdr, "start_server"), patch.object(herdr, "open_tab", return_value="destination:p1"),
+                  patch.object(herdr, "start_server"), patch.object(herdr, "open_tab", return_value="destination:p1") as opened,
                   patch.object(herdr.Herdr, "run_in_pane"),
                   patch.object(herdr, "start_agent", return_value=outcome) as start,
                   patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
                   patch.object(add_showrunner, "showrunner_appeared", return_value=True) as appeared,
+                  trust, prepare,
                   redirect_stderr(io.StringIO()) as error):
-                code = add_showrunner.main(["--production", "kid", "--doc", str(self.doc("kid")), "--model", "opus", "--effort", "high"])
-            self.assertEqual(code, add_showrunner.SESSION_NOT_READY)
-            self.assertIn("kid: opening prompt not submitted", error.getvalue())
-            appeared.assert_not_called()
-            opening = cast(herdr.OpeningPrompt, start.call_args.args[4])
-            assert isinstance(opening.transcript, herdr.SessionTranscript)
-            self.assertEqual(opening.transcript.config_dir, Path(self.env["HOME"]) / ".claude2")
-            arguments = cast(list[str], start.call_args.args[3])
-            self.assertEqual(opening.transcript.session_id, "")
-            self.assertNotIn("--session-id", arguments)
-            self.assertIsNotNone(opening.before_prompt)
+                code = add_showrunner.main(["--production", "kid", "--doc", str(self.doc("kid")),
+                                            "--model", "opus", "--effort", "high"])
+                appeared.assert_not_called()
+                if isinstance(outcome, herdr.ClaudeTrustNotWritten):
+                    opened.assert_not_called()
+                    start.assert_not_called()
+                    self.assertEqual(code, 2)
+                    line = (f"add_showrunner: the session did not start: {outcome.reason}"
+                            if isinstance(outcome, herdr.ClaudeCodeModeNotPrepared) else outcome.reason)
+                    self.assertEqual(error.getvalue().splitlines(), [line])
+                    continue
+                self.assertEqual(code, add_showrunner.SESSION_NOT_READY)
+                self.assertIn("kid: opening prompt not submitted", error.getvalue())
+                opening = cast(herdr.OpeningPrompt, start.call_args.args[4])
+                assert isinstance(opening.transcript, herdr.SessionTranscript)
+                self.assertEqual(opening.transcript.config_dir, Path(self.env["HOME"]) / ".claude2")
+                arguments = cast(list[str], start.call_args.args[3])
+                self.assertEqual(opening.transcript.session_id, "")
+                self.assertNotIn("--session-id", arguments)
+                self.assertIsNotNone(opening.before_prompt)
         self.assertEqual(self.parent_of("kid"), "")
 
     def test_new_showrunner_reads_stored_showrunners_account_despite_better_unit_reading(self) -> None:
@@ -1228,7 +1245,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         config = Path(self.env["HOME"]) / ".claude2/.claude.json"
         write_text_atomic(config, '{"oauthAccount": "SECRET-EMAIL", ')
         result = self.run_command("kid")
-        self.assertEqual(result.returncode, add_showrunner.SESSION_NOT_READY, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, add_showrunner.SESSION_DID_NOT_START, result.stdout + result.stderr)
         self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
         self.assertIn(f"{self.root / 'kid-checkout'}: trust anomaly: {config}: JSONDecodeError", result.stderr)
         self.assertNotIn("SECRET", result.stderr)

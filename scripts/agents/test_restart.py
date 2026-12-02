@@ -3913,20 +3913,43 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
     def test_failed_trust_write_keeps_the_pending_restart_and_reports_once(self) -> None:
         self.running.clear()
         row = self.rows[0]
-        shutdown_record.save([str(row.id)])
-        reason = f"{self.root}: trust anomaly: {self.root / '.claude2/.claude.json'}: PermissionError"
+        trust_refusal = f"{self.root}: trust anomaly: {self.root / '.claude2/.claude.json'}: PermissionError"
 
         def launch(*_args: object, **_kwargs: object) -> herdr.AgentLaunched:
-            print(reason, file=sys.stderr)
-            return herdr.AgentLaunched("", herdr.ClaudeTrustNotWritten(reason))
+            print(trust_refusal, file=sys.stderr)
+            return herdr.AgentLaunched("", herdr.ClaudeTrustNotWritten(trust_refusal))
 
-        with (patch.object(herdr, "launch_prepared_agent", side_effect=launch),
-              redirect_stderr(io.StringIO()) as errors):
-            result = restart.restart()
-        self.assertEqual(result, 1)
-        self.assertEqual(shutdown_record.read(), [str(row.id)])
-        self.assertEqual(errors.getvalue().splitlines(), [reason])
-        self.assertEqual(self.launches, [])
+        for failure in ("trust write", "Code Mode preparation"):
+            with self.subTest(failure=failure), redirect_stderr(io.StringIO()) as errors:
+                shutdown_record.save([str(row.id)])
+                if failure == "trust write":
+                    reason = trust_refusal
+                    with patch.object(herdr, "launch_prepared_agent", side_effect=launch):
+                        result = restart.restart()
+                else:
+                    assert isinstance(row.home, staff.SessionHome)
+                    transcript = (row.home.path / "projects" / worktree_links.project_folder(self.root)
+                                  / f"{row.current_session}.jsonl")
+                    write_text_atomic(transcript, '{"type":"repl-mode","replMode":true}\n')
+                    account = self.root / "code-mode-account"
+                    write_text_atomic(account / ".claude.json", "invalid JSON")
+                    record = staff.StaffSnapshot((replace(row, code_mode=staff.CodeMode()), *self.rows[1:]))
+                    form = code_mode.launch_form(staff.CodeMode(), row.name, remote_control=False)
+                    prepared = herdr.PreparedAgentEnvironment(self.root, {"CLAUDE_CONFIG_DIR": str(account)})
+                    reason = (f"{row.name}: {account}: cannot prepare Code Mode: "
+                              "Expecting value: line 1 column 1 (char 0)")
+                    with (patch.object(staff, "initial_snapshot", return_value=record),
+                          patch.object(restart, "session_launch", return_value=(
+                              "claude", form.environment, ["--resume", row.current_session, *form.arguments])),
+                          patch.object(herdr, "prepare_session_environment", return_value=prepared),
+                          patch.object(herdr, "launch_prepared_agent", LAUNCH_PREPARED_AGENT),
+                          patch.object(herdr.Herdr, "open_tab", side_effect=AssertionError("Opened a tab")) as opened):
+                        result = restart.restart()
+                    opened.assert_not_called()
+                self.assertEqual(result, 1)
+                self.assertEqual(shutdown_record.read(), [str(row.id)])
+                self.assertEqual(errors.getvalue().splitlines(), [reason])
+                self.assertEqual(self.launches, [])
 
     def test_started_row_leaves_pending_when_layout_save_fails(self) -> None:
         self.running.clear()

@@ -446,10 +446,6 @@ def _main(argv: list[str]) -> int:
     except (Refusal, OSError, herdr_types.HerdrFailure) as error:
         print(f"promote_showrunner: {error}", file=sys.stderr)
         return 1
-    if started == 2:
-        print(f"{unit} is stopped and did not start as a showrunner. "
-              + f"Bring it back as the unit it was with: {restore_line(promotion)}")
-        return 1
     code = finish(promotion, started, moved)
     if code == 0:
         code = int(worker.restore(new_member.row.id))
@@ -462,8 +458,12 @@ def _main(argv: list[str]) -> int:
 
 
 def finish(promotion: Promotion, started: int, moved: str) -> int:
-    """Say what is still owed by a unit that now runs as the child's session."""
+    """Report the promoted showrunner's start result."""
     unit = promotion.unit
+    if started == add_showrunner.SESSION_DID_NOT_START:
+        print(f"{unit} is stopped and did not start as a showrunner. "
+              + f"Bring it back as the unit it was with: {restore_line(promotion)}")
+        return 1
     if started == add_showrunner.SESSION_NOT_READY:
         print(f"{unit} is open as the session {promotion.child.name}, but its showrunner prompt is not proven to have run. "
               + f"Look at it with `{herdr.attach_hint(promotion.child.name, promotion.child.name)}`; unless it runs the production, type: "

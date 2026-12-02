@@ -522,8 +522,10 @@ class PromoteShowrunnerTests(unittest.TestCase):
                         cwd: Path, _selected: accounts.ClaudeLaunchAccount,
                         *, identity: add_showrunner.ShowrunnerLaunch,
                         before_prompt: Callable[[herdr.SessionTranscript], object],
-                        configuration: models_registry.LaunchModelConfiguration) -> herdr.PromptSubmitted:
+                        configuration: models_registry.LaunchModelConfiguration,
+                        enable_code_mode: bool) -> herdr.PromptSubmitted:
             _ = configuration
+            self.assertFalse(enable_code_mode)
             self.assertEqual((resume, cwd), (SESSION, self.worktree))
             self.assertEqual(identity.session_id, SESSION)
             _ = before_prompt(herdr.SessionTranscript(_selected.dir, SESSION))
@@ -978,6 +980,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         code, out, _err = self.run_main()
         self.assertEqual(code, 1)
         self.assertIn("demo is stopped and did not start as a showrunner.", out)
+        self.assertNotIn("is open as the session", out)
         self.assertIn("~/.claude/scripts/lib/py ~/.claude/scripts/production/add_unit.py --production "
                       + f"parent demo --unit-type direct --plan docs/demo.md --resume {SESSION} --cwd {self.worktree}", out)
 

@@ -25,7 +25,7 @@ from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.production import add_unit, demote_showrunner as demote, production_lifecycle, promote_showrunner, session_staff, showrunners, staff, transfer_unit, unit_config, unit_effort, unit_lookup, update_registration
 from scripts.production.production_doc import Production, read_production
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
-from scripts.production.staff_test_support import StaffTestCase, fixture_member
+from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 from scripts.agents import pane_record, remote, shutdown, stop_resume
 
 
@@ -954,19 +954,37 @@ class DemoteShowrunnerTests(StaffTestCase):
         self.start.side_effect = None
         self.start.return_value = 2
         self.assertEqual(self.run_command()[0], 1)
-        for outcome in (herdr.AgentNotStarted("fixture start failed"), herdr.PromptSubmissionNotRequired()):
-            with (self.subTest(outcome=outcome),
-                  mock.patch.object(stop_resume, "stop", return_value=stop_resume.NotRunning(self.child.current_session)) as stop,
+        for outcome, replacement in ((herdr.AgentNotStarted("fixture start failed"), False),
+                                     (herdr.PromptSubmissionNotRequired(), False),
+                                     (herdr.PromptSubmissionNotRequired(), True)):
+            expected = self.child
+            if replacement:
+                marked = staff.set_code_mode(self.child.id)
+                self.assertEqual(self.run_command()[0], 1)
+                session = staff.native_id(fixture_runtime_id("demoted-code-mode-replacement"))
+                home = staff.SessionHome(self.root / "units-account")
+                transcript = home.path / "projects" / "fixture" / f"{session}.jsonl"
+                write_text_atomic(transcript, '{"type":"repl-mode","replMode":true}\n')
+                _ = staff.update_current_session(marked.current_session, session, home=home)
+                expected = replace(marked, current_session=session, home=home)
+            with (self.subTest(outcome=outcome, replacement=replacement),
+                  mock.patch.object(stop_resume, "stop", return_value=stop_resume.NotRunning(expected.current_session)) as stop,
                   mock.patch.object(herdr, "shared_session", return_value="fixture"),
                   mock.patch.object(herdr, "launch_agent", return_value=herdr.AgentLaunched("w1:p2", outcome)) as start,
                   redirect_stderr(io.StringIO()) as errors):
                 self.assertEqual(demote.restore(self.journal()), 1 if isinstance(outcome, herdr.AgentNotStarted) else 0)
-                stop.assert_called_once_with(self.child.current_session)
-                self.assertEqual(staff.by_id(self.child.id), self.child)
+                stop.assert_called_once_with(expected.current_session)
+                self.assertEqual(staff.by_id(self.child.id), expected)
                 args = start.call_args.args
                 self.assertEqual(args[:4], ("fixture", self.child_name, self.child_name, str(self.child_tree)))
-                self.assertEqual(cast(dict[str, str], args[4])["CLAUDE_CONFIG_DIR"], str(self.root / "showrunner-account"))
-                self.assertIn(self.child.current_session, cast(list[str], args[6]))
+                account = "units-account" if replacement else "showrunner-account"
+                self.assertEqual(cast(dict[str, str], args[4])["CLAUDE_CONFIG_DIR"], str(self.root / account))
+                arguments = cast(list[str], args[6])
+                self.assertIn(expected.current_session, arguments)
+                if replacement:
+                    start.assert_called_once()
+                    self.assertEqual(arguments[arguments.index("--resume") + 1], expected.current_session)
+                    self.assertNotIn(self.child.current_session, arguments)
                 if isinstance(outcome, herdr.AgentNotStarted):
                     self.assertIn("fixture start failed", errors.getvalue())
                     self.assertTrue(self.journal().exists())
