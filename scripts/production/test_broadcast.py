@@ -47,6 +47,9 @@ while len(list(root.glob("started-*"))) < int(os.environ["TOGETHER"]) and time.m
 if to == os.environ.get("REFUSED") or len(list(root.glob("started-*"))) < int(os.environ["TOGETHER"]):
     print("QUEUED: relay timed out after 40 s")
     raise SystemExit(1)
+if to == os.environ.get("RELAY_UNCONFIRMED"):
+    print("QUEUED: relay exit 1: the relay made no SendMessage call")
+    raise SystemExit(1)
 if to in os.environ.get("KEPT_FOR", "").split():
     print(f"KEPT: {to} is in a review; delivered at its end")
 else:
@@ -384,13 +387,34 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual(errors.splitlines(), ["broadcast: roster: sessions/broken.json: invalid JSON"])
 
     def test_kept_messages_report_storage_without_increasing_the_sent_count(self) -> None:
-        self.peer_rows = [replace(entry("Mac Claude", "session:mac-claude"), machine="mac")]
-        result, output, errors = self.run_main("--all", "Review update.", here=False,
-                                              KEPT_FOR="session:id-hana session:mac-claude")
-        self.assertEqual((result, errors), (0, ""), output)
-        self.assertRegex(output, r"\[session:id-hana\] - kept: in a review")
-        self.assertIn("mac: session:mac-claude - kept: in a review", output)
-        self.assertRegex(output.splitlines()[-2], r"^4 sent in \d+ s$")
+        peer = replace(entry("Mac Claude", "session:mac-claude"), machine="mac")
+        rows = self.rows
+        for flags, kept, unconfirmed, local_names, expected_exit, sent_count in (
+            ([], "session:id-hana session:mac-claude", "", (), 0, 4),
+            (["--announcement"], "", "session:mac-claude", ("ups",), 1, 1),
+            (["--announcement"], "session:id-hana", "session:mac-claude", ("hana", "ups"), 1, 1),
+        ):
+            with self.subTest(flags=flags, kept=kept, unconfirmed=unconfirmed):
+                self.rows = [row for row in rows if row.name in local_names] if local_names else rows
+                self.peer_rows = [replace(peer, registry_name=roster.RegistryName("bond")) if flags else peer]
+                result, output, errors = self.run_main(
+                    *flags, "--all", "Review update.", here=False, KEPT_FOR=kept, RELAY_UNCONFIRMED=unconfirmed,
+                )
+                self.assertEqual((result, errors), (expected_exit, ""), output)
+                self.assertRegex(output.splitlines()[-2], rf"^{sent_count} sent in \d+ s$")
+                if not flags:
+                    self.assertRegex(output, r"\[session:id-hana\] - kept: in a review")
+                    self.assertIn("mac: session:mac-claude - kept: in a review", output)
+                    continue
+                reason = "queued: relay exit 1: the relay made no SendMessage call"
+                self.assertIn(f"mac: bond [session:mac-claude] - not reached: {reason}", output)
+                self.assertIn("session:id-ups - sent", output)
+                missing = f"mac: bond [session:mac-claude] ({reason})"
+                if kept:
+                    missing = f"show · showrunner [session:id-hana] (kept: in a review) | {missing}"
+                self.assertEqual([line for line in output.splitlines() if "Sessions not reached" in line],
+                                 ["Sessions not reached - " + missing])
+                self.assertNotIn("mac: NOT sent: exit 1", output)
 
     def test_showrunners_with_no_members_say_none_and_send_nothing(self) -> None:
         self.rows = [row for row in self.rows if row.role != "showrunner"]
@@ -811,6 +835,7 @@ class BroadcastTests(unittest.TestCase):
                 self.assertTrue(all("--announcement" in command for command in commands))
         self.assertTrue(all(command[command.index("--text") + 1].startswith("agents\n\n") for command in peer))
         self.assertIn("mac: session:mac-claude - sent", output)
+        self.assertNotIn("Sessions not reached", output)
         self.assertIn("fixture and mac", output.splitlines()[-1])
         for target, runner_machine in (("hana", "fixture"), ("session:id-hana", "mac")):
             with self.subTest(production=target, runner_machine=runner_machine):
@@ -1052,11 +1077,19 @@ class BroadcastTests(unittest.TestCase):
                     reach=roster.CannotReceiveMessages("between turns; no unit director is running")),
             replace(entry("Claude", "session:socketless"), reach=roster.CannotReceiveMessages("no messaging socket")),
         ]
-        result, output, errors = self.run_main("--all", "all")
-        self.assertEqual((result, errors), (0, ""), output)
-        self.assertEqual(len(output.splitlines()[:-2]), 1)
-        self.assertIn("Claude cannot take messages (no messaging socket); wait for it to open its messaging socket, then read the roster again and send again\n", output)
-        self.assertEqual(self.sends(), [])
+        for flags, expected_exit in (([], 0), (["--announcement"], 1)):
+            with self.subTest(flags=flags):
+                result, output, errors = self.run_main(*flags, "--all", "all")
+                self.assertEqual((result, errors), (expected_exit, ""), output)
+                if flags:
+                    self.assertEqual(output.splitlines()[:-2], [
+                        "session:socketless - not reached: no messaging socket",
+                        "Sessions not reached - session:socketless (no messaging socket)",
+                    ])
+                else:
+                    self.assertEqual(len(output.splitlines()[:-2]), 1)
+                    self.assertIn("Claude cannot take messages (no messaging socket); wait for it to open its messaging socket, then read the roster again and send again\n", output)
+                self.assertEqual(self.sends(), [])
 
     def test_a_recipient_disappearing_after_roster_read_is_never_looked_up_on_peer(self) -> None:
         result, output, errors = self.run_main("--units", "finish", REFUSED="session:id-trunk")

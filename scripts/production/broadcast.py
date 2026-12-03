@@ -6,8 +6,9 @@
 
 Overlapping groups receive the text of the last selecting flag. The sender is
 left out by session or Codex thread identity. Every message names its groups so
-recipients know it was sent directly. --announcement marks a message from the
-user: send.py delivers it at once through a pause, a batch and a review hold.
+recipients know it was sent directly. Use --announcement for a message from
+the user. The send passes through pause, batch and review holds. The report
+names each session the announcement did not reach.
 """
 from __future__ import annotations
 try:
@@ -90,7 +91,9 @@ class TopLevel:
 
 
 BroadcastGroup = AllRoles | Producers | Showrunners | UnitDirectors | UnitsOfProduction | Agents | Workers | WorkersOfUnit | TopLevel
-Outcome = Literal["sent", "kept", "held", "no live session", "NOT sent"]
+Outcome = Literal["sent", "kept", "held", "no live session", "NOT sent", "not reached"]
+NOT_REACHED_SUMMARY = "Sessions not reached - "
+NOT_REACHED_STATUS = " - not reached: "
 FLAGS: dict[str, BroadcastGroup] = {
     "--all": AllRoles(), "--producers": Producers(), "--showrunners": Showrunners(), "--units": UnitDirectors(),
     "--agents": Agents(), "--workers": Workers(), "--top-level": TopLevel(),
@@ -212,15 +215,24 @@ def _send_message(session: str, sender: str, text: str, *options: str) -> tuple[
     done = subprocess.run(session_send.send_argv("--to", session, "--from", sender, *options, "--text", text, send_script=SEND),
                           capture_output=True, text=True, check=False)
     result = send_result.send_outcome(done.returncode, done.stdout)
+    announcement = "--announcement" in options
     if isinstance(result, send_result.ConfirmedSendOutcome):
         if result.header.outcome == "kept":
             detail = result.header.detail
             address_prefix = f"{session} is "
             if detail.startswith(address_prefix):
                 detail = detail.removeprefix(address_prefix).partition(";")[0]
+            if announcement:
+                return "not reached", " ".join(f"kept: {detail}".split())
             return "kept", detail
+        if announcement and result.header.outcome not in ("sent", "skipped", "replaced"):
+            return "not reached", " ".join(f"{result.header.outcome}: {result.header.detail}".split())
         if result.header.outcome in ("sent", "skipped", "replaced"):
             return "sent", ""
+    if announcement:
+        detail = " ".join((done.stdout or done.stderr).split())
+        reason = f"send did not confirm delivery (exit {done.returncode})"
+        return "not reached", f"{reason}: {detail}" if detail else reason
     if SEND != session_send.SEND_SCRIPT and done.returncode == 0 and not done.stdout.strip():
         return "sent", ""
     return "NOT sent", (done.stdout or done.stderr).strip() or f"exit {done.returncode}"
@@ -229,7 +241,7 @@ def _send_message(session: str, sender: str, text: str, *options: str) -> tuple[
 def send(session: str, sender: str, text: str, *options: str) -> str:
     """Return a delivery error or an empty string for an accepted message."""
     outcome, detail = _send_message(session, sender, text, *options)
-    return detail if outcome == "NOT sent" else ""
+    return detail if outcome in ("NOT sent", "not reached") else ""
 
 
 def _unreachable(entry: roster.RosterEntry, reach: roster.CannotReceiveMessages) -> str:
@@ -245,6 +257,7 @@ def _broadcast(
     if not texts:
         return []
     last = ending(texts, scope)
+    announcement = message_kind is SessionMessageKind.USER_ANNOUNCEMENT
     chosen: list[tuple[roster.RosterEntry, str, bool]] = []
     producer_addresses: set[str] = set()
     for entry in entries:
@@ -264,11 +277,17 @@ def _broadcast(
         recipient = Recipient(shown.render(), shown.address)
         match entry.reach:
             case roster.CannotReceiveMessages():
+                if announcement and (
+                    isinstance(entry.session, roster.ClaudeSession) or not isinstance(entry.pane, roster.NoHerdrPane)
+                ):
+                    return Delivery(recipient, "not reached", " ".join(entry.reach.reason.split()))
                 return Delivery(recipient, "no live session", _unreachable(entry, entry.reach))
             case roster.Messageable(address):
                 try:
                     outcome, detail = _send(address, sender, f"{text}\n\n{last}", message_kind, "--here")
                 except OSError as error:
+                    if announcement:
+                        return Delivery(recipient, "not reached", " ".join(str(error).split()))
                     return Delivery(recipient, "NOT sent", str(error))
                 if outcome == "kept" and is_producer:
                     return Delivery(Recipient(producer_names[_native_id(entry)], address), "held", detail)
@@ -288,7 +307,8 @@ def broadcast(
 
 
 def report(deliveries: list[Delivery]) -> bool:
-    """Print one line per recipient. Return true when no send failed."""
+    """Print each delivery and list the sessions the announcement did not reach."""
+    not_reached: list[str] = []
     for recipient, outcome, detail in deliveries:
         match recipient:
             case PeerOutput(host, line):
@@ -298,7 +318,11 @@ def report(deliveries: list[Delivery]) -> bool:
             case Recipient(session, address):
                 label = f"{session} [{address}]" if address and address != session else session
                 print(f"{label} - {outcome}" + (f": {detail}" if detail else ""))
-    return all(delivery.outcome != "NOT sent" for delivery in deliveries)
+                if outcome == "not reached":
+                    not_reached.append(f"{label} ({detail})")
+    if not_reached:
+        print(NOT_REACHED_SUMMARY + " | ".join(not_reached))
+    return not not_reached and all(delivery.outcome != "NOT sent" for delivery in deliveries)
 
 
 def _unit_group(target: str, entries: Sequence[roster.RosterEntry]) -> WorkersOfUnit:
@@ -416,12 +440,19 @@ def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_
         return [Delivery(PeerOutput(host, f"NOT sent: {why}"), "NOT sent", "")]
     deliveries: list[Delivery] = []
     for line in done.stdout.splitlines():
+        if message_kind is SessionMessageKind.USER_ANNOUNCEMENT:
+            if line.startswith(NOT_REACHED_SUMMARY):
+                continue
+            label, separator, reason = line.partition(NOT_REACHED_STATUS)
+            if separator:
+                deliveries.append(Delivery(Recipient(f"{host}: {label}"), "not reached", reason))
+                continue
         status = line.partition(": ")[0].rpartition(" - ")[2]
         outcome = cast(Outcome, status) if status in {"sent", "kept", "held", "NOT sent", "no live session"} else "no live session"
         deliveries.append(Delivery(PeerOutput(host, line), outcome, ""))
     for line in done.stderr.splitlines():
         deliveries.append(Delivery(PeerOutput(host, line), "no live session", ""))
-    if done.returncode != 0 and not any(delivery.outcome == "NOT sent" for delivery in deliveries):
+    if done.returncode != 0 and not any(delivery.outcome in ("NOT sent", "not reached") for delivery in deliveries):
         deliveries.append(Delivery(PeerOutput(host, f"NOT sent: exit {done.returncode}"), "NOT sent", ""))
     return deliveries
 
