@@ -501,6 +501,7 @@ elif name == 'cargo':
                 self.assertEqual(guest_toolchain, toolchain)
                 for name in ('closure.export', 'runtime.env', 'gpu-trial.nix'):
                     _ = (destination / name).write_text('fixture file\n')
+                trial.write_json(destination / 'closure.json', {'roots': ['/nix/store/fixture-system']})
                 return trial.BuiltGpuSystem('/nix/store/fixture-system', trial.digest(destination / 'closure.export'))
 
             with (mock.patch.object(trial, 'checked', side_effect=checked),
