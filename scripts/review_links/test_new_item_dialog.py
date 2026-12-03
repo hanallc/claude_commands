@@ -184,6 +184,13 @@ async function sendSaved() {
    paste();
    paste();
    check(dialog.querySelectorAll('[data-previews] img').length === 2, 'Pasting adds image previews.');
+   check(textarea.value === 'Check <index>\nAgain', 'New item keeps both images out of the words.');
+   const pastedPreview = dialog.querySelector('[data-previews] a[data-image-zoom]');
+   pastedPreview?.click();
+   const zoom = document.querySelector('[data-image-zoom-dialog]');
+   check(zoom?.open && zoom.querySelector('img').src === pastedPreview?.href,
+         'The pasted image opens in the shared zoom.');
+   if (zoom?.open) zoom.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true, cancelable:true}));
    dialog.querySelector('[data-previews] button').click();
    check(dialog.querySelectorAll('[data-previews] img').length === 1, 'Remove deletes one preview.');
    await fetch('/restart', {method:'POST'});
@@ -1024,7 +1031,7 @@ def fixture_page(width: int, *, photo: bool, script: str = PROBE) -> bytes:
     rendered = page_frame.with_owner(page, "builds", owner, staff.StaffSnapshot((owner,)), new_item_dialog.render)
     if script == PROBE:
         rendered = rendered.replace(b" return draft;", SNAPSHOT_READY_HOOK, 1)
-    return rendered.replace(b"</body>", b"<script>" + probe.encode() + b"</script></body>")
+    return page_frame.with_zoom(rendered.replace(b"</body>", b"<script>" + probe.encode() + b"</script></body>"))
 
 
 ROW_EVIDENCE_PROBE = r"""

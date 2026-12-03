@@ -543,15 +543,17 @@ def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission) -> str
     if images:
         links: list[str] = []
         for at, image in enumerate(images, 1):
-            url = attachment_url(key, image)
-            links.append(f'<a href="{url}" target="_blank" rel="noopener"><img loading="lazy" '
-                         + f'src="{url}" alt="Attachment {at}"></a>')
+            links.append(pasted_image.preview_link_html(_attachment_url(key, image), f"Attachment {at}"))
         body += '<section class="review-attachments"><h3>Attachments</h3>'+''.join(links)+'</section>'
     return body
 
 
+def _attachment_url(key: str, image: new_item_dialog.ImageReference) -> str:
+    return ATTACHMENT_PATH + '?' + urlencode({'key': key, 'id': image.id})
+
+
 def attachment_url(key: str, image: new_item_dialog.ImageReference) -> str:
-    return html.escape(ATTACHMENT_PATH+'?'+urlencode({'key': key, 'id': image.id}), quote=True)
+    return html.escape(_attachment_url(key, image), quote=True)
 
 
 def submission_screenshot(key: str, title: str) -> str:
@@ -1626,6 +1628,11 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
             +'<span role="status" data-send-status hidden></span></form>')
 
 
+def _log_words_html(words: str) -> str:
+    label, text = change_browser.split_review_log(words)
+    return html.escape(label) + pasted_image.render_words(text, html.escape)
+
+
 def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str) -> str:
     rows: list[str] = []
     response = item.response
@@ -1646,7 +1653,7 @@ def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str) -> str:
         actor = inputs.names.html(entry.who, actor_label)
         rows.append(f'<li data-log-index="{index}"><time datetime="{time}">'
                     +entry.time.astimezone(inputs.zone).strftime('%b %d %H:%M')+'</time><span>'
-                    +html.escape(words)+' <small>— '+actor+'</small></span></li>')
+                    +_log_words_html(words)+' <small>— '+actor+'</small></span></li>')
     return ''.join(reversed(rows))
 
 
@@ -2166,7 +2173,7 @@ def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *,
                + '<script>' + page_frame.ACTION_STATUS_SCRIPT + record_table.DATE_TIME_SCRIPT + page_frame.MOTION_SCRIPT
                + page_frame.CARD_SUBMIT_SCRIPT + page_frame.SAVE_TIMEOUT_SCRIPT + page_frame.TYPING_QUIET_SCRIPT
                + record_table.DETAIL_SCRIPT + REVIEW_CARD_SCRIPT + CARD_VIEW_SCRIPT + '</script>')
-    return change_page.document(content, 'Review card')
+    return page_frame.with_zoom(pasted_image.with_assets(change_page.document(content, 'Review card')))
 
 
 def render_shell(snapshot: ReviewSnapshot, index: str, started: float, read_at: float) -> bytes:
@@ -2808,6 +2815,7 @@ function createReviewSaveReports(drafts,requestSignal,changed){
   if(reviewReceiptSavedWords(result)){
    draft.notice?.remove();
    drafts.delete(key);
+   reviewImageDrafts?.remove(key);
   }else{
    const message=draft.notice?.querySelector('p');
    if(message){message.textContent=draft.message;message.hidden=!draft.message;}
@@ -2969,7 +2977,30 @@ function installReviewBody(row,body){
 '''
 
 REVIEW_FORM_SCRIPT = REVIEW_SAVE_REPORTS_SCRIPT + r'''
+function readPastedWords(field){
+ return window.pasteImageWords ? window.pasteImageWords.read(field) : field.value;
+}
+function writePastedWords(field,words){
+ if(window.pasteImageWords) window.pasteImageWords.write(field,words);
+ else field.value=words;
+}
+function reviewSendReceiver(button){
+ const withWords=button?.querySelector('[data-send-with-words]');
+ const feedback=button?.form?.elements.feedback;
+ if(withWords && feedback && !feedback.value.trim() && readPastedWords(feedback).trim())
+  return sendReceiver(withWords);
+ return sendReceiver(button);
+}
+function updateReviewSendLabel(button){
+ const receiver=reviewSendReceiver(button);
+ if(receiver) button.setAttribute('aria-label',button.textContent+', '+receiver);
+ else button.removeAttribute('aria-label');
+}
 const reviewDrafts=window.frameElement?.linkedReviewDrafts ?? new Map();
+const reviewImageDrafts=window.pasteImageWords?.draftStorage('review');
+for(const [key,{draft,cardId,title}] of reviewImageDrafts?.restore() ?? []){
+ if(!reviewDrafts.has(key)) reviewDrafts.set(key,{cardId,title,edit:{draft},message:'',notice:null});
+}
 const reviewFormScope=form=>form.closest('[data-studio-question-card],[data-studio-change]') ?? recordDetails(recordFromDetail(form));
 const reviewFormKey=form=>form.elements.studio_item?.value ? form.elements.row.value :
  form.closest('[data-studio-question-card]')?.dataset.studioQuestionCard ?? recordFromDetail(form).dataset.key;
@@ -3014,13 +3045,13 @@ function bindReviewForm(form,{zone,settings,send}){
  const routedButtons=form.querySelectorAll('[data-send-assignee],button:has([data-send-with-words])');
  const inlineAsk=form.closest('[data-studio-question-card]') && form.querySelector('[value="question"]');
  const syncSendLabels=()=>{
-  routedButtons.forEach(updateSendLabel);
-  if(inlineAsk) inlineAsk.disabled=Boolean(form.dataset.sending) || !words.value.trim();
+  routedButtons.forEach(updateReviewSendLabel);
+  if(inlineAsk) inlineAsk.disabled=Boolean(form.dataset.sending) || !readPastedWords(words).trim();
  };
  form.syncSendLabels=syncSendLabels;
  const update=()=>{remember();syncSendLabels();};
  syncSendLabels();
- choices.forEach(choice=>choice.addEventListener('change',()=>{words.value=choice.value;update();words.focus();}));
+ choices.forEach(choice=>choice.addEventListener('change',()=>{writePastedWords(words,choice.value);update();words.focus();}));
  [words,later,assignee].filter(Boolean).forEach(field=>{
   field.addEventListener('input',update);field.addEventListener('change',update);
  });
@@ -3041,7 +3072,7 @@ function readReviewDraft(form){
  if(!form?.elements.feedback) return null;
  const choices=[...reviewFormScope(form).querySelectorAll('input[name=choice]')];
  const assignee=form.elements.assignee?.selectedOptions[0];
- const feedback=form.elements.feedback.value;
+ const feedback=readPastedWords(form.elements.feedback);
  return {feedback:blankReviewWords.test(feedback) ? '' : feedback,later:form.elements.later?.value ?? '',
   assignee:assignee?.value ?? '',assigneeName:assignee?.dataset.assigneeName ?? assignee?.textContent ?? '',
   choice:choices.find(choice=>choice.checked)?.value || ''};
@@ -3069,6 +3100,7 @@ function rememberReviewDraft(form,edited=false){
  }
  record.edit=edit;
  reviewDrafts.set(key,record);
+ reviewImageDrafts?.save(key,{draft,cardId:record.cardId,title:record.title},draft.feedback);
  reviewFormEdits.set(form,edit);
  drawReviewDraftNotice(record);
  reviewDraftsChanged();
@@ -3077,6 +3109,7 @@ function rememberReviewDraft(form,edited=false){
 function clearReviewDraft(key){
  hideReviewDraftNotice(key);
  reviewDrafts.delete(key);
+ reviewImageDrafts?.remove(key);
  reviewDraftsChanged();
 }
 function confirmReviewDraft(key,submitted,words,form){
@@ -3088,13 +3121,13 @@ function confirmReviewDraft(key,submitted,words,form){
  }
  clearReviewDraft(key);
  if(form?.elements.feedback){
-  form.elements.feedback.value='';
+  writePastedWords(form.elements.feedback,'');
   reviewFormEdits.set(form,null);
  }
 }
 function reviewDraftWords(key){return reviewDrafts.get(key)?.edit.draft.feedback || '';}
 function restoreReviewDraft(form,draft){
- if(form.elements.feedback.type==='textarea') form.elements.feedback.value=draft.feedback;
+ if(form.elements.feedback.type==='textarea') writePastedWords(form.elements.feedback,draft.feedback);
  if(form.elements.later) form.elements.later.value=draft.later;
  const assignee=form.elements.assignee;
  if(assignee){
@@ -3116,7 +3149,7 @@ function drawReviewDraftNotice(record,anchor){
   const words=record.edit.draft.feedback;
   copy.hidden=!words;
   const field=copy.querySelector('textarea');
-  if(field.value!==words) field.value=words;
+  if(readPastedWords(field)!==words) writePastedWords(field,words);
   if(anchor?.isConnected && copy.previousElementSibling!==anchor) anchor.after(copy);
  });
 }
@@ -3146,7 +3179,7 @@ function showReviewDraftNotice(key,anchor){
   status.setAttribute('role','status');
   const label=doc.createElement('label'),words=doc.createElement('textarea');
   label.textContent='Your words';
-  words.readOnly=true;words.dataset.reviewDraft='';
+  words.readOnly=true;words.dataset.reviewDraft='';words.dataset.pasteImage='';
   label.append(words);copy.append(status,label);
   record.notice=copy;
  }
@@ -3203,7 +3236,7 @@ function reviewSaveOutcomeChanged(key,draft,result){
  const row=document.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
  const form=row?.querySelector('[data-review-form]');
  if(reviewReceiptSavedWords(result) && reviewFormEdits.get(form)===draft.edit){
-  form.elements.feedback.value='';
+  writePastedWords(form.elements.feedback,'');
   reviewFormEdits.delete(form);
  }
  reviewDraftsChanged();
@@ -3247,7 +3280,7 @@ async function saveReviewAction(data,{
  };
  try{
   const later=action==='later';
-  const shownReceiver=later ? form.dataset.studioLaterReceiver : button && sendReceiver(button);
+  const shownReceiver=later ? form.dataset.studioLaterReceiver : button && reviewSendReceiver(button);
   if(shownReceiver!==undefined) data.set('receiver',shownReceiver ?? '');
   const saveAction=saveOnly || action==='validate' || (later && !data.get('feedback').trim());
   sending?.();
@@ -3411,7 +3444,7 @@ function bindCard(row,zone,settings){
   if(settledKey!==key || reviewFormEdits.get(form)!==draft.edit) return;
   const wordsSaved=reviewReceiptSavedWords(result);
   if(wordsSaved){
-   form.elements.feedback.value='';
+   writePastedWords(form.elements.feedback,'');
    reviewFormEdits.delete(form);
   }
   report(wordsSaved ? '' : draft.message);
@@ -4471,7 +4504,7 @@ function createDraftRow(key){
  message.textContent=saveFailureMessage;
  const label=document.createElement('label'),words=document.createElement('textarea');
  label.textContent='Your words';
- words.readOnly=true;words.rows=3;
+ words.readOnly=true;words.rows=3;words.dataset.pasteImage='';
  label.append(words);
  const action=document.createElement('button');
  action.type='button';
@@ -4501,7 +4534,7 @@ function renderReviewDrafts(){
   entry.choice.hidden=!choice;
   showSaveBug(entry.message,bug);
   const words=record.edit.draft.feedback;
-  if(entry.words.value!==words) entry.words.value=words;
+  if(readPastedWords(entry.words)!==words) writePastedWords(entry.words,words);
   const action=record.deliveryRetry ? 'Got it' : record.retry?.label || 'Open the card';
   if(entry.action.textContent!==action) entry.action.textContent=action;
   entry.action.disabled=(!record.deliveryRetry && !index.has(key)) || Boolean(openingDraftKey) ||
@@ -4568,7 +4601,7 @@ async function sendReviewDraft(key){
    }
    if(outcome!=='later' && button.disabled) return;
    data.set('retry_recipients',JSON.stringify(retry.action.recipients));
-   form.elements.feedback.value=data.get('feedback');
+   writePastedWords(form.elements.feedback,data.get('feedback'));
    void submit(outcome,data,retry.label,button);
   },current);
  }finally{

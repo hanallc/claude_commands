@@ -3887,6 +3887,34 @@ let killRead = false;
 let killRefreshSeconds = SECONDS;
 let killConfirmation = null;
 const killItems = new Map();
+const killWords = $("kill-words");
+const killPaste = window.pasteImageWords;
+const killDrafts = killPaste?.draftStorage("builds-kill");
+let killDraft = killDrafts?.restore().find(([key]) => key === "dialog")?.[1];
+
+function readKillWords() {
+  return killPaste?.read(killWords) ?? killWords.value;
+}
+
+function writeKillWords(words) {
+  if (killPaste) killPaste.write(killWords, words);
+  else killWords.value = words;
+}
+
+function clearKillDraft() {
+  killDraft = undefined;
+  killDrafts?.remove("dialog");
+}
+
+if (killDraft) writeKillWords(killDraft.words);
+killWords.addEventListener("input", () => {
+  if (!killConfirmation) return;
+  const words = readKillWords();
+  if (words) {
+    killDraft = {reference: killConfirmation.reference, words};
+    killDrafts?.write("dialog", killDraft);
+  } else clearKillDraft();
+});
 
 function killStatusCell(cell) {
   return cell.closest(".outside-queue-row")?.querySelector(".outside-command") ?? cell;
@@ -4041,7 +4069,8 @@ document.addEventListener("click", event => {
   $("kill-starter").textContent = offer.started_by;
   $("kill-recipient").textContent = offer.recipient_name;
   $("kill-message").textContent = offer.message;
-  $("kill-words").value = "";
+  if (killDraft?.reference !== reference) clearKillDraft();
+  writeKillWords(killDraft?.words ?? "");
   killConfirmation = {reference, offer, token: killInfo.token, outside: Boolean(outside)};
   control.setAttribute("aria-expanded", "true");
   hideTip();
@@ -4058,6 +4087,8 @@ document.addEventListener("click", event => {
 function endKillConfirmation() {
   const reference = killConfirmation?.reference;
   killConfirmation = null;
+  clearKillDraft();
+  writeKillWords("");
   $("outside-queue").style.removeProperty("--kill-space");
   const button = [...document.querySelectorAll("td[data-kill-ref]")].find(cell => cell.dataset.killRef === reference)?.querySelector("button");
   button?.setAttribute("aria-expanded", "false");
@@ -4079,7 +4110,7 @@ $("kill-form").addEventListener("submit", async event => {
   if (!killConfirmation) return;
   const {reference, offer, token} = killConfirmation;
   const item = {number: offer.kill_number, error: "", held: false};
-  const body = new URLSearchParams({reference, token, handle: offer.handle, words: $("kill-words").value,
+  const body = new URLSearchParams({reference, token, handle: offer.handle, words: readKillWords(),
     kill_number: String(item.number)});
   killItems.set(reference, item);
   closeKillDialog();

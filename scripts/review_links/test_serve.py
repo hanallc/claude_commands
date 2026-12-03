@@ -8592,17 +8592,41 @@ addEventListener('DOMContentLoaded', async () => {
   link().click();
   return ()=>doc()?.querySelector('[data-list-review-dialog] [data-number="'+number+'"]');
  };
- const submit=async scope=>{
+ const cutpoints=[];
+ const imageLine='Image: /srv/attachments/pasted/aaaaaaaaaaaaaaaaaaaa.png';
+ const submit=async(scope,{imageDraft=false,checkDraftRemoval=false}={})=>{
   const button=()=>scope()?.querySelector('[data-detail]:not([hidden]) [value="not works"]:enabled');
   await until(button,'The repair did not show Not fixed.');
+  const box=button().form.elements.words,view=box.ownerDocument.defaultView;
+  if(imageDraft){
+   view.pasteImageWords.write(box,imageLine+'\nRepair these details.');
+   box.dispatchEvent(new view.Event('input',{bubbles:true}));
+  }
+  if(checkDraftRemoval){
+   const status=scope().querySelector('.list-field-latest_status');
+   check(status?.querySelector('[data-image-zoom]') && !status.textContent.includes(imageLine),
+         'The repair status shows the preview without its path.');
+   const remove=view.Storage.prototype.removeItem;
+   view.Storage.prototype.removeItem=function(name){
+    remove.call(this,name);
+    const marker='/list-not-fixed-v1/', index=name.indexOf(marker);
+    if(index<0) return;
+    const draftKey='console.image-draft:studio:'+name.slice(index+marker.length);
+    cutpoints.push(this.getItem(draftKey));
+   };
+   check(Object.keys(view.sessionStorage).some(key=>key.startsWith('console.image-draft:studio:') &&
+     view.sessionStorage.getItem(key)?.includes(imageLine)),'The repair has a stored image draft before the retry.');
+  }
   button().click();
  };
  await submit(open(row('First repair')));
  await until(()=>shows(first),'Delivered did not show the first failure.');
- await submit(await openRelated(second));
+ await submit(await openRelated(second),{imageDraft:true});
  await until(()=>shows(first) && shows(second),'Delivered did not keep both failures under their item numbers.');
- await submit(open(row('Second repair')));
+ await submit(open(row('Second repair')),{checkDraftRemoval:true});
  await until(()=>!shows(second),'The direct retry did not clear the related failure.');
+ check(cutpoints.length===1 && cutpoints[0]===null,
+       'At repair record removal the delivered draft must be gone: '+JSON.stringify(cutpoints));
  check(shows(first),'The direct retry cleared the first failure.');
  await submit(await openRelated(first));
  await until(()=>failure.hidden && !failure.textContent,'The related retry did not clear the direct failure.');
@@ -9003,6 +9027,7 @@ addEventListener('DOMContentLoaded', async () => {
  const words=()=>win.recordDetails(row())?.querySelector('textarea[name="words"]');
  await until(words,'The Studio item did not show the words box.');
  const box=words();
+ const before=box.value;
  const canvas=page.createElement('canvas');
  canvas.width=canvas.height=4;
  const png=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
@@ -9019,7 +9044,12 @@ addEventListener('DOMContentLoaded', async () => {
  const saved=await fetch(preview().src);
  check(saved.ok,'The pasted image could not be read.');
  const image=await createImageBitmap(await saved.blob());
- check(box.value.includes('Image: ') && image.width===4,'Studio did not add the saved image.');
+ check(box.value===before,'Studio put the image path in the words box.');
+ check(image.width===4,'Studio did not show the saved image.');
+ const name=new URL(preview().src).searchParams.get('name');
+ const sent=new win.FormData(box.form).get('words');
+ check(name && sent?.split('\n').some(line=>line.startsWith('Image: /') && line.endsWith('/pasted/'+name)),
+       'Studio did not include the image path in the send.');
  image.close();
 """))
 

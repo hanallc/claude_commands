@@ -1324,6 +1324,8 @@ window.fetch = async (url, options) => {
  const phase = sessionStorage.getItem('probe-phase');
  const first = document.querySelector('#feedback-FIRST'), second = document.querySelector('#feedback-SECOND');
  const firstWords = 'Keep the title.\nUse a darker border.', secondWords = 'Keep the second draft.';
+ const path = '/srv/attachments/pasted/aaaaaaaaaaaaaaaaaaaa.png';
+ const firstPayload = 'Keep the title.\nImage: ' + path + '\nUse a darker border.';
  const failures = [], check = (ok, text) => { if (!ok) failures.push(text); };
  const realFetch = window.fetch.bind(window);
  const fresh = FRESH;
@@ -1331,12 +1333,15 @@ window.fetch = async (url, options) => {
  const version = document.querySelector('[data-page-status]').dataset.scriptVersion;
  window.fetch = async (url, options) => {
    if (url !== location.pathname) return realFetch(url, options);
-   if (options?.method === 'POST') return new Response('{"state":"done"}');
+   if (options?.method === 'POST') {
+     sessionStorage.setItem('probe-feedback', new URLSearchParams(options.body).get('feedback'));
+     return new Response('{"state":"done"}');
+   }
    return new Response(phase === 'sending' ? fresh : fresh.replace(
      'data-script-version="' + version + '"', 'data-script-version="new-script"'));
  };
  if (!phase) {
-   first.value = firstWords;
+   first.value = firstPayload;
    second.value = secondWords;
    first.closest('article').hidden = true;
    second.closest('article').hidden = true;
@@ -1346,6 +1351,7 @@ window.fetch = async (url, options) => {
  }
  if (phase === 'sending') {
    check(first.value === firstWords, 'The first draft survives the script reload.');
+   check(first.nextElementSibling.querySelector('a[data-image-zoom] img'), 'The restored draft shows its image.');
    check(second?.value === secondWords, 'The second draft survives when its picture is gone.');
    if (failures.length) {
      await realFetch('/results', {method:'POST', body:JSON.stringify(failures)});
@@ -1362,6 +1368,7 @@ window.fetch = async (url, options) => {
    return;
  }
  check(first.value === '', 'The confirmed draft stays clear after reload.');
+ check(sessionStorage.getItem('probe-feedback') === firstPayload, 'The owner receives the original image line.');
  check(second?.value === secondWords, 'The second draft remains after the send.');
  await realFetch('/results', {method:'POST', body:JSON.stringify(failures)});
 })();</script>""".replace("FIRST", first["id"]).replace("SECOND", second["id"]).replace("FRESH", fresh)
@@ -3735,7 +3742,9 @@ function refreshImages() {
         identity = record["id"]
         token = images.request_token(images.console_token(self.root), identity)
         images.delete(self.root, identity)
-        words = "Keep <this> & the title.\nUse a darker border."
+        name = "a" * 20 + ".png"
+        path = "/srv/attachments/pasted/" + name
+        words = f"Keep <this> & the title.\nUse a darker border.\nImage: {path}"
         body = urlencode({"image": identity, "token": token, "feedback": words, "action": "feedback"})
         calls: list[tuple[str, str]] = []
         online = False
@@ -3756,6 +3765,8 @@ function refreshImages() {
                           + '<ul class="image-look-for"><li>Check &lt;the&gt; count.</li></ul>', page)
             self.assertIn("Not sent yet", page)
             self.assertIn("Keep &lt;this&gt; &amp; the title.\nUse a darker border.", page)
+            self.assertNotIn(path, page)
+            self.assertIn(f'href="/console/pasted-image?name={name}"', page)
             self.assertIn(f'name="retry_key" value="{key}"', page)
             self.assertIn(">Retry</button>", page)
             button = re.search(r'<button[^>]+aria-label="Retry, ([^"]+)"[^>]+value="retry"', page)
@@ -3768,6 +3779,8 @@ function refreshImages() {
             image_store.write_answers(directory, legacy)
             legacy_page = self.http("GET", images.PAGE_PATH)[2].decode()
             self.assertIn("Keep &lt;this&gt; &amp; the title.", legacy_page)
+            self.assertNotIn(path, legacy_page)
+            self.assertIn(f'href="/console/pasted-image?name={name}"', legacy_page)
             self.assertIn(f'<h2 class="image-title">Removed picture {identity}</h2>', legacy_page)
 
             online = True

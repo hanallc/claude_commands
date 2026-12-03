@@ -2391,15 +2391,28 @@ function installCardTransport(view){
         change, words = 'page-owner/C1', 'Adjust the spacing.'
         _ = review_page.submit(self.root, self.body(change, 'feedback', words), self.status)
 
+        image_name = 'a' * 20 + '.png'
+        image_path = '/srv/attachments/pasted/' + image_name
+        image_change, image_words = 'page-owner/C2', 'Check the image.'
+        _ = review_page.submit(self.root, self.body(image_change, 'feedback', f'Image: {image_path}\n{image_words}'),
+                               self.status)
+        code_line = 'Image: /srv/attachments/pasted/' + 'b' * 20 + '.png'
+        log_image = '/srv/attachments/pasted/' + 'c' * 20 + '.png'
+        labels = ('feedback: ', 'Marked read: ', 'followup: ', 'Superseded followup: ', 'Approve: ', 'Decline: ',
+                  'approved, assigned to linus: ', 'Later until 2026-12-03T15:00-05:00: ', 'works: ', 'not works: ')
+        for label in labels:
+            change_review.record_review_log(self.fixture.review_list, 'C2',
+                f'{label}```text\n{code_line}\n```\nImage: {log_image}', self.fixture.production)
         page = browser_markup(self.root)
-        cases = json.dumps([(equal, [long_title]), (distinct, [title, ask]), (change, [words])])
+        cases = json.dumps([(equal, [long_title], ''), (distinct, [title, ask], ''), (change, [words], ''),
+                            (image_change, [image_words], image_path)])
         probe = r'''<script>
 (async()=>{
  const failures=[];
  try{
   frameElement.style.width='1280px';frameElement.style.height='820px';
   document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();
-  for(const [key,phrases] of CASES){
+  for(const [key,phrases,path] of CASES){
    const row=document.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
    if(!row) throw new Error('The row is missing: '+key);
    row.querySelector('.list-toggle').click();
@@ -2412,13 +2425,30 @@ function installCardTransport(view){
    if(!fixtureBodies[key].includes('data-review-summary') || detail.querySelector('[data-review-summary]'))
     failures.push(key+': the response summary stays outside the card.');
    const shown=detail.innerText;
+   if(path){
+    const url='/console/pasted-image?name='+path.split('/').pop();
+    if(shown.includes(path) || !detail.querySelector('a[data-image-zoom][href="'+url+'"] img'))
+     failures.push(key+': the feedback shows an image preview without the raw path.');
+   }
    for(const phrase of phrases){
     if(shown.split(phrase).length!==2) failures.push(key+': the card shows '+phrase+' once.');
+   }
+   if(path){
+    for(const label of LOG_LABELS){
+     const entry=[...detail.querySelectorAll('[data-log-index]')].find(row=>
+      row.querySelector('span')?.textContent.startsWith(label+'```text'));
+     const previews=[...entry?.querySelectorAll('a[data-image-zoom]') ?? []].map(link=>link.getAttribute('href'));
+     if(!entry?.textContent.includes(CODE_LINE) || entry.textContent.includes(LOG_PATH) ||
+        JSON.stringify(previews)!==JSON.stringify([LOG_URL]))
+      failures.push(label+'the Review log keeps the fenced line and shows only the attachment: '+JSON.stringify(previews));
+    }
    }
   }
  }catch(error){failures.push(String(error));}
  await fixtureFetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();</script>'''.replace('CASES', cases)
+})();</script>'''.replace('CASES', cases).replace('LOG_LABELS', json.dumps(labels)).replace(
+            'CODE_LINE', json.dumps(code_line)).replace('LOG_PATH', json.dumps(log_image)).replace(
+            'LOG_URL', json.dumps('/console/pasted-image?name=' + 'c'*20 + '.png'))
         markup = page.replace('</body>', probe+'</body>').encode()
         self.assertEqual(self.firefox_probe_results(markup), [[]])
 

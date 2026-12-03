@@ -2617,6 +2617,25 @@ class ChangePageTests(unittest.TestCase):
                 self.assertIn("no longer open", duplicate.body)
                 self.assertEqual(len(self.messages), count)
 
+        with self.subTest(relay="pasted image"):
+            key = self.file_user_question("Check the pasted image", asker=owner)
+            path, forms, page = self.browser("questions")
+            self.assertRegex(page, r'<textarea [^>]*name="feedback"[^>]*data-paste-image')
+            name = "a" * 20 + ".png"
+            image_path = "/srv/attachments/pasted/" + name
+            words = f"Use compact.\nImage: {image_path}"
+            self.delivery_done.clear()
+            reply = self.http_request(path, self.browser_fields(forms, key, "answer", words))
+            self.assertEqual(reply.status, 200, reply.body)
+            self.assertEqual(json.loads(reply.body), {"answer": words})
+            self.assertTrue(self.delivery_done.wait(TEST_HANG_GUARD_SECS))
+            self.assertEqual(self.messages[-1][0], owner.name)
+            self.assertIn(words, self.messages[-1][2])
+            shown = review_page.answer_section(words)
+            self.assertIn("Use compact.", shown)
+            self.assertIn(f'href="/console/pasted-image?name={name}"', shown)
+            self.assertNotIn(image_path, shown)
+
         with self.subTest(requests="two prepared answers"):
             key = self.file_user_question("Keep one delivery")
             browser = change_page.ReviewBrowser("private-concurrent")

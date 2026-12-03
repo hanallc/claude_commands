@@ -19,12 +19,12 @@ from uuid import UUID, uuid4
 from scripts.lib import conf
 from scripts.production import staff
 from scripts.production.record_store import SubmissionConflict, SubmissionError
-from scripts.review_links import page_frame, reply_proofs, reply_tokens
+from scripts.review_links import page_frame, pasted_image, reply_proofs, reply_tokens
+from scripts.review_links.pasted_image import IMAGE_FORMATS as IMAGE_FORMATS
 
 
 MAX_REQUEST_ID_LENGTH = 210
 BUILD_EVIDENCE_LIMITS = {"title": 300, "label": 200, "text": 4_000, "tipEntries": 64}
-IMAGE_FORMATS = {"image/png": "png", "image/jpeg": "jpeg", "image/gif": "gif", "image/webp": "webp"}
 
 
 @dataclass(frozen=True)
@@ -1216,7 +1216,7 @@ def render() -> str:
 '''
     dialog = page_frame.console_dialog('review-new-item', 'new-item-title', 'New item', body,
                                        footer=footer, form=True, body_class='new-item-body')
-    return (f'<style>{STYLE}{PASTE_IMAGE_PREVIEW_STYLE}{PAGE_STATE_STYLE}</style>{dialog}'
+    return (f'<style>{STYLE}{pasted_image.PREVIEW_STYLE}{PAGE_STATE_STYLE}</style>{dialog}'
             f'<script>{page_frame.HELD_SEND_SCRIPT}{SCRIPT.replace("__LIMITS__", limits)}</script>')
 
 
@@ -1240,16 +1240,6 @@ PAGE_STATE_STYLE = '''
 .page-state-box figcaption { margin-top: 4px; font-size: 12px; color: var(--ink-3); }
 '''
 
-
-PASTE_IMAGE_PREVIEW_STYLE = '''
-.paste-image-preview{display:grid;grid-template-columns:auto auto;align-items:start;gap:5px}
-.paste-image-preview .paste-image-remove{display:grid;place-items:center;box-sizing:border-box;
- width:28px;height:28px;min-width:28px;min-height:28px;margin:0;padding:0;
- border:1px solid light-dark(#303030,#747474);border-radius:50%;font:18px/1 system-ui,sans-serif;
- color:#fff;background:light-dark(#505050,#393939);cursor:pointer}
-.paste-image-preview .paste-image-remove:is(:hover,:focus-visible){background:light-dark(#303030,#555)}
-.paste-image-preview .paste-image-remove:focus-visible{outline:2px solid var(--accent,#5287d1);outline-offset:1px}
-'''
 
 STYLE = '''
 /* Keep the page at the same scroll position when a save adds a row. */
@@ -1464,9 +1454,10 @@ STYLE = '''
           for kind, (_, color) in page_frame.ITEM_TYPE_STYLES.items() if kind != "task")
 
 
-SCRIPT = page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
+SCRIPT = pasted_image.CLIENT_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
  const endpoint = '/console/review/new-item';
  const limits = __LIMITS__;
+ const pastedImages = window.consolePastedImages;
  const original = document.querySelector('#review-new-item');
  const template = original.cloneNode(true);
  const drafts = [];
@@ -1874,17 +1865,13 @@ function bindDraft(dialog, fresh = false) {
   editDraft();
  }
 
- words.addEventListener('paste', event => {
-  if (sending || isScheduled() || isRecovering()) return;
-  const files = [...(event.clipboardData?.files || [])].filter(file => file.type.startsWith('image/'));
-  if (!files.length) return;
-  event.preventDefault();
+ pastedImages.listen(words, () => sending || isScheduled() || isRecovering() ? null : words, files => {
   const total = [...images.map(image => image.file), ...files].reduce((sum, file) => sum + file.size, 0);
-  if (files.some(file => !limits.types.includes(file.type))) {
+  if (!pastedImages.acceptsTypes(files, limits.types)) {
    showActionFailure(error, 'Paste PNG, JPEG, GIF or WebP images.'); return;
   }
   if (images.length + files.length > limits.images || total > limits.totalImageBytes ||
-      files.some(file => !file.size || file.size > limits.imageBytes)) {
+      !pastedImages.acceptsSizes(files, limits.imageBytes)) {
    setError(`Paste up to ${limits.images} images, at most ${limits.imageBytes} bytes each and ${limits.totalImageBytes} bytes total.`);
    return;
   }
@@ -1894,38 +1881,14 @@ function bindDraft(dialog, fresh = false) {
 
  function addImagePreviews(files) {
   for (const file of files) {
-   const row = node('div', '', 'new-item-preview paste-image-preview'), photo = node('img');
    const url = URL.createObjectURL(file);
-   photo.src = url;
-   photo.alt = 'Pasted image';
-   const remove = node('button', '×', 'paste-image-remove');
-   remove.type = 'button';
-   remove.setAttribute('aria-label', 'Remove pasted image');
+   const row = pastedImages.preview(url, {remove: () => removeImage(image), removeLabel: 'Remove pasted image'});
+   row.classList.add('new-item-preview');
    const image = {file, row, url};
-   remove.addEventListener('click', () => removeImage(image));
-   row.append(photo, remove);
    images.push(image);
    previews.append(row);
   }
   previews.hidden = !images.length;
- }
-
- function pastedData(file, signal) {
-  return new Promise((resolve, reject) => {
-   signal?.throwIfAborted();
-   const reader = new FileReader();
-   const abort = () => {
-    reader.abort();
-    reject(signal.reason);
-   };
-   signal?.addEventListener('abort', abort, {once: true});
-   reader.addEventListener('loadend', () => signal?.removeEventListener('abort', abort), {once: true});
-   reader.addEventListener('load', () => resolve({
-    media_type: file.type, base64_data: reader.result.split(',', 2)[1]
-   }));
-   reader.addEventListener('error', () => reject(new Error('Could not read a pasted image.')));
-   reader.readAsDataURL(file);
-  });
  }
 
  function listFilingSkipped(data) {
@@ -2196,7 +2159,7 @@ function bindDraft(dialog, fresh = false) {
    const stream = documentBytes.stream().pipeThrough(new CompressionStream('gzip'), {signal});
    const compressed = await new Response(stream).blob();
    if (compressed.size > limits.captureBytes) return;
-   const {base64_data} = await pastedData(compressed, signal);
+   const {base64_data} = await pastedImages.fileData(compressed, signal);
    if (!signal.aborted) pageCapture = {status: 'prepared', request, document_gzip: base64_data};
   } catch (_) {
    // Use the page data if the browser cannot prepare a screenshot.
@@ -2924,7 +2887,7 @@ function bindDraft(dialog, fresh = false) {
   const data = evidence.kind !== 'none' ? evidence
    : pageContext && (bug || deferredCaptureKey || fallbackData) ? pageContext.data : {kind: 'none'};
   const state = bug && pageContext?.state;
-  const files = await Promise.all(images.map(image => pastedData(image.file)));
+  const files = await Promise.all(images.map(image => pastedImages.fileData(image.file)));
   if (deferredCaptureKey && captureSession?.requestKey === deferredCaptureKey) captureSession.sent = true;
   const item = {...payload, evidence: data, images: files,
                 ...(deferredCaptureKey && {capture_key: deferredCaptureKey, defer_capture: pageCapture.request}),
@@ -2948,7 +2911,7 @@ function bindDraft(dialog, fresh = false) {
     const draft = {payload: item, mode: 'live', recipientName, pageContext, selectedKind: form.elements.kind.value,
                    includeScreenshot: includePage.checked, holdRequestId: heldFetch.newId()};
     if (separateFromNativeDraft && nativeListEdit) {
-     const files = await Promise.all(nativeListEdit.files.map(file => pastedData(file)));
+     const files = await Promise.all(nativeListEdit.files.map(file => pastedImages.fileData(file)));
      draft.nativeListEdit = {...nativeListEdit, files};
     }
     await storeSubmittedDraft(draft);
