@@ -8253,7 +8253,8 @@ addEventListener('DOMContentLoaded', async () => {
    'The scrollbar track uses the sidebar color in '+theme+' mode.');
   const thumb=style.scrollbarColor.slice(0,-track.length-1);
   const ratio=contrast(luminance(track),luminance(thumb));
-  check(ratio>=3,'The scrollbar thumb has '+ratio.toFixed(2)+':1 contrast in '+theme+' mode.');
+  check(ratio>=3 && ratio<6,
+   'The scrollbar thumb has '+ratio.toFixed(2)+':1 contrast in '+theme+' mode. Expected at least 3:1 and below 6:1.');
  }
  roots.forEach((root,index)=>{
   const theme=savedThemes[index];
