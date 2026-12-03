@@ -5179,7 +5179,9 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             keep_reply_update = (not reads_question and question_move is not QuestionMove.MAKE_WORK_ITEM
                                  and isinstance(item.question_kind, QuestionItemKind)
                                  and bool(unread_answer_ids(item)))
-            unread_since = (item.unread_since if tags_only or type_only or keep_reply_update and not stays_unread
+            closed_link_change = item.state is ItemState.CLOSED and isinstance(event, ReviewLinksChanged)
+            preserve_unread = tags_only or type_only or closed_link_change or keep_reply_update and not stays_unread
+            unread_since = (item.unread_since if preserve_unread
                             else moment if stays_unread else NoTimestamp.UNSET)
             changed = replace(changed, updated=moment, unread_since=unread_since)
             if (isinstance(event, FieldChange) and event.action == "Updated"
@@ -6945,6 +6947,22 @@ def link(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source
                        review_keys=chosen).item
 
 
+def link_published_change(destination: investigation.ListDestination, key: str) -> None:
+    """Attach a published change to the work item and keep its state."""
+    keys = (key,)
+    _validate_review_keys(keys)
+
+    def edit(item: ListItem, _: datetime) -> ListItem:
+        return replace(item, reviews=tuple(dict.fromkeys((*item.reviews, *keys))))
+
+    with record_store.list_destination_lock():
+        identity = f"L{destination.number}"
+        if any(key in row.item.reviews and not _same_list_item(row.keeper, row.item.id, destination.keeper, identity)
+               for row in _scan_change_links(keys)):
+            raise ListError(f"{identity}: another List item already holds {key}")
+        _ = _change(destination.keeper, identity, edit, ReviewLinksChanged("Linked reviews", keys), "change review")
+
+
 def change_item_records() -> dict[str, ScannedListRow]:
     """Read each List number once and reject duplicate numbers."""
     result: dict[str, ScannedListRow] = {}
@@ -6954,6 +6972,45 @@ def change_item_records() -> dict[str, ScannedListRow]:
             raise ListError(f"{identity}: this List number exists in two List folders.")
         result[identity] = row
     return result
+
+
+def _require_separate_change_item(row: ScannedListRow, key: str) -> Path:
+    item = row.item
+    path = change_backfill_item_path(row.keeper, item.id)
+    if not isinstance(item.owner, UnassignedOwner) and isinstance(item.opened, datetime):
+        route = ReportRoute(row.keeper, item.producer, item.unit)
+        initial = _change_item(item.number, item.title, item.owner, key, "change review", ItemType.TASK, route)
+        initial = replace(initial, opened=item.opened, updated=item.opened, unread_since=item.opened,
+                          log=tuple(replace(entry, time=item.opened) for entry in initial.log))
+        if path.read_bytes() == change_backfill_item_text(initial).encode():
+            return path
+    raise ListError(f"{item.id}: the separate item has work or saved activity. Keep it on the List.")
+
+
+def prepare_published_change_move(key: str, separate_id: str, work_id: str, *,
+                                  review_items: Collection[str]) -> dict[Path, bytes | None]:
+    """Prepare List changes while the caller holds the List folder locks."""
+    _validate_review_keys((key,))
+    rows = change_item_records()
+    if (work := rows.get(work_id)) is None:
+        raise ListError(f"{work_id}: the work item is unavailable")
+    holders = {identity for identity, row in rows.items() if key in row.item.reviews}
+    if holders - {separate_id, work_id}:
+        raise ListError(f"{key}: an unexpected List item holds this link")
+    separate = rows.get(separate_id)
+    if separate is None:
+        if work_id in holders:
+            return {}
+        raise ListError(f"{separate_id}: the separate item is unavailable")
+    separate_path = _require_separate_change_item(separate, key)
+    if separate_id in review_items or separate.item.number in change_backfill_referenced_numbers(rows.values()):
+        raise ListError(f"{separate_id}: another record refers to the separate item")
+    updates: dict[Path, bytes | None] = {}
+    if work_id not in holders:
+        updates[change_backfill_item_path(work.keeper, work_id)] = change_backfill_reverse_text(
+            work, (key,), "change review move", restore=False)
+    updates[separate_path] = None
+    return updates
 
 
 def change_item_links() -> dict[str, tuple[str, ...]]:
@@ -7310,10 +7367,22 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
 
 def unlink(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source: str) -> ListItem:
     """Remove review keys while retaining the order of the other keys."""
+    return _unlink_reviews(keeper, identity, reviews, source=source, open_only=False)
+
+
+def _require_open_for_shown_unlink(item: ListItem) -> None:
+    if item.state is ItemState.CLOSED:
+        raise ListError(f"{item.id}: reopen the Closed item before changing it. "
+                        + "Use --review-key to remove a review link.")
+
+
+def _unlink_reviews(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source: str,
+                    open_only: bool) -> ListItem:
     chosen = tuple(dict.fromkeys(reviews))
     _validate_review_keys(chosen)
     def edit(item: ListItem, _: datetime) -> ListItem:
-        _open(item)
+        if open_only:
+            _require_open_for_shown_unlink(item)
         return replace(item, reviews=tuple(review for review in item.reviews if review not in chosen))
     with record_store.list_destination_lock():
         return _change(keeper, identity, edit, ReviewLinksChanged("Unlinked reviews", chosen), source).item
@@ -9479,7 +9548,8 @@ def _parser(prog: str) -> argparse.ArgumentParser:
         if name in ("link", "unlink"):
             _ = command.add_argument("id")
             _ = command.add_argument("--review", dest="reviews", action="append", type=ReviewByShownId, default=[])
-            _ = command.add_argument("--review-key", dest="reviews", action="append", type=ReviewByKey, default=[])
+            _ = command.add_argument("--review-key", dest="reviews", action="append", type=ReviewByKey, default=[],
+                                     help="use exact keys to remove links from a Closed item" if name == "unlink" else None)
         elif name not in ("add", "list", "clean-evidence"):
             _ = command.add_argument("--id", required=True)
         if name in ("update", "deliver", "not-fixed"):
@@ -9786,11 +9856,15 @@ def main(argv: list[str] | None = None) -> int:
             identity = cast(str, args.id)
             selections = cast(list[ReviewByShownId | ReviewByKey], args.reviews)
             current = load(keeper, identity)
-            _open(current)
+            uses_shown_id = any(isinstance(selection, ReviewByShownId) for selection in selections)
+            if name == "link":
+                _open(current)
+            elif uses_shown_id:
+                _require_open_for_shown_unlink(current)
             from scripts.review_links import review_items, review_link
 
-            needs_read = any(isinstance(selection, ReviewByShownId)
-                             or (name == "link" and selection.value not in current.reviews) for selection in selections)
+            needs_read = uses_shown_id or (name == "link" and any(selection.value not in current.reviews
+                                                                 for selection in selections))
             known = ({item.key: item for item in review_items.read(review_link.review_root(), members=record)}
                      if needs_read else {})
             resolved: list[str] = []
@@ -9804,11 +9878,18 @@ def main(argv: list[str] | None = None) -> int:
                 if len(matches) > 1:
                     choices = ", ".join(f"{item.key} ({item.type.value})" for item in matches)
                     raise ListError(f"ambiguous review id: {selection.value}; {choices}")
-                if not matches and name == "link":
-                    raise ListError("unknown review id: " + selection.value)
-                resolved.extend(item.key for item in matches)
-            edit_reviews = link if name == "link" else unlink
-            _ = edit_reviews(keeper, identity, resolved, source=source)
+                if not matches:
+                    hint = (f"; use --review-key {selection.value}"
+                            if name == "unlink" and selection.value in current.reviews else "")
+                    raise ListError(f"unknown review id: {selection.value}{hint}")
+                match, = matches
+                if name == "unlink" and match.key not in current.reviews:
+                    raise ListError(f"review id is not linked to this item: {selection.value}")
+                resolved.append(match.key)
+            if name == "link":
+                _ = link(keeper, identity, resolved, source=source)
+            else:
+                _ = _unlink_reviews(keeper, identity, resolved, source=source, open_only=uses_shown_id)
         elif name == "add":
             changes = _resolve_unit_change(_cli_changes(args, record, add_evidence), record)
             if changes.get("state") is ItemState.DELIVERED:
