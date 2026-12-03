@@ -3066,8 +3066,7 @@ sys.exit(7)
             self.assertEqual(deployed(), list(stacks))
 
             commands.clear()
-            home_change = source.replace('"ec2:DescribeInstanceTypeOfferings",',
-                                         '"ec2:DescribeInstanceTypeOfferings", "ec2:DescribeInstanceTypes",', 1)
+            home_change = source.replace('                "ec2:DescribeInstanceTypes",\n', '', 1)
             self.assertNotEqual(home_change, source)
             write_text_atomic(template, home_change)
             self.assertTrue(subject.gate_up(approve_resources=True))
@@ -4921,6 +4920,9 @@ sys.exit(7)
         self.assertNotIn('GateScalerPolicy', regional)
         self.assertNotIn('GateGpuTrialScalerPolicy', regional)
         gpu_statements = ledger.rows(ledger.mapping(properties[1]['PolicyDocument']), 'Statement')
+        vcpu_read = 'ec2:DescribeInstanceTypes'
+        self.assertEqual([(row['Effect'], row['Resource']) for row in gpu_statements
+                          if vcpu_read in gpu_size_trial.string_list(row['Action'])], [('Allow', '*')])
         gpu_instance = gpu_statements[0]
         self.assertEqual(ledger.mapping(ledger.mapping(gpu_instance['Condition'])['Null'])['aws:RequestTag/GpuSizeTrial'], 'false')
         self.assertIn('ec2:InstanceProfile', ledger.mapping(ledger.mapping(gpu_instance['Condition'])['ArnEquals']))
