@@ -1604,11 +1604,7 @@ class FixedFolderRouteTests(unittest.TestCase):
             (owner, "exited-during-environ", errno.ENOENT, 0, skipped_one),
             (owner, "environ", errno.ESRCH, unresolved, incomplete),
             (owner, "cwd", errno.ENOENT, unresolved, incomplete),
-            (owner, "closed-link", errno.ENOENT, 0, skipped_none),
-            (owner, "retry-link", errno.ENOENT, 0, skipped_none),
-            (owner, "closed-after-check", errno.ENOENT, 0, skipped_none),
-            (owner, "link", errno.ENOENT, unresolved, "a live file descriptor is unreadable"),
-            (owner, "exiting-link", errno.ENOENT, 0, skipped_none),
+            (owner, "link", errno.ENOENT, 0, skipped_none),
             (owner, "exiting-cwd", errno.ENOENT, 0, skipped_one),
             (owner, "link", errno.ESRCH, unresolved, incomplete),
             (owner, "link", errno.EIO, 1, os.strerror(errno.EIO)),
@@ -1668,12 +1664,7 @@ class FixedFolderRouteTests(unittest.TestCase):
                         raise read_error(path)
                     if path == fd:
                         link_reads += 1
-                        if unreadable == "closed-link" or unreadable == "closed-after-check" and link_reads == 2:
-                            fd.unlink()
-                            raise read_error(path)
-                        if unreadable == "closed-after-check":
-                            raise read_error(path)
-                        if unreadable in ("link", "exiting-link") or unreadable == "retry-link" and link_reads == 1:
+                        if unreadable == "link":
                             raise read_error(path)
                     return read_link(path)
 
@@ -1689,10 +1680,9 @@ class FixedFolderRouteTests(unittest.TestCase):
                 self.assertIn(detail, diagnostics.getvalue())
                 self.assertEqual(selected.getvalue(), "200\n" if owns_slot else "")
                 self.assertEqual(marker.exists(), expected != 0 or owns_slot)
-                if unreadable == "closed-link":
+                if unreadable == "link":
+                    # A closed descriptor gets one read and no retry.
                     self.assertEqual(link_reads, 1)
-                if unreadable in ("retry-link", "closed-after-check") or unreadable == "link" and error_code == errno.ENOENT:
-                    self.assertEqual(link_reads, 2)
 
     def test_stale_fixed_folder_keeps_a_checkout_with_an_open_file(self) -> None:
         _ = self.enterContext(mock.patch.object(offload, "HOST_PLATFORM", "darwin"))

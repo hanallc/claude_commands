@@ -56,7 +56,7 @@ class MoveCommon(TypedDict):
 
 
 RequestedFields = TypedDict("RequestedFields", {"from": HistoricalAccountLabel, "to": HistoricalAccountLabel, "why": str,
-                                              "window": Literal["weekly", "five_hour", "unknown"], "reset": NotRequired[str]})
+                                              "window": role_map.RecordedRefusalWindow, "reset": NotRequired[str]})
 
 
 MoveCause = Literal["refusal", "credits off", "by hand", "auto"]
@@ -88,7 +88,7 @@ class FailedMove(MoveCommon):
 
 class WaitedMove(MoveCommon):
     kind: Literal["waited"]
-    window: Literal["weekly", "five_hour", "unknown"]
+    window: role_map.RecordedRefusalWindow
     reset: str
 
 
@@ -1096,7 +1096,7 @@ def _valid(value: object) -> bool:
                     return False
     except ValueError:
         return False
-    if "window" in fields and fields["window"] not in ("weekly", "five_hour", "unknown"):
+    if "window" in fields and fields["window"] not in ("weekly", "five_hour", "weekly_fable", "unknown"):
         return False
     kind = fields.get("kind")
     if "cause" in fields and (kind != "requested" or fields["cause"] not in ("refusal", "credits off", "by hand", "auto")):

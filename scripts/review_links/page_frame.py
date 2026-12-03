@@ -190,7 +190,7 @@ OWNER_STYLE = """<style>
 .page-owner{display:flex;align-items:center;gap:8px;min-width:0;font:600 14px/1.4 system-ui,sans-serif}
 .page-owner-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .page-owner button{display:grid;place-items:center;flex:none;width:36px;height:36px;min-height:36px;
-margin:0;padding:7px;background:var(--card,#1a1a19);color:var(--ink-2,#c3c2b7);border:1px solid var(--line,#34332f);border-radius:8px;cursor:pointer}
+margin:0;padding:7px;background:var(--card,#1a1a19);color:var(--ink-2,#c3c2b7);border-radius:8px;cursor:pointer}
 .page-owner svg{width:18px;height:18px}
 [data-page-actions]{position:relative;flex:0 0 100%;display:flex;
 justify-content:flex-end;align-items:flex-start;gap:8px;max-width:100%;margin-bottom:8px;color:var(--ink,CanvasText)}
@@ -762,6 +762,7 @@ def render_code_blocks(text: str, render_text: Callable[[str], str]) -> str:
 
 
 BUTTON_STATES = '''
+.page-owner button,.button-outline{border:1px solid color-mix(in srgb,var(--ink,CanvasText) 50%,var(--card,Canvas))}
 :where(button[aria-pressed=true]){--button-hover-tint:rgb(0 0 0 / 24%)}
 :where(:is(button:enabled,summary,th[aria-sort][tabindex="0"]):not([aria-disabled=true]):hover,
 label:hover>input:enabled+[data-button-face],tr[aria-expanded]:not([aria-disabled=true]):hover>:is(th,td)){
@@ -1744,7 +1745,7 @@ function setCardSubmitting(form,submitting,controls=form){
  if(submitting) form.dataset.sending='true';else delete form.dataset.sending;
  controls.querySelectorAll('button').forEach(button=>button.disabled=submitting);
 }
-function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false}={}){
+function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false,companions=[]}={}){
  let held=false,motion;
  function setHeld(value,undoEnded=false){
   if(held===value) return false;
@@ -1755,6 +1756,7 @@ function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false}={}){
    motion=document.querySelector('[data-record-motion-key="'+key+'"]');
   }
   card.toggleAttribute('data-send-held',held);
+  for(const companion of companions) companion.toggleAttribute('data-send-held',held);
   motion?.toggleAttribute('data-send-held',held);
   changed?.(held,undoEnded);
   return true;
