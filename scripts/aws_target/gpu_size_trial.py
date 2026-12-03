@@ -1590,6 +1590,7 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
                    '--message-format', 'libtest-json', '--message-format-version', '0.1', *arguments]
     progress_seconds = int(str(links['progress_seconds']))
     step = 'build start'
+    steps = {step: int(time.time())}
     tail_bytes = 4096
     nextest_start = re.compile(rb'^[ \t]*Starting \d+ tests? across', re.MULTILINE)
     stderr_offset = 0
@@ -1612,6 +1613,7 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
                             pending = partial_line + new_stderr
                             if nextest_start.search(pending):
                                 step = 'test start'
+                                steps[step] = int(time.time())
                             else:
                                 partial_line = pending[pending.rfind(b'\n') + 1:]
                         tail = os.pread(descriptor, min(end, tail_bytes), max(0, end - tail_bytes))
@@ -1626,9 +1628,12 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
             raise ValueError('Cargo nextest selected no tests')
         _ = stdout.seek(0)
         _ = stderr.seek(0)
+        stderr_output = stderr.read()
+        if not verb and 'test start' not in steps and nextest_start.search(stderr_output):
+            steps['test start'] = int(time.time())
         return {'attempt': links['attempt'], 'commit': manifest['commit'], 'tree': manifest['tree'],
                 'exit_code': status, 'stdout': stdout.read().decode('utf-8', errors='replace'),
-                'stderr': stderr.read().decode('utf-8', errors='replace')}
+                'stderr': stderr_output.decode('utf-8', errors='replace'), 'steps': steps}
 
 
 GUEST = r'''
@@ -2166,6 +2171,49 @@ class GpuProgressRecord:
         return f'at {minutes} min after launch' + (f' ({self.line})' if self.line else '')
 
 
+HANA_GPU_BOX_STEPS = ('launch', 'import', 'build start', 'test start', 'end')
+
+
+def record_hana_gpu_steps(path: Path, observations: Mapping[str, object]) -> None:
+    """Save the first valid time for each box step."""
+    with suppress(OSError, ValueError, ArithmeticError, RecursionError):
+        saved = read_json(path) if path.is_file() else {}
+        steps = dict(saved)
+        for step in HANA_GPU_BOX_STEPS:
+            at = observations.get(step)
+            if step not in steps and isinstance(at, (int, float)) and not isinstance(at, bool) and 0 <= at < math.inf:
+                steps[step] = int(at)
+        if steps != saved:
+            cloud_gate.save(path, steps)
+
+
+def record_hana_gpu_result_steps(path: Path, result_path: Path, received_at: float) -> None:
+    """Use the result for steps that the poller did not see."""
+    with suppress(OSError, ValueError, RecursionError):
+        result = read_json(result_path)
+        times: dict[str, object] = {'end': result.get('finished', received_at)}
+        if isinstance(result.get('setup'), dict):
+            times['import'] = mapping(result['setup']).get('import_start')
+        if isinstance(result.get('nextest'), dict):
+            nextest = mapping(result['nextest'])
+            if isinstance(nextest.get('steps'), dict):
+                times.update({step: mapping(nextest['steps']).get(step) for step in ('build start', 'test start')})
+        record_hana_gpu_steps(path, times)
+
+
+def print_hana_gpu_step_times(path: Path) -> None:
+    with suppress(OSError, ValueError, ArithmeticError, RecursionError):
+        times = read_json(path)
+        durations: list[str] = []
+        for label, first, last in (('setup', 'launch', 'build start'), ('compile', 'build start', 'test start'),
+                                   ('test', 'test start', 'end')):
+            start, end = times.get(first), times.get(last)
+            minutes = (f'{(end - start) / 60:.1f} min' if isinstance(start, int) and isinstance(end, int)
+                       and 0 <= start <= end else 'unavailable')
+            durations.append(f'{label} {minutes}')
+        print('GPU step times — ' + ', '.join(durations), file=sys.stderr, flush=True)
+
+
 class GpuBoxEnded(ValueError):
     """EC2 reports that the box is ending or ended before the worker received a result."""
 
@@ -2697,10 +2745,15 @@ class GpuTrialWorker:
         boot_minutes = cloud_gate.settings().whole('gpu_size_trial.boot_report_minutes')
         boot_deadline = started + boot_minutes * 60
         boot_report_pending = True
+        steps = box / 'steps.json'
+        finished = box / 'finished.json'
         while True:
             poll_time = self.gates.clock()
             progress = self.read_nextest_progress(bucket, prefix + '/progress.json', box / 'progress.json')
-            if self.read_nextest_result(api, instance, bucket, prefix + '/finished.json', box / 'finished.json'):
+            if isinstance(progress, GpuProgressRecord) and progress.step in HANA_GPU_BOX_STEPS:
+                record_hana_gpu_steps(steps, {progress.step: progress.at})
+            if self.read_nextest_result(api, instance, bucket, prefix + '/finished.json', finished):
+                record_hana_gpu_result_steps(steps, finished, self.gates.clock())
                 return
             if poll_time >= stop_at:
                 break
@@ -3093,6 +3146,7 @@ class GpuTrialWorker:
                 cloud_gate.save(launch_path, location)
                 self.gates.box_region = region
                 self.gates.size_vcpus = vcpus
+                submitted_at = self.gates.clock()
                 try:
                     reply = self.gates.regional_api(region).call('run-instances', '--cli-input-json', json.dumps(arguments))
                 except AwsUnavailable as error:
@@ -3120,6 +3174,7 @@ class GpuTrialWorker:
                     if 'launched_at' not in report:
                         self.launch_times.pending = PendingGpuLaunchTime(launch_path, region, instance, report)
                     if isinstance(mode, HanaGpuRequest):
+                        record_hana_gpu_steps(box / 'steps.json', {'launch': report.get('launched_at', submitted_at)})
                         save_hana_capacity_round(folder, online, 'launched')
                         self.collect_nextest(box, request, online, poll_seconds, instance=instance)
                     else:
@@ -3316,6 +3371,7 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
             document = read_complete_result(finished) if cleanup_pending else read_json(finished)
             if document is not None:
                 result = nextest_result(document, attempt, manifest)
+                print_hana_gpu_step_times(box / 'steps.json')
                 if cleanup_pending:
                     print(PENDING_END_NOTICE, file=sys.stderr, flush=True)
                 return result

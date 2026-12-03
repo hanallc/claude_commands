@@ -396,6 +396,9 @@ elif name == 'cargo':
                         self.assertEqual(records[compiling]['step'], 'build start')
                         last_line = test_line if progress_mode == 'split start' else NEXTEST_PLAN.strip()
                         self.assertEqual(ledger.text(records[testing], 'line').strip(), last_line)
+                        steps = trial.mapping(trial.mapping(document['nextest'])['steps'])
+                        self.assertLessEqual(ledger.instant(steps, 'build start'), ledger.instant(records[1], 'at'))
+                        self.assertLessEqual(ledger.instant(steps, 'test start'), ledger.instant(records[testing], 'at'))
                 if progress_mode == 'empty package':
                     self.assertIn('--no-tests=warn', trial.string_list(cast(object, json.loads(call))))
                 else:
@@ -3400,6 +3403,46 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
 
         self.assertEqual(code, 0, errors)
         self.assertEqual(pause.call_args_list, [mock.call(10), mock.call(10)])
+
+        for seen_test_start in (True, False):
+            with self.subTest(seen_test_start=seen_test_start):
+                launch_at = int(self.fake.now)
+                self.fake.launch_time = datetime.fromtimestamp(launch_at, UTC).isoformat()
+                self.fake.lose_nextest_result = True
+                observed = [('import', 60), ('build start', 120), ('build start', 180)]
+                if seen_test_start:
+                    observed.append(('test start', 360))
+                observed.append(('end', 540))
+                reports = iter(observed)
+
+                def report_step(key: str) -> None:
+                    step, offset = next(reports)
+                    self.fake.now = launch_at + offset
+                    self.fake.objects[key] = json.dumps({'step': step, 'at': self.fake.now, 'line': ''}).encode()
+                    if step == 'end':
+                        attempt = key.split('/')[-2]
+                        self.fake.lose_nextest_result = False
+                        self.fake.results(attempt, size)
+                        finished = trial.GPU_TRIAL_ARTIFACT_PREFIX + attempt + '/finished.json'
+                        document = trial.mapping(cast(object, json.loads(self.fake.objects[finished])))
+                        trial.mapping(document['nextest'])['steps'] = {
+                            'build start': launch_at + 240, 'test start': launch_at + 360,
+                        }
+                        document['finished'] = launch_at + 550
+                        self.fake.objects[finished] = json.dumps(document).encode()
+
+                self.fake.on_progress_download = report_step
+                code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
+
+                self.assertEqual(code, 0, errors)
+                self.assertEqual([line for line in errors.splitlines() if line.startswith('GPU step times')],
+                                 ['GPU step times — setup 2.0 min, compile 4.0 min, test 3.0 min'])
+                trial_id = ledger.text(self.fake.manifest, 'trial')
+                attempt = self.fake.launch_requests[-1][3]
+                box = trial.gpu_box(trial.trial_root() / trial_id, trial_id, size, attempt)
+                self.assertEqual(trial.read_json(box / 'steps.json'),
+                                 {'launch': launch_at, 'import': launch_at + 60, 'build start': launch_at + 120,
+                                  'test start': launch_at + 360, 'end': launch_at + 540})
 
     def test_nextest_returns_a_result_published_during_the_progress_download(self) -> None:
         size = 'g6.2xlarge'

@@ -2272,6 +2272,8 @@ It refreshes shared inputs when their validity does not cover the planned box st
 The first booking fixes the stop time for all later attempts. A wait before the first booking uses the same lifetime limit.
 The worker closes each refused booking before it waits. It excludes regions that return a Spot quota refusal.
 Each `capacity-round-<number>.json` file records the offers and codes from one round.
+Each box saves the first observed launch, import, build start, test start, and end times in `steps.json`.
+The run reports the setup, compile, and test durations in minutes when it has the required times.
 The guest shuts down by the booking start time plus `hana_gpu_lifetime_minutes`.
 The expiry job uses the same deadline. The reservation allows 67 additional minutes for delivery and retries.
 The queue retains the claim until cleanup confirms termination or the ledger confirms that all bookings for the trial are closed.
