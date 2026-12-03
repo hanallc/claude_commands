@@ -169,32 +169,6 @@ def claude_catalog_environment(directory: Path, targets: Mapping[str, str]) -> d
 
 
 class RegistryPublicationTests(ScriptRepositoryTestCase):
-    def test_pending_model_changes_keep_a_producer_retired_on_main(self) -> None:
-        before = ("[producer_defaults]\nmodel=claude:opus:medium\n\n"
-                  + "[producers]\nbrain=claude:opus:medium\nmorty=claude:opus:medium\n")
-        registry = self.write(self.repo / "config/models.conf", before)
-        self.seed()
-        base = self.git("rev-parse", "HEAD").stdout.strip()
-        _ = self.write(registry, before.replace("brain=claude:opus:medium\n", ""))
-        _ = self.git("commit", "-qam", "retire producer brain")
-        _ = self.git("push", "-q", "origin", "main")
-        _ = self.git("reset", "--hard", base)
-
-        environment = {**self.environment, "MODELS_CONFIG_PUBLISH": "later",
-                       "XDG_STATE_HOME": str(self.root / "state"), "TMPDIR": str(self.root)}
-        with patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", registry):
-            result = models_registry.save_registry(registry, before, before.replace(":medium", ":high"), "set producers")
-            self.assertIs(result.publication, models_registry.RegistryPublication.DEFERRED)
-            with patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "1"}):
-                self.assertTrue(models_registry.publish_pending(registry))
-
-        shared = self.git("--git-dir", str(self.remote), "show", "main:config/models.conf").stdout
-        for text in (registry.read_text(), shared):
-            self.assertEqual(models_registry.parse_registry(text), {
-                "producer_defaults": {"model": "claude:opus:high"},
-                "producers": {"morty": "claude:opus:high"},
-            })
-
     def test_failed_clone_removes_a_profile_already_on_the_remote(self) -> None:
         from scripts.agents import producer_creation
         from scripts.production import staff

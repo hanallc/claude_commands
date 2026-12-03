@@ -9,13 +9,12 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import cast
 
-from scripts.agents import producer_creation, remote, worker_lifecycle
+from scripts.agents import producer_creation, producer_lifecycle, remote, worker_lifecycle
 from scripts.herdr import herdr
 from scripts.lib import conf, models_registry, operation_deadline, registry_rows
 from scripts.lib.transcripts import open_transcript
@@ -81,20 +80,23 @@ def _change(section: str, key: str, value: str) -> registry_rows.RowChange:
     return registry_rows.RowChange(section, key, f"{key}={value}")
 
 
-def producer_changes(registry: dict[str, dict[str, str]], word: str,
-                     target: models_registry.LaunchSettings) -> list[registry_rows.RowChange]:
-    if pending := registry.get(producer_creation.SECTION):
-        name = min(pending)
-        marker = producer_creation.Marker.parse(pending[name])
-        raise staff.StaffRefused(f"{name}: producer creation is pending. Run {producer_creation.retry(name)} on {marker.machine}.")
-    profiles = registry.get("producers", {})
-    for name, value in profiles.items():
-        family = models_registry.parse_producer_profile(value).family
-        if family != target.kind:
-            raise staff.StaffRefused(f"{name}: producer uses {family}. Use agents transfer to change its harness.")
-    profile = f"{target.kind}:{word}:{target.effort}"
-    return [_change("producer_defaults", "model", profile),
-            *(_change("producers", name, profile) for name in profiles)]
+def _pending_producer(name: str, row: staff.StaffRow | None, markers: dict[str, str]) -> str:
+    if name in markers:
+        marker = producer_creation.Marker.parse(markers[name])
+        return f"producer creation is pending. Run {producer_creation.retry(name)} on {marker.machine}."
+    if producer_creation.record_path(name).exists():
+        return f"producer creation is pending. Run {producer_creation.retry(name)}."
+    if row is not None and producer_lifecycle.pending_retirement(row.id):
+        return f"producer retirement is pending. Run {producer_creation.recovery_command('retire', name)}."
+    if producer_lifecycle.pending_admission(name):
+        return f"producer admission is pending. Run {producer_creation.recovery_command('resume', name)}."
+    return ""
+
+
+def _check_producer_harness(name: str, value: str, target: models_registry.LaunchSettings) -> None:
+    family = models_registry.parse_producer_profile(value).family
+    if family != target.kind:
+        raise staff.StaffRefused(f"{name}: producer uses {family}. Use agents transfer to change its harness.")
 
 
 def default_changes(role: Role, word: str, target: models_registry.LaunchSettings) -> list[registry_rows.RowChange]:
@@ -531,22 +533,85 @@ def _update_sessions(rows: list[staff.StaffRow], target: models_registry.LaunchS
                                         SessionState.NO_PANE), limit={"kind": "while link alive"})}
 
 
-def _save(path: Path, before: str, after: str | Callable[[str], str], description: str, label: str, *,
-          preserve_producer_rows: bool = False) -> models_registry.SavedRegistry | None:
+def _save(path: Path, before: str, after: str, description: str) -> bool:
+    if registry_rows.values(before) == registry_rows.values(after):
+        return True
     try:
-        saved = models_registry.save_registry(path, before, after, description,
-                                             preserve_producer_rows=preserve_producer_rows)
+        saved = models_registry.save_registry(path, before, after, description)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        print(f"{label}: local save failed: {error}", file=sys.stderr)
-        print(f"{label}: publication skipped", file=sys.stderr)
-        return None
-    if callable(after) and not saved.changed:
-        return saved
+        print(f"role default: local save failed: {error}", file=sys.stderr)
+        print("role default: publication skipped", file=sys.stderr)
+        return False
     local = "saved locally" if saved.changed else "local rows are current"
-    print(f"{label}: {local}", file=sys.stderr)
+    print(f"role default: {local}", file=sys.stderr)
     detail = f": {saved.detail}" if saved.detail else ""
-    print(f"{label}: publication {saved.publication}{detail}", file=sys.stderr)
-    return saved
+    print(f"role default: publication {saved.publication}{detail}", file=sys.stderr)
+    return saved.publication != models_registry.RegistryPublication.UNCONFIRMED
+
+
+def _store_producer(path: Path, name: str, row: staff.StaffRow | None, model: str,
+                    target: models_registry.LaunchSettings, *, add: bool = False) -> bool:
+    try:
+        with staff.slot_operation("producer-first-" + name, name, join=False):
+            registry = models_registry.parse_registry(models_registry.registry_text(path))
+            if reason := _pending_producer(name, row, registry.get(producer_creation.SECTION, {})):
+                raise staff.StaffRefused(f"{name}: {reason}")
+            value = registry.get("producers", {}).get(name)
+            if value is not None:
+                _check_producer_harness(name, value, target)
+            if add == (value is None):
+                _ = models_registry.store_producer(name, target.kind, model, target.effort)
+    except staff.StaffSlotBusy as error:
+        retry = producer_creation.recovery_command("transfer", name)
+        raise staff.StaffRefused(f"{name}: a producer operation holds the slot. "
+                                 + f"For a transfer, rerun {retry} with the same options in the receiving pane.") from error
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"{name}: {error}", file=sys.stderr)
+        return False
+    return True
+
+
+def _run_producers(path: Path, before: str, record: staff.StaffSnapshot, rows: list[staff.StaffRow],
+                   model: str, target: models_registry.LaunchSettings, checks: ScreenChecks,
+                   description: str) -> int:
+    registry = models_registry.parse_registry(before)
+    profiles = registry.get("producers", {})
+    markers = registry.get(producer_creation.SECTION, {})
+    members = {row.name: row for row in record.all_rows if row.kind == "producer"}
+    names = sorted(profiles.keys() | markers.keys() | {row.name for row in rows})
+    skipped: set[str] = set()
+    for name in names:
+        if reason := _pending_producer(name, members.get(name), markers):
+            skipped.add(name)
+            print(f"{name}: {reason}")
+        elif name in profiles:
+            _check_producer_harness(name, profiles[name], target)
+
+    registry_ok = True
+    for name in names:
+        if name in skipped:
+            continue
+        try:
+            registry_ok = _store_producer(path, name, members.get(name), model, target) and registry_ok
+        except staff.StaffRefused as error:
+            skipped.add(name)
+            print(error)
+
+    rows = [row for row in rows if row.name not in skipped]
+    results = _update_sessions(rows, target, checks)
+    for row in rows:
+        if row.name in profiles or results[row.id].state != SessionState.CONFIRMED:
+            continue
+        try:
+            registry_ok = _store_producer(path, row.name, row, model, target, add=True) and registry_ok
+        except staff.StaffRefused as error:
+            skipped.add(row.name)
+            print(error)
+
+    before = models_registry.registry_text(path)
+    change = _change("producer_defaults", "model", f"{target.kind}:{model}:{target.effort}")
+    default_ok = _save(path, before, registry_rows.replay(before, [change], False), description)
+    return _report_results(rows, results, registry_ok and default_ok and not skipped)
 
 
 def run(role_name: str, model: str, effort: str) -> int:
@@ -558,36 +623,18 @@ def run(role_name: str, model: str, effort: str) -> int:
     configuration = models_registry.edit_base({**os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""})
     path, before = configuration.path, configuration.text
     target = models_registry.requested_model(model, effort, configuration)
-    rows = role_rows(staff.initial_snapshot(), role)
+    record = staff.initial_snapshot()
+    rows = role_rows(record, role)
     description = f"set {role_name} to {model} {effort}"
-    registry_ok = True
-    known_profiles = set(models_registry.parse_registry(before).get("producers", {}))
-    after = before
+    checks = _checks(settings)
     if role.kind == "producer":
-        def edit(current: str) -> str:
-            registry = models_registry.parse_registry(current)
-            known_profiles.update(registry.get("producers", {}))
-            return registry_rows.replay(current, producer_changes(registry, model, target), False)
+        return _run_producers(path, before, record, rows, model, target, checks, description)
+    after = registry_rows.replay(before, default_changes(role, model, target), False)
+    registry_ok = _save(path, before, after, description)
+    return _report_results(rows, _update_sessions(rows, target, checks), registry_ok)
 
-        saved = _save(path, before, edit, description, "role default")
-        if saved is None:
-            return 1
-        after = saved.text
-        registry_ok = saved.publication != models_registry.RegistryPublication.UNCONFIRMED
-    else:
-        after = registry_rows.replay(before, default_changes(role, model, target), False)
-        if registry_rows.values(before) != registry_rows.values(after):
-            saved = _save(path, before, after, description, "role default")
-            registry_ok = saved is not None and saved.publication != models_registry.RegistryPublication.UNCONFIRMED
-    results = _update_sessions(rows, target, _checks(settings))
-    if role.kind == "producer":
-        known_profiles.update(models_registry.parse_registry(after).get("producers", {}))
-        missing = [_change("producers", row.name, f"{target.kind}:{model}:{target.effort}") for row in rows
-                   if row.name not in known_profiles and results[row.id].state == SessionState.CONFIRMED]
-        if missing:
-            saved = _save(path, after, registry_rows.replay(after, missing, False),
-                          description, "producer profiles", preserve_producer_rows=True)
-            registry_ok = registry_ok and saved is not None and saved.publication != models_registry.RegistryPublication.UNCONFIRMED
+
+def _report_results(rows: list[staff.StaffRow], results: dict[staff.StaffId, SessionResult], registry_ok: bool) -> int:
     failed = False
     for row in rows:
         result = results[row.id]

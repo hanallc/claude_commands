@@ -376,11 +376,12 @@ Invalid argument counts print usage and return 1.
 `commands/default_models.md` relays the script output and renders resolved rows as a table.
 
 `agents set-model ROLE MODEL [EFFORT]` saves a role default and checks the role's live sessions on both hosts.
-For producers, the same save updates `producer_defaults.model` and every row in `[producers]`.
-A registry lock covers profile selection and the save.
+The producer command saves each eligible profile through `models_registry.store_producer`.
+It saves `producer_defaults.model` after the profile saves.
 The update refuses a harness change. Use `agents transfer` to change a producer's harness.
-If a creation is pending, run the reported `agents add-producer` command on the machine that has the creation record.
-Registry publication preserves producer profile deletions from the incoming revision.
+The command skips producers with pending creation, admission or retirement records.
+It skips producers whose local lifecycle slot is busy, including active transfers.
+The output gives the recovery command for each skipped producer.
 A producer restart reads the producer's row.
 The command adds a missing producer row after it confirms the change in that producer's live pane.
 The command never clears composer text.

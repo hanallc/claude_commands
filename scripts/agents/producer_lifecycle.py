@@ -314,6 +314,10 @@ def _clear_retirement_state(identity: staff.StaffId) -> None:
         _path(operation, identity).unlink(missing_ok=True)
 
 
+def pending_retirement(identity: staff.StaffId) -> bool:
+    return _path("handoff", identity).exists() or _path("retire", identity).exists()
+
+
 def _retirement_completion_path(row: staff.StaffRow) -> Path:
     references = "@".join(sha256(value.encode()).hexdigest() for value in (row.name, row.current_session, row.id))
     return pane_record.record_directory() / f".producer-retired-{references}"

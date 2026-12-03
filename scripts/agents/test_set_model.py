@@ -202,6 +202,7 @@ class SetModelTests(unittest.TestCase):
             + "# whole: 1..10\nscreen_reads=1\n"
             + "# range: 0.1..120\npane_timeout_seconds=30\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            "STAFF_FILE": str(self.root / "staff.json"),
             "MODELS_CONFIG_PUBLISH": "0", "MODELS_CONFIG_TIER_ONLY": "0",
             "CODEX_MODELS_CACHE_FILE": str(self.root / "models-cache.json"),
             "CODEX_CONFIG_FILE": str(self.root / "codex.toml"),
@@ -212,6 +213,7 @@ class SetModelTests(unittest.TestCase):
         })))
         FakeHerdr.fixtures = {}
         FakeHerdr.calls = []
+        _ = self.enterContext(patch.object(pane_record, "RECORD_DIR", self.root / "pane-records"))
         _ = self.enterContext(patch.object(herdr, "Herdr", FakeHerdr))
         _ = self.enterContext(patch.object(FakeHerdr, "native_pane_process", side_effect=self.native_pane_process))
         _ = self.enterContext(patch.object(codex_daemon, "read_daemons", return_value=[]))
@@ -297,8 +299,7 @@ class SetModelTests(unittest.TestCase):
     def assert_panes(self, result: tuple[int, str, str], expected_code: int, expected_output: str) -> None:
         code, out, err = result
         self.assertEqual((code, out), (expected_code, expected_output))
-        for label in ("role default", "producer profiles"):
-            err = err.removeprefix(f"{label}: saved locally\n{label}: publication disabled\n")
+        err = err.removeprefix("role default: saved locally\nrole default: publication disabled\n")
         self.assertEqual(err, "")
 
     def test_each_harness_verifies_the_selected_model(self) -> None:
@@ -312,9 +313,11 @@ class SetModelTests(unittest.TestCase):
                 FakeHerdr.calls.clear()
                 pane = self.row("brain", FakePane(family, "Fixture history", status=initial))
                 with patch.object(models_registry, "write_text_atomic", wraps=atomic_file.write_text_atomic) as writer:
-                    for _ in range(2):
-                        self.assert_panes(self.invoke("producers", model, "high", panes=(pane,)), 0, "100 percent\n")
-                    writer.assert_called_once()
+                    self.assert_panes(self.invoke("producers", model, "high", panes=(pane,)), 0, "100 percent\n")
+                    self.assertEqual(writer.call_count, 3)
+                    writer.reset_mock()
+                    self.assert_panes(self.invoke("producers", model, "high", panes=(pane,)), 0, "100 percent\n")
+                    writer.assert_not_called()
                 self.assertEqual(models_registry.producer_defaults().value(), f"{family}:{model}:high")
                 submitted = commands if family == "claude" else commands * 2
                 self.assertEqual(FakeHerdr.calls, [("brain", "native-brain", command) for command in submitted])
@@ -489,31 +492,44 @@ class SetModelTests(unittest.TestCase):
                 self.assertEqual(self.registry.read_text(), registry)
                 self.assertEqual(FakeHerdr.calls, [])
 
-    def test_pending_producer_creation_refuses_the_whole_update(self) -> None:
+    def test_pending_producer_creation_skips_only_that_producer(self) -> None:
         registry = REGISTRY + "\n[producer_creations]\nbrain=mac:" + "a" * 32 + "\n"
         _ = self.registry.write_text(registry)
-        pane = self.row("morty", FakePane("claude", "Fixture history"))
+        panes = tuple(self.row(name, FakePane("claude", "Fixture history")) for name in ("brain", "morty"))
         with patch.object(producer_creation, "retry", return_value="agents add-producer brain") as retry:
-            self.assertEqual(self.invoke("producers", "opus", panes=(pane,)), (
-                2, "", "set-model: brain: producer creation is pending. Run agents add-producer brain on mac.\n"))
+            self.assert_panes(self.invoke("producers", "opus", panes=panes),
+                              1, "brain: producer creation is pending. Run agents add-producer brain on mac.\n")
         retry.assert_called_once_with("brain")
-        self.assertEqual(self.registry.read_text(), registry)
+        self.assertEqual(models_registry.parse_registry(self.registry.read_text())["producers"], {
+            "brain": "claude:fable:high", "morty": "claude:opus:high",
+        })
+        self.assertEqual(models_registry.producer_defaults().value(), "claude:opus:high")
+        self.assertEqual({call[0] for call in FakeHerdr.calls}, {"morty"})
+
+    def test_pending_retirement_skips_the_producer_and_reports_the_retry(self) -> None:
+        row, pane = self.row("brain", FakePane("claude", "Fixture history"))
+        receipts = pane_record.record_directory()
+        receipts.mkdir()
+        _ = (receipts / f".producer-retire-{row.id}").write_text('{"profile":"claude:fable:high"}\n')
+        with patch.object(producer_creation, "recovery_command", return_value="agents retire brain") as retry:
+            self.assert_panes(self.invoke("producers", "opus", panes=((row, pane),)),
+                              1, "brain: producer retirement is pending. Run agents retire brain.\n")
+        retry.assert_called_once_with("retire", "brain")
+        self.assertEqual(models_registry.parse_registry(self.registry.read_text())["producers"]["brain"],
+                         "claude:fable:high")
         self.assertEqual(FakeHerdr.calls, [])
 
-    def test_retirement_before_the_save_keeps_the_profile_deleted(self) -> None:
-        save = models_registry.save_registry
-
-        def retire_before_save(path: Path, before: str, after: str | Callable[[str], str], description: str, *,
-                               preserve_producer_rows: bool) -> models_registry.SavedRegistry:
-            if not preserve_producer_rows:
-                retired = before.replace("brain=claude:fable:high\n", "")
-                self.assertTrue(save(path, before, retired, "retire producer brain").changed)
-            return save(path, before, after, description, preserve_producer_rows=preserve_producer_rows)
-
+    def test_producer_transfer_slot_skips_the_producer_and_reports_the_retry(self) -> None:
         pane = self.row("brain", FakePane("claude", "Fixture history"))
-        with patch.object(models_registry, "save_registry", side_effect=retire_before_save):
-            self.assert_panes(self.invoke("producers", "opus", panes=(pane,)), 0, "100 percent\n")
-        self.assertEqual(models_registry.parse_registry(self.registry.read_text())["producers"], {"morty": "claude:opus:high"})
+        with (staff.slot_operation("producer-first-brain", "brain"),
+              patch.object(producer_creation, "recovery_command", return_value="agents transfer brain") as retry):
+            self.assert_panes(self.invoke("producers", "opus", panes=(pane,)), 1,
+                              "brain: a producer operation holds the slot. For a transfer, rerun agents transfer brain "
+                              + "with the same options in the receiving pane.\n")
+        retry.assert_called_once_with("transfer", "brain")
+        self.assertEqual(models_registry.parse_registry(self.registry.read_text())["producers"]["brain"],
+                         "claude:fable:high")
+        self.assertEqual(FakeHerdr.calls, [])
 
     def test_f014_default_save_failure_suppresses_success_with_no_running_sessions(self) -> None:
         with patch.object(models_registry, "save_registry", side_effect=OSError("fixture save failure")):
@@ -663,18 +679,17 @@ class SetModelTests(unittest.TestCase):
                       for name, refuses in (("new", False), ("morty", True)))
         save = models_registry.save_registry
 
-        def fail_publication(path: Path, before: str, after: str | Callable[[str], str], description: str, *,
-                             preserve_producer_rows: bool) -> models_registry.SavedRegistry:
-            saved = save(path, before, after, description, preserve_producer_rows=preserve_producer_rows)
+        def fail_publication(path: Path, before: str, after: str, description: str, **options: bool
+                             ) -> models_registry.SavedRegistry:
+            saved = save(path, before, after, description, **options)
             return saved._replace(publication=models_registry.RegistryPublication.UNCONFIRMED, detail="fixture SSH failure")
 
         with patch.object(models_registry, "save_registry", side_effect=fail_publication):
             code, out, err = self.invoke("producers", "sol", panes=panes)
         self.assertEqual((code, out), (1, "morty: unconfirmed\n"))
-        self.assertEqual(err.splitlines(), [
-            "role default: saved locally", "role default: publication unconfirmed: fixture SSH failure",
-            "producer profiles: saved locally", "producer profiles: publication unconfirmed: fixture SSH failure",
-        ])
+        for name in ("brain", "morty", "new"):
+            self.assertIn(f"{name}: the rows are live; main does not have them yet: fixture SSH failure", err)
+        self.assertIn("role default: publication unconfirmed: fixture SSH failure", err)
         self.assertEqual(models_registry.producer_defaults().value(), "codex:sol:high")
         self.assertEqual(models_registry.parse_registry(self.registry.read_text())["producers"]["new"], "codex:sol:high")
 
