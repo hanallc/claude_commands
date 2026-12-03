@@ -4298,11 +4298,20 @@ The console news record supplies the sparkle marks for the page and its new rows
 The navigation hides its mark while Delivered is open.
 Delivered records the displayed keys after the focused page shows the rows.
 The navigation reads the current version record for the Delivered mark.
-The item number opens Studio at the item in the console shell.
-Clear and Clear all use the Settings Undo time and the version record's clear endpoint.
+Click the Studio chevron, item number or row to open or hide the List item.
+The chevron points down when the item is open and right when it is closed.
+Works, Close item, Not fixed, Mark read and Park hide the open item during Undo.
+The chevron shows the held item as collapsed and blocks clicks on its row.
+Undo restores the same open item and its draft.
+After the save, the row can open the item again.
+Delivered keeps a closed Not fixed frame until delivery ends and shows a notice if delivery fails.
+The console frame keeps List and linked Review drafts if Clear lets Delivered reload.
+An open related item reads its own row and answers on refresh.
+Clear and Clear all use the shared card hold and the version record's clear endpoint.
+They hide the selected rows during Undo. Undo restores the rows and the open item.
 The server checks the clear form before it accepts a hold.
 After a restart, the server releases that hold if the revision still matches.
-Delivered updates the rows and counts in place on refresh and when the server confirms a clear.
+When the server confirms a Clear, Delivered removes the rows and updates the counts before refresh.
 The server releases an accepted hold when its timer expires, even after a reload.
 The page removes the scroll space from frames that close or when no toast is visible.
 The toast uses the console colors.

@@ -1742,6 +1742,8 @@ SYNC_PUBLISHED_MAIN = SyncPublishedMain()
 def pull_mac_checkout(mac: PurePosixPath, source: Path,
                       published: promotion.PublishedMain | SyncPublishedMain = SYNC_PUBLISHED_MAIN) -> (
         main_publish.MacPulled | main_publish.MacPullPending):
+    from scripts.mac_test import mac_transport
+
     settings_read = conf.read("merge_checkpoint")
     try:
         tries = settings_read.whole("mac_pull_tries")
@@ -1757,9 +1759,10 @@ def pull_mac_checkout(mac: PurePosixPath, source: Path,
         remote = main_publish.production_pull_command(pull)
     attempt = 0
     while True:
-        result = subprocess.run(["ssh", "mac", remote], capture_output=True, text=True, check=False)
-        match = re.search(r"(?:^|\n)rc=(\d+)", result.stdout)
-        if result.returncode == 0 and match is not None and int(match.group(1)) == 0:
+        result = mac_transport.run_mac_command(["ssh", "mac"], remote,
+            lambda argv: subprocess.run(argv, capture_output=True, check=False),
+            marker=mac_transport.MacStatusMarker.RC, final_marker=True)
+        if isinstance(result, mac_transport.MacCommandExited) and result.status == 0:
             if isinstance(pull, main_publish.ProductionMacPull):
                 main_publish.clear_mac_pull(pull)
             else:
@@ -1767,9 +1770,11 @@ def pull_mac_checkout(mac: PurePosixPath, source: Path,
             return main_publish.MacPulled()
         attempt += 1
         if attempt == tries:
-            if result.returncode == 255 and match is None:
+            if (isinstance(result, mac_transport.MacCommandUnconfirmed) and result.ssh_status == 255
+                    and result.receipt is not mac_transport.MacReceiptEvidence.TRANSPORT_FAILED_AFTER_SUCCESS):
                 try:
-                    main_publish.queue_pull_only(f"mac {mac}", main_publish.first_line(result), pulls=(pull,))
+                    transport = subprocess.CompletedProcess(["ssh"], result.ssh_status, result.stdout, result.stderr)
+                    main_publish.queue_pull_only(f"mac {mac}", main_publish.first_line(transport), pulls=(pull,))
                 except main_publish.Refusal as error:
                     raise checkpoint_gate.Stop("promote", "held", str(error), "repair the Mac queue and retry") from error
                 _ = mac_wake.start()

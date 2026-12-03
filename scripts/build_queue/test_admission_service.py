@@ -3459,7 +3459,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 return running
 
         def capture(arguments: Sequence[str]) -> offload.CommandOutput:
-            if arguments[-1].endswith("--floor-only --host mac"):
+            if any(line.endswith("--floor-only --host mac") for line in arguments[-1].split("\n")):
                 started.set()
                 thread = threading.current_thread()
                 if thread is caller or thread.name.startswith("placement-evidence-"):
@@ -3467,7 +3467,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 elif not release.wait(guard):
                     raise AssertionError("the test did not release the sweep")
                 disk_ready.set()
-                return offload.CommandOutput(0, "", "")
+                return offload.CommandOutput(0, "rc=0\n", "")
             free = 60 if disk_ready.is_set() else 59
             return offload.CommandOutput(0, f"free_gib={free}\nhost=fixture-mac\nrc=0\n", "")
 

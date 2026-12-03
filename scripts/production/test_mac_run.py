@@ -167,7 +167,12 @@ if [[ $remote == *' smoke-status '* ]]; then
 fi
 
 if [[ $remote == *' smoke-recover '* ]]; then
-    print -r -- "${remote##* }" > "$state/recovered-episode"
+    for line in "${(@f)remote}"; do
+        [[ $line != *' smoke-recover '* ]] || print -r -- "${line##* }" > "$state/recovered-episode"
+    done
+    if [[ $remote == *'rc=%s'* ]]; then
+        printf 'rc=%s\n' "${MAC_RUN_RECOVERY_STATUS:-0}"
+    fi
     exit 0
 fi
 if (( placed_run )); then
@@ -853,6 +858,21 @@ class MacRunTests(unittest.TestCase):
         self.assertEqual((self.stub_state / "recovered-episode").read_text().strip(), episode)
         self.assertFalse(saved.exists())
         self.assert_claim_released()
+
+    def test_failed_smoke_recovery_keeps_the_run_record_when_ssh_exits_zero(self) -> None:
+        failed = self.mac_run(extra={"MAC_RUN_RETAINED_FOLDER": "1"})
+        self.assertEqual(failed.returncode, 4, failed.stdout + failed.stderr)
+        saved, = (self.home / mac_queue_run.RUNS).glob("*/run.json")
+        before = saved.read_bytes()
+
+        refused = self.mac_run(extra={"MAC_RUN_RECOVERY_STATUS": "4"})
+
+        self.assertEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("cleanup of an ended run failed (4)", refused.stderr)
+        self.assertEqual((self.stub_state / "recovered-episode").read_text().strip(), saved.parent.name)
+        self.assertEqual(saved.read_bytes(), before)
+        self.assert_claim_released()
+
     def test_stalled_mac_connections_fail_the_run(self) -> None:
         _ = write_config_fixture(self.config_path, "connect_timeout_s=7\nprobe_timeout_s=0.25\n")
         _ = write_config_fixture(self.config_path.parent / "mac_gate.conf", "terminate_grace_seconds=0.25\n")

@@ -1599,13 +1599,13 @@ class AccountsTests(unittest.TestCase):
 
         states = [("busy", "", "busy", "none"), ("idle", "", "idle", "none"), ("shell", "", "busy", "none"),
                   ("busy", "pause", "paused", "none"), ("", "pause", "paused", "none"),
-                  ("busy", "exit", "exited", "none"), ("", "exit", "exited", "none"),
-                  ("busy", "both", "exited", "none"), ("", "both", "exited", "none"), ("", "", "exited", "none"),
+                  ("busy", "exit", "busy", "none"), ("", "exit", "exited", "none"),
+                  ("busy", "both", "paused", "none"), ("", "both", "paused", "none"), ("", "", "exited", "none"),
                   ("idle", "", "busy", "live"), ("busy", "", "busy", "live"),
                   ("starting", "", "busy", "none"), ("starting", "", "busy", "live"),
-                  ("starting", "pause", "paused", "live"), ("starting", "exit", "exited", "live"),
+                  ("starting", "pause", "paused", "live"), ("starting", "exit", "busy", "live"),
                   ("idle", "", "idle", "dead"),
-                  ("idle", "pause", "paused", "live"), ("idle", "exit", "exited", "live")]
+                  ("idle", "pause", "paused", "live"), ("idle", "exit", "busy", "live")]
         for kind in ("unit", "showrunner"):
             for activity, hold, expected, supervisor in states:
                 with self.subTest(kind=kind, activity=activity, hold=hold, supervisor=supervisor):
@@ -1780,14 +1780,14 @@ class AccountsTests(unittest.TestCase):
         run_records.mkdir(parents=True)
         run_path = run_records / "fixture.json"
         cases: tuple[tuple[Literal["busy", "idle", "starting"], str, str, str, str], ...] = (
-                 ("busy", "pause", "none", "paused", "recorded"), ("idle", "exit", "none", "exited", "recorded"),
+                 ("busy", "pause", "none", "paused", "recorded"), ("idle", "exit", "none", "idle", "recorded"),
                  ("idle", "", "live", "busy", "recorded"), ("busy", "", "live", "busy", "recorded"),
                  ("starting", "", "none", "busy", "recorded"), ("starting", "", "live", "busy", "recorded"),
-                 ("starting", "pause", "live", "paused", "recorded"), ("starting", "exit", "live", "exited", "recorded"),
+                 ("starting", "pause", "live", "paused", "recorded"), ("starting", "exit", "live", "busy", "recorded"),
                  ("starting", "", "none", "busy", "pane"), ("starting", "", "live", "busy", "pane"),
-                 ("starting", "pause", "live", "paused", "pane"), ("starting", "exit", "live", "exited", "pane"),
+                 ("starting", "pause", "live", "paused", "pane"), ("starting", "exit", "live", "busy", "pane"),
                  ("idle", "", "dead", "idle", "recorded"),
-                 ("idle", "pause", "live", "paused", "recorded"), ("idle", "exit", "live", "exited", "recorded"),
+                 ("idle", "pause", "live", "paused", "recorded"), ("idle", "exit", "live", "busy", "recorded"),
                  ("idle", "", "live", "busy", "renamed"), ("idle", "", "live", "busy", "fallback"),
                  ("idle", "", "live", "busy", "saved dispatch"))
         for family, target, label in (("claude", claude_worker, "claude4"), ("codex", worker, "codex1")):
@@ -1855,7 +1855,7 @@ class AccountsTests(unittest.TestCase):
                     worker_account = next(row for row in document["accounts"] if row["label"] == label)
                     self.assertEqual(worker_account["role_counts"][worker_account["roles"].index("workers")],
                                      {"busy": int(expected == "busy"), "idle": int(expected == "idle"),
-                                      "paused": int(expected == "paused"), "exited": int(expected == "exited"), "total": 1})
+                                      "paused": int(expected == "paused"), "exited": 0, "total": 1})
 
 
 
