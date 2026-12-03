@@ -139,7 +139,9 @@ A choice changes the shell and every open console page at once, without a reload
 High contrast uses a black background, white text, a light blue accent, underlined links and strong control borders.
 Below **Undo time**, the macOS-style switch **Show closed items in The Studio** is off by default (item 1009).
 The server saves it in `.review-link-studio-closed.json` in the store folder. The switch moves at once; a refused save moves it back.
-When off, the Studio hides closed items, has no Closed chip, and counts no closed item. A link to a closed item in an open item still opens it.
+When the switch is off, the Studio hides the Closed chip and its rows.
+A closed question with an unread reply stays under Answered and counts there.
+A link to a closed item in an open item still opens it.
 An open Studio takes a new switch state on its next refresh.
 The **GitHub unlock** card follows this switch. Its Days slider and Go button set `github_unlock_days`.
 The card lists each machine as unlocked until a time with the days left, locked, or unknown.
@@ -2159,7 +2161,8 @@ If a save fails, the List reads the item's current tags.
 If the add fails, the open item editor restores the query and its suggestions if the user has made no newer edit.
 The editor shows a save error only for the latest edit.
 
-Each item shows under one Show chip.
+An item with an open Go or approval ask and an open agent question shows under Needs me and Question.
+All counts that item once.
 New, Working, Delivered and Closed follow the saved state. Blocked and Paused follow the marks.
 A Paused mark on a Working item keeps it out of the Working count, including when a producer owes a follow-up.
 Answered includes items with New answer and Answered Question items.
@@ -2168,17 +2171,20 @@ The scheduler sets Working at the start time.
 A question item has the type Question or comes from a saved question exchange (item 1037).
 The question and reply chips use the saved exchanges, asks, and answers (List 2235).
 
-1. Question holds items with an open question from an agent to nate or an open Go or approval ask.
+1. Question holds items with an open question from an agent to nate.
 2. Answering holds items that wait for the producer's answer.
-3. Answered holds unread replies on open items and question items in the Answered or Delivered state.
+3. Answered holds unread replies on open items, unread replies on closed questions, and questions in the Answered or Delivered state.
 
-An open Go or approval ask takes priority over a question that waits for the producer's reply.
+An open Go or approval ask puts the item under Needs me until an unread reply puts it under Answered.
+The row shows New answer while the ask is open and the reply is unread.
 On the Review page, a row that waits for a reply shows Answering. The State sort and search use that label.
-A closed item stays under Closed when a reply arrives. Open the item there to read the reply.
+A closed question returns to Closed after Mark read.
+The closed detail shows each unread reply from a linked Change.
+Mark read clears its unread List and linked Change replies.
 A parked question item shows under Parked, unless it has an unread answer.
 The row shows one pill for the question item or open ask. State sort and search use that pill.
 The Needs me mark does not select a question chip. The open question or ask replaces the Needs me box.
-Needs me holds the remaining marked work items and unread change answers.
+Needs me also holds the remaining marked work items and unread change answers.
 An ordinary item with New answer appears under Answered.
 Mark read clears New answer and applies the chip for the saved state and remaining marks.
 Parked holds items with an active park, no unread answer, and no open Go request.
@@ -2930,9 +2936,10 @@ Closed items show no check text in the page or CLI.
 
 An ask names one change that waits for nate's go or approval (List item 232).
 A producer opens it with `the_list.py ask` ([The List: `the_list.py`](showrunner-automation.md#the-list-the_listpy)).
-An open ask whose target has a staff row puts the item in Question, also during an active park.
+An open ask with a staff row puts the item in Needs me, also during an active park.
+An unread reply moves the item to Answered.
 An open ask whose target has no staff row shows no box and does not hold the item.
-`the_list.answerable_asks` supplies the asks for Question, the page boxes, Mark read and Go.
+`the_list.answerable_asks` supplies the asks for Needs me, the page boxes, Mark read and Go.
 Mark read on an item with an open ask that shows a box clears the unread state and keeps the state.
 It sends a message to the producer when the words box contains text.
 The open row shows one box for each open ask, above the item fields.

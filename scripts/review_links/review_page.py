@@ -1867,13 +1867,16 @@ def linked_change_state(item: ReviewItem) -> ReviewState:
     return item.state
 
 
-def linked_change_answer(item: ReviewItem) -> review_events.ReviewLog | None:
+def unread_linked_change_answers(item: ReviewItem) -> Iterator[review_events.ReviewLog]:
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
     log = review_items.dated_review_log(source.row.get('Review log', ''), user_zone())
-    unread = (answer for answer in linked_change_answers(source, log)
-              if question_path.has_unread_answer(change_page.linked_reply_time(answer), log))
-    return max(unread, key=lambda event: event.time, default=None)
+    yield from (answer for answer in linked_change_answers(source, log)
+                if question_path.has_unread_answer(change_page.linked_reply_time(answer), log))
+
+
+def linked_change_answer(item: ReviewItem) -> review_events.ReviewLog | None:
+    return max(unread_linked_change_answers(item), key=lambda event: event.time, default=None)
 
 
 def linked_change_answers(source: review_items.ChangeSource,

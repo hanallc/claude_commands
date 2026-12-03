@@ -4026,6 +4026,50 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertFalse(the_list.unread_answer_ids(read))
         assert saved is not None
         self.assertEqual(saved.get('change_answer_time'), 0)
+        self.assertEqual(saved['reply_chip'], 'closed')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_closed_question_type_shows_each_linked_change_answer_before_mark_read(self) -> None:
+        item = self.add('Check the layout', item_type=the_list.ItemType.QUESTION)
+        _, page, status = self.linked_change_records(item)
+        with (patch.object(change_review, '_commit'),
+              patch.object(review_actions, 'file_linked_change_reply'),
+              patch.object(settings_page, 'studio_shows_closed', return_value=False),
+              self.studio_review_server() as origin):
+            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the dialog stay open?')
+            self.answer_linked_change(page, status, 'C1', 'The dialog stays open.')
+            self.save_linked_change_request(item, status, 'C2', 'question', 'Do the labels fit?')
+            self.answer_linked_change(page, status, 'C2', 'The labels fit.')
+            closed = the_list.close(MORTY.id, item.id, 'The width works.', source='morty')
+            self.assertIs(closed.question_kind, the_list.NoQuestionItem.ORDINARY)
+            self.assertFalse(the_list.unread_answer_ids(closed))
+            self.assertFalse(closed.filed_exchanges)
+            polled = list_page.saved_action_state(MORTY.id, item.id, status=status, include_detail=True)['detail_html']
+            for words in ('The window stays open.', 'The dialog stays open.', 'The labels fit.'):
+                self.assertIn(f'<p>{words}</p>', polled)
+            self.open_studio_review_fixture(origin, '#show=answered')
+            self.studio_review_check(r"""
+ document.querySelector('[data-list]').dataset.undoSeconds='0';
+ const item=row(1),answered=document.querySelector('#filter-show-answered');
+ check(!item.hidden && item.dataset.state==='Closed' && answered.dataset.filterCount==='1',
+  'Answered counts the closed Question once.');
+ const detail=await openRow(item);
+ const replies=key=>[...detail.querySelectorAll(`[data-closed-change-replies="sdlc/${key}"] p`)]
+  .filter(p=>p.getClientRects().length).map(p=>p.textContent);
+ check(replies('C1').length===2 && replies('C1').includes('The window stays open.') &&
+  replies('C1').includes('The dialog stays open.') && replies('C2').join('')==='The labels fit.',
+  'The detail shows each unread Change reply before Mark read.');
+ const read=detail.querySelector('[value="read"]');
+ check(read && !read.disabled,'Mark read is available.');
+ read.click();
+ await until(()=>answered.dataset.filterCount==='0');
+ check(item.hidden || !item.isConnected,'The closed Question leaves Answered after Mark read.');
+""")
+            saved = list_page.saved_action_state(MORTY.id, item.id, status=status, include_detail=True)
+            self.assertEqual((saved['item_state'], saved['reply_chip'], saved['change_answer_time']), ('Closed', 'closed', 0))
+            self.assertNotIn('value="read"', saved['detail_html'])
 
     def test_mark_read_of_a_linked_change_answer_keeps_a_waiting_item(self) -> None:
         item = self.add('Read the change answer', marks=frozenset({the_list.ItemMark.NEEDS_ME}))
@@ -4768,7 +4812,7 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_reads_linked_replies_under_answered_or_closed(self) -> None:
+    def test_browser_reads_linked_replies_under_answered_with_show_closed_off(self) -> None:
         members = staff.snapshot()
         next_number = the_list.NextNumber.AVAILABLE
 
@@ -4798,7 +4842,8 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertEqual(len(the_list.unread_answer_ids(closed)), 1)
         _ = file(replace(reply, source_key="submission/question/reply-after-close"), closing)
 
-        with self.studio_review_server() as origin:
+        with (patch.object(settings_page, 'studio_shows_closed', return_value=False),
+              self.studio_review_server() as origin):
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  document.querySelector('[data-filter-row="show"] [data-filter-value="answered"]').click();
@@ -4816,20 +4861,22 @@ window.fetch=()=>new Promise(resolve=>{
             self.studio_review_check(r"""
  document.querySelector('[data-list]').dataset.undoSeconds='0';
  const chip=name=>document.querySelector('#filter-show-'+name);
- check(chip('answered').dataset.filterCount==='1' && chip('closed').dataset.filterCount==='1',
-  'Only the open item counts under Answered.');
- for(const [number,state,show] of [[1,'Working','answered'],[2,'Closed','closed']]){
-  chip(show).click();await paint();
+ check(chip('answered').dataset.filterCount==='2' && !chip('closed'),
+  'Answered counts both items with Show Closed off.');
+ chip('answered').click();await paint();
+ for(const [number,state] of [[1,'Working'],[2,'Closed']]){
   const item=row(number);
-  check(!item.hidden && row(3-number).hidden && item.dataset.state===state,'Only the '+state+' item shows.');
+  check(!item.hidden && item.dataset.state===state,'Answered shows the '+state+' item.');
   check(item.dataset.unreadAnswer==='true','The '+state+' item has an unread reply.');
   item.querySelector('.list-toggle').click();
   const read=()=>recordDetails(item).querySelector('[value="read"]');
   await until(read);
   read().click();
   await until(()=>item.dataset.unreadAnswer==='false');
+  check(item.hidden || !item.isConnected,'Mark read removes the item from Answered.');
   check(item.dataset.state===state,'Mark read keeps the '+state+' state.');
  }
+ check(chip('answered').dataset.filterCount==='0','Answered counts no items after Mark read.');
 """)
         for destination in (waiting, closing):
             item = the_list.load(destination.keeper, f"L{destination.number}")
@@ -4866,11 +4913,14 @@ window.fetch=()=>new Promise(resolve=>{
                   patch.object(settings_page, "studio_shows_closed", return_value=show_closed)):
                 page = without_scripts(self.render_card_fixture(self.root / "reviews", include_counts=False).decode())
                 chips = page.split(' data-filter-row="show">', 1)[1].split('</div>', 1)[0]
-                self.assertRegex(chips, rf'data-filter-value="all"[^>]*data-filter-count="{int(show_closed)}"')
+                self.assertRegex(chips, r'data-filter-value="all"[^>]*data-filter-count="1"')
+                self.assertRegex(chips, r'data-filter-value="answered"[^>]*data-filter-count="1"')
                 self.assertEqual('data-filter-value="closed"' in chips, show_closed)
                 summary = re.search(r'<tbody data-list-item[^>]+data-number="1"[^>]*>', page)
                 assert summary is not None
-                self.assertEqual(" hidden" in summary[0], not show_closed)
+                self.assertNotIn(" hidden", summary[0])
+                self.assertIn('data-reply-chip="answered"', summary[0])
+                self.assertEqual(list_page.saved_action_state(row.keeper, identity)['reply_chip'], 'answered')
         _ = the_list.mark_read(row.keeper, identity, source=the_list.PAGE_SOURCE)
         self.assertFalse(list_page.waiting_updates(request))
 
@@ -8899,13 +8949,15 @@ window.fetch=async(_path,options={})=>{
  show('parked');
  const second=document.querySelector('[data-number="2"]');
  submit('unpark');
+ check(row.hidden && !second.hidden,'The first press removes the first row from Parked.');
  const finishFirst=finishPost;
  second.querySelector('.list-toggle').click();
  submit('unpark',recordDetails(second).querySelector('[data-feedback-form]'));
+ check(row.hidden && second.hidden,'The second press removes the second row from Parked.');
  const result={item_state:'Working',parked:'false',parked_until:'',unpark_outcome:'cleared'};
  const status=document.querySelector('[data-hidden-action-status]');
  finishFirst(result);await flush();
- check(row.hidden && !second.hidden && !status.hidden && status.textContent==='Item #1 unparked.',
+ check(row.hidden && second.hidden && !status.hidden && status.textContent==='Item #1 unparked.',
        'The first request shows its result while the second request runs.');
  finishPost(result);await flush();
  check(second.hidden && !status.hidden && status.textContent==='Item #1 unparked. Item #2 unparked.',
@@ -10249,11 +10301,11 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                 self.assertIs(list_page.list_chip(state, parked=True), chips.PARKED)
         self.assertIs(list_page.list_chip(the_list.ItemState.CLOSED, parked=False), chips.CLOSED)
         self.assertIs(list_page.list_chip(the_list.ItemState.CLOSED, parked=False, unread_answer=True,
-                                         question=True), chips.CLOSED)
+                                         question=True), chips.ANSWERED)
         for state in (the_list.ItemState.WORKING, the_list.ItemState.DELIVERED):
             with self.subTest(parked_state=state):
                 self.assertIs(list_page.list_chip(state, parked=True, unread_answer=True), chips.NEEDS_ME)
-                self.assertIs(list_page.list_chip(state, parked=True, open_ask=True), chips.QUESTION)
+                self.assertIs(list_page.list_chip(state, parked=True, open_ask=True), chips.NEEDS_ME)
         self.assertIs(list_page.list_chip(the_list.ItemState.WORKING, parked=True,
                                          question=True), chips.PARKED)
         self.assertIs(list_page.list_chip(the_list.ItemState.WORKING, parked=False,
@@ -10303,7 +10355,8 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                                        question=True, marks=marks)
 
         self.assertIs(chip(states.WORKING, marks=frozenset({the_list.ItemMark.NEEDS_ME})), chips.ANSWERING)
-        self.assertIs(chip(states.WORKING, open_ask=True), chips.QUESTION)
+        self.assertIs(chip(states.WORKING, open_ask=True), chips.NEEDS_ME)
+        self.assertIs(chip(states.WORKING, open_ask=True, unread_answer=True), chips.ANSWERED)
         for state, marks in ((states.NEW, the_list.NO_ITEM_MARKS), (states.WORKING, the_list.NO_ITEM_MARKS),
                              (states.SCHEDULED, the_list.NO_ITEM_MARKS),
                              (states.WORKING, frozenset({the_list.ItemMark.BLOCKED})),
@@ -10316,9 +10369,9 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             with self.subTest(answered_state=state):
                 self.assertIs(chip(state), chips.ANSWERED)
         self.assertIs(chip(states.CLOSED), chips.CLOSED)
-        self.assertIs(chip(states.CLOSED, unread_answer=True), chips.CLOSED)
+        self.assertIs(chip(states.CLOSED, unread_answer=True), chips.ANSWERED)
 
-    def test_an_open_ask_puts_a_question_item_that_awaits_a_reply_under_question(self) -> None:
+    def test_an_open_ask_puts_a_question_item_that_awaits_a_reply_under_needs_me(self) -> None:
         root = self.root / 'reviews'
         status = change_page.DeliveryStatus(root)
         item = self.add('Check the layout', item_type=the_list.ItemType.QUESTION)
@@ -10330,14 +10383,73 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertTrue(the_list.has_open_question(saved))
 
         markup = without_scripts(list_page.render(root, include_counts=False, status=status,
-                                                  query='show=question').decode())
-        self.assertRegex(markup, r'data-filter-value="question"[^>]*data-filter-count="1"')
+                                                  query='type=question&show=needs-me').decode())
+        self.assertRegex(markup, r'data-filter-value="question"[^>]*data-filter-count="0"')
+        self.assertRegex(markup, r'data-filter-value="needs-me"[^>]*data-filter-count="1"')
         self.assertRegex(markup, r'data-filter-value="answering"[^>]*data-filter-count="0"')
         row = re.search(rf'<tbody data-list-item[^>]+data-number="{item.number}"[^>]*>', markup)
         assert row is not None
         self.assertNotIn(' hidden', row[0])
-        self.assertIn('data-reply-chip="question"', row[0])
-        self.assertEqual(list_page.action_state(MORTY.id, saved, status=status)['reply_chip'], 'question')
+        self.assertIn('data-reply-chip="needs-me"', row[0])
+        self.assertEqual(list_page.action_state(MORTY.id, saved, status=status)['reply_chip'], 'needs-me')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_open_approval_keeps_the_new_answer_mark_until_mark_read(self) -> None:
+        item = self.add('Check the layout', item_type=the_list.ItemType.QUESTION)
+        with self.studio_review_server() as origin:
+            root = self.root / 'reviews'
+            status = change_page.DeliveryStatus(root)
+            _ = list_page.submit(root, urlencode(self.fields(item, 'question', words='Does the layout fit?')), status)
+            _ = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.APPROVAL, target=OWNER.id,
+                                 what='Use the layout.', why='The layout needs approval.', config=False,
+                                 requester=MORTY.id, source='morty')
+            with patch.object(staff, 'caller_identity', return_value=MORTY.current_session), redirect_stdout(io.StringIO()):
+                self.assertEqual(the_list.main(['answer', item.id, '--question', 'Q1', '--text', 'It fits.']), 0)
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ document.querySelector('[data-list]').dataset.undoSeconds='0';
+ const item=row(1),chip=name=>document.querySelector('#filter-show-'+name);
+ const answer=()=>item.querySelector('.list-row [data-new-answer]');
+ check(chip('answered').dataset.filterCount==='1' && chip('needs-me').dataset.filterCount==='0',
+  'Only Answered counts the item with an open approval and an unread reply.');
+ check(item.dataset.replyPill==='answered' && answer()?.textContent==='New answer',
+  'The New answer mark shows with the Answered pill.');
+ chip('answered').click();await paint();
+ const detail=await openRow(item);
+ detail.querySelector('[value="read"]').click();
+ await until(()=>item.hidden && chip('needs-me').dataset.filterCount==='1');
+ check(!answer() && item.dataset.replyPill==='needs-me','Mark read clears the mark and keeps the open approval.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_open_approval_and_agent_question_show_under_both_chips(self) -> None:
+        item = self.studio_team_question()
+        _ = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.APPROVAL, target=OWNER.id,
+                             what='Use the layout.', why='The layout needs approval.', config=False,
+                             requester=MORTY.id, source='morty')
+        root = self.root / 'reviews'
+        for selected in ('needs-me', 'question'):
+            with self.subTest(selected=selected):
+                markup = without_scripts(list_page.render(root, include_counts=False,
+                                                           query=f'show={selected}').decode())
+                for chip in ('all', 'needs-me', 'question'):
+                    self.assertRegex(markup, rf'data-filter-value="{chip}"[^>]*data-filter-count="1"')
+                row = re.search(rf'<tbody data-list-item[^>]+data-number="{item.number}"[^>]*>', markup)
+                assert row is not None
+                self.assertNotIn(' hidden', row[0])
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const chip=name=>document.querySelector('#filter-show-'+name);
+ for(const name of ['needs-me','question']){
+  chip(name).click();await paint();
+  check(!row(1).hidden,'The item shows in '+name+'.');
+  check(['all','needs-me','question'].every(name=>chip(name).dataset.filterCount==='1'),
+   'Each chip counts the item once.');
+  check(document.querySelector('[data-list-count]').textContent.endsWith(' · 1 need you'),
+   'The total counts the item once.');
+ }
+""")
 
     def test_the_show_row_shows_question_chips_where_a_question_can_be(self) -> None:
         # nate, List 1037: with another Type, the Show row still shows a question chip that holds an item.
@@ -10570,6 +10682,22 @@ document.body.append(result);
  input.value='Only this row';input.dispatchEvent(new Event('input'));
  await new Promise(resolve=>setTimeout(resolve,150));
  check(!row.hidden && count.textContent.startsWith('1 of 2'),'Search finds the waiting row in Needs me.');
+""", reduced_motion=True, add_item=False)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_unpark_updates_the_chip_at_once_and_restores_it_on_refusal(self) -> None:
+        item = self.add('Check the layout', item_type=the_list.ItemType.QUESTION)
+        _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=7), source='morty')
+        self.browser_action_sequence(r"""
+ show('parked');
+ const count=name=>document.querySelector('#filter-show-'+name).dataset.filterCount;
+ check(row.dataset.replyChip==='parked' && count('parked')==='1','The question starts in Parked.');
+ submit('unpark');
+ check(row.hidden && row.dataset.replyChip==='answering' && count('parked')==='0' && count('answering')==='1',
+  'Unpark moves the question to Answering at once.');
+ finishPost({reason:'Fixture refuses Unpark.'});await flush();
+ check(!row.hidden && row.dataset.replyChip==='parked' && count('parked')==='1' && count('answering')==='0',
+  'A refusal restores the Parked chip and its count.');
 """, reduced_motion=True, add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -10896,7 +11024,7 @@ document.body.append(result);
 """, add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_pending_park_and_remove_leave_question_with_undo_off(self) -> None:
+    def test_browser_pending_park_and_remove_leave_needs_me_with_undo_off(self) -> None:
         item = self.add("Merge the unit", number=1)
         _ = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OWNER.id, what="Merge to main.",
                              why="The merge needs nate's go.", config=False, requester=MORTY.id, source="morty")
@@ -10911,23 +11039,23 @@ document.body.append(result);
   input.value=text;input.dispatchEvent(new Event('input'));
   await changed;
  };
- show('question');
- check(!row.hidden && count('question')==='1','Question shows the open Go ask.');
+ show('needs-me');
+ check(!row.hidden && count('needs-me')==='1','Needs me shows the open Go ask.');
  form.elements.until.value='2026-12-03';
  submit(action);
- check(row.hidden && count('question')==='0' && count(filter)==='1','The counts update before the reply.');
+ check(row.hidden && count('needs-me')==='0' && count(filter)==='1','The counts update before the reply.');
  check(stateIs(label),'The pill and State sort update before the reply.');
  show('all');
- await search('question');
- check(row.hidden,'Search for Question excludes the '+label+' row.');
+ await search('needs me');
+ check(row.hidden,'Search for Needs me excludes the '+label+' row.');
  await search(label);
  check(!row.hidden,'Search finds the '+label+' row before the reply.');
  await search('');
  finishPost({reason:'Fixture refuses the action'});await flush();
- check(!row.hidden && count('question')==='1' && count(filter)==='0','A refusal restores the Question count.');
- check(stateIs('Question'),'A refusal restores the pill and State sort.');
- await search('question');
- check(!row.hidden,'Search finds the restored Question row.');
+ check(!row.hidden && count('needs-me')==='1' && count(filter)==='0','A refusal restores the Needs me count.');
+ check(stateIs('Needs me'),'A refusal restores the pill and State sort.');
+ await search('needs me');
+ check(!row.hidden,'Search finds the restored Needs me row.');
 """
         for preview in (("park", "parked", "Parked"), ("remove", "closed", "Closed")):
             with self.subTest(action=preview[0]):

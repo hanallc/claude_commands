@@ -2279,7 +2279,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_undo_unpark_restores_the_parked_row(self) -> None:
-        item = self.add("Keep the parking time", number=1)
+        item = self.add("Keep the parking time", number=1, item_type=the_list.ItemType.QUESTION)
         _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=2), source="nate")
         _ = write_config_fixture(self.root / "config/review_links.conf", "undo_seconds=30\n")
         markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
@@ -2292,10 +2292,11 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
   row.querySelector('.list-toggle').click();
   const button=recordDetails(row).querySelector('[value=unpark]');
   button.click();
-  if(!row.hidden) failures.push('Unpark hides the row at once.');
+  if(!row.hidden || row.dataset.replyChip!=='answering') failures.push('Unpark changes the chip at once.');
   await undo();
   await until(()=>!row.hidden && recordIsOpen(row) && !button.disabled,'Undo did not restore the parked row.');
-  if(!parking || row.dataset.parked!==parking || button.hidden) failures.push('Undo keeps the original parking time.');
+  if(!parking || row.dataset.parked!==parking || row.dataset.replyChip!=='parked' || button.hidden)
+   failures.push('Undo restores the Parked chip and its parking time.');
   if(posts.map(post=>post.get('action')).join()!=='unpark') failures.push('Unpark creates one hold.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -2733,7 +2734,7 @@ const change=async path=>{
                 server.shutdown()
                 thread.join()
 
-    def test_browser_go_closes_the_ask_and_the_item_leaves_question(self) -> None:
+    def test_browser_go_closes_the_ask_and_the_item_leaves_needs_me(self) -> None:
         added = self.add("Merge the needsme unit", marks=frozenset({the_list.ItemMark.NEEDS_ME}), number=1)
         item = the_list.mark_read(MORTY.id, added.id, source="nate")
         _ = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OWNER.id, what="Merge needsme to main.",
@@ -2755,15 +2756,15 @@ const settle=async (done,message)=>{
  try{
   await new Promise(resolve=>{
    frame.onload=resolve;
-   frame.src='LIST_PATH#'+new URLSearchParams({show:'question',item:'KEY'});
+   frame.src='LIST_PATH#'+new URLSearchParams({show:'needs-me',item:'KEY'});
   });
   const doc=frame.contentDocument,win=frame.contentWindow;
   const row=doc.querySelector('[data-number="1"]');
-  await settle(()=>!row.hidden && win.recordIsOpen(row),'The item shows open in Question.');
-  check(doc.getElementById('filter-show-question').dataset.filterCount==='1' &&
-   doc.getElementById('filter-show-needs-me').dataset.filterCount==='0','Question alone counts the open Go.');
-  check(Array.from(row.querySelectorAll('.list-state'),pill=>pill.textContent).join()==='Question',
-   'The open Go has one Question pill.');
+  await settle(()=>!row.hidden && win.recordIsOpen(row),'The item shows open in Needs me.');
+  check(doc.getElementById('filter-show-needs-me').dataset.filterCount==='1' &&
+   doc.getElementById('filter-show-question').dataset.filterCount==='0','Needs me alone counts the open Go.');
+  check(Array.from(row.querySelectorAll('.list-state'),pill=>pill.textContent).join()==='Needs me',
+   'The open Go has one Needs me pill.');
   await settle(()=>win.recordDetails(row)?.querySelector('.list-item-fields'),'The item detail loads.');
   const box=win.recordDetails(row).querySelector('[data-ask]');
   const button=box?.querySelector('[data-go-form] button');
@@ -2779,7 +2780,7 @@ const settle=async (done,message)=>{
   words.value='Check the merge result.';
   words.dispatchEvent(new win.Event('input',{bubbles:true}));
   button.click();
-  await settle(()=>!box.isConnected && row.hidden,'Go closes the box and the item leaves Question.');
+  await settle(()=>!box.isConnected && row.hidden,'Go closes the box and the item leaves Needs me.');
   // List 1059: the Go box becomes the line that says where the Go went.
   check(win.recordDetails(row).querySelector('.list-go-sent')?.textContent===
    'Go sent to sdlc. This log shows when sdlc starts and when it is done.',
@@ -2796,7 +2797,7 @@ const settle=async (done,message)=>{
   retry().click();
   await settle(()=>!retry(),'Retry finishes the saved Go delivery.');
   check(draft.value==='Keep the newer words.','Retry keeps the newer words.');
-  check(doc.getElementById('filter-show-question').dataset.filterCount==='0','The Question count is 0 after Go.');
+  check(doc.getElementById('filter-show-needs-me').dataset.filterCount==='0','The Needs me count is 0 after Go.');
   check(row.dataset.state==='Working' && row.querySelector('.list-state').textContent==='Working',
    'The Go on the last ask sets the waiting row to Working in place.');
  }catch(error){errors.push(String(error));}

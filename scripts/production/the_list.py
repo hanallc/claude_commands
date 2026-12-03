@@ -8091,8 +8091,10 @@ def reply_chip(*, open_question: bool = False, open_followup: bool = False, unre
                question_state: ItemState | NoQuestionItem = NoQuestionItem.ORDINARY) -> ReplyChip:
     """Find the Show chip for a question, an ask or an unread reply."""
     if question_state is ItemState.CLOSED:
-        return ListChip.CLOSED
-    if open_ask or question_to_nate and not parked:
+        return ListChip.ANSWERED if unread_answer else ListChip.CLOSED
+    if open_ask:
+        return ListChip.ANSWERED if unread_answer else ListChip.NEEDS_ME
+    if question_to_nate and not parked:
         return ListChip.QUESTION
     if unread_answer and (parked or not open_followup):
         return ListChip.ANSWERED
