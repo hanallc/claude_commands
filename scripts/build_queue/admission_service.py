@@ -2577,13 +2577,24 @@ def is_mac_linux_guest(destination: placement.PlacementDestination) -> bool:
     return destination.provider == "ssh" and destination.target == "mac-linux"
 
 
-def _mac_busy_refused_at(destination: placement.PlacementDestination,
-                         report: placement.TerminalAttemptReport | placement.NoTerminalReport) -> float | None:
+@dataclass(frozen=True)
+class MacBusyRefusal:
+    received_at: float
+
+
+@dataclass(frozen=True)
+class NoMacBusyRefusal:
+    pass
+
+
+def _mac_busy_refusal(destination: placement.PlacementDestination,
+                      report: placement.TerminalAttemptReport | placement.NoTerminalReport
+                      ) -> MacBusyRefusal | NoMacBusyRefusal:
     if (destination.provider == "mac" and isinstance(report, placement.TerminalAttemptReport)
             and isinstance(report.outcome, (placement.PrelaunchRefused, placement.AttemptDeclined))
             and report.outcome.reason == "busy"):
-        return report.received_at
-    return None
+        return MacBusyRefusal(report.received_at)
+    return NoMacBusyRefusal()
 
 
 def _placement_history_applies(saved: records.SavedPlacementAssignment, request: wire.PlacementRequest) -> bool:
@@ -7290,8 +7301,10 @@ done
             destination = saved.assignment.destination
             if destination.provider == "local":
                 continue
-            if (refused_at := _mac_busy_refused_at(destination, saved.terminal_report)) is not None:
+            refusal = _mac_busy_refusal(destination, saved.terminal_report)
+            if isinstance(refusal, MacBusyRefusal):
                 host = destination.host
+                refused_at = refusal.received_at
                 mac_busy_refusals[host] = max(mac_busy_refusals.get(host, refused_at), refused_at)
             submitted = self.placement_requests.get(saved.assignment.episode)
             if submitted is not None and (submitted.episode in self.current_assignments
@@ -8261,7 +8274,7 @@ done
 
     def _refresh_after_mac_busy_refusal(self, destination: placement.PlacementDestination,
                                         report: placement.TerminalAttemptReport) -> None:
-        if _mac_busy_refused_at(destination, report) is None:
+        if isinstance(_mac_busy_refusal(destination, report), NoMacBusyRefusal):
             return
         workers = {reader.worker for key, reader in self.host_readers.items()
                    if key.destination.provider == "mac" and key.destination.host == destination.host}
