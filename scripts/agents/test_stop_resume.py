@@ -5889,12 +5889,34 @@ class StopResumeTests(unittest.TestCase):
         self.assertIn("stopped 0.6 s", log)
         self.assertLess(self.clock.elapsed, conf.read("shutdown").number("stay_seconds"))
         push.assert_called_once()
-        key = sha256("\0".join([self.entry["session_id"], "claude3", "generation-1"]).encode()).hexdigest()
+        key = sha256("\0".join([self.entry["session_id"], "claude3"]).encode()).hexdigest()
         text, actual_key = cast(tuple[RenderedPush, str], push.call_args.args)
         self.assertEqual(actual_key, f"resume-ended:{key}")
         self.assertEqual(text.title, "alpha did not start on claude3")
         self.assertEqual(text.message, "Action: In the natedev session, run: /agents resume alpha --to claude3")
         self.start.assert_not_called()
+
+    def test_restart_failure_reuses_the_send_key_for_the_same_session_and_account(self) -> None:
+        from scripts.accounts import unit_watchdog
+
+        keys: list[str] = []
+
+        def send(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            keys.append(command[command.index("--key") + 1])
+            return subprocess.CompletedProcess(command, 0, "SENT: fixture\n", "")
+
+        identity = self.entry["session_id"]
+        notice = unit_watchdog.RestartFailureNotice(account="claude3", generation="first",
+                                                    session="alpha", reference="alpha")
+        with (patch.object(stop_resume, "_send_move_push", SEND_MOVE_PUSH),
+              patch.object(subprocess, "run", side_effect=send)):
+            for generation in ("first", "second", "third"):
+                self.assertTrue(stop_resume.send_restart_failure(identity, {**notice, "generation": generation}))
+            self.assertTrue(stop_resume.send_restart_failure("other-session", notice))
+            self.assertTrue(stop_resume.send_restart_failure(identity, {**notice, "account": "claude4"}))
+        self.assertEqual(len(keys), 5)
+        self.assertEqual(len(set(keys[:3])), 1)
+        self.assertEqual(len(set(keys)), 3)
 
     def test_early_exit_tells_showrunner_and_pushes_on_unsuccessful_unit_recovery(self) -> None:
         from scripts.production import showrunners, staff_sources

@@ -431,8 +431,9 @@ If the names and the phone footer exceed the push limit, the message gives a com
 The group and target identify the phone push for repeat suppression.
 `move_alert_repeat_minutes` sets the repeat window to 1,440 minutes by default.
 A standalone resume failure uses a keyed `shutdown.restart_failed` push.
+The session identity and account identify the push for repeat suppression.
 For a unit under watchdog recovery, the watchdog keeps the pending push with the outage.
-A failed detached start sends the push with its original key.
+A failed detached start uses the same key as a standalone failure for that session and account.
 A confirmed start clears the pending push.
 Each completed member records its outcome without waiting for other resumes.
 An early exit or failed resume uses the existing showrunner failure report.

@@ -2845,8 +2845,7 @@ def send_restart_failure(identity: str, notice: RestartFailureNotice) -> bool:
     if not switch.allowed(RESTART_FAILED_ALERT):
         return True
     account = notice["account"]
-    generation = notice["generation"]
-    key = sha256(f"{identity}\0{account}\0{generation}".encode()).hexdigest()
+    key = sha256(f"{identity}\0{account}".encode()).hexdigest()
     return _send_move_push(render("shutdown.restart_failed", account=account, session=notice["session"],
                                   identity=identity, reference=notice["reference"]), f"resume-ended:{key}")
 

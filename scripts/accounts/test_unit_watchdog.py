@@ -1185,7 +1185,7 @@ class UnitWatchdogTests(unittest.TestCase):
             self.assertTrue(any("fixture refused; retry from" in line for line in lines))
             push.assert_called_once()
             text, key = cast(tuple[RenderedPush, str], push.call_args.args)
-            digest = sha256("\0".join(("alpha", "claude3", "original")).encode()).hexdigest()
+            digest = sha256("\0".join(("alpha", "claude3")).encode()).hexdigest()
             self.assertEqual(key, f"resume-ended:{digest}")
             self.assertEqual(text.title, "alpha did not start on claude3")
             self.assertEqual(text.message, "Action: In the natedev session, run: /agents resume alpha --to claude3")
