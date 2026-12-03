@@ -723,6 +723,12 @@ class CommandScreen:
     footer: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class PaneRows:
+    visible_start: int
+    end: int
+
+
 class _OpeningComposer(Enum):
     EMPTY = "empty"
     DRAFT = "matching draft"
@@ -3348,21 +3354,58 @@ class Herdr:
         active = _composer_region(visible, codex=codex)
         return tuple(_prompt_screen(visible).splitlines()[active.end:]) if isinstance(active, ComposerRegion) else ()
 
-    def command_screen(self, pane: str, terminal: str, *, target: str) -> CommandScreen:
-        recent = self.read(pane, 60, joined=True, ansi=False)
-        footer = self.command_footer(pane, terminal, target=target, codex=False)
-        return CommandScreen(_command_history(recent, codex=False), footer)
+    def _pane_rows(self, pane: str) -> PaneRows:
+        info = json_object(self.result("pane", "get", pane).get("pane"), "herdr pane")
+        scroll = json_object(info.get("scroll"), "herdr pane scroll")
+        start, offset, rows = (scroll.get(key) for key in ("max_offset_from_bottom", "offset_from_bottom", "viewport_rows"))
+        if (type(start) is not int or type(offset) is not int or type(rows) is not int
+                or not 0 <= offset <= start or rows <= 0):
+            raise HerdrFailure(f"{pane}: pane row positions are unavailable")
+        return PaneRows(start - offset, start + rows)
 
-    def _check_empty_command_composer(self, pane: str, *, codex: bool) -> None:
-        region = _composer_region(self._visible_screen(pane), codex=codex)
+    def command_screen(self, pane: str, terminal: str, *, target: str, start_row: int) -> CommandScreen:
+        """Read the output from an absolute screen row and the footer at the bottom."""
+        end_row = self._pane_rows(pane).end - 1
+        history: tuple[str, ...] = ()
+        if end_row > start_row:
+            # End at the first column of the final row. The separate footer read includes that row.
+            selection = self.socket_request("pane.selection.read", pane_id=pane,
+                                            anchor={"row": start_row, "col": 0}, cursor={"row": end_row, "col": 0})
+            history = _command_history(json_text(selection.get("text"), "herdr pane selection"), codex=False)
+        recent = self.read(pane, 60, joined=True, ansi=True)
+        self.check_command_target(pane, terminal, target=target, codex=False)
+        active = _composer_region(recent)
+        footer = tuple(_prompt_screen(recent).splitlines()[active.end:]) if isinstance(active, ComposerRegion) else ()
+        return CommandScreen(history, footer)
+
+    def _check_empty_command_composer(self, pane: str, *, codex: bool) -> str:
+        screen = self._visible_screen(pane)
+        region = _composer_region(screen, codex=codex)
         if isinstance(region, NoComposer):
             raise HerdrFailure(f"{pane}: the native composer is unknown", "wrong_target")
         if region.input.text:
             raise HerdrFailure("has unsent text", "wrong_target")
+        return screen
+
+    def _claude_command_boundary(self, pane: str) -> int:
+        for _ in range(3):
+            rows = self._pane_rows(pane)
+            screen = self._check_empty_command_composer(pane, codex=False)
+            if rows == self._pane_rows(pane):
+                return rows.visible_start + len(_command_history(_prompt_screen(screen), codex=False))
+        raise HerdrFailure(f"{pane}: pane row positions changed before submission")
+
+    @overload
+    def idle_command(self, pane: str, terminal: str, text: str, *, target: str, codex: Literal[True],
+                     allow_working: bool = False) -> tuple[str, ...]: ...
+
+    @overload
+    def idle_command(self, pane: str, terminal: str, text: str, *, target: str, codex: Literal[False],
+                     allow_working: bool = False) -> int: ...
 
     def idle_command(self, pane: str, terminal: str, text: str, *, target: str, codex: bool,
-                     allow_working: bool = False) -> tuple[str, ...]:
-        """Submit to an empty composer and return the history before submission."""
+                     allow_working: bool = False) -> tuple[str, ...] | int:
+        """Submit to an empty composer and return the position before the Claude command."""
         record = (script_prompts.prepare_record(pane, text, deadline=worker_lifecycle.effective_deadline())
                   if script_prompts.needs_record(text) else None)
         if record is not None:
@@ -3375,11 +3418,12 @@ class Herdr:
                 if allow_working:
                     raise HerdrFailure(f"{pane}: the pane is not ready for a model command", "wrong_target")
                 raise HerdrFailure(f"{pane}: the pane is not idle", "wrong_target")
-            history = _command_history(self.read(pane, 60, joined=True, ansi=False), codex=codex)
-            if allow_working:
-                self._check_empty_command_composer(pane, codex=codex)
+            boundary = (_command_history(self.read(pane, 60, joined=True, ansi=False), codex=True)
+                        if codex else self._claude_command_boundary(pane))
+            if codex and allow_working:
+                _ = self._check_empty_command_composer(pane, codex=True)
             self.check_command_target(pane, terminal, target=target, codex=codex)
-            self._check_empty_command_composer(pane, codex=codex)
+            _ = self._check_empty_command_composer(pane, codex=codex)
             sent = True
             self._prompt(pane, text)
         except HerdrCommandNotStarted:
@@ -3391,7 +3435,7 @@ class Herdr:
                     record.trim()
                 else:
                     record.path.unlink(missing_ok=True)
-        return history
+        return boundary
 
     def _wait_for_submit(self, receipt: Callable[[], PromptSubmitted | TranscriptReadable | TranscriptUnreadable],
                          deadline: float) -> PromptSubmitted | None:

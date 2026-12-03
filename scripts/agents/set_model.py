@@ -201,14 +201,6 @@ def current_claude_model(footer: tuple[str, ...]) -> ScreenModel:
     return ScreenModel()
 
 
-def _history_overlap(before: tuple[str, ...], after: tuple[str, ...]) -> int | None:
-    # Match the longest suffix of earlier history at the start of the current history.
-    for count in range(len(before), 0, -1):
-        if before[-count:] == after[:count]:
-            return count
-    return None if before else 0
-
-
 def _claude_receipt(lines: tuple[str, ...], previous_model: str) -> ScreenModel:
     current = ScreenModel(previous_model)
     for line in lines:
@@ -221,28 +213,21 @@ def _claude_receipt(lines: tuple[str, ...], previous_model: str) -> ScreenModel:
     return current
 
 
-def _wait_for_claude_model(client: herdr.Herdr, pane: str, terminal: str, identity: str, before: tuple[str, ...],
+def _wait_for_claude_model(client: herdr.Herdr, pane: str, terminal: str, identity: str, start_row: int,
                            command: str, target: models_registry.LaunchSettings, checks: ScreenChecks, *,
                            require_effort: bool, previous_model: str = "") -> str:
     wanted = _claude_model_key(target.model)
     prompt_pattern = re.compile(r"^ {0,2}[❯>][ \xa0](.*)$")
-    earlier_prompts = tuple(prompt[1] for line in before if (prompt := prompt_pattern.fullmatch(line)))
     saw_command = False
     for _ in range(checks.reads):
         time.sleep(operation_deadline.remaining(checks.delay))
-        after = client.command_screen(pane, terminal, target=identity)
+        after = client.command_screen(pane, terminal, target=identity, start_row=start_row)
         prompts = [(index, prompt[1]) for index, line in enumerate(after.history)
                    if (prompt := prompt_pattern.fullmatch(line))]
-        first = _history_overlap(earlier_prompts, tuple(text for _, text in prompts))
-        if first is None or first == len(prompts):
-            retained = _history_overlap(before, after.history)
-            if retained is None:
-                continue
-            first = sum(index < retained for index, _ in prompts)
-        if first == len(prompts):
+        if not prompts:
             continue
-        index, prompt_text = prompts[first]
-        end = prompts[first + 1][0] if first + 1 < len(prompts) else len(after.history)
+        index, prompt_text = prompts[0]
+        end = prompts[1][0] if len(prompts) > 1 else len(after.history)
         lines = after.history[index + 1:end]
         following = next((row for row in lines if row.strip()), "")
         continuation = following.startswith("  ") and not following.lstrip().startswith("⎿")
@@ -324,21 +309,20 @@ def update_pane(place: unit_lookup.Place, identity: str, target: models_registry
     terminal = client.command_terminal(pane)
     if target.kind == "codex":
         return _update_codex(client, pane, terminal, identity, target, checks)
-    screen = client.command_screen(pane, terminal, target=identity)
-    current = current_claude_model(screen.footer)
+    current = current_claude_model(client.command_footer(pane, terminal, target=identity, codex=False))
     wanted = _claude_model_key(target.model)
     if current == ScreenModel(wanted, target.effort):
         return ""
     if current.model != wanted:
         command = f"/model {target.model}"
-        before = client.idle_command(pane, terminal, command, target=identity, codex=False, allow_working=True)
-        problem = _wait_for_claude_model(client, pane, terminal, identity, before, command, target, checks,
+        start_row = client.idle_command(pane, terminal, command, target=identity, codex=False, allow_working=True)
+        problem = _wait_for_claude_model(client, pane, terminal, identity, start_row, command, target, checks,
                                         require_effort=False)
         if problem:
             return problem
     command = f"/effort {target.effort}"
-    before = client.idle_command(pane, terminal, command, target=identity, codex=False, allow_working=True)
-    return _wait_for_claude_model(client, pane, terminal, identity, before, command, target, checks,
+    start_row = client.idle_command(pane, terminal, command, target=identity, codex=False, allow_working=True)
+    return _wait_for_claude_model(client, pane, terminal, identity, start_row, command, target, checks,
                                  require_effort=True, previous_model=wanted)
 
 

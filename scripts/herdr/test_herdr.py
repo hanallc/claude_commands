@@ -4619,6 +4619,33 @@ class HerdrTests(unittest.TestCase):
                 _ = client.idle_command("w1:p1", "terminal-1", "/resume", target="fixture-submission", codex=True)
         run.assert_not_called()
 
+    def test_claude_command_reads_from_the_absolute_row_after_the_prior_output(self) -> None:
+        client = self.herdr
+        pane, terminal, target = "w1:p1", "terminal-1", "fixture-submission"
+        before = "Prior output\n\n────────\n❯ \n────────\n  Opus 5.5 medium\n"
+        after = "❯ /effort high\n  ⎿  Set effort level to High: fixture\n────────\n❯ \n────────\n  Opus 5.5 high\n"
+        scroll = {"viewport_rows": 6, "max_offset_from_bottom": 1100, "offset_from_bottom": 0}
+        later_scroll = {**scroll, "max_offset_from_bottom": 1150, "offset_from_bottom": 20}
+        with (patch.dict(os.environ, {"CONVERSATION_PAUSE_STATE_DIR": str(self.root / "evidence")}),
+              patch.object(client, "readiness",
+                           return_value={"agent_status": herdr.AgentStatus.WORKING, "interactive_ready": True}),
+              patch.object(client, "check_command_target"), patch.object(client, "_prompt") as prompt,
+              patch.object(client, "result", side_effect=[{"pane": {"scroll": scroll}}, {"pane": {"scroll": scroll}},
+                                                         {"pane": {"scroll": later_scroll}}]) as get,
+              patch.object(client, "_visible_screen", return_value=before),
+              patch.object(client, "read", return_value=after),
+              patch.object(client, "socket_request", return_value={"text": after}) as selection):
+            boundary = client.idle_command(pane, terminal, "/effort high", target=target, codex=False,
+                                           allow_working=True)
+            self.assertEqual(boundary, 1101)
+            screen = client.command_screen(pane, terminal, target=target, start_row=boundary)
+        self.assertEqual(screen.history, ("❯ /effort high", "  ⎿  Set effort level to High: fixture"))
+        self.assertEqual(screen.footer, ("  Opus 5.5 high",))
+        self.assertEqual(get.call_args_list, [call("pane", "get", pane)] * 3)
+        selection.assert_called_once_with("pane.selection.read", pane_id=pane,
+                                          anchor={"row": 1101, "col": 0}, cursor={"row": 1155, "col": 0})
+        prompt.assert_called_once_with(pane, "/effort high")
+
     def test_working_command_refuses_a_draft_that_appears_after_the_first_composer_read(self) -> None:
         client = self.herdr
         pane, terminal, session = "w1:p1", "terminal-1", "fixture-submission"

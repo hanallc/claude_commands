@@ -400,7 +400,8 @@ Codex records no command text with a settings change.
 A keystroke in the short window that Codex does not record as a user prompt is not detected.
 An example is an appended valid option such as `--speed=standard`.
 A full check needs a change inside Codex. The showrunner accepted this limit.
-For Claude, the pane history must show the exact prompt and its receipt.
+For Claude, the command saves the absolute terminal row after the last output before submission.
+It reads from that row and requires the exact prompt and its receipt.
 The footer must confirm the model after `/model` and the model and effort after `/effort`.
 The command prints `100 percent` only after the default save and all required pane updates succeed.
 
