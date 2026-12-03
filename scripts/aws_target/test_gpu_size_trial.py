@@ -2580,12 +2580,14 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         select = self.worker.select_and_claim_gpu_offer
 
         def release_then_select(claim: str, request: trial.HanaGpuRequest,
-                               offers: Sequence[trial.EligibleHanaGpuOffer]
+                               offers: Sequence[trial.EligibleHanaGpuOffer], *,
+                               excluded_regions: Sequence[str] = (),
+                               refused_offers: Sequence[trial.RefusedHanaGpuOffer] = ()
                                ) -> trial.EligibleHanaGpuOffer | trial.NoEligibleHanaGpuOffer:
             with claim_state.locked(paths.lock):
                 (paths.claims / f'{earlier}.json').unlink()
                 self.fake.used_types[cheap] = ()
-            return select(claim, request, offers)
+            return select(claim, request, offers, excluded_regions=excluded_regions, refused_offers=refused_offers)
 
         with (mock.patch.object(self.worker, 'select_and_claim_gpu_offer', new=release_then_select),
               redirect_stdout(StringIO())):
