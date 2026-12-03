@@ -1,14 +1,18 @@
 """Check the evidence for an assigned Hana GPU result."""
 
 from dataclasses import replace
+from datetime import UTC, datetime
 import json
 import unittest
+from unittest import mock
 
-from scripts.aws_target import hana_placement_adapter as adapter, test_hana_placement
+from scripts.aws_target import gpu_size_trial, hana_placement_adapter as adapter, ledger, test_hana_placement
+from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.gate_pin import gate_pin
 from scripts.build_queue import admission_protocol as wire, admission_records as records, execution_identity, placement
 from scripts.build_targets import target_config
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport
+from scripts.lib import process_start
 from scripts.mac_test import claim_state
 
 
@@ -49,13 +53,7 @@ class HanaPlacementAdapterTests(unittest.TestCase):
         self.assertEqual(remaining.record.get('gpu_region'), 'us-east-1')
         self.assertEqual(remaining.record.get('gpu_region_pin'), 'us-east-1')
 
-    def test_an_automatic_region_counts_only_as_a_total_queue_claim(self) -> None:
-        fixture = self.fixture()
-        status, _, _, _ = fixture.run_fake_gpu(0, confirm_cleanup=False)
-        self.assertEqual(status, 0)
-        held, = claim_state.read_claims(claim_state.state_paths('hana-gpu'))
-        _ = held.path.write_text(json.dumps({**held.record, 'gpu_region': 'us-east-1'}))
-
+    def gpu_evidence(self, fixture: test_hana_placement.HanaGpuPlacementTests) -> placement.HanaGpuHostEvidence:
         assignment = fixture.assignment
         constraints = placement.PlacementConstraints(assignment.source_key, fixture.command, str(fixture.root),
             fixture.package, assignment.session, (placement.PlacementCandidate(assignment.destination),),
@@ -69,9 +67,39 @@ class HanaPlacementAdapterTests(unittest.TestCase):
         assert isinstance(transport, HanaGpuNextestTransport), transport
         evidence = adapter.read_gpu_evidence(transport, key, request)
         assert isinstance(evidence, placement.HanaGpuHostEvidence), evidence
+        return evidence
+
+    def test_an_automatic_region_counts_only_as_a_total_queue_claim(self) -> None:
+        fixture = self.fixture()
+        status, _, _, _ = fixture.run_fake_gpu(0, confirm_cleanup=False)
+        self.assertEqual(status, 0)
+        held, = claim_state.read_claims(claim_state.state_paths('hana-gpu'))
+        _ = held.path.write_text(json.dumps({**held.record, 'gpu_region': 'us-east-1'}))
+        evidence = self.gpu_evidence(fixture)
         retained, = evidence.cleanup_claims
         self.assertEqual(retained.reference.claim_id, held.record['claim_id'])
         self.assertEqual(evidence.claim_regions, ())
+
+    def test_dead_legacy_claim_without_a_booking_stops_blocking_other_regions(self) -> None:
+        fixture = self.fixture()
+        status, _, _, _ = fixture.run_fake_gpu(0, confirm_cleanup=False)
+        self.assertEqual(status, 0)
+        held, = claim_state.read_claims(claim_state.state_paths('hana-gpu'))
+        _ = held.path.write_text(json.dumps({key: value for key, value in held.record.items()
+                                            if key not in ('gpu_region', 'gpu_region_pin')}))
+        book = ledger.CostLedger(fixture.account_dir)
+        book.record_inventory(ledger.ResourceInventory(int(datetime.now(UTC).timestamp()), (), 'fixture', builder_removed=True))
+        controller = fixture.account_dir / 'gpu-size-trial'
+        with mock.patch.object(gpu_size_trial, 'trial_root', return_value=fixture.trials):
+            self.assertEqual(self.gpu_evidence(fixture).eligibility, placement.TemporaryExclusion('busy'))
+            with mock.patch.object(process_start, 'process_start', return_value=process_start.Gone()):
+                with control_lock(controller):
+                    self.assertEqual(self.gpu_evidence(fixture).eligibility, placement.TemporaryExclusion('busy'))
+                (controller / 'controller.lock').unlink()
+                evidence = self.gpu_evidence(fixture)
+        self.assertEqual(evidence.eligibility, placement.AllowedHost())
+        self.assertEqual(evidence.cleanup_claims, ())
+        self.assertFalse(held.path.exists())
 
     def test_a_busy_region_refuses_a_pinned_run(self) -> None:
         fixture = self.fixture()

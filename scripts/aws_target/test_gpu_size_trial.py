@@ -2048,7 +2048,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 self.assertEqual(held_ids(), {booked})
         self.assertFalse(path.exists())
 
-    def test_regional_worker_cannot_launch_with_an_open_legacy_booking(self) -> None:
+    def test_regional_worker_requests_reconciliation_for_an_open_legacy_booking(self) -> None:
         claim, legacy = self.prepare_regional_trials()
         (claim_state.state_paths('hana-gpu').claims / f'{legacy}.json').unlink()
         size = 'g6.2xlarge'
@@ -2061,18 +2061,28 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         with control_lock(self.state / 'gpu-size-trial'):
             self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateReserved)
             self.book.resolve_gate(booking.attempt, ledger.GateRunning('i-legacy'))
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, trial.EARLIER_GPU_BOOKING_OPEN):
+        def start_reconcile() -> None:
+            cloud_gate.GateWorker.start_reconcile(self.worker.gates)
+
+        with (mock.patch.object(self.worker.gates, 'start_reconcile', new=start_reconcile),
+              mock.patch.object(cloud_gate, 'start_reconcile_service') as start,
+              redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, trial.EARLIER_GPU_BOOKING_OPEN)):
             self.worker.execute(self.folder, self.deployment, assigned=True)
+        start.assert_called_once()
         self.assertEqual(self.fake.launch_requests, [])
-        self.assertEqual(self.book.read_snapshot().gate_reservations[0].state, ledger.GateRunning('i-legacy'))
+        retained, = self.book.read_snapshot().gate_reservations
+        self.assertEqual(retained.state, ledger.GateRunning('i-legacy'))
+        self.assertEqual(retained.cleanup, ledger.GateCleanupPending(
+            ledger.GateCleanupTargets(booking.region, ('i-legacy',))))
         self.assertFalse(trial.assigned_gpu_cleanup_pending(claim))
 
-    def test_regional_worker_can_choose_the_region_freed_before_the_claim_lock(self) -> None:
+    def test_regional_worker_can_use_quota_freed_before_the_claim_lock(self) -> None:
         _, earlier = self.prepare_regional_trials()
         cheap, expensive = self.fake.region, 'us-east-2'
         size = 'g6.2xlarge'
         self.fake.quotas = {cheap: 8, expensive: 8}
         self.fake.live_prices = {(cheap, size): Decimal('.18'), (expensive, size): Decimal('.22')}
+        self.fake.used_types[cheap] = (size,)
         paths = claim_state.state_paths('hana-gpu')
         select = self.worker.select_and_claim_gpu_offer
 
@@ -2081,6 +2091,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                                ) -> trial.EligibleHanaGpuOffer | trial.NoEligibleHanaGpuOffer:
             with claim_state.locked(paths.lock):
                 (paths.claims / f'{earlier}.json').unlink()
+                self.fake.used_types[cheap] = ()
             return select(claim, request, offers)
 
         with (mock.patch.object(self.worker, 'select_and_claim_gpu_offer', new=release_then_select),

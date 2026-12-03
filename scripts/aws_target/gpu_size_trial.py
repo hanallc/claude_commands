@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
 import fcntl
+from functools import cache
 import hashlib
 import json
 import math
@@ -1315,7 +1316,7 @@ def live_gpu_claims(paths: claim_state.StatePaths) -> tuple[claim_state.HeldClai
     for held in claim_state.read_claims(paths):
         record = held.record
         if gpu_claim_owner_ended(record) and (not record.get('cleanup_pending')
-                or assigned_gpu_cleanup_confirmed(record['claim_id'])):
+                or assigned_gpu_cleanup_confirmed(record['claim_id'], holder_ended=True)):
             held.path.unlink()
         else:
             live.append(held)
@@ -1373,30 +1374,40 @@ def _assigned_gpu_controller_lock(directory: Path, trial: str) -> Path:
     return path if path.is_file() else controller / 'controller.lock'
 
 
-def _read_assigned_gpu_bookings(directory: Path, trial: str, lock_path: Path) -> tuple[ledger.GateReservation, ...]:
-    with lock_path.open('rb') as lock:
-        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        return tuple(row for row in ledger.CostLedger(directory).read_snapshot().gate_reservations
-                     if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == trial)
+@contextmanager
+def _idle_gpu_worker(lock_path: Path) -> Generator[None]:
+    with ExitStack() as worker:
+        try:
+            lock = worker.enter_context(lock_path.open('rb'))
+        except FileNotFoundError:
+            pass
+        else:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        yield
 
 
-def assigned_gpu_cleanup_confirmed(trial: str) -> bool:
+def _read_assigned_gpu_bookings(directory: Path, trial: str) -> tuple[ledger.GateReservation, ...]:
+    return tuple(row for row in ledger.CostLedger(directory).read_snapshot().gate_reservations
+                 if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == trial)
+
+
+def assigned_gpu_cleanup_confirmed(trial: str, *, holder_ended: bool = False) -> bool:
     """Read the exact trial's cleanup evidence without waiting for the worker."""
     if not re.fullmatch(r'[0-9a-f]{32}', trial):
         return False
-    try:
-        if read_json(cleanup_receipt(trial_root() / trial)) == {'trial': trial}:
-            return True
-    except (OSError, ValueError):
-        pass
-
     directory = target_config.ssh_target_state_directory('aws')
     try:
         lock_path = _assigned_gpu_controller_lock(directory, trial)
-        rows = _read_assigned_gpu_bookings(directory, trial, lock_path)
-        # The worker holds its execution lock before it marks the regional claim for cleanup.
-        regional = lock_path.parent != directory / 'gpu-size-trial'
-        return (regional or bool(rows)) and all(not ledger.gate_is_open(row) for row in rows)
+        with _idle_gpu_worker(lock_path):
+            try:
+                if read_json(cleanup_receipt(trial_root() / trial)) == {'trial': trial}:
+                    return True
+            except (OSError, ValueError):
+                pass
+            rows = _read_assigned_gpu_bookings(directory, trial)
+            # The worker marks cleanup pending under its execution lock before it books a box.
+            regional = lock_path.parent != directory / 'gpu-size-trial'
+            return (holder_ended or regional or bool(rows)) and all(not ledger.gate_is_open(row) for row in rows)
     except (OSError, ValueError):
         return False
 
@@ -1405,7 +1416,8 @@ def request_assigned_gpu_cleanup(trial: str) -> None:
     """Request reconciliation for a retained GPU claim without waiting for cleanup."""
     try:
         directory = target_config.ssh_target_state_directory('aws')
-        rows = _read_assigned_gpu_bookings(directory, trial, _assigned_gpu_controller_lock(directory, trial))
+        with _idle_gpu_worker(_assigned_gpu_controller_lock(directory, trial)):
+            rows = _read_assigned_gpu_bookings(directory, trial)
         now = int(time.time())
         if not any(cloud_gate.cleanup_due(row, now) for row in rows):
             return
@@ -1818,11 +1830,13 @@ class NoEligibleHanaGpuOffer:
 
 
 def next_hana_gpu_offer(offers: Sequence[EligibleHanaGpuOffer], *, excluded_regions: Sequence[str] = (),
-                        refused_offers: Sequence[RefusedHanaGpuOffer] = ()
+                        refused_offers: Sequence[RefusedHanaGpuOffer] = (),
+                        fits_quota: Callable[[EligibleHanaGpuOffer], bool] = lambda _: True
                         ) -> EligibleHanaGpuOffer | NoEligibleHanaGpuOffer:
     refused_locations = {(offer.region, offer.zone, offer.instance_type) for offer in refused_offers}
     return next((offer for offer in offers if offer.region not in excluded_regions
-                 and (offer.region, offer.zone, offer.instance_type) not in refused_locations), NoEligibleHanaGpuOffer())
+                 and (offer.region, offer.zone, offer.instance_type) not in refused_locations
+                 and fits_quota(offer)), NoEligibleHanaGpuOffer())
 
 
 def gpu_box_extra_cost(gate_settings: conf.ConfigRead, account: conf.ConfigRead, region: str, *,
@@ -1943,13 +1957,31 @@ class GpuTrialWorker:
             used += vcpus
         return max(Decimal(0), quota - used)
 
-    def earlier_gpu_trial_open(self, trial_id: str, *, regional_claim: bool = False) -> bool:
+    def earlier_gpu_bookings(self, trial_id: str, *, legacy_only: bool = False) -> tuple[ledger.GateReservation, ...]:
         directory = self.gates.book.directory
-        return any(isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id != trial_id
-                   and ledger.gate_is_open(row)
-                   and (not regional_claim or _assigned_gpu_controller_lock(directory, row.trial.trial_id).parent
-                        == directory / 'gpu-size-trial')
-                   for row in self.gates.book.read_snapshot().gate_reservations)
+        return tuple(row for row in self.gates.book.read_snapshot().gate_reservations
+                     if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id != trial_id
+                     and ledger.gate_is_open(row)
+                     and (not legacy_only or _assigned_gpu_controller_lock(directory, row.trial.trial_id).parent
+                          == directory / 'gpu-size-trial'))
+
+    def earlier_gpu_trial_open(self, trial_id: str) -> bool:
+        return bool(self.earlier_gpu_bookings(trial_id))
+
+    def reconcile_orphaned_legacy_bookings(self, bookings: Sequence[ledger.GateReservation]) -> None:
+        """Queue cleanup for known boxes after the controller lock excludes legacy workers."""
+        ownerless_boxes = [row for row in bookings if isinstance(row.owner, ledger.GateOwnerUnknown)
+                           and isinstance(row.state, ledger.GateRunning)
+                           and isinstance(row.cleanup, ledger.GateCleanupNotStarted) and row.region]
+        if ownerless_boxes:
+            with self.gates.book.gate_cleanup_transaction() as cleanup:
+                for row in ownerless_boxes:
+                    assert isinstance(row.state, ledger.GateRunning)
+                    try:
+                        _ = cleanup.mark(row.attempt, row.owner, ledger.GateCleanupTargets(row.region, (row.state.instance_id,)))
+                    except ledger.GateCleanupSuperseded:
+                        continue
+        self.gates.start_reconcile()
 
     def wait_for_earlier_gpu_trials(self, trial_id: str, deadline: float) -> None:
         poll_seconds = cloud_gate.settings().whole('gpu_size_trial_result_poll_s')
@@ -1980,8 +2012,14 @@ class GpuTrialWorker:
                     blocked = full_gpu_regions(claims, trial, self.gates.book.read_snapshot().gate_reservations)
                     if isinstance(request.region, Pinned) and request.region.value in blocked:
                         raise ValueError(f'The Hana GPU region {request.region.value} is busy')
+
+                    @cache
+                    def available(region: str) -> Decimal:
+                        return self.available_gpu_vcpus(region, 1)
+
                     choice = next_hana_gpu_offer(offers, excluded_regions=(*excluded_regions, *blocked),
-                                                refused_offers=refused_offers)
+                        refused_offers=refused_offers,
+                        fits_quota=lambda offer: available(offer.region) >= largest_gate_vcpus((offer.instance_type,)))
                     if isinstance(choice, EligibleHanaGpuOffer):
                         if (not record.get('cleanup_pending') and
                                 process_start.process_start(record['pid']) != process_start.Started(record['proc_start'])):
@@ -1992,7 +2030,7 @@ class GpuTrialWorker:
 
     def select_nextest_offer(self, deployment: dict[str, object], prices: dict[str, Decimal], *,
                              lifetime_minutes: int, request: HanaGpuRequest,
-                             excluded_regions: Sequence[str] = ()
+                             excluded_regions: Sequence[str] = (), check_quota: bool = True
                              ) -> tuple[EligibleHanaGpuOffer, ...] | NoEligibleHanaGpuOffer:
         if not prices:
             return NoEligibleHanaGpuOffer()
@@ -2007,12 +2045,11 @@ class GpuTrialWorker:
             if region in excluded_regions or region not in regions:
                 continue
             regional = regions[region]
-            quota = self.available_gpu_vcpus(region, smallest)
-            if quota < smallest:
-                continue
-            for size, cap in prices.items():
-                if largest_gate_vcpus((size,)) > quota:
-                    continue
+            regional_prices = prices
+            if check_quota:
+                quota = self.available_gpu_vcpus(region, smallest)
+                regional_prices = {size: cap for size, cap in prices.items() if largest_gate_vcpus((size,)) <= quota}
+            for size, cap in regional_prices.items():
                 subnets = self.offered_zones(regional, size)
                 if not subnets:
                     continue
@@ -2333,7 +2370,11 @@ class GpuTrialWorker:
                 if assigned and not regional:
                     confirm_assigned_gpu_service(folder.name)
                 if regional:
-                    if self.earlier_gpu_trial_open(trial_id, regional_claim=True):
+                    with claim_state.locked(gpu_claim_paths().lock):
+                        if not uses_regional_gpu_claim(trial_id):
+                            raise ValueError('The Hana GPU service has no regional claim')
+                    if legacy_bookings := self.earlier_gpu_bookings(trial_id, legacy_only=True):
+                        self.reconcile_orphaned_legacy_bookings(legacy_bookings)
                         raise ValueError(EARLIER_GPU_BOOKING_OPEN)
                     self.run_trial(folder, deployment, prepared.fields, regional_claim=True)
                 else:
@@ -2401,7 +2442,7 @@ class GpuTrialWorker:
             if starting_trial and not prices:
                 raise ValueError('The gate deployment record allows none of the requested Hana GPU types. Update the gate setup.')
             ranked = self.select_nextest_offer(deployment, prices, request=request, excluded_regions=excluded_regions,
-                lifetime_minutes=ledger.instant(online, 'lifetime_minutes'))
+                lifetime_minutes=ledger.instant(online, 'lifetime_minutes'), check_quota=not regional_claim)
             online['ranked_offers'] = [] if isinstance(ranked, NoEligibleHanaGpuOffer) else [offer.fields() for offer in ranked]
             return ranked
 
