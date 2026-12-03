@@ -1885,7 +1885,9 @@ The result reports bytes, GB, build minutes, the S3 key, and the bucket region.
 A build failure returns Cargo's exit status and the last lines of output.
 An upload failure returns a failure status with the build measurements, the intended S3 key, and the upload error.
 The worker uses the published measurements if the box ends during upload.
-After a restart, the worker can use the S3 build report if it cannot find the final result.
+The worker downloads each result to a temporary file and renames it after the download completes.
+On restart, the worker removes a local archive result that it cannot parse.
+The worker then checks S3 for the final result and uses the build report if the final result is missing.
 The reservation uses the root volume size for S3 writes, retention, and transfer across regions.
 The worker replaces this allowance with an estimate based on the verified size after upload.
 

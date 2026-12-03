@@ -1768,6 +1768,8 @@ class FakeGpuAws:
         self.launch_requests: list[tuple[str, str, str, str]] = []
         self.launches: list[dict[str, object]] = []
         self.fail_result = False
+        self.interrupt_result_download = False
+        self.interrupted_result_targets: list[Path] = []
         self.result_list_error = ''
         self.result_missing_codes: list[str] = []
         self.unconfirmed = False
@@ -1908,7 +1910,13 @@ class FakeGpuAws:
                 code = 'NoSuchKey' if key.endswith('/progress.json') else '403'
                 return subprocess.CompletedProcess(arguments, 1, '',
                     f'An error occurred ({code}) when calling the GetObject operation: fixture')
-            _ = Path(arguments[arguments.index('--key') + 2]).write_bytes(self.objects[key])
+            target = Path(arguments[arguments.index('--key') + 2])
+            if self.interrupt_result_download and key.endswith('/finished.json'):
+                self.interrupted_result_targets.append(target)
+                _ = target.write_bytes(self.objects[key][:10])
+                return subprocess.CompletedProcess(arguments, 1, '',
+                    'An error occurred (AccessDenied) when calling the GetObject operation: interrupted transfer')
+            _ = target.write_bytes(self.objects[key])
             reply = {}
         elif operation == 'export-credentials' and service == 'configure':
             reply = {'AccessKeyId': 'ASIAFIXTUREKEY000000', 'SecretAccessKey': 'fixture-secret',
@@ -2290,6 +2298,47 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         attempt = ''
         reclaimed = False
         before_upload: list[ledger.GateReservation] = []
+        archive_writes: list[str] = []
+        upload = self.root / 'multipart-guest'
+        upload.mkdir()
+        curl = upload / 'curl'
+        _ = curl.write_text('#!' + sys.executable + '\n' + r"""
+import hashlib, os, shutil, sys
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+from xml.etree import ElementTree
+
+folder = Path(os.environ['FIXTURE_MULTIPART_ROOT'])
+args = sys.argv[1:]
+destination = args[-1]
+if destination == 'fixture-plan':
+    print((folder / 'plan.json').read_text())
+else:
+    if destination in ('fixture-report', 'fixture-progress'):
+        shutil.copyfile(args[args.index('-T') + 1], folder / destination)
+        operation = destination
+    elif '-T' in args:
+        number, = parse_qs(urlsplit(destination).query)['partNumber']
+        data = Path(args[args.index('-T') + 1]).read_bytes()
+        (folder / ('part-' + number)).write_bytes(data)
+        print('ETag: ' + hashlib.sha256(data).hexdigest())
+        operation = 'part-' + number
+    else:
+        assert args[args.index('-X') + 1] == 'POST'
+        document = ElementTree.fromstring(sys.stdin.read())
+        assert document.tag == 'CompleteMultipartUpload'
+        with (folder / 'stored-archive').open('wb') as archive:
+            for part in document.findall('Part'):
+                data = (folder / ('part-' + part.findtext('PartNumber'))).read_bytes()
+                assert hashlib.sha256(data).hexdigest() == part.findtext('ETag')
+                archive.write(data)
+        print('<CompleteMultipartUploadResult />')
+        operation = 'complete'
+    with (folder / 'writes').open('a') as record:
+        print(operation, file=record)
+print('\n200', end='')
+""")
+        curl.chmod(0o700)
 
         def launched(value: str) -> None:
             nonlocal archive_key, attempt
@@ -2317,6 +2366,24 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 self.fake.instances[instance] = 'terminated'
                 self.fake.state_reason = {'Code': 'Server.SpotInstanceTermination', 'Message': 'Fixture reclaimed the box'}
             else:
+                # Exercise the 38 signed URLs with one byte in each part.
+                content = bytes(range(38))
+                payload = upload / 'archive.tar.zst'
+                _ = payload.write_bytes(content)
+                measurements = upload / 'measurements.json'
+                _ = measurements.write_bytes(self.fake.objects[f'artifacts/gpu-size-trial/{attempt}/archive-build.json'])
+                trial.write_json(upload / 'plan.json', plan)
+                deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+                environment = {'PATH': str(upload) + os.pathsep + os.environ.get('PATH', ''),
+                               'FIXTURE_MULTIPART_ROOT': str(upload)}
+                with (mock.patch.dict(os.environ, environment), mock.patch.object(trial, 'ARCHIVE_PART_BYTES', 1)):
+                    _ = trial.archive_transfer('Publish archive measurements', deadline,
+                                               '-T', str(measurements), 'fixture-report')
+                    trial.upload_hana_archive_parts(payload, len(content), {
+                        'progress': 'fixture-progress', 'archive_plan': 'fixture-plan',
+                        'archive_plan_wait_seconds': '6'}, deadline)
+                self.assertEqual((upload / 'stored-archive').read_bytes(), content)
+                archive_writes.extend((upload / 'writes').read_text().splitlines())
                 self.fake.objects[f'artifacts/gpu-size-trial/{attempt}/finished.json'] = self.fake.archive_result(
                     attempt, size, minutes, '')
 
@@ -2346,6 +2413,10 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                     # The fixture costs USD .080163697525 before the archive writes.
                     write_cost = ledger.gate_allowance(booking).usd - Decimal('.080163697525')
                     self.assertAlmostEqual(write_cost / Decimal('.000005'), Decimal(43), places=5)
+                    create_calls = self.fake.events.count('create-multipart-upload:' + archive_key)
+                    plan_writes = self.fake.put_keys.count(archive_key + '.upload.json')
+                    observed_writes = len(archive_writes) + create_calls + plan_writes
+                    self.assertAlmostEqual(write_cost / Decimal('.000005'), Decimal(observed_writes), places=5)
 
     def test_hana_cargo_uses_the_standard_price_cap_and_saved_gate_deployment(self) -> None:
         cpu = 'c7a.4xlarge'
@@ -3262,11 +3333,12 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 raise InterruptedError('The fixture stops after saving the refusal')
 
         cases = (
-            ('saved offers', True, False, 0, False, False),
-            ('older trial with a refusal', False, False, 1, False, False),
-            ('older trial with a running box and a result', False, True, 0, False, False),
-            ('saved offers with a legacy allowance', True, False, 0, True, False),
-            ('collector stopped before download', True, True, 0, False, True),
+            ('saved offers', True, False, 0, False, ''),
+            ('older trial with a refusal', False, False, 1, False, ''),
+            ('older trial with a running box and a result', False, True, 0, False, ''),
+            ('saved offers with a legacy allowance', True, False, 0, True, ''),
+            ('collector stopped before download', True, True, 0, False, 'missing'),
+            ('collector left a partial result', True, True, 0, False, 'partial'),
         )
         for name, saved_offers, running_box, offer_reads, legacy_allowance, archive in cases:
             with self.subTest(case=name):
@@ -3283,17 +3355,32 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 archive_bytes, archive_minutes = 3_111_111_111, 12.75
 
                 def publish_build(attempt: str) -> None:
-                    self.fake.objects[f'artifacts/gpu-size-trial/{attempt}/archive-build.json'] = self.fake.archive_result(
+                    prefix = f'artifacts/gpu-size-trial/{attempt}/'
+                    self.fake.objects[prefix + 'archive-build.json'] = self.fake.archive_result(
                         attempt, archive_bytes, archive_minutes, 'The archive upload did not finish')
+                    if archive == 'partial':
+                        self.fake.objects[prefix + 'finished.json'] = self.fake.archive_result(
+                            attempt, archive_bytes, archive_minutes, '')
 
                 def restart(folder: Path, deployment: dict[str, object]) -> None:
                     manifest = trial.read_json(folder / 'manifest.json')
                     if archive:
+                        partial = archive == 'partial'
                         with (mock.patch.object(self.fake, 'lose_nextest_result', True),
                               mock.patch.object(self.fake, 'on_launch', new=publish_build),
-                              mock.patch.object(self.fake, 'result_list_error', 'AccessDenied'),
+                              mock.patch.object(self.fake, 'result_list_error', '' if partial else 'AccessDenied'),
+                              mock.patch.object(self.fake, 'interrupt_result_download', partial),
                               self.assertRaisesRegex(AwsUnavailable, 'AccessDenied')):
                             self.worker.run_trial(folder, deployment, manifest)
+                        if partial:
+                            booking, = self.book.read_snapshot().gate_reservations[booking_start:]
+                            box = trial.gpu_box(folder, ledger.text(manifest, 'trial'), size, booking.attempt)
+                            target, = self.fake.interrupted_result_targets
+                            result_path = box / 'finished.json'
+                            self.assertEqual(target.parent, box)
+                            self.assertNotEqual(target, result_path)
+                            # Reproduce a partial result from a worker that writes directly to the final path.
+                            _ = result_path.write_bytes(b'{"nextest":')
                     elif running_box:
                         with (mock.patch.object(self.fake, 'unconfirmed', True),
                               mock.patch.object(self.worker, 'finish_nextest',
@@ -3333,8 +3420,10 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                     self.assertNotIn('get-service-quota:' + refused_region, retry_events)
                     if running_box:
                         self.assertFalse(any(event.startswith('get-service-quota:') for event in retry_events))
-                    if archive:
+                    if archive == 'missing':
                         self.assertEqual(retry_events.count('get-object:archive-build.json'), 1)
+                    if archive == 'partial':
+                        self.assertEqual(retry_events.count('get-object:finished.json'), 1)
 
                 with mock.patch.object(self.worker, 'execute', new=restart):
                     if archive:
@@ -3342,14 +3431,14 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                     else:
                         code, output, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
 
-                self.assertEqual(code, 1 if archive else 0, errors)
+                self.assertEqual(code, 1 if archive == 'missing' else 0, errors)
                 if archive:
                     self.assertTrue(output, errors)
                     result = trial.mapping(cast(object, json.loads(output)))
                     self.assertEqual((result['archive_bytes'], result['archive_minutes']),
                                      (archive_bytes, archive_minutes))
                     self.assertEqual(result['archive_upload_error'],
-                                     'The archive has no final upload result after the worker restarted')
+                        'The archive has no final upload result after the worker restarted' if archive == 'missing' else '')
                 requests = [request[:3] for request in self.fake.launch_requests[request_start:]]
                 bookings = self.book.read_snapshot().gate_reservations[booking_start:]
                 if running_box:

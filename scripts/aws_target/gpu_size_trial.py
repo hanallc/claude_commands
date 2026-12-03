@@ -29,7 +29,7 @@ import stat
 import subprocess
 import sys
 import tarfile
-from tempfile import TemporaryDirectory
+from tempfile import mkstemp, TemporaryDirectory
 from threading import Event, Thread
 import time
 import tomllib
@@ -2914,7 +2914,18 @@ class GpuTrialWorker:
         return True
 
     def download_result(self, bucket: str, key: str, path: Path) -> bool:
-        return gpu_object_exists(self.gates.api, bucket, key) and self.gates.download(bucket, key, path)
+        if not gpu_object_exists(self.gates.api, bucket, key):
+            return False
+        descriptor, name = mkstemp(dir=path.parent, prefix=path.name + '.')
+        os.close(descriptor)
+        temporary = Path(name)
+        try:
+            if not self.gates.download(bucket, key, temporary):
+                return False
+            _ = temporary.replace(path)
+            return True
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def collect(self, folder: Path, box: Path, request: dict[str, object], online: dict[str, object],
                 poll_seconds: int) -> None:
@@ -2997,6 +3008,21 @@ class GpuTrialWorker:
         archive['archive_upload_error'] = reason
         cloud_gate.save(box / 'finished.json', document)
         return True
+
+    def resume_archive_result(self, box: Path, bucket: str, attempt: str) -> None:
+        finished = box / 'finished.json'
+        try:
+            _ = read_json(finished)
+        except FileNotFoundError:
+            pass
+        except (ValueError, RecursionError):
+            finished.unlink(missing_ok=True)
+        else:
+            return
+        prefix = GPU_TRIAL_ARTIFACT_PREFIX + attempt
+        if not self.download_result(bucket, prefix + '/finished.json', finished):
+            _ = self.recover_archive_build(box, bucket, prefix,
+                'The archive has no final upload result after the worker restarted')
 
     def collect_nextest(self, box: Path, request: dict[str, object], online: dict[str, object],
                         poll_seconds: int, *, instance: str) -> None:
@@ -3267,13 +3293,8 @@ class GpuTrialWorker:
                         raise cloud_gate.AwsServiceFailure('run-instances', code, first_attempt=True)
                 if not self.cleanup(folder):
                     raise ValueError('The previous GPU box termination remains unconfirmed')
-                if (isinstance(mode, HanaGpuRequest) and isinstance(mode.step, ArchiveStep)
-                        and not (box / 'finished.json').is_file()):
-                    prefix = GPU_TRIAL_ARTIFACT_PREFIX + attempt
-                    bucket = ledger.text(online, 'bucket')
-                    if not self.download_result(bucket, prefix + '/finished.json', box / 'finished.json'):
-                        _ = self.recover_archive_build(box, bucket, prefix,
-                            'The archive has no final upload result after the worker restarted')
+                if isinstance(mode, HanaGpuRequest) and isinstance(mode.step, ArchiveStep):
+                    self.resume_archive_result(box, ledger.text(online, 'bucket'), attempt)
                 self.finish_nextest(folder, box, size, attempt, manifest)
                 return
             maximum = conf.decimal(str(price))
