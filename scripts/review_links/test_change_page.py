@@ -974,7 +974,8 @@ class ChangePageTests(unittest.TestCase):
         self.write_delivery_config(tries=1)
         for name in ("send", "send_repeat_guard"):
             _ = write_config_fixture(self.temporary / "config" / f"{name}.conf")
-        for scenario in ("queued", "kept", "delayed", "legacy", "legacy route", "legacy delayed notice", "same words"):
+        for scenario in ("queued", "kept", "delayed", "delayed route change", "legacy", "legacy route",
+                         "legacy delayed notice", "legacy delayed reply", "same words"):
             with self.subTest(scenario=scenario):
                 self.check_studio_earlier_reply_delivery(scenario)
 
@@ -996,6 +997,9 @@ class ChangePageTests(unittest.TestCase):
         assert isinstance(item.source, review_items.QuestionSource)
         answer_sources.file_saved_question(item.source.record, members)
         target = review_actions.studio_question_target(question_item())
+        delayed = scenario.startswith("delayed")
+        historical_delay = delayed or scenario == "legacy delayed notice"
+        delayed_without_id = scenario == "legacy delayed reply"
 
         def ask(words: str) -> change_page.MessageDelivery:
             item = question_item()
@@ -1007,11 +1011,15 @@ class ChangePageTests(unittest.TestCase):
             return delivery
 
         first = ask(first_words)
+        saved_first = status.metadata_page(first.page)
+        assert isinstance(saved_first, change_page.UserQuestionPage)
+        first_id = saved_first.saved.get("question_id", "")
+        self.assertTrue(first_id)
         page = review_actions.delivery_page(question_item(), status)
         row, = page.rows
         earlier = status.slots(page, row).question
         assert isinstance(earlier, change_page.OpenQuestion)
-        if scenario in ("delayed", "legacy delayed notice"):
+        if historical_delay or delayed_without_id:
             current_words = ("Why did I see this notice?" + change_page.SUPERSEDED_ASK_NOTICE + next_words
                              if scenario == "legacy delayed notice" else next_words)
             _ = ask(current_words)
@@ -1030,6 +1038,13 @@ class ChangePageTests(unittest.TestCase):
                                ) -> tuple[send_result.ConfirmedSendOutcome, str]:
             if scenario.startswith("legacy") or scenario == "same words":
                 _ = ask(next_words)
+            if historical_delay:
+                original = first.message.rpartition(change_page.ASK_REPLY_HEADING)[0]
+                words = change_page.legacy_superseded_ask_message(original, earlier.text, command)
+            if scenario == "delayed route change":
+                route_line = f"\nFor: {self.unit.name}\n"
+                self.assertIn(route_line, words)
+                words = words.replace(route_line, "\nFor: previous unit\n", 1)
             arguments = ["--here", "--timeout", "1", "--to", recipient, "--from", sender, "--text", words, *options]
             if scenario.startswith("legacy") and "--review-ask" in arguments:
                 index = arguments.index("--review-ask")
@@ -1048,7 +1063,8 @@ class ChangePageTests(unittest.TestCase):
             return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader(result.outcome, result.detail, "")), result.detail
 
         transport_key = change_page.review_delivery_key(first.page.review_list, first.row, first.attempt)
-        command = change_page.reply_command(key, earlier.question_id)
+        reply_id, reply_words = (first_id, first_words) if delayed or delayed_without_id else (earlier.question_id, earlier.text)
+        command = change_page.reply_command(key, first_id if delayed_without_id else earlier.question_id)
         with (patch.object(send, "STATE", state), patch.object(roster, "roster", return_value=roster.Roster([], [])),
               patch.object(sessions, "read_registry", return_value=sessions.RegistryRead((), ())),
               patch.object(sessions, "live_sessions", return_value=[]),
@@ -1067,6 +1083,9 @@ class ChangePageTests(unittest.TestCase):
         entries = [cast(dict[str, object], json.loads(line)) for line in (state / "log.jsonl").read_text().splitlines()]
         entry, = [entry for entry in entries if entry.get("key") == transport_key]
         self.assertEqual(entry.get("outcome"), "kept" if scenario == "kept" else "queued")
+        if delayed:
+            self.assertNotEqual(earlier.question_id, first_id)
+            self.assertTrue(str(entry.get("text")).endswith(command))
         item = question_item()
         assert isinstance(item.source, review_items.QuestionSource)
         if scenario.startswith("legacy"):
@@ -1078,11 +1097,11 @@ class ChangePageTests(unittest.TestCase):
         else:
             events = review_events.decode(item.source.record.item.get("review_log", ""))
             positions = [index for index, event in enumerate(events)
-                         if event.who == "nate" and event.words == "question: " + earlier.text]
-            position = positions[0] if scenario == "same words" else positions[-1]
-            self.assertEqual(entry.get("review_ask"), f"{earlier.question_id}:{position}")
+                         if event.who == "nate" and event.words == "question: " + first_words]
+            self.assertEqual(entry.get("review_ask"), f"{first_id}:{positions[0]}")
+            self.assertEqual(entry.get("review_ask"), saved_first.saved.get("review_ask"))
 
-        if scenario in ("queued", "kept", "delayed", "legacy route", "legacy delayed notice"):
+        if delayed or scenario in ("queued", "kept", "legacy route", "legacy delayed notice"):
             _ = ask("Is the preview ready?")
         latest = status.slots(page, row).question
         assert isinstance(latest, change_page.OpenQuestion)
@@ -1091,17 +1110,20 @@ class ChangePageTests(unittest.TestCase):
         fields = delivery_state.read_fields(path)
         _ = fields.pop("earlier_questions")
         _ = path.write_text(json.dumps(fields))
-        self.assertTrue(change_page.answer_item(key, answer, earlier.question_id, status))
-        self.assertFalse(change_page.answer_item(key, answer, earlier.question_id, status))
+        self.assertTrue(change_page.answer_item(key, answer, reply_id, status))
+        self.assertFalse(change_page.answer_item(key, answer, reply_id, status))
+        if delayed:
+            with self.assertRaisesRegex(question_record.AnswerRefused, "does not match"):
+                _ = change_page.answer_item(key, answer, earlier.question_id, status)
         self.assertEqual(status.slots(page, row).question, latest)
         item = question_item()
         assert isinstance(item.source, review_items.QuestionSource)
         self.assertEqual([(pair.get("question_id"), pair["followup"], pair["reply"])
                           for pair in item.source.record.item.get("followups", [])],
-                         [(earlier.question_id, earlier.text, answer)])
+                         [(reply_id, reply_words, answer)])
         stored = the_list.load(target.keeper, f"L{target.number}")
         self.assertEqual([(exchange.question, exchange.answer.text) for exchange in stored.filed_exchanges
-                          if isinstance(exchange.answer, list_exchange.ExchangeAnswer)], [(earlier.text, answer)])
+                          if isinstance(exchange.answer, list_exchange.ExchangeAnswer)], [(reply_words, answer)])
         detail = list_page.render_item_detail(self.root, list_page.ListRecord(target.keeper, stored), status=status,
                                              review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
         self.assertIn(answer, detail)

@@ -919,9 +919,14 @@ Review checks that the selected Question still matches the saved record before i
 The `answer-question` command rereads the selected Question file before draft review and under the owner lock.
 The command checks the record owner and the saved ID and refuses an unreadable target.
 A reply to an earlier Ask question keeps the latest question open.
-The sender log records the question ID and the position of the Ask named by the reply command.
+The pending Studio message stores the question ID and the log position of its original Ask.
+The first send and each retry use this same Ask ID in the sender log.
+A delayed message for a superseded Ask includes its original command and the supersession notice while the Question is open.
+A delayed message for a closed Question gives the closure notice and omits the reply command.
 Review uses sent, queued and kept entries to recover an earlier Ask.
 A recorded Ask ID identifies the Ask even if other Asks have the same words.
+The recorded Ask ID also identifies the original Ask in older messages with a reply command for a newer Ask.
+A routing line change does not affect recovery by a recorded Ask ID.
 For a legacy entry without a recorded ID, Review renders each saved Ask with the send formatter.
 Review compares the full message, including any routing line or delayed delivery notice, and normalizes only whitespace.
 Review refuses the legacy reply unless exactly one Ask matches.

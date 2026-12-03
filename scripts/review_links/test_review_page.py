@@ -9272,7 +9272,18 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                     assert owner is not None
                     owner_log = read_production(owner, staff.snapshot()).log.read_text()
                     self.assertIn('superseded', owner_log.casefold())
-                    if wait in ('question', 'native'):
+                    if kind == review_items.ReviewType.QUESTION and wait == 'question' and action == 'question':
+                        assert isinstance(delivery, change_page.MessageDelivery)
+                        request = case.status.slots(delivery.page, delivery.row).question
+                        self.assertTrue(change_page.answer_item(key, 'An old answer.', old_id, case.status))
+                        after = next(item for item in review_items.read(case.root) if item.key == key)
+                        assert isinstance(after.source, review_items.QuestionSource)
+                        self.assertEqual(after.state, review_items.ReviewState.WAITING)
+                        self.assertEqual(case.status.slots(delivery.page, delivery.row).question, request)
+                        self.assertEqual([(exchange.get('question_id'), exchange['followup'], exchange['reply'])
+                                          for exchange in after.source.record.item.get('followups', [])],
+                                         [(old_id, 'Check the old case.', 'An old answer.')])
+                    elif wait in ('question', 'native'):
                         record_before = updated
                         with self.assertRaises((ValueError, update_registration.RegistrationFailure)):
                             _ = change_page.answer_item(key, 'An old answer.', old_id, case.status)
