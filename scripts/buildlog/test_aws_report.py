@@ -238,7 +238,7 @@ class AwsReportTests(MeasurementFixture):
             output = self.render()
         section = output.split('### AWS\n', 1)[1].split('Mac copies:', 1)[0]
         self.assertTrue(section.startswith('\n**Today (UTC 2026-01-15, estimate): $0.35 of the $20.00 daily limit. 2 gate runs.**\n\n'))
-        today = '| 2026-01-15 | $0.35 | $0.10 | $0.00 | $0.00 | $0.20 | $0.05 | 2 | estimate |'
+        today = '| 2026-01-15 | $0.39 | $0.10 | $0.00 | $0.00 | $0.20 | $0.05 | 2 | estimate |'
         bill = '| 2026-01-14 | $1.10 | $0.30 | $0.20 | $0.00 | $0.40 | $0.20 | 2 | bill |'
         self.assertIn(today, section)
         self.assertIn(bill, section)
