@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import chdir, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import chdir, contextmanager, redirect_stderr, redirect_stdout, suppress
 from dataclasses import asdict, replace
 from io import BytesIO, StringIO
 from datetime import UTC, datetime, timedelta
@@ -257,7 +257,7 @@ elif name == 'cargo':
                                                 'progress': str(progress), 'progress_seconds': '1'})
         tools = self.root / 'guest-tools'
         tools.mkdir()
-        fake = r"""import json, os, shutil, sys, time
+        fake = r"""import json, os, shutil, signal, subprocess, sys, time
 from pathlib import Path
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]
@@ -332,7 +332,7 @@ elif name == 'curl':
                 shutil.copyfile(source, destination)
         else:
             shutil.copyfile(source, args[-1])
-            if source.name == 'finished.json' and archive_mode == 'test deadline':
+            if source.name == 'finished.json' and archive_mode and archive_mode.endswith(' deadline'):
                 source.with_name('archive-result-published').write_text(str(time.time()))
     if '--write-out' in args:
         print('\n' + str(status), end='')
@@ -351,7 +351,26 @@ elif name == 'cargo':
             assert os.environ['FIXTURE_TEST_SETTING'] == 'enabled'
             assert os.environ['WGPU_BACKEND'] == 'vulkan'
             target.mkdir()
-            if archive_mode == 'test deadline':
+            if archive_mode == 'test group deadline':
+                child = subprocess.Popen([sys.executable, '-c',
+                    'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+                    'print("ready", flush=True); time.sleep(25)'], process_group=0,
+                    stdout=subprocess.PIPE, text=True)
+                assert child.stdout.readline() == 'ready\n'
+                child.stdout.close()
+
+                def kill_test(signum, frame):
+                    child.kill()
+                    child.wait()
+                    sys.exit(1)
+
+                def stop_test(signum, frame):
+                    child.terminate()
+                    signal.signal(signal.SIGTERM, kill_test)
+
+                signal.signal(signal.SIGTERM, stop_test)
+                (target.parent / 'archive-test-pid').write_text(str(child.pid))
+            if archive_mode in ('test deadline', 'test group deadline'):
                 (target.parent / 'archive-nextest-pid').write_text(str(os.getpid()))
                 print('Waiting for the test deadline', file=sys.stderr, flush=True)
                 wait_for_progress('test start', 'Waiting for the test deadline')
@@ -586,22 +605,41 @@ elif name == 'cargo':
         trial.write_json(folder / 'manifest.json', run_manifest)
         _ = guest.write_text(trial.guest_program().replace(
             "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1))
+        _ = (tools / 'sitecustomize.py').write_text('''import hashlib, os, time
+from pathlib import Path
+
+file_digest = hashlib.file_digest
+
+def slow_archive_checksum(content, algorithm):
+    archive = Path(os.environ['FIXTURE_ARCHIVE_PATH'])
+    if archive.is_file() and os.path.samestat(archive.stat(), os.fstat(content.fileno())):
+        archive.with_name('archive-checksum-pid').write_text(str(os.getpid()))
+        time.sleep(13)
+    return file_digest(content, algorithm)
+
+hashlib.file_digest = slow_archive_checksum
+''')
         for mode, payload, code, reason in (
             ('verified download', b'fixture archive', 0, ''),
             ('truncated download', b'truncated', 1, 'wrong size'),
             ('bad checksum', b'fixture archive'.upper(), 1, 'wrong checksum'),
             ('test deadline', b'fixture archive', 124, 'The Hana archive run reached its test deadline'),
+            ('checksum deadline', b'fixture archive', 1, 'The Hana archive checksum reached its deadline'),
+            ('test group deadline', b'fixture archive', 124, 'The Hana archive run reached its test deadline'),
         ):
             with self.subTest(archive_run=mode):
                 progress.unlink(missing_ok=True)
                 finished.unlink(missing_ok=True)
                 archive_path.unlink(missing_ok=True)
                 _ = upload.write_bytes(payload)
-                stop_at = int(time.time()) + (11 if mode == 'test deadline' else TEST_HANG_GUARD_SECS)
+                deadline_case = mode.endswith(' deadline')
+                stop_at = int(time.time()) + (11 if deadline_case else TEST_HANG_GUARD_SECS)
                 trial.write_json(folder / 'links.json', {**links, 'archive_get': str(upload),
                     'archive_stop_at': str(stop_at), 'archive_storage_cost_usd': '0.0042'})
+                slow_checksum = ({'PYTHONPATH': str(tools), 'FIXTURE_ARCHIVE_PATH': str(archive_path)}
+                                 if mode == 'checksum deadline' else {})
                 completed = subprocess.run([sys.executable, str(guest)], capture_output=True, text=True,
-                    timeout=TEST_HANG_GUARD_SECS, env={**environment, 'FIXTURE_VULKAN': hardware,
+                    timeout=TEST_HANG_GUARD_SECS, env={**environment, **slow_checksum, 'FIXTURE_VULKAN': hardware,
                         'FIXTURE_NEXTEST_VERSION': 'cargo-nextest 0.9.143', 'FIXTURE_ARCHIVE_MODE': mode})
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 actual = trial.nextest_result(trial.read_json(finished), 'fixture-attempt', run_manifest)
@@ -611,6 +649,11 @@ elif name == 'cargo':
                 self.assertEqual(actual.storage_cost_usd, 0.0042)
                 if reason:
                     self.assertIn(reason, actual.stderr)
+                if deadline_case:
+                    self.assertLess(float((folder / 'archive-result-published').read_text()), stop_at)
+                if mode == 'checksum deadline':
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(int((folder / 'archive-checksum-pid').read_text()), 0)
                 calls = folder / 'cargo-invocations'
                 if code == 1:
                     self.assertFalse(calls.exists())
@@ -620,7 +663,6 @@ elif name == 'cargo':
                         self.assertEqual((actual.stdout, actual.stderr), (NEXTEST_PASSED, NEXTEST_PLAN))
                     else:
                         self.assertIn('Waiting for the test deadline', progress.read_text())
-                        self.assertLess(float((folder / 'archive-result-published').read_text()), stop_at)
                         with self.assertRaises(ProcessLookupError):
                             os.kill(int((folder / 'archive-nextest-pid').read_text()), 0)
                     self.assertGreater(actual.test_minutes, 0)
@@ -632,6 +674,15 @@ elif name == 'cargo':
                     calls.unlink()
                     shutil.rmtree(folder / 'target')
                 shutil.rmtree(folder / 'source')
+                if mode == 'test group deadline':
+                    pid = int((folder / 'archive-test-pid').read_text())
+                    try:
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(pid, 0)
+                    except AssertionError:
+                        with suppress(ProcessLookupError):
+                            os.kill(pid, signal.SIGKILL)
+                        raise
 
     def test_a_cargo_step_passes_on_its_exit_status_alone(self) -> None:
         cargo = trial.HanaGpuRequest(('--workspace',), ('g6.2xlarge',), step=trial.CargoStep('check'))

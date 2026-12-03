@@ -75,6 +75,7 @@ HANA_ARCHIVE = 'hana_archive'
 HANA_ARCHIVE_RUN = 'hana_archive_run'
 HANA_ARCHIVE_RUN_ARGUMENTS = ('--profile', 'ci', '-E', '(group(gpu) | group(gpu-render))')
 ARCHIVE_RUN_RESULT_PREPARE_SECONDS = 5
+ARCHIVE_RUN_SIGNAL_GRACE_SECONDS = 2
 ARCHIVE_RUN_DEADLINE_EXIT = 124
 ARCHIVE_RUN_DEADLINE_REASON = 'The Hana archive run reached its test deadline'
 ARCHIVE_SINGLE_PUT_BYTES = 5_000_000_000
@@ -1815,7 +1816,20 @@ def download_hana_archive(path: Path, archive: dict[str, object], links: dict[st
     minutes = (time.monotonic() - started) / 60
     if path.stat().st_size != size:
         raise ValueError('The downloaded Hana archive has the wrong size')
-    if digest(path) != archive['archive_sha256']:
+    # Use a process so a blocked checksum cannot delay the result.
+    with open_regular_input(path) as descriptor:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError('The Hana archive checksum reached its deadline')
+        try:
+            checksum = subprocess.run([sys.executable, '-c',
+                "import hashlib, sys; print(hashlib.file_digest(sys.stdin.buffer, 'sha256').hexdigest())"],
+                stdin=descriptor, capture_output=True, text=True, check=True, timeout=remaining).stdout.strip()
+        except subprocess.TimeoutExpired:
+            raise ValueError('The Hana archive checksum reached its deadline') from None
+        except subprocess.CalledProcessError as error:
+            raise ValueError(f'The Hana archive checksum exited with status {error.returncode}') from None
+    if checksum != archive['archive_sha256']:
         raise ValueError('The downloaded Hana archive has the wrong checksum')
     return minutes
 
@@ -1893,9 +1907,18 @@ def wait_for_measured_cargo(process: subprocess.Popen[bytes], root: Path, links:
         try:
             status = process.wait(timeout=deadline - time.monotonic() if deadline < math.inf else None)
         except subprocess.TimeoutExpired:
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-            _ = process.wait()
+            # The second SIGTERM tells nextest to kill its remaining test groups.
+            for _ in range(2):
+                process.terminate()
+                try:
+                    _ = process.wait(timeout=ARCHIVE_RUN_SIGNAL_GRACE_SECONDS)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+            else:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                _ = process.wait()
             _ = os.write(stderr_fd, ('\n' + ARCHIVE_RUN_DEADLINE_REASON + '\n').encode())
             status = ARCHIVE_RUN_DEADLINE_EXIT
         return status, (time.monotonic() - started) / 60
@@ -2113,6 +2136,7 @@ def guest_program(*, require_hardware_vulkan: bool = True) -> str:
             + 'from typing import cast\nimport hashlib, json, math, os, re, shlex, shutil, signal, subprocess, sys, tarfile, time\n'
             + f'GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS = {GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS}\n'
             + f'ARCHIVE_RUN_RESULT_PREPARE_SECONDS = {ARCHIVE_RUN_RESULT_PREPARE_SECONDS}\n'
+            + f'ARCHIVE_RUN_SIGNAL_GRACE_SECONDS = {ARCHIVE_RUN_SIGNAL_GRACE_SECONDS}\n'
             + f'ARCHIVE_RUN_DEADLINE_EXIT = {ARCHIVE_RUN_DEADLINE_EXIT}\n'
             + f'ARCHIVE_RUN_DEADLINE_REASON = {ARCHIVE_RUN_DEADLINE_REASON!r}\n'
             + f'HANA_TEST_ENVIRONMENT = {HANA_TEST_ENVIRONMENT!r}\n'
