@@ -84,17 +84,26 @@ def user_time($fmt):
 # The window as agent_notes last read it for this session's account label
 # (~/.local/state/agent-notes/by-label.json), which is the number the quota
 # alerts use. The response's own figure is a different counter and lags it.
-# That reading stands only while it is under 10 minutes old and its window has
-# not reset; otherwise the response's figure does, so the line never goes blank.
-def window($name; $live):
-  (($ARGS.named.labels // [])[0] // {} | .[(($ARGS.named.account // "") | gsub(" "; ""))] // {} | .[$name] // null) as $stored
+# Use saved readings for ten minutes or until the reset, whichever comes first.
+def label_window($name):
+  (($ARGS.named.labels // [])[0] | objects)
+  | .[(($ARGS.named.account // "") | gsub(" "; ""))] | objects | .[$name] | objects;
+
+def stored_window($name; $time):
+  (label_window($name) // null) as $stored
   | if ($stored | type) == "object"
-       and ($stored.at | type) == "number" and (now - $stored.at) <= 600
-       and (($stored.resets_at | type) != "number" or $stored.resets_at > now)
+       and ($stored.at | type) == "number" and ($time - $stored.at) <= 600
+       and (($stored.resets_at | type) != "number" or $stored.resets_at > $time)
        and ($stored.left | type) == "number"
-    then {used_percentage: (100 - $stored.left), resets_at: $stored.resets_at}
-    else $live
+    then $stored
+    else empty
     end;
+
+def window($name; $live):
+  (stored_window($name; now) | {used_percentage: (100 - .left), resets_at: .resets_at}) // $live;
+
+def fable_percent($config):
+  $ARGS.named.fable_display | objects | .left as $left | .text | level_color($config; "left"; $left);
 
 # "<label> <N>% left", then " until <reset time>" when the window carries one.
 def usage($config; $label; $window; $fmt):
@@ -125,7 +134,12 @@ def usage($config; $label; $window; $fmt):
    elif ($full | startswith($home + "/")) then "~" + $full[($home | length):]
    else $full end) as $path
 | ((.model.display_name // "")
-   + (if (.effort.level // "") == "" then "" else " " + .effort.level end)) as $m
+   + (if (.effort.level // "") == "" then "" else " " + .effort.level end)
+   + (if (.model.display_name // "") != "" and $account != "" and ($account | contains("@") | not)
+         and any(.model.display_name, .model.id;
+                 strings | test("^(claude[- ])?fable($|[^a-z])"; "i"))
+      then ((" " + fable_percent($colors)) // "")
+      else "" end)) as $m
 | ([
      ($render.assignment // "" | select(. != "") | color($colors; "role." + $render.role)),
      $path,

@@ -2737,13 +2737,14 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
     def _fable_rate_fixture(self, earlier_left: int = 43) -> accounts.StatusReading:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=39\nrate.last_rise_reach_minutes=81\n")
         reset = AT + timedelta(days=2)
-        records = ({"account": label, "at": (AT - timedelta(minutes=age)).isoformat(),
-                    "fable_remaining": left, "fable_reset": reset.isoformat()}
-                   for age in (39, 30, 21, 12, 3)
-                   for label, left in (("claude1", earlier_left if age > 12 else 42), ("claude2", 42)))
-        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        labels = {label: f"{label}@example.invalid" for label in ("claude1", "claude2")}
+        for age in (39, 30, 21, 12, 3, 0):
+            reports = [agent_accounts.Report("Claude", email=login, quotas=[agent_accounts.Quota("Weekly", 40, reset)],
+                        weekly_fable=agent_accounts.Quota(agent_accounts.FABLE_WEEKLY_QUOTA_LABEL, 100 - left, reset))
+                       for login, left in zip(labels.values(), (earlier_left if age > 12 else 42, 42))]
+            usage_store.save(reports, AT - timedelta(minutes=age), labels)
         return accounts.StatusReading(tuple(
-            self._fable_status_row(label, observed=AT, reset=reset) for label in ("claude1", "claude2")
+            self._fable_status_row(label, observed=AT, reset=reset) for label in labels
         ), (), (), timezone.utc, AT)
 
     def test_fable_left_estimates_and_shares_the_text_with_move_targets(self) -> None:
@@ -2771,10 +2772,46 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         ):
             with self.subTest(observed=observed, reset=reset):
                 row = self._fable_status_row("claude1", observed=observed, reset=reset)
+                report = agent_accounts.Report("Claude", email=row.login, quotas=[agent_accounts.Quota("Weekly", 40, reset)],
+                    weekly_fable=agent_accounts.Quota(agent_accounts.FABLE_WEEKLY_QUOTA_LABEL, 58, reset))
+                usage_store.save([report], observed, {row.label: row.login})
                 markup = accounts_page.board(replace(fixture, rows=(row,)))
                 cell = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
                 self.assertIn(f">{expected}</span></td>", cell)
                 self.assertNotIn(">41.", cell)
+
+    def test_fable_left_uses_whole_percent_when_the_observation_time_is_unavailable(self) -> None:
+        fixture = self._fable_rate_fixture()
+        _ = usage_store.label_file().write_text(json.dumps({"claude1": {"weekly_fable": {
+            "left": 43, "account_id": usage_store.fable_account_id(fixture.rows[0].login),
+        }}}))
+        markup = accounts_page.board(replace(fixture, rows=fixture.rows[:1]))
+        cell = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
+        self.assertIn('<span class="success">43%</span>', cell)
+
+    def test_fable_left_uses_only_the_current_accounts_snapshot(self) -> None:
+        fixture = self._fable_rate_fixture()
+        row = fixture.rows[0]
+        for current, expected in (
+            (replace(row, login=row.login.upper()), '<span class="success">41.7%</span>'),
+            (replace(row, login="replacement@example.invalid", fable_left_percent=64), '<span class="success">64%</span>'),
+            (replace(row, login="", fable_left_percent=accounts.StatusUnavailable()), f"{accounts_page.DASH}</td>"),
+        ):
+            with self.subTest(expected=expected):
+                markup = accounts_page.board(replace(fixture, rows=(current,)))
+                cell = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
+                self.assertIn(f'<td class="right">{expected}', cell)
+                self.assertEqual("41.7%" in cell, "41.7%" in expected)
+
+    def test_fable_snapshot_uses_the_unrounded_measurement_for_color(self) -> None:
+        row = status_row("claude1")
+        reset = AT + timedelta(days=1)
+        report = agent_accounts.Report("Claude", email=row.login, quotas=[agent_accounts.Quota("Weekly", 40, reset)],
+            weekly_fable=agent_accounts.Quota(agent_accounts.FABLE_WEEKLY_QUOTA_LABEL, 99.6, reset))
+        usage_store.save([report], AT, {row.label: row.login})
+        markup = accounts_page.board(accounts.StatusReading((row,), (), (), timezone.utc, AT))
+        cell = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
+        self.assertIn('<span class="success">0%</span>', cell)
 
     def test_fable_left_uses_whole_percent_when_the_reset_cannot_be_verified(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=39\nrate.last_rise_reach_minutes=81\n")
@@ -2783,17 +2820,15 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         unknown = note_file.NoResetKnown()
         for current_reset, earlier_reset in ((unknown, previous_reset), (reset, previous_reset), (reset, unknown)):
             with self.subTest(current_reset=current_reset, earlier_reset=earlier_reset):
-                records: list[dict[str, str | int]] = []
-                for age, left in ((39, 60), (28, 58), (18, 100), (8, 100)):
-                    record: dict[str, str | int] = {"account": "claude1", "fable_remaining": left,
-                                                   "at": (AT - timedelta(minutes=age)).isoformat()}
-                    sample_reset = earlier_reset if age > 23 else reset
-                    if isinstance(sample_reset, datetime):
-                        record["fable_reset"] = sample_reset.isoformat()
-                    records.append(record)
-                _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records),
-                                                    encoding="utf-8")
+                usage_store.store_file().unlink(missing_ok=True)
                 row = self._fable_status_row("claude1", observed=AT, reset=current_reset, left=100)
+                for age, left in ((39, 60), (28, 58), (18, 100), (8, 100), (0, 100)):
+                    sample_reset = earlier_reset if age > 23 else reset if age > 0 else current_reset
+                    report = agent_accounts.Report("Claude", email=row.login,
+                        quotas=[agent_accounts.Quota("Weekly", 40, reset)],
+                        weekly_fable=agent_accounts.Quota(agent_accounts.FABLE_WEEKLY_QUOTA_LABEL, 100 - left,
+                            sample_reset if isinstance(sample_reset, datetime) else None))
+                    usage_store.save([report], AT - timedelta(minutes=age), {row.label: row.login})
                 reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
                 markup = accounts_page.board(reading)
                 cell = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]

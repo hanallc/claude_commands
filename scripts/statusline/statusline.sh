@@ -24,10 +24,15 @@ legacy_home=
 staff="${STAFF_FILE:-$HOME/.local/state/staff/staff.json}"
 [ -f "$staff" ] && [ -r "$staff" ] || staff=/dev/null
 
+config_dir="${CONF_DIR:-$statusline/../../config}"
 labels="$HOME/.local/state/agent-notes/by-label.json"
+account_settings="$config_dir/accounts.conf"
+if [ -f "$labels" ] && [ -f "$account_settings" ] && [ "$account_settings" -nt "$labels" ]; then
+  CONF_DIR="$config_dir" "$statusline/../lib/py" --isolated -c \
+    'from scripts.whoami.usage_store import refresh_fable_snapshot; refresh_fable_snapshot()' </dev/null || :
+fi
 [ -r "$labels" ] || labels=/dev/null
 
-config_dir="${CONF_DIR:-$statusline/../../config}"
 colors="$config_dir/statusline.conf"
 [ -r "$colors" ] || colors=/dev/null
 [ -z "${CONF_READ_LOG:-}" ] || [ "$colors" = /dev/null ] || conf_record statusline
@@ -102,35 +107,50 @@ render_fresh() {
   printf '%s' "${result%.}"
 }
 
+# Keep trailing newlines from the input for the Python fallback.
+prepared=$(jq -Rrs --arg pwd "$PWD" --arg staff "$staff" --arg runtime "$statusline" --arg account "$account" '
+  . as $raw | fromjson
+  | if type == "object" then . else error("Expected one status payload") end
+  | (if has("session_id") then .session_id else "" end) as $id
+  | ((try .workspace.current_dir catch null) // .cwd // "") as $folder
+  | (if ($id | type) == "string" and ($id | test("\\A[A-Za-z0-9_-]{0,128}\\z"))
+        and ($folder | type) == "string"
+        and ((.workspace // {}) | type) == "object" then "s-" + $id else "" end),
+    ([$id, $folder, $pwd, $staff, $runtime, $ENV.HOME, $ENV.FOR_YOU_ACTIONS_DIR, $ENV.REBUILD_NEEDS_DIR,
+      $ENV.SHOWRUNNER_STATE_DIR, $ENV.NOTIFIER_STATE_DIR, $ENV.CONF_DIR, $ENV.USER_ZONE]
+      | tojson),
+    (if $account != "" and any(.model.display_name, .model.id;
+        strings | test("^(claude[- ])?fable($|[^a-z])"; "i")) then "fable" else "" end),
+    ($raw + ".")
+') || exit 1
+session=${prepared%%"$newline"*}
+prepared=${prepared#*"$newline"}
+render_key=${prepared%%"$newline"*}
+prepared=${prepared#*"$newline"}
+model_scope=${prepared%%"$newline"*}
+payload=${prepared#*"$newline"}
+payload=${payload%.}
+
+if [ "$model_scope" = fable ]; then
+  fable_display=$("$statusline/../lib/py" --isolated -c '
+import json, sys
+from scripts.whoami.usage_store import statusline_fable_display
+print(json.dumps(statusline_fable_display(sys.argv[1])))
+' "$account" </dev/null) || fable_display=null
+  set -- --argjson fable_display "$fable_display" "$@"
+fi
+
 if [ "${STATUSLINE_SYSTEM:-$(uname -s)}" = Linux ]; then
-  # Keep trailing newlines from the input for the Python fallback.
-  prepared=$(jq -Rrs --arg pwd "$PWD" --arg staff "$staff" --arg runtime "$statusline" '
-    . as $raw | fromjson
-    | if type == "object" then . else error("Expected one status payload") end
-    | (if has("session_id") then .session_id else "" end) as $id
-    | ((try .workspace.current_dir catch null) // .cwd // "") as $folder
-    | (if ($id | type) == "string" and ($id | test("\\A[A-Za-z0-9_-]{0,128}\\z"))
-          and ($folder | type) == "string"
-          and ((.workspace // {}) | type) == "object" then "s-" + $id else "" end),
-      ([$id, $folder, $pwd, $staff, $runtime, $ENV.HOME, $ENV.FOR_YOU_ACTIONS_DIR, $ENV.REBUILD_NEEDS_DIR,
-        $ENV.SHOWRUNNER_STATE_DIR, $ENV.NOTIFIER_STATE_DIR, $ENV.CONF_DIR, $ENV.USER_ZONE]
-        | tojson),
-      ($raw + ".")
-  ') || exit 1
-  session=${prepared%%"$newline"*}
-  prepared=${prepared#*"$newline"}
-  render_key=${prepared%%"$newline"*}
-  payload=${prepared#*"$newline"}
-  payload=${payload%.}
   state="${SHOWRUNNER_STATE_DIR:-$HOME/.local/state/showrunner}"
   if [ -n "$session" ]; then
     render_fresh "$state/counts/statusline-render-v2/$session" "$@" && exit 0
   else
     render_key=
   fi
-  printf '%s' "$payload" | CONF_DIR="$config_dir" STAFF_FILE="$staff" STATUSLINE_RENDER_KEY="$render_key" \
-    "$statusline/../lib/py" --isolated "$statusline/assignment.py" "$@"
-  exit $?
+else
+  render_key=
 fi
 
-CONF_DIR="$config_dir" STAFF_FILE="$staff" exec "$statusline/../lib/py" --isolated "$statusline/assignment.py" "$@"
+printf '%s' "$payload" | CONF_DIR="$config_dir" STAFF_FILE="$staff" STATUSLINE_RENDER_KEY="$render_key" \
+  "$statusline/../lib/py" --isolated "$statusline/assignment.py" "$@"
+exit $?

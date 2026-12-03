@@ -37,6 +37,7 @@ from scripts.review_links import for_you
 from scripts.agents import remote
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.statusline import adhoc_items, assignment, rebuild_row
+from scripts.whoami import agent_accounts, usage_store
 
 PROGRAM = Path(__file__).with_name("statusline.jq")
 CONSOLE_HOST_SHELL = "export STATUSLINE_SYSTEM=Linux; "
@@ -118,7 +119,7 @@ def fixture_command(root: Path, *, rebuild_cache: str = "~/.local/state/showrunn
 
 
 def status_lines(*inputs: object, labels: Path | None = None, account: str = "claude1",
-                 colors: Path | str = "",
+                 colors: Path | str = "", fable_window: usage_store.LabelFableWindow | None = None,
                  rebuild: str = "", adhoc: str = "", staff_text: str = "", **marks: str) -> list[str]:
     """Run statusline.jq once over every input and return its output lines.
 
@@ -129,6 +130,8 @@ def status_lines(*inputs: object, labels: Path | None = None, account: str = "cl
     branch = assignment.current_branch(cast(dict[str, object], inputs[0]), "/tmp") if role == "unit-director" else ""
     stdin = "\n".join(json.dumps(each) for each in inputs)
     stored = [] if labels is None else ["--slurpfile", "labels", str(labels)]
+    if (display := usage_store.fresh_fable_display(fable_window, datetime.now(timezone.utc))) is not None:
+        stored.extend(("--argjson", "fable_display", json.dumps(display)))
     parent = ["--arg", "assignment", label, "--arg", "role", role,
               "--arg", "rebuild", rebuild, "--arg", "adhoc", adhoc, "--arg", "branch", branch,
               "--arg", "for_you", marks.pop("for_you", "")]
@@ -1001,6 +1004,43 @@ class StoredReadingTests(unittest.TestCase):
     def weekly(self, left: float, at: int, resets_at: int | None) -> dict[str, object]:
         return {"weekly": {"left": left, "resets_at": resets_at, "at": at}}
 
+    def test_fable_left_shows_the_text_and_uses_the_raw_value_for_color(self) -> None:
+        payload = {**self.live, "model": {"display_name": "Fable 5.2", "id": "claude-fable-5-2"},
+                   "effort": {"level": "high"},
+                   "context_window": ContextWindow(total_input_tokens=12_640, context_window_size=100_000)}
+        colors = fixture_colors(self.directory / "statusline.conf")
+        for left, expected, color in ((87, "87", 92), (100, "100", 92), (5.2, "5", 93),
+                                      (5.04, "5", 93), (0, "0", 91)):
+            with self.subTest(left=left):
+                window = usage_store.LabelFableWindow(left=left, display_text=usage_store.measured_fable_text(left),
+                                                     at=self.now - 60, resets_at=self.reset)
+                line = status_lines(payload, account="claude 7", fable_window=window, colors=colors)[1]
+                self.assertTrue(line.startswith(
+                    f"claude7 | Fable 5.2 high \x1b[{color}m{expected}%\x1b[0m | \x1b[92m12,640\x1b[0m | weekly "))
+
+    def test_fable_model_omits_missing_stale_or_reset_readings(self) -> None:
+        payload = {**self.live, "model": {"display_name": "Fable 5.2"}, "effort": {"level": "high"}}
+        expected = ("claude1 | Fable 5.2 high | weekly 3% left until "
+                    + user_time(self.now + 86400, "%a %H:%M %Z"))
+        for window in (None, usage_store.LabelFableWindow(left=87, display_text="87%", at=self.now - 601, resets_at=self.reset),
+                       usage_store.LabelFableWindow(left=87, display_text="87%", at=self.now - 60, resets_at=self.now - 1)):
+            with self.subTest(window=window):
+                self.assertEqual(status_lines(payload, fable_window=window)[1], expected)
+
+    def test_fable_model_omits_readings_without_a_valid_observation_time(self) -> None:
+        payload = {"model": {"display_name": "Fable 5.2"}}
+        for observation in ({}, {"at": None}, {"at": "unknown"}):
+            with self.subTest(observation=observation):
+                labels = self.labels({"claude1": {"weekly_fable": {"left": 87, **observation}}})
+                with patch.object(usage_store, "label_file", return_value=labels):
+                    window = usage_store.read_fable_snapshot()["claude1"]
+                self.assertEqual(status_lines(payload, fable_window=window)[1], "claude1 | Fable 5.2")
+
+    def test_opus_model_omits_the_fable_reading(self) -> None:
+        payload = {**self.live, "model": {"display_name": "Opus 5.5"}, "effort": {"level": "high"}}
+        window = usage_store.LabelFableWindow(left=87, display_text="87%", at=self.now - 60, resets_at=self.reset)
+        self.assertEqual(status_lines(payload, fable_window=window), status_lines(payload))
+
     def test_a_fresh_reading_for_the_label_replaces_the_response_figure(self) -> None:
         path = self.labels({"claude1": self.weekly(2.0, self.now - 120, self.reset)})
         self.assertEqual(
@@ -1351,6 +1391,87 @@ class RoleTests(ConfiguredShellTests):
         result = subprocess.run(["/bin/sh", "-c", self.shell_command], input=payload, capture_output=True,
                                 text=True, check=True, env=environment, cwd=self.home)
         self.assertEqual(result.stdout, payload)
+
+    def test_shell_refreshes_the_fable_snapshot_after_a_settings_change(self) -> None:
+        configuration = self.home / ".claude7"
+        configuration.mkdir()
+        _ = (configuration / "account-label").write_text("claude7\n", encoding="utf-8")
+        login = "fixture@example.invalid"
+        _ = (configuration / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": login}}))
+        settings = self.runtime / "config/accounts.conf"
+        self.addCleanup(settings.unlink, missing_ok=True)
+        _ = write_config_fixture(settings, "rate.lookback_minutes=8\nrate.last_rise_reach_minutes=30\n")
+        observed = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=1)
+        reset = observed + timedelta(days=1)
+        directory = self.home / ".local/state/agent-notes"
+        notes = str(self.home / "notes")
+        with patch.dict(os.environ, {"HOME": str(self.home), "CONF_DIR": str(settings.parent), "AGENT_NOTES_DIR": notes}):
+            for age, left in ((12, 43), (10, 42), (0, 42)):
+                usage_store.save([agent_accounts.Report(
+                    "Claude", email=login, source=agent_accounts.ClaudeDirectorySource(configuration),
+                    quotas=[agent_accounts.Quota("Weekly", 40, reset)],
+                    weekly_fable=agent_accounts.Quota(agent_accounts.FABLE_WEEKLY_QUOTA_LABEL, 100 - left, reset))],
+                    observed - timedelta(minutes=age))
+        payload = {"model": {"display_name": "Fable 5.2"}}
+        marks = {"CLAUDE_CONFIG_DIR": str(configuration), "AGENT_NOTES_DIR": notes}
+        weekly = " | weekly 60% left until " + user_time(int(reset.timestamp()), "%a %H:%M %Z")
+        self.assertEqual(ANSI.sub("", self.command_lines(payload, **marks)[1]), "claude7 | Fable 5.2 41.1%" + weekly)
+        saved = (directory / "usage.json").read_bytes()
+        _ = write_config_fixture(settings, "rate.last_rise_reach_minutes=1\n")
+        labels = directory / "by-label.json"
+        os.utime(labels, (0, 0))
+        self.assertEqual(ANSI.sub("", self.command_lines(payload, **marks)[1]), "claude7 | Fable 5.2 42%" + weekly)
+        refreshed = labels.stat()
+        self.assertGreaterEqual(refreshed.st_mtime_ns, settings.stat().st_mtime_ns)
+        self.assertEqual(ANSI.sub("", self.command_lines(payload, **marks)[1]), "claude7 | Fable 5.2 42%" + weekly)
+        self.assertEqual((labels.stat().st_ino, labels.stat().st_mtime_ns), (refreshed.st_ino, refreshed.st_mtime_ns))
+        self.assertEqual((directory / "usage.json").read_bytes(), saved)
+
+    def test_shell_renders_fable_from_the_snapshot_with_an_unreadable_config(self) -> None:
+        configuration = self.home / ".claude7"
+        configuration.mkdir()
+        _ = (configuration / "account-label").write_text("claude7\n", encoding="utf-8")
+        login = "fixture@example.invalid"
+        _ = (configuration / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": login}}))
+        labels = self.home / ".local/state/agent-notes/by-label.json"
+        labels.parent.mkdir(parents=True)
+        settings = self.runtime / "config/accounts.conf"
+        settings.mkdir()
+        self.addCleanup(settings.rmdir)
+        now = int(time.time())
+        for changes, expected in (([[0, "41.1%"]], "41.1"), ([], "42")):
+            _ = labels.write_text(json.dumps({"claude7": {"weekly_fable": {
+                "account_id": usage_store.fable_account_id(login),
+                "left": 42, "display_text": "42%", "at": now - 60, "resets_at": now + 3600, "display_changes": changes,
+            }}}), encoding="utf-8")
+            line = self.command_lines({"model": {"display_name": "Fable 5.2"}},
+                                      CLAUDE_CONFIG_DIR=str(configuration))[1]
+            self.assertEqual(ANSI.sub("", line), f"claude7 | Fable 5.2 {expected}%")
+
+    def test_shell_uses_the_current_fable_measurement_when_the_snapshot_account_changes(self) -> None:
+        configuration = self.home / ".claude7"
+        configuration.mkdir()
+        _ = (configuration / "account-label").write_text("claude7\n", encoding="utf-8")
+        identity = configuration / ".claude.json"
+        login = "fixture@example.invalid"
+        previous = "previous@example.invalid"
+        observed = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=1)
+        reset = observed + timedelta(days=1)
+        with patch.dict(os.environ, {"HOME": str(self.home)}):
+            report = agent_accounts.Report("Claude", email=login,
+                quotas=[agent_accounts.Quota("Weekly", 40, reset)],
+                weekly_fable=agent_accounts.Quota(agent_accounts.FABLE_WEEKLY_QUOTA_LABEL, 36, reset))
+            usage_store.save([report], observed, {})
+            _ = usage_store.label_file().write_text(json.dumps({"claude7": {"weekly_fable": {
+                "account_id": usage_store.fable_account_id(previous), "left": 42, "at": observed.timestamp(),
+                "resets_at": reset.timestamp(), "display_changes": [[0, 415]],
+            }}}))
+        payload = {"model": {"display_name": "Fable 5.2"}}
+        for email, suffix in ((previous, " 41.5%"), (login, " 64%"), ("", "")):
+            with self.subTest(suffix=suffix):
+                _ = identity.write_text(json.dumps({"oauthAccount": {"emailAddress": email}}))
+                line = self.command_lines(payload, CLAUDE_CONFIG_DIR=str(configuration))[1]
+                self.assertEqual(ANSI.sub("", line), f"claude7 | Fable 5.2{suffix}")
 
     def test_reset_times_take_the_zone_from_the_setting_and_its_label(self) -> None:
         reset = int(datetime(2026, 12, 3, 12, tzinfo=timezone.utc).timestamp())
