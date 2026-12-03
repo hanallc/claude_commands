@@ -687,8 +687,8 @@ if(example.filterOn){
 
     def test_script_version_includes_the_schedule_templates(self) -> None:
         self.assertEqual(list_page.SCRIPT_VERSION, page_version.script_version(
-            change_page.DOCUMENT_ASSETS, list_page.STYLE, studio_page.STYLE, list_page.DIALOGS,
-            list_page.SCHEDULE_TEMPLATES, list_page.SCRIPT))
+            change_page.DOCUMENT_ASSETS, list_page.STYLE, studio_page.STYLE, list_page.INLINE_ITEM_STYLE,
+            list_page.DIALOGS, list_page.SCHEDULE_TEMPLATES, list_page.SCRIPT))
 
     def test_studio_shows_list_rows_and_one_set_of_producer_tabs(self) -> None:
         items = self.fixture_items()
