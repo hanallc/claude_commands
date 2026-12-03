@@ -38,7 +38,7 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 from scripts.accounts import outage_alerts
-from scripts.aws_target import config as aws_config, hana_result, ledger
+from scripts.aws_target import config as aws_config, gate_dispatch, hana_result, ledger
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.aws_target.hana_generation import HanaHostGeneration
 from scripts.aws_target.ledger_test_support import account_fixture_path, install_cost_settings, numeric_settings, text_setting
@@ -1896,6 +1896,114 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertIn("Targets  claude-aws only", text)
         self.assertNotIn("unavailable", text.splitlines()[0])
 
+    def test_running_prices_require_a_link_to_the_aws_launch(self) -> None:
+        base = reservation_reading()
+        now = base.explanation.now
+        folder = "/fixture/claude_commands"
+        run = LiveBuildRun(8123, "12345", now - 30)
+        target = "claude-aws"
+        destination = placement.PlacementDestination("scaler", target, target, RepositoryScope("claude_commands"))
+        step = GatePlacementStep("gate-session", "fixture gate", "test-affected", folder, 0,
+            admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
+            pid=admission_records.PidNotRecorded(), started_at=run.started_at,
+            assignment_host=target, owner_run=run,
+            placement_candidates=(placement.CandidateEligibility(destination, placement.AllowedHost()),))
+        unlinked = replace(step, owner_run=replace(run, start_time="54321"))
+        explained = tuple(admission_records.ExplainedRunningStep(remote, admission_records.AdmissionTimeNotRecorded(),
+            0, 0, 0, owner=key) for remote, key in ((step, "linked"), (unlinked, "unlinked")))
+        reading = replace(base, view=replace(base.view, running=(*base.view.running, step, unlinked)),
+                          explanation=replace(base.explanation, running=(*base.explanation.running, *explained)))
+
+        source = execution_identity.SourceKeyKnown("gate-source")
+        owner = placement.SubmittingOwner("natedev", run.pid, run.start_time)
+        session = placement.NoOwningSession()
+        assignment = placement.PlacementAssignment("episode", "attempt", destination, source, owner, session, now - 30)
+        claim = placement.assigned_claim_reference(assignment)
+        holder = placement.ClaimHolderIdentity("natedev", 999, "98765")
+        saved = admission_records.SavedPlacementAssignment(assignment,
+            permission=placement.PermissionConsumed(step.started_at), provider=claim, holder=holder)
+        request = wire.PlacementRequest(assignment.episode, owner, assignment.since,
+            admission_records.ProgramProfile(step.step, folder, folder,
+                admission_records.HistoryPeakSizing(0, admission_records.FirstProgramPeak(0), now)),
+            placement.PlacementConstraints(source, (), folder, "", session, ()),
+            identity=wire.Identity(step.session_id, step.session_name, step.step, folder),
+            run=wire.RunIdentity(run.pid, run.start_time))
+        state = admission_service.ServiceState({}, {}, {}, admission_records.ReadyToStart(),
+            placement_requests={assignment.episode: request}, assignments={"current": saved},
+            current_assignments={assignment.episode: "current"})
+
+        admission = memory_feed.root() / "admission"
+        admission.mkdir(parents=True, exist_ok=True)
+        (admission / "state.json").write_text(wire.encode_record(state))
+        directory = self.root / "aws"
+        directory.mkdir()
+        launch = self.root / "launched-gate"
+        launch.mkdir()
+        retry = self.root / "replacement-gate"
+        retry.mkdir()
+        launches: list[dict[str, object]] = []
+        for attempt, instance, at in ((launch, "i-original", now - 24), (retry, "i-linked", now - 3)):
+            record = attempt / "launch.json"
+            record.write_text(json.dumps({"instance": instance, "region": "eu-south-2",
+                "zone": "eu-south-2b", "arguments": {"InstanceType": "c7a.4xlarge"}}))
+            launches.append({"attempt": attempt.name, "time": at, "result": "launched", "region": "eu-south-2",
+                             "availability_zone": "eu-south-2b", "instance_type": "c7a.4xlarge"})
+        history = ledger.CostLedger(directory).launch_history_path
+        history.write_text("".join(json.dumps(row) + "\n" for row in launches))
+        path = admission / f"aws-gate-{claim.claim_id}.json"
+        binding = gate_dispatch.GateDispatchBinding(claim, path, directory,
+            self.root / "build_targets.conf", self.root / "aws_target.conf")
+        account = self.root / "aws_target.conf"
+        write_config_fixture(account, "price_max_age_seconds=3600\ncredentials_profile=fixture\n")
+        other_prices = (
+            ledger.RegionalSpotPrice("eu-south-2", "eu-south-2a", "c7a.4xlarge", Decimal("0.15"), int(now)),
+            ledger.RegionalSpotPrice("eu-south-2", "eu-south-2b", "c7a.8xlarge", Decimal("0.35"), int(now)),
+        )
+        matching_price = ledger.RegionalSpotPrice("eu-south-2", "eu-south-2b", "c7a.4xlarge", Decimal("0.1343"), int(now))
+        launch_ids: list[str] = []
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+              mock.patch.object(memory_feed, "host_name", return_value="natedev"),
+              mock.patch.object(memory_feed, "account_settings_path", return_value=account),
+              mock.patch.object(time, "time", return_value=now)):
+            for case, folders, instance, elapsed, priced in (
+                ("original", (launch,), "i-original", 24.0, True),
+                ("recovered replacement", (launch, retry), "i-linked", 12.0, True),
+                ("rate without launch time", (launch, retry), "i-linked", None, True),
+                ("original without rate", (launch,), "i-original", 24.0, False),
+                ("replacement without rate", (launch, retry), "i-linked", 12.0, False),
+            ):
+                with self.subTest(case=case):
+                    ledger.write_spot_prices(directory, (*other_prices, matching_price) if priced else other_prices)
+                    # Each case has a new snapshot at the same fixture time.
+                    memory_feed.RunningAwsPrices.zone_prices.cache_clear()
+                    path.write_text(wire.encode_record(gate_dispatch.GateDispatchRecord(binding, holder, folders=folders)))
+                    instance_data: dict[str, object] = {"InstanceId": instance, "State": {"Name": "running"}}
+                    if elapsed is not None:
+                        instance_data["LaunchTime"] = datetime.fromtimestamp(now - elapsed, UTC).isoformat()
+                    with mock.patch.object(memory_feed.AwsCli, "call",
+                                           return_value={"Reservations": [{"Instances": [instance_data]}]}) as describe:
+                        page = memory_feed.reading()
+                    describe.assert_called_once_with("describe-instances", "--instance-ids", instance, timeout_s=None)
+                    linked, unlinked_row = [row for row in page["walk"] if row.get("scaler_run")]
+                    local = [row for row in page["walk"] if row.get("queued") and row.get("machine") == "natedev"]
+                    self.assertEqual(linked.get("machine_name"), "c7a.4xlarge")
+                    observed = linked.get("launch")
+                    assert observed is not None
+                    self.assertRegex(observed["launch_id"], r"^[0-9a-f]{24}$")
+                    launch_ids.append(observed["launch_id"])
+                    self.assertEqual(observed.get("elapsed_seconds"), elapsed)
+                    self.assertEqual(linked.get("spot_price"), {"usd_per_hour": "0.1343",
+                        "source": ledger.SAVED_SPOT_PRICE, "zone": "eu-south-2b"} if priced else None)
+                    self.assertEqual((unlinked_row.get("machine_name"), unlinked_row.get("spot_price")), ("AWS", None))
+                    self.assertEqual([(row.get("machine_name"), row.get("spot_price")) for row in local],
+                                     [("natedev", None)])
+                    self.assertNotIn("launch", unlinked_row)
+                    self.assertTrue(all("launch" not in row for row in local))
+        original_id, replacement_id, untimed_id, unpriced_id, unpriced_replacement_id = launch_ids
+        self.assertNotEqual(original_id, replacement_id)
+        self.assertEqual(replacement_id, untimed_id)
+        self.assertEqual((unpriced_id, unpriced_replacement_id), (original_id, replacement_id))
+
     def test_remote_rows_show_the_reported_vcpus_memory_use_pid_and_aws_region(self) -> None:
         from scripts.build_queue import remote_use
 
@@ -2253,12 +2361,12 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertEqual(counts, {"guest": 1, "waiting": 0, "hand made": 1, "host": 0, "mac": 1})
         _, _, hand_cells = table.partition(f'data-tip="row:{hand.get("key")}" tabindex="0"')
         self.assertIn('<td class="cpu">—</td>', hand_cells.partition("</tr>")[0])
-        # The Machine cell shows the bright guest icon and the confirmation status.
+        # The icon cell keeps the guest icon. The Machine cell gives its confirmation status.
         self.assertIn('class="machine machine-icon run" data-machine="mac-linux"', table)
         # nate, 12-01 (List 1038): mac-linux shows a big Apple with a small Linux badge.
         self.assertIn('<use href="#machine-apple"></use></svg>'
                       + '<svg class="machine-badge" aria-hidden="true"><use href="#machine-linux"></use></svg>'
-                      + '</span> starting</td>', table)
+                      + '</span></td><td class="machine-label"><span class="machine" data-machine="mac-linux">Mac</span> starting</td>', table)
         text = "\n".join(tips["walk"][page["walk"].index(guest)])
         self.assertIn("Runs on  mac-linux", text)
         self.assertIn("Testing  2 of 5 modules · 40.0%", text)
@@ -2276,7 +2384,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         html = self.expected_page()
         tooltip = html.index("function field(")
         functions = html[tooltip:html.index("const tip = document.getElementById", tooltip)]
-        start = html.index("function renderWalk(")
+        start = html.index("const RUN_COST_FORMAT")
         render = (html[html.index("function rowAdd("):html.index("const queueMovePath =")]
                   + html[start:html.index("document.addEventListener('click'", start)])
         escape = html[html.index("function esc("):html.index("const consoleHidden =")]
@@ -2289,6 +2397,7 @@ const $ = id => {
 function fitLabels() {}
 const data = JSON.parse(require('fs').readFileSync(0, 'utf8'));
 staffNames.set(data.staff_names);
+runningRows = runningRowsFor(data, true, 0);
 renderWalk(data);
 process.stdout.write(JSON.stringify({
   walk:data.walk.map(row=>tipText('row:'+row.key,data)),
@@ -2371,8 +2480,7 @@ process.stdout.write(JSON.stringify({
                         self.assertTrue(machine)
                         self.assertEqual([name for _, name in machine_icons(cell)], [machine])
                     if kind == "wait":
-                        # List 1060: a waiting row has no vCPU cell; its machine cell spans the running columns after it.
-                        self.assertIn('<td class="machine" colspan="4">', cell)
+                        self.assertIn('<td class="machine" colspan="5">', cell)
                         self.assertNotIn('class="vcpus"', cell)
                         self.assertNotIn('class="cpu"', cell)
                     else:
@@ -3656,9 +3764,11 @@ process.stdout.write(JSON.stringify({
 const data = {payload};
 const fetch = async () => ({{ok:true, json:async()=>data}});
 const consoleHidden = () => false, paused = false;
-const render = () => {{}}, level = () => "ok", latest = data, $ = () => node();
+const render = () => {{}}, level = () => "ok", $ = () => node();
+const runningRowsFor = () => {{}}, runningCostsAreLive = () => line.dataset.state === "Live";
+const restartRunningCostTimer = () => {{}}, loadReport = () => {{}}, queueDrag = null;
+let runningRows;
 const nextKillRead = Infinity;
-const reportVersion = data.report_version;
 const refresh = createPageRefresh(tick);
 (async () => {{
     for (const age of [20, 45, 46]) {{
@@ -3969,6 +4079,7 @@ const refresh = createPageRefresh(tick);
               mock.patch.object(unit_labels, "unit_labels_for", return_value={"fixture": owner})):
             page = memory_feed.reading()
         grouped, = [cast(memory_feed.RunRow, row) for row in page["walk"] if row.get("group")]
+        self.assertNotIn("machine_name", grouped)
         part, = grouped["parts"]
         self.assertEqual(part.get("who_parts"), [{"kind": "staff", "text": "builder"},
             {"kind": "text", "text": " · check_rows.py"}])

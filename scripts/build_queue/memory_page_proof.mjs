@@ -113,7 +113,7 @@ const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 // nate, 11-30 (List 919): the Moved column is removed from both tables.
 // nate, 12-01 (List 1076): the Pid column is removed; the Kill tip names the pid.
-const runningHeaders = ['Stage','Done','Dur','Step','Machine','vCPU','CPU','Tokens'];
+const runningHeaders = ['Stage','Done','Dur','Step','Machine','Machine','Cost','vCPU','CPU'];
 const queuedHeaders = ['#','Done','Waiting','Step','Machine'];
 // The Machine header shows an icon; its name is the aria-label.
 const headerName = "cell => cell.getAttribute('aria-label') || cell.textContent";
@@ -217,7 +217,7 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
       const alignment = await evaluate(`(() => {
         const table = document.querySelector('.walk-table table');
         const groups = [
-          ['thead tr', 'tr[data-tip^="row:"]', ['done','duration','vcpus','cpu','tokens']],
+          ['thead tr', 'tr[data-tip^="row:"]', ['done','duration','vcpus','cpu','run-cost']],
           ['tr.queue-head', 'tr.wait', ['place','done','duration']],
         ];
         const leftBefore = [];
@@ -1248,6 +1248,7 @@ try {
           style.textContent = '* { transition: none !important; }';
           document.head.append(style);
           await ${path === 'memory_live.html' ? 'pageRefresh.refresh(true)' : 'tick()'};
+          if (typeof reportRequest !== 'undefined') await reportRequest;
           window.proofTip = (kind, index) => kind + ':' + (kind === 'row' ? latest.walk : latest.waiters)[index].key;
           window.proofRun = index => latest.walk[index].key;
           window.renderReading = render;
@@ -1984,14 +1985,14 @@ try {
             assert.deepEqual(refresh,{interval:killRefreshSeconds,text:firstStoppingText});
             killResults = [killedResult];
             const returned = await evaluate(`(async () => {
-              await tick();
+              await pageRefresh.refresh(true);
               const early = document.querySelector('#kill-results').textContent;
               const read = refreshKill;
               let reply;
               refreshKill = () => reply = read();
               try {
                 nextKillRead = performance.now();
-                await tick();
+                await pageRefresh.refresh(true);
                 await reply;
                 return {early,finished:document.querySelector('#kill-results').textContent};
               } finally {
@@ -2439,7 +2440,7 @@ try {
           const guest = {...unverified, key:'shot-guest', pid:rust.pid + 1, name:'queue: test all', unit:'queue', caller:'impl3',
             used:{kind:'RunUseUnavailable'},
             changes:'report/keep-all-long-tooltip-values-inside-the-builds-page-at-desktop-and-narrow-widths',
-            machine:'mac-linux', guest_run:{target:'mac-linux',attempt:'82ba556d347749b08184ad3ab38ea22a'},
+            machine:'mac-linux', machine_name:'Mac', guest_run:{target:'mac-linux',attempt:'82ba556d347749b08184ad3ab38ea22a'},
             targets:['natedev','mac-linux','hana-aws'], runs_on:'natedev or mac-linux or hana-aws', title:{unit:'queue',step:'test all'}};
           // admin-console is longer than every running label, so its widest word sets the label column.
           Object.assign(waiting, {unit:'admin-console',showrunner:'builds',caller:'impl3',
@@ -2628,19 +2629,23 @@ try {
                 const guestCells = await evaluate(`(() => {
                   const data = latest;
                   const cells = ${JSON.stringify(guestStates)}.map(state => {
-                    renderWalk({...data, walk:data.walk.map(row => row.key === state.key ? state : row)});
+                    const reading = {...data, walk:data.walk.map(row => row.key === state.key ? state : row)};
+                    runningRows = runningRowsFor(reading, true, performance.now());
+                    renderWalk(reading);
                     const row = document.querySelector('tr[data-tip="row:shot-guest"]');
                     const machine = row.querySelector('td.machine');
-                    return [machine.querySelector('.machine-icon.run')?.dataset.machine, machine.textContent.trim(),
+                    return [machine.querySelector('.machine-icon.run')?.dataset.machine,
+                      row.querySelector('td.machine-label').textContent.trim(),
                       row.querySelector('td.kill').dataset.pid ?? null, row.querySelector('td.vcpus').textContent];
                   });
+                  runningRows = runningRowsFor(data, true, performance.now());
                   renderWalk(data);
                   return cells;
                 })()`);
                 assert.deepEqual(guestCells, [
-                  ['mac-linux','starting',null,'—'],
-                  ['mac-linux','not confirmed',null,'—'],
-                  ['mac-linux','',String(guest.pid),String(guest.vcpus)],
+                  ['mac-linux','Mac starting',null,'—'],
+                  ['mac-linux','Mac not confirmed',null,'—'],
+                  ['mac-linux','Mac',String(guest.pid),String(guest.vcpus)],
                 ]);
               }
             }
@@ -3813,7 +3818,7 @@ try {
           const draw=window.renderReport, version=reportVersion;
           let drawn=0;
           window.renderReport=()=>{drawn++;};
-          await loadReport('proof-late',()=>true);
+          await readReport('proof-late');
           window.renderReport=draw;
           window.proofFetches=0;
           return {drawn,kept:reportVersion===version};
@@ -3853,6 +3858,40 @@ try {
         assert.equal(resumedPage.state,'Live','Space does not restore the Live state.');
         assert.ok(resumedPage.fetches>0,'Space does not resume reading.');
 
+        const oldReport = await evaluate(`(async()=>{
+          await reportRequest;
+          const draw=window.renderReport, fetchBefore=window.fetch, version=reportVersion;
+          const report=Promise.withResolvers(), queue=Promise.withResolvers();
+          let drawn=0, reportReads=0, queueReads=0;
+          window.renderReport=()=>{drawn++;};
+          window.fetch=(url,...args)=>{
+            if (url==='report.json?v=proof-before-pause') {
+              reportReads++;
+              return report.promise;
+            }
+            if (url==='memory.json') {
+              queueReads++;
+              return queue.promise;
+            }
+            return fetchBefore(url,...args);
+          };
+          try {
+            const pending=loadReport('proof-before-pause');
+            setPaused(true);
+            setPaused(false);
+            report.resolve(new Response('{}'));
+            await pending;
+            return {drawn,kept:reportVersion===version,resumed:!paused,reportReads,queueReads};
+          } finally {
+            pageRefresh.abandon();
+            queue.resolve(new Response(null,{status:503}));
+            window.fetch=fetchBefore;
+            window.renderReport=draw;
+          }
+        })()`);
+        assert.deepEqual(oldReport,{drawn:0,kept:true,resumed:true,reportReads:1,queueReads:1},
+          'A report from before the pause changes the charts after resume.');
+
         const comparisons = [];
         const proofs = [];
         // An over-cap reading takes more than the cap total, so its legend rows exceed that total.
@@ -3872,6 +3911,7 @@ try {
           document.body.classList.remove('queue-unavailable');
           const data = ${JSON.stringify(reading)};
           latest = data;
+          if (typeof runningRowsFor === 'function') runningRows = runningRowsFor(data, true, performance.now());
           window.renderReading(data);
           renderReport(data.report);
           fitLabels();
@@ -3920,7 +3960,7 @@ try {
           ...changedSteady.waiters.slice(12)];
         servedReading = changedSteady;
         const afterSteady = await evaluate(`(async () => {
-          await tick();
+          await pageRefresh.refresh(true);
           await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
           const row = document.querySelector('.wrow[data-tip="wait:steady-wait-3"]');
           return {top:row.getBoundingClientRect().top,key:row.dataset.tip,readAt:latest.read_at,tip:document.querySelector('#tip').innerText,
@@ -3940,11 +3980,11 @@ try {
         assert.ok(afterSteady.details,'The open details closes during refresh.');
         // Removing that step clears its hover without borrowing the next step.
         servedReading = {...changedSteady,waiters:changedSteady.waiters.filter(row=>row.key!=='steady-wait-3')};
-        assert.equal(await evaluate("(async()=>{await tick();return document.querySelector('#tip').classList.contains('on')})()"), false);
+        assert.equal(await evaluate("(async()=>{await pageRefresh.refresh(true);return document.querySelector('#tip').classList.contains('on')})()"), false);
         // A focused row out of view does not anchor the page: the first row in view keeps its place.
         servedReading = steady;
         const outOfView = await evaluate(`(async () => {
-          await tick();
+          await pageRefresh.refresh(true);
           hideTip();
           // The reorder moves step 6 up six places and step 0 down six places.
           const viewed = document.querySelector('.wrow[data-tip="wait:steady-wait-6"]');
@@ -3958,7 +3998,7 @@ try {
         assert.ok(!outOfView.farInView && outOfView.key==='wait:steady-wait-6', 'The setup is wrong: '+JSON.stringify(outOfView));
         servedReading = changedSteady;
         const outOfViewTop = await evaluate(`(async () => {
-          await tick();
+          await pageRefresh.refresh(true);
           await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
           return document.querySelector('.wrow[data-tip="${outOfView.key}"]').getBoundingClientRect().top;
         })()`);
@@ -4220,40 +4260,330 @@ try {
             })()`);
             assert.deepEqual(outage,{shown:0,open:0},'A queue outage leaves a section button or dialog on the page.');
             const tokenReview=structuredClone(base);
+            tokenReview.read_at += 1;
             const running=tokenReview.walk.find(row=>row.queued&&!row.ci);
             tokenReview.walk=[
-              {...running,name:'hana nextest',unit:'queue',machine:'natedev',tokens:6},
-              {...running,name:'tools nextest',unit:'tests',machine:'natedev',pid:51},
+              {...running,name:'hana nextest',unit:'queue',machine:'claude-aws',tokens:6,
+                machine_name:'c7a.4xlarge',started_at:tokenReview.read_at-3600,
+                launch:{launch_id:'eu-south-2:i-original',elapsed_seconds:1800},
+                spot_price:{usd_per_hour:'0.60',source:'saved Spot price',zone:'eu-south-2b'}},
+              {...running,name:'tools nextest',unit:'tests',machine:'natedev',machine_name:'natedev',pid:51},
             ];
             tokenReview.tokens={kind:'TokenPool',total:31,free:4,memory_floor_bytes:12*2**30,paused:false};
             tokenReview.token_counts='';
             tokenReview.waiters=[];
             tokenReview.ram.build_tools_bytes=0;
-            await show(tokenReview);
-            const tokenColumn=await evaluate(`(()=>{
-              const table=document.querySelector('.walk-table');
-              const rows=[...table.querySelectorAll('tr[data-tip^="row:"]')];
-              const tokensIndex=table.querySelector('thead th.tokens').cellIndex;
-              const box=${comparisonImages} ? table.getBoundingClientRect() : null;
-              const bottom=box ? rows.at(-1).getBoundingClientRect().bottom : 0;
-              return {tokens:rows.map(row=>{
-                  const cell=row.cells[tokensIndex];
-                  return cell?.matches('td.tokens') ? cell.textContent : null;
-                }),
-                pool:[...document.querySelectorAll('#walk-tokens dt')].map(label=>[label.textContent,label.nextElementSibling.textContent]),
-                poolAlignment:[...document.querySelectorAll('#walk-tokens dd')].map(value=>getComputedStyle(value).textAlign),
-                lastColumns:rows.map(row=>[...row.children].slice(-4).map(cell=>cell.className)),
-                clip:box ? {x:Math.floor(box.left)-4,y:Math.floor(box.top+scrollY)-4,
-                  width:Math.ceil(box.width)+8,height:Math.ceil(bottom-box.top)+8,scale:1} : undefined};
+            tokenReview.walk[0].key='cost-aws';
+            tokenReview.walk[1].key='cost-local';
+            tokenReview.fresh_until=tokenReview.read_at;
+            const runColumns=await evaluate(`(async()=>{
+              await reportRequest;
+              const original=${JSON.stringify(tokenReview)};
+              const waiter=${JSON.stringify(base.waiters[0])};
+              const dateNow=Date.now, fetchBefore=window.fetch, renderBefore=window.render;
+              const reportBefore=window.renderReport;
+              const setIntervalBefore=window.setInterval, accessBefore=queueAccess;
+              const start=performance.now();
+              const status=document.querySelector('[data-page-status]');
+              const ageLimit=JSON.parse(status.dataset.statusOptions).ageLimit;
+              const costCell=(key='cost-aws')=>document.querySelector('td[data-cost-row="'+key+'"]');
+              const pair=key=>[costCell(key).previousElementSibling.textContent,costCell(key).textContent];
+              const value=(key,label)=>{
+                showTip(key,700,420);
+                const cell=[...document.querySelectorAll('#tip dt')].find(cell=>cell.textContent===label);
+                return cell?.nextElementSibling.textContent;
+              };
+              const moveClock=seconds=>{performance.now=()=>start+seconds*1000;};
+              const nextCost=cell=>new Promise((resolve,reject)=>{
+                const observer=new MutationObserver(()=>{
+                  observer.disconnect();
+                  clearTimeout(deadline);
+                  resolve(cell.textContent);
+                });
+                const deadline=setTimeout(()=>{
+                  observer.disconnect();
+                  reject(new Error('The page timer left Cost at ' + cell.textContent + '.'));
+                },Math.max(1000,SECONDS*3000));
+                observer.observe(cell,{childList:true,subtree:true,characterData:true});
+              });
+              const cases={};
+              const result=(name,key)=>{cases[name]=[status.dataset.state,...pair(key)];};
+              const afterCostTick=(name,key)=>{
+                refreshRunningCosts();
+                result(name,key);
+              };
+              let response=original, httpStatus=200, blockedResponse, feedReads=0;
+              let reportReads=0, reportDraws=0;
+              const reportReply=Promise.withResolvers();
+              const reportAction='Report response after several queue refreshes.';
+              const read=async reading=>{
+                response=reading;
+                await pageRefresh.refresh(true);
+              };
+              const updateRow=(reading,fields)=>({
+                ...reading,walk:[{...reading.walk[0],...fields},...reading.walk.slice(1)]
+              });
+              const priced=(reading,rate)=>updateRow(reading,{spot_price:{...reading.walk[0].spot_price,usd_per_hour:rate}});
+              try {
+                window.render=window.renderReading;
+                window.renderReport=report=>{
+                  if(report?.top?.[0]?.action===reportAction) reportDraws++;
+                  reportBefore(report);
+                };
+                window.fetch=(url,...args)=>{
+                  if(url==='report.json?v=cost-report') {
+                    reportReads++;
+                    return reportReply.promise;
+                  }
+                  if(url!=='memory.json') return fetchBefore(url,...args);
+                  feedReads++;
+                  if(blockedResponse) return blockedResponse;
+                  return Promise.resolve(new Response(JSON.stringify(response),{status:httpStatus}));
+                };
+                moveClock(0);
+                window.setInterval=window.proofSetInterval;
+                const reportReading={...original,report_version:'cost-report'};
+                let deadline;
+                try {
+                  await Promise.race([read(reportReading),new Promise((_,reject)=>{
+                    deadline=setTimeout(()=>reject(new Error('The held report blocked the queue.')),2000);
+                  })]);
+                } finally {
+                  clearTimeout(deadline);
+                }
+                result('queue draws while the report waits');
+                const queueCommitAges=[];
+                for(let age=1;age<=3;age++) {
+                  await read({...reportReading,read_at:reportReading.read_at+age});
+                  queueCommitAges.push(latest.read_at-reportReading.read_at);
+                }
+                const reportData=structuredClone(original.report);
+                reportData.top[0].action=reportAction;
+                reportReply.resolve(new Response(JSON.stringify(reportData)));
+                await reportRequest;
+                await read(reportReading);
+                result('report arrives after several queue reads');
+                const reportResult={reads:reportReads,draws:reportDraws,queueCommitAges,
+                  shown:document.querySelector('#top-costs').textContent.includes(reportAction)};
+                window.setInterval=setIntervalBefore;
+                const table=document.querySelector('.walk-table');
+                const rows=[...table.querySelectorAll('tr[data-tip^="row:"]')];
+                const iconHeader=table.querySelector('thead th.machine');
+                const cost=costCell();
+                const tokens=rows.map(row=>value(row.dataset.tip,'Tokens'));
+                const hourly=value(cost.dataset.tip,'Spot price');
+                const costLabels=[...document.querySelectorAll('#tip dt')].map(cell=>cell.textContent);
+                const columns={tokens,hourly,costLabels,reportResult,
+                  headers:[iconHeader.querySelector('svg')!==null,
+                    iconHeader.nextElementSibling.textContent,iconHeader.nextElementSibling.nextElementSibling.textContent],
+                  tokenColumns:table.querySelectorAll('th.tokens,td.tokens').length,
+                  machine:rows[0].querySelector('.machine-label').textContent,
+                  localCost:costCell('cost-local').textContent,
+                  pool:[...document.querySelectorAll('#walk-tokens dt')].map(label=>[label.textContent,label.nextElementSibling.textContent]),
+                  poolAlignment:[...document.querySelectorAll('#walk-tokens dd')].map(value=>getComputedStyle(value).textAlign),
+                  lastColumns:rows.map(row=>[...row.children].slice(-4).map(cell=>cell.className))};
+                hideTip();
+                const initial=cost.textContent;
+                const readsBeforeTicks=feedReads;
+                moveClock(60);
+                const afterTick=await nextCost(cost);
+                Date.now=()=>dateNow()-3600000;
+                moveClock(120);
+                const afterClockChange=await nextCost(cost);
+                const tickFeedReads=feedReads-readsBeforeTicks;
+                Date.now=dateNow;
+
+                const delayed={...original,read_at:original.read_at+1,fresh_until:original.fresh_until+1};
+                await read(delayed);
+                result('delayed Live sample');
+                const lower=priced(delayed,'0.30');
+                await read(lower);
+                result('Live rate decrease');
+
+                moveClock(180);
+                await read(updateRow(lower,{spot_price:undefined}));
+                result('Live price missing');
+                moveClock(240);
+                await read(lower);
+                result('Live price returns');
+
+                Date.now=()=>(lower.fresh_until+ageLimit+2)*1000;
+                await read(priced(lower,'1.20'));
+                result('Late rate change');
+                const lateRate=value(costCell().dataset.tip,'Spot price');
+                hideTip();
+                const replacement=updateRow(priced(lower,'0.60'),{machine_name:'c7a.8xlarge',
+                  launch:{launch_id:'replacement',elapsed_seconds:1200}});
+                await read(updateRow(replacement,{spot_price:undefined}));
+                result('Late replacement without a price');
+                await read(replacement);
+                result('Late replacement');
+                const first={...replacement.walk[0],key:'cost-first-late',pid:52,machine_name:'c7a.2xlarge',
+                  launch:{...replacement.walk[0].launch,launch_id:'first-late'}};
+                const firstSeen={...replacement,walk:[...replacement.walk,first]};
+                await read(firstSeen);
+                moveClock(300);
+                afterCostTick('first row while Late','cost-first-late');
+                const firstLateMissing={...first,key:'cost-first-late-missing',
+                  launch:{launch_id:'first-late-missing'}};
+                await read({...firstSeen,walk:[...firstSeen.walk,firstLateMissing]});
+                result('first untimed row while Late','cost-first-late-missing');
+
+                Date.now=dateNow;
+                await read(firstSeen);
+                result('Live replacement at the same read_at');
+                result('first Late launch returns to Live','cost-first-late');
+                await read(updateRow(replacement,{launch:{launch_id:'replacement'}}));
+                result('Live row without elapsed time');
+                const untimed=value(costCell().dataset.tip,'Spot price');
+                hideTip();
+                await read(replacement);
+                moveClock(360);
+                afterCostTick('Live replacement tick');
+
+                const retained=updateRow(priced(replacement,'2.40'),{machine_name:'c7a.16xlarge',
+                  launch:{launch_id:'retained',elapsed_seconds:3600}});
+                await read({...retained,read_error:'fixture'});
+                moveClock(420);
+                afterCostTick('retained response with an error');
+                httpStatus=503;
+                await read(replacement);
+                result('HTTP failure');
+                httpStatus=200;
+                await read(replacement);
+                result('return to Live at the same read_at');
+                moveClock(480);
+                afterCostTick('tick after return to Live');
+
+                let release;
+                blockedResponse=new Promise(resolve=>{release=resolve;});
+                const refreshing=pageRefresh.refresh(true);
+                await new Promise((resolve,reject)=>{
+                  const observer=new MutationObserver(()=>{
+                    if(status.dataset.state!=='Reading') return;
+                    observer.disconnect();
+                    clearTimeout(deadline);
+                    resolve();
+                  });
+                  const limit=JSON.parse(status.dataset.statusOptions).readingDelay;
+                  const deadline=setTimeout(()=>{
+                    observer.disconnect();
+                    reject(new Error('The delayed response did not show Reading.'));
+                  },limit*1000+1000);
+                  observer.observe(status,{attributes:true,attributeFilter:['data-state']});
+                });
+                moveClock(540);
+                window.renderReading(latest);
+                afterCostTick('Reading');
+                blockedResponse=null;
+                release(new Response(JSON.stringify(replacement)));
+                await refreshing;
+                setPaused(true);
+                moveClock(600);
+                window.renderReading(latest);
+                afterCostTick('Paused');
+                setPaused(false);
+                await read(replacement);
+
+                const members=['cost-wait-a','cost-wait-b'].map(row_id=>({row_id}));
+                const move={...replacement,move_revision:'cost-move',
+                  move_line:{revision:'cost-move',members,kept_runs:[]},
+                  waiters:members.map((member,index)=>({...waiter,key:member.row_id,pid:80+index,move:member}))};
+                queueAccess={token:'cost-move'};
+                await read(move);
+                if(!beginQueueDrag(members[1].row_id,null)) throw new Error('The Cost move did not start.');
+                try {
+                  await read(updateRow(priced(move,'1.20'),{machine_name:'c7a.12xlarge',
+                    launch:{launch_id:'move-replacement',elapsed_seconds:900}}));
+                  result('Live replacement during a move');
+                  previewQueueMove(queueDrag.items[0]);
+                  result('old queue preview');
+                  const previewRate=value(costCell().dataset.tip,'Spot price');
+                  hideTip();
+                  moveClock(660);
+                  afterCostTick('tick after the old queue preview');
+                  await read({...retained,read_error:'fixture'});
+                  moveClock(720);
+                  previewQueueMove(queueDrag.items[1]);
+                  afterCostTick('retained response during a move');
+                  columns.previewRate=previewRate;
+                  await read({...move,walk:move.walk.slice(1)});
+                  result('finished run during a move');
+                  previewQueueMove(queueDrag.items[0]);
+                  moveClock(780);
+                  afterCostTick('finished run after a preview redraw');
+                } finally {
+                  finishQueueDrag(false);
+                }
+                columns.finishedRunCleared=costCell()===null && !runningRows.displays.has('cost-aws')
+                  && !runningRows.origins.has('cost-aws');
+                await read(original);
+                const shownTable=document.querySelector('.walk-table');
+                const box=${comparisonImages} ? shownTable.getBoundingClientRect() : null;
+                const bottom=box ? shownTable.querySelector('tr[data-tip="row:cost-local"]').getBoundingClientRect().bottom : 0;
+                return {...columns,cases,initial,afterTick,afterClockChange,feedReads:tickFeedReads,lateRate,untimed,
+                  clip:box ? {x:Math.floor(box.left)-4,y:Math.floor(box.top+scrollY)-4,
+                    width:Math.ceil(box.width)+8,height:Math.ceil(bottom-box.top)+8,scale:1} : undefined};
+              } finally {
+                reportReply.resolve(new Response(null,{status:503}));
+                Date.now=dateNow;
+                delete performance.now;
+                window.fetch=fetchBefore;
+                window.render=renderBefore;
+                window.renderReport=reportBefore;
+                window.setInterval=setIntervalBefore;
+                queueAccess=accessBefore;
+              }
             })()`);
-            assert.deepEqual(tokenColumn.tokens,['6','—']);
-            // List 919: no Moved cell sits between Tokens and the row action.
-            assert.deepEqual(tokenColumn.lastColumns,
-              [['cpu','tokens','row-action','kill'],['cpu','tokens','row-action','kill']]);
-            assert.deepEqual(tokenColumn.pool,[['Total','31'],['Available','4']]);
-            assert.deepEqual(tokenColumn.poolAlignment,['right','right']);
+            assert.deepEqual(runColumns.headers,[true,'Machine','Cost']);
+            assert.equal(runColumns.tokenColumns,0);
+            assert.deepEqual(runColumns.tokens,['6','—']);
+            assert.equal(runColumns.hourly,'$0.60 / hr');
+            assert.deepEqual(runColumns.costLabels,['Spot price']);
+            assert.deepEqual(runColumns.reportResult,{reads:1,draws:1,queueCommitAges:[1,2,3],shown:true});
+            assert.deepEqual([runColumns.initial,runColumns.afterTick,runColumns.afterClockChange],['$0.30','$0.31','$0.32']);
+            assert.equal(runColumns.feedReads,0);
+            for (const [name,state,machine,cost] of [
+              ['queue draws while the report waits','Live','c7a.4xlarge','$0.30'],
+              ['report arrives after several queue reads','Live','c7a.4xlarge','$0.30'],
+              ['delayed Live sample','Live','c7a.4xlarge','$0.32'],
+              ['Live rate decrease','Live','c7a.4xlarge','$0.16'],
+              ['Live price missing','Live','c7a.4xlarge','—'],
+              ['Live price returns','Live','c7a.4xlarge','$0.17'],
+              ['Late rate change','Late','c7a.4xlarge','$0.17'],
+              ['Late replacement without a price','Late','c7a.4xlarge','$0.17'],
+              ['Late replacement','Late','c7a.4xlarge','$0.17'],
+              ['first row while Late','Late','c7a.2xlarge','$0.20'],
+              ['first untimed row while Late','Late','c7a.2xlarge','—'],
+              ['Live replacement at the same read_at','Live','c7a.8xlarge','$0.21'],
+              ['first Late launch returns to Live','Live','c7a.2xlarge','$0.21'],
+              ['Live row without elapsed time','Live','c7a.8xlarge','—'],
+              ['Live replacement tick','Live','c7a.8xlarge','$0.22'],
+              ['retained response with an error','Failed','c7a.8xlarge','$0.22'],
+              ['HTTP failure','Failed','c7a.8xlarge','$0.22'],
+              ['return to Live at the same read_at','Live','c7a.8xlarge','$0.23'],
+              ['tick after return to Live','Live','c7a.8xlarge','$0.24'],
+              ['Reading','Reading','c7a.8xlarge','$0.24'],
+              ['Paused','Paused','c7a.8xlarge','$0.25'],
+              ['Live replacement during a move','Live','c7a.12xlarge','$0.30'],
+              ['old queue preview','Live','c7a.12xlarge','$0.30'],
+              ['tick after the old queue preview','Live','c7a.12xlarge','$0.32'],
+              ['retained response during a move','Failed','c7a.12xlarge','$0.32'],
+              ['finished run during a move','Live','c7a.12xlarge','$0.32'],
+              ['finished run after a preview redraw','Live','c7a.12xlarge','$0.32'],
+            ]) assert.deepEqual(runColumns.cases[name],[state,machine,cost],name);
+            assert.equal(runColumns.lateRate,'$0.30 / hr');
+            assert.equal(runColumns.untimed,'$0.60 / hr');
+            assert.equal(runColumns.previewRate,'$1.20 / hr');
+            assert.equal(runColumns.finishedRunCleared,true);
+            assert.equal(runColumns.machine,'c7a.4xlarge');
+            assert.equal(runColumns.localCost,'—');
+            assert.deepEqual(runColumns.lastColumns,
+              [['vcpus','cpu','row-action','kill'],['vcpus','cpu','row-action','kill']]);
+            assert.deepEqual(runColumns.pool,[['Total','31'],['Available','4']]);
+            assert.deepEqual(runColumns.poolAlignment,['right','right']);
             if(comparisonImages&&theme==='dark'&&width===1400) {
-              await saveScreenshot('token-column-dark-desktop',{captureBeyondViewport:true,clip:tokenColumn.clip});
+              await saveScreenshot('running-columns-dark-desktop',{captureBeyondViewport:true,clip:runColumns.clip});
             }
             for(const state of ['active','paused','unavailable']) {
               const tokenReading=structuredClone(tokenReview);
@@ -4299,21 +4629,21 @@ try {
               const originalFetch=window.fetch, originalRender=window.render;
               const data=structuredClone(latest);
               const states=[];
+              let redraws=0;
               document.querySelector('#swaprows .smaller details').open=true;
               try {
-                window.render=window.renderReading;
+                window.render=reading=>{ window.renderReading(reading); redraws++; };
                 window.fetch=async()=>({ok:true,json:async()=>structuredClone(data)});
-                await new Promise((resolve,reject)=>{
-                  const timer=window.proofSetInterval(async()=>{
-                    try {
-                      const index=data.swap_by.findIndex(row=>row.kind==='smaller');
-                      data.swap_by.splice(states.length+1,0,data.swap_by.splice(index,1)[0]);
-                      await tick();
-                      states.push(document.querySelector('#swaprows .smaller details').open);
-                      if(states.length===2) { clearInterval(timer); resolve(); }
-                    } catch(error) { clearInterval(timer); reject(error); }
-                  },SECONDS*1000);
-                });
+                for(let read=1;read<=2;read++) {
+                  const index=data.swap_by.findIndex(row=>row.kind==='smaller');
+                  data.swap_by.splice(read,0,data.swap_by.splice(index,1)[0]);
+                  await pageRefresh.refresh(true);
+                  if(redraws!==read) {
+                    const reason=document.querySelector('[data-status-reason]').textContent;
+                    throw new Error('Swap redraw failed. ' + reason);
+                  }
+                  states.push(document.querySelector('#swaprows .smaller details').open);
+                }
                 document.querySelector('#swaprows .smaller details').open=false;
                 window.renderReading(data);
                 return {states,closed:!document.querySelector('#swaprows .smaller details').open};
@@ -5305,7 +5635,8 @@ try {
               const index=latest.walk.findIndex(row=>row.kind==='mac-build');
               const chart=document.querySelector('.wrow[data-run="'+proofRun(index)+'"]');
               const headers=[...document.querySelectorAll('.walk-table thead th:not(.row-action, .kill)')].map(${headerName});
-              const waiting=[...document.querySelectorAll('.walk-table tr.queue-head th:not(.row-action, .kill)')].map(cell=>cell.textContent);
+              const waiting=[...document.querySelectorAll('.walk-table tr.queue-head th:not(.row-action, .kill)')]
+                .map(cell=>cell.matches('.machine') ? cell.getAttribute('aria-label') : cell.textContent);
               const spacings=[...document.querySelectorAll('.walk-table thead th,.walk-table tr.queue-head th')]
                 .filter(cell=>getComputedStyle(cell).display!=='none' && cell.nextElementSibling &&
                   !cell.nextElementSibling.matches('.action-spacer,.row-action,.kill'))
