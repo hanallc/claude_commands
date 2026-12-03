@@ -5431,11 +5431,18 @@ try {
               range.selectNodeContents(element);
               return range.getBoundingClientRect().bottom;
             };
-            const titleBottom=textBottom(walk.querySelector('.walk-chart .queue-title > :first-child'));
-            const freeBottom=textBottom(walk.querySelector('.walk-chart .queue-head .free-amount'));
-            const columnBottom=textBottom(walk.querySelector('.walk-table tr.queue-head th'));
-            return {free:freeBottom-titleBottom,column:columnBottom-titleBottom};
+            const title=walk.querySelector('.walk-chart .queue-title > :first-child');
+            const titleBottom=textBottom(title);
+            const free=walk.querySelector('.walk-chart .queue-head .free-amount');
+            const column=walk.querySelector('.walk-table tr.queue-head th');
+            const columnStyle=getComputedStyle(column);
+            // With bottom alignment, the shorter line box has a lower center.
+            const lineOffset=!free && columnStyle.verticalAlign === 'bottom'
+              ? (parseFloat(getComputedStyle(title).lineHeight)-parseFloat(columnStyle.lineHeight))/2 : 0;
+            return {free:free ? textBottom(free)-titleBottom : null,
+              column:textBottom(column)-titleBottom-lineOffset};
           })()`;
+          let baselineMissingHeaderFree = false;
           for (const theme of ['light','dark']) {
             await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:theme}]});
             for (const width of [1400,900,390]) {
@@ -5483,10 +5490,15 @@ try {
               assert.equal(state.nextGap,0);
               assert.equal(state.extraRow,false);
               const afterText=await evaluate(queuedTextOffsets);
-              const freeShift=beforeText.free-afterText.free;
+              assert.notEqual(afterText.free,null,'The current page has no Free label in the Waiting header.');
+              if (beforeText.free === null) {
+                baselineMissingHeaderFree = true;
+              } else {
+                const freeShift=beforeText.free-afterText.free;
+                assert.ok(Math.abs(freeShift)<=1,
+                  `The Waiting title text moved ${freeShift}px relative to Free at ${width}px in ${theme} mode.`);
+              }
               const columnShift=beforeText.column-afterText.column;
-              assert.ok(Math.abs(freeShift)<=1,
-                `The Waiting title text moved ${freeShift}px relative to Free at ${width}px in ${theme} mode.`);
               assert.ok(Math.abs(columnShift)<=1,
                 `The Waiting title text moved ${columnShift}px relative to the first column at ${width}px in ${theme} mode.`);
               if(state.beside) {
@@ -5497,6 +5509,7 @@ try {
               if (width===1400) await capture(`after-${theme}-queued`,'#walk');
             }
           }
+          if (baselineMissingHeaderFree) console.log('The baseline has no Free label in the Waiting header.');
         }
         if (blocksComparison) {
           assert.ok(beforePage, 'The block comparison needs the previous page.');
