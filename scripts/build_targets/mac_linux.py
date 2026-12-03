@@ -12,7 +12,6 @@ from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Se
 from concurrent.futures import Future
 from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stdout, suppress
 from dataclasses import dataclass, field, replace
-from email.utils import parsedate_to_datetime
 from enum import StrEnum
 import errno
 import fcntl
@@ -216,24 +215,22 @@ class ManagedGuestProcess:
             return cls(value)
         return None
 
-    def started_after(self, launched_at: float) -> bool:
-        _, _, month, day, clock, year = self.identity.split()
-        try:
-            start = parsedate_to_datetime(f'{day} {month} {year} {clock} +0000')
-        except ValueError:
-            return False
-        return start.timestamp() > launched_at
-
-
-@dataclass(frozen=True)
-class ManagedGuestProcessUnavailable:
-    """The launch record has no managed QEMU process identity."""
-
 
 @dataclass(frozen=True)
 class ManagedGuest:
     mac_hardware_uuid: str
     process: ManagedGuestProcess
+
+
+@dataclass(frozen=True)
+class GuestRetirementEvidenceUnavailable:
+    """The launch record cannot identify the original Mac and process."""
+
+    reason: str
+
+
+MISSING_MAC_IDENTITY = GuestRetirementEvidenceUnavailable(
+    'the launch record has no valid saved Mac identity (hardware UUID)')
 
 
 @dataclass(frozen=True)
@@ -1575,23 +1572,19 @@ printf 'managed guest %s %s %s\\n' "$hardware" "$machine" "${{before#* }}"
     return receipt[2], ManagedGuest(mac_uuid, process)
 
 
-def managed_guest_replaced(launch: GuestLaunchRecovery) -> bool:
+def managed_guest_replaced(launch: GuestLaunchRecovery, original: ManagedGuest) -> bool:
     """Check retirement on the physical Mac that hosted the original guest."""
-    if launch.mac_hardware_uuid is None or re.fullmatch(r'[0-9a-f]{32}', launch.checkout.machine_id) is None:
+    if re.fullmatch(r'[0-9a-f]{32}', launch.checkout.machine_id) is None:
         return False
     settings = read_settings(conf.read('build_targets'))
     if (settings.ssh_hops, settings.guest_user) != (launch.ssh_hops, launch.guest_user):
         return False
-    original = launch.managed_process
-    answer = read_managed_guest(settings, retired=original if isinstance(original, ManagedGuestProcess) else None)
+    answer = read_managed_guest(settings, retired=original.process)
     if answer is None:
         return False
     machine, managed = answer
-    if managed.mac_hardware_uuid != launch.mac_hardware_uuid or machine == launch.checkout.machine_id:
-        return False
-    if isinstance(original, ManagedGuestProcess):
-        return managed.process != original
-    return managed.process.started_after(launch.written_at)
+    return (managed.mac_hardware_uuid == original.mac_hardware_uuid and machine != launch.checkout.machine_id
+            and managed.process != original.process)
 
 
 @dataclass
@@ -2013,10 +2006,8 @@ class GuestLaunchRecovery:
     ssh_hops: tuple[str, str]
     guest_user: str
     checkout: GuestCheckoutIdentity
-    written_at: float
     holders: tuple[GuestLaunchHolder, ...] = ()
-    mac_hardware_uuid: str | None = None
-    managed_process: ManagedGuestProcess | ManagedGuestProcessUnavailable = ManagedGuestProcessUnavailable()
+    retirement_evidence: ManagedGuest | GuestRetirementEvidenceUnavailable = MISSING_MAC_IDENTITY
 
 
 @dataclass(frozen=True)
@@ -2036,11 +2027,10 @@ def _record_guest_launch(assignment: PlacementAssignment, claim: claim_state.Cla
     assert isinstance(identity, GuestCheckoutIdentity)
     key = attempt_key(assignment.episode, assignment.attempt)
     holder = GuestLaunchHolder(pid, start.start)
-    written_at = time()
-    launch = GuestLaunchRecovery(key, claim.claim_id, settings.ssh_hops, settings.guest_user, identity, written_at, (holder,))
+    launch = GuestLaunchRecovery(key, claim.claim_id, settings.ssh_hops, settings.guest_user, identity, (holder,))
     row: dict[str, object] = {'attempt': key, 'claim': claim.claim_id,
         'result': 'awaiting arm', 'detail': 'The gate prepared to request launch permission',
-        'written_at': written_at, 'mac_host': settings.ssh_hops[0], 'guest_host': settings.ssh_hops[1],
+        'written_at': time(), 'mac_host': settings.ssh_hops[0], 'guest_host': settings.ssh_hops[1],
         'guest_user': settings.guest_user, 'guest_checkout': {'machine_id': identity.machine_id, 'path': identity.checkout},
         'holder': {'pid': holder.pid, 'start': holder.start}}
     with suppress(OSError, subprocess.SubprocessError):
@@ -2049,7 +2039,7 @@ def _record_guest_launch(assignment: PlacementAssignment, claim: claim_state.Cla
             managed = answer[1]
             row['mac_hardware_uuid'] = managed.mac_hardware_uuid
             row['managed_process'] = managed.process.identity
-            launch = replace(launch, mac_hardware_uuid=managed.mac_hardware_uuid, managed_process=managed.process)
+            launch = replace(launch, retirement_evidence=managed)
     _append_guest_end_row(row)
     return launch
 
@@ -2112,17 +2102,18 @@ def _read_guest_end(episode: str, attempt: int) -> Settled | Pending | GuestEndR
                             ledger.text(saved_guest, 'machine_id'), ledger.text(saved_guest, 'path'))
                         mac_uuid = claim_state.mac_machine_id(row.get('mac_hardware_uuid'))
                         process = ManagedGuestProcess.read(row.get('managed_process'))
-                        if 'managed_process' in row and process is None:
-                            mac_uuid = None
+                        evidence = MISSING_MAC_IDENTITY
+                        if mac_uuid is not None:
+                            evidence = (ManagedGuest(mac_uuid, process) if process is not None else
+                                GuestRetirementEvidenceUnavailable(
+                                    'the launch record has no valid saved QEMU process identity'))
                         recovery = GuestLaunchRecovery(key, claim,
                             (ledger.text(row, 'mac_host'), ledger.text(row, 'guest_host')),
-                            ledger.text(row, 'guest_user'), identity, when, mac_hardware_uuid=mac_uuid,
-                            managed_process=process or ManagedGuestProcessUnavailable())
+                            ledger.text(row, 'guest_user'), identity, retirement_evidence=evidence)
                         if launch is not None and (launch.ssh_hops, launch.guest_user, launch.checkout) != (
                                 recovery.ssh_hops, recovery.guest_user, recovery.checkout):
                             conflicting_address = True
-                        if launch is not None and (launch.mac_hardware_uuid, launch.managed_process) != (
-                                recovery.mac_hardware_uuid, recovery.managed_process):
+                        if launch is not None and launch.retirement_evidence != recovery.retirement_evidence:
                             conflicting_retirement_proof = True
                         launch = recovery
                 except (ValueError, OverflowError, RecursionError):
@@ -2134,7 +2125,8 @@ def _read_guest_end(episode: str, attempt: int) -> Settled | Pending | GuestEndR
     if conflicting_address:
         return Pending('The Mac Linux guest address changed for this attempt.')
     if conflicting_retirement_proof and launch is not None:
-        launch = replace(launch, mac_hardware_uuid=None)
+        launch = replace(launch, retirement_evidence=GuestRetirementEvidenceUnavailable(
+            'the launch records disagree about the saved Mac or QEMU process identity'))
     if proven:
         if any(holder.may_be_live() for _, holder in holders):
             return Pending('The Mac Linux launch holder can still report the result.')
@@ -2232,9 +2224,14 @@ def reconcile_guest_end(episode: str, attempt: int) -> None:
             launch = recovery
         else:
             return
-        if isinstance(proof, GuestEndDifferentMachine) and launch is not None and managed_guest_replaced(launch):
-            proof = GuestEndProven()
-            detail = 'The Mac VM manager confirmed that the original guest retired'
+        if isinstance(proof, GuestEndDifferentMachine):
+            evidence = launch.retirement_evidence if launch is not None else MISSING_MAC_IDENTITY
+            if isinstance(evidence, GuestRetirementEvidenceUnavailable):
+                _warn_guest_reconcile(unit, f'{proof.detail} The slot stays held because {evidence.reason}.')
+                return
+            if launch is not None and managed_guest_replaced(launch, evidence):
+                proof = GuestEndProven()
+                detail = 'The Mac VM manager confirmed that the original guest retired'
         if isinstance(proof, GuestEndPending):
             _warn_guest_reconcile(unit, proof.detail)
             return
@@ -3296,8 +3293,8 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
                     raise checkout_failure from error
                 settings = replace(settings, checkout_identity=identity)
                 launch = _record_guest_launch(assignment, claim, settings)
-                if launch.mac_hardware_uuid is not None and isinstance(launch.managed_process, ManagedGuestProcess):
-                    settings = replace(settings, managed_guest=ManagedGuest(launch.mac_hardware_uuid, launch.managed_process))
+                if isinstance(launch.retirement_evidence, ManagedGuest):
+                    settings = replace(settings, managed_guest=launch.retirement_evidence)
                 dispatch = GuestGateDispatch(assignment, consume_launch_permission(launch, assignment))
                 if sidecar := os.environ.get('BUILDLOG_PLACEMENT_SIDECAR'):
                     with suppress(OSError):

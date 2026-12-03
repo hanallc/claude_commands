@@ -352,10 +352,10 @@ The existing outage rule can also close the attempt after a full outage and a co
 Before launch permission, the gate saves the physical Mac's hardware UUID and the managed QEMU PID and start time.
 It saves these values when the managed process serves the recorded guest.
 The arm request checks the Mac UUID and checks the process before and after SSH.
-If a different machine ID answers, recovery checks the recorded Mac route and hardware UUID.
+If a different machine ID answers, retirement proof requires the saved Mac UUID and QEMU process identity.
+Recovery checks the recorded Mac route and hardware UUID.
 Launchd must own the only current QEMU process, and the saved process must have ended.
-If the launch record has a Mac UUID and no process identity, the current QEMU must start after the recorded launch time.
-Retirement proof requires a recorded Mac UUID.
+If either identity is missing or invalid, the slot stays held and the warning names the missing evidence.
 The guest on the current process's loopback port must report a different machine ID.
 The manager and process must stay the same during this check.
 The end proof journal records retirement as a proven end, including when recovery has only the launch record.

@@ -4847,8 +4847,7 @@ with (patch.object(conf, 'read', read_config),
               patch.object(process_start, 'process_start', return_value=process_start.Started('123'))):
             launch = mac_linux._record_guest_launch(self.placed, claim, settings)  # pyright: ignore[reportPrivateUsage]
         ssh.assert_called_once()
-        self.assertEqual(launch.mac_hardware_uuid, mac_uuid)
-        self.assertEqual(launch.managed_process, mac_linux.ManagedGuestProcess(process))
+        self.assertEqual(launch.retirement_evidence, mac_linux.ManagedGuest(mac_uuid, mac_linux.ManagedGuestProcess(process)))
         row = cast(dict[str, object], json.loads(journal.read_bytes()))
         self.assertEqual(row['mac_hardware_uuid'], mac_uuid)
         self.assertEqual(row['managed_process'], process)
@@ -4872,31 +4871,37 @@ with (patch.object(conf, 'read', read_config),
                         processes += f'42 1 {start} /bin/other-command\n'
                     self.check_guest_retirement(fields, processes, machine, observed_mac, armed=armed, retired=retired)
 
-    def test_replacement_guest_proves_retirement_without_a_saved_process(self) -> None:
+    def test_replacement_guest_keeps_the_slot_without_saved_retirement_evidence(self) -> None:
+        mac_uuid = '12345678-1234-1234-1234-123456789abc'
+        start = 'Tue Dec 3 12:00:01 2024'
+        processes = f'10 1 {start} manager\n' + self.managed_qemu(43, 10, start)
+        for armed in (True, False):
+            for fields, missing in (
+                    ({}, 'Mac identity'),
+                    ({'managed_process': f'42 {start}'}, 'Mac identity'),
+                    ({'mac_hardware_uuid': mac_uuid}, 'QEMU process identity'),
+                    ({'mac_hardware_uuid': mac_uuid, 'managed_process': 'invalid'}, 'QEMU process identity')):
+                with self.subTest(armed=armed, fields=fields):
+                    self.check_guest_retirement(fields, processes, 'e' * 32, mac_uuid, armed=armed,
+                                                retired=False, missing=missing)
+
+    def test_replacement_guest_checks_the_current_manager_and_process(self) -> None:
         mac_uuid = '12345678-1234-1234-1234-123456789abc'
         old_start = 'Tue Dec 3 11:59:59 2024'
         later_start = 'Tue Dec 3 12:00:01 2024'
-        for reason, fields, processes, retired in (
-                ('same Mac, newer QEMU', {'mac_hardware_uuid': mac_uuid}, self.managed_qemu(43, 10, later_start), True),
-                ('same Mac, older QEMU', {'mac_hardware_uuid': mac_uuid}, self.managed_qemu(43, 10, old_start), False),
-                ('same Mac, equal start time', {'mac_hardware_uuid': mac_uuid},
-                 self.managed_qemu(43, 10, 'Tue Dec 3 12:00:00 2024'), False),
-                ('the saved process is invalid', {'mac_hardware_uuid': mac_uuid, 'managed_process': 'invalid'},
-                 self.managed_qemu(43, 10, later_start), False),
-                ('same Mac, two QEMU processes', {'mac_hardware_uuid': mac_uuid},
-                 self.managed_qemu(43, 10, later_start) + self.managed_qemu(42, 10, old_start), False),
-                ('same Mac, QEMU outside launchd job', {'mac_hardware_uuid': mac_uuid},
-                 self.managed_qemu(43, 1, later_start), False),
-                ('the old record has no Mac identity', {}, self.managed_qemu(43, 10, later_start), False)):
+        fields = {'mac_hardware_uuid': mac_uuid, 'managed_process': f'42 {old_start}'}
+        for reason, processes in (
+                ('two QEMU processes', self.managed_qemu(43, 10, later_start) + self.managed_qemu(44, 10, old_start)),
+                ('QEMU outside launchd job', self.managed_qemu(43, 1, later_start))):
             with self.subTest(reason=reason):
                 self.check_guest_retirement(fields, f'10 1 {old_start} manager\n' + processes, 'e' * 32,
-                                            mac_uuid, armed=True, retired=retired)
+                                            mac_uuid, armed=True, retired=False)
 
     def managed_qemu(self, pid: int, parent: int, start: str) -> str:
         return f'{pid} {parent} {start} /bin/qemu-system-aarch64 -netdev user,hostfwd=tcp:127.0.0.1:31022-:22\n'
 
     def check_guest_retirement(self, fields: dict[str, str], processes: str, machine: str, mac_uuid: str, *,
-                               armed: bool, retired: bool) -> None:
+                               armed: bool, retired: bool, missing: str = '') -> None:
         settings = replace(mac_linux.read_settings(conf.read(self.registry)), ssh_hops=('mac', 'linux-guest'))
         guest = mac_linux.ArmedGuestAttempt('kept-attempt', 'f' * 32, 'boot-id', 10, settings.guest_user, '/fixture')
         episode = self.placed.episode
@@ -4932,13 +4937,21 @@ with (patch.object(conf, 'read', read_config),
                                   text=True, timeout=5, check=False)
 
         attempt = int(attempt_id, 16)
-        with (patch.object(mac_linux, 'read_settings', return_value=settings), redirect_stderr(io.StringIO()),
+        if missing:
+            # Each subtest uses the same attempt and must be able to record its warning.
+            for warning in (journal.parent / 'end-proof-warnings').glob('*'):
+                warning.unlink()
+        with (patch.object(mac_linux, 'read_settings', return_value=settings), redirect_stderr(io.StringIO()) as warnings,
               patch.object(process_start, 'process_start', return_value=process_start.Gone()),
               patch.object(mac_linux, 'run_guest_ssh', side_effect=run) as ssh):
             mac_linux.reconcile_guest_end(episode, attempt)
         self.assertIsInstance(mac_linux.settlement(episode, attempt), placement.Settled if retired else placement.Pending)
         if retired:
             self.assertEqual(ssh.call_count, 2)
+        if missing:
+            self.assertIn(f'The slot stays held because the launch record has no valid saved {missing}', warnings.getvalue())
+            ssh.assert_called_once()
+            self.assertEqual(journal.read_text().splitlines(), list(map(json.dumps, rows)))
 
     def test_kept_guest_end_proof_uses_the_route_settings_and_exact_attempt(self) -> None:
         settings = mac_linux.read_settings(conf.read(self.registry))
