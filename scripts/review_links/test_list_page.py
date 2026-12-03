@@ -2492,6 +2492,119 @@ window.fetch=()=>new Promise(resolve=>{
  check(!recordIsOpen(other),'Typing in the tag field leaves the row closed.');
 """
         self.browser_row_expansion(probe.replace("TAG", json.dumps(tag.text)))
+        for name in ("layout", "efficiency"):
+            _ = the_list.add_tag(MORTY.id, first.id, the_list.Tag(name), source="morty")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const editor=()=>row(2).querySelector('[data-open-tag-editor]');
+ const input=()=>editor().querySelector('input');
+ const menu=()=>editor().querySelector('[data-value-choices]');
+ const options=()=>[...menu().querySelectorAll('[role=option]')];
+ const text=words=>{
+  input().value=words;
+  input().dispatchEvent(new Event('input',{bubbles:true}));
+ };
+ const press=key=>input().dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+ const pills=()=>[...editor().querySelectorAll('[data-value-pill]')].map(pill=>pill.dataset.valuePill);
+ const settled=()=>!row(2).querySelector('[data-open-tag-editor] [data-tag-pending]:not([hidden])');
+ await openRow(row(2));
+ const fetchPage=window.fetch.bind(window),attempts=[];
+ let refuseLayout;
+ const layoutRefusal=new Promise(resolve=>{refuseLayout=resolve;});
+ window.fetch=(url,settings)=>{
+  if(settings?.body?.get?.('action')!=='add-tag') return fetchPage(url,settings);
+  attempts.push(settings.body.get('words'));
+  if(attempts.length===1) return layoutRefusal.then(()=>new Response(JSON.stringify({reason:'Try again.'}),{status:400}));
+  return fetchPage(url,settings);
+ };
+ input().focus();
+ check(menu().matches(':popover-open'),'Focusing the open item editor opens suggestions.');
+ text('lyu');
+ const layout=options().find(option=>option.dataset.valueOption==='layout');
+ check([...layout.querySelectorAll('mark')].map(mark=>mark.textContent).join('')==='lyu',
+  'The fuzzy match marks the matching letters.');
+ layout.click();
+ check(pills().join()==='layout' && document.activeElement===input() && !input().value,
+  'Click adds the pill, clears the query, and keeps focus in the field.');
+ press('Enter');
+ check(pills().join()==='layout','Enter during the save adds no other tag.');
+ refuseLayout();
+ await until(settled);
+ const retry=document.getElementById(input().getAttribute('aria-activedescendant'));
+ check(input().value==='lyu' && menu().matches(':popover-open') && retry?.dataset.valueOption==='layout',
+  'A refusal restores the query and highlights the fuzzy match.');
+ press('Enter');
+ await until(settled);
+ check(pills().join()==='layout' && attempts.join()==='layout,layout' && !input().value,
+  'Enter retries the same tag and saves no tag from the query.');
+ let releaseRemove;
+ const holdRemove=new Promise(resolve=>{releaseRemove=resolve;});
+ window.fetch=(url,settings)=>settings?.body?.get?.('action')==='remove-tag'
+  ? holdRemove.then(()=>fetchPage(url,settings)) : fetchPage(url,settings);
+ const previous=input().getBoundingClientRect().left;
+ editor().querySelector('[data-value-pill] button').click();
+ const cursor=input().getBoundingClientRect(),list=menu().getBoundingClientRect();
+ check(!pills().length && document.activeElement===input() && menu().matches(':popover-open'),
+  'The remove button removes the pill before the server reply.');
+ check(cursor.left<previous && Math.abs(list.left-cursor.left)<=4 && list.top>=cursor.bottom,
+  'The suggestions move under the cursor when a pill leaves: '+[previous,cursor.left,list.left,list.top,cursor.bottom]);
+ releaseRemove();
+ await until(settled);
+ window.fetch=fetchPage;
+ input().focus();
+ text('eff');
+ check(options()[0].dataset.valueOption==='efficiency' && options()[1].dataset.valueOption==='eff',
+  'The matching tag appears before Create.');
+ press('ArrowDown');
+ check(document.getElementById(input().getAttribute('aria-activedescendant'))===options()[1],
+  'ArrowDown moves the highlight and leaves focus in the field.');
+ press('ArrowUp');
+ press('Enter');
+ check(pills().join()==='efficiency' && document.activeElement===input(),
+  'Enter adds the highlighted tag and keeps focus.');
+ await until(settled);
+ press('Backspace');
+ check(!pills().length && document.activeElement===input(),'Backspace removes the last pill in the empty field.');
+ await until(settled);
+ text('eff');
+ press('Enter');
+ await until(settled);
+
+ await openRow(row(1));
+ const fullEditor=()=>row(1).querySelector('[data-open-tag-editor]');
+ const fullInput=()=>fullEditor().querySelector('input');
+ const typeFull=words=>{
+  fullInput().value=words;
+  fullInput().dispatchEvent(new Event('input',{bubbles:true}));
+ };
+ const tryFull=()=>fullInput().dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+ const refused=()=>!fullEditor().querySelector('[data-tag-error]').hidden &&
+  fullEditor().querySelector('[data-tag-pending]').hidden;
+ let releaseAdd;
+ const holdAdd=new Promise(resolve=>{releaseAdd=resolve;});
+ window.fetch=(url,settings)=>settings?.body?.get?.('action')==='add-tag'
+  ? holdAdd.then(()=>fetchPage(url,settings)) : fetchPage(url,settings);
+ fullInput().focus();
+ typeFull('fourth tag');
+ tryFull();
+ check(!fullInput().value,'The query clears while the save is pending.');
+ releaseAdd();
+ await until(refused);
+ check(fullEditor().querySelector('[data-tag-error]').textContent.includes('at most 3 tags') &&
+  fullEditor().querySelectorAll('[data-value-pill]').length===3 && fullInput().value==='fourth tag',
+  'The tag limit restores the saved pills and preserves the draft.');
+
+ window.fetch=fetchPage;
+ typeFull('another tag');
+ tryFull();
+ typeFull('new draft');
+ await until(refused);
+ check(fullInput().value==='new draft','A refused add preserves newer text.');
+ fullEditor().querySelector('[data-value-pill] span').click();
+ check(recordIsOpen(row(1)),'A click on a pill label keeps the item open.');
+""")
+        self.assertEqual([value.text for value in the_list.load(MORTY.id, "L2").tags], ["efficiency"])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_works_ends_showrunner_check(self) -> None:
