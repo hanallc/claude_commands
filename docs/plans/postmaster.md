@@ -448,3 +448,12 @@ Workers: 1 writer (`roster`: scripts/message/roster.py, scripts/message/test_ros
 List 1230 joins this phase (mockup ac8174f4e9ab approved 15:11 EST): `sendfix` slot (worker relayfix) owns scripts/message/send.py and test_send.py. A session: address reaches its session without --machine when a roster read has a problem; test for a send while the peer roster read fails.
 
 Workers: 2 writers. Tip time 17:30 EST Dec 2.
+
+## Phase l1709 — nate's announcements pass every hold (List 1709)  · status: done (cuts 1-3 on main 039182fa60)
+linus 21:12 EST Dec 2, an exception to nate's pause. nate 21:09: "it should not be possible for my announcements to be ignored paused or not".
+
+1. Cut 1 (l1709a, tip 4f09952922): broadcast.py --announcement marks each send; send.py delivers a user announcement at once through the producer and showrunner batch hold, the typing hold, the director pause hold and the legacy review hold. Held messages stay held. Only the four announce commands pass the option.
+2. Cut 2 (l1709b, tip 00bb6697a7): with --announcement, a send that is kept, queued, refused or not confirmed is "not reached" with its cause; one closing line names each such session; broadcast.py exits 1. A Mac token-relay failure reports its relay exit and result.
+3. Cut 3 (tip 030f01ae00): a Mac that ssh does not reach is named in the closing line.
+
+Open: morty's live test after main; the Mac cause it reports decides any cut 4.
