@@ -1689,25 +1689,29 @@ class FixedFolderRouteTests(unittest.TestCase):
         script = offload.mac_mirror_selector_script(eligibility.KnownRepository("hana"),
                                                     offload.RecordedOffloadCheckout(self.checkout),
                                                     include_open_files=True)
-        self.assertIn('file_records=$(lsof -n -P -a -u "$(id -u)" -Fpn) || return 1', script)
+        self.assertIn('file_records=$(lsof -n -P -a -u "$(id -u)" -Fpfn) || return 1', script)
 
     def test_mac_clearance_scan_ignores_apple_system_readers(self) -> None:
         # Dec 3: after a Mac restart, the Spotlight indexer read new checkout files, and each check kept the Mac busy.
         tools = self.root / "scan-tools"
         tools.mkdir()
         write_stdlib_tool(tools / "pgrep", "raise SystemExit(1)\n")
-        indexer = "/System/Library/Frameworks/CoreServices.framework/Frameworks/Metadata.framework/Support/mdworker_shared"
-        write_stdlib_tool(tools / "ps", f"import sys\nprint({{'71': {indexer!r}, '72': '/Users/fixture/.cargo/bin/cargo-nextest'}}[sys.argv[-1]])\n")
+        held = f"f3\nn{self.checkout}/crates/hana/src/main.rs\n"
+        cache = "ftxt\nn/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e\n"
+        records = {
+            "indexer": f"p71\nftxt\nn/System/Library/Frameworks/CoreServices.framework/Support/mdworker_shared\n{cache}{held}{held}",
+            "test run": f"p72\nftxt\nn/Users/fixture/.cargo/bin/cargo-nextest\n{cache}{held}",
+            "no executable record": f"p73\n{held}",
+        }
         script = offload.mac_mirror_selector_script(eligibility.KnownRepository("hana"),
                                                     offload.RecordedOffloadCheckout(self.checkout), include_open_files=True)
-        for holders, expected in ((("71",), "leftovers=0\nrc=0\n"), (("71", "72"), "leftovers=1\nrc=0\n")):
+        for holders, expected in ((("indexer",), 0), (("indexer", "test run", "no executable record"), 2)):
             with self.subTest(holders=holders):
-                records = "".join(f"p{pid}\nf3\nn{self.checkout}/crates/hana/src/main.rs\n" for pid in holders)
-                write_stdlib_tool(tools / "lsof", f"print({records!r}, end='')\n")
+                write_stdlib_tool(tools / "lsof", f"print({''.join(records[name] for name in holders)!r}, end='')\n")
                 result = subprocess.run(["sh", "-c", script + "\n" + offload.SELECT_LEFTOVERS + offload.COUNT_LEFTOVERS],
                                         capture_output=True, text=True, check=False,
                                         env={**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"]})
-                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected, ""))
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, f"leftovers={expected}\nrc=0\n", ""))
 
     def test_stale_fixed_folder_keeps_a_checkout_with_an_open_file(self) -> None:
         _ = self.enterContext(mock.patch.object(offload, "HOST_PLATFORM", "darwin"))
