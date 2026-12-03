@@ -2798,6 +2798,15 @@ class GpuTrialWorker:
             detail = 'the box sent no progress'
         raise ValueError(f'The Hana GPU box reached its stop time without a result; {detail}')
 
+    def selected_hana_attempt_has_booking(self, folder: Path) -> bool:
+        try:
+            online = read_json(folder / 'online.json')
+        except FileNotFoundError:
+            return False
+        size, = string_list(online['types'])
+        attempt = online_gpu_attempt_id(online, size)
+        return any(row.attempt == attempt for row in self.gates.book.read_snapshot().gate_reservations)
+
     def execute(self, folder: Path, deployment: dict[str, object], *, assigned: bool = False) -> None:
         folder = host_trial_folder(folder)
         with held_trial(folder), ExitStack() as controller:
@@ -2809,10 +2818,12 @@ class GpuTrialWorker:
             regional = assigned and uses_regional_gpu_claim(trial_id)
             require_cleanup_trial(folder, trial_id)
             try:
-                if isinstance(mode, HanaGpuRequest) and isinstance(mode.step, NextestStep) and mode.step.gpu_test_mode == 'none':
-                    require_standard_nextest_filter(mode.arguments)
                 receipt = folder / 'online-result.json'
-                if not regional and (not receipt.exists() or read_json(receipt).get('status') == 'cleanup pending'):
+                work_pending = not receipt.exists() or read_json(receipt).get('status') == 'cleanup pending'
+                if (work_pending and isinstance(mode, HanaGpuRequest) and isinstance(mode.step, NextestStep)
+                        and mode.step.gpu_test_mode == 'none' and not self.selected_hana_attempt_has_booking(folder)):
+                    require_standard_nextest_filter(mode.arguments)
+                if not regional and work_pending:
                     if (isinstance(mode, GpuSizeComparison) and (folder / 'online.json').is_file()
                             and self.open_trial_bookings(trial_id)):
                         with control_lock(lock_directory):
@@ -2959,6 +2970,8 @@ class GpuTrialWorker:
                 save_online_trial(path, online)
                 if 'stop_at' in online and self.gates.clock() >= ledger.instant(online, 'stop_at'):
                     raise ValueError('The GPU trial reached its stop time before launch') from error
+                if isinstance(mode.step, NextestStep) and mode.step.gpu_test_mode == 'none':
+                    require_standard_nextest_filter(mode.arguments)
                 if 'ranked_offers' not in online:
                     ranked = rank_trial_offers(mode, refused_regions)
                     if not isinstance(ranked, NoEligibleHanaGpuOffer):

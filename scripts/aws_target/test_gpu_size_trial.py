@@ -3112,11 +3112,10 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 self.assertEqual(self.fake.events.count('put-object') - uploads, 5)
 
     def test_hana_resumes_after_a_saved_capacity_refusal(self) -> None:
-        region, size = self.fake.region, 'g6.2xlarge'
+        region = self.fake.region
         refused_region, unavailable_region = conf.read('cloud_gate').words('spot_candidate_regions')[1:]
         zone_a, zone_b = region + 'a', region + 'b'
         self.add_nextest_zone(zone_b)
-        self.fake.zone_prices[region, size] = {zone_a: Decimal('.2'), zone_b: Decimal('.3')}
         refusal = 'An error occurred (InsufficientInstanceCapacity) when calling the RunInstances operation: fixture'
         save = cloud_gate.save
 
@@ -3126,13 +3125,18 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 raise InterruptedError('The fixture stops after saving the refusal')
 
         cases = (
-            ('saved offers', True, False, 0, False),
-            ('older trial with a refusal', False, False, 1, False),
-            ('older trial with a running box and a result', False, True, 0, False),
-            ('saved offers with a legacy allowance', True, False, 0, True),
+            ('saved offers', True, False, 0, False, False),
+            ('older trial with a refusal', False, False, 1, False, False),
+            ('older trial with a running box and a result', False, True, 0, False, False),
+            ('saved offers with a legacy allowance', True, False, 0, True, False),
+            ('standard box with a saved result and changed GPU groups', True, True, 0, False, True),
         )
-        for name, saved_offers, running_box, offer_reads, legacy_allowance in cases:
+        for name, saved_offers, running_box, offer_reads, legacy_allowance, standard in cases:
             with self.subTest(case=name):
+                size = 'c7a.4xlarge' if standard else 'g6.2xlarge'
+                self.fake.zone_prices[region, size] = {zone_a: Decimal('.2'), zone_b: Decimal('.3')}
+                if standard:
+                    self.fake.quotas[region] = 16
                 self.fake.objects.clear()
                 self.fake.quota_timeouts.clear()
                 self.fake.launch_errors = {} if running_box else {(region, size, zone_a): refusal}
@@ -3173,6 +3177,8 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                         self.fake.quota_timeouts.add(refused_region)
                         if running_box:
                             self.fake.quota_timeouts.add(unavailable_region)
+                    if standard:
+                        override_fixture_settings(conf.path('build_targets'), 'gpu_test_filter=group(=new-gpu-group)')
                     event_start = len(self.fake.events)
                     trial.GpuTrialWorker(self.worker.gates, self.worker.launch_times).execute(folder, deployment)
                     retry_events = self.fake.events[event_start:]
@@ -3183,7 +3189,17 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                         self.assertFalse(any(event.startswith('get-service-quota:') for event in retry_events))
 
                 with mock.patch.object(self.worker, 'execute', new=restart):
-                    code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
+                    if standard:
+                        step = trial.NextestStep('none')
+                        arguments = ('--workspace', '-E', f'not ({GPU_GROUP_FILTER})')
+                        request = trial.HanaGpuRequest(arguments, (size,), step=step)
+                        with (self.hana_run_fixture((size,), arguments, step=step),
+                              redirect_stdout(StringIO()), redirect_stderr(StringIO()) as diagnostics):
+                            result = trial.run_nextest(self.root, 'a' * 40, request)
+                        self.assertEqual(result.stdout, NEXTEST_PASSED)
+                        code, errors = result.exit_code, diagnostics.getvalue()
+                    else:
+                        code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
 
                 self.assertEqual(code, 0, errors)
                 requests = [request[:3] for request in self.fake.launch_requests[request_start:]]
