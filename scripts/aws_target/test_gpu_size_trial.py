@@ -1595,6 +1595,7 @@ class FakeGpuAws:
         self.nextest_stderr = NEXTEST_PLAN
         self.launch_timeout = False
         self.launch_seconds = 60
+        self.launch_time: str | None = None
         self.launch_error = ''
         self.launch_errors: dict[tuple[str, str] | tuple[str, str, str], str] = {}
         self.launch_attempt_limit = ''
@@ -1768,7 +1769,10 @@ class FakeGpuAws:
             instance = 'i-fixture-' + str(len(self.launches))
             self.instances[instance] = 'running'
             self.results(attempt, size)
-            reply = {'Instances': [{'InstanceId': instance}]}
+            launched = {'InstanceId': instance}
+            if self.launch_time is not None:
+                launched['LaunchTime'] = self.launch_time
+            reply = {'Instances': [launched]}
             self.now += self.launch_seconds
         elif operation == 'terminate-instances':
             for instance in arguments[arguments.index('--instance-ids') + 1:arguments.index('--output')]:
@@ -1953,6 +1957,37 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         settled, = self.book.read_snapshot().gate_reservations
         self.assertIsInstance(settled.state, ledger.GateTerminated)
         self.assertFalse(any(key.endswith('hana-tests.tar.zst') for key in self.fake.objects))
+
+    def test_hana_launch_records_the_selected_zone_price_and_time(self) -> None:
+        size = 'g6.2xlarge'
+        region = self.fake.region
+        zone = region + 'b'
+        self.add_nextest_zone(zone)
+        price = '0.247500'
+        self.fake.zone_prices[region, size] = {region + 'a': Decimal('0.30'), zone: Decimal(price)}
+        accepted: dict[str, float] = {}
+
+        def record_accept_time(attempt: str) -> None:
+            accepted[attempt] = self.fake.clock() + self.fake.launch_seconds
+
+        self.fake.on_launch = record_accept_time
+        for case in ('AWS launch time', 'accept time'):
+            with self.subTest(case=case):
+                launched_at = self.fake.clock() + 2.5
+                self.fake.launch_time = (datetime.fromtimestamp(launched_at, UTC).isoformat()
+                                         if case == 'AWS launch time' else None)
+                start = len(self.fake.events)
+                code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(region))
+                self.assertEqual(code, 0, errors)
+                attempt = self.fake.launch_requests[-1][3]
+                trial_id = ledger.text(self.fake.manifest, 'trial')
+                box = trial.gpu_box(trial.trial_root() / trial_id, trial_id, size, attempt)
+                self.assertEqual(trial.read_json(box / 'launch.json'), {
+                    'region': region, 'zone': zone,
+                    'launched_at': launched_at if case == 'AWS launch time' else accepted[attempt],
+                    'spot_price': {'usd_per_hour': price, 'zone': zone},
+                })
+                self.assertEqual(self.fake.events[start:].count('describe-spot-price-history'), 2)
 
     def test_hana_nextest_uses_only_types_from_the_saved_gate_deployment(self) -> None:
         types = ('g4dn.2xlarge', 'g6.2xlarge')
@@ -4082,6 +4117,8 @@ sys.exit(status)
     def test_results_and_resolution_precede_next_launch(self) -> None:
         override_fixture_settings(conf.path('cloud_gate'), 'gpu_size_trial_gp3_usd_per_gib_month_by_region='
                                   + json.dumps({self.fake.region: 0.12}))
+        spot_prices = dict(zip(self.fake.types, ('0.240000', '0.350000'), strict=True))
+        self.fake.live_prices = {(self.fake.region, size): Decimal(price) for size, price in spot_prices.items()}
         self.execute()
         self.assertEqual([row['InstanceType'] for row in self.fake.launches], list(self.fake.types))
         events = self.fake.events
@@ -4094,6 +4131,9 @@ sys.exit(status)
         self.assertEqual([f'{row.allowance_usd:.9f}' for row in rows], ['0.027081667'] * len(self.fake.types))
         for size in (first, second):
             self.assertTrue((self.folder / 'machines' / size / '2/samples/test.json').exists())
+            launch_record = trial.read_json(self.folder / 'boxes' / size / 'launch.json')
+            self.assertEqual(launch_record['spot_price'], {'usd_per_hour': spot_prices[size],
+                                                          'zone': self.fake.region + 'a'})
         for launch in self.fake.launches:
             bootstrap = ledger.text(launch, 'UserData')
             self.assertIn('switch-to-configuration', bootstrap)

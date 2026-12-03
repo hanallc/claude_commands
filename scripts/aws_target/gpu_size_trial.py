@@ -1986,6 +1986,17 @@ def gpu_attempt_id(trial_id: str, size: str, region: str = '', zone: str = '') -
     return hashlib.sha256(':'.join(parts).encode()).hexdigest()
 
 
+def gpu_launch_timestamp(aws_time: object, accepted_at: float) -> float:
+    if isinstance(aws_time, str):
+        try:
+            launched = datetime.fromisoformat(aws_time)
+        except ValueError:
+            return accepted_at
+        if launched.tzinfo is not None:
+            return launched.timestamp()
+    return accepted_at
+
+
 def online_gpu_attempt_id(online: dict[str, object], size: str) -> str:
     if 'selected_attempt' in online:
         return ledger.text(online, 'selected_attempt')
@@ -2797,6 +2808,7 @@ class GpuTrialWorker:
                 self.finish_nextest(folder, box, size, attempt, manifest)
                 return
             maximum = conf.decimal(str(price))
+            offer: PricedSubnet | str = 'price unavailable'
             if isinstance(mode, HanaGpuRequest):
                 if size not in allowed_types:
                     raise ValueError('The gate deployment record does not allow the selected Hana GPU type. Update the gate setup.')
@@ -2906,11 +2918,15 @@ class GpuTrialWorker:
                 if isinstance(mode, HanaGpuRequest):
                     if self.available_gpu_vcpus(region, vcpus) < vcpus:
                         raise ValueError('The selected Hana GPU offer no longer fits the available Spot quota')
-                    if isinstance(self.price_zone(regional, size, maximum, (subnet,)), str):
-                        raise ValueError('The selected Hana GPU Spot price is unavailable or above the cap')
+                    offer = self.price_zone(regional, size, maximum, (subnet,))
+                if isinstance(offer, str):
+                    raise ValueError('The selected Hana GPU Spot price is unavailable or above the cap')
                 if self.gates.clock() >= stop_at:
                     raise ValueError('The GPU trial reached its stop time before launch')
-                cloud_gate.save(box / 'launch.json', {'region': region, 'zone': subnet['zone']})
+                zone = ledger.text(subnet, 'zone')
+                location: dict[str, object] = {'region': region, 'zone': zone}
+                launch_path = box / 'launch.json'
+                cloud_gate.save(launch_path, location)
                 self.gates.box_region = region
                 self.gates.size_vcpus = vcpus
                 try:
@@ -2929,9 +2945,14 @@ class GpuTrialWorker:
                     if isinstance(mode, HanaGpuRequest):
                         raise
                 else:
-                    instance = ledger.text(ledger.rows(reply, 'Instances')[0], 'InstanceId')
+                    accepted_at = self.gates.clock()
+                    launched = ledger.rows(reply, 'Instances')[0]
+                    instance = ledger.text(launched, 'InstanceId')
                     self.gates.book.resolve_gate(attempt, ledger.GateRunning(instance), instance_type=size)
-                    self.gates.record_launch(request, size, str(subnet['zone']), 'launched')
+                    self.gates.record_launch(request, size, zone, 'launched')
+                    cloud_gate.save(launch_path, {**location,
+                        'launched_at': gpu_launch_timestamp(launched.get('LaunchTime'), accepted_at),
+                        'spot_price': {'usd_per_hour': str(offer.price), 'zone': zone}})
                     if isinstance(mode, HanaGpuRequest):
                         self.collect_nextest(box, request, online, poll_seconds, instance=instance)
                     else:
