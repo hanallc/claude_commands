@@ -201,6 +201,10 @@ def ending(told: Collection[BroadcastGroup], scope: roster.RosterScope = roster.
 
 
 def _send(session: str, sender: str, text: str, *options: str) -> tuple[Outcome, str]:
+    return _send_message(session, sender, text, *options, "--announcement")
+
+
+def _send_message(session: str, sender: str, text: str, *options: str) -> tuple[Outcome, str]:
     done = subprocess.run(session_send.send_argv("--to", session, "--from", sender, *options, "--text", text, send_script=SEND),
                           capture_output=True, text=True, check=False)
     result = send_result.send_outcome(done.returncode, done.stdout)
@@ -220,7 +224,7 @@ def _send(session: str, sender: str, text: str, *options: str) -> tuple[Outcome,
 
 def send(session: str, sender: str, text: str, *options: str) -> str:
     """Return a delivery error or an empty string for an accepted message."""
-    outcome, detail = _send(session, sender, text, *options)
+    outcome, detail = _send_message(session, sender, text, *options)
     return detail if outcome == "NOT sent" else ""
 
 

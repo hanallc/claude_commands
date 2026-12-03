@@ -199,15 +199,15 @@ class BroadcastTests(unittest.TestCase):
         for command in commands:
             self.assertEqual(command[:1], ["--to"])
             self.assertEqual(command[2:4], ["--from", "natedev"])
-            self.assertEqual(command[4:6], ["--here", "--text"])
-            self.assertEqual(len(command), 7)
+            self.assertEqual(command[4:7], ["--here", "--announcement", "--text"])
+            self.assertEqual(len(command), 8)
         return commands
 
     def sent_texts(self) -> dict[str, str]:
         commands = self.sends()
         addresses = [command[1] for command in commands]
         self.assertEqual(len(addresses), len(set(addresses)), "an address was sent twice")
-        return {command[1]: command[6] for command in commands}
+        return {command[1]: command[command.index("--text") + 1] for command in commands}
 
     def producer_staff_file(self, members: Mapping[str, str]) -> str:
         record = staff.StaffSnapshot(tuple(
@@ -486,7 +486,7 @@ class BroadcastTests(unittest.TestCase):
             with self.subTest(flag=flag):
                 result, output, errors = self.run_main(flag, "merge freeze")
                 self.assertEqual((result, errors), (0, ""), output)
-                latest = next(command[6] for command in self.sends() if command[1] == address)
+                latest = next(command[command.index("--text") + 1] for command in self.sends() if command[1] == address)
                 closing = latest.split("\n\n")[-1]
                 self.assertIn(inside, closing)
                 self.assertNotIn(outside, closing)
@@ -596,7 +596,8 @@ class BroadcastTests(unittest.TestCase):
                 self.assertEqual((result, errors), (0, ""), output)
                 commands = self.sends()
                 self.assertTrue(all(command[1] == "worker:run-a/fps-impl" for command in commands))
-                self.assertEqual(sum(command[6].startswith(target + "\n\n") for command in commands), 1)
+                self.assertEqual(sum(command[command.index("--text") + 1].startswith(target + "\n\n")
+                                     for command in commands), 1)
         self.assertEqual(len(self.sends()), 2)
 
     def test_socketless_directors_keep_their_session_addresses_in_usage_errors(self) -> None:
@@ -804,6 +805,9 @@ class BroadcastTests(unittest.TestCase):
         peer = self.peer_sends()
         self.assertCountEqual([command[1] for command in peer], ["session:mac-claude", "codex:mac-thread"])
         self.assertTrue(all("--here" in command for command in peer))
+        for machine, commands in (("local", self.sends()), ("peer", peer)):
+            with self.subTest(machine=machine):
+                self.assertTrue(all("--announcement" in command for command in commands))
         self.assertTrue(all(command[command.index("--text") + 1].startswith("agents\n\n") for command in peer))
         self.assertIn("mac: session:mac-claude - sent", output)
         self.assertIn("fixture and mac", output.splitlines()[-1])
@@ -833,9 +837,10 @@ class BroadcastTests(unittest.TestCase):
                     self.assertEqual([command[1] for command in case.sends()], ["session:id-trunk"])
                     self.assertEqual([command[1] for command in case.peer_sends()], ["session:peer-fps"])
                     for command in case.sends() + case.peer_sends():
-                        self.assertTrue(command[6].startswith("production rule\n\n"))
-                        self.assertIn("unit directors of show", command[6])
-                        self.assertIn("fixture and mac", command[6])
+                        text = command[command.index("--text") + 1]
+                        self.assertTrue(text.startswith("production rule\n\n"))
+                        self.assertIn("unit directors of show", text)
+                        self.assertIn("fixture and mac", text)
                     self.assertIn("unit directors of show", output.splitlines()[-1])
                 finally:
                     case.doCleanups()

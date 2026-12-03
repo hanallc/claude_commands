@@ -1220,6 +1220,7 @@ class Options(NamedTuple):
     user_asked: bool = False
     once_per_key: bool = False
     producer_release: review_hold.ReservedMessageBatch | LegacyReviewDelivery | review_hold.NoReservedMessageBatch = review_hold.NoReservedMessageBatch.EMPTY
+    message_kind: review_hold.SessionMessageKind = review_hold.SessionMessageKind.ORDINARY
 
     @property
     def to(self) -> str:
@@ -5540,6 +5541,8 @@ def remote(message: Message, host: str, options: Options) -> Result:
         forwarded += ["--forwarded-shown-sender", message.shown_sender]
         if options.urgent:
             forwarded += ["--urgent"]
+        if options.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT:
+            forwarded += ["--announcement"]
     if options.human:
         forwarded += ["--human"]
     if message.key is not None:
@@ -5842,6 +5845,9 @@ def parse(argv: list[str]) -> Options:
     _ = parser.add_argument("--recipient-kind", choices=get_args(staff.Kind),
                             help="require a current staff row of this kind at the fixed staff ID in --to")
     _ = parser.add_argument("--urgent", action="store_true", help="release an active producer batch now")
+    _ = parser.add_argument("--announcement", dest="message_kind", action="store_const",
+                            const=review_hold.SessionMessageKind.USER_ANNOUNCEMENT,
+                            default=review_hold.SessionMessageKind.ORDINARY, help=argparse.SUPPRESS)
     _ = parser.add_argument("--skip-closed", action="store_true", help="return CLOSED for a closed Codex worker or ABSENT for a confirmed missing Codex thread")
     _ = parser.add_argument("--text-id", default="", help="registered script push")
     _ = parser.add_argument("--value", action="append", default=[], help="registry template key=value")
@@ -6032,7 +6038,8 @@ def parse(argv: list[str]) -> Options:
                       recipient_identity=LogicalRecipientIdentity(recipient_key) if recipient_key else TransportRecipientIdentity(),
                       review_delivery=get["review_delivery"] is True, urgent=get["urgent"] is True,
                       skip_closed=get["skip_closed"] is True, user_asked=get["user_asked"] is True,
-                      once_per_key=get["once_per_key"] is True)
+                      once_per_key=get["once_per_key"] is True,
+                      message_kind=cast(review_hold.SessionMessageKind, get["message_kind"]))
     if options.skip_closed and (not to.startswith("codex:") or not isinstance(selection, RosterLookup)):
         parser.error("--skip-closed needs a codex: thread address")
     if options.to == USER and options.summary is None:
@@ -6219,7 +6226,7 @@ def send(options: Options) -> Result:
     if (off := switched_off(options)) is not None:
         return off
     try:
-        review_hold.sweep_legacy_reviews(staff.local_snapshot)
+        review_hold.sweep_legacy_reviews(staff.local_snapshot, message_kind=options.message_kind)
     except (OSError, ValueError, staff.StaffRefused) as error:
         print(f"saved review messages: {error}", file=sys.stderr)
     once = options.key if options.once_per_key else None
@@ -6230,7 +6237,8 @@ def send(options: Options) -> Result:
                 return Result("retry", f"key {once!r} has a delivery in progress")
             result = send_once(options, once)
             files = pause_files_for_key(once)
-            if (files is not None and once == files.continuation_key
+            if (options.message_kind is not review_hold.SessionMessageKind.USER_ANNOUNCEMENT
+                    and files is not None and once == files.continuation_key
                     and options.sender == "shutdown" and options.summary == "agents lifecycle"
                     and (result.outcome == "sent" or result.outcome == "skipped" and result.detail == ONCE_ACCEPTED)):
                 return finish_pause_delivery(options, files, result)
@@ -7104,6 +7112,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                        or isinstance(route, RecipientLookupFailed) and raw_socket)
     if isinstance(plan, ClaudeRoutingFailed) and claude_route:
         route = RecipientLookupFailed(plan.failure.reason)
+    announcement = options.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT
+    announcement_to_open_session = announcement and (
+        isinstance(plan, RelayAttempt) or isinstance(route, (CodexPaneRecipient, CodexSessionRecipient)))
     recipient: ClaudeRecipientIdentity | NoRelayReplyMailbox = mailbox
     if isinstance(plan, RelayAttempt):
         attempt = plan.message.claude_attempt
@@ -7125,9 +7136,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     wait = review_hold.batch_wait(director.kind) if isinstance(director, staff.StaffRow) else review_hold.NoBatchWait.DIRECT
     if isinstance(director, staff.StaffRow) and isinstance(wait, review_hold.BatchWait):
         message = replace(message, producer_repeat_aliases=(staff_queue_key(director.id),))
-    pause_delivery = PauseDelivery.ORDINARY if options.urgent else _pause_delivery(message)
+    pause_delivery = PauseDelivery.ORDINARY if options.urgent or announcement_to_open_session else _pause_delivery(message)
     keyed_pause = pause_delivery in (PauseDelivery.CONTINUATION, PauseDelivery.FOLLOWUP)
-    if (not batch_delivery and pause_delivery is PauseDelivery.ORDINARY
+    if (not announcement and not batch_delivery and pause_delivery is PauseDelivery.ORDINARY
             and not isinstance(route, (RemoteDelivery, UserDelivery, RecipientAbsent, RecipientClosed))
             and not isinstance(recipient, RelayProcessRecipient)):
         conversation = (route.thread_id if isinstance(route, (CodexPaneRecipient, CodexSessionRecipient))
@@ -7141,7 +7152,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                 print(f"saved review messages: {error}", file=sys.stderr)
     if keyed_pause and not isinstance(director, staff.StaffRow) and not isinstance(route, RemoteDelivery):
         return Result("failed", "the pause message requires a staff director")
-    if isinstance(director, staff.StaffRow):
+    if isinstance(director, staff.StaffRow) and (key is not None or not announcement_to_open_session):
         try:
             _ = delivery_access.enter_context(review_hold.pause_lock(director.id))
             current = staff.authority_snapshot().by_id(director.id)
@@ -7173,7 +7184,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                     and key.startswith(f"agents-resume:{director.id}:")):
                 return Result("refused", "the key does not match a pending resume continuation")
             if isinstance(pause_hold, review_hold.DirectorPauseHold):
-                if pause_delivery is PauseDelivery.ORDINARY:
+                if pause_delivery is PauseDelivery.ORDINARY and not announcement_to_open_session:
                     if isinstance(member, staff.StaffRow) and member.id != director.id:
                         return Result("failed", "the pause recipient differs from the requested member")
                     if isinstance(wait, review_hold.BatchWait) and not batch_delivery:
@@ -7227,7 +7238,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                            or isinstance(plan, SessionIdWithoutLiveRecipient)):
         return Result("retry", "the producer has no live local transport")
     batch_key = review_hold.BatchRecipientKey(str(director.id)) if isinstance(director, staff.StaffRow) else None
-    if (not batch_delivery and pause_delivery is PauseDelivery.ORDINARY
+    if (not announcement_to_open_session and not batch_delivery and pause_delivery is PauseDelivery.ORDINARY
             and isinstance(director, staff.StaffRow) and batch_key is not None
             and (wait is review_hold.BatchWait.GROUP or wait is review_hold.BatchWait.WHILE_TYPING and (
                 review_hold.typing_recent(batch_key, started.timestamp())
