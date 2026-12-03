@@ -43,7 +43,7 @@ from scripts.accounts import moves
 from scripts.disks import disks_page, sessions
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
-from scripts.lib import atomic_file, conf, scratch, session_folder, tailscale
+from scripts.lib import atomic_file, conf, models_registry, scratch, session_folder, tailscale
 from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
 from scripts.lib.user_zone import user_zone
@@ -735,15 +735,39 @@ class MissingUsageStore(Enum):
 
 
 @dataclass(frozen=True)
+class RoleModelRegistryRevision:
+    path: Path
+    device: int
+    inode: int
+    changed_ns: int
+    modified_ns: int
+    size: int
+
+
+class UnavailableRoleModelRegistry(Enum):
+    UNREADABLE = "model registry unavailable"
+
+
+@dataclass(frozen=True)
 class AccountsRevision:
-    """The usage store and the move progress records; a change in either renders the page again."""
+    """The file revisions that determine when to render the Accounts page."""
 
     usage: UsageStoreRevision | MissingUsageStore
     moves: tuple[tuple[str, int, int], ...]
+    models: RoleModelRegistryRevision | UnavailableRoleModelRegistry
 
 
 class AccountsRevisionUnavailable(OSError):
     """The server cannot check for a change in the Accounts data."""
+
+
+def _role_model_registry_revision() -> RoleModelRegistryRevision | UnavailableRoleModelRegistry:
+    path = models_registry.registry_path()
+    try:
+        info = path.stat()
+    except OSError:
+        return UnavailableRoleModelRegistry.UNREADABLE
+    return RoleModelRegistryRevision(path, info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size)
 
 
 def _accounts_revision() -> AccountsRevision:
@@ -756,7 +780,7 @@ def _accounts_revision() -> AccountsRevision:
     else:
         usage = UsageStoreRevision(info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
     try:
-        return AccountsRevision(usage, moves.progress_revision())
+        return AccountsRevision(usage, moves.progress_revision(), _role_model_registry_revision())
     except OSError as error:
         raise AccountsRevisionUnavailable("Cannot check the move progress files.") from error
 
@@ -779,6 +803,8 @@ class AccountsPageCache:
     page: bytes = b""
     rendered_at: float = 0.0
     page_revision: AccountsRevision | None = None
+    model_choices: Mapping[accounts_page.ModelRole, accounts_page.RoleModelChoice] = field(
+        default_factory=dict[accounts_page.ModelRole, accounts_page.RoleModelChoice])
     render_failed: bool = False
     recent_times: deque[float] = field(default_factory=lambda: deque(maxlen=10))
     rendering: bool = False
@@ -876,6 +902,11 @@ class AccountsPageCache:
         try:
             rendered = accounts_page.render_with_facts()
             with self.condition:
+                if self.page_revision is None or self.page_revision.models != revision.models:
+                    self.model_choices = {}
+                    if isinstance(revision.models, RoleModelRegistryRevision):
+                        with suppress(OSError, ValueError):
+                            self.model_choices = accounts_page.read_role_model_choices(revision.models.path)
                 self.render_failed = False
                 self.recent_times.append(rendered.seconds)
                 self.page = rendered.with_recent_times(tuple(self.recent_times))
@@ -1853,14 +1884,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.json_response(200, {**payload, **extra})
             return None
         if route.path == accounts_page.PAGE_PATH:
-            server = cast(ReviewLinksServer, self.server)
+            cache = server.accounts_cache
+            change = server.role_model_changes.snapshot()
             try:
-                content = server.accounts_cache.get()
+                content = cache.get()
             except (OSError, ValueError) as error:
                 print(f"review-links accounts: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>The Accounts page is not available.</p>"))
                 return None
-            content = accounts_page.with_role_models(content, server.role_model_changes.snapshot())
+            content = accounts_page.with_role_models(content, change, cache.model_choices)
             self.html_response(200, owned_document(content, "accounts", accounts_page.page_actions()), cache_gzip=True)
             return None
         if route.path in (investigations_page.PAGE_PATH, "/console/questions.html", "/console/changes.html"):
@@ -4255,6 +4287,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         server = cast(ReviewLinksServer, self.server)
         if action == model_fields:
+            if server.mode is not ServerMode.LIVE or not builds_operator(self.client_address):
+                self.json_response(403, {"reason": "Model changes require the operator's Tailscale account."})
+                return
             change = server.role_model_changes.start(fields["role"][0], fields["model"][0], fields["effort"][0])
             if isinstance(change, accounts_page.Saved):
                 self.json_response(202, {"state": "started"})

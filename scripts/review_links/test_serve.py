@@ -83,7 +83,7 @@ from scripts.review_links import (
     accounts_page, alerts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
     placement_disk, review_actions, review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_page, test_review_page,
 )
-from scripts.lib import atomic_file, conf, file_lock, process_group, process_start, scratch, session_folder
+from scripts.lib import atomic_file, conf, file_lock, models_registry, process_group, process_start, scratch, session_folder
 from scripts.lib.process_group import run_process_group
 from scripts.lib.socket_test_support import browser_socket_environment
 from scripts.lib.process_supervisor import launch as launch_process
@@ -17825,6 +17825,17 @@ addEventListener('DOMContentLoaded', async () => {
             status, content = self.post(accounts_page.PAGE_PATH, f"clear_moves={'a' * 32}", origin=origin)
         self.assertEqual((status, json.loads(content)), (400, {"reason": "A running move cannot be cleared."}))
 
+    def test_accounts_post_refuses_a_same_origin_model_change_from_a_non_operator(self) -> None:
+        origin = f"http://127.0.0.1:{self.port}"
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(serve, "builds_operator", return_value=False) as operator,
+              patch.object(self.server.role_model_changes, "start") as start):
+            status, body = self.post(accounts_page.PAGE_PATH, "role=units&model=fable&effort=max", origin=origin)
+        self.assertEqual((status, json.loads(body)),
+                         (403, {"reason": "Model changes require the operator's Tailscale account."}))
+        operator.assert_called_once()
+        start.assert_not_called()
+
     def test_accounts_post_starts_the_standard_model_change_once(self) -> None:
         registry = self.root / "fixture-models.conf"
         _ = registry.write_text("[assignments]\nproduction=claude\n"
@@ -17852,6 +17863,7 @@ addEventListener('DOMContentLoaded', async () => {
 
         with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(serve, "builds_operator", return_value=True),
               patch.object(set_model, "run", side_effect=run_model)):
             try:
                 self.assertEqual(self.post(path, form)[0], 403)
@@ -18408,6 +18420,31 @@ addEventListener('DOMContentLoaded', async () => {
                     clear.assert_not_called()
         with patch.object(accounts_page, "render_with_facts", return_value=accounts_page.AccountsRender(b"new color", .5, 101)):
             self.assertEqual(self.request(accounts_page.PAGE_PATH).body, b"new color")
+
+    def test_accounts_refresh_reuses_the_model_choices_until_the_registry_changes(self) -> None:
+        registry = self.root / "fixture-models.conf"
+        settings = ("[assignments]\nproduction=claude\n[production.claude]\ndirector=opus:high\n"
+                    + "[claude.agents]\nopus=high\nfable=high,max\n")
+        _ = registry.write_text(settings)
+        base = (accounts_page.ROLE_MODEL_HEADINGS + '<!--role-model-cells:units-->'
+                + accounts_page.ROLE_MODEL_CARD).encode()
+        rendered = accounts_page.AccountsRender(base, 0.5, 100)
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(accounts_page, "render_with_facts", return_value=rendered) as render,
+              patch.object(models_registry, "registry_text", wraps=models_registry.registry_text) as read):
+            initial = self.request(accounts_page.PAGE_PATH)
+            self.assertEqual(initial.status, 200)
+            self.assertIn(b'<option value="opus" selected', initial.body)
+            self.server.accounts_cache.rendered_at = float("-inf")
+            refresh = self.request(accounts_page.PAGE_PATH)
+            self.assertEqual((refresh.status, refresh.body), (200, initial.body))
+            self.assertEqual(render.call_count, 2)
+            read.assert_called_once_with(registry)
+            _ = registry.write_text(settings.replace("director=opus:high", "director=fable:max"))
+            changed = self.request(accounts_page.PAGE_PATH)
+            self.assertEqual(changed.status, 200)
+            self.assertIn(b'<option value="fable" selected', changed.body)
+            self.assertEqual(read.call_count, 2)
 
     def test_accounts_reuses_gzip_for_the_same_final_page(self) -> None:
         body = b"<p>Cached Accounts page</p>"

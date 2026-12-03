@@ -586,8 +586,8 @@ class RoleModelChangeBusy(StrEnum):
     RUNNING = "A model change is already running."
 
 
-def _role_model_choices() -> dict[ModelRole, RoleModelChoice]:
-    registry = models_registry.parse_registry(models_registry.registry_text())
+def read_role_model_choices(path: Path) -> dict[ModelRole, RoleModelChoice]:
+    registry = models_registry.parse_registry(models_registry.registry_text(path))
     assignments = registry.get("assignments", {})
     catalog: dict[str, dict[str, tuple[str, ...]]] = {}
     for family in ("claude", "codex"):
@@ -636,7 +636,7 @@ class RoleModelChanges:
         except ValueError:
             return Refused("Choose a listed role.")
         try:
-            choice = _role_model_choices()[selected]
+            choice = read_role_model_choices(models_registry.registry_path())[selected]
         except (OSError, ValueError) as error:
             print(f"review-links models: {error}", file=sys.stderr)
             return SaveFailed("The model settings could not be read.")
@@ -671,7 +671,7 @@ class RoleModelChanges:
             result = set_model.run(request.role, request.model, request.effort, progress=publish)
             failure = "" if result == 0 else "The model change did not complete for every session or default."
         except (OSError, ValueError, subprocess.SubprocessError, staff.StaffRefused) as error:
-            failure = str(error)
+            failure = str(error) or failure
         finally:
             for identity, session in sessions.items():
                 if session.state == ModelSessionSetting.SETTING:
@@ -1973,15 +1973,10 @@ def _role_model_bar(change: RoleModelChange) -> tuple[str, str]:
     return label, bar
 
 
-def with_role_models(content: bytes, change: RoleModelChange | NoRoleModelChange) -> bytes:
+def with_role_models(content: bytes, change: RoleModelChange | NoRoleModelChange,
+                     choices: Mapping[ModelRole, RoleModelChoice]) -> bytes:
     if ROLE_MODEL_HEADINGS.encode() not in content:
         return content
-    try:
-        choices = _role_model_choices()
-    except (OSError, ValueError):
-        choices = {role: RoleModelChoice("", "", {}) for role in ModelRole}
-    if isinstance(change, RoleModelChange) and change.running:
-        choices[change.role] = change.previous
     headings = "".join(
         f'<th class="left">{name} <button type="button" data-edit-role-model="{name}" aria-label="Edit {name}"'
         + f' title="Edit {name}" aria-pressed="false"><span aria-hidden="true">✎</span></button></th>'
@@ -1989,10 +1984,16 @@ def with_role_models(content: bytes, change: RoleModelChange | NoRoleModelChange
     content = content.replace(ROLE_MODEL_HEADINGS.encode(), headings.encode(), 1)
     content = content.replace(ROLE_MODEL_EMPTY_CELLS.encode(), (_cell("") * 2).encode())
     content = content.replace(b'data-detail-columns="0,1,2"', b'data-detail-columns="0,1,2,3,4" data-role-model-controls', 1)
-    for role, choice in choices.items():
+    for role in ModelRole:
+        if isinstance(change, RoleModelChange) and change.running and role == change.role:
+            choice = change.previous
+        else:
+            choice = choices.get(role, RoleModelChoice("", "", {}))
         content = content.replace(_role_model_slot(role).encode(), _role_model_cells(role, choice, change).encode(), 1)
-    panel = page_frame.action_failure("role-model-failure") + _role_model_progress(change)
-    return content.replace(ROLE_MODEL_CARD.encode(), panel.encode(), 1)
+    notices = page_frame.action_failure("role-model-failure")
+    if isinstance(change, RoleModelChange) and change.failure:
+        notices += page_frame.action_failure("role-model-result", change.failure)
+    return content.replace(ROLE_MODEL_CARD.encode(), (notices + _role_model_progress(change)).encode(), 1)
 
 
 def page_actions() -> tuple[str, ...]:
@@ -2232,6 +2233,7 @@ width:6px;height:6px;border-radius:50%;background:var(--accent)}
 color:var(--ink-2);font:600 .8rem/1.3 system-ui,sans-serif}
 .role-model-inline .mv-bar{width:62px;height:6px;margin:0}
 .role-model-inline .mv-action{margin:0;padding:3px 8px}
+#role-model-result:has(+ [data-role-model-progress]:not([hidden])){display:none}
 [data-edit-role-model]{vertical-align:middle;width:21px;height:21px;padding:0;border:0;border-radius:4px;
 background:none;color:var(--ink-2);font:17px/1 system-ui,sans-serif;cursor:pointer}
 [data-edit-role-model]:is(:hover,[aria-pressed=true]){background:var(--hover);color:var(--ink)}

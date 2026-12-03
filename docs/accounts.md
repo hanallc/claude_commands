@@ -462,11 +462,13 @@ The workers row shows **Mixed** when the worker defaults differ.
 Select the pencil next to **model** or **effort** to edit the table.
 Choose a model and effort in the role row, then select **Save**.
 Save uses `agents set-model` to update the role default and each live session.
+The operator's Tailscale account is required to save a model change.
 Choose a Codex model for workers so the same change applies to the held design roles.
 The role row shows progress while the change runs.
 Select **Show** or the **Models** button to inspect individual sessions.
 The card lists sessions in progress first. Scroll to see the finished sessions.
 Select **Close** to hide the card while the change continues.
+If the card is closed, a failure appears on the Accounts page.
 
 ## Move a session
 

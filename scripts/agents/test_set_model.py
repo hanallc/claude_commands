@@ -6,16 +6,17 @@ import io
 import json
 import math
 import os
+import subprocess
 import tempfile
 import time
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar, cast, override
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 
 from scripts.agents import remote, set_model, shutdown, worker_lifecycle
 from scripts.herdr import herdr
@@ -465,6 +466,36 @@ class SetModelTests(unittest.TestCase):
             set_model.SessionUpdate(bravo, set_model.SessionResult(set_model.SessionState.FAILED,
                                                                   "the screen did not confirm the model")),
         ])
+
+    def test_model_progress_reports_remote_results_before_the_batch_exits(self) -> None:
+        alpha, bravo, charlie = (self.member(name, "unit") for name in ("alpha", "bravo", "charlie"))
+        rows = (alpha, bravo, charlie)
+        events: list[set_model.SessionsSetting | set_model.SessionUpdate] = []
+        setting = set_model.SessionsSetting(rows)
+        confirmed = set_model.SessionUpdate(alpha, set_model.SessionResult(set_model.SessionState.CONFIRMED))
+        failed = set_model.SessionUpdate(bravo, set_model.SessionResult(set_model.SessionState.FAILED, "Draft."))
+        disconnected = set_model.SessionUpdate(
+            charlie, set_model.SessionResult(set_model.SessionState.UNKNOWN, "could not check mac: exit 255"))
+
+        def replies() -> Iterator[str]:
+            yield json.dumps({alpha.id: ["confirmed", ""]}) + "\n"
+            self.assertEqual(events, [setting, confirmed])
+            yield json.dumps({bravo.id: ["failed", "Draft."]}) + "\n"
+            self.assertEqual(events, [setting, confirmed, failed])
+
+        lines = replies()
+        child = MagicMock(stdout=SimpleNamespace(readline=lambda: next(lines, "")), wait=Mock(return_value=255))
+        launch = Mock(return_value=child)
+        transport = SimpleNamespace(Popen=launch, PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL,
+                                    SubprocessError=subprocess.SubprocessError)
+        with (patch.object(remote, "run_remote", return_value=(
+                  0, json.dumps({row.id: ["pane", ""] for row in rows}))) as observe,
+              patch.object(set_model, "subprocess", transport)):
+            self.assert_panes(self.invoke("directors", "opus", "high", absent=rows, progress=events.append),
+                              1, "bravo: Draft.\ncharlie: could not check mac: exit 255\n")
+        observe.assert_called_once()
+        launch.assert_called_once()
+        self.assertEqual(events, [setting, confirmed, failed, disconnected])
 
     def test_no_running_session_changes_only_the_default(self) -> None:
         self.assert_panes(self.invoke("producers", "opus"), 0, "100 percent\n")

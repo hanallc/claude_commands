@@ -772,8 +772,7 @@ class AccountsPageTests(unittest.TestCase):
         self.assertIn(b'<dialog id="accounts-moves-dialog"', page)
         self.assertLess(page.index(b'</main>'), page.index(b'<dialog id="accounts-moves-dialog"'))
 
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
-    def test_role_model_edit_starts_inline_progress_and_show_opens_the_card(self) -> None:
+    def role_model_fixture(self) -> tuple[Path, str, bytes]:
         registry = models_registry.registry_path()
         settings = ("[assignments]\nproduction=claude\ndirect=codex\ndesign_roles=codex\n"
                     + "[producer_defaults]\nmodel=claude:fable:medium\n"
@@ -790,6 +789,11 @@ class AccountsPageTests(unittest.TestCase):
               patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
               patch.object(moves, "read_move_progress", return_value=())):
             base = accounts_page.AccountsRender(accounts_page.page(), .1, time.time()).with_recent_times((.1,))
+        return registry, settings, base
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
+    def test_role_model_edit_starts_inline_progress_and_show_opens_the_card(self) -> None:
+        registry, settings, base = self.role_model_fixture()
         previous = accounts_page.RoleModelChoice("opus", "high", {"opus": ("high",), "fable": ("medium", "high", "max")})
         success = set_model.SessionResult(set_model.SessionState.CONFIRMED)
         failed = set_model.SessionResult(set_model.SessionState.FAILED, "The pane has a draft <fixture>.")
@@ -799,9 +803,11 @@ class AccountsPageTests(unittest.TestCase):
                                               previous, sessions)
         finished = replace(active, running=False, sessions=(
             sessions[0], (sessions[1][0], replace(sessions[1][1], state=success)), sessions[2]))
-        initial = accounts_page.with_role_models(base, accounts_page.NoRoleModelChange.YET)
+        initial = accounts_page.with_role_models(base, accounts_page.NoRoleModelChange.YET,
+                                                 accounts_page.read_role_model_choices(registry))
         _ = registry.write_text(settings.replace("director=opus:high", "director=fable:max"))
-        pages = [accounts_page.with_role_models(base, change).decode() for change in (active, finished)]
+        choices = accounts_page.read_role_model_choices(registry)
+        pages = [accounts_page.with_role_models(base, change, choices).decode() for change in (active, finished)]
         initial = page_frame.with_owner(initial, "accounts", page_frame.NoShownOwner(), staff.StaffSnapshot(()),
                                         lambda: "", recipient=page_frame.OwnerNewItem.UNAVAILABLE,
                                         actions=accounts_page.page_actions())
@@ -882,6 +888,56 @@ window.fetch=(path,options)=>{
   check(value(form().elements.namedItem('model')).textContent==='Fable' &&
    value(form().elements.namedItem('effort')).textContent==='max','Show the new default after the change.');
   check(!card().hidden && card().textContent.includes('2 of 3 set'),'Keep the open card and show the final result.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        page = initial.decode().replace("</head>", setup + "</head>").replace("</body>", probe + "</body>")
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
+    def test_role_model_save_failure_before_first_refresh_shows_with_card_closed(self) -> None:
+        registry, _, base = self.role_model_fixture()
+        choices = accounts_page.read_role_model_choices(registry)
+        initial = accounts_page.with_role_models(base, accounts_page.NoRoleModelChange.YET, choices)
+        failed = accounts_page.RoleModelChange("fixture-failed", accounts_page.ModelRole.UNITS, "fable", "high",
+                                              choices[accounts_page.ModelRole.UNITS], running=False,
+                                              failure="The model settings could not be saved.")
+        finished = accounts_page.with_role_models(base, failed, choices).decode()
+        setup = r"""<script>
+const failedPage=PAGE, realFetch=fetch, saves=[];
+window.fetch=(path,options)=>{
+ if(path!==location.pathname) return realFetch(path,options);
+ if(options?.method==='POST'){
+  saves.push(Object.fromEntries(options.body));
+  return Promise.resolve(new Response('{"state":"started"}',{status:202}));
+ }
+ return Promise.resolve(new Response(failedPage));
+};
+</script>""".replace("PAGE", json.dumps(finished).replace("</", "<\\/"))
+        probe = """<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+ try{
+  const form=document.getElementById('role-model-units'), model=form.elements.namedItem('model');
+  document.querySelector('[data-edit-role-model="model"]').click();
+  model.value='fable';model.dispatchEvent(new Event('change',{bubbles:true}));
+  const refreshed=new Promise((resolve,reject)=>{
+   const view=document.querySelector('[data-accounts]');
+   const observer=new MutationObserver(()=>{
+    if(view.isConnected) return;
+    observer.disconnect();clearTimeout(deadline);resolve();
+   });
+   const deadline=setTimeout(()=>{observer.disconnect();reject(new Error('The page did not refresh.'));},4000);
+   observer.observe(view.parentElement,{childList:true});
+  });
+  form.querySelector('button').click();
+  await refreshed;
+  check(saves.length===1,'Submit one Save.');
+  const card=document.querySelector('[data-role-model-progress]');
+  const notice=document.getElementById('role-model-result');
+  check(card.hidden,'Keep the Models card closed.');
+  check(notice?.getClientRects().length && notice.getAttribute('role')==='alert' &&
+   notice.textContent==='The model settings could not be saved.','Show the failure outside the card.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""

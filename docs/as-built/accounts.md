@@ -976,12 +976,15 @@ The total row stays last, including when the account list is empty.
 
 The Roles model and effort columns show the current defaults from `models.conf`.
 Either pencil opens the table editor. Each row submits one role, model, and effort to the Accounts action.
-The action checks the form origin and starts `set_model.run` in the console process.
+The action checks the form origin and authenticates the operator through Tailscale.
+It starts `set_model.run` in the console process.
 The console accepts one model change at a time and keeps its latest result in memory.
-The model change reports live sessions and their results through the existing command path.
+It caches the model choices with the base page until the registry revision changes.
+The model change reports each session result when it receives the result.
 The server renders the row bar and Model changes card from the same progress record.
 The header dot uses the running state during the Accounts refresh.
 The card keeps sessions in progress above finished sessions. Failed sessions show a reason.
+If the card is closed, the page shows a failure notice outside it.
 On completion, the row shows the new defaults and the header dot clears.
 
 The Models table groups session counts by model ID and effort.

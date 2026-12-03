@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -13,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import cast
+from typing import TextIO, cast
 
 from scripts.agents import remote, worker_lifecycle
 from scripts.herdr import herdr
@@ -438,33 +439,77 @@ def _checks(settings: conf.ConfigRead) -> ScreenChecks:
                         settings.number("pane_timeout_seconds"))
 
 
+def _stream_peer_apply(host: str, arguments: list[str], receive: Callable[[str], None]) -> int:
+    """Read each complete session result while the SSH link is open."""
+    command = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/agents/shutdown.py" ' + shlex.join(arguments)
+    try:
+        child: subprocess.Popen[str] = subprocess.Popen(
+            ["ssh", "-o", "BatchMode=yes", host, command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True)
+        with child:
+            output = cast(TextIO | None, child.stdout)
+            assert output is not None
+            try:
+                while line := output.readline():
+                    if line.endswith("\n"):
+                        receive(line)
+                return child.wait()
+            except BaseException:
+                child.kill()
+                raise
+    except OSError:
+        return 255
+
+
 def _peer_results(rows: list[staff.StaffRow], command: list[str], allowed: tuple[SessionState, ...], *,
-                  limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT) -> dict[staff.StaffId, SessionResult]:
+                  limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT,
+                  progress: ModelProgress | None = None) -> dict[staff.StaffId, SessionResult]:
     if not rows:
         return {}
     identities = [value for row in rows for value in (row.id, row.current_session)]
-    status, reply = remote.run_remote([LOCAL_COMMAND, *command, *identities], limit=limit)
+    arguments = [LOCAL_COMMAND, *command, *identities]
     host = remote.other_machine()
-    payload: dict[str, object] = {}
+    by_id = {row.id: row for row in rows}
+    results: dict[staff.StaffId, SessionResult] = {}
     error = ""
-    for line in reply.splitlines():
+
+    def receive(line: str) -> None:
+        nonlocal error
         try:
             fields = cast(object, json.loads(line))
             if not isinstance(fields, dict):
                 raise ValueError("expected session results")
-            payload.update(cast(dict[str, object], fields))
         except ValueError as problem:
             error = f"invalid reply from {host}: {problem}"
+            return
+        for identity, value in cast(dict[str, object], fields).items():
+            row = by_id.get(staff.StaffId(identity))
+            if row is None:
+                continue
+            match value:
+                case [str() as state, str() as reason] if state in allowed:
+                    result = SessionResult(SessionState(state), reason)
+                    if progress is not None and results.get(row.id) != result:
+                        progress(SessionUpdate(row, result))
+                    results[row.id] = result
+                case _:
+                    _ = results.pop(row.id, None)
+
+    if progress is None:
+        status, reply = remote.run_remote(arguments, limit=limit)
+        for line in reply.splitlines():
+            receive(line)
+    else:
+        status = _stream_peer_apply(host, arguments, receive)
     if status and not error:
         error = f"could not check {host}: exit {status}"
-    results: dict[staff.StaffId, SessionResult] = {}
     for row in rows:
-        match payload.get(row.id):
-            case [str() as state, str() as reason] if state in allowed:
-                results[row.id] = SessionResult(SessionState(state), reason)
-            case _:
-                results[row.id] = SessionResult(
-                    SessionState.UNKNOWN, error or f"{host} did not report a result for the session")
+        if row.id in results:
+            continue
+        result = SessionResult(SessionState.UNKNOWN, error or f"{host} did not report a result for the session")
+        results[row.id] = result
+        if progress is not None:
+            progress(SessionUpdate(row, result))
     return results
 
 
@@ -536,10 +581,7 @@ def _update_sessions(rows: list[staff.StaffRow], target: models_registry.LaunchS
             progress(SessionUpdate(row, results[row.id]))
     remote_results = _peer_results(remote_rows, ["apply", target.kind, target.model, target.effort],
                                    (SessionState.CONFIRMED, SessionState.FAILED, SessionState.UNKNOWN,
-                                    SessionState.NO_PANE), limit={"kind": "while link alive"})
-    if progress is not None:
-        for row in remote_rows:
-            progress(SessionUpdate(row, remote_results[row.id]))
+                                    SessionState.NO_PANE), limit={"kind": "while link alive"}, progress=progress)
     return {**results, **remote_results}
 
 
