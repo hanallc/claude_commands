@@ -124,9 +124,12 @@ a Blocked item without item numbers, an Efficiency item without the tag `efficie
 Run `the_list.py eta-move` from the Morty session to preview the ETA changes and requests.
 Use `--write` to change the retired ETA words and send one request to each owner.
 The move keeps marks and old log entries.
+Before the move, routine edits keep retired ETA words in the record. The List shows them as `No ETA yet`.
+A repeat run sends requests that the move saved but could not send.
 
 Clear Paused with `update --clear-mark Paused` or **Unpause** in Studio.
-Without an explicit ETA, the tool saves `No ETA yet` and asks the owner to name a new ETA.
+Without an explicit ETA, the tool saves `No ETA yet` and sends a request to the producer.
+The request names the owner who gives the new ETA and includes an update command with `--keeper` and `--id`.
 
 Run `the_list.py move-review-waits` from the Morty session to move open Waiting and Validating Review records.
 The command retains the native record and adds `moved to List item <n>` to its log.

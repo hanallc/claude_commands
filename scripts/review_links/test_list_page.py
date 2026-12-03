@@ -6660,7 +6660,7 @@ window.fetch=(url,options)=>{
             send.assert_called_once()
             self.assertEqual(send.call_args.args[2], message)
 
-    def test_studio_unpause_resets_the_eta_and_sends_one_owner_notice(self) -> None:
+    def test_studio_unpause_resets_the_eta_and_sends_one_producer_notice(self) -> None:
         root = self.root / "reviews"
         item = self.add("Resume the work")
         paused = the_list.update(MORTY.id, item.id, {"eta": NOW + timedelta(days=1),
@@ -6681,7 +6681,7 @@ window.fetch=(url,options)=>{
             list_page.deliver(submission)
             list_page.deliver(list_page.submit(root, request))
         send.assert_called_once()
-        self.assertEqual(send.call_args.args[1], (item.owner,))
+        self.assertEqual(send.call_args.args[1], (item.producer,))
         saved = the_list.load(MORTY.id, item.id)
         [notice] = the_list.feedback_requests(saved).values()
         self.assertEqual(notice.state, "sent")
