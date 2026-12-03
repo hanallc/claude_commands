@@ -2119,6 +2119,7 @@ The address stores the words as `q`.
 The List restores these words on reload.
 The List ignores form text that the browser restores without an input event.
 The chip order is All, New, Working, Needs me, Answered, Blocked, Paused, Delivered, and Parked (item 941).
+Old Delivered links open the Studio with the Delivered filter selected.
 The List includes a Closed question item while it has an unread answer.
 
 The Tags cell of each row shows the item's tags as small filled pills, for example `proposal` (List 1088).
@@ -2366,7 +2367,6 @@ The Owner menu includes record owners without a current staff row.
 The Producer menu beside it lists each producer that a record names.
 An address with a producer that no record names shows all producers.
 The State column shows the saved state of each item. A Paused mark replaces the Working pill.
-The expanded item and the item on the Delivered page use the same pill.
 State sorting and search use the displayed state for paused work.
 Closing an item clears its unread mark.
 An older address with `show=done` or `state=Closed` opens Closed.
@@ -4306,33 +4306,6 @@ The page adds bottom scroll space and scroll padding from the top of the stack t
 A linked Review card reduces its height by the same amount.
 The card body scrolls when it has enough space between the header and footer.
 The full card scrolls when the body cannot fit between them.
-Delivered appears between Builds and Disks. Morty owns the page.
-It reads the List rows named by uncleared changes in the version record.
-It sorts the rows by the last transition into Delivered.
-The rows show the Studio type icon, item number, title and delivery time.
-Each time shows the day and time in the user zone, including today.
-The time column has one width and aligns the text to the right.
-The header shows the total and new counts.
-It shows a count with the Studio icon and color for each type with rows.
-The counts follow the Studio type order.
-The console news record supplies the sparkle marks for the page and its new rows.
-The navigation hides its mark while Delivered is open.
-Delivered records the displayed keys after the focused page shows the rows.
-The navigation reads the current version record for the Delivered mark.
-Click the Studio chevron, item number or row to open or hide the List item.
-The chevron points down when the item is open and right when it is closed.
-Works, Close item, Not fixed, Mark read and Park hide the open item during Undo.
-The chevron shows the held item as collapsed and blocks clicks on its row.
-Undo restores the same open item and its draft.
-After the save, the row can open the item again.
-Delivered keeps a closed Not fixed frame until delivery ends and shows a notice if delivery fails.
-The console frame keeps List and linked Review drafts if Clear lets Delivered reload.
-An open related item reads its own row and answers on refresh.
-Clear and Clear all use the shared card hold and the version record's clear endpoint.
-They hide the selected rows during Undo. Undo restores the rows and the open item.
-The server checks the clear form before it accepts a hold.
-After a restart, the server releases that hold if the revision still matches.
-When the server confirms a Clear, Delivered removes the rows and updates the counts before refresh.
 The server releases an accepted hold when its timer expires, even after a reload.
 The page removes the scroll space from frames that close or when no toast is visible.
 The toast uses the console colors.
