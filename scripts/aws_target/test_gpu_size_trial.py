@@ -2130,6 +2130,47 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 'gpu_region': region})
         return claim, earlier
 
+    def test_prepare_can_start_while_a_regional_trial_holds_its_folder(self) -> None:
+        _, earlier = self.prepare_regional_trials()
+        root = trial.trial_root()
+        running = root / earlier
+        running.mkdir()
+        folder = root / 'comparison'
+        with (trial.held_trial(running), mock.patch.object(trial, 'prepare_locked') as prepare,
+              redirect_stderr(StringIO())):
+            trial.prepare(self.root, 'a' * 40, folder)
+            prepare.assert_called_once_with(self.root, 'a' * 40, folder)
+            self.assertTrue(running.is_dir())
+            self.assertTrue(folder.is_dir())
+
+    def test_pinned_prepare_checks_only_the_requested_regions_claims(self) -> None:
+        _, earlier = self.prepare_regional_trials()
+        root = trial.trial_root()
+        running = root / earlier
+        running.mkdir()
+        requested = 'c' * 32
+        folder = root / requested
+        launch = trial.AssignedHanaGpuLaunch(requested, lambda: None)
+        request = trial.HanaGpuRequest(('--test', 'shader_variants'), ('g6.2xlarge',), Pinned(self.fake.region))
+        with (trial.held_trial(running),
+              mock.patch.object(trial, 'prepare_locked', side_effect=ValueError('fixture prepared')) as prepare):
+            with self.assertRaisesRegex(ValueError, f'The Hana GPU region {self.fake.region} is busy'):
+                _ = trial.run_nextest(self.root, 'a' * 40, request, launch=launch)
+            prepare.assert_not_called()
+            self.assertFalse(folder.exists())
+
+            free = replace(request, region=Pinned('us-east-2'))
+
+            def prepare_in_free_region(_repo: Path, _commit: str, _folder: Path, _request: trial.HanaGpuRequest) -> None:
+                with exclusive(root / 'controller.lock', wait=False) as lock:
+                    self.assertIs(lock, LockResult.ACQUIRED)
+                raise ValueError('fixture prepared')
+
+            prepare.side_effect = prepare_in_free_region
+            with self.assertRaisesRegex(ValueError, 'fixture prepared'):
+                _ = trial.run_nextest(self.root, 'a' * 40, free, launch=launch)
+            prepare.assert_called_once_with(self.root, 'a' * 40, folder, free)
+
     def test_dead_prebooking_claim_releases_only_after_the_worker_ends(self) -> None:
         claim, booked = self.prepare_regional_trials()
         paths = claim_state.state_paths('hana-gpu')
