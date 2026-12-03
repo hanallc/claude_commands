@@ -1112,7 +1112,8 @@ class HanaGpuPlacementTests(CostFixture):
 
         for refuse_release, expected in (
             (False, placement.DispatchPathSettled()),
-            (True, placement.DispatchPathPending('The Hana GPU claim release remains pending')),
+            (True, placement.DispatchPathPending(
+                'The Hana GPU claim release remains pending: PermissionError: The fixture cannot remove the GPU claim')),
         ):
             with self.subTest(refuse_release=refuse_release):
                 self.assignment = replace(self.assignment, attempt=f'refusal-{refuse_release}')
@@ -1157,12 +1158,34 @@ class HanaGpuPlacementTests(CostFixture):
             check_cleanup.assert_called_once_with(claim_id)
             self.assertTrue(path.is_file())
             self.assertTrue(adapter.gpu_claim_pending('hana-gpu', claim_id))
+            path.unlink()
+
+        with (self.subTest(case='completed step with failed cleanup check'),
+                mock.patch.object(gpu_size_trial, 'assigned_gpu_cleanup_confirmed',
+                    side_effect=RecursionError('fixture cleanup check error')) as check_cleanup):
+            self.assignment = replace(self.assignment, attempt='completed-with-failed-cleanup-check')
+            claim_id = placement.assigned_claim_reference(self.assignment).claim_id
+            path = mac_test.claim_path(claim_state.state_paths('hana-gpu'), self.assignment.destination.scope)
+            status, _, _, report = self.run_fake_gpu(0, confirm_cleanup=False)
+            self.assertEqual(status, 0)
+            check_cleanup.assert_called_once_with(claim_id)
+            self.assertTrue(path.is_file())
+            self.assertEqual(report.path, placement.DispatchPathPending(
+                'The Hana GPU claim release remains pending: RecursionError: fixture cleanup check error'))
 
     def test_pending_claim_release_preserves_the_test_verdict_and_output(self) -> None:
-        status, stdout, stderr, report = self.run_fake_gpu(100, refuse_release=True)
-        self.assertEqual((status, stdout, stderr), (100, 'output\n', 'diagnostics\n'))
-        self.assertEqual(report.outcome, placement.AttemptCompleted(100))
-        self.assertEqual(report.path, placement.DispatchPathPending('The Hana GPU claim release remains pending'))
+        for refuse_release, reason in (
+            (False, 'The Hana GPU claim release remains pending'),
+            (True, 'The Hana GPU claim release remains pending: PermissionError: The fixture cannot remove the GPU claim'),
+        ):
+            with self.subTest(refuse_release=refuse_release):
+                self.assignment = replace(self.assignment, attempt=f'pending-release-{refuse_release}')
+                status, stdout, stderr, report = self.run_fake_gpu(100,
+                    refuse_release=refuse_release, confirm_cleanup=refuse_release)
+                self.assertEqual((status, stdout, stderr), (100, 'output\n', 'diagnostics\n'))
+                self.assertEqual(report.outcome, placement.AttemptCompleted(100))
+                self.assertEqual(report.path, placement.DispatchPathPending(reason))
+                mac_test.claim_path(claim_state.state_paths('hana-gpu'), self.assignment.destination.scope).unlink()
 
     def test_queue_outage_preserves_the_test_verdict_and_output(self) -> None:
         status, stdout, stderr, report = self.run_fake_gpu(100, report_unavailable=True)

@@ -948,6 +948,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
         service_started = False
         settled = not claimed
         cleanup_confirmed = False
+        claim_release_error: Exception | None = None
         if claimed:
             # Keep the assignment pending if the exact claim cannot be read or released.
             service_started = True
@@ -963,11 +964,13 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
                     if release_allowed:
                         path.unlink()
                 settled = release_allowed
-            except Exception:
-                # A release error must preserve the step result or the original exception.
-                pass
+            except Exception as error:
+                claim_release_error = error
+    pending_reason = 'The Hana GPU claim release remains pending'
+    if claim_release_error is not None:
+        pending_reason += f': {type(claim_release_error).__name__}: {claim_release_error}'
     dispatch = (placement.DispatchPathSettled() if settled else
-                placement.DispatchPathPending('The Hana GPU claim release remains pending'))
+                placement.DispatchPathPending(pending_reason))
     if isinstance(result, HanaStepRefused):
         print('Hana GPU infrastructure failure: ' + result.reason, file=sys.stderr)
         evidence: execution_identity.ExecutionEvidence
@@ -979,7 +982,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
             outcome = (placement.AttemptDeclined(result.reason)
                        if settled or result.reason.startswith(gpu_size_trial.SPOT_RECLAIMED_PREFIX)
                        else placement.AttemptOutcomeUnavailable(result.reason))
-            if not settled:
+            if not settled and claim_release_error is None:
                 dispatch = placement.DispatchPathPending(result.reason)
         else:
             evidence = execution_identity.ExecutionNotStarted()
