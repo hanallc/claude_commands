@@ -1649,13 +1649,16 @@ def gpu_user_data(links: dict[str, str], system: str, toolchain: str, expires: i
         raise ValueError('The prepared system or toolchain path is invalid')
     retries = shlex.join(BOX_CURL_RETRY)
     download_timeout = max(1, stop_at - int(links['started']))
+    token_match = re.search(r'&X-Amz-Security-Token=[^&]+', links['progress'])
+    token_query = token_match[0] if token_match is not None else ''
+
+    def shell_value(value: str) -> str:
+        if token_query:
+            return '"$token_query"'.join(shlex.quote(part) for part in value.split(token_query))
+        return shlex.quote(value)
 
     def download(link: str, filename: str, label: str) -> str:
-        checksum = shlex.quote(links[link + '_sha256'] + '  /var/lib/gpu-size-trial/' + filename)
-        return (f'curl --fail --silent {retries} --max-time {download_timeout} {shlex.quote(links[link])} '
-                + f'-o "$root/{filename}" 2>/dev/null ||\n'
-                + f'    {{ echo "Download GPU {label} failed"; exit 1; }}\n'
-                + f'echo {checksum} | sha256sum -c -\n')
+        return shlex.join(('download', filename, label, links[link + '_sha256'])) + ' ' + shell_value(links[link]) + '\n'
 
     inputs = download('payload', 'payload.tar', 'payload') + 'tar -xf "$root/payload.tar" -C "$root"\n'
     if 'source' in links:
@@ -1678,7 +1681,8 @@ root=/var/lib/gpu-size-trial
 [ ! -e "$root/imported" ] || exit 0
 mkdir -p "$root"
 exec >> "$root/boot.log" 2>&1
-progress_url={shlex.quote(links['progress'])}
+token_query={shlex.quote(token_query)}
+progress_url={shell_value(links['progress'])}
 progress() {{
     line=$(printf '%s' "${{2-}}" | LC_ALL=C tr -cd '[:print:]' |
         cut -c 1-200 | sed 's/[\\\\"]/\\\\&/g') || line=
@@ -1693,6 +1697,11 @@ report_start_failure() {{
     fi
     exit "$status"
 }}
+download() {{
+    curl --fail --silent {retries} --max-time {download_timeout} "$4" -o "$root/$1" 2>/dev/null ||
+        {{ echo "Download GPU $2 failed"; exit 1; }}
+    printf '%s  %s\\n' "$3" "$root/$1" | sha256sum -c -
+}}
 trap 'report_start_failure "$?"' EXIT
 boot=$(date +%s)
 progress boot
@@ -1701,9 +1710,7 @@ import_start=$(date +%s)
 nix-store --import < "$root/closure.export"
 import_end=$(date +%s)
 progress reboot
-cat > "$root/links.json" <<'GPU_LINKS'
-{json.dumps(guest_links)}
-GPU_LINKS
+printf '%s\\n' {shell_value(json.dumps(guest_links))} > "$root/links.json"
 printf '{{"boot":%s,"import_start":%s,"import_end":%s,"reboot":%s}}\\n' "$boot" "$import_start" "$import_end" "$(date +%s)" > "$root/setup.json"
 cat > "$root/run" <<'GPU_RUN'
 #!/run/current-system/sw/bin/bash
@@ -1804,7 +1811,13 @@ def gpu_shared_input_key(name: str, sha256: str) -> str:
 
 
 def archive_cargo_home(cargo_home: Path, destination: Path) -> None:
-    def fixed_metadata(entry: tarfile.TarInfo) -> tarfile.TarInfo:
+    def fixed_metadata(entry: tarfile.TarInfo) -> tarfile.TarInfo | None:
+        if entry.name in ('cargo-home/.global-cache', 'cargo-home/.package-cache', 'cargo-home/.package-cache-mutate'):
+            return None
+        if entry.islnk():
+            entry.type = tarfile.REGTYPE
+            entry.size = (cargo_home.parent / entry.name).lstat().st_size
+            entry.linkname = ''
         entry.mtime = 0
         entry.uid = entry.gid = 0
         entry.uname = entry.gname = ''
@@ -2149,7 +2162,7 @@ class GpuTrialWorker:
         else:
             _ = self.gates.api.call('cp', str(path), 's3://' + bucket + '/' + key, '--only-show-errors', service='s3', timeout_s=timeout_s)
 
-    def shared_input_reuse(self, bucket: str, key: str, *, lifetime_minutes: int
+    def shared_input_reuse(self, bucket: str, key: str, *, last_stop_at: int
                            ) -> ReusableGpuInput | GpuInputNeedsUpload:
         try:
             metadata = self.gates.api.call('head-object', '--bucket', bucket, '--key', key, service='s3api')
@@ -2166,21 +2179,28 @@ class GpuTrialWorker:
         expiration = parsedate_to_datetime(expiry_date[1])
         if expiration.tzinfo is None:
             raise ValueError('The S3 object expiration has no time zone')
-        if expiration.timestamp() <= self.gates.clock() + lifetime_minutes * 60:
+        if expiration.timestamp() <= last_stop_at:
             return GpuInputNeedsUpload()
         return ReusableGpuInput(f'is in S3 until {expiration.astimezone(UTC):%Y-%m-%d %H:%M UTC}')
 
-    def upload_shared_input(self, bucket: str, path: Path, checksum: str, lifetime_minutes: int) -> None:
-        key = gpu_shared_input_key(path.name, checksum)
+    def upload_shared_input(self, bucket: str, name: str, path: Path, checksum: str, *,
+                            last_stop_at: int, timeout_s: int) -> None:
+        key = gpu_shared_input_key(name, checksum)
         locks = self.gates.book.directory / 'gpu-size-trial' / 'uploads'
-        # Wait for an upload of the same content before checking S3.
-        with control_lock(locks / key.removeprefix(GPU_TRIAL_REQUEST_PREFIX)):
-            reuse = self.shared_input_reuse(bucket, key, lifetime_minutes=lifetime_minutes)
+        with control_lock(locks):
+            reuse = self.shared_input_reuse(bucket, key, last_stop_at=last_stop_at)
             if isinstance(reuse, ReusableGpuInput):
-                print(f'GPU trial {path.stem} {checksum[:12]} {reuse.availability} (upload skipped)',
+                print(f'GPU trial {Path(name).stem} {checksum[:12]} {reuse.availability} (upload skipped)',
                       file=sys.stderr, flush=True)
+            elif path.name == 'cargo-home':
+                with TemporaryDirectory(prefix='upload-', dir=path.parent) as directory:
+                    archive = Path(directory) / name
+                    archive_cargo_home(path, archive)
+                    if digest(archive) != checksum:
+                        raise ValueError('The Cargo home archive differs from the uploaded manifest')
+                    self.upload(bucket, key, archive, timeout_s)
             else:
-                self.upload(bucket, key, path, lifetime_minutes * 60)
+                self.upload(bucket, key, path, timeout_s)
 
     def artifacts(self, folder: Path, online: dict[str, object]) -> None:
         folder = host_trial_folder(folder)
@@ -2214,15 +2234,17 @@ class GpuTrialWorker:
                     stream.flush()
                     prefix = GPU_TRIAL_REQUEST_PREFIX + str(online['trial'])
                     bucket = ledger.text(online, 'bucket')
-                    lifetime_minutes = ledger.instant(online, 'lifetime_minutes')
+                    lifetime_s = ledger.instant(online, 'lifetime_minutes') * 60
+                    last_stop_at = int(self.gates.clock()) + lifetime_s * len(string_list(online['types']))
                     for name in upload_names:
                         path = (staging if name in ('cargo-home.tar', 'manifest.json') else folder) / name
                         if name in GPU_SHARED_INPUTS:
-                            self.upload_shared_input(bucket, path, ledger.text(hashes, name), lifetime_minutes)
+                            self.upload_shared_input(bucket, name, path, ledger.text(hashes, name),
+                                                     last_stop_at=last_stop_at, timeout_s=lifetime_s)
                         else:
-                            self.upload(bucket, prefix + '/' + name, path, lifetime_minutes * 60)
+                            self.upload(bucket, prefix + '/' + name, path, lifetime_s)
                     online.update(uploaded=True, closure_by_sha256=True, cargo_home_sha256=cargo_hash,
-                                  payload_sha256=digest(payload))
+                                  payload_sha256=digest(payload), shared_inputs_valid_through=last_stop_at)
                     save_online_trial(folder / 'online.json', online)
             finally:
                 _ = host_trial_folder(folder)
@@ -2236,6 +2258,25 @@ class GpuTrialWorker:
                     else:
                         print(f'kept for a manual removal list: {payload} (gpu_size_trial, payload changed)',
                               file=sys.stderr)
+
+    def refresh_shared_inputs(self, folder: Path, online: dict[str, object], manifest: dict[str, object], *,
+                              stop_at: int, last_stop_at: int, lifetime_s: int) -> None:
+        if not online.get('closure_by_sha256'):
+            return
+        if ('shared_inputs_valid_through' in online
+                and stop_at <= ledger.instant(online, 'shared_inputs_valid_through')):
+            return
+        bucket = ledger.text(online, 'bucket')
+        hashes = mapping(manifest['sha256'])
+        inputs = [('closure.export', 'closure.export', ledger.text(hashes, 'closure.export'))]
+        if 'cargo_home_sha256' in online:
+            inputs += [('source.tar', 'source.tar', ledger.text(hashes, 'source.tar')),
+                       ('cargo-home.tar', 'cargo-home', ledger.text(online, 'cargo_home_sha256'))]
+        for name, filename, checksum in inputs:
+            self.upload_shared_input(bucket, name, folder / filename, checksum,
+                                     last_stop_at=last_stop_at, timeout_s=lifetime_s)
+        online['shared_inputs_valid_through'] = last_stop_at
+        save_online_trial(folder / 'online.json', online)
 
     def signed_links(self, folder: Path, online: dict[str, object], request: dict[str, object]) -> dict[str, str]:
         signing = gpu_signing_key(self.gates.api)
@@ -2699,6 +2740,9 @@ class GpuTrialWorker:
                 stop_at = min(expires - 300, tag_expires - 1)
             if stop_at <= now:
                 raise ValueError('The GPU trial lifetime is too short for the expiry schedule')
+            # A delay or restart can move a box beyond the expiry check made during upload.
+            self.refresh_shared_inputs(folder, online, manifest, stop_at=stop_at,
+                                       last_stop_at=stop_at + (len(sizes) - index - 1) * lifetime, lifetime_s=lifetime)
             account = conf.read(self.gates.settings_path)
             root_gib = int(str(online['root_gib']))
             poll_seconds = gate_settings.whole('gpu_size_trial_result_poll_s')

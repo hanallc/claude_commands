@@ -1,6 +1,7 @@
 """Test offline GPU preparation with private files and fake build commands."""
 from __future__ import annotations
 
+import base64
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
@@ -16,6 +17,7 @@ from pathlib import Path
 import shlex
 import shutil
 import signal
+from random import Random
 import subprocess
 import sys
 import tempfile
@@ -23,7 +25,7 @@ import tomllib
 from typing import BinaryIO, Literal, cast, final, override
 import unittest
 from unittest import mock
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 from scripts.aws_target import cloud_gate, gpu_size_trial as trial, ledger
@@ -802,11 +804,13 @@ elif name == 'cargo':
         cargo_home.mkdir()
         dependency = cargo_home / 'dependency'
         _ = dependency.write_text('fixture crate')
+        os.link(dependency, cargo_home / 'second-dependency')
+        trackers = ('.global-cache', '.package-cache', '.package-cache-mutate')
+        for name in trackers:
+            _ = (cargo_home / name).write_text('first prepare')
         first = self.root / 'first.tar'
         trial.archive_cargo_home(cargo_home, first)
 
-        os.utime(dependency, (1600000000, 1600000000))
-        os.utime(cargo_home, (1600000001, 1600000001))
         gettarinfo = tarfile.TarFile.gettarinfo
 
         def another_owner(archive: tarfile.TarFile, name: str | os.PathLike[str],
@@ -818,14 +822,28 @@ elif name == 'cargo':
             entry.gname = 'fixture-group'
             return entry
 
-        second = self.root / 'second.tar'
-        with mock.patch.object(tarfile.TarFile, 'gettarinfo', new=another_owner):
-            trial.archive_cargo_home(cargo_home, second)
-
-        self.assertEqual(trial.digest(first), trial.digest(second))
-        with tarfile.open(second) as archive:
-            entry = archive.getmember('cargo-home/dependency')
-            self.assertEqual((entry.uid, entry.gid, entry.uname, entry.gname, entry.mtime), (0, 0, '', '', 0))
+        for case, contents in (('same crate', 'fixture crate'), ('changed crate', 'new crate')):
+            with self.subTest(case=case):
+                folder = self.root / case / 'cargo-home'
+                folder.mkdir(parents=True)
+                for name, content in (('dependency', contents), ('second-dependency', 'fixture crate')):
+                    path = folder / name
+                    _ = path.write_text(content)
+                    os.utime(path, (1600000000, 1600000000))
+                for name in trackers:
+                    _ = (folder / name).write_text('later prepare')
+                os.utime(folder, (1600000001, 1600000001))
+                other = folder.parent / 'cargo-home.tar'
+                with mock.patch.object(tarfile.TarFile, 'gettarinfo', new=another_owner):
+                    trial.archive_cargo_home(folder, other)
+                self.assertEqual(trial.digest(first) == trial.digest(other), case == 'same crate')
+                with tarfile.open(other) as archive:
+                    self.assertEqual(archive.getnames(), ['cargo-home', 'cargo-home/dependency',
+                                                         'cargo-home/second-dependency'])
+                    for entry in archive.getmembers()[1:]:
+                        self.assertTrue(entry.isreg())
+                        self.assertEqual((entry.uid, entry.gid, entry.uname, entry.gname, entry.mtime),
+                                         (0, 0, '', '', 0))
 
     def test_measurement_removes_large_workspaces_on_every_exit(self) -> None:
         source = self.root / 'measurement-source'
@@ -1460,6 +1478,7 @@ class FakeGpuAws:
         self.objects: dict[str, bytes] = {}
         self.expirations: dict[str, str] = {}
         self.put_keys: list[str] = []
+        self.session_token = ''
         self.instances: dict[str, str] = {}
         self.launch_requests: list[tuple[str, str, str, str]] = []
         self.launches: list[dict[str, object]] = []
@@ -1586,7 +1605,8 @@ class FakeGpuAws:
             _ = Path(arguments[arguments.index('--key') + 2]).write_bytes(self.objects[key])
             reply = {}
         elif operation == 'export-credentials' and service == 'configure':
-            reply = {'AccessKeyId': 'fixture-access', 'SecretAccessKey': 'fixture-secret'}
+            reply = {'AccessKeyId': 'ASIAFIXTUREKEY000000', 'SecretAccessKey': 'fixture-secret',
+                     'SessionToken': self.session_token}
         elif operation == 'run-instances':
             self.launch_attempt_limit = (env or {}).get('AWS_MAX_ATTEMPTS', '')
             if self.launch_timeout:
@@ -2717,7 +2737,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 self.assertTrue(user_data.startswith('#!/bin/sh\n'), f'UserData starts with {user_data[:4]!r}')
                 for artifact, key in (('closure.export', closure_key), ('source.tar', source_key),
                                       ('cargo-home.tar', cargo_key)):
-                    download = next(line for line in user_data.splitlines() if f'-o "$root/{artifact}"' in line)
+                    download = next(line for line in user_data.splitlines() if line.startswith(f'download {artifact} '))
                     url = next(word for word in shlex.split(download) if word.startswith('https://'))
                     self.assertEqual(urlsplit(url).path, '/' + key)
 
@@ -2739,6 +2759,27 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                                     if shared_closure else prefix + 'closure.export')
                 self.assertEqual(urlsplit(links['closure']).path, '/' + expected_closure)
         self.assertEqual(self.fake.put_keys, [])
+
+    def test_gpu_user_data_with_a_long_signing_token_fits_both_request_kinds(self) -> None:
+        self.fake.session_token = base64.b64encode(Random(0).randbytes(990)).decode()
+        online: dict[str, object] = {'trial': 'a' * 32, 'bucket': 'fixture-gate-artifacts-' + 'b' * 30,
+                                     'closure_by_sha256': True, 'cargo_home_sha256': 'c' * 64,
+                                     'payload_sha256': 'd' * 64}
+        start = int(self.fake.now)
+        request: dict[str, object] = {'attempt': 'e' * 64, 'instance_type': 'g6.2xlarge', 'started': start,
+                                     'expires': start + 3600}
+        system = '/nix/store/' + 'a' * 32 + '-nixos-system-gpu-trial-26.11'
+        toolchain = '/nix/store/' + 'b' * 32 + '-rust-default-1.95.0'
+        manifest_path = self.folder / 'manifest.json'
+        comparison = trial.read_json(manifest_path)
+        hana = {**comparison, 'hana_nextest': {'arguments': ['--test', 'fixture'], 'instance_types': ['g6.2xlarge']}}
+        # Measure these limits with the bootstrap at 814dc23e3b.
+        for manifest, old_size in ((hana, 16655), (comparison, 22286)):
+            with self.subTest(hana='hana_nextest' in manifest):
+                trial.write_json(manifest_path, manifest)
+                links = self.worker.signed_links(self.folder, online, request)
+                script = trial.gpu_user_data(links, system, toolchain, start + 3600, start + 3300)
+                self.assertLessEqual(len(script.encode()), min(old_size, 16384))
 
     def test_hana_region_pin_and_daily_limit_words_reach_the_booking(self) -> None:
         size = 'g6.2xlarge'
@@ -3116,6 +3157,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             f'expiry_schedule_minutes={schedule}\nexpiry_timeout_s={timeout}\ngpu_size_trial.progress_seconds={progress_seconds}')
         self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
         _ = (self.folder / 'cargo-home/dependency').write_text('fixture crate')
+        self.fake.session_token = base64.b64encode(Random(0).randbytes(990)).decode()
         code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
         self.assertEqual(code, 0, errors)
         launch, = self.fake.launches
@@ -3268,6 +3310,8 @@ sys.exit(status)
                 self.assertIn(BOX_CURL_RETRY[0], args)
                 option = args.index(BOX_CURL_RETRY[0])
                 self.assertEqual(tuple(args[option:option + len(BOX_CURL_RETRY)]), BOX_CURL_RETRY)
+                url = next(arg for arg in args if arg.startswith('https://'))
+                self.assertEqual(parse_qs(urlsplit(url).query)['X-Amz-Security-Token'], [self.fake.session_token])
 
     def test_hana_nextest_above_price_cap_refuses_before_launch(self) -> None:
         size = 'g6.2xlarge'
@@ -3774,6 +3818,37 @@ sys.exit(status)
                              str(trial.settings().spot_max_usd_per_hour[str(launch['InstanceType'])]))
             self.assertEqual(trial.mapping(trial.mapping(cast(list[object], launch['BlockDeviceMappings'])[0])['Ebs'])['VolumeSize'],
                              conf.read('cloud_gate').whole('gpu_size_trial_root_gib'))
+
+    def test_comparison_reuploads_inputs_that_expire_before_the_last_box_can_stop(self) -> None:
+        cargo_archive = self.root / 'cargo-home.tar'
+        trial.archive_cargo_home(self.folder / 'cargo-home', cargo_archive)
+        expiry_at = int(self.fake.now) + trial.settings().lifetime_minutes * 60 + 1
+        expiry = format_datetime(datetime.fromtimestamp(expiry_at, UTC), usegmt=True)
+        keys: list[str] = []
+        for path, prefix, suffix in ((self.folder / 'closure.export', 'closure', '.export'),
+                                     (self.folder / 'source.tar', 'source', '.tar'),
+                                     (cargo_archive, 'cargo-home', '.tar')):
+            key = f'{trial.GPU_TRIAL_REQUEST_PREFIX}{prefix}/{trial.digest(path)}{suffix}'
+            self.fake.objects[key] = path.read_bytes()
+            self.fake.expirations[key] = f'expiry-date="{expiry}", rule-id="GateArtifacts"'
+            keys.append(key)
+        self.fake.launch_seconds = 600
+        puts_at_launch: dict[str, list[str]] = {}
+
+        def record_puts(attempt: str) -> None:
+            puts_at_launch[attempt] = self.fake.put_keys.copy()
+
+        self.fake.on_launch = record_puts
+        self.execute()
+
+        first_puts, last_puts = puts_at_launch.values()
+        self.assertEqual([key for key in first_puts if key in keys], keys)
+        self.assertEqual(first_puts, last_puts)
+        first, last = self.fake.types
+        self.assertLess(ledger.instant(trial.read_json(self.folder / 'boxes' / first / 'request.json'), 'stop_at'), expiry_at)
+        self.assertGreater(ledger.instant(trial.read_json(self.folder / 'boxes' / last / 'request.json'), 'stop_at'), expiry_at)
+        locks = self.state / 'gpu-size-trial' / 'uploads'
+        self.assertEqual([str(path.relative_to(locks)) for path in locks.rglob('*.lock')], ['controller.lock'])
 
     def test_comparison_reads_result_and_archives_once_more_at_the_deadline(self) -> None:
         size = self.fake.types[0]
