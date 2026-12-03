@@ -61,7 +61,10 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
         _ = staff.update_current_session(owner.current_session, current)
         _ = staff.rename(owner.id, "row-name")
         _ = fixture_member("showrunner", name="demo", runtime_id=fixture_runtime_id("decoy-showrunner"))
-        with (patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", return_value=
+        models = self.root / "models.conf"
+        _ = write_config_fixture(models, "[compact_windows]\nshowrunner=250k\n")
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(models), "MODELS_LAUNCH_CONFIGURATION": ""}),
+              patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", return_value=
               herdr.AgentLaunched("w1:p1", herdr.PromptSubmitted(datetime.now(timezone.utc)))) as launch):
             resumed = read_production("row-name")
             self.assertEqual(resumed.log, self.root / binding.path)
@@ -70,6 +73,7 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
         arguments = cast(list[str], launch.call_args.kwargs["agent_arguments"])
         self.assertEqual(arguments[arguments.index("-n") + 1], "row-name")
         self.assertEqual(arguments[arguments.index("--remote-control") + 1], "row-name")
+        self.assertEqual(arguments[arguments.index("--autocompact") + 1], "250k")
         self.assertEqual(launch.call_args.args[2], "row-name")
         self.assertNotIn("STAFF_ID", cast(dict[str, str], launch.call_args.args[4]))
 
