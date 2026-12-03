@@ -4651,14 +4651,15 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row["runs_on"] = placed["runs_on"]
                 remote_row["targets"] = placed["targets"]
                 remote_row["because"] = placed.get("because", "")
+            cleanup_unconfirmed = (guest_gate and isinstance(evidence, execution_identity.ExecutionEvidenceUnavailable)
+                                   and evidence.reason == admission_service.GUEST_CLEANUP_UNCONFIRMED)
+            if (guest or cleanup_unconfirmed) and step.mac_placement:
+                guest_placements.add(step.mac_placement)
+            if cleanup_unconfirmed:
+                guest_cleanup.append(f"{named.name} · {admission_service.GUEST_CLEANUP_UNCONFIRMED}")
+                replace_hold_with_remote_row(step.owner_run, remote_row)
+                continue
             if guest:
-                if step.mac_placement:
-                    guest_placements.add(step.mac_placement)
-                if (isinstance(evidence, execution_identity.ExecutionEvidenceUnavailable)
-                        and evidence.reason == admission_service.GUEST_CLEANUP_UNCONFIRMED):
-                    guest_cleanup.append(f"{named.name} · {evidence.reason}")
-                    replace_hold_with_remote_row(step.owner_run, remote_row)
-                    continue
                 remote_row["guest_run"] = {"target": MAC_LINUX_TARGET, "attempt": guest.attempt}
                 sample = guest.memory
                 if (isinstance(sample, admission_records.ConfirmedGuestMemory)

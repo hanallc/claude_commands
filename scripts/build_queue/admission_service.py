@@ -5259,8 +5259,9 @@ class AdmissionServer:
                 vcpus = (records.read_guest_cpu_count(sidecar, attempt) if sidecar is not None
                          else records.GuestCpuCountUnavailable())
                 confirmed = records.ConfirmedGuest(attempt, memory, vcpus if isinstance(vcpus, int) else reported_vcpus)
-                if self._guest_cleanup_unconfirmed(saved):
-                    evidence = execution_identity.ExecutionEvidenceUnavailable(GUEST_CLEANUP_UNCONFIRMED, now)
+            cleanup_unconfirmed = consumed and guest and self._guest_cleanup_unconfirmed(saved)
+            if cleanup_unconfirmed:
+                evidence = execution_identity.ExecutionEvidenceUnavailable(GUEST_CLEANUP_UNCONFIRMED, now)
             pid: int | records.PidNotRecorded = records.PidNotRecorded()
             if isinstance(evidence, execution_identity.ObservedExecution) and isinstance(evidence.identity, execution_identity.ProcessExecution):
                 pid = evidence.identity.pid
@@ -5275,7 +5276,7 @@ class AdmissionServer:
                 route=request.route, job=job,
                 gate_targets=identity.gate_targets,
                 mac_placement=f"{assignment.episode}/{assignment.attempt}"
-                    if (assignment.destination.provider == "mac" or confirmed is not None
+                    if (assignment.destination.provider == "mac" or confirmed is not None or cleanup_unconfirmed
                         or guest and consumed and assignment.episode in self.bumps.moves) else "",
                 what=identity.what,
                 owner_run=(_live_run(request.run) if isinstance(request.run, wire.RunIdentity) else NoLiveBuildRun())))

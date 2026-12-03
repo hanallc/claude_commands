@@ -2022,45 +2022,51 @@ class GuestPlacementProbeTests(unittest.TestCase):
             mac_linux_and_natedev_request, publish_candidate, write_guest_proof,
         )
 
-        with (PlacementFixture(private_child_starts=True) as fixture,
-              mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)):
-            request = mac_linux_and_natedev_request(fixture)
-            _ = publish_candidate(fixture, request)
-            assignment = assignment_for(fixture, request)
-            holder = guest_gate(fixture, assignment)
-            grant, = consume_guest_permission(fixture, assignment, holder, proof_required=True)
-            assert isinstance(grant, wire.FirstAuthorization), grant
-            evidence = execution_identity.ObservedExecution(execution_identity.GuestExecution(
-                "mac-linux", assignment.attempt, "/fixture/build", "/fixture"))
-            _ = fixture.server.handle_request(wire.ExecutionReport("guest-started", assignment, grant.claim, evidence))
-            _ = fixture.run_pass()
-            live, = fixture.server.handle_request(wire.ViewRequest())
-            assert isinstance(live, wire.ViewReply)
-            active, = (step for step in live.reading.view.running if step.assignment_target == "mac-linux")
-            self.assertEqual(active.execution, evidence)
+        for confirmed in (True, False):
+            with (PlacementFixture(private_child_starts=True) as fixture,
+                  mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker),
+                  self.subTest(confirmed=confirmed)):
+                request = mac_linux_and_natedev_request(fixture)
+                _ = publish_candidate(fixture, request)
+                assignment = assignment_for(fixture, request)
+                holder = guest_gate(fixture, assignment)
+                grant, = consume_guest_permission(fixture, assignment, holder, proof_required=True)
+                assert isinstance(grant, wire.FirstAuthorization), grant
+                if confirmed:
+                    evidence = execution_identity.ObservedExecution(execution_identity.GuestExecution(
+                        "mac-linux", assignment.attempt, "/fixture/build", "/fixture"))
+                    _ = fixture.server.handle_request(wire.ExecutionReport("guest-started", assignment, grant.claim, evidence))
+                    _ = fixture.run_pass()
+                    live, = fixture.server.handle_request(wire.ViewRequest())
+                    assert isinstance(live, wire.ViewReply)
+                    active, = (step for step in live.reading.view.running if step.assignment_target == "mac-linux")
+                    self.assertEqual(active.execution, evidence)
 
-            fixture.end_owner(holder)
-            fixture.end_owner(wire.Owner(request.owner.pid, request.owner.start_time))
-            _ = fixture.run_pass()
-            pending, = fixture.server.handle_request(wire.ViewRequest())
-            assert isinstance(pending, wire.ViewReply)
-            abandoned, = (step for step in pending.reading.view.running if step.assignment_target == "mac-linux")
-            self.assertEqual(abandoned.execution,
-                             execution_identity.ExecutionEvidenceUnavailable("cleanup unconfirmed", fixture.clock.now()))
-            self.assertIn(assignment.episode, fixture.server.current_assignments)
+                fixture.end_owner(holder)
+                fixture.end_owner(wire.Owner(request.owner.pid, request.owner.start_time))
+                _ = fixture.run_pass()
+                pending, = fixture.server.handle_request(wire.ViewRequest())
+                assert isinstance(pending, wire.ViewReply)
+                abandoned, = (step for step in pending.reading.view.running if step.assignment_target == "mac-linux")
+                self.assertEqual(abandoned.confirmed_guest is not None, confirmed)
+                self.assertEqual(abandoned.execution,
+                                 execution_identity.ExecutionEvidenceUnavailable("cleanup unconfirmed", fixture.clock.now()))
+                self.assertEqual(abandoned.mac_placement, f"{assignment.episode}/{assignment.attempt}")
+                self.assertIn(assignment.episode, fixture.server.current_assignments)
 
-            write_guest_proof(fixture, grant.claim, result="proven", detail="The Mac VM manager confirmed retirement")
-            key = fixture.server.host_evidence_key(request, assignment.destination)
-            worker = fixture.server.host_readers[key].worker
-            assert isinstance(worker, ManualEvidenceWorker)
-            self.assertEqual(worker.probe_next(), key)
-            _ = fixture.run_pass()
-            self.assertNotIn(assignment.episode, fixture.server.current_assignments)
-            attempt = execution_identity.attempt_key(assignment.episode, assignment.attempt)
-            self.assertEqual(fixture.server.assignments[attempt].state, placement.ClosedAssignment("cancelled"))
-            ended, = fixture.server.handle_request(wire.ViewRequest())
-            assert isinstance(ended, wire.ViewReply)
-            self.assertFalse(any(step.assignment_target == "mac-linux" for step in ended.reading.view.running))
+                write_guest_proof(fixture, grant.claim, result="proven", detail="The Mac VM manager confirmed retirement")
+                key = fixture.server.host_evidence_key(request, assignment.destination)
+                worker = fixture.server.host_readers[key].worker
+                assert isinstance(worker, ManualEvidenceWorker)
+                self.assertEqual(worker.probe_next(), key)
+                _ = fixture.run_pass()
+                self.assertNotIn(assignment.episode, fixture.server.current_assignments)
+                attempt = execution_identity.attempt_key(assignment.episode, assignment.attempt)
+                self.assertEqual(fixture.server.assignments[attempt].state,
+                                 placement.ClosedAssignment("cancelled" if confirmed else "lost"))
+                ended, = fixture.server.handle_request(wire.ViewRequest())
+                assert isinstance(ended, wire.ViewReply)
+                self.assertFalse(any(step.assignment_target == "mac-linux" for step in ended.reading.view.running))
 
     def waiting_guest(self, *, enabled: str = "on"
                       ) -> tuple[PlacementFixture, wire.PlacementRequest]:

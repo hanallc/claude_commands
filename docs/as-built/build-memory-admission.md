@@ -345,13 +345,17 @@ The feed adds the guest setup allowance and `query_timeout_seconds` to `started_
 Before the deadline, an unconfirmed row shows `starting`.
 At or after the deadline, it shows `not confirmed`.
 The Builds page shows both attempts in Running with the recorded job, unit, and caller.
-When a confirmed guest run needs cleanup, the page shows its name and `cleanup unconfirmed` above Running.
-This happens when the terminal report needs cleanup or both local owners have ended.
-The assignment keeps the slot until recovery proves the attempt ended.
+The page shows the guest attempt name and `cleanup unconfirmed` above Running when the terminal report needs cleanup or both local owners end.
+This also applies when the start report is missing.
+The queue releases the slot after it settles the attempt with end proof.
+The existing outage rule can also close the attempt after a full outage and a confirmed coordinator exit.
+Before launch permission, the gate saves the managed QEMU PID and start time if it can confirm them for the recorded guest.
+The arm request checks that process before and after SSH.
 If a different machine ID answers, recovery checks the recorded Mac route and asks the Mac VM manager for proof.
-Recovery accepts retirement when launchd owns the only QEMU process and the guest on its loopback port has a different machine ID.
+Recovery requires the saved QEMU process to have ended and launchd to own the only current QEMU process.
+The guest on the current process's loopback port must report a different machine ID.
 The manager and process must stay the same during this check.
-The end proof journal records retirement as a proven end. The queue closes the assignment through normal settlement.
+The end proof journal records retirement as a proven end, including when recovery has only the launch record.
 Recovery uses the existing run lock checks when the original machine ID answers.
 The Machine cell shows one bright Apple icon with a small Tux badge.
 The cell shows the unconfirmed state next to the icon. A confirmed row shows the icon alone.

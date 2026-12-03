@@ -98,6 +98,7 @@ GUEST_CLEANUP_TIMEOUT_SECONDS = 25
 MISSING_PREREQUISITE_STATUS = 75
 MISSING_PREREQUISITE_MESSAGE = 'Repository lacks these prerequisite commits:'
 GUEST_END_PENDING_STATUS = 76
+GUEST_CHECKOUT_MACHINE_CHANGED = 'A different guest answered the SSH request.'
 GUEST_MACHINE_CHANGED = 'A different guest answered the SSH request. The machine ID differs from the armed guest.'
 RUN_LOCK_PATH = '.git/mac-linux-run.lock'
 RUN_LOCK_FD = 9
@@ -202,6 +203,20 @@ class GuestSshIdentity:
 
 
 @dataclass(frozen=True)
+class ManagedGuestProcess:
+    """The PID and start time of the managed QEMU process."""
+
+    identity: str
+
+    @classmethod
+    def read(cls, value: object) -> ManagedGuestProcess | None:
+        if isinstance(value, str) and re.fullmatch(
+                r'[1-9][0-9]* [A-Z][a-z]{2} [A-Z][a-z]{2} [0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}', value):
+            return cls(value)
+        return None
+
+
+@dataclass(frozen=True)
 class GuestSettings:
     ssh_hops: tuple[str, str]
     guest_user: str
@@ -210,6 +225,7 @@ class GuestSettings:
     unreachable_wait_seconds: int
     connect_attempt_limit: int
     checkout_identity: GuestCheckoutIdentity | GuestCheckoutUnrecorded = GuestCheckoutUnrecorded()
+    managed_process: ManagedGuestProcess | None = None
 
     @property
     def guest_timeout_seconds(self) -> int:
@@ -220,12 +236,14 @@ class GuestSettings:
         return self.guest_timeout_seconds + TRANSFER_ALLOWANCE_SECONDS
 
     def command(self, shell: str, *, diagnose_connect: bool = True, budget_inner_connect: bool = False,
-                connect_timeout: int = SSH_CONNECT_TIMEOUT_SECONDS) -> tuple[str, ...]:
+                connect_timeout: int = SSH_CONNECT_TIMEOUT_SECONDS, pin_managed_process: bool = False) -> tuple[str, ...]:
         mac, guest = self.ssh_hops
         options = (*SSH_OPTIONS, *eligibility.server_alive_options(self.unreachable_wait_seconds))
         fixed_timeout = f'ConnectTimeout={connect_timeout}'
         inner_timeout = '"ConnectTimeout=$guest_connect_timeout"' if budget_inner_connect else fixed_timeout
-        guest_command = shlex.join((*options, '-l', self.guest_user, guest, shlex.join(('bash', '-c', shell))))
+        managed = self.managed_process if pin_managed_process else None
+        guest_command = shlex.join((*options, *(MANAGED_GUEST_SSH_OPTIONS if managed is not None else ()),
+                                    '-l', self.guest_user, guest, shlex.join(('bash', '-c', shell))))
         guest_arguments = f'-o {inner_timeout} {guest_command}'
         inner = f'ssh {guest_arguments}'
         if diagnose_connect:
@@ -254,6 +272,9 @@ case "$guest_connect_timeout" in
     ""|0*|*[!0-9]*) exit 1 ;;
 esac
 {inner}'''
+        if managed is not None:
+            # Bind the arm reply to the process saved before the queue granted permission.
+            inner = managed_guest_arm(inner, managed)
         return ('ssh', '-o', fixed_timeout, *options, mac, inner)
 
 
@@ -622,7 +643,7 @@ def guest_checkout_guard(settings: GuestSettings) -> str:
         return shell
     return shell + GUEST_CHECKOUT_IDENTITY + f'''
 if [ "$machine_id" != {shlex.quote(identity.machine_id)} ]; then
-    printf 'A different guest answered the SSH request.\\n' >&2
+    printf '%s\\n' {shlex.quote(GUEST_CHECKOUT_MACHINE_CHANGED)} >&2
     exit {GUEST_END_PENDING_STATUS}
 fi
 if [ "$physical_checkout" != {shlex.quote(identity.checkout)} ]; then
@@ -1019,7 +1040,8 @@ def guest_arm_command(settings: GuestSettings, attempt: str, mode: Literal['arm'
                           CANCEL_RECORD_PREFIX, attempt, placed_attempt, FULL_BUNDLE_RETRY_SUFFIX,
                           str(window), Path(RUN_LOCK_PATH).name, str(RUN_LOCK_FD)))
     command = open_run_lock_command(RUN_LOCK_FD, f'exec {records}') if placed_attempt else records
-    return settings.command(guest_checkout_guard(settings) + GUEST_CHECKOUT_SETUP + f'\nexec {command}')
+    return settings.command(guest_checkout_guard(settings) + GUEST_CHECKOUT_SETUP + f'\nexec {command}',
+                            pin_managed_process=mode == 'arm')
 
 
 def arm_guest(settings: GuestSettings, attempt: str) -> ArmedGuestAttempt:
@@ -1390,7 +1412,10 @@ def recover_guest_launch(settings: GuestSettings, attempt: str) -> GuestEndProve
         return GuestNotStartedProven()
     if reply.returncode == 0 and reply.stdout == 'ended\n':
         return GuestEndProven()
-    return GuestEndPending(reply.stderr.strip() or f'guest recovery exited {reply.returncode}')
+    reason = reply.stderr.strip()
+    if reply.returncode == GUEST_END_PENDING_STATUS and not reply.stdout and reason == GUEST_CHECKOUT_MACHINE_CHANGED:
+        return GuestEndDifferentMachine(reason)
+    return GuestEndPending(reason or f'guest recovery exited {reply.returncode}')
 
 
 def prove_guest_end(settings: GuestSettings, armed: ArmedGuestAttempt, *,
@@ -1445,25 +1470,33 @@ def prove_kept_guest_end(armed: ArmedGuestAttempt) -> GuestEndProven | GuestEndP
     return _prove_guest_end(settings, armed, run_guest_end_probe)
 
 
+MANAGED_GUEST_HOPS = ('mac', 'linux-guest')
+MANAGED_GUEST_SSH_OPTIONS = ('-o', 'HostName=127.0.0.1', '-o', 'ProxyCommand=none', '-o', 'ControlPath=none', '-p', '31022')
 MANAGED_GUEST_PROCESS = '''\
 managed_guest_process() {
+    TZ=UTC0
+    export TZ
     manager=$(/bin/launchctl print system/org.nixos.linux-builder) || return 1
     job=$(printf '%s\\n' "$manager" | /usr/bin/awk '/^[[:space:]]*pid = [0-9]+$/ {print $3}')
     case "$job" in ''|*[!0-9]*) return 1 ;; esac
     processes=$(/bin/ps -axww -o pid=,ppid=,lstart=,args=) || return 1
-    printf '%s\\n' "$processes" | /usr/bin/awk -v job="$job" '
-        { parent[$1] = $2 }
+    printf '%s\\n' "$processes" | /usr/bin/awk -v job="$job" -v old="${1-}" '
+        {
+            parent[$1] = $2
+            identity = $1 " " $3 " " $4 " " $5 " " $6 " " $7
+            if (identity == old) old_live = 1
+        }
         $8 ~ /(^|\\/)qemu-system-[[:alnum:]_-]+$/ {
             count++
             if ($0 ~ /[ ,]hostfwd=tcp:127[.]0[.]0[.]1:31022-:22([ ,]|$)/) {
                 vm = $1
-                identity = $1 " " $3 " " $4 " " $5 " " $6 " " $7
+                vm_identity = identity
             }
         }
         END {
-            if (count != 1 || !vm) exit 1
+            if (old_live || count != 1 || !vm) exit 1
             for (pid = vm; pid in parent && pid > 1 && !seen[pid]++; pid = parent[pid]) {
-                if (pid == job) { print job, identity; exit 0 }
+                if (pid == job) { print job, vm_identity; exit 0 }
             }
             exit 1
         }'
@@ -1471,30 +1504,53 @@ managed_guest_process() {
 '''
 
 
-def managed_guest_replaced(launch: GuestLaunchRecovery, armed: ArmedGuestAttempt) -> bool:
-    """Require one managed QEMU process and a different machine ID at its port."""
-    settings = read_settings(conf.read('build_targets'))
-    if (launch.ssh_hops != ('mac', 'linux-guest') or settings.ssh_hops != launch.ssh_hops
-            or settings.guest_user != launch.guest_user or launch.guest_user != armed.guest_user
-            or launch.checkout != GuestCheckoutIdentity(armed.machine_id, armed.checkout)
-            or re.fullmatch(r'[0-9a-f]{32}', armed.machine_id) is None):
-        return False
-    nested = shlex.join(('/usr/bin/ssh', *SSH_OPTIONS, '-o', f'ConnectTimeout={SSH_CONNECT_TIMEOUT_SECONDS}',
-                        '-o', 'HostName=127.0.0.1', '-o', 'ProxyCommand=none', '-o', 'ControlPath=none',
-                        '-p', '31022', '-l', settings.guest_user, settings.ssh_hops[1], 'cat /etc/machine-id'))
-    # Read the manager on both sides of SSH so a guest change during the check cannot prove retirement.
+def managed_guest_arm(inner: str, process: ManagedGuestProcess) -> str:
     shell = MANAGED_GUEST_PROCESS + f'''\
 before=$(managed_guest_process) || exit 1
-machine=$({nested}) || exit 1
+[ "${{before#* }}" = {shlex.quote(process.identity)} ] || exit 1
+(
+{inner}
+) || exit $?
 after=$(managed_guest_process) || exit 1
+[ "$before" = "$after" ]
+'''
+    return 'LC_ALL=C /bin/sh -c ' + shlex.quote(shell)
+
+
+def read_managed_guest(settings: GuestSettings, *, retired: ManagedGuestProcess | None = None
+                       ) -> tuple[str, ManagedGuestProcess] | None:
+    """Read the guest machine ID while the managed process stays stable."""
+    if settings.ssh_hops != MANAGED_GUEST_HOPS:
+        return None
+    nested = shlex.join(('/usr/bin/ssh', *SSH_OPTIONS, '-o', f'ConnectTimeout={SSH_CONNECT_TIMEOUT_SECONDS}',
+                        *MANAGED_GUEST_SSH_OPTIONS, '-l', settings.guest_user, settings.ssh_hops[1], 'cat /etc/machine-id'))
+    original = shlex.quote(retired.identity) if retired is not None else "''"
+    shell = MANAGED_GUEST_PROCESS + f'''\
+before=$(managed_guest_process {original}) || exit 1
+machine=$({nested}) || exit 1
+after=$(managed_guest_process {original}) || exit 1
 [ "$before" = "$after" ] || exit 1
-printf 'managed guest %s\\n' "$machine"
+printf 'managed guest %s %s\\n' "$machine" "${{before#* }}"
 '''
     command = ('ssh', '-o', f'ConnectTimeout={SSH_CONNECT_TIMEOUT_SECONDS}', *SSH_OPTIONS,
                settings.ssh_hops[0], 'LC_ALL=C /bin/sh -c ' + shlex.quote(shell))
     reply = run_guest_ssh(command, min(GUEST_CLEANUP_TIMEOUT_SECONDS, settings.unreachable_wait_seconds))
-    machine = re.fullmatch(r'managed guest ([0-9a-f]{32})\n', reply.stdout)
-    return reply.returncode == 0 and machine is not None and machine[1] != armed.machine_id
+    receipt = re.fullmatch(r'managed guest ([0-9a-f]{32}) ([^\n]+)\n', reply.stdout)
+    if reply.returncode == 0 and receipt is not None and (process := ManagedGuestProcess.read(receipt[2])) is not None:
+        return receipt[1], process
+    return None
+
+
+def managed_guest_replaced(launch: GuestLaunchRecovery) -> bool:
+    """Require a different machine ID and proof that the saved QEMU process ended."""
+    original = launch.managed_process
+    if original is None or re.fullmatch(r'[0-9a-f]{32}', launch.checkout.machine_id) is None:
+        return False
+    settings = read_settings(conf.read('build_targets'))
+    if (settings.ssh_hops, settings.guest_user) != (launch.ssh_hops, launch.guest_user):
+        return False
+    answer = read_managed_guest(settings, retired=original)
+    return answer is not None and answer[0] != launch.checkout.machine_id and answer[1] != original
 
 
 @dataclass
@@ -1917,6 +1973,7 @@ class GuestLaunchRecovery:
     guest_user: str
     checkout: GuestCheckoutIdentity
     holders: tuple[GuestLaunchHolder, ...] = ()
+    managed_process: ManagedGuestProcess | None = None
 
 
 @dataclass(frozen=True)
@@ -1936,13 +1993,19 @@ def _record_guest_launch(assignment: PlacementAssignment, claim: claim_state.Cla
     assert isinstance(identity, GuestCheckoutIdentity)
     key = attempt_key(assignment.episode, assignment.attempt)
     holder = GuestLaunchHolder(pid, start.start)
-    _append_guest_end_row({'attempt': key, 'claim': claim.claim_id,
-                           'result': 'awaiting arm', 'detail': 'The gate prepared to request launch permission',
-                           'written_at': time(), 'mac_host': settings.ssh_hops[0], 'guest_host': settings.ssh_hops[1],
-                           'guest_user': settings.guest_user,
-                           'guest_checkout': {'machine_id': identity.machine_id, 'path': identity.checkout},
-                           'holder': {'pid': holder.pid, 'start': holder.start}})
-    return GuestLaunchRecovery(key, claim.claim_id, settings.ssh_hops, settings.guest_user, identity, (holder,))
+    row: dict[str, object] = {'attempt': key, 'claim': claim.claim_id,
+        'result': 'awaiting arm', 'detail': 'The gate prepared to request launch permission',
+        'written_at': time(), 'mac_host': settings.ssh_hops[0], 'guest_host': settings.ssh_hops[1],
+        'guest_user': settings.guest_user, 'guest_checkout': {'machine_id': identity.machine_id, 'path': identity.checkout},
+        'holder': {'pid': holder.pid, 'start': holder.start}}
+    process = None
+    with suppress(OSError, subprocess.SubprocessError):
+        answer = read_managed_guest(settings)
+        if answer is not None and answer[0] == identity.machine_id:
+            process = answer[1]
+            row['managed_process'] = process.identity
+    _append_guest_end_row(row)
+    return GuestLaunchRecovery(key, claim.claim_id, settings.ssh_hops, settings.guest_user, identity, (holder,), process)
 
 
 def _release_guest_launch(launch: GuestLaunchRecovery) -> None:
@@ -1961,6 +2024,7 @@ def _read_guest_end(episode: str, attempt: int) -> Settled | Pending | GuestEndR
     launch: GuestLaunchRecovery | None = None
     holders: dict[tuple[str, GuestLaunchHolder], None] = {}
     conflicting_address = False
+    conflicting_process = False
     recorded = False
     proven = False
     try:
@@ -2002,10 +2066,13 @@ def _read_guest_end(episode: str, attempt: int) -> Settled | Pending | GuestEndR
                             ledger.text(saved_guest, 'machine_id'), ledger.text(saved_guest, 'path'))
                         recovery = GuestLaunchRecovery(key, claim,
                             (ledger.text(row, 'mac_host'), ledger.text(row, 'guest_host')),
-                            ledger.text(row, 'guest_user'), identity)
+                            ledger.text(row, 'guest_user'), identity,
+                            managed_process=ManagedGuestProcess.read(row.get('managed_process')))
                         if launch is not None and (launch.ssh_hops, launch.guest_user, launch.checkout) != (
                                 recovery.ssh_hops, recovery.guest_user, recovery.checkout):
                             conflicting_address = True
+                        if launch is not None and launch.managed_process != recovery.managed_process:
+                            conflicting_process = True
                         launch = recovery
                 except (ValueError, OverflowError, RecursionError):
                     continue
@@ -2015,6 +2082,8 @@ def _read_guest_end(episode: str, attempt: int) -> Settled | Pending | GuestEndR
         return Pending(f'The Mac Linux end proof journal is unavailable: {error}')
     if conflicting_address:
         return Pending('The Mac Linux guest address changed for this attempt.')
+    if conflicting_process and launch is not None:
+        launch = replace(launch, managed_process=None)
     if proven:
         if any(holder.may_be_live() for _, holder in holders):
             return Pending('The Mac Linux launch holder can still report the result.')
@@ -2094,10 +2163,10 @@ def reconcile_guest_end(episode: str, attempt: int) -> None:
         if isinstance(recovery, GuestEndRecovery):
             proof = prove_kept_guest_end(recovery.armed)
             detail = 'The guest confirmed the run ended'
-            if (isinstance(proof, GuestEndDifferentMachine) and recovery.launch is not None
-                    and managed_guest_replaced(recovery.launch, recovery.armed)):
-                proof = GuestEndProven()
-                detail = 'The Mac VM manager confirmed that the armed guest retired'
+            launch = recovery.launch
+            if launch is not None and (launch.guest_user, launch.checkout) != (
+                    recovery.armed.guest_user, GuestCheckoutIdentity(recovery.armed.machine_id, recovery.armed.checkout)):
+                launch = None
         elif isinstance(recovery, GuestLaunchRecovery):
             if not _guest_recovery_ready(recovery):
                 return
@@ -2109,8 +2178,12 @@ def reconcile_guest_end(episode: str, attempt: int) -> None:
             proof = recover_guest_launch(settings, _placed_guest_attempt(recovery.key))
             detail = ('The guest refused the attempt before it armed' if isinstance(proof, GuestNotStartedProven)
                       else 'The guest ended the armed attempt')
+            launch = recovery
         else:
             return
+        if isinstance(proof, GuestEndDifferentMachine) and launch is not None and managed_guest_replaced(launch):
+            proof = GuestEndProven()
+            detail = 'The Mac VM manager confirmed that the original guest retired'
         if isinstance(proof, GuestEndPending):
             _warn_guest_reconcile(unit, proof.detail)
             return
@@ -3172,6 +3245,7 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
                     raise checkout_failure from error
                 settings = replace(settings, checkout_identity=identity)
                 launch = _record_guest_launch(assignment, claim, settings)
+                settings = replace(settings, managed_process=launch.managed_process)
                 dispatch = GuestGateDispatch(assignment, consume_launch_permission(launch, assignment))
                 if sidecar := os.environ.get('BUILDLOG_PLACEMENT_SIDECAR'):
                     with suppress(OSError):

@@ -4834,6 +4834,22 @@ with (patch.object(conf, 'read', read_config),
         self.assertIn('Is a directory', proof.detail)
         self.assert_guest_clean()
 
+    def test_managed_guest_launch_saves_the_process_for_the_recorded_machine(self) -> None:
+        machine = 'f' * 32
+        process = '42 Tue Dec 3 12:00:00 2024'
+        settings = replace(mac_linux.read_settings(conf.read(self.registry)), ssh_hops=('mac', 'linux-guest'),
+                           checkout_identity=mac_linux.GuestCheckoutIdentity(machine, '/fixture'))
+        journal = target_config.mac_linux_end_proof_journal()
+        claim = claim_state.ClaimIdentity('fixture-claim', self.placed.episode, self.placed.attempt)
+        reply = subprocess.CompletedProcess(['ssh'], 0, f'managed guest {machine} {process}\n', '')
+        with (patch.object(mac_linux, 'run_guest_ssh', return_value=reply) as ssh,
+              patch.object(process_start, 'process_start', return_value=process_start.Started('123'))):
+            launch = mac_linux._record_guest_launch(self.placed, claim, settings)  # pyright: ignore[reportPrivateUsage]
+        ssh.assert_called_once()
+        self.assertEqual(launch.managed_process, mac_linux.ManagedGuestProcess(process))
+        row = cast(dict[str, object], json.loads(journal.read_bytes()))
+        self.assertEqual(row['managed_process'], process)
+
     def test_replacement_guest_requires_the_mac_manager_to_prove_retirement(self) -> None:
         settings = replace(mac_linux.read_settings(conf.read(self.registry)), ssh_hops=('mac', 'linux-guest'))
         armed = mac_linux.ArmedGuestAttempt('kept-attempt', 'f' * 32, 'boot-id', 10, settings.guest_user, '/fixture')
@@ -4842,26 +4858,47 @@ with (patch.object(conf, 'read', read_config),
         journal = target_config.mac_linux_end_proof_journal()
         journal.parent.mkdir(parents=True, exist_ok=True)
         common: dict[str, object] = {'attempt': key, 'claim': 'fixture-claim', 'detail': '', 'written_at': 1.0}
+        start = 'Tue Dec 3 12:00:00 2024'
         launch: dict[str, object] = {**common, 'result': 'awaiting arm', 'mac_host': 'mac', 'guest_host': 'linux-guest',
-            'guest_user': settings.guest_user, 'guest_checkout': {'machine_id': armed.machine_id, 'path': armed.checkout}}
+            'guest_user': settings.guest_user, 'guest_checkout': {'machine_id': armed.machine_id, 'path': armed.checkout},
+            'managed_process': f'42 {start}'}
         saved: dict[str, object] = {**common, 'result': 'unproven', 'armed': armed.to_record()}
-        _ = journal.write_text('\n'.join(map(json.dumps, (launch, saved))) + '\n')
-        changed = subprocess.CompletedProcess(['ssh'], 76, '',
-            'A different guest answered the SSH request. The machine ID differs from the armed guest.\n')
-        unknown = subprocess.CompletedProcess(['ssh'], 1, '', '')
-        original = subprocess.CompletedProcess(['ssh'], 0, f'managed guest {armed.machine_id}\n', '')
-        retired = subprocess.CompletedProcess(['ssh'], 0, 'managed guest ' + 'e' * 32 + '\n', '')
-        with (patch.object(mac_linux, 'read_settings', return_value=settings), redirect_stderr(io.StringIO()),
-              patch.object(mac_linux, 'run_guest_ssh',
-                           side_effect=[changed, unknown, changed, original, changed, retired]) as ssh):
-            for _index in range(2):
-                mac_linux.reconcile_guest_end(episode, attempt)
-                self.assertIsInstance(mac_linux.settlement(episode, attempt), placement.Pending)
-            mac_linux.reconcile_guest_end(episode, attempt)
-            self.assertEqual(mac_linux.settlement(episode, attempt), placement.Settled())
-        self.assertEqual(ssh.call_count, 6)
-        command = cast(tuple[str, ...], ssh.call_args.args[0])
-        self.assertIn('launchctl print system/org.nixos.linux-builder', command[-1])
+        for has_arm_record in (True, False):
+            rows = (launch, saved) if has_arm_record else (launch,)
+            for reason, pid, machine, old_present, retired in (
+                    ('machine ID changed in the same VM', 42, 'e' * 32, False, False),
+                    ('replacement has the original machine ID', 43, armed.machine_id, False, False),
+                    ('original process still exists', 43, 'e' * 32, True, False),
+                    ('replacement with a different machine ID', 43, 'e' * 32, False, True)):
+                with self.subTest(has_arm_record=has_arm_record, reason=reason):
+                    _ = journal.write_text('\n'.join(map(json.dumps, rows)) + '\n')
+                    processes = f'10 1 {start} manager\n{pid} 10 {start} /bin/qemu-system-aarch64 '
+                    processes += '-netdev user,hostfwd=tcp:127.0.0.1:31022-:22\n'
+                    if old_present:
+                        processes += f'42 1 {start} /bin/other-command\n'
+
+                    def run(command: tuple[str, ...], _timeout: float) -> subprocess.CompletedProcess[str]:
+                        remote = command[-1]
+                        if 'launchctl print system/org.nixos.linux-builder' not in remote:
+                            diagnostic = (mac_linux.GUEST_MACHINE_CHANGED if has_arm_record
+                                          else 'A different guest answered the SSH request.')
+                            return subprocess.CompletedProcess(command, 76, '', diagnostic + '\n')
+                        shell = shlex.split(remote)[-1]
+                        shell = (shell.replace('/bin/launchctl', 'fixture_manager')
+                                 .replace('/bin/ps', 'fixture_processes').replace('/usr/bin/ssh', 'fixture_guest')
+                                 .replace('/usr/bin/awk', 'awk'))
+                        fixtures = ('fixture_manager() { printf "pid = 10\\n"; }\n'
+                                    + f'fixture_processes() {{ printf %s {shlex.quote(processes)}; }}\n'
+                                    + f'fixture_guest() {{ printf "%s\\n" {machine}; }}\n')
+                        return subprocess.run(['/bin/sh', '-c', fixtures + shell], capture_output=True,
+                                              text=True, timeout=5, check=False)
+
+                    with (patch.object(mac_linux, 'read_settings', return_value=settings), redirect_stderr(io.StringIO()),
+                          patch.object(mac_linux, 'run_guest_ssh', side_effect=run) as ssh):
+                        mac_linux.reconcile_guest_end(episode, attempt)
+                    self.assertIsInstance(mac_linux.settlement(episode, attempt),
+                                          placement.Settled if retired else placement.Pending)
+                    self.assertEqual(ssh.call_count, 2)
 
     def test_kept_guest_end_proof_uses_the_route_settings_and_exact_attempt(self) -> None:
         settings = mac_linux.read_settings(conf.read(self.registry))
