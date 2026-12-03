@@ -433,6 +433,39 @@ done
         self.assertIsNone(mac_idle.view_alert_line(1500, zone))
         self.assertEqual(mac_idle.mac_work(self.paths, 1500), mac_idle.FreeMac())
 
+    def test_mirror_busy_backoff_also_shows_with_fresh_work_and_an_outage(self) -> None:
+        claim = self.claim(working=True)
+        row = mac_idle.read_record(claim)
+        row.update(proc_start="ended-owner", cleanup_pending=True)
+        mac_idle.write_record(claim, row)
+        paths = mac_test.StatePaths(self.paths.mac_state)
+        with (mock.patch.object(mac_test, "check_mac_activity", return_value=mac_test.MacActive(1, 1)),
+              mock.patch.object(mac_test, "utc_now", return_value=datetime.fromtimestamp(1180, timezone.utc))):
+            self.assertTrue(mac_test.claim_watch_pass(paths, mac_test.read_config()))
+        backoff = eligibility.mirror_busy_path("fixture/hana")
+        _ = backoff.write_text("1500")
+        zone = ZoneInfo("UTC")
+        alert = "busy (mirror-busy backoff for fixture/hana) until 00:25"
+
+        mac_idle.watch_once(self.paths, 1240)
+        saved = mac_idle.read_record(self.paths.state / "alert.json")
+        self.assertEqual(saved["state"], "busy")
+        with self.subTest(state="busy"):
+            self.assertEqual(mac_idle.view_alert_line(1240, zone), f"MAC IDLE WATCH: {alert}.")
+
+        marker = self.paths.mac_state / "unreachable_until"
+        _ = marker.write_text("1300")
+        os.utime(marker, (1200, 1200))
+        mac_idle.watch_once(self.paths, 1240)
+        saved = mac_idle.read_record(self.paths.state / "alert.json")
+        self.assertEqual((saved["state"], saved["until"]), ("unreachable", 1300))
+        with self.subTest(state="unreachable"):
+            self.assertEqual(mac_idle.view_alert_line(1240, zone),
+                             f"MAC UNREACHABLE until 00:21: 1 step waits for the Mac · {alert}.")
+        backoff.unlink()
+        self.assertEqual(mac_idle.view_alert_line(1240, zone),
+                         "MAC UNREACHABLE until 00:21: 1 step waits for the Mac.")
+
     def test_running_mac_ci_takes_precedence_over_a_failed_probe_after_backoff(self) -> None:
         _ = (self.paths.mac_state / "failed_probe").write_text("failed\n")
         _ = (self.paths.mac_state / "unreachable_until").write_text("1180\n")

@@ -1161,6 +1161,7 @@ Each target stores `mirror-busy-<repository>.until` beside its unreachable backo
 A mirror busy refusal during copy writes this time.
 The Mac idle watch suppresses idle alerts during an active mirror busy backoff.
 It shows `MAC IDLE WATCH: busy (mirror-busy backoff for <repository>) until <HH:MM>.` using the latest end time.
+The watch also shows the backoff with fresh work or an outage.
 If the mirror lease is busy, the caller also writes this time.
 A `mirror-use` busy refusal after copy becomes `BusyMacDecline`, without a lost run.
 A successful copy removes the repository's refusal time.

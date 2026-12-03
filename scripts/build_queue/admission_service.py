@@ -7617,33 +7617,25 @@ done
                 placement.NoLaunchPermission(reason), reason, placement.DoNotRetry(reason))
         waiting = self.waiters.get(request.episode)
         wait = waiting.last_reply if waiting is not None else NO_WAIT_REPLY
-        remaining_candidates = candidates
         if isinstance(wait, wire.Wait):
             if wait.position != position:
                 wait = replace(wait, position=position)
             reason = wait.reason
             cause = reason.cause if isinstance(reason, records.HeadAdmissionStatus) else reason
-            if isinstance(cause, records.RunLimitWait):
-                # A run limit cannot explain a wait on a different machine.
-                remaining_candidates = tuple(candidate for candidate in candidates
-                    if candidate.destination.host != cause.machine
-                    and not isinstance(candidate.eligibility, placement.FixedExclusion))
-            if isinstance(cause, placement.CargoFolderWait | records.BuildSpaceHold | records.EstimateExpired
-                          ) or isinstance(cause, records.RunLimitWait) and not remaining_candidates:
+            # Placement checks remote candidates before it reports these local waits.
+            if isinstance(cause, placement.CargoFolderWait | records.BuildSpaceHold | records.EstimateExpired | records.RunLimitWait):
                 return wire.PlacementWait(request.episode, request.since, position, candidates,
                     wait, diagnostics, disk_exclusions, retry_notices)
-            if isinstance(cause, records.RunLimitWait):
-                wait = NO_WAIT_REPLY
-        if any(isinstance(candidate.eligibility, placement.EvidenceNeeded) for candidate in remaining_candidates):
+        if any(isinstance(candidate.eligibility, placement.EvidenceNeeded) for candidate in candidates):
             return wire.PlacementWait(request.episode, request.since, position, candidates, provider_diagnostics=diagnostics, mac_disk_exclusions=disk_exclusions, retry_notices=retry_notices)
-        blocked = [candidate for candidate in remaining_candidates
+        blocked = [candidate for candidate in candidates
             if isinstance(candidate.eligibility, placement.TemporaryExclusion)
             and (candidate.eligibility.reason in ("blocked", "busy", "starting", placement.MAC_OUTAGE_WAIT)
                  or waits_for_hana_gpu_region(candidate))]
         blocked.sort(key=lambda candidate: candidate.destination.provider != "local")
         local_possible = any(candidate.destination.provider == "local"
             and isinstance(candidate.eligibility, (placement.AllowedHost, placement.EvidenceNeeded))
-            for candidate in remaining_candidates)
+            for candidate in candidates)
         if blocked and (blocked[0].destination.provider == "local" or not local_possible):
             candidate = blocked[0]
             if candidate.destination.provider == "local":
@@ -7781,11 +7773,11 @@ done
         local_occupied = inputs.occupied_cargo_folders
         choices = {owner: self._placement_choices(request) for owner, request in owners.items()}
         preview_inputs, deferred = self._placement_preview_inputs(inputs, owners, choices)
-        local_preview: dict[str, gate.PassRow] = {}
+        local_starts: set[str] = set()
         if preview_inputs.ordered:
             preview_with_returns, _ = with_guest_claim_returns(preview_inputs, ordered, deferred, policy)
             preview = gate.admission_pass(preview_with_returns, inputs.now, policy)
-            local_preview = {row.owner: row for row in preview.rows}
+            local_starts = {row.owner for row in preview.rows if isinstance(row.admission, gate.ProposedAdmission)}
         copies = tuple(request for request in owners.values() if isinstance(request.purpose, placement.SpeculativeCopy))
         held_copy_destinations = [saved.assignment.destination
             for episode, key in self.current_assignments.items()
@@ -7819,12 +7811,6 @@ done
             request = owners.get(owner)
             if request is None:
                 continue
-            local = local_preview.get(owner)
-            run_limit = local.decision.run_limit if local is not None else records.RunLimitFree()
-            # A different machine can take the head before its local run limit clears.
-            if (local is not None and isinstance(run_limit, records.RunLimitWait)
-                    and isinstance(local.decision.order_hold, records.HeldBehindHead)):
-                continue
             prerequisite = self.prerequisites.get(request.episode)
             initial_readiness_unchecked = (isinstance(prerequisite, placement.TokenRequired)
                 and isinstance(prerequisite.readiness, placement.TokenReadinessUnchecked))
@@ -7832,8 +7818,6 @@ done
             waiting_for_mac_busy: list[MacBusyHold] = []
             for candidate in choices[owner]:
                 destination = candidate.destination
-                if isinstance(run_limit, records.RunLimitWait) and destination.host == run_limit.machine:
-                    continue
                 if destination.provider == "local" and request.constraints.cargo_folder in local_occupied:
                     continue
                 if (initial_readiness_unchecked and destination.provider == "local"
@@ -7861,7 +7845,7 @@ done
                     if newest.episode != request.episode:
                         continue
                 if destination.provider == "local":
-                    if local is not None and isinstance(local.admission, gate.ProposedAdmission):
+                    if owner in local_starts:
                         break
                     continue
                 if destination.provider == "scaler":

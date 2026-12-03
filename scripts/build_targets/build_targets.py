@@ -371,8 +371,8 @@ def command_status(probe: bool = False) -> int:
         print(f"\033[1;31m{alert}\033[0m" if sys.stdout.isatty() else alert)
     for name, state in states:
         backoff = (eligibility.active_mirror_busy(eligibility.state_directory(), utc_now().timestamp())
-                   if name == "mac" else None)
-        if backoff is None:
+                   if name == "mac" else eligibility.NO_MIRROR_BUSY_BACKOFF)
+        if isinstance(backoff, eligibility.NoMirrorBusyBackoff):
             print(format_state(name, state, labels))
         else:
             busy = mac_idle_alert.mirror_busy_text(backoff.repository, backoff.until, zone)

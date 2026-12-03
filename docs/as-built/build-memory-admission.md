@@ -1921,8 +1921,8 @@ Repository run limits use `max_runs.<machine>.<repository>` in `build_admission.
 An absent key sets no repository run limit.
 A value of zero holds new runs on that machine.
 A run limit holds only candidates on that machine.
-When another machine can take the step, placement uses its usual checks and reports its wait cause.
-A step behind the head keeps that order while its local run limit is full.
+Placement applies the usual order rules when it checks candidates on another machine.
+When no candidate can take the step, the wait reply can name the natedev run limit.
 `max_runs.natedev.hana` permits one Hana Verify run at a time on natedev.
 `max_runs.natedev.cargo-liner` permits one cargo-liner Verify run at a time on natedev.
 Verify asks for placement first and takes no slot before it.

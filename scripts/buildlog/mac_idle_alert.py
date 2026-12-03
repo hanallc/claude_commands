@@ -55,6 +55,11 @@ def state_dir() -> Path:
     return Path(os.environ.get("MAC_IDLE_STATE_DIR", str(store.root().parent / "mac-idle"))).expanduser()
 
 
+class SavedMirrorBusy(TypedDict):
+    repository: str
+    until: float
+
+
 class SavedAlert(TypedDict):
     version: int
     written: float
@@ -69,6 +74,7 @@ class SavedAlert(TypedDict):
     messaged: bool
     admission_error: NotRequired[str]
     kept_claims: NotRequired[int]
+    mirror_busy: NotRequired[SavedMirrorBusy]
 
 
 @dataclass(frozen=True)
@@ -112,6 +118,13 @@ def read_alert(path: Path) -> SavedAlert | NoSavedAlert | UnreadableAlert:
             return UnreadableAlert(f"invalid {field}")
     if "admission_error" in row and not isinstance(row["admission_error"], str):
         return UnreadableAlert("invalid admission_error")
+    if "mirror_busy" in row:
+        raw_backoff = row["mirror_busy"]
+        if not isinstance(raw_backoff, dict):
+            return UnreadableAlert("invalid mirror_busy")
+        backoff = cast(dict[str, object], raw_backoff)
+        if not isinstance(backoff.get("repository"), str) or not nonnegative_time(backoff.get("until")):
+            return UnreadableAlert("invalid mirror_busy")
     if type(row.get("messaged")) is not bool:
         return UnreadableAlert("invalid messaged")
     return cast(SavedAlert, cast(object, row))
@@ -147,18 +160,27 @@ def waiting_steps_text(count: int) -> str:
 
 
 def alert_line(path: Path, now: float, zone: ZoneInfo, *, block: BlockText = BlockText.SHOWN,
-               live_agrees: Callable[[SavedAlert], bool] | None = None) -> str | None:
-    """Format the saved reading.
-
-    A view passes `live_agrees`, and a Mac condition line shows only when the live Mac state agrees with it.
-    The watch passes None, because it formats the reading that it just wrote from the live state.
-    A view calls `mac_idle.view_alert_line`, never this function directly.
-    """
+               live_agrees: Callable[[SavedAlert], bool] | None = None,
+               mirror_busy_agrees: Callable[[SavedMirrorBusy], bool] | None = None) -> str | None:
+    """Format the saved reading and its mirror backoff."""
     saved = read_alert(path)
     if isinstance(saved, NoSavedAlert):
         return None
     if isinstance(saved, UnreadableAlert):
         return f"MAC IDLE WATCH: Mac state unreadable: {display_field(saved.reason)}."
+    line = _state_line(saved, now, zone, block, live_agrees)
+    mirror_busy: SavedMirrorBusy | None = saved.get("mirror_busy")
+    if mirror_busy is None and saved["cause"] == "mirror_busy":
+        mirror_busy = {"repository": saved["detail"], "until": saved["until"]}
+    if (mirror_busy is None or mirror_busy["until"] <= now
+            or (mirror_busy_agrees is not None and not mirror_busy_agrees(mirror_busy))):
+        return line
+    busy = mirror_busy_text(mirror_busy["repository"], mirror_busy["until"], zone)
+    return f"{line.removesuffix('.')} · {busy}." if line else f"MAC IDLE WATCH: {busy}."
+
+
+def _state_line(saved: SavedAlert, now: float, zone: ZoneInfo, block: BlockText,
+                live_agrees: Callable[[SavedAlert], bool] | None) -> str | None:
     try:
         settings = read_idle_config()
     except MacIdleConfigError as error:
@@ -170,10 +192,6 @@ def alert_line(path: Path, now: float, zone: ZoneInfo, *, block: BlockText = Blo
     admission_error = saved.get("admission_error", "")
     query_reason = f"admission query failed: {display_field(admission_error)}" if admission_error else ""
     quiet = f"MAC IDLE WATCH: {query_reason}." if query_reason else None
-    if saved["cause"] == "mirror_busy":
-        if saved["until"] <= now or (live_agrees is not None and not live_agrees(saved)):
-            return quiet
-        return f"MAC IDLE WATCH: {mirror_busy_text(saved['detail'], saved['until'], zone)}."
     if saved["state"] == "busy" or saved["waiting"] == 0:
         return quiet
     waiting = saved["waiting"]

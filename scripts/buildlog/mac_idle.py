@@ -32,7 +32,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 if TYPE_CHECKING:
     from scripts.build_queue import admission_records
     from scripts.direct import step_record
-    from scripts.mac_test import eligibility, mac_test
+    from scripts.mac_test import mac_test
     from scripts.buildlog import mac_idle_alert
     from zoneinfo import ZoneInfo
     from scripts.message.unit_labels import UnitLabels
@@ -349,7 +349,7 @@ def fresh_work_on_host(paths: MacIdlePaths, claims: tuple[mac_test.HeldClaim, ..
 
 
 def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
-             ) -> NatedevJobOnMac | IdleMac | MacUnreachable | MacStateUnreadable | eligibility.MirrorBusyBackoff:
+             ) -> NatedevJobOnMac | IdleMac | MacUnreachable | MacStateUnreadable:
     """Read saved work before checking claim owners. Do not contact the Mac."""
     from scripts.mac_test import eligibility, mac_test
 
@@ -383,9 +383,6 @@ def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
         if until > now:
             return MacUnreachable(until)
         if failed_at is None:
-            mirror_busy = eligibility.active_mirror_busy(paths.mac_state, now)
-            if mirror_busy is not None:
-                return mirror_busy
             if not isinstance(block, mac_test.NoMacBlock):
                 return IdleReservation("blocked", block.holder, block.reason, block.delivery, live)
             if live:
@@ -412,9 +409,11 @@ def live_state_agrees(saved: mac_idle_alert.SavedAlert, now: float) -> bool:
     """
     from scripts.mac_test import eligibility
 
-    live = mac_work(watch_paths(), now)
-    if saved["cause"] == "mirror_busy":
-        return live == eligibility.MirrorBusyBackoff(saved["detail"], saved["until"])
+    paths = watch_paths()
+    if (saved["state"] == "idle"
+            and isinstance(eligibility.active_mirror_busy(paths.mac_state, now), eligibility.MirrorBusyBackoff)):
+        return False
+    live = mac_work(paths, now)
     if saved["state"] == "unreachable":
         return isinstance(live, MacUnreachable)
     if saved["cause"] in ("blocked", "claim_idle"):
@@ -425,8 +424,17 @@ def live_state_agrees(saved: mac_idle_alert.SavedAlert, now: float) -> bool:
 def view_alert_line(now: float, zone: ZoneInfo,
                     *, block: mac_idle_alert.BlockText = mac_idle_alert.BlockText.SHOWN) -> str | None:
     """The saved alert line for a view; a Mac condition that the live state does not agree with is hidden."""
+    from scripts.mac_test import eligibility
+
+    paths = watch_paths()
+
+    def mirror_busy_agrees(saved: mac_idle_alert.SavedMirrorBusy) -> bool:
+        return (eligibility.active_mirror_busy(paths.mac_state, now)
+                == eligibility.MirrorBusyBackoff(saved["repository"], saved["until"]))
+
     return mac_idle_alert.alert_line(mac_idle_alert.state_dir() / "alert.json", now, zone, block=block,
-                                     live_agrees=lambda saved: live_state_agrees(saved, now))
+                                     live_agrees=lambda saved: live_state_agrees(saved, now),
+                                     mirror_busy_agrees=mirror_busy_agrees)
 
 
 def notify_outage(paths: MacIdlePaths, saved: mac_idle_alert.SavedAlert, now: float,
@@ -529,6 +537,7 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
         live: dict[int, LiveProcess] = {}
         calls = waiting_calls(paths, live) if has_steps else ()
         reading = mac_work(paths, now, waiting_for_mac=bool(calls))
+        mirror_busy = eligibility.active_mirror_busy(paths.mac_state, now)
         settings = mac_idle_alert.read_idle_config()
         calls = calls_past_wait_limit(paths, calls, now, settings.alert_seconds)
         previous = mac_idle_alert.read_alert(paths.state / "alert.json")
@@ -536,10 +545,9 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
             "waiting": len(calls), "cause": "", "holder": "", "detail": "", "until": 0.0,
             "messaged": False}
         kept: mac_idle_alert.SavedAlert | None = None
-        if isinstance(reading, eligibility.MirrorBusyBackoff):
-            idle_file.unlink(missing_ok=True)
-            saved["cause"], saved["detail"], saved["until"] = "mirror_busy", reading.repository, reading.until
-        elif isinstance(reading, NatedevJobOnMac):
+        if isinstance(mirror_busy, eligibility.MirrorBusyBackoff):
+            saved["mirror_busy"] = {"repository": mirror_busy.repository, "until": mirror_busy.until}
+        if isinstance(reading, NatedevJobOnMac) or (isinstance(reading, IdleMac) and "mirror_busy" in saved):
             idle_file.unlink(missing_ok=True)
         else:
             idle = read_record(idle_file)
@@ -580,7 +588,7 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
                         label = labels.get(reading.delivery.name)
                         saved["holder"] = label.session if label is not None else reading.holder
                     write_record(idle_file, {"since": since, "owner": owner})
-        if saved["cause"] != "mirror_busy" and any(call.local_reason == "disk" for call in calls):
+        if any(call.local_reason == "disk" for call in calls):
             # Disk is the cause only when no other step waits for the free Mac.
             if saved["cause"] == "free" and all(call.local_reason == "disk" for call in calls):
                 saved["cause"] = "disk"
@@ -592,7 +600,7 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
             if outage_key(kept) == outage_key(saved):
                 saved["messaged"] = kept["messaged"]
         write_record(paths.state / "alert.json", saved)
-        if (not isinstance(reading, IdleMac | MacUnreachable)
+        if (saved["state"] not in ("idle", "unreachable")
                 or now - saved["since"] < settings.alert_seconds or not calls):
             return
         # Only wait evidence and repairs need the process ancestry.

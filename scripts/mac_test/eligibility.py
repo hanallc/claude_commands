@@ -411,17 +411,25 @@ def mirror_busy_path(repository: str, target: str = "mac") -> Path:
     return state_directory(target) / f"mirror-busy-{quote(repository, safe='')}.until"
 
 
-def mirror_busy_until(path: Path, now: float) -> float | None:
+@dataclass(frozen=True)
+class NoMirrorBusyBackoff:
+    """No active mirror busy backoff exists."""
+
+
+NO_MIRROR_BUSY_BACKOFF = NoMirrorBusyBackoff()
+
+
+def _mirror_busy_until(path: Path, now: float) -> float | NoMirrorBusyBackoff:
     try:
         until = float(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None
-    return until if math.isfinite(until) and until > now else None
+        return NO_MIRROR_BUSY_BACKOFF
+    return until if math.isfinite(until) and until > now else NO_MIRROR_BUSY_BACKOFF
 
 
 def read_mirror_busy(now: float, repository: str, target: str = "mac") -> BackoffState:
-    until = mirror_busy_until(mirror_busy_path(repository, target), now)
-    return ACTIVE_BACKOFF if until is not None else NO_BACKOFF
+    until = _mirror_busy_until(mirror_busy_path(repository, target), now)
+    return NO_BACKOFF if isinstance(until, NoMirrorBusyBackoff) else ACTIVE_BACKOFF
 
 
 @dataclass(frozen=True)
@@ -430,12 +438,12 @@ class MirrorBusyBackoff:
     until: float
 
 
-def active_mirror_busy(directory: Path, now: float) -> MirrorBusyBackoff | None:
+def active_mirror_busy(directory: Path, now: float) -> MirrorBusyBackoff | NoMirrorBusyBackoff:
     """Read the active mirror backoff with the latest end time."""
     return max((MirrorBusyBackoff(unquote(path.name[len("mirror-busy-"):-len(".until")]), until)
                 for path in directory.glob("mirror-busy-*.until")
-                if (until := mirror_busy_until(path, now)) is not None),
-               key=lambda backoff: (backoff.until, backoff.repository), default=None)
+                if isinstance(until := _mirror_busy_until(path, now), float)),
+               key=lambda backoff: (backoff.until, backoff.repository), default=NO_MIRROR_BUSY_BACKOFF)
 
 
 @dataclass(frozen=True)
