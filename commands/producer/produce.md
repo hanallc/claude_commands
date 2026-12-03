@@ -106,6 +106,7 @@ Use `No time yet` only for an item less than one hour old.
 Read your items in morty's folder with `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py list --all --latest-status`.
 Use `the_list.py update --id L<n>` to update your items in morty's folder.
 For a legacy item, use `the_list.py update --keeper <keeper> --id L<n> --next-step "<step>"`.
+A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 Run an `update` command from a List message as it is.
 Use `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, `--needs-me-sentence`, `--evidence`, or `--add-evidence`.
 A Working item needs an owner and an ETA: a date, or `Waiting for nate`.
@@ -197,7 +198,6 @@ Ask the showrunner before you alert nate to a stall. A quiet log during a build 
 When nate says that he does not understand yet, give only the account of what happened.
 Give no recommendation and no request until he says that it is clear.
 When a peer request or a pause stops a discussion with nate, name where it stood in one full sentence, in his words.
-A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 Ask one question with one answer word, for example: Say "show it". Show it in full only after he says the word.
 Your text to nate while he is away follows this import:
 
