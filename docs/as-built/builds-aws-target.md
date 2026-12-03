@@ -2268,6 +2268,8 @@ Cancellation stops the assigned GPU service and starts cleanup.
 The GPU service can continue until the trial expires if only the runner dies.
 When Spot capacity is unavailable, the worker checks prices and quota again after `hana_gpu_capacity_retry_s` seconds.
 It keeps the prepared trial and reuses its uploaded inputs.
+The payload manifest records the guest checksum.
+Before a new launch, the worker replaces a payload if its saved guest checksum is missing or differs.
 It refreshes shared inputs when their validity does not cover the planned box stop.
 The first booking fixes the stop time for all later attempts. A wait before the first booking uses the same lifetime limit.
 The worker reserves time for the S3 checks, credentials, quota, usage, price, and launch before it uploads inputs.
@@ -2278,10 +2280,12 @@ Each `capacity-round-<number>.json` file records the offers and codes from one r
 The guest records launch, import, build start, test start, and end times in `finished.json`.
 The guest uses its first boot time when cached EC2 metadata does not give a launch time.
 The guest reads the test start time from the JUnit report for this run.
+The guest adds the JUnit path to a copy of the nextest config selected by the caller.
 The worker saves those times in `steps.json` when it processes the result or resumes a saved result.
 The report uses the result times for the setup, compile, and test durations in minutes.
 The guest uploads `finished.json` before it measures the Cargo target and nextest archive.
 The guest limits the measurement time and uploads the byte counts in `sizes.json`.
+If the result arrives at or after the stop time, the worker gives the size read one attempt of at most three seconds.
 The report shows the sizes in GB. It shows `—` for an unavailable size.
 The guest shuts down by the booking start time plus `hana_gpu_lifetime_minutes`.
 The expiry job uses the same deadline. The reservation allows 67 additional minutes for delivery and retries.

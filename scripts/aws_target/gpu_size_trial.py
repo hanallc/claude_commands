@@ -12,7 +12,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack, redirect_stdout, suppress
 from dataclasses import asdict, dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time as local_time
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
 import fcntl
@@ -1607,21 +1607,52 @@ def upload_gpu_progress(root: Path, links: dict[str, object], step: str, line: s
         pass
 
 
-def hana_junit_arguments(root: Path, source: Path, report: Path) -> list[str]:
-    """Use a private report path for every profile in the guest config."""
+def toml_value(value: object) -> str:
+    if isinstance(value, dict):
+        fields = ', '.join(f'{toml_value(key)} = {toml_value(item)}' for key, item in mapping(cast(object, value)).items())
+        return '{ ' + fields + ' }'
+    if isinstance(value, list):
+        return '[' + ', '.join(toml_value(item) for item in cast(list[object], value)) + ']'
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False).replace('\x7f', r'\u007f')
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, (date, local_time)):
+        return value.isoformat()
+    if isinstance(value, (int, float)):
+        return str(value)
+    raise ValueError('Unsupported TOML value')
+
+
+def hana_junit_arguments(root: Path, source: Path, report: Path, arguments: tuple[str, ...],
+                         build_options: tuple[str, ...]) -> tuple[list[str], tuple[str, ...]]:
+    """Set the report path in the config selected by the caller."""
+    config = source / '.config' / 'nextest.toml'
+    remaining = arguments
+    for index, option in enumerate(build_options):
+        if option == '--config-file' and index + 1 < len(build_options):
+            config = source / build_options[index + 1]
+            remaining = arguments[:index] + arguments[index + 2:]
+            break
+        if option.startswith('--config-file='):
+            config = source / option.partition('=')[2]
+            remaining = arguments[:index] + arguments[index + 1:]
+            break
     try:
-        config = source / '.config' / 'nextest.toml'
-        text = config.read_text() if config.is_file() else ''
-        profiles = mapping(mapping(cast(object, tomllib.loads(text))).get('profile', {}))
-        for profile in dict.fromkeys(('default', *profiles)):
-            text = junit_config(text, report, profile=profile)
-        _ = tomllib.loads(text)
+        text = config.read_text() if remaining != arguments or config.is_file() else ''
+        fields = mapping(cast(object, tomllib.loads(text)))
+        profiles = mapping(fields.setdefault('profile', {}))
+        _ = profiles.setdefault('default', {})
+        for profile in profiles.values():
+            junit = mapping(mapping(profile).setdefault('junit', {}))
+            junit['path'] = str(report)
         report.unlink(missing_ok=True)
         private_config = root / 'nextest.toml'
-        _ = private_config.write_text(text)
+        _ = private_config.write_text(''.join(f'{toml_value(key)} = {toml_value(value)}\n'
+                                              for key, value in fields.items()))
     except (OSError, ValueError):
-        return []
-    return ['--config-file', str(private_config)]
+        return [], arguments
+    return ['--config-file', str(private_config)], remaining
 
 
 def record_junit_start(path: Path, steps: dict[str, float]) -> None:
@@ -1658,7 +1689,7 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
     else:
         environment.update(read_test_environment(request.get(HANA_TEST_ENVIRONMENT, {})))
         empty_policy = [] if '--no-tests=warn' in build_options else ['--no-tests', 'fail']
-        junit_arguments = hana_junit_arguments(root, source, report)
+        junit_arguments, arguments = hana_junit_arguments(root, source, report, arguments, build_options)
         command = [cargo, 'nextest', 'run', *locked, *offline,
                    '--target-dir', str(target), *empty_policy, '--color', 'never',
                    '--message-format', 'libtest-json', '--message-format-version', '0.1',
@@ -1830,11 +1861,11 @@ def guest_program(*, require_hardware_vulkan: bool = True) -> str:
                    _trial_entry, remove_trial_folder, archive_arguments, junit_config, no_publish, gpu_output_sizes,
                    measure_machine, string_list,
                    verify_hana_nextest, upload_gpu_progress, read_test_environment, gpu_launch_timestamp,
-                   hana_junit_arguments, record_junit_start, run_hana_nextest)
+                   toml_value, hana_junit_arguments, record_junit_start, run_hana_nextest)
     return ('from __future__ import annotations\n'
             + 'from pathlib import Path\nfrom collections.abc import Callable, Generator, Mapping, Sequence\n'
             + 'from contextlib import contextmanager, suppress\n'
-            + 'from concurrent.futures import ThreadPoolExecutor\nfrom datetime import datetime\n'
+            + 'from concurrent.futures import ThreadPoolExecutor\nfrom datetime import date, datetime, time as local_time\n'
             + 'from typing import cast\nfrom xml.etree import ElementTree\n'
             + 'import hashlib, json, os, re, shlex, shutil, stat, subprocess, sys, tarfile, time, tomllib\n'
             + f'GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS = {GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS}\n'
@@ -2625,19 +2656,20 @@ class GpuTrialWorker:
 
     def artifacts(self, folder: Path, online: dict[str, object]) -> None:
         folder = host_trial_folder(folder)
-        if online.get('uploaded'):
+        manifest = read_json(folder / 'manifest.json')
+        mode = nextest_request(manifest)
+        comparison = isinstance(mode, GpuSizeComparison)
+        standard_spot = isinstance(mode, HanaGpuRequest) and mode.quota_class is ledger.SpotQuotaClass.STANDARD
+        guest = guest_program(require_hardware_vulkan=not standard_spot)
+        guest_hash = hashlib.sha256(guest.encode()).hexdigest()
+        if online.get('uploaded') and (comparison or online.get('guest_sha256') == guest_hash):
             if 'bucket_region' not in online:
                 online['bucket_region'] = self.gates.api.region
                 save_online_trial(folder / 'online.json', online)
             return
-        bucket_region = self.gates.api.region
+        bucket_region = str(online.get('bucket_region', self.gates.api.region))
         payload = folder / 'payload.tar'
-        payload_names = ['runtime.env', 'gpu-trial.nix', 'closure.json', 'request.json', 'guest.py']
-        manifest = read_json(folder / 'manifest.json')
-        mode = nextest_request(manifest)
-        standard_spot = isinstance(mode, HanaGpuRequest) and mode.quota_class is ledger.SpotQuotaClass.STANDARD
-        _ = (folder / 'guest.py').write_text(guest_program(require_hardware_vulkan=not standard_spot))
-        comparison = isinstance(mode, GpuSizeComparison)
+        payload_names = ['runtime.env', 'gpu-trial.nix', 'closure.json', 'request.json']
         if comparison:
             payload_names += ['inventory.json', 'gpu_trial_wrapper.py']
         descriptor = os.open(payload, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -2653,11 +2685,14 @@ class GpuTrialWorker:
                     cargo_hash = digest(cargo)
                     hashes = mapping(manifest['sha256'])
                     hashes['cargo-home.tar'] = cargo_hash
+                    hashes['guest.py'] = guest_hash
+                    _ = (staging / 'guest.py').write_bytes(guest.encode())
                     # Keep the prepared manifest identity for local input cleanup.
                     write_json(staging / 'manifest.json', manifest)
                     with tarfile.open(fileobj=stream, mode='w') as archive:
                         for name in payload_names:
                             archive.add(folder / name, arcname=name)
+                        archive.add(staging / 'guest.py', arcname='guest.py')
                         archive.add(staging / 'manifest.json', arcname='manifest.json')
                     stream.flush()
                     prefix = GPU_TRIAL_REQUEST_PREFIX + str(online['trial'])
@@ -2677,7 +2712,7 @@ class GpuTrialWorker:
                     bundle_sizes['payload.tar'] = os.fstat(stream.fileno()).st_size
                     online.update(uploaded=True, bucket_region=bucket_region, bundle_sizes=bundle_sizes,
                                   closure_by_sha256=True, cargo_home_sha256=cargo_hash,
-                                  payload_sha256=digest(payload), shared_inputs_valid_through=last_stop_at)
+                                  guest_sha256=guest_hash, payload_sha256=digest(payload), shared_inputs_valid_through=last_stop_at)
                     save_online_trial(folder / 'online.json', online)
             finally:
                 _ = host_trial_folder(folder)
@@ -2903,12 +2938,16 @@ class GpuTrialWorker:
                 return
             bucket = ledger.text(online, 'bucket')
             key = GPU_TRIAL_ARTIFACT_PREFIX + ledger.text(request, 'attempt') + '/sizes.json'
-            deadline = min(self.gates.clock() + GPU_SIZE_REPORT_SECONDS, ledger.instant(request, 'stop_at'))
+            now = self.gates.clock()
+            deadline = min(now + GPU_SIZE_REPORT_SECONDS, ledger.instant(request, 'stop_at'))
+            first_read = True
             temporary = sizes.with_suffix('.partial')
-            while (remaining := deadline - self.gates.clock()) > 0:
+            while (remaining := deadline - self.gates.clock()) > 0 or first_read:
+                timeout = remaining if remaining > 0 else GPU_SIZE_UPLOAD_SECONDS
+                first_read = False
                 try:
                     _ = self.gates.api.call('get-object', '--bucket', bucket, '--key', key, str(temporary),
-                                            service='s3api', timeout_s=min(remaining, self.gates.api.timeout_s))
+                                            service='s3api', timeout_s=min(timeout, self.gates.api.timeout_s))
                 except cloud_gate.AwsServiceFailure as error:
                     if error.code not in ('403', '404', 'NoSuchKey'):
                         return
@@ -3177,7 +3216,8 @@ class GpuTrialWorker:
             cloud_gate.save(path, online)
         online['bucket'] = deployment['bucket']
         self.gates.charges()
-        self.artifacts(folder, online)
+        if isinstance(mode, GpuSizeComparison):
+            self.artifacts(folder, online)
         trial_id = ledger.text(online, 'trial')
         region = ledger.text(regional, 'region')
         sizes = string_list(online['types'])
@@ -3214,6 +3254,8 @@ class GpuTrialWorker:
                     raise ValueError('The previous GPU box termination remains unconfirmed')
                 self.finish_nextest(folder, box, size, attempt, manifest)
                 return
+            if isinstance(mode, HanaGpuRequest):
+                self.artifacts(folder, online)
             maximum = conf.decimal(str(price))
             offer: PricedSubnet | str = 'price unavailable'
             if isinstance(mode, HanaGpuRequest):

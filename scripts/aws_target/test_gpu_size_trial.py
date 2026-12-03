@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import chdir, redirect_stderr, redirect_stdout
+from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from io import BytesIO, StringIO
 from datetime import UTC, datetime, timedelta
@@ -255,10 +255,14 @@ elif name == 'cargo':
         _ = workflow.write_text('env:\n  HANA_NEXTEST_VERSION: "0.9.143"\n')
         nextest_config = self.root / 'nextest.toml'
         _ = nextest_config.write_text('[profile.ci.junit]\npath = "existing.xml"\nstore-failure-output = false\n')
+        caller_config = self.root / 'caller.toml'
+        _ = caller_config.write_text('[profile.ci]\njunit = { path = "caller.xml", store-failure-output = false, '
+                                     + 'store-success-output = true }\n')
         with tarfile.open(folder / 'source.tar', 'w') as archive:
             archive.add(workspace, arcname='Cargo.toml')
             archive.add(workflow, arcname='.github/workflows/ci.yml')
             archive.add(nextest_config, arcname='.config/nextest.toml')
+            archive.add(caller_config, arcname='caller.toml')
         arguments = ['--profile', 'ci', '--test', 'shader_variants', '-E', 'package(hana_mimesis_tools)']
         manifest = {'commit': 'a' * 40, 'tree': 'b' * 40, 'nextest': 'cargo-nextest 0.9.143',
                     'hana_nextest': {'arguments': arguments, 'instance_types': ['g6.2xlarge']},
@@ -277,7 +281,7 @@ elif name == 'cargo':
 from pathlib import Path
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]
-progress_mode = os.environ.get('FIXTURE_PROGRESS_MODE')
+progress_mode = os.environ.get('FIXTURE_PROGRESS_MODE', '')
 uploaded_result = Path(os.environ['FIXTURE_FINISHED'])
 child_ack = Path(os.environ['FIXTURE_CHILD_ACK'])
 
@@ -287,6 +291,8 @@ def report_test_start():
     junit = config['profile'][profile]['junit']
     if profile == 'ci':
         assert not junit['store-failure-output']
+    if progress_mode.startswith('caller config'):
+        assert junit['store-success-output']
     started = datetime.datetime.now(datetime.timezone.utc)
     if progress_mode == 'invalid JUnit time':
         started = datetime.datetime.fromtimestamp(1, datetime.timezone.utc)
@@ -340,7 +346,7 @@ elif name == 'cargo':
             policy = 'warn' if '--no-tests=warn' in args else args[args.index('--no-tests') + 1]
             print('warning: no tests to run', file=sys.stderr)
             sys.exit(0 if policy == 'warn' else 4)
-        if progress_mode in ('short test', 'invalid JUnit time', 'lingering stderr'):
+        if progress_mode in ('short test', 'invalid JUnit time', 'lingering stderr') or progress_mode.startswith('caller config'):
             report_test_start()
             print(os.environ['FIXTURE_NEXTEST_PLAN'], end='', file=sys.stderr, flush=True)
             if progress_mode == 'lingering stderr':
@@ -408,6 +414,8 @@ while time.monotonic() < deadline:
                 ('0.9.143', hardware, '', 'record'),
                 ('0.9.143', hardware, '', 'split start'),
                 ('0.9.143', hardware, '', 'short test'),
+                ('0.9.143', hardware, '', 'caller config separate'),
+                ('0.9.143', hardware, '', 'caller config equals'),
                 ('0.9.143', hardware, '', 'invalid JUnit time'),
                 ('0.9.143', hardware, '', 'lingering stderr'),
                 ('0.9.143', hardware, '', 'slow sizes'),
@@ -421,9 +429,14 @@ while time.monotonic() < deadline:
                 manifest['nextest'] = 'cargo-nextest ' + version
                 selection = (['--workspace', '-E', 'package(hana_mimesis_tools)', '--no-tests=warn']
                              if progress_mode == 'empty package' else arguments)
+                if progress_mode == 'caller config separate':
+                    selection = [*selection, '--config-file', 'caller.toml']
+                if progress_mode == 'caller config equals':
+                    selection = [*selection, '--config-file=caller.toml']
                 manifest['hana_nextest'] = {'arguments': selection, 'instance_types': ['g6.2xlarge']}
                 trial.write_json(folder / 'manifest.json', manifest)
-                short_run = progress_mode in ('short test', 'invalid JUnit time', 'lingering stderr')
+                caller_junit = progress_mode.startswith('caller config')
+                short_run = progress_mode in ('short test', 'invalid JUnit time', 'lingering stderr') or caller_junit
                 trial.write_json(folder / 'links.json', dict(links, progress_seconds='30' if short_run else '1'))
                 result = subprocess.run([sys.executable, str(guest)], capture_output=True, text=True,
                     timeout=TEST_HANG_GUARD_SECS,
@@ -445,7 +458,7 @@ while time.monotonic() < deadline:
                     size_report = trial.read_json(sizes)
                     self.assertEqual(size_report['cargo_target_bytes'], len(b'fixture build output'))
                     self.assertIsNone(size_report['nextest_archive_bytes'])
-                if progress_mode == 'short test':
+                if progress_mode == 'short test' or caller_junit:
                     end_of_tests = float((folder / 'source' / 'test-end').read_text())
                     steps = trial.mapping(document['steps'])
                     self.assertEqual(steps['test start'], float((folder / 'source' / 'test-start').read_text()))
@@ -464,7 +477,12 @@ while time.monotonic() < deadline:
                 shutil.rmtree(folder / 'target')
                 calls.unlink()
                 records_progress = progress_mode in ('record', 'split start')
-                if progress_mode == 'empty target':
+                if caller_junit:
+                    self.assertEqual(document['status'], 'complete')
+                    result_fields = trial.mapping(document['nextest'])
+                    self.assertEqual((result_fields['exit_code'], result_fields['stdout'], result_fields['stderr']),
+                                     (0, NEXTEST_PASSED, NEXTEST_PLAN))
+                elif progress_mode == 'empty target':
                     with self.assertRaisesRegex(ValueError, 'Cargo nextest selected no tests'):
                         _ = trial.nextest_result(document, 'fixture-attempt', manifest)
                 else:
@@ -3185,6 +3203,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             ('older trial with a running box and a result', False, True, 0, False),
             ('downloaded result with step times', True, True, 0, False),
             ('saved offers with a legacy allowance', True, False, 0, True),
+            ('saved offers with an old guest', True, False, 0, False),
         )
         for name, saved_offers, running_box, offer_reads, legacy_allowance in cases:
             with self.subTest(case=name):
@@ -3197,6 +3216,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 saved_steps = {'launch': 1, 'import': 61, 'build start': 121, 'test start': 301, 'end': 541}
                 result_download = self.worker.read_nextest_result
                 interrupted_download = name == 'downloaded result with step times'
+                old_guest = name == 'saved offers with an old guest'
 
                 def add_step_times(key: str) -> None:
                     result = key.removesuffix('progress.json') + 'finished.json'
@@ -3211,6 +3231,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
 
                 def restart(folder: Path, deployment: dict[str, object]) -> None:
                     manifest = trial.read_json(folder / 'manifest.json')
+                    prefix = trial.GPU_TRIAL_REQUEST_PREFIX + ledger.text(manifest, 'trial') + '/'
                     if interrupted_download:
                         with (mock.patch.object(self.fake, 'on_progress_download', new=add_step_times),
                               mock.patch.object(self.worker, 'read_nextest_result', new=stop_after_download),
@@ -3232,7 +3253,9 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                         self.assertEqual(trial.read_json(box / 'finished.json')['status'], 'complete')
                         self.assertFalse((folder / 'online-result.json').exists())
                     else:
-                        with (mock.patch.object(cloud_gate, 'save', new=interrupt_after_refusal),
+                        guest_program = (mock.patch.object(trial, 'guest_program', return_value='# Older Hana guest\n')
+                                         if old_guest else nullcontext())
+                        with (mock.patch.object(cloud_gate, 'save', new=interrupt_after_refusal), guest_program,
                               self.assertRaisesRegex(InterruptedError, 'after saving the refusal')):
                             self.worker.run_trial(folder, deployment, manifest)
                     first, = self.fake.launch_requests[request_start:]
@@ -3252,8 +3275,22 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                         if running_box:
                             self.fake.quota_timeouts.add(unavailable_region)
                     event_start = len(self.fake.events)
+                    put_start = len(self.fake.put_keys)
+                    old_payload = self.fake.objects[prefix + 'payload.tar']
                     trial.GpuTrialWorker(self.worker.gates, self.worker.launch_times).execute(folder, deployment)
                     retry_events = self.fake.events[event_start:]
+                    if old_guest:
+                        self.assertEqual(self.fake.put_keys[put_start:], [prefix + 'payload.tar', prefix + 'manifest.json'])
+                        first_launch = retry_events.index('run-instances:' + size)
+                        self.assertEqual(retry_events[:first_launch].count('put-object'), 2)
+                        payload = self.fake.objects[prefix + 'payload.tar']
+                        self.assertNotEqual(payload, old_payload)
+                        with tarfile.open(fileobj=BytesIO(payload)) as archive:
+                            guest = archive.extractfile('guest.py')
+                            assert guest is not None
+                            guest_hash = hashlib.sha256(guest.read()).hexdigest()
+                        remote_manifest = trial.mapping(cast(object, json.loads(self.fake.objects[prefix + 'manifest.json'])))
+                        self.assertEqual(trial.mapping(remote_manifest['sha256'])['guest.py'], guest_hash)
                     self.assertEqual(retry_events.count('describe-instance-type-offerings'), offer_reads)
                     self.assertEqual(retry_events.count('describe-spot-price-history'), offer_reads + int(not running_box))
                     self.assertNotIn('get-service-quota:' + refused_region, retry_events)
@@ -3279,7 +3316,10 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                     refused, launched = bookings
                     self.assertIsInstance(refused.state, ledger.GateAbsent)
                 self.assertIsInstance(launched.state, ledger.GateTerminated)
-                self.assertEqual(self.fake.events.count('put-object') - uploads, 5)
+                if old_guest:
+                    self.assertEqual(self.fake.events.count('put-object') - uploads, 7)
+                else:
+                    self.assertEqual(self.fake.events.count('put-object') - uploads, 5)
 
     def test_hana_reuses_shared_inputs_and_signs_their_hash_keys(self) -> None:
         size = 'g6.2xlarge'
@@ -3535,32 +3575,51 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
     def test_nextest_reads_a_result_once_more_after_the_stop_time(self) -> None:
         size = 'g6.2xlarge'
         self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
-        self.fake.lose_nextest_result = True
-        deadline = self.fake.now + 90 * 60
-        attempt = ''
+        for size_delivery in ('legacy', 'sidecar', 'missing sidecar'):
+            with self.subTest(size_delivery=size_delivery):
+                self.fake.lose_nextest_result = True
+                self.fake.nextest_start_failure = None
+                deadline = self.fake.now + 90 * 60
+                attempt = ''
+                event_start = len(self.fake.events)
 
-        def launched(value: str) -> None:
-            nonlocal attempt
-            attempt = value
-            self.fake.now = deadline - 61
+                def launched(value: str) -> None:
+                    nonlocal attempt
+                    attempt = value
+                    self.fake.now = deadline - 61
 
-        def publish(seconds: float) -> None:
-            self.fake.now += .5
-            self.assertLess(self.fake.now, deadline)
-            self.fake.lose_nextest_result = False
-            self.fake.results(attempt, size)
-            self.fake.nextest_start_failure = 'Download GPU payload failed'
-            self.fake.report_progress(attempt)
-            self.fake.pause(seconds)
+                def publish(seconds: float) -> None:
+                    self.fake.now += .5
+                    self.assertLess(self.fake.now, deadline)
+                    self.fake.lose_nextest_result = False
+                    self.fake.results(attempt, size)
+                    self.fake.nextest_start_failure = 'Download GPU payload failed'
+                    self.fake.report_progress(attempt)
+                    if size_delivery != 'legacy':
+                        prefix = trial.GPU_TRIAL_ARTIFACT_PREFIX + attempt + '/'
+                        key = prefix + 'finished.json'
+                        result = trial.mapping(cast(object, json.loads(self.fake.objects[key])))
+                        result['sizes_follow'] = True
+                        self.fake.objects[key] = json.dumps(result).encode()
+                        if size_delivery == 'sidecar':
+                            self.fake.objects[prefix + 'sizes.json'] = json.dumps(
+                                {'cargo_target_bytes': 2_500_000_000, 'nextest_archive_bytes': 750_000_000}).encode()
+                    self.fake.pause(seconds)
 
-        self.fake.on_launch = launched
-        with mock.patch.object(self.worker.gates, 'pause', side_effect=publish) as pause:
-            code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
-        self.assertEqual(code, 0, errors)
-        pause.assert_called_once()
-        self.assertGreaterEqual(self.fake.now, deadline)
-        self.assertEqual(self.fake.events.count('list-objects-v2:finished.json'), 2)
-        self.assertEqual(self.fake.events.count('get-object:finished.json'), 1)
+                self.fake.on_launch = launched
+                with mock.patch.object(self.worker.gates, 'pause', side_effect=publish) as pause:
+                    code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
+                self.assertEqual(code, 0, errors)
+                pause.assert_called_once()
+                self.assertGreaterEqual(self.fake.now, deadline)
+                events = self.fake.events[event_start:]
+                self.assertEqual(events.count('list-objects-v2:finished.json'), 2)
+                self.assertEqual(events.count('get-object:finished.json'), 1)
+                self.assertEqual(events.count('get-object:sizes.json'), int(size_delivery != 'legacy'))
+                if size_delivery == 'sidecar':
+                    self.assertIn('Cargo target 2.50 GB, nextest archive 0.75 GB', errors)
+                elif size_delivery == 'missing sidecar':
+                    self.assertIn('Cargo target —, nextest archive —', errors)
 
     def test_nextest_uses_the_gpu_result_poll_interval(self) -> None:
         size = 'g6.2xlarge'
