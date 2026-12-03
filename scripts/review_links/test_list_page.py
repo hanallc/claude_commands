@@ -778,6 +778,13 @@ window.fetch=async(path,options)=>{
   await read();
   check(snapshot()===unfiltered && !chart.querySelector('.org-failure'),
    'A successful queue read clears the error.');
+  chart.style.minHeight='200vh';
+  window.scrollTo({top:300,behavior:'instant'});
+  const header=document.querySelector(matchMedia('(max-width:640px)').matches ? '.page-title' : '.page-top');
+  const top=header.getBoundingClientRect().top;
+  check(window.scrollY===300 && Math.abs(top-parseFloat(getComputedStyle(header).top))<1,
+   'The Studio header stays at the top when the Org chart scrolls.');
+  window.scrollTo({top:0,behavior:'instant'});
   chart.querySelector('.org-num').click();
   check(parts.every(node=>!hidden(node)) && hidden(chart) && shown('list') &&
    localStorage.getItem('studio-view')==='list','An Org chart item link restores the List view.');

@@ -146,6 +146,8 @@ letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
 .studio-view button{height:26px;margin:0;padding:0 12px;border:0;border-radius:7px;background:none;font-size:14px;font-weight:500;
 color:var(--ink-2)}
 .studio-view button[aria-pressed=true]{background:var(--filter-selected-bg);color:var(--filter-selected-ink,var(--ink));font-weight:600}
+/* Use the full page as the sticky header's containing block in the Org chart. */
+body[data-studio-active-view=org-chart] [data-list]{display:contents}
 body[data-studio-active-view=org-chart] :is([data-list]>:not(.page-top),[data-page-top-controls]){display:none}
 [data-org-view]{margin-top:16px}
 @media(width > 640px){
