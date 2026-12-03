@@ -356,6 +356,7 @@ If a different machine ID answers, retirement proof requires the saved Mac UUID 
 Recovery checks the recorded Mac route and hardware UUID.
 Launchd must own the only current QEMU process, and the saved process must have ended.
 If either identity is missing or invalid, the slot stays held and the warning names the missing evidence.
+Recovery records each warning reason once per attempt across service starts.
 The guest on the current process's loopback port must report a different machine ID.
 The manager and process must stay the same during this check.
 The end proof journal records retirement as a proven end, including when recovery has only the launch record.

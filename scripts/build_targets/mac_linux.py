@@ -12,6 +12,7 @@ from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Se
 from concurrent.futures import Future
 from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stdout, suppress
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from enum import StrEnum
 import errno
 import fcntl
@@ -210,10 +211,20 @@ class ManagedGuestProcess:
 
     @classmethod
     def read(cls, value: object) -> ManagedGuestProcess | None:
-        if isinstance(value, str) and re.fullmatch(
-                r'[1-9][0-9]* [A-Z][a-z]{2} [A-Z][a-z]{2} [0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}', value):
-            return cls(value)
-        return None
+        if not isinstance(value, str) or not re.fullmatch(
+                r'[1-9][0-9]* [A-Z][a-z]{2} [A-Z][a-z]{2} [1-9][0-9]? [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}', value):
+            return None
+        # The Mac uses the C locale for ps. Use the same names in any local locale.
+        _, weekday, month, day, clock, year = value.split(' ')
+        months = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
+        try:
+            month_number = months.index(month) + 1
+            start = datetime.fromisoformat(f'{year}-{month_number:02d}-{int(day):02d}T{clock}')
+        except ValueError:
+            return None
+        if weekday != ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')[start.weekday()]:
+            return None
+        return cls(value)
 
 
 @dataclass(frozen=True)
@@ -2152,13 +2163,17 @@ def settlement(episode: str, attempt: int, *, legacy_holder_ended: bool = False)
     return result
 
 
-def _warn_guest_reconcile(unit: str, detail: str) -> None:
-    """Record one warning per attempt across service starts."""
+def _warn_guest_reconcile(unit: str, detail: str, *, reason: str | None = None) -> None:
+    """Record each reason once per attempt across service starts."""
     try:
+        message = ' '.join(detail.split())
+        warning_reason = message if reason is None else ' '.join(reason.split())
+        reason_key = hashlib.sha256(warning_reason.encode(errors='surrogatepass')).hexdigest()
         folder = target_config.mac_linux_end_proof_journal().parent / 'end-proof-warnings'
         folder.mkdir(parents=True, exist_ok=True)
-        os.close(os.open(folder / unit, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-        print('Mac Linux guest reconcile failed: ' + ' '.join(detail.split()), file=sys.stderr, flush=True)
+        marker = folder / f'{unit}-{reason_key}'
+        os.close(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        print('Mac Linux guest reconcile failed: ' + message, file=sys.stderr, flush=True)
     except (OSError, ValueError):
         pass
 
@@ -2227,7 +2242,8 @@ def reconcile_guest_end(episode: str, attempt: int) -> None:
         if isinstance(proof, GuestEndDifferentMachine):
             evidence = launch.retirement_evidence if launch is not None else MISSING_MAC_IDENTITY
             if isinstance(evidence, GuestRetirementEvidenceUnavailable):
-                _warn_guest_reconcile(unit, f'{proof.detail} The slot stays held because {evidence.reason}.')
+                _warn_guest_reconcile(unit, f'{proof.detail} The slot stays held because {evidence.reason}.',
+                                      reason=evidence.reason)
                 return
             if launch is not None and managed_guest_replaced(launch, evidence):
                 proof = GuestEndProven()

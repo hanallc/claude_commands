@@ -28,6 +28,7 @@ from types import CodeType
 from typing import ClassVar, Literal, cast, final, override
 import unittest
 from unittest.mock import Mock, call, patch
+from uuid import uuid4
 
 from scripts.aws_target import cloud_gate
 from scripts.build_hold.owning_session import OwningSession
@@ -4885,6 +4886,22 @@ with (patch.object(conf, 'read', read_config),
                     self.check_guest_retirement(fields, processes, 'e' * 32, mac_uuid, armed=armed,
                                                 retired=False, missing=missing)
 
+    def test_replacement_guest_warns_once_with_an_old_attempt_marker(self) -> None:
+        mac_uuid = '12345678-1234-1234-1234-123456789abc'
+        self.check_guest_retirement({'mac_hardware_uuid': mac_uuid}, '', 'e' * 32, mac_uuid,
+                                    armed=True, retired=False, missing='QEMU process identity', old_warning=True)
+
+    def test_impossible_qemu_start_keeps_the_guest_slot_held(self) -> None:
+        mac_uuid = '12345678-1234-1234-1234-123456789abc'
+        start = 'Tue Dec 3 12:00:01 2024'
+        processes = f'10 1 {start} manager\n' + self.managed_qemu(42, 10, start)
+        for invalid in ('Tue Dec 3 99:00:00 2024', 'Tue Dec 3 12:99:00 2024',
+                        'Tue Dec 3 12:00:99 2024', 'Tue Nov 31 12:00:00 2024'):
+            with self.subTest(start=invalid):
+                fields = {'mac_hardware_uuid': mac_uuid, 'managed_process': f'42 {invalid}'}
+                self.check_guest_retirement(fields, processes, 'e' * 32, mac_uuid, armed=True,
+                                            retired=False, missing='QEMU process identity')
+
     def test_replacement_guest_checks_the_current_manager_and_process(self) -> None:
         mac_uuid = '12345678-1234-1234-1234-123456789abc'
         old_start = 'Tue Dec 3 11:59:59 2024'
@@ -4901,11 +4918,11 @@ with (patch.object(conf, 'read', read_config),
         return f'{pid} {parent} {start} /bin/qemu-system-aarch64 -netdev user,hostfwd=tcp:127.0.0.1:31022-:22\n'
 
     def check_guest_retirement(self, fields: dict[str, str], processes: str, machine: str, mac_uuid: str, *,
-                               armed: bool, retired: bool, missing: str = '') -> None:
+                               armed: bool, retired: bool, missing: str = '', old_warning: bool = False) -> None:
         settings = replace(mac_linux.read_settings(conf.read(self.registry)), ssh_hops=('mac', 'linux-guest'))
         guest = mac_linux.ArmedGuestAttempt('kept-attempt', 'f' * 32, 'boot-id', 10, settings.guest_user, '/fixture')
         episode = self.placed.episode
-        attempt_id = '28b16e56825f4ba0ac2c33f593abdd3e'
+        attempt_id = uuid4().hex
         key = execution_identity.attempt_key(episode, attempt_id)
         journal = target_config.mac_linux_end_proof_journal()
         journal.parent.mkdir(parents=True, exist_ok=True)
@@ -4937,20 +4954,24 @@ with (patch.object(conf, 'read', read_config),
                                   text=True, timeout=5, check=False)
 
         attempt = int(attempt_id, 16)
-        if missing:
-            # Each subtest uses the same attempt and must be able to record its warning.
-            for warning in (journal.parent / 'end-proof-warnings').glob('*'):
-                warning.unlink()
+        if old_warning:
+            folder = journal.parent / 'end-proof-warnings'
+            folder.mkdir()
+            unit = mac_linux._guest_reconcile_unit(episode, attempt)  # pyright: ignore[reportPrivateUsage]
+            (folder / unit).touch()
         with (patch.object(mac_linux, 'read_settings', return_value=settings), redirect_stderr(io.StringIO()) as warnings,
               patch.object(process_start, 'process_start', return_value=process_start.Gone()),
               patch.object(mac_linux, 'run_guest_ssh', side_effect=run) as ssh):
             mac_linux.reconcile_guest_end(episode, attempt)
+            if old_warning:
+                mac_linux.reconcile_guest_end(episode, attempt)
         self.assertIsInstance(mac_linux.settlement(episode, attempt), placement.Settled if retired else placement.Pending)
         if retired:
             self.assertEqual(ssh.call_count, 2)
         if missing:
-            self.assertIn(f'The slot stays held because the launch record has no valid saved {missing}', warnings.getvalue())
-            ssh.assert_called_once()
+            warning = f'The slot stays held because the launch record has no valid saved {missing}'
+            self.assertEqual(warnings.getvalue().count(warning), 1, warnings.getvalue())
+            self.assertEqual(ssh.call_count, 2 if old_warning else 1)
             self.assertEqual(journal.read_text().splitlines(), list(map(json.dumps, rows)))
 
     def test_kept_guest_end_proof_uses_the_route_settings_and_exact_attempt(self) -> None:
