@@ -813,6 +813,9 @@ class AgentsCommand(Protocol):
 
 
 class MemberLifecycle(Protocol):
+    def observe_restart_stay(self, identity: str, pane: str, kind: Literal["claude", "codex"]) -> None: ...
+    def has_restart_failures(self) -> bool: ...
+    def restart_failure_recorded(self, identity: str, account: str) -> bool: ...
     def pending_director_opening(self, row: staff.StaffRow
                                  ) -> code_mode.PendingDirectorOpening | code_mode.DirectorOpeningDelivery: ...
     def takeover_source_pane(self, publication: pane_launch.LaunchPublication | None
@@ -1118,6 +1121,15 @@ def _restore_workers(row: staff.StaffRow, record: staff.StaffSnapshot, *,
             if member.id not in report.restored:
                 _ = report.failures.setdefault(member.id, (member.name, _error_reason(error)))
         result = worker.ExitCode.UNCERTAIN
+    if started_panes and stop_resume.has_restart_failures():
+        for member in members:
+            if pane := started_panes.get(member.id):
+                try:
+                    kind = pane_launch.native_kind(member)
+                    if kind in ("claude", "codex"):
+                        stop_resume.observe_restart_stay(member.current_session, pane, kind)
+                except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+                    _anomaly(member, f"could not confirm the restart stay: {error}")
     if reports is None:
         account = target_account if isinstance(target_account, str) else target_account.label
         WorkerRestoreReports({row.id: (parent, report)}, BulkCommand(account=account)).report()
@@ -1201,7 +1213,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
     restore_workers = (partial(_restore_workers, reports=resume_checks.worker_restores)
                        if isinstance(resume_checks, DirectorResumeChecks) else _restore_workers)
 
-    def finish_start(pane: str, check: DirectorResumeCheck | NoDirectorResumeChecks = NoDirectorResumeChecks.CURRENT) -> str:
+    def finish_start(pane: str, check: DirectorResumeCheck | NoDirectorResumeChecks = NoDirectorResumeChecks.CURRENT,
+                     *, identity: str, kind: Literal["claude", "codex"], account: str) -> str:
         try:
             client.remember_row_tab(str(row.id), pane)
             if present:
@@ -1211,6 +1224,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             _anomaly(row, error)
         if isinstance(resume_checks, DirectorResumeChecks) and isinstance(check, DirectorResumeCheck):
             resume_checks.checks.append(check)
+        if stop_resume.restart_failure_recorded(identity, account):
+            stop_resume.observe_restart_stay(identity, pane, kind)
         if worker_scope is WorkerRestartScope.FOLLOW_OWNER:
             _ = (restore_workers(row, record) if observed is None else
                  restore_workers(row, record, observed=observed))
@@ -1221,7 +1236,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
     def finish_takeover(pane: str, pending: code_mode.PendingDirectorOpening,
                         check: DirectorResumeCheck | NoDirectorResumeChecks = NoDirectorResumeChecks.CURRENT) -> str:
         _finish_takeover_source(row, record, client, pending, pane, resume_checks)
-        result = finish_start(pane, check)
+        result = finish_start(pane, check, identity=pending.session, kind="claude",
+                              account=accounts.claude_config_label(pending.home))
         pending.confirm()
         return result
 
@@ -1547,7 +1563,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                                                source_pane=source_pane)
             except (OSError, ValueError, herdr_types.HerdrFailure) as error:
                 _anomaly(row, error)
-        return finish_start(result.pane, check)
+        return finish_start(result.pane, check, identity=str(row.current_session), kind=kind, account=selected.label)
 
 
 @dataclass(frozen=True)

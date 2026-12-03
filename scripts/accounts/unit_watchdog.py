@@ -27,7 +27,8 @@ from scripts.accounts import outage_alerts, role_map
 from scripts.herdr import herdr_types
 from scripts.production import showrunners, staff
 from scripts.whoami import account
-from scripts.agents import stop_results
+from scripts.agents import shutdown_failures, stop_results
+from scripts.agents.shutdown_failures import RestartFailureNotice as RestartFailureNotice
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 RECOVERY_REASON = "unit watchdog recovery"
@@ -52,14 +53,6 @@ class RecoveryOwner(TypedDict):
     unit: str
 
 
-class RestartFailureNotice(TypedDict):
-    account: str
-    generation: str
-    session: str
-    reference: str
-    delivered: NotRequired[bool]
-
-
 class InstantExitHold(TypedDict):
     account: str
     revision: NotRequired[str]
@@ -69,7 +62,8 @@ class DownOutage(TypedDict):
     first_seen: str
     job: NotRequired[RecoveryJob]
     alert_context: NotRequired[RecoveryOwner]
-    restart_notice: NotRequired[RestartFailureNotice]
+    restart_notices: NotRequired[dict[str, RestartFailureNotice]]
+    legacy_restart_notice: NotRequired[RestartFailureNotice]
     instant_exit_hold: NotRequired[InstantExitHold]
 
 
@@ -131,6 +125,42 @@ def _state_file() -> Path:
     return Path.home() / ".local/state/accounts/unit_watchdog.json"
 
 
+def _read_restart_notice(raw: object) -> RestartFailureNotice:
+    if not isinstance(raw, dict):
+        raise ValueError("invalid watchdog restart notice")
+    details = cast(dict[str, object], raw)
+    label, generation = details.get("account"), details.get("generation")
+    session, reference = details.get("session"), details.get("reference")
+    if not (isinstance(label, str) and isinstance(generation, str)
+            and isinstance(session, str) and isinstance(reference, str)):
+        raise ValueError("invalid watchdog restart notice")
+    notice = RestartFailureNotice(account=label, generation=generation,
+        session=session, reference=reference, delivered=details.get("delivered") is True)
+    if isinstance(failure_id := details.get("failure_id"), str) and failure_id:
+        notice["failure_id"] = failure_id
+    return notice
+
+
+def _read_restart_notices(outage: DownOutage, fields: dict[str, object]) -> None:
+    if "restart_notices" in fields:
+        raw = fields["restart_notices"]
+        if not isinstance(raw, dict):
+            raise ValueError("invalid watchdog restart notices")
+        notices = outage.setdefault("restart_notices", {})
+        for failure_id, entry in cast(dict[str, object], raw).items():
+            notice = _read_restart_notice(entry)
+            if not failure_id or notice.get("failure_id") != failure_id:
+                raise ValueError("invalid watchdog restart notice ID")
+            notices[failure_id] = notice
+    legacy = fields.get("legacy_restart_notice", fields.get("restart_notice"))
+    if isinstance(legacy, dict):
+        notice = _read_restart_notice(cast(dict[str, object], legacy))
+        if "failure_id" in notice:
+            _ = outage.setdefault("restart_notices", {}).setdefault(notice["failure_id"], notice)
+        else:
+            outage["legacy_restart_notice"] = notice
+
+
 def _read_state() -> dict[str, DownOutage]:
     try:
         value = cast(object, json.loads(_state_file().read_text(encoding="utf-8")))
@@ -152,16 +182,7 @@ def _read_state() -> dict[str, DownOutage]:
                 if not isinstance(production, str) or not isinstance(unit, str):
                     raise ValueError("invalid watchdog recovery owner")
                 outage["alert_context"] = RecoveryOwner(production=production, unit=unit)
-            notice = fields.get("restart_notice")
-            if isinstance(notice, dict):
-                details = cast(dict[str, object], notice)
-                label, generation = details.get("account"), details.get("generation")
-                session, reference = details.get("session"), details.get("reference")
-                if not (isinstance(label, str) and isinstance(generation, str)
-                        and isinstance(session, str) and isinstance(reference, str)):
-                    raise ValueError("invalid watchdog restart notice")
-                outage["restart_notice"] = RestartFailureNotice(account=label, generation=generation,
-                    session=session, reference=reference, delivered=details.get("delivered") is True)
+            _read_restart_notices(outage, fields)
             hold = fields.get("instant_exit_hold")
             if isinstance(hold, dict):
                 details = cast(dict[str, object], hold)
@@ -315,16 +336,21 @@ _recovery_observations: ContextVar[Callable[[], unit_lookup.LabeledProductions]]
     "watchdog_recovery_observations", default=_fresh_units)
 
 
-def _live_account(production_name: str, unit: str) -> str:
+def _live_restart_account(claude: unit_lookup.LiveClaude) -> str:
+    """Return the account of the live unit."""
     from scripts.accounts import accounts
 
+    identity = account.process_config_dir(claude.pid)
+    if not isinstance(identity, account.ConfiguredClaudeFolder):
+        raise OSError("the restarted session's account is unreadable")
+    return accounts.claude_config_label(identity.path)
+
+
+def _confirm_restart(production_name: str, unit: str) -> str:
     observed = live_units.listing_in(production_name, _recovery_observations.get()())
     match observed.checked_unit(unit):
-        case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(claude=unit_lookup.LiveClaude(pid=pid))) | unit_lookup.ProvedLiveUnit(owner=unit_lookup.LiveClaude(pid=pid)):
-            identity = account.process_config_dir(pid)
-            if not isinstance(identity, account.ConfiguredClaudeFolder):
-                raise OSError("the restarted session's account is unreadable")
-            return accounts.claude_config_label(identity.path)
+        case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(claude=unit_lookup.LiveClaude() as claude)) | unit_lookup.ProvedLiveUnit(owner=unit_lookup.LiveClaude() as claude):
+            return _live_restart_account(claude)
         case unit_lookup.ProvedLiveUnit():
             raise OSError("the live owner is not Claude")
         case unit_lookup.ProvedAbsentUnit() | unit_lookup.NonAgentPaneHolders():
@@ -366,10 +392,32 @@ def run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) -> 
 
 
 def _retain_exit(exited: ExitRecovery, outage: DownOutage, state: dict[str, DownOutage]) -> None:
-    if exited.notice is not None and "restart_notice" not in outage:
-        outage["restart_notice"] = exited.notice
-        _write_state(state)
+    if exited.notice is not None:
+        notice = shutdown_failures.prepare(exited.identity, exited.notice)
+        active = shutdown_failures.active(exited.identity, notice["account"])
+        if isinstance(active, shutdown_failures.ActiveRestartFailure) and active.id == notice.get("failure_id"):
+            notices = outage.setdefault("restart_notices", {})
+            if active.id not in notices:
+                notices[active.id] = notice
+                _write_state(state)
     exited.managed = True
+
+
+def _deliver_restart_notices(identity: str, outage: DownOutage, state: dict[str, DownOutage]) -> None:
+    legacy = outage.get("legacy_restart_notice")
+    if legacy is not None and not legacy.get("delivered"):
+        notice = shutdown_failures.prepare(identity, legacy)
+        if "failure_id" in notice:
+            _ = outage.setdefault("restart_notices", {}).setdefault(notice["failure_id"], notice)
+            del outage["legacy_restart_notice"]
+            _write_state(state)
+    pending = [notice for notice in outage.get("restart_notices", {}).values() if not notice.get("delivered")]
+    if pending:
+        send = cast(Callable[[str, RestartFailureNotice], bool],
+                    import_module("scripts.agents.stop_resume").send_restart_failure)
+        for notice in pending:
+            if send(identity, notice):
+                notice["delivered"] = True
 
 
 def _code_revision() -> str:
@@ -457,7 +505,7 @@ def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) ->
                             outage = state.get(claude.session_id)
                             restored = ""
                             if outage is not None and "job" in outage and not dry_run:
-                                restored = _live_account(runner["name"], unit)
+                                restored = _confirm_restart(runner["name"], unit)
                                 if not restored:
                                     claude = unit_lookup.ClaudeNotRunning()
                             if isinstance(claude, unit_lookup.LiveClaude):
@@ -506,13 +554,9 @@ def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) ->
                             if isinstance(outcome, RecoveryStillRunning):
                                 continue
                             failure = outcome.failure
-                            restored = _live_account(runner["name"], unit)
-                            notice = outage.get("restart_notice")
-                            if not restored and notice is not None and not notice.get("delivered"):
-                                send = cast(Callable[[str, RestartFailureNotice], bool],
-                                            import_module("scripts.agents.stop_resume").send_restart_failure)
-                                if send(key, notice):
-                                    notice["delivered"] = True
+                            restored = _confirm_restart(runner["name"], unit)
+                            if not restored:
+                                _deliver_restart_notices(key, outage, {**state, **retained})
                             # Keep the result and job if the fresh read is unreadable.
                             outcome.result_path.unlink(missing_ok=True)
                             _ = outage.pop("job")

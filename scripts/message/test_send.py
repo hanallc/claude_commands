@@ -6220,6 +6220,18 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertEqual(command[command.index("--priority") + 1], "0")
             self.assertNotIn("--repeat-minutes", command)
 
+    def test_reopen_lets_a_user_push_send_again_inside_its_repeat_window(self) -> None:
+        options = local_options(["--to", "user", "--from", "hana", "--summary", "Build done", "--no-action",
+                                 "--text", "The build passed.", "--key", "build", "--repeat-minutes", "30"])
+        at = send.now()
+        with (mock.patch.object(send, "now", return_value=at),
+              mock.patch.object(send, "run", return_value=(0, "pushover: sent\n", "")) as channel):
+            self.assertEqual(send.send(options).outcome, "sent")
+            self.assertEqual(send.send(options).outcome, "skipped")
+            _ = send.reopen("build")
+            self.assertEqual(send.send(options).outcome, "sent")
+        self.assertEqual(channel.call_count, 2)
+
     def test_a_remote_emergency_push_holds_its_window_on_this_host_only(self) -> None:
         with mock.patch.object(send, "run", return_value=(0, "SENT: to the user\n", "")) as run:
             self.assertEqual(send.send(send.parse(registered_arguments(self.emergency()[1:] + ["--machine", "mac"]))).outcome, "sent")
