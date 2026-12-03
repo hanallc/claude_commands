@@ -14073,7 +14073,7 @@ class RunPlaceTests(unittest.TestCase):
             self.assertEqual(restored.repository, "")
 
     def test_main_892cb2d74f_loads_run_place_with_new_fields(self) -> None:
-        repository = Path(__file__).resolve().parents[2]
+        old_sources = Path(__file__).with_name("fixtures") / "old_commits" / "892cb2d74f"
         with AdmissionFixture() as fixture:
             run = fixture.run_owner()
             _ = fixture.finish_step(fixture.request(run=run, step="gate"), end_owner=True)
@@ -14083,9 +14083,7 @@ class RunPlaceTests(unittest.TestCase):
             baseline = fixture.root / "baseline"
             baseline.mkdir()
             for name in ("admission_protocol.py", "admission_wire.py", "admission_service.py", "snapshot_codec.py"):
-                source = subprocess.check_output(
-                    ("git", "-C", str(repository), "show", f"892cb2d74f:scripts/build_queue/{name}"),
-                    timeout=5)
+                source = (old_sources / f"{name}.fixture").read_bytes()
                 _ = (baseline / name).write_bytes(source)
             check = """
 import sys
