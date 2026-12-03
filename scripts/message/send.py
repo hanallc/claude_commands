@@ -6943,6 +6943,11 @@ def release_reserved_batch(key: review_hold.BatchRecipientKey, selection: Recipi
         review_hold.settle_producer_batch(key, batch, now().timestamp(), settlement)
 
 
+def repeat_guard_protected(message: Message) -> bool:
+    return (message.human or message.sender.casefold() == USER
+            or message.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT)
+
+
 def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableRecipient,
                        attempt: StableRecipient, started: datetime, window: timedelta | None, *,
                        urgent: bool, wait: review_hold.BatchWait = review_hold.BatchWait.GROUP) -> Result:
@@ -6958,7 +6963,7 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
             return Result("pending", prior.reason)
         held = repeat_guard.check(STATE / "repeats", repeat_guard.Attempt(
             message.sender, attempt.value, message.text, machine(), started.timestamp(),
-            message.human or message.sender.casefold() == USER))
+            repeat_guard_protected(message)))
         if held.held:
             return RepeatGuardHeld("held", f"repeat guard: copy {held.copies} held; owner notice queued")
         saved = review_hold.ReviewMessage(message.shown_sender, started.timestamp(),
@@ -7333,7 +7338,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
             and not isinstance(route, (RecipientLookupFailed, RemoteDelivery))):
         guarded = repeat_guard.check(STATE / "repeats", repeat_guard.Attempt(
             sender, attempt_recipient.value,
-            text, machine(), started.timestamp(), options.human or sender.casefold() == USER or options.to == USER))
+            text, machine(), started.timestamp(), repeat_guard_protected(message) or options.to == USER))
 
     new_message_result: Result | None = None
     if refused:

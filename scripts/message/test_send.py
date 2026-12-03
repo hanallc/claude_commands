@@ -3403,6 +3403,28 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(outcomes, ["sent", "sent", "held", "skipped"])
         self.assertEqual(len(self.relayed), 2)
 
+    def test_announcement_passes_the_repeat_guard(self) -> None:
+        _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
+        body = "The build is ready."
+        for expected in ("sent", "sent", "held"):
+            self.assertEqual(self.send("--text", body).outcome, expected)
+        for _ in range(2):
+            result = self.send("--text", body, "--announcement")
+            self.assertEqual(result.outcome, "sent", result.detail)
+        self.assertEqual(self.send("--text", body).outcome, "held")
+        self.assertEqual([message.text for message in self.relayed], [body] * 4)
+
+    def test_announcement_passes_the_repeat_guard_in_a_producer_batch(self) -> None:
+        _ = self.producer_batch()
+        _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
+        offline = send.SessionIdWithoutLiveRecipient(send.ConversationRecipient(send.machine(), "recipient"))
+        body = "The build is ready."
+        with mock.patch.object(send, "relay_plan", return_value=offline):
+            for expected in ("kept", "kept", "held"):
+                self.assertEqual(self.send_producer(body).outcome, expected)
+            result = self.send_producer(body, "--announcement")
+            self.assertEqual(result.outcome, "kept", result.detail)
+
     def test_named_processes_are_distinct_and_a_busy_guard_admits_delivery(self) -> None:
         for name in ("Ada", "Abe", "Bea"):
             self.assertEqual(self.send("--text", f"process {name} stopped").outcome, "sent")
