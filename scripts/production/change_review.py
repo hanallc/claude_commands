@@ -17,6 +17,8 @@ Run backfill-items --dry-run [--list PATH] [--repo PATH] [--owner LIST=NAME] [--
 Run backfill-items --plan TSV --backup DIR with the same planning options to save the approved rows.
 Add --write to apply the approved rows. Use --restore DIR to undo their links.
 Run backfill-items --trial DIR --slices N for a historical match report.
+Run clear-item --list PATH --row C3 --item L42 to clear a wrong Item cell.
+The command checks the expected List number and changes only the Review table.
 Run producer-move --from ID --to SHOWRUNNER to preview Producer changes. Add --write to save them.
 List writes hold the directory lock. Normal writes update metadata and commit only the list.
 """
@@ -4006,6 +4008,36 @@ def save_item_link(path: Path, row: str, identity: str, production: Path) -> Non
     _edit(path, production, today(), write, lambda _: f"link {row} to {identity}")
 
 
+def _clear_item_link(path: Path, row: str, expected: str) -> str:
+    """Clear the Item cell if it still contains the expected List number."""
+    key = f"{_owner(path)}/{row}"
+    with _list_lock(path):
+        if path.is_symlink() or not path.is_file():
+            raise ChangeReviewError(f"{path}: expected a regular review table")
+        original = path.read_bytes().decode()
+        lines = original.splitlines(keepends=True)
+        matches: list[dict[str, str]] = []
+        for section in (SECTION, REVIEWED):
+            if not any(line.strip() == section for line in lines):
+                continue
+            columns, _, _ = _table(path, lines, section)
+            if columns.count(ITEM) > 1:
+                raise ChangeReviewError(f"{path}: `{section}` has more than one Item column")
+            matches.extend(fields for fields in _review_table(path, lines, section) if fields["#"] == row)
+        if not matches:
+            raise RowNotListed(f"{key}: the review row is missing")
+        if len(matches) != 1:
+            raise ChangeReviewError(f"{key}: repeated review row ID")
+        fields, = matches
+        current = fields.get(ITEM, "")
+        if not current:
+            return f"{key}: the Item cell is already empty"
+        if current != expected:
+            raise ChangeReviewError(f"{key}: the Review Item cell contains {current}, expected {expected}")
+        _write_review_table(path, _backfill_review_text(path, original, {row: ""}))
+    return f"{key}: cleared {expected}"
+
+
 def set_row_kind(path: Path, row: str, kind: str, production: Path) -> str:
     """Classify by whether the change alters something the user runs or sees."""
     if kind not in REVIEW_KINDS:
@@ -4296,7 +4328,7 @@ def _saved_validation_retry(delivery: Path, slots: delivery_state.DeliverySlots,
         lines = read(path).splitlines(keepends=True)
     for _, _, cells in _row_locations(path, lines, row, (REVIEWED,)):
         saved, day = _plain(cells.get('Verdict', '')), _plain(cells.get('Date', ''))
-        if cells.get(ITEM) and lands(saved):
+        if lands(saved):
             if saved == verdict:
                 return VerdictAlreadyRecorded(saved, day, row_merge(cells))
             return VerdictConflict(saved, day)
@@ -4769,6 +4801,7 @@ class CommandLine(argparse.Namespace):
     check: str = ""
     see: str = ""
     row: str = ""
+    item: str = ""
     verdict: str = ""
     reason: str = ""
     at: str = ""
@@ -5163,7 +5196,7 @@ def batch(file: Path) -> list[str]:
 
 ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
     "image": ("image", "output"),
-    "add": ("repo", "merged", "list", "production", "change", "check", "see", "urgency", "due", "after", "image", "output", "hold", "item",
+    "add": ("repo", "merged", "list", "production", "change", "check", "see", "urgency", "due", "after", "image", "output", "hold",
             "request_id"),
     "batch": ("file",),
     "join-lists": ("from_name", "to_name", "dry_run"),
@@ -5172,6 +5205,7 @@ ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
     "show": ("list", "production", "row"),
     "mark-important": ("list", "production", "row"),
     "set-kind": ("list", "production", "row", "kind"),
+    "clear-item": ("list", "row", "item"),
     "verdict": ("list", "production", "row", "verdict", "validation"),
     "withdraw": ("list", "production", "row", "reason"),
     "reopen": ("list", "production", "row", "reason"),
@@ -5271,6 +5305,12 @@ def _run(options: CommandLine) -> int:
         case "set-kind":
             target = _row_option(options)
             print(set_row_kind(target.path, target.row, options.kind, production_doc(options.production)))
+        case "clear-item":
+            if not options.list:
+                raise ChangeReviewError("clear-item needs --list PATH")
+            if not re.fullmatch(r"L[1-9][0-9]*", options.item):
+                raise ChangeReviewError("clear-item needs --item with a List number such as L42")
+            print(_clear_item_link(Path(options.list).expanduser(), _row_id("row", options.row), options.item))
         case "verdict":
             target = _row_option(options)
             result = save_verdict(target.path, target.row, options.verdict, production_doc(options.production),
@@ -5342,13 +5382,14 @@ def main(argv: list[str]) -> int:
     _ = parser.add_argument("action", choices=("check", "list-ready", "live", "add", "edit", "show", "verdict", "withdraw", "reopen", "correct-withdraw-who",
                                                    "mark-important", "set-kind", "list-path", "showrunner",
                                                    "backfill-production", "backfill-items", "image", "batch", "join-lists",
-                                                   "producer-move"))
+                                                   "producer-move", "clear-item"))
     _ = parser.add_argument("--repo", default=".")
     for name in ("checkpoint", "previous", "merge-branch", "list", "merged", "step", "change", "check", "see",
                  "row", "verdict", "reason", "at", "who", "validation", "production", "urgency", "due", "after", "kind", "image", "output", "file"):
         _ = parser.add_argument(f"--{name}", default="")
     _ = parser.add_argument("--write", action="store_true")
     _ = parser.add_argument("--request-id", default="")
+    _ = parser.add_argument("--item", default="")
     _ = parser.add_argument("--from", dest="from_name", default="")
     _ = parser.add_argument("--to", dest="to_name", default="")
     _ = parser.add_argument("--dry-run", action="store_true")

@@ -2244,10 +2244,20 @@ The `--review-key` option selects only an exact key.
 The commands resolve shown IDs through `review_items.read` before changing the record.
 An ambiguous shown ID refuses the command and lists the matching keys and their types.
 The link command refuses unknown IDs and keys.
-Closed items refuse both commands.
-Repeated links and absent links cause no write or log entry.
+The unlink command refuses unknown shown IDs and shown IDs that the item does not hold.
+Use `--review-key` to remove a saved key when Review cannot resolve its shown ID.
+Closed items refuse `link`.
+On a Closed item, `unlink --review-key` removes the review link and keeps the item Closed.
+On a Closed item, `unlink --review` refuses the request and names `--review-key`.
+Repeated links and unlink requests for absent exact keys cause no write or log entry.
 Each changed record gets one log entry with the resolved keys.
 Old records without the reviews field load with no links.
+
+Use `change_review.py clear-item --list PATH --row C3 --item L42` to clear a wrong Item cell.
+The command clears the cell only when it contains the given List number.
+An empty cell causes no write.
+The command refuses tables with more than one `Item` column.
+The command changes only the Review table.
 
 Each List record stores a `producer`: the fixed staff ID of a staff row with the producer role.
 `the_list.py add` and `update` take `--producer <name or staff id>`.
