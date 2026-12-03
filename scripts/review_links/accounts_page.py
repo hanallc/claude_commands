@@ -587,6 +587,7 @@ class RoleModelChangeBusy(StrEnum):
 
 
 def read_role_model_choices(path: Path) -> dict[ModelRole, RoleModelChoice]:
+    """Read all role defaults and their catalogs before the choices can replace a cached set."""
     registry = models_registry.parse_registry(models_registry.registry_text(path))
     assignments = registry.get("assignments", {})
     catalog: dict[str, dict[str, tuple[str, ...]]] = {}
@@ -596,27 +597,32 @@ def read_role_model_choices(path: Path) -> dict[ModelRole, RoleModelChoice]:
         catalog[family] = {**model_options, **{name: model_options[target]
             for name, target in registry.get(f"{family}.families", {}).items() if target in model_options}}
 
-    def assigned_pair(section: str, key: str) -> tuple[str, str]:
-        family = assignments.get(f"{section}.{key}", assignments.get(section, ""))
-        return family, registry.get(f"{section}.{family}", {}).get(key, "")
+    def configured_choice(family: str, pair: str) -> RoleModelChoice:
+        model, separator, effort = pair.partition(":")
+        options = catalog.get(family, {})
+        allowed_efforts = options.get(model, ())
+        if not allowed_efforts or (separator and effort not in allowed_efforts):
+            raise ValueError(f"{path}: a role default or its model catalog is incomplete")
+        return RoleModelChoice(model, effort, options)
 
-    choices: dict[ModelRole, RoleModelChoice] = {}
-    producer = registry.get("producer_defaults", {}).get("model", "")
-    producer_family, _, producer_pair = producer.partition(":")
-    for role, family, pair in ((ModelRole.PRODUCERS, producer_family, producer_pair),
-                               (ModelRole.SHOWRUNNERS, *assigned_pair("production", "showrunner")),
-                               (ModelRole.UNITS, *assigned_pair("production", "director"))):
-        model, _, effort = pair.partition(":")
-        choices[role] = RoleModelChoice(model, effort, catalog.get(family, {}))
-    worker_pairs = [assigned_pair("design_roles", role.removeprefix("astra-"))[1]
-                    if role in set_model.DESIGN_TASKS else assigned_pair("direct", role)[1]
-                    for role in staff.WORKER_ROLES]
-    models = {pair.partition(":")[0] for pair in worker_pairs}
-    efforts = {pair.partition(":")[2] for pair in worker_pairs}
+    def assigned_choice(section: str, key: str) -> RoleModelChoice:
+        family = assignments.get(f"{section}.{key}", assignments.get(section, ""))
+        return configured_choice(family, registry.get(f"{section}.{family}", {}).get(key, ""))
+
+    producer = models_registry.parse_producer_profile(registry.get("producer_defaults", {}).get("model", ""))
+    workers = [assigned_choice("design_roles", role.removeprefix("astra-"))
+               if role in set_model.DESIGN_TASKS else assigned_choice("direct", role)
+               for role in staff.WORKER_ROLES]
+    models = {worker.model for worker in workers}
+    efforts = {worker.effort for worker in workers}
     # A single model for all workers must support the held design roles.
-    choices[ModelRole.WORKERS] = RoleModelChoice(next(iter(models)) if len(models) == 1 else "Mixed",
-                                               next(iter(efforts)) if len(efforts) == 1 else "Mixed", catalog["codex"])
-    return choices
+    return {
+        ModelRole.PRODUCERS: configured_choice(producer.family, f"{producer.model}:{producer.effort}"),
+        ModelRole.SHOWRUNNERS: assigned_choice("production", "showrunner"),
+        ModelRole.UNITS: assigned_choice("production", "director"),
+        ModelRole.WORKERS: RoleModelChoice(next(iter(models)) if len(models) == 1 else "Mixed",
+                                          next(iter(efforts)) if len(efforts) == 1 else "Mixed", catalog["codex"]),
+    }
 
 
 class RoleModelChanges:
@@ -2947,6 +2953,9 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   keepOpenSteps(fresh);
   keepMoveDetails(fresh);
   const restoreModelScroll=keepRoleModelCard(fresh);
+  const failure=fresh.querySelector('#role-model-result');
+  const newFailure=failure && (!view.querySelector('#role-model-result') ||
+   fresh.querySelector(roleModelCard)?.dataset.roleModelProgress!==view.querySelector(roleModelCard)?.dataset.roleModelProgress);
   const moving = movePeriod();
   view.replaceWith(fresh);view = fresh;
   if (movePeriod() !== moving) updates.restart();
@@ -2959,6 +2968,9 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   restoreFocus?.();
   if(creditAccount) creditSwitches(creditAccount)[0]?.focus({preventScroll:true});
   if(loginFocused) view.querySelector('[data-read-logins]')?.focus({preventScroll:true});
+  if(newFailure && failure.getClientRects().length){
+   failure.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
+  }
   showLoginReadError();
   showCountTooltip(countCell(document.activeElement));
   return pageRefreshFacts(page);

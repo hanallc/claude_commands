@@ -921,10 +921,13 @@ window.fetch=(path,options)=>{
   frameElement.style.width='1100px';frameElement.style.height='240px';
   const form=document.getElementById('role-model-units'), model=form.elements.namedItem('model');
   document.querySelector('[data-edit-role-model="model"]').click();
-  form.closest('tr').scrollIntoView({block:'center'});
+  const save=form.querySelector('button');
+  scrollBy({top:save.getBoundingClientRect().bottom-innerHeight+3,behavior:'instant'});
   check(scrollY>0 && innerHeight<300,'Save from a scrolled, short viewport.');
+  const saveBottom=save.getBoundingClientRect().bottom;
+  check(saveBottom<=innerHeight && saveBottom>=innerHeight-5,'Save near the bottom of the viewport.');
   model.value='fable';model.dispatchEvent(new Event('change',{bubbles:true}));
-  const refreshed=new Promise((resolve,reject)=>{
+  const refreshed=()=>new Promise((resolve,reject)=>{
    const view=document.querySelector('[data-accounts]');
    const observer=new MutationObserver(()=>{
     if(view.isConnected) return;
@@ -933,8 +936,9 @@ window.fetch=(path,options)=>{
    const deadline=setTimeout(()=>{observer.disconnect();reject(new Error('The page did not refresh.'));},4000);
    observer.observe(view.parentElement,{childList:true});
   });
-  form.querySelector('button').click();
-  await refreshed;
+  const first=refreshed();
+  save.click();
+  await first;
   check(saves.length===1,'Submit one Save.');
   const card=document.querySelector('[data-role-model-progress]');
   const notice=document.getElementById('role-model-result');
@@ -945,6 +949,11 @@ window.fetch=(path,options)=>{
    'Show the failure in the row that failed.');
   const box=notice?.getBoundingClientRect();
   check(box && box.top>=0 && box.bottom<=innerHeight,'Keep the failure visible in the scrolled viewport.');
+  scrollTo({top:0,behavior:'instant'});
+  const repeated=refreshed();
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  await repeated;
+  check(scrollY===0,'Keep the scroll position when the same failure refreshes.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""

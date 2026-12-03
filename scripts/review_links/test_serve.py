@@ -17836,11 +17836,19 @@ addEventListener('DOMContentLoaded', async () => {
         operator.assert_called_once()
         start.assert_not_called()
 
-    def test_accounts_post_starts_the_standard_model_change_once(self) -> None:
+    def role_model_registry_fixture(self) -> tuple[Path, str]:
         registry = self.root / "fixture-models.conf"
-        _ = registry.write_text("[assignments]\nproduction=claude\n"
-                                + "[production.claude]\ndirector=opus:high\n"
-                                + "[claude.agents]\nopus=high\nfable=high,max\n")
+        settings = ("[assignments]\nproduction=claude\ndirect=codex\ndesign_roles=codex\n"
+                    + "[producer_defaults]\nmodel=claude:fable:high\n"
+                    + "[production.claude]\ndirector=opus:high\nshowrunner=opus:high\n"
+                    + "[direct.codex]\nimpl=sol:high\ntest=sol:high\nfix=sol:high\nreview=sol:high\n"
+                    + "[design_roles.codex]\ndesigner=astra:high\nreviewer=astra:high\n"
+                    + "[codex.agents]\nsol=high\nastra=high\n[claude.agents]\nopus=high\nfable=high,max\n")
+        _ = registry.write_text(settings)
+        return registry, settings
+
+    def test_accounts_post_starts_the_standard_model_change_once(self) -> None:
+        registry, _ = self.role_model_registry_fixture()
         origin = f"http://127.0.0.1:{self.port}"
         path = accounts_page.PAGE_PATH
         form = "role=units&model=fable&effort=max"
@@ -18422,10 +18430,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.request(accounts_page.PAGE_PATH).body, b"new color")
 
     def test_accounts_refresh_reuses_the_model_choices_until_the_registry_changes(self) -> None:
-        registry = self.root / "fixture-models.conf"
-        settings = ("[assignments]\nproduction=claude\n[production.claude]\ndirector=opus:high\n"
-                    + "[claude.agents]\nopus=high\nfable=high,max\n")
-        _ = registry.write_text(settings)
+        registry, settings = self.role_model_registry_fixture()
         base = (accounts_page.ROLE_MODEL_HEADINGS + '<!--role-model-cells:units-->'
                 + accounts_page.ROLE_MODEL_CARD).encode()
         rendered = accounts_page.AccountsRender(base, 0.5, 100)
@@ -18445,6 +18450,33 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(changed.status, 200)
             self.assertIn(b'<option value="fable" selected', changed.body)
             self.assertEqual(read.call_count, 2)
+
+    def test_accounts_refresh_keeps_model_choices_when_the_registry_is_empty_or_truncated(self) -> None:
+        registry, settings = self.role_model_registry_fixture()
+        rendered = accounts_page.AccountsRender(b"<p data-page-facts>Accounts</p>", 0.5, 100)
+        cache = serve.AccountsPageCache()
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(accounts_page, "render_with_facts", return_value=rendered),
+              patch.object(models_registry, "registry_text", wraps=models_registry.registry_text) as read):
+            _ = cache.get()
+            good_choices = cache.model_choices
+            good_revision = cache.model_choices_revision
+            self.assertEqual(good_choices[accounts_page.ModelRole.UNITS].model, "opus")
+            for bad_registry in ("", settings.split("[claude.agents]", 1)[0]):
+                with self.subTest(registry_size=len(bad_registry)):
+                    _ = registry.write_text(bad_registry)
+                    before = read.call_count
+                    for _attempt in range(2):
+                        cache.rendered_at = float("-inf")
+                        _ = cache.get()
+                        self.assertEqual(cache.model_choices, good_choices)
+                        self.assertEqual(cache.model_choices_revision, good_revision)
+                    self.assertEqual(read.call_count, before + 2)
+
+            _ = registry.write_text(settings.replace("director=opus:high", "director=fable:max"))
+            _ = cache.get()
+            self.assertEqual(cache.model_choices[accounts_page.ModelRole.UNITS].model, "fable")
+            self.assertNotEqual(cache.model_choices_revision, good_revision)
 
     def test_accounts_refresh_retries_a_failed_registry_read_of_the_same_revision(self) -> None:
         registry = self.root / "fixture-models.conf"
