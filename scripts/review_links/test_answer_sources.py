@@ -1557,6 +1557,7 @@ class AnswerSourceTests(unittest.TestCase):
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, ASKER, "close it", "", "closed source"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "close it", "", "closed source"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "close it", "", "closed source notice failure"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "close it", "", "closed source with legacy Added"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, KEEPER, "Close it.", wrong_caller, "closed source"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", ".pending"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", ".saved"),
@@ -1599,8 +1600,10 @@ class AnswerSourceTests(unittest.TestCase):
         for index, (kind, state, asker, producer, closer, words, refusal, failure) in enumerate(cases):
             with self.subTest(kind=kind, state=state, asker=asker.name, closer=closer.name, failure=failure):
                 legacy = failure.startswith("legacy ")
-                closed_source = failure in ("closed source", "closed source notice failure")
-                checks_notice_conversion = failure in ("type edit after notice failure", "closed source notice failure")
+                legacy_added = failure == "closed source with legacy Added"
+                closed_source = legacy_added or failure in ("closed source", "closed source notice failure")
+                checks_notice_conversion = legacy_added or failure in (
+                    "type edit after notice failure", "closed source notice failure")
                 title = f"Choose plan {index}"
                 source_path = record_store.default_question_folder(OWNER.id) / f"close-{index}.md"
                 if state is states.NEW:
@@ -1632,8 +1635,18 @@ class AnswerSourceTests(unittest.TestCase):
                             row_fields.update(marks="[]", unread_since=FIRST_REPLY.isoformat(),
                                               filed_exchanges=list_exchange.encode((
                                                   replace(prompt, answer=list_exchange.QuestionWithoutAnswer.CLOSED), *followups)))
+                            if legacy_added:
+                                sections, heading, log = body.partition("## Log\n\n")
+                                _, _, remaining_log = log.partition("\n")
+                                first = item.log[0]
+                                body = (f'{sections}{heading}- {first.time.isoformat(" ")} '
+                                        + f'Added; title: {json.dumps(item.title)} — {first.source}\n{remaining_log}')
                             store.write(item.id, row_fields, body)
                         item = the_list.load(row.keeper, item.id)
+                        if legacy_added:
+                            added = next(event for entry in item.log if isinstance(event := entry.what, the_list.FieldChange)
+                                         and event.action == "Added")
+                            self.assertNotIn("state", added.fields)
                 elif legacy:
                     key = self.native(f"close-{index}", {"since": FILED, "text": title, "question": "Which runner?",
                         "followups": [{"followup": "What is the delta?", "reply": "Two minutes.", "replied_at": READ.isoformat()}]},
@@ -1712,7 +1725,8 @@ class AnswerSourceTests(unittest.TestCase):
                     saved = the_list.load(row.keeper, item.id)
                     self.assertEqual((saved.state, saved.closing_words), (states.CLOSED, words))
                     initial = next(exchange for exchange in the_list.question_item_exchanges(saved)
-                                   if exchange.exchange_id == "initial")
+                                   if exchange.exchange_id == "initial"
+                                   and exchange.direction is list_exchange.Direction.QUESTION_TO_NATE)
                     self.assertEqual(the_list.confirmed_exchanges(key, row, (initial,)), {initial})
                     notices.append((recipient, text))
                     notice_keys.append(once_key)
@@ -1880,6 +1894,10 @@ class AnswerSourceTests(unittest.TestCase):
                         saved_close = the_list.load(row.keeper, item.id)
                         if failure == ".saved":
                             self.assertEqual((saved_close.state, saved_close.closing_words), (states.CLOSED, words))
+                            record = update_registration.read_question_record(source_path)
+                            assert "list_withdrawal" in record.item
+                            _ = record.item["list_withdrawal"].pop("list_state")
+                            _ = self.native(f"close-{index}", record.item, asker=asker.id, status="closed")
                         else:
                             with patch.object(staff, "caller_identity", return_value=KEEPER.id):
                                 self.assertEqual(the_list.main([*argv[:-1], KEEPER.name]), 1)
@@ -1964,7 +1982,8 @@ class AnswerSourceTests(unittest.TestCase):
                         prompt, = the_list.question_item_exchanges(closed)
                     else:
                         prompt = next(exchange for exchange in the_list.question_item_exchanges(closed)
-                                      if exchange.exchange_id == "initial")
+                                      if exchange.exchange_id == "initial"
+                                      and exchange.direction is list_exchange.Direction.QUESTION_TO_NATE)
                     self.assertIs(prompt.answer, list_exchange.QuestionWithoutAnswer.CLOSED)
                     self.assertEqual(the_list.confirmed_exchanges(key, row, (prompt,)), {prompt})
                     if checks_notice_conversion:

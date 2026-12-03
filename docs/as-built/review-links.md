@@ -3325,7 +3325,9 @@ The type edit requires a receipt for a due notice.
 If the source question is missing or the exchange ID or asker differs, ask the List keeper to check the linked records.
 If two questions claim the same initial answer, ask the List keeper to resolve which question the reply answers.
 On a retry with a matching receipt, the command syncs the receipt directory before it clears the pending exchange.
-The item's producer can retry a saved close only when the source withdrawal and the List log show a close from **New**.
+The withdrawal records whether the item was **New** when the close passed authorization.
+The item's producer can retry only a matching saved close from **New**.
+For older withdrawals, the command checks the List log for the prior state.
 Studio and producer edits preserve the question type until filing confirms the saved close.
 For a **Closed** question to Nate with a closed initial exchange, a type edit verifies the receipt and syncs its directory.
 The asker can close a **Working** question with an earlier withdrawal. Filing saves the asker's words with the closed exchange.

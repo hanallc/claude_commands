@@ -7656,6 +7656,8 @@ def _withdrawal_closed_new_question(item: ListItem, withdrawal: update_registrat
             break
     else:
         return False
+    if withdrawal.list_state is not update_registration.WithdrawalListState.CHECK_LOG:
+        return withdrawal.list_state is update_registration.WithdrawalListState.NEW
     for entry in history:
         event = entry.what
         if isinstance(event, Reopened) or event == "Reopened":
@@ -7773,7 +7775,10 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             elif (unanswered or producer_closes_withdrawn_source) and not skip_run:
                 moment = now()
                 _ = _closed_item(item, moment, words, source, schedule)
-                filing_close = update_registration.ListQuestionWithdrawal(destination, caller.member.id, source, words, moment)
+                list_state = (update_registration.WithdrawalListState.NEW if item.state is ItemState.NEW
+                              else update_registration.WithdrawalListState.OTHER)
+                filing_close = update_registration.ListQuestionWithdrawal(destination, caller.member.id, source,
+                                                                          words, moment, list_state)
                 record = update_registration.save_list_question_withdrawal(record, filing_close)
                 if unanswered:
                     accepted = verifier(record, user_zone(), members, history).resolve(key, ())
