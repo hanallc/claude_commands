@@ -468,7 +468,7 @@ The role row shows progress while the change runs.
 Select **Show** or the **Models** button to inspect individual sessions.
 The card lists sessions in progress first. Scroll to see the finished sessions.
 Select **Close** to hide the card while the change continues.
-If the card is closed, a failure appears on the Accounts page.
+If the card is closed, a Save failure appears in the affected Roles row.
 
 ## Move a session
 

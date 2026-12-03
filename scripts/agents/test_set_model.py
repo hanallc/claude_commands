@@ -497,6 +497,23 @@ class SetModelTests(unittest.TestCase):
         launch.assert_called_once()
         self.assertEqual(events, [setting, confirmed, failed, disconnected])
 
+    def test_remote_apply_reports_a_changed_conversation_before_observing_other_panes(self) -> None:
+        changed, current = (self.member(name, "unit") for name in ("changed", "current"))
+        output = io.StringIO()
+        changed_line = json.dumps({changed.id: ["unknown", "the staff conversation changed or is unavailable"]})
+
+        def observe(rows: list[staff.StaffRow]) -> dict[staff.StaffId, set_model.SessionResult]:
+            self.assertEqual(rows, [current])
+            self.assertEqual(output.getvalue().splitlines(), [changed_line])
+            return {current.id: set_model.SessionResult(set_model.SessionState.ABSENT)}
+
+        with (staff.supplied_snapshot(staff.StaffSnapshot((changed, current))),
+              patch.object(set_model, "_observe", side_effect=observe), redirect_stdout(output)):
+            self.assertEqual(set_model.on_remote(["apply", "claude", "opus", "high",
+                                                 changed.id, "old-conversation", current.id, current.current_session]), 0)
+        current_line = json.dumps({current.id: ["failed", "the pane stopped before the update"]})
+        self.assertEqual(output.getvalue().splitlines(), [changed_line, current_line])
+
     def test_no_running_session_changes_only_the_default(self) -> None:
         self.assert_panes(self.invoke("producers", "opus"), 0, "100 percent\n")
         self.assertEqual(models_registry.producer_defaults().value(), "claude:opus:high")

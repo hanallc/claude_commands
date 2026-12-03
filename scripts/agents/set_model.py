@@ -525,11 +525,18 @@ def on_remote(arguments: list[str]) -> int:
     record = staff.initial_snapshot()
     rows: list[staff.StaffRow] = []
     results: dict[staff.StaffId, SessionResult] = {}
+
+    def report(identity: staff.StaffId, result: SessionResult) -> None:
+        if target is None:
+            results[identity] = result
+        else:
+            print(json.dumps({identity: [result.state, result.reason]}), flush=True)
+
     for staff_id, conversation in zip(identities[::2], identities[1::2], strict=True):
         identity = staff.StaffId(staff_id)
         row = record.by_id(identity)
         if row is None or row.awaits_legacy_removal or row.current_session != conversation:
-            results[identity] = SessionResult(SessionState.UNKNOWN, "the staff conversation changed or is unavailable")
+            report(identity, SessionResult(SessionState.UNKNOWN, "the staff conversation changed or is unavailable"))
         else:
             rows.append(row)
     observed = _observe(rows)
@@ -537,14 +544,12 @@ def on_remote(arguments: list[str]) -> int:
     for row in rows:
         owner = observed[row.id]
         if isinstance(owner, unit_lookup.LabeledSession):
-            results[row.id] = SessionResult(SessionState.PANE) if target is None else _apply(row, owner, target, checks)
+            result = SessionResult(SessionState.PANE) if target is None else _apply(row, owner, target, checks)
         elif target is not None and owner.state == SessionState.ABSENT:
-            results[row.id] = SessionResult(SessionState.FAILED, "the pane stopped before the update")
+            result = SessionResult(SessionState.FAILED, "the pane stopped before the update")
         else:
-            results[row.id] = owner
-        if target is not None:
-            result = results.pop(row.id)
-            print(json.dumps({row.id: [result.state, result.reason]}), flush=True)
+            result = owner
+        report(row.id, result)
     if results:
         print(json.dumps({identity: [result.state, result.reason] for identity, result in results.items()}), flush=True)
     return 0

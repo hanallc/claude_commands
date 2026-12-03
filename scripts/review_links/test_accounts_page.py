@@ -918,8 +918,11 @@ window.fetch=(path,options)=>{
 (async()=>{
  const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
  try{
+  frameElement.style.width='1100px';frameElement.style.height='240px';
   const form=document.getElementById('role-model-units'), model=form.elements.namedItem('model');
   document.querySelector('[data-edit-role-model="model"]').click();
+  form.closest('tr').scrollIntoView({block:'center'});
+  check(scrollY>0 && innerHeight<300,'Save from a scrolled, short viewport.');
   model.value='fable';model.dispatchEvent(new Event('change',{bubbles:true}));
   const refreshed=new Promise((resolve,reject)=>{
    const view=document.querySelector('[data-accounts]');
@@ -938,6 +941,10 @@ window.fetch=(path,options)=>{
   check(card.hidden,'Keep the Models card closed.');
   check(notice?.getClientRects().length && notice.getAttribute('role')==='alert' &&
    notice.textContent==='The model settings could not be saved.','Show the failure outside the card.');
+  check(notice?.closest('tr')===document.getElementById('role-model-units').closest('tr'),
+   'Show the failure in the row that failed.');
+  const box=notice?.getBoundingClientRect();
+  check(box && box.top>=0 && box.bottom<=innerHeight,'Keep the failure visible in the scrolled viewport.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""

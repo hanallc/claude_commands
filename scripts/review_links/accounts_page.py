@@ -1342,6 +1342,9 @@ def _role_model_cells(role: ModelRole, choice: RoleModelChoice, change: RoleMode
         model += (f'<div class="role-model-inline" role="group" aria-label="Model change progress">{bar}'
                   + f'<span>{label}</span><button type="button" class="mv-action" data-inline-role-model-progress'
                   + ' aria-controls="role-model-progress" aria-expanded="false">Show</button></div>')
+    model += page_frame.action_failure(f"{form_id}-failure")
+    if isinstance(change, RoleModelChange) and change.role == role and change.failure:
+        model += page_frame.action_failure("role-model-result", change.failure)
     effort = select("effort", choice.effort, {effort: "" for efforts in choice.options.values() for effort in efforts})
     effort += (f'<form id="{form_id}" method="post" data-role-model-form data-role-model-input>'
                + f'<input type="hidden" name="role" value="{role}">'
@@ -1990,10 +1993,7 @@ def with_role_models(content: bytes, change: RoleModelChange | NoRoleModelChange
         else:
             choice = choices.get(role, RoleModelChoice("", "", {}))
         content = content.replace(_role_model_slot(role).encode(), _role_model_cells(role, choice, change).encode(), 1)
-    notices = page_frame.action_failure("role-model-failure")
-    if isinstance(change, RoleModelChange) and change.failure:
-        notices += page_frame.action_failure("role-model-result", change.failure)
-    return content.replace(ROLE_MODEL_CARD.encode(), (notices + _role_model_progress(change)).encode(), 1)
+    return content.replace(ROLE_MODEL_CARD.encode(), _role_model_progress(change).encode(), 1)
 
 
 def page_actions() -> tuple[str, ...]:
@@ -2233,7 +2233,8 @@ width:6px;height:6px;border-radius:50%;background:var(--accent)}
 color:var(--ink-2);font:600 .8rem/1.3 system-ui,sans-serif}
 .role-model-inline .mv-bar{width:62px;height:6px;margin:0}
 .role-model-inline .mv-action{margin:0;padding:3px 8px}
-#role-model-result:has(+ [data-role-model-progress]:not([hidden])){display:none}
+[data-accounts]:has([data-role-model-progress]:not([hidden])) #role-model-result{display:none}
+[data-role-model-controls] .action-failure{max-width:12rem;margin:4px 0 0}
 [data-edit-role-model]{vertical-align:middle;width:21px;height:21px;padding:0;border:0;border-radius:4px;
 background:none;color:var(--ink-2);font:17px/1 system-ui,sans-serif;cursor:pointer}
 [data-edit-role-model]:is(:hover,[aria-pressed=true]){background:var(--hover);color:var(--ink)}
@@ -2577,7 +2578,7 @@ document.addEventListener('submit',async event=>{
  event.preventDefault();
  if(savingRoleModel || !editingRoleModels || form.querySelector('button').disabled) return;
  const table=form.closest('[data-role-model-controls]');
- const failure=document.getElementById('role-model-failure');
+ const failure=document.getElementById(form.id+'-failure');
  const body=new URLSearchParams(new FormData(form));
  savingRoleModel=true;
  updates.abandon();
@@ -2592,6 +2593,7 @@ document.addEventListener('submit',async event=>{
   started=true;
  }catch(error){
   showActionFailure(failure,saveTimeoutWords(error) || error.message || 'The model change could not start.');
+  failure.scrollIntoView({block:'nearest',inline:'nearest'});
  }finally{
   savingRoleModel=false;
   if(started){

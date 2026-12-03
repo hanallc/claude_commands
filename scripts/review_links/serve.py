@@ -805,6 +805,7 @@ class AccountsPageCache:
     page_revision: AccountsRevision | None = None
     model_choices: Mapping[accounts_page.ModelRole, accounts_page.RoleModelChoice] = field(
         default_factory=dict[accounts_page.ModelRole, accounts_page.RoleModelChoice])
+    model_choices_revision: RoleModelRegistryRevision | None = None
     render_failed: bool = False
     recent_times: deque[float] = field(default_factory=lambda: deque(maxlen=10))
     rendering: bool = False
@@ -902,11 +903,10 @@ class AccountsPageCache:
         try:
             rendered = accounts_page.render_with_facts()
             with self.condition:
-                if self.page_revision is None or self.page_revision.models != revision.models:
-                    self.model_choices = {}
-                    if isinstance(revision.models, RoleModelRegistryRevision):
-                        with suppress(OSError, ValueError):
-                            self.model_choices = accounts_page.read_role_model_choices(revision.models.path)
+                if isinstance(revision.models, RoleModelRegistryRevision) and self.model_choices_revision != revision.models:
+                    with suppress(OSError, ValueError):
+                        self.model_choices = accounts_page.read_role_model_choices(revision.models.path)
+                        self.model_choices_revision = revision.models
                 self.render_failed = False
                 self.recent_times.append(rendered.seconds)
                 self.page = rendered.with_recent_times(tuple(self.recent_times))
@@ -1885,13 +1885,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return None
         if route.path == accounts_page.PAGE_PATH:
             cache = server.accounts_cache
-            change = server.role_model_changes.snapshot()
             try:
                 content = cache.get()
             except (OSError, ValueError) as error:
                 print(f"review-links accounts: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>The Accounts page is not available.</p>"))
                 return None
+            change = server.role_model_changes.snapshot()
             content = accounts_page.with_role_models(content, change, cache.model_choices)
             self.html_response(200, owned_document(content, "accounts", accounts_page.page_actions()), cache_gzip=True)
             return None

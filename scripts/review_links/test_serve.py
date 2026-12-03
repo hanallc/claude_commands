@@ -18446,6 +18446,54 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertIn(b'<option value="fable" selected', changed.body)
             self.assertEqual(read.call_count, 2)
 
+    def test_accounts_refresh_retries_a_failed_registry_read_of_the_same_revision(self) -> None:
+        registry = self.root / "fixture-models.conf"
+        _ = registry.write_text("first revision")
+        role = accounts_page.ModelRole.UNITS
+        first = {role: accounts_page.RoleModelChoice("opus", "high", {"opus": ("high",)})}
+        updated = {role: accounts_page.RoleModelChoice("fable", "max", {"fable": ("max",)})}
+        rendered = accounts_page.AccountsRender(b"<p data-page-facts>Accounts</p>", 0.5, 100)
+        cache = serve.AccountsPageCache()
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(accounts_page, "render_with_facts", return_value=rendered),
+              patch.object(accounts_page, "read_role_model_choices",
+                           side_effect=(first, OSError("fixture read failure"), updated)) as read):
+            _ = cache.get()
+            self.assertEqual(cache.model_choices, first)
+            _ = registry.write_text("second revision")
+            _ = cache.get()
+            self.assertEqual(cache.model_choices, first)
+
+            cache.rendered_at = float("-inf")
+            _ = cache.get()
+            self.assertEqual(cache.model_choices, updated)
+            self.assertEqual(read.call_count, 3)
+
+    def test_accounts_refresh_includes_a_model_result_received_during_the_render(self) -> None:
+        role = accounts_page.ModelRole.UNITS
+        choice = accounts_page.RoleModelChoice("opus", "high", {"opus": ("high",)})
+        identity = staff.StaffId("fixture-unit")
+        setting = accounts_page.ModelChangeSession("Fixture unit", accounts_page.ModelSessionSetting.SETTING)
+        active = accounts_page.RoleModelChange("fixture-change", role, "fable", "max", choice, ((identity, setting),))
+        confirmed = replace(setting, state=set_model.SessionResult(set_model.SessionState.CONFIRMED))
+        updated = replace(active, sessions=((identity, confirmed),))
+        content = (accounts_page.ROLE_MODEL_HEADINGS + '<!--role-model-cells:units-->'
+                   + accounts_page.ROLE_MODEL_CARD).encode()
+
+        def render() -> accounts_page.AccountsRender:
+            snapshot.return_value = updated
+            return accounts_page.AccountsRender(content, 0.5, 100)
+
+        with (patch.object(self.server.role_model_changes, "snapshot", return_value=active) as snapshot,
+              patch.object(accounts_page, "render_with_facts", side_effect=render) as page):
+            reply = self.request(accounts_page.PAGE_PATH)
+        self.assertEqual(reply.status, 200)
+        self.assertIn(b"1 of 1 set", reply.body)
+        self.assertIn(b'<span class="success">set</span>', reply.body)
+        self.assertNotIn(b"0 of 1 set", reply.body)
+        page.assert_called_once_with()
+        snapshot.assert_called_once_with()
+
     def test_accounts_reuses_gzip_for_the_same_final_page(self) -> None:
         body = b"<p>Cached Accounts page</p>"
         first = body + b"<p>Owner One</p>"
