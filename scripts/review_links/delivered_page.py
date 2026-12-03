@@ -86,7 +86,8 @@ def _row_html(row: Row, zone: tzinfo, *, new: bool) -> str:
     return (f'<li data-delivered-key="{html.escape(change.key, quote=True)}">' + toggle
             + '<span class="delivered-icons">' + mark + list_page.type_icon(row.kind) + '</span>'
             + f'<span class="delivered-title">{html.escape(row.title)}</span>' + shown
-            + f'<button type="submit" name="clear" value="{change.number}" aria-label="Clear #{change.number}">'
+            + f'<button class="button-outline" type="submit" name="clear" value="{change.number}"'
+            + f' aria-label="Clear #{change.number}">'
             + 'Clear</button></li>')
 
 
@@ -94,8 +95,8 @@ def _type_counts(rows: list[Row]) -> str:
     counts = Counter(row.kind for row in rows)
     labels = [
         f'<span class="delivered-type-count" data-delivered-count="{list_page.type_value(kind)}"'
-        + f' role="img" aria-label="{kind.value}: {counts[kind]}">'
-        + list_page.type_icon(kind) + str(counts[kind]) + '</span>'
+        + f' role="img" aria-label="{kind.value}: {counts[kind]}" title="{kind.value}">'
+        + list_page.type_icon(kind) + f'<span>{counts[kind]}</span></span>'
         for kind in the_list.ItemType if counts[kind]
     ]
     if not labels:
@@ -122,11 +123,12 @@ def render(root: Path, token: str) -> bytes:
             + f' data-refresh-seconds="{seconds}" data-request-timeout-seconds="{timeout}">'
             + f'<input type="hidden" name="token" value="{html.escape(token, quote=True)}">'
             + f'<input type="hidden" name="revision" value="{html.escape(notice.revision, quote=True)}">'
-            + (f'<header><div><p aria-live="polite">{len(rows)} delivered items · '
-               + f'<span data-delivered-new>{len(fresh)} new</span></p>'
-               + _type_counts(rows) + '</div>'
-               + '<button type="submit" name="clear" value="all">Clear all</button></header>'
-               + f'<ul>{lines}</ul>' if rows else '<p class="delivered-empty">No delivered items.</p>')
+            + ('<header' + ('' if rows else ' hidden') + '><div>'
+               + f'<p aria-live="polite"><span data-delivered-total>{len(rows)}</span> delivered items · '
+               + f'<span data-delivered-new>{len(fresh)} new</span></p>' + _type_counts(rows) + '</div>'
+               + '<button class="button-outline" type="submit" name="clear" value="all">Clear all</button></header>')
+            + '<p class="delivered-empty"' + (' hidden' if rows else '') + '>No delivered items.</p>'
+            + f'<ul>{lines}</ul>'
             + '</form><script>' + SCRIPT + '</script>')
     return page_frame.rendered(change_page.document(body, TITLE), started, read_at)
 
@@ -153,6 +155,7 @@ main{max-width:1120px}
 [data-delivered]{--delivery-time-width:8em;padding:14px 16px;margin:0;border:1px solid var(--line);border-radius:12px;
 background:var(--card);color:var(--ink-2);font:15px/1.45 system-ui,sans-serif}
 [data-delivered] header{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-bottom:14px}
+[data-delivered] header[hidden]{display:none}
 [data-delivered] p,[data-delivered] ul{margin:0;padding:0}
 [data-delivered] ul{display:grid;list-style:none}
 [data-delivered] li{display:grid;
@@ -170,7 +173,7 @@ margin-top:4px;color:var(--ink-3);font-size:13px;font-variant-numeric:tabular-nu
 [data-delivered-new]{color:var(--accent);font-weight:650}
 .delivered-time{color:var(--ink-3);font-size:13px;font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right}
 [data-delivered] button[type=submit]{margin:0;min-height:32px;padding:4px 12px;font-size:13px;white-space:nowrap;
-background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:8px;cursor:pointer}
+background:var(--card);color:var(--ink);border-radius:8px;cursor:pointer}
 [data-delivered] button:hover{background:var(--hover)}
 [data-delivered] button:disabled{opacity:.55;cursor:default}
 [data-delivered] li{cursor:pointer}
@@ -187,12 +190,20 @@ background:var(--card);color:var(--ink);border:1px solid var(--line);border-radi
 </style>
 """
 
-SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.HELD_SEND_SCRIPT
+SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT
           + page_frame.LIST_ROW_TOGGLE_SCRIPT + r"""(() => {
 let content=document.querySelector('[data-delivered]'),saving=false,itemFrame=null;
 const failure=document.querySelector('#delivered-failure');
+const deliveryFailures=new Map();
+let clearFailure='';
+function showFailures(){
+ const messages=[...deliveryFailures.values()];
+ if(clearFailure) messages.unshift(clearFailure);
+ showActionFailure(failure,messages.join('\n'));
+}
 const frame=window.frameElement;
 const listDrafts=frame ? (frame.listDrafts ??= new Map()) : new Map();
+const reviewDraftsByItem=listDrafts.reviewDraftsByItem ??= new Map();
 const freshKeys=new Set();
 const focusDocument=frame?.ownerDocument ?? document;
 let lastSeenBody='',sendingSeen=false;
@@ -234,14 +245,19 @@ addEventListener('message',event=>{
   itemFrame?.contentWindow?.postMessage('console-shown',location.origin);
  }
 });
-function setDeliveredToggle(row,shown){
+function setDeliveredToggle(row){
  const button=row.querySelector('[data-delivered-toggle]');
+ if(!button) return;
  const number=button.querySelector('.list-toggle-number').textContent;
+ const held=Boolean(row.querySelector('.delivered-item[data-send-held]'));
+ const shown=!held && itemFrame?.parentElement===row && !itemFrame.hidden;
+ if(held) button.setAttribute('aria-disabled','true');
+ else button.removeAttribute('aria-disabled');
  setListRowToggle(button,shown,(shown ? 'Close item ' : 'Open item ')+number);
 }
 function showItem(card,shown){
  card.hidden=!shown;
- setDeliveredToggle(card.parentElement,shown);
+ setDeliveredToggle(card.parentElement);
  if(shown) card.contentWindow?.postMessage('console-shown',location.origin);
 }
 function removeItem(card){
@@ -258,19 +274,38 @@ function releaseItem(card){
  }
  if(!card.contentDocument?.listItemHasWork?.()) removeItem(card);
 }
+function retireRow(row){
+ row.hidden=true;
+ delete row.dataset.deliveredKey;
+ row.removeAttribute('data-send-held');
+ for(const card of row.querySelectorAll('.delivered-item')) releaseItem(card);
+ if(!row.querySelector('.delivered-item')) row.remove();
+ else for(const child of [...row.children]) if(!child.matches('.delivered-item')) child.remove();
+}
 function createItem(row){
- const button=row.querySelector('[data-delivered-toggle]');
+ const button=row.querySelector('[data-delivered-toggle]'),key=row.dataset.deliveredKey;
  const card=document.createElement('iframe');
  card.className='delivered-item';
- card.dataset.itemKey=row.dataset.deliveredKey;
+ card.dataset.itemKey=key;
  card.title='Item '+button.querySelector('.list-toggle-number').textContent;
  card.listDrafts=listDrafts;
+ if(!reviewDraftsByItem.has(key)) reviewDraftsByItem.set(key,new Map());
+ card.itemReviewDrafts=reviewDraftsByItem.get(key);
  card.src=button.dataset.deliveredToggle;
  card.addEventListener('list-item-closed',()=>{
   card.dataset.itemClosed='';
   releaseItem(card);
  });
  card.addEventListener('list-item-idle',()=>{if(card.hidden) releaseItem(card);});
+ card.addEventListener('list-item-delivery',event=>{
+  const {key,message}=event.detail;
+  if(message) deliveryFailures.set(key,message);
+  else deliveryFailures.delete(key);
+  showFailures();
+ });
+ new MutationObserver(()=>{
+  if(card.isConnected) setDeliveredToggle(row);
+ }).observe(card,{attributes:true,attributeFilter:['data-send-held']});
  card.addEventListener('load',()=>{
   const doc=card.contentDocument;
   card.toggleAttribute('data-load-failed',!doc?.listItemHasWork);
@@ -288,7 +323,8 @@ function createItem(row){
 }
 document.addEventListener('click',event=>{
  const row=event.target.closest('[data-delivered-key]');
- if(!row || event.target.closest('button[type=submit]') || saving) return;
+ if(!row || event.target.closest('button[type=submit]') || saving ||
+    row.querySelector('.delivered-item[data-send-held]')) return;
  if(itemFrame?.parentElement===row && !(itemFrame.hidden && itemFrame.hasAttribute('data-load-failed'))){
   showItem(itemFrame,itemFrame.hidden);
   return;
@@ -314,26 +350,43 @@ function replaceRows(form){
    row.prepend(...fresh.children);
    row.dataset.deliveredKey=key;
    row.hidden=false;
-   setDeliveredToggle(row,itemFrame?.parentElement===row && !itemFrame.hidden);
+   setDeliveredToggle(row);
    if(row!==cursor) list.moveBefore(row,cursor);
   }
   cursor=row.nextElementSibling;
  }
- for(const row of rows.values()){
-  if(itemFrame?.parentElement===row) releaseItem(itemFrame);
-  if(row.querySelector('.delivered-item')){row.hidden=true;delete row.dataset.deliveredKey;}
-  else row.remove();
- }
- content.querySelector('header,.delivered-empty').replaceWith(form.querySelector('header,.delivered-empty'));
+ for(const row of rows.values()) retireRow(row);
+ content.querySelector('header').replaceWith(form.querySelector('header'));
+ content.querySelector('.delivered-empty').hidden=form.querySelector('.delivered-empty').hidden;
  content.elements.token.value=form.elements.token.value;
  content.elements.revision.value=form.elements.revision.value;
  Object.assign(content.dataset,form.dataset);
 }
+function confirmClear(rows){
+ for(const row of rows) retireRow(row);
+ const remaining=[...content.querySelectorAll('[data-delivered-key]')];
+ content.querySelector('header').hidden=!remaining.length;
+ content.querySelector('.delivered-empty').hidden=Boolean(remaining.length);
+ content.querySelector('[data-delivered-total]').textContent=remaining.length;
+ for(const count of content.querySelectorAll('[data-delivered-count]')){
+  const kind=count.dataset.deliveredCount;
+  const number=remaining.filter(row=>row.querySelector('[data-item-type="'+kind+'"]')).length;
+  if(number){
+   count.lastElementChild.textContent=number;
+   count.setAttribute('aria-label',count.getAttribute('aria-label').replace(/\d+$/,number));
+  }else{
+   (count.previousElementSibling ?? count.nextElementSibling)?.remove();
+   count.remove();
+  }
+ }
+ markRows(content);
+}
 function deliveredHoldsReload(keys){
  return saving || keys.some(key=>{
   const draft=listDrafts.get(key);
-  return draft?.words || draft?.schedule || draft?.unconfirmed?.size;
+  return draft?.words || draft?.schedule || draft?.unconfirmed?.size || reviewDraftsByItem.get(key)?.size;
  }) || [...content.querySelectorAll('.delivered-item')].some(card=>
+  card.hasAttribute('data-repair-delivery-pending') ||
   keys.includes(card.dataset.itemKey) && card.contentDocument?.listItemHasWork?.());
 }
 async function refresh(_supersede,current){
@@ -366,34 +419,47 @@ const refreshPage=createPageRefresh(refresh,()=>content.dataset.refreshSeconds,
 document.addEventListener('submit',async event=>{
  if(event.target!==content) return;
  event.preventDefault();
- const button=event.submitter;
- if(saving || !button) return;
+ const button=event.submitter,form=content;
+ if(!button || cardSubmitBlocked(form)) return;
+ const all=button.value==='all';
+ const rows=all ? [...form.querySelectorAll('[data-delivered-key]')] : [button.closest('[data-delivered-key]')];
+ const [row,...companions]=rows;
+ if(!row) return;
+ const hold=holdCard(row,undefined,{companions});
  saving=true;
  refreshPage.abandon();
- showActionFailure(failure);
- const data=new URLSearchParams(new FormData(content));
+ clearFailure='';
+ showFailures();
+ const data=new URLSearchParams(new FormData(form));
  data.set('clear',button.value);
- const buttons=content.querySelectorAll('button');
- buttons.forEach(control=>{control.disabled=true;});
- let refreshRows=false;
+ setCardSubmitting(form,true);
+ let confirmed=false,refreshRows=false;
  try{
-  const response=await heldFetch(content.action,{method:'POST',body:data,
+  const response=await hold.post(form.action,{method:'POST',body:data,
    requestTimeoutSeconds:Number(content.dataset.requestTimeoutSeconds),
-   undoText:button.value==='all' ? 'Clear all delivered items.' : 'Clear #'+button.value+'.'},null);
+   undoText:all ? 'Clear all delivered items.' : 'Clear #'+button.value+'.'},null);
   if(!response.ok){
    const result=await response.json();
    refreshRows=response.status===409;
    throw new Error(result.reason || 'The delivered items could not clear.');
   }
-  refreshRows=true;
+  confirmed=true;
  }catch(error){
-  if(!(error instanceof SendUndone)) showActionFailure(failure,error.message);
+  if(!(error instanceof SendUndone)){
+   clearFailure=error.message;
+   showFailures();
+  }
  }finally{
+  if(confirmed) confirmClear(rows);
+  else hold.restore();
   saving=false;
-  buttons.forEach(control=>{control.disabled=false;});
-  button.focus({preventScroll:true});
+  if(confirmed || refreshRows) await refreshPage.refresh(true);
+  setCardSubmitting(form,false);
+  if(document.activeElement===document.body){
+   const target=button.isConnected ? button : content.querySelector('header button');
+   target?.focus({preventScroll:true});
+  }
   refreshPage.changed();
-  if(refreshRows) void refreshPage.refresh(true);
  }
 });
 })();""")

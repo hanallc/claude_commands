@@ -567,10 +567,14 @@ def main() -> NoReturn:
     event = sys.argv[1]
     payload = sys.stdin.read()
     try:
-        parsed = cast(object, json.loads(payload))
-        tool_name = cast(ToolEventPayload, cast(object, parsed)).get("tool_name", "") if isinstance(parsed, dict) else ""
+        parsed = _mapping(cast(object, json.loads(payload)))
     except ValueError:
-        tool_name = ""
+        parsed = {}
+    if event == "stop" and isinstance(session := parsed.get("session_id"), str):
+        from scripts.hooks import staff_start
+
+        staff_start.record_hook_start(session, "claude")
+    tool_name = cast(ToolEventPayload, cast(object, parsed)).get("tool_name", "")
     hooks = [spec for spec in EVENTS[event] if spec.matcher is None or re.fullmatch(spec.matcher, tool_name)]
     modules = _shared_dependencies(hooks)
     result = _preloaded_dispatch(event, hooks, payload, modules) if modules else _run_hooks(event, hooks, payload)

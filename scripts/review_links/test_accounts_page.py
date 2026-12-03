@@ -66,7 +66,7 @@ def status_row(label: str) -> accounts.StatusRow:
         label=label, tool="claude", folder=f"~/.{label}", login="fixture@example.invalid",
         roles=("units",), role_counts=(accounts.RoleSessionCounts(1, 0, 0, 0),), weekly_left_percent=60,
         resets_at=AT + timedelta(days=1), credits=0, on_credits="no", use_credits=False, read_at=AT,
-        read_outcome=agent_accounts.UsageReadOutcome.OK, attempted_at=AT)
+        read_outcome=agent_accounts.UsageReadOutcome.OK, attempted_at=AT, running_since=AT - timedelta(days=2))
 
 
 def move_progress_fixture() -> moves.MoveProgress:
@@ -2822,6 +2822,45 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(order["used / hour"], [5, 0, 1, 4, 2, 3])
         self.assertEqual(order["empty at"], [4, 0, 1, 5, 2, 3])
 
+    def test_rate_and_empty_at_wait_for_the_first_reading_after_session_start(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        previous = AT - timedelta(minutes=5)
+        start = AT - timedelta(minutes=4)
+        earlier = [run_out.Reading(AT - timedelta(minutes=age), 40 - age / 5) for age in range(60, 0, -10)]
+        earlier.append(run_out.Reading(previous, 39))
+        row = replace(status_row("claude6"), roles=("spare",), role_counts=(accounts.NoRoleCount(),),
+                      weekly_left_percent=59, has_running_claude_session=True)
+        idle = replace(row, running_since=accounts.NoRunningSessionStart(), has_running_claude_session=False)
+        running = replace(row, running_since=start)
+        scenarios = (
+            ("idle despite a recent rise", idle, earlier, "—", "—"),
+            ("first reading after the start", running, earlier, "13.0%", "19:32"),
+            ("last reading before the start", replace(running, read_at=previous, weekly_left_percent=61),
+             earlier, "—", "—"),
+        )
+        for name, state, stored, rate, empty in scenarios:
+            history = run_out.AccountReadingHistory({"claude6": stored}, {})
+            with self.subTest(name=name), patch.object(run_out, "read_account_history", return_value=history):
+                reading = accounts.StatusReading((state,), (), (), timezone.utc, AT)
+                markup = accounts_page.board(reading)
+                line = markup.split('data-account-row="claude6"', 1)[1].split("</tr>", 1)[0]
+                cells = cast(list[str], re.findall(r'<td[^>]*>(.*?)</td>', line, re.S))
+                self.assertEqual([re.sub(r"<[^>]+>", "", cell) for cell in cells[5:7]], [rate, empty])
+                if rate == "—":
+                    self.assertTrue(all('<span class="next-muted">—</span>' in cell for cell in cells[5:7]))
+
+    def test_reading_in_the_same_second_as_a_session_start_shows_the_rate(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        row = replace(status_row("claude6"), running_since=AT + timedelta(milliseconds=200))
+        history = run_out.AccountReadingHistory({row.label: [
+            run_out.Reading(AT - timedelta(minutes=age), 40 - age / 5) for age in range(60, 0, -10)]}, {})
+        with patch.object(run_out, "read_account_history", return_value=history):
+            reading = accounts.StatusReading((row,), (), (), timezone.utc, AT + timedelta(milliseconds=800))
+            markup = accounts_page.board(reading)
+        line = markup.split('data-account-row="claude6"', 1)[1].split("</tr>", 1)[0]
+        self.assertIn(">12.0%</td>", line)
+        self.assertIn('<time datetime="2026-11-15T20:00:', line)
+
     def test_claude_account_shows_a_projection_past_its_reset(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
         row = replace(status_row("claude1"), login="someone@example.com", weekly_left_percent=30,
@@ -2922,6 +2961,28 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         self.assertIn("600.0 credits</td>", codex2)
         self.assertIn(f'<time datetime="{(AT + timedelta(hours=2)).isoformat()}" class="error">17:00</time>', codex2)
         self.assertEqual(rendered_sort_orders(markup, "accounts")["empty at"], [1, 0])
+
+    def test_codex_credits_show_the_existing_rate_after_a_new_credit_reading(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        start = AT - timedelta(minutes=6)
+        credit_history = [run_out.CreditReading(AT - timedelta(minutes=age), 1200)
+                          for age in range(60, 0, -10)]
+        row = replace(status_row("codex2"), tool="codex", weekly_left_percent=0, use_credits=True,
+                      credits=1100, read_at=AT - timedelta(minutes=10), running_since=start)
+        histories = run_out.AccountReadingHistory({}, {"codex2": credit_history})
+        for age in (10, 5):
+            with self.subTest(age=age), patch.object(run_out, "read_account_history", return_value=histories):
+                current = replace(row, credit_read_at=AT - timedelta(minutes=age))
+                reading = accounts.StatusReading((current,), (), (), timezone.utc, AT)
+                markup = accounts_page.board(reading)
+                line = markup.split('data-account-row="codex2"', 1)[1].split("</tr>", 1)[0]
+                if age == 10:
+                    self.assertIn('title="No usage rate is available."><span class="next-muted">—</span>', line)
+                    self.assertIn('title="The weekly quota is used up."', line)
+                    self.assertNotIn("<time", line)
+                else:
+                    self.assertIn(">109.1 credits</td>", line)
+                    self.assertIn('<time datetime="2026-11-16T01:05:00+00:00"', line)
 
     def test_weekly_left_shows_one_decimal_estimated_from_the_last_change(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")

@@ -942,8 +942,6 @@ class HanaGpuPlacementTests(CostFixture):
                 raise BrokenPipeError('fixture stderr is closed')
 
         cases = (
-            ('another trial closed', [other_trial], 0),
-            ('another trial open', [other_open], 0),
             ('holder running', [booking], 0),
             ('worker locked', [other_trial, booking], 0),
             ('due', [other_trial, booking], 1),
@@ -951,8 +949,11 @@ class HanaGpuPlacementTests(CostFixture):
             ('start fails', [booking], 2),
             ('closed while locked', [other_trial, closed], 0),
             ('closed', [other_trial, closed], 0),
+            ('another trial closed', [other_trial], 0),
+            ('another trial open', [other_open], 0),
             ('stderr closed', [booking], 2),
         )
+        orphan_cases = ('another trial closed', 'another trial open')
         with control_lock(worker_lock):
             pass
         with (mock.patch.object(gpu_size_trial, 'trial_root', return_value=self.trials),
@@ -961,10 +962,10 @@ class HanaGpuPlacementTests(CostFixture):
                 starts.clear()
                 expected_claim = retained
                 errors = StringIO()
-                if case == 'stderr closed':
-                    # Use a new claim to test its first warning.
-                    self.assignment = replace(self.assignment, attempt='closed-stderr')
+                if case in (*orphan_cases, 'stderr closed'):
+                    self.assignment = replace(self.assignment, attempt=case.replace(' ', '-'))
                     expected_claim = retain_claim()
+                if case == 'stderr closed':
                     rows = [replace(booking, trial=replace(budget, trial_id=expected_claim.reference.claim_id))]
                     errors = ClosedStderr()
                 with book.transaction() as state:
@@ -982,10 +983,10 @@ class HanaGpuPlacementTests(CostFixture):
                         warning, = errors.getvalue().splitlines()
                         self.assertIn('fixture reconcile start failed', warning)
                     self.assertEqual(starts, [expected_start] * start_count)
-                    if case == 'closed':
+                    if case in (*orphan_cases, 'closed'):
                         self.assertFalse(evidence.cleanup_claims)
                         self.assertEqual(evidence.eligibility, placement.AllowedHost())
-                        self.assertFalse(adapter.gpu_claim_pending(destination.target, claim))
+                        self.assertFalse(adapter.gpu_claim_pending(destination.target, expected_claim.reference.claim_id))
                     else:
                         self.assertEqual(evidence.cleanup_claims, (expected_claim,))
                         self.assertEqual(evidence.eligibility, placement.TemporaryExclusion('busy'))

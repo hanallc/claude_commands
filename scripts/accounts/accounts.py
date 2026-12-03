@@ -33,7 +33,7 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from enum import Enum, auto
-from functools import cached_property, partial
+from functools import cache, cached_property, partial
 from pathlib import Path
 from threading import Event, Lock, Thread
 from time import time_ns
@@ -50,7 +50,7 @@ _ = sys.modules.setdefault("scripts.accounts.accounts", sys.modules[__name__])
 from scripts.whoami import account  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.whoami.account import ResolvedHistoryLabel as ResolvedHistoryLabel, HistoricalAccountUnresolved as HistoricalAccountUnresolved  # noqa: E402
-from scripts.lib import atomic_file, conf, file_lock, machines, models_registry, registry_rows, session_folder, transcripts  # noqa: E402
+from scripts.lib import atomic_file, conf, file_lock, machines, models_registry, process_start, registry_rows, session_folder, transcripts  # noqa: E402
 from scripts.lib.agent_program import resolve_program as resolve_program
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
@@ -505,6 +505,7 @@ class CodexStatus:
 
     note_source: ObservedStateCause | NoObservedStateCause = field(default_factory=NoObservedStateCause)
     state_source: ObservedStateCause | NoObservedStateCause = field(default_factory=NoObservedStateCause)
+    homes_with_same_login: tuple[Path, ...] = ()
 
 class CommandLine(argparse.Namespace):
     next_action: str = ""
@@ -2814,7 +2815,7 @@ HAND_ORIGIN = HandOrigin()
 
 @dataclass(frozen=True)
 class RefusalOrigin:
-    window: Literal["weekly", "five_hour", "unknown"]
+    window: role_map.RecordedRefusalWindow
     reset: KnownReset | NoResetKnown = field(default_factory=NoResetKnown)
 
 
@@ -2828,7 +2829,7 @@ MoveOrigin = RefusalOrigin | HandOrigin | AutoOrigin
 
 class MoveOriginFields(TypedDict):
     cause: Literal["refusal", "by hand", "auto"]
-    window: Literal["weekly", "five_hour", "unknown"]
+    window: role_map.RecordedRefusalWindow
     reset: NotRequired[str]
 
 
@@ -5151,7 +5152,8 @@ def codex_statuses(workers_home: Path) -> list[CodexStatus]:
                 row.home.name != f".{row.label}", row.home.name == ".codex", str(row.home)))
             unique[index] = replace(preferred,
                 problems=tuple(dict.fromkeys((*previous.problems, *status.problems))),
-                unclassified=tuple(sorted(set(previous.unclassified) | set(status.unclassified))))
+                unclassified=tuple(sorted(set(previous.unclassified) | set(status.unclassified))),
+                homes_with_same_login=tuple(sorted({previous.home, status.home, *previous.homes_with_same_login})))
         else:
             if key:
                 by_login[key] = len(unique)
@@ -5472,6 +5474,11 @@ class FableObservationTime:
 
 
 @dataclass(frozen=True)
+class NoRunningSessionStart:
+    """No live session on this account has a known start time."""
+
+
+@dataclass(frozen=True)
 class StatusRow:
     """One account's values, shared by the table and JSON renderers."""
     label: str
@@ -5510,6 +5517,8 @@ class StatusRow:
     claude_credit_use: agent_accounts.CreditUseSetting = field(default_factory=agent_accounts.CreditsOff)
     claude_credit_read_at: datetime | StatusUnavailable = field(default_factory=StatusUnavailable)
     fable_observation_time: FableObservationTime | StatusUnavailable = field(default_factory=StatusUnavailable)
+    running_since: datetime | NoRunningSessionStart = field(default_factory=NoRunningSessionStart)
+    codex_homes_with_same_login: tuple[Path, ...] = ()
 
 
 def weekly_quotas(rows: Iterable[StatusRow]) -> dict[str, WeeklyQuota]:
@@ -5973,7 +5982,8 @@ def _status_row(
         credit_read_at=credits.observed_at, claude_credit_use=claude_credit_use,
         claude_credits=claude_reading.usage if isinstance(claude_reading, ObservedClaudeCreditUsage) else claude_reading,
         claude_credit_read_at=claude_reading.at if isinstance(claude_reading, ObservedClaudeCreditUsage) else StatusUnavailable(),
-        fable_observation_time=fable_time)
+        fable_observation_time=fable_time,
+        codex_homes_with_same_login=status.homes_with_same_login if isinstance(status, CodexStatus) else ())
 
 
 def _codex_limit_reset_count(label: str) -> int | StatusUnavailable:
@@ -7123,7 +7133,8 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
                                       if status.config_dir == directory))
         for row, status in zip(usage_rows, all_statuses, strict=True)
     )
-    local_sessions = _read_local_role_sessions(groups, include_models=include_models)
+    local_sessions = _read_local_role_sessions(groups, include_models=include_models,
+                                               include_session_starts=include_models)
     rows, session_inputs = _count_role_sessions(rows, local_sessions)
     if "producers" not in groups:
         rows = tuple(replace(row, inherited_roles=("producers",)) if "producers" in row.selected_roles else row
@@ -7697,6 +7708,7 @@ class LocalRoleSessions:
     model_session_names: dict[tuple[Path, str], str] = field(default_factory=dict)
     running_claude_folders: frozenset[Path] = frozenset()
     live_claude_accounts: frozenset[tuple[str, str]] = frozenset()
+    running_since: dict[Path, datetime] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -8263,11 +8275,14 @@ class SessionModelReader:
 class CodexRoleProcess:
     pid: int
     activity: Literal["busy", "idle", "starting"]
+    started: str = ""
 
 
-def _local_codex_processes() -> dict[str, CodexRoleProcess]:
-    """Read native Codex conversations and pane activity once for this board."""
+def _local_codex_processes() -> dict[str | int, CodexRoleProcess]:
+    """Read native Codex activity by conversation ID or PID."""
+    from scripts.agents import pane_record
     from scripts.herdr import herdr
+    from scripts.message import process_table
 
     try:
         agents = herdr.Herdr(herdr.shared_session()).agents()
@@ -8279,9 +8294,90 @@ def _local_codex_processes() -> dict[str, CodexRoleProcess]:
         for agent in agents if agent.get("agent") == "codex"
         and isinstance(agent["agent_session"], herdr.ReportedAgentSession)
     }
-    wanted = next(iter(activities), "")
-    return {identity: CodexRoleProcess(pids[0], activities.get(identity, "idle"))
-            for identity, pids in herdr.codex_conversations(wanted=wanted).live.items() if pids}
+    observed: dict[str | int, CodexRoleProcess] = {}
+    try:
+        processes = process_table.snapshot()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return observed
+    for process in processes.values():
+        if (Path(process.command).name not in {"codex", "node", "nodejs"}
+                and not herdr.is_codex_process(process.arguments.split())):
+            continue
+        started = process_start.process_start(process.pid)
+        try:
+            arguments = pane_record.process_arguments(process.pid)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+        if not herdr.is_codex_process(arguments) or herdr.codex_managed_daemon(arguments):
+            continue
+        try:
+            native = herdr.native_process(process.pid, "codex")
+            if not isinstance(native.identity, herdr.LaunchArgument):
+                identity = native.current_identity
+                _ = observed.setdefault(identity, CodexRoleProcess(process.pid, activities.get(identity, "idle"), native.started))
+                continue
+        except herdr.CodexPaneStarting:
+            pass
+        except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+            try:
+                launch = herdr.codex_launch_identity(process.pid, "")
+            except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+                continue
+            if not isinstance(launch, (herdr.LaunchArgument, herdr.StartingCodexPane)):
+                continue
+        if isinstance(started, process_start.Started):
+            observed[process.pid] = CodexRoleProcess(process.pid, "idle", started.start)
+    return observed
+
+
+def _session_started_at(pid: int, identity: str) -> datetime | NoRunningSessionStart:
+    """Convert the live process start to the clock used by quota readings."""
+    if not identity:
+        process = process_start.process_start(pid)
+        if not isinstance(process, process_start.Started):
+            return NoRunningSessionStart()
+        identity = process.start
+    try:
+        if sys.platform == "darwin":
+            return datetime.strptime(identity, "%a %b %d %H:%M:%S %Y").replace(tzinfo=timezone.utc)
+        boot_time = time.clock_gettime(time.CLOCK_BOOTTIME)
+        age = boot_time - int(identity) / os.sysconf("SC_CLK_TCK")
+        if age >= 0:
+            return datetime.now(timezone.utc) - timedelta(seconds=age)
+    except (OSError, OverflowError, ValueError):
+        pass
+    return NoRunningSessionStart()
+
+
+class CodexLoadedStarts:
+    """Use the first live observation when a daemon gives no load time."""
+
+    def __init__(self) -> None:
+        self._lock: Lock = Lock()
+        self._checked_at: datetime | None = None
+        self._starts: dict[tuple[Path, str], datetime] = {}
+
+    def read(self) -> dict[tuple[Path, str], datetime]:
+        from scripts.message import codex_daemon
+
+        checked_at = datetime.now(timezone.utc)
+        try:
+            reads = codex_daemon.read_daemons(os.environ)
+        except conf.Unusable:
+            reads = []
+        seen_at = datetime.now(timezone.utc)
+        readable = {read.owner.home: read.sessions for read in reads
+                    if not isinstance(read.sessions, codex_daemon.DaemonUnreadable)}
+        with self._lock:
+            starts = {(home, session.thread_id): self._starts.get((home, session.thread_id), seen_at)
+                      for home, sessions in readable.items() for session in sessions}
+            if self._checked_at is None or checked_at >= self._checked_at:
+                self._checked_at = checked_at
+                self._starts = {key: at for key, at in self._starts.items() if key[0] not in readable} | starts
+            return starts
+
+
+_codex_loaded_starts = CodexLoadedStarts()
 
 
 def _session_config_dir(pid: int) -> account.ConfiguredClaudeFolder | account.NoAccountSetting | account.ProcessEnvironmentUnread:
@@ -8311,26 +8407,29 @@ def _moving_role_suffix(role: str, label: str, groups: GroupAccounts) -> str:
 
 @settings_report_scope()
 def _read_local_role_sessions(groups: GroupAccounts, *, include_workers: bool = True,
-                              include_models: bool = False) -> LocalRoleSessions:
+                              include_models: bool = False, include_session_starts: bool = False) -> LocalRoleSessions:
     """Read local membership, processes, and activity for counts and moves."""
     from scripts.herdr import herdr
 
     # One pane and process read serves every member in this read.
     with herdr.observation_snapshot(), SessionModelReader.status_scan(include_models=include_models) as model_reader:
         return _observed_role_sessions(groups, include_workers=include_workers, include_models=include_models,
+                                       include_session_starts=include_session_starts,
                                        model_reader=model_reader)
 
 
 def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, include_models: bool,
-                            model_reader: SessionModelReader) -> LocalRoleSessions:
+                            model_reader: SessionModelReader, include_session_starts: bool = False) -> LocalRoleSessions:
     from scripts.message import sessions
     from scripts.herdr import pane_launch
     from scripts.production import session_staff, staff
 
+    checked_at = datetime.now(timezone.utc)
     inputs = {sessions.sessions_dir(), pane_launch.record_directory()}
     counts: dict[tuple[Path, str], dict[str, session_state.SessionState]] = {}
     models: dict[tuple[Path, str], ObservedSessionModel] = {}
     names: dict[tuple[Path, str], str] = {}
+    running_since: dict[Path, datetime] = {}
     launches: dict[str, pane_launch.PaneLaunch] = {}
     try:
         membership = staff.local_snapshot()
@@ -8375,6 +8474,10 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         if include_models:
             names[directory, identity] = " ".join(name.splitlines()).strip() or identity[:8]
 
+    def record_start(directory: Path, start: datetime | NoRunningSessionStart) -> None:
+        at = start if isinstance(start, datetime) else checked_at
+        running_since[directory] = min(running_since.get(directory, at), at)
+
     registry = sessions.read_registry(dependencies=inputs.add)
     running = sessions.running_sessions(registry=registry)
     settings_by_pid = {pid: _session_config_dir(pid) for pid in dict.fromkeys(session["pid"] for session in running)}
@@ -8389,6 +8492,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         directory = setting.path if isinstance(setting, account.ConfiguredClaudeFolder) else None
         if directory is not None:
             running_claude_folders.add(directory)
+            if include_session_starts:
+                record_start(directory, _session_started_at(session["pid"], session.get("procStart", "")))
         owner = membership.by_current_session(identity)
         candidates = [launch for reference, launch in launches.items()
                       if owner is not None and reference in (owner.id, owner.current_session)]
@@ -8481,17 +8586,33 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     codex_producers = [member for member in staff.active(membership, "producer")
         if local_member(member) and isinstance(settings := producer_settings(member), models_registry.LaunchSettings)
         and settings.kind == "codex"]
-    if unobserved_workers or codex_producers or open_codex_workers:
+    if include_session_starts or open_codex_workers or unobserved_workers or codex_producers:
         codex_processes = _local_codex_processes()
+        default_codex_home = accounts_home() / ".codex"
+
+        @cache
+        def codex_directory(process: CodexRoleProcess) -> Path | account.ProcessEnvironmentUnread:
+            setting = account.process_codex_home(process.pid)
+            if isinstance(setting, account.ProcessEnvironmentUnread):
+                return setting
+            return setting.home if isinstance(setting, account.ProcessCodexHome) else default_codex_home
+
+        if include_session_starts:
+            for (directory, _), start in _codex_loaded_starts.read().items():
+                record_start(directory, start)
+            for identity, process in codex_processes.items():
+                directory = codex_directory(process)
+                if (isinstance(directory, Path) and (isinstance(identity, str)
+                        or process_start.process_start(process.pid) == process_start.Started(process.started))):
+                    record_start(directory, _session_started_at(process.pid, process.started))
         for identity, directory in open_codex_workers.items():
             process = codex_processes.get(identity)
             record_codex_model(directory, identity, process.pid if process else 0)
         for member in unobserved_workers:
             if process := codex_processes.get(member.current_session):
-                setting = account.process_codex_home(process.pid)
-                if isinstance(setting, account.ProcessEnvironmentUnread):
+                directory = codex_directory(process)
+                if isinstance(directory, account.ProcessEnvironmentUnread):
                     continue
-                directory = setting.home if isinstance(setting, account.ProcessCodexHome) else accounts_home() / ".codex"
                 counts.setdefault((directory, "workers"), {})[member.current_session] = session_state.classify(
                     member, session_state.LiveActivity(process.activity), detached=detached)
                 record_name(directory, member.current_session, member.name)
@@ -8499,10 +8620,9 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         for member in codex_producers:
             activity: session_state.LiveActivity | session_state.NoLiveSession = session_state.NoLiveSession()
             if process := codex_processes.get(member.current_session):
-                setting = account.process_codex_home(process.pid)
-                if isinstance(setting, account.ProcessEnvironmentUnread):
+                directory = codex_directory(process)
+                if isinstance(directory, account.ProcessEnvironmentUnread):
                     continue
-                directory = setting.home if isinstance(setting, account.ProcessCodexHome) else accounts_home() / ".codex"
                 activity = session_state.LiveActivity(process.activity)
             else:
                 home = member.home.path if isinstance(member.home, staff.SessionHome) else agent_accounts.observe_workers_home()
@@ -8516,7 +8636,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             record_codex_model(directory, member.current_session, process.pid if process else 0)
     return LocalRoleSessions(counts, members, tuple(str(path) for path in sorted(inputs)),
                              tuple(session_lines), (), bool(registry.unreadable), frozenset(live), models, names,
-                             frozenset(running_claude_folders), live_claude_accounts)
+                             frozenset(running_claude_folders), live_claude_accounts, running_since)
 
 
 def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSessions) -> tuple[tuple[StatusRow, ...], tuple[str, ...]]:
@@ -8546,8 +8666,11 @@ def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSession
             models[role] = role_models
             if role_named:
                 named[role] = tuple(role_named)
+        homes = row.codex_homes_with_same_login or (directory,)
+        start = min((observed.running_since[home] for home in homes if home in observed.running_since), default=None)
         counted.append(replace(row, roles=roles,
             has_running_claude_session=row.tool == "claude" and directory in observed.running_claude_folders,
+            running_since=start if start is not None else NoRunningSessionStart(),
             sessions=tuple(AccountSessionDocument(session=identity, state=state) for identity, state in sorted(members.items())),
             selected_roles=tuple(role for role in row.roles if role != "spare"),
             models_by_role=models,

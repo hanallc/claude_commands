@@ -445,7 +445,7 @@ class FloorSweepCommandTests(OffloadCommandFixture):
                 _ = process.communicate(timeout=20)
         self.assertEqual(process.returncode, 128 + signal.SIGTERM, output)
         self.assertNotIn("mac_test: floor sweep", output)
-        self.assertFalse(self.claim_file.exists())
+        self.assertFalse(self.claim_file.exists(), output)
         locks = list(self.state_directory.glob("floor-sweep-*.lock"))
         self.assertEqual(len(locks), 1)
         for path in [*locks, state_lock]:

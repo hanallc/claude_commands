@@ -761,6 +761,22 @@ def _current_credits(row: accounts.StatusRow) -> run_out.CurrentCreditBalance:
     return run_out.CreditBalanceUnavailable()
 
 
+def _has_reading_since_session_start(row: accounts.StatusRow, inputs: accounts.AccountUsageRateInputs,
+                                     current: run_out.Reading | run_out.WeeklyReadingUnavailable) -> bool:
+    start = row.running_since
+    if not isinstance(start, datetime):
+        return False
+    start = start.replace(microsecond=0)
+    history, label = inputs.history, row.label
+    current_times = (current.at if isinstance(current, run_out.Reading) else None,
+                     row.credit_read_at, row.claude_credit_read_at)
+    if any(isinstance(at, datetime) and start <= at <= inputs.now for at in current_times):
+        return True
+    return any(start <= reading.at <= inputs.now
+               for series in (history.weekly, history.credits, history.claude_spend)
+               for reading in series.get(label, ()))
+
+
 @dataclass(frozen=True)
 class ClaudeEmptyForecast:
     empty: run_out.RunOut
@@ -897,10 +913,14 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         if row.tool == "claude":
             claude_empty = _claude_empty_forecast(row, empty, empty_title, rate_inputs, reset)
             empty, empty_title = claude_empty.empty, claude_empty.title
-        empty_text = _empty_cell(empty, reading.zone, now, tone=left_tone, title=empty_title)
-        rate_text = f"{rate:.1f}{rate_unit}" if rate is not None else _forecast_dash("No usage rate is available.")
         weekly_left = _shown_weekly_left(row, current, reset, rate if rate_unit == "%" else None,
                                          rate_inputs.history.weekly.get(label, []), now)
+        if not _has_reading_since_session_start(row, rate_inputs, current):
+            forecast, rate, empty_title = run_out.NoUsageRate(), None, ""
+            if isinstance(empty, run_out.RunOutAt):
+                empty = run_out.weekly_run_out(forecast, reset, current, now)
+        empty_text = _empty_cell(empty, reading.zone, now, tone=left_tone, title=empty_title)
+        rate_text = f"{rate:.1f}{rate_unit}" if rate is not None else _forecast_dash("No usage rate is available.")
         left_spans = _left_spans(cells["left"], weekly_left)
         left = _spans(left_spans)
         if alert := alerts.get(label):
