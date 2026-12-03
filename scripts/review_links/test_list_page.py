@@ -4148,6 +4148,25 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertIs(the_list.mark_read(MORTY.id, item.id, source=the_list.PAGE_SOURCE).state,
                       the_list.ItemState.WORKING)
 
+        item = the_list.update(MORTY.id, item.id, {"owner": OWNER.id}, source="morty")
+        _ = conf.path("the_list").write_text("# whole: 1..\nmax_chars.latest_status=200\n")
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        updates = ((OWNER, "The layout fits.", ()), (MORTY, "The labels fit.", ("--source", "morty")))
+        for caller, words, source_options in updates:
+            with self.subTest(question_update=caller.name):
+                with patch.object(staff, "caller_identity", return_value=caller.current_session):
+                    self.assertEqual(the_list.main(["update", "--id", item.id, "--latest-status", words,
+                                                    *source_options]), 0)
+                current = the_list.load(MORTY.id, item.id)
+                before = list_page.saved_action_state(MORTY.id, item.id, status=status)
+                self.assertEqual((before["item_state"], before["unread"], before.get("unread_answer")),
+                                 ("Working", "true", "false"))
+                _ = list_page.submit(status.root, urlencode(self.rendered_list_read(current, status)), status)
+                after = list_page.saved_action_state(MORTY.id, item.id, status=status, include_detail=True)
+                self.assertEqual((after["item_state"], after["unread"], after.get("unread_answer")),
+                                 ("Working", "false", "false"))
+                self.assertNotIn('value="read">Mark read</button>', after.get("detail_html", ""))
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_answers_chip_includes_a_parked_question_with_a_new_reply(self) -> None:
         key = "submission/question/parked-and-answered"

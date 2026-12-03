@@ -3628,7 +3628,7 @@ def question_visibility(keeper: staff.StaffId, item: ListItem,
     if not unanswered:
         return WaitingForAnswer() if _native_answer_pending(item) else QuestionAttention()
     waiting = (item.question_kind is NoQuestionItem.ORDINARY
-               or not question_can_mark_read(item, unread_answer_ids(item)))
+               or item.state is not ItemState.ANSWERED and not unread_answer_ids(item))
     failed: set[str] = set()
     for question in unanswered:
         target = list_question_target(keeper, item, question.recipient_id(keeper))
@@ -7903,9 +7903,10 @@ NEW_ANSWER_REFUSAL = "A new answer arrived. Read it, then press Mark read again.
 
 def question_can_mark_read(item: ListItem, unread_answers: frozenset[UnreadAnswerId], *,
                            shown_linked_answer: bool = False) -> bool:
-    """Allow acknowledgment of a reply in every question state."""
+    """Allow a read of a question update or reply."""
     return (item.question_kind is not NoQuestionItem.ORDINARY
-            and (item.state is ItemState.ANSWERED or bool(unread_answers) or shown_linked_answer))
+            and (item.state is ItemState.ANSWERED or isinstance(item.unread_since, datetime)
+                 or bool(unread_answers) or shown_linked_answer))
 
 
 def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
@@ -9255,20 +9256,44 @@ OWNER_REFUSAL = "owner must name a showrunner, unit or producer staff id"
 
 
 def _check_cli_description_size(keeper: staff.StaffId, identity: str, description: str) -> None:
+    def field_size(value: str) -> int:
+        # Match the form encoding of URLSearchParams.
+        return len(quote_plus(value, safe="*").replace("~", "%7E"))
+
+    def form_size(old_words: str) -> int:
+        words = json.dumps([old_words, "x"], ensure_ascii=False, separators=(",", ":"))
+        return form_overhead + field_size(words)
+
+    form_overhead = len(urlencode({"keeper": "", "id": "", "request": "0" * 32 + "." + "0" * 32,
+                                   "token": "0" * 64, "action": "edit-description", "words": "", "until": ""}))
+    form_overhead += field_size(identity)
+    keeper_size = field_size(keeper)
+    root = record_store.state_root()
+    limit = conf.read("the_list").origin("max_chars.latest_status", conf.positive_whole)
+    try:
+        name_max = os.pathconf(root, "PC_NAME_MAX")
+    except OSError:
+        name_max = -1
+    if isinstance(limit, conf.UsableLiveValue) and name_max > 0:
+        # A character uses at most four UTF-8 bytes. The form can triple each byte.
+        longest_words = 12 * max(limit.value, len(description))
+        longest_keeper = max(keeper_size, 3 * name_max)
+        if form_size("") + longest_words + longest_keeper <= LIST_POST_MAX_BYTES:
+            return
+
     physical = list_folder_identity(keeper)
-    aliases = (path.parent.name for path in record_store.state_root().glob("*/list")
-               if record_store.folder_identity(path) == physical)
     # Studio can use another keeper for the same List folder.
-    longest_keeper = max(chain((keeper,), aliases),
-                         key=lambda candidate: len(quote_plus(candidate, safe="*").replace("~", "%7E")))
-    words = json.dumps([description, "x"], ensure_ascii=False, separators=(",", ":"))
-    body = urlencode({"keeper": longest_keeper, "id": identity, "request": "0" * 32 + "." + "0" * 32,
-                      "token": "0" * 64, "action": "edit-description", "words": words, "until": ""})
-    # Count the bytes that URLSearchParams sends for a tilde or an asterisk.
-    size = len(body) + 2 * (body.count("~") - body.count("%2A"))
-    if size > LIST_POST_MAX_BYTES:
-        limit = f"{LIST_POST_MAX_BYTES:,}"
-        raise ListError(f"The description must leave room for an edit in the List page's {limit}-byte form limit.")
+    for path in root.glob("*/list"):
+        if record_store.folder_identity(path) != physical:
+            continue
+        try:
+            alias_size = field_size(path.parent.name)
+        except UnicodeEncodeError:
+            continue
+        keeper_size = max(keeper_size, alias_size)
+    if form_size(description) + keeper_size > LIST_POST_MAX_BYTES:
+        byte_limit = f"{LIST_POST_MAX_BYTES:,}"
+        raise ListError(f"The description must leave room for an edit in the List page's {byte_limit}-byte form limit.")
 
 
 def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evidence: str | None) -> ItemChanges:

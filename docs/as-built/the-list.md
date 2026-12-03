@@ -130,7 +130,9 @@ Reading a linked change answer keeps the item state and saves no next-step notic
 When a save fails with a refusal, the linked item dialog refreshes in place and keeps the draft.
 After a title conflict, the next save uses the current title as its starting value.
 A Question that waits for nate offers **Mark read** when either source has an unread answer.
-The List refuses **Mark read** if a linked answer arrives after the form loads.
+Studio also offers **Mark read** when an owner or producer update makes a Question unread.
+Reading an update without an unread answer clears the unread mark and keeps the Question state.
+The List refuses **Mark read** if an answer arrives after the form loads.
 A parked item with an unread change answer appears under **Needs me**.
 
 `investigation.py file` files an Investigation on the List.

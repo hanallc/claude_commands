@@ -510,6 +510,24 @@ class TheListTests(unittest.TestCase):
                 _ = list_page.save_action(self.root, body)
                 self.assertEqual(the_list.load(MORTY.id, item.id).description, "x")
 
+        alias_folder = record_store.state_root() / os.fsdecode(b"\xff") / "list"
+        alias_folder.parent.mkdir()
+        alias_folder.symlink_to(path.parent, target_is_directory=True)
+        item = self.add()
+        with self.subTest(description="default limit with an invalid alias"):
+            _ = self.list_config.write_text(settings.replace("max_chars.latest_status=70000", "max_chars.latest_status=200"))
+            self.assertEqual(self.command("update", "--id", item.id, "--description", "Check the layout.",
+                                          "--source", "morty"), (0, "", ""))
+            self.assertEqual(the_list.load(MORTY.id, item.id).description, "Check the layout.")
+        with self.subTest(description="oversize with an invalid alias"):
+            _ = self.list_config.write_text(settings)
+            before_item = the_list.load(MORTY.id, item.id)
+            code, output, errors = self.command("update", "--id", item.id, "--description", "界" * 12_000,
+                                                "--source", "morty")
+            self.assertEqual((code, output), (1, ""))
+            self.assertRegex(errors, too_large)
+            self.assertEqual(the_list.load(MORTY.id, item.id), before_item)
+
     def test_image_answer_retry_keeps_the_original_producer_and_a_later_state(self) -> None:
         item = self.add(changes={"producer": BOB.id, "state": the_list.ItemState.WORKING, "marks": frozenset({the_list.ItemMark.NEEDS_ME}),
                                  "eta": the_list.EtaStatus.WAITING_FOR_NATE, "next_step": "Check the results."})
@@ -5841,6 +5859,30 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 if page:
                     receipt = the_list.load(MORTY.id, item.id).log[-2].what
                     self.assertEqual(receipt, the_list.PageRequest("read", "read", ""))
+
+        key = "question/check-the-layout"
+        exchange = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
+            list_exchange.Direction.QUESTION_TO_NATE, "Which layout fits?", START, RUNNER.id, list_exchange.Nate.USER,
+            list_exchange.ExchangeAnswer("Use the wide layout.", START, list_exchange.AnswerRead.READ))
+        with the_list.lock_exchange_source(key) as source:
+            row = the_list.file_exchanges(source, (exchange,), exchange.question, linked=the_list.NextNumber.AVAILABLE,
+                                          owner=RUNNER.id, members=staff.snapshot())
+        identity = f"L{row.number}"
+        updates = ((RUNNER, "The layout fits.", ()), (MORTY, "The labels fit.", ("--source", "morty")))
+        for caller, words, source_options in updates:
+            with self.subTest(question_update=caller.name):
+                with patch.dict(os.environ, {"CODEX_THREAD_ID": caller.current_session}):
+                    self.assertEqual(self.command("update", "--id", identity, "--latest-status", words,
+                                                  *source_options), (0, "", ""))
+                item = the_list.load(row.keeper, identity)
+                self.assertIs(item.state, the_list.ItemState.WORKING)
+                self.assertEqual(the_list.unread_answer_ids(item), set())
+                target = the_list.unread_update(item)
+                self.assertIsInstance(target, the_list.UnreadUpdate)
+                saved = the_list.mark_read(row.keeper, identity, source=the_list.PAGE_SOURCE, update=target)
+                self.assertIs(saved.state, item.state)
+                self.assertIs(the_list.unread_update(saved), the_list.NoUnreadUpdate.ABSENT)
+                self.assertEqual(saved.log[-1].what, the_list.MarkedRead())
 
     def test_page_item_actions_save_the_notice_in_the_same_write(self) -> None:
         cases: tuple[tuple[Literal["remove", "park"], the_list.Parking], ...] = (
