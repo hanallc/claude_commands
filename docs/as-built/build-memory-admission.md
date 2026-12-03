@@ -666,7 +666,9 @@ The default is `on`.
 `off` stops a new push only. A push that was already sent can repeat until its alert clears.
 The Builds page continues to use the saved alert.
 
-The Build limits section shows one facts line under each machine heading, in `<div class="build-limit-facts">` below the state.
+The Build limits card follows the pressure pill and precedes the Target availability and memory cards.
+The card starts closed.
+It shows one facts line below the state for each machine heading in `<div class="build-limit-facts">`.
 The feed reads `machine_facts.read_facts(machine_facts.state_path())` once per render and passes it to `limits_view.build_limits(..., facts=)`.
 `limits_view.facts_line()` writes each line into `MachineLimits.facts` with the `facts_*` words in `PAGE_WORDS`.
 Examples: natedev `load 52.7/32 · battery 100% charged · not in use`, Mac `link 3 ms · load 19.6/12 · battery 85% · in use`, AWS `no box running`.
