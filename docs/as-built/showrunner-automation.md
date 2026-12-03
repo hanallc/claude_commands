@@ -737,7 +737,10 @@ An empty optional time removes that time.
 9. Ask nate for a Go with `ask L<n> --kind go|approval --target <staff id> --what <text> --why <text> [--config]`.
 10. Withdraw an open ask with `withdraw-ask L<n> --ask A<k> --reason "<text>"`.
     `withdraw-ask` works on a closed item and keeps the item closed.
-11. Set the top priority item with `top-priority --id L<n>`.
+11. Show your top priority item with `top-priority`.
+    The command prints the item number and title, state, ETA, owner, and latest status on five lines.
+    It prints one line when the producer has no priority or the item is Closed or unavailable.
+    Set the top priority item with `top-priority --id <n>` and get the same five lines.
     A producer can name only its own item. Morty can name the item of any producer.
 
 `ask` adds an `Ask` to the item's `asks` field and prints `L<n> A<k>`.

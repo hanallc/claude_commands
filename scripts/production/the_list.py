@@ -9447,8 +9447,8 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     _ = withdrawal.add_argument("id", help="the List item ID, such as L1")
     _ = withdrawal.add_argument("--ask", required=True, help="the ask ID, such as A1")
     _ = withdrawal.add_argument("--reason", required=True, help="why the ask is no longer needed")
-    top = commands.add_parser("top-priority", help="set or clear the top priority item of its producer")
-    _ = top.add_argument("--id", required=True, help="the List item ID, such as L1")
+    top = commands.add_parser("top-priority", help="show, set, or clear a producer's top priority item")
+    _ = top.add_argument("--id", help="the List item ID, such as L1")
     _ = top.add_argument("--clear", action="store_true", help="clear the named top priority item")
     tag = commands.add_parser("tag", help="add or remove a tag")
     _ = tag.add_argument("--id", required=True)
@@ -9558,14 +9558,43 @@ def _cli_open_ask(args: argparse.Namespace, record: staff.StaffSnapshot, keeper:
     print(f"{identity} {opened.ask_id}")
 
 
+def _print_top_priority(item: ListItem, record: staff.StaffSnapshot) -> None:
+    owner = record.by_id(item.owner) if not isinstance(item.owner, UnassignedOwner) else None
+    status = " ".join(item.latest_status.splitlines()) or "—"
+    print(f"{item.id} {item.title}", f"State: {item.state.value}", f"ETA: {eta_text(item.eta)}",
+          f"Owner: {owner.name if owner is not None else item.owner}", f"Latest status: {status}", sep="\n")
+
+
+def _show_saved_top_priority(caller: staff.StaffRow, record: staff.StaffSnapshot) -> None:
+    if isinstance(priority := caller.top_item, staff.NoTopItem):
+        print(f"{caller.name} has no top priority item.")
+        return
+    identity = f"L{priority.number}"
+    keeper = record_store.list_keeper(conf.read_or_repository("console"), record)
+    try:
+        item = load(keeper.id, identity) if keeper is not None else None
+    except (ListError, OSError):
+        item = None
+    if item is None:
+        print(f"Cannot load {caller.name}'s top priority item {identity}.")
+        return
+    if item.state is ItemState.CLOSED:
+        print(f"{caller.name}'s top priority item {identity} is Closed.")
+        return
+    _print_top_priority(item, record)
+
+
 def main(argv: list[str] | None = None) -> int:
     from scripts.review_links import page_question
 
     parser = _parser(os.path.basename(sys.argv[0]))
     args = parser.parse_args(argv)
     name = cast(str, args.command)
+    top_priority_id = cast(str | None, args.id) if name == "top-priority" else None
     if name in ("link", "unlink") and not cast(list[ReviewByShownId | ReviewByKey], args.reviews):
         parser.error("use --review or --review-key")
+    if name == "top-priority" and cast(bool, args.clear) and top_priority_id is None:
+        parser.error("top-priority --clear requires --id")
     try:
         source = cast(str | None, getattr(args, "source", None))
         if source is not None and source_without_clock(source) != source:
@@ -9608,6 +9637,9 @@ def main(argv: list[str] | None = None) -> int:
             return _cli_queue(args, record, caller)
         if caller.kind != "producer" and name not in ("ask", "close", "go-result", "go-close-in-tab"):
             raise ListError("the current session must be a producer")
+        if name == "top-priority" and top_priority_id is None:
+            _show_saved_top_priority(caller, record)
+            return 0
         if name == "answer":
             identity, question = cast(str, args.id), cast(str, args.question)
             answer_morty = _active_morty(record)
@@ -9765,16 +9797,15 @@ def main(argv: list[str] | None = None) -> int:
                 reopened = not_fixed(keeper, identity, words, reason, source=source)
             print(f"{identity} {reopened.state.value}")
             return 0
-        if name == "top-priority":
-            clear = cast(bool, args.clear)
-            write_top_item = clear_top_priority if clear else make_top_priority
-            item = write_top_item(keeper, _cli_item_id(cast(str, args.id)), assigned_to=assigned_to)
-            producer = record.by_id(item.producer)
-            producer_name = producer.name if producer is not None else item.producer
-            if clear:
+        if top_priority_id is not None:
+            identity = _cli_item_id(top_priority_id)
+            if cast(bool, args.clear):
+                item = clear_top_priority(keeper, identity, assigned_to=assigned_to)
+                producer = record.by_id(item.producer)
+                producer_name = producer.name if producer is not None else item.producer
                 print(f"{producer_name} has no top priority item.")
             else:
-                print(f"{item.id} is the top priority item of {producer_name}")
+                _print_top_priority(make_top_priority(keeper, identity, assigned_to=assigned_to), record)
             return 0
         if assigned_to is not AllItems.INCLUDED and name not in ("add", "park", "unpark", "close", "reopen"):
             raise ListError(f"only morty can run {name}")
