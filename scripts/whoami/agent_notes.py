@@ -662,7 +662,7 @@ def usage_only(*, poll_seconds: float = 0) -> None:
 
 
 def complete_local_groups(*, poll_seconds: float = 0, report_seconds: float) -> None:
-    """Complete this machine's off-target group members at the cadence of natedev's refusal pass."""
+    """Complete local moves from the host's plan at the refusal pass interval."""
     try:
         with locked_history(schedule_directory("group-completion")) as history:
             if isinstance(history, ScheduleBusy):
@@ -678,8 +678,10 @@ def complete_local_groups(*, poll_seconds: float = 0, report_seconds: float) -> 
                     print(f"group completion: {cadence.reason}", file=sys.stderr)
                     return
                 from scripts.accounts import refusal_watch
+                from scripts.accounts import accounts
                 from scripts.agents import stop_resume
 
+                accounts.recover_local_group_batches()
                 max_age = timedelta(seconds=COMPLETION_PLAN_INTERVALS * cadence.interval_seconds)
                 # Moves continue in their own process, as they do from the notes timer.
                 with stop_resume.detached_moves():

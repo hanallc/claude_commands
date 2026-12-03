@@ -198,11 +198,12 @@ class ObservedGroupSelectionChanged(Exception):
 
 
 @contextmanager
-def _write_for_selection(group: accounts.ClaudeGroup, expected: GroupSelection) -> Generator[accounts.GroupSelectionClaim]:
+def _write_for_selection(group: accounts.ClaudeGroup, expected: GroupSelection, *,
+                         completion: bool = False) -> Generator[accounts.GroupSelectionClaim]:
     with accounts.claim_group_selection(group) as claim:
-        if _read_group_selection(group) != expected:
+        if _read_group_selection(group) != expected or completion and accounts.group_completion_paused(group):
             raise ObservedGroupSelectionChanged()
-        yield claim
+        yield replace(claim, completion=True) if completion else claim
 
 
 @dataclass(frozen=True)
@@ -1339,9 +1340,19 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
             refusal_ids = sorted((session["session_id"], refusal.entry_id) for session, refusal, _ in group)
             transition = accounts.GroupTransition(uuid5(NAMESPACE_URL, json.dumps(refusal_ids)).hex,
                                                   move_origin, accounts.RecordedTransitionReason(why))
+            initial_batch = ""
             if not dry_run and group_name != "ungrouped":
-                transition = accounts.set_group_account(group_name, chosen.label, why=why, now=now,
-                                                        origin=move_origin, held_claim=held_claim)
+                startup = moves.HandMoveWait(group_name, chosen.label, moves.MoveInitiator.AUTOMATIC)
+                try:
+                    transition = accounts.set_group_account(group_name, chosen.label, why=why, now=now,
+                                                            origin=move_origin, held_claim=held_claim,
+                                                            move_id=startup.batch_id, hand_wait=startup,
+                                                            keep_claim=claim_scope)
+                except moves.GroupAdmissionClosed:
+                    lines.append(f"{group_name}: {moves.USER_STOP_REASON}")
+                    busy_groups.add(group_name)
+                    continue
+                initial_batch = startup.batch_id
             by_id = {session["session_id"]: refusal for session, refusal, _ in group}
             batches: dict[str, list[str]] = {}
             if group_name != "ungrouped":
@@ -1381,7 +1392,7 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
             for decision, members in batches.items():
                 available = _available_members(tuple(members)) if group_name == "ungrouped" else tuple(members)
                 intent = (moves.ExplicitMoveTarget.REQUESTED_ACCOUNT if group_name == "ungrouped"
-                          else moves.FollowGroupAccount(group_name))
+                          else moves.SelectedGroupMove(group_name, decision, initial_batch))
                 outcomes = accounts.move_sessions(available, chosen.label, why=why, cause="refusal",
                                                   intent=intent) if available else ()
                 for outcome in outcomes:
@@ -1429,7 +1440,8 @@ def _eligible_groups(selected_groups: accounts.GroupAccounts,
     """Map each committed group that this pass may complete to its selected account."""
     return {group: target for group in accounts.CLAUDE_GROUPS
             if group not in skipped and (group != "producers" or group in selected_groups)
-            and isinstance(target := accounts.group_label(selected_groups, group), str)}
+            and isinstance(target := accounts.group_label(selected_groups, group), str)
+            and not accounts.group_completion_paused(group)}
 
 
 def _completion_members(observed: Mapping[accounts.ClaudeGroup, list[accounts.LiveGroupMember]],
@@ -1502,21 +1514,26 @@ def _complete_groups(now: datetime, *, dry_run: bool, selected_groups: accounts.
                 else:
                     lines.extend(accounts.move_preview_line(session, target) for session in members)
             else:
-                try:
-                    with _write_for_selection(group_name, GroupSelection(target, transition)) as claim:
-                        if target_refused:
-                            lines.append(f"{group_name}: move refused: {target} holds an unresolved refusal")
-                            continue
-                        if isinstance(transition, accounts.NoGroupTransition):
-                            transition = accounts.set_group_account(group_name, target,
-                                why=f"complete {group_name} move to {target}", now=now, held_claim=claim)
-                except (accounts.GroupMoveBusy, ObservedGroupSelectionChanged):
-                    continue
-                outcomes = accounts.move_sessions(tuple(session.session_id for session in members), target,
-                    why=_completion_why(group_name, target, transition),
-                    cause=accounts.move_origin_fields(transition.origin)["cause"],
-                    intent=moves.FollowGroupAccount(group_name))
-                lines.extend(accounts.move_result_line(outcome) for outcome in outcomes)
+                with ExitStack() as startup_scope:
+                    initial_batch = ""
+                    try:
+                        with _write_for_selection(group_name, GroupSelection(target, transition), completion=True) as claim:
+                            if target_refused:
+                                lines.append(f"{group_name}: move refused: {target} holds an unresolved refusal")
+                                continue
+                            if isinstance(transition, accounts.NoGroupTransition):
+                                startup = moves.HandMoveWait(group_name, target, moves.MoveInitiator.AUTOMATIC)
+                                transition = accounts.set_group_account(group_name, target,
+                                    why=f"complete {group_name} move to {target}", now=now, held_claim=claim,
+                                    move_id=startup.batch_id, hand_wait=startup, keep_claim=startup_scope)
+                                initial_batch = startup.batch_id
+                    except (accounts.GroupMoveBusy, ObservedGroupSelectionChanged, moves.GroupAdmissionClosed):
+                        continue
+                    outcomes = accounts.move_sessions(tuple(session.session_id for session in members), target,
+                        why=_completion_why(group_name, target, transition),
+                        cause=accounts.move_origin_fields(transition.origin)["cause"],
+                        intent=moves.SelectedGroupMove(group_name, transition.move_id, initial_batch))
+                    lines.extend(accounts.move_result_line(outcome) for outcome in outcomes)
     return lines
 
 
@@ -1528,6 +1545,8 @@ class PlannedCompletion:
     cause: moves.MoveCause
     why: str
     selected_at: datetime | None
+    selection_id: str = ""
+    previous_selection: moves.PreviousGroupSelection | None = None
 
 
 @dataclass(frozen=True)
@@ -1541,6 +1560,8 @@ class PlannedCompletionDocument(TypedDict):
     cause: moves.MoveCause
     why: str
     selected_at: NotRequired[str]
+    selection_id: NotRequired[str]
+    previous_selection: NotRequired[dict[str, object]]
 
 
 class CompletionPlanDocument(TypedDict):
@@ -1563,16 +1584,19 @@ def _save_completion_plan(now: datetime, selected_groups: accounts.GroupAccounts
         except (accounts.AccountsError, OSError, ValueError):
             continue
         entry = PlannedCompletionDocument(target=target, cause=accounts.move_origin_fields(transition.origin)["cause"],
-                                          why=_completion_why(group_name, target, transition))
+                                          why=_completion_why(group_name, target, transition), selection_id=transition.move_id)
         if transition.at is not None:
             entry["selected_at"] = transition.at.isoformat()
+        previous = moves.read_previous_selection(group_name, transition.move_id)
+        if previous is not None:
+            entry["previous_selection"] = moves.encode_previous_group_selection(previous)
         candidates[group_name] = (GroupSelection(target, transition), entry)
 
     groups: dict[str, PlannedCompletionDocument] = {}
     with ExitStack() as claims:
         for group_name, (selection, entry) in candidates.items():
             try:
-                _ = claims.enter_context(_write_for_selection(group_name, selection))
+                _ = claims.enter_context(_write_for_selection(group_name, selection, completion=True))
             except (accounts.GroupMoveBusy, ObservedGroupSelectionChanged):
                 continue
             groups[group_name] = entry
@@ -1594,11 +1618,15 @@ def decode_completion_plan(text: str) -> CompletionPlan:
             raise ValueError("invalid completion plan group")
         entry = cast(dict[str, object], raw)
         target, cause, why, selected_at = entry.get("target"), entry.get("cause"), entry.get("why"), entry.get("selected_at")
+        selection_id = entry.get("selection_id", "")
         if (not isinstance(target, str) or cause not in ("refusal", "credits off", "by hand", "auto")
-                or not isinstance(why, str) or not isinstance(selected_at, (str, type(None)))):
+                or not isinstance(why, str) or not isinstance(selected_at, (str, type(None)))
+                or not isinstance(selection_id, str)):
             raise ValueError("invalid completion plan group")
         groups[group] = PlannedCompletion(target, cause, why,
-                                          _aware_time(selected_at) if selected_at is not None else None)
+                                          _aware_time(selected_at) if selected_at is not None else None, selection_id,
+                                          moves.decode_previous_group_selection(group, entry["previous_selection"])
+                                          if "previous_selection" in entry else None)
     return CompletionPlan(_aware_time(at), groups)
 
 
@@ -1633,6 +1661,8 @@ def complete_local_groups(now: datetime, *, max_age: timedelta,
             state = _load_state()
             latest_requests = None
             for group_name, planned in plan.groups.items():
+                if not planned.selection_id:
+                    continue
                 members = _available_group_members(_completion_members(
                     observed, group_name, planned.target, state,
                     lambda ids: session_refusals(ids, account_config=account_config)))
@@ -1645,7 +1675,8 @@ def complete_local_groups(now: datetime, *, max_age: timedelta,
                 if not members:
                     continue
                 outcomes = accounts.move_sessions(tuple(session.session_id for session in members), planned.target,
-                    why=planned.why, cause=planned.cause, intent=moves.FollowGroupAccount(group_name))
+                    why=planned.why, cause=planned.cause, intent=moves.SelectedGroupMove(
+                        group_name, planned.selection_id, previous_selection=planned.previous_selection))
                 lines.extend(accounts.move_result_line(outcome) for outcome in outcomes)
         return lines
 
@@ -1928,22 +1959,40 @@ def _apply_auto_move_check(rule: AutoMoveRule, selection: GroupSelection, check:
         if isinstance(admission, accounts.MoveRefused):
             lines = [_record_blocked_head(state, rule, TargetPreparationRefused(admission.reason), checked_at, False)]
         else:
-            _ = accounts.set_group_account(rule.group, action.to, why=why, now=now, origin=accounts.AutoOrigin(),
-                                           held_claim=claim)
-            _remove_auto_move_entries(frozenset({rule.entry_id}))
-            _ = state.get("auto_move_notices", {}).pop(rule.entry_id, None)
-            _ = state.get("auto_move_holds", {}).pop(rule.entry_id, None)
-            _save_state(state)
-            ids = tuple(member.session_id for member in members.get(rule.group, ()))
-            trigger = (f"{rule.to} reset" if isinstance(rule.at_reset, next_moves.TargetReset) else
-                       f"{selection.account} at {next_moves.format_next_move_threshold(rule.when.percent, rule.when.measure)}")
-            outcomes = accounts.move_sessions(ids, action.to, why=trigger, cause="auto",
-                                              intent=moves.FollowGroupAccount(rule.group)) if ids else ()
-            return [f"{rule.group}: {why}; move from {selection.account} to {action.to}",
-                    *(accounts.move_result_line(outcome) for outcome in outcomes)]
+            return _start_scheduled_move(rule, action, selection.account, members, state, now, claim, why)
     if not dry_run and state != before:
         _save_state(state)
     return lines
+
+
+def _scheduled_batch_id(rule: AutoMoveRule) -> str:
+    return uuid5(NAMESPACE_URL, f"accounts/scheduled-move/{rule.entry_id}").hex
+
+
+def _start_scheduled_move(rule: AutoMoveRule, action: AutoMoveRule, source: str,
+                          members: Mapping[accounts.ClaudeGroup, list[accounts.LiveGroupMember]], state: WatchState, now: datetime,
+                          claim: accounts.GroupSelectionClaim, why: str) -> list[str]:
+    startup = moves.HandMoveWait(rule.group, action.to, moves.MoveInitiator.AUTOMATIC, _scheduled_batch_id(rule))
+    with ExitStack() as startup_scope:
+        try:
+            transition = accounts.set_group_account(rule.group, action.to, why=why, now=now, origin=accounts.AutoOrigin(),
+                                                    held_claim=claim, move_id=startup.batch_id, hand_wait=startup,
+                                                    keep_claim=startup_scope)
+        except moves.GroupAdmissionClosed:
+            transition = None
+        _remove_auto_move_entries(frozenset({rule.entry_id}))
+        _ = state.get("auto_move_notices", {}).pop(rule.entry_id, None)
+        _ = state.get("auto_move_holds", {}).pop(rule.entry_id, None)
+        _save_state(state)
+        if transition is None:
+            return [f"{rule.group}: {moves.USER_STOP_REASON}"]
+        ids = tuple(member.session_id for member in members.get(rule.group, ()))
+        trigger = (f"{rule.to} reset" if isinstance(rule.at_reset, next_moves.TargetReset) else
+                   f"{source} at {next_moves.format_next_move_threshold(rule.when.percent, rule.when.measure)}")
+        outcomes = accounts.move_sessions(ids, action.to, why=trigger, cause="auto",
+                                          intent=moves.SelectedGroupMove(rule.group, transition.move_id, startup.batch_id)) if ids else ()
+    return [f"{rule.group}: {why}; move from {source} to {action.to}",
+            *(accounts.move_result_line(outcome) for outcome in outcomes)]
 
 
 @dataclass(frozen=True)
@@ -1989,6 +2038,12 @@ def _run_auto_moves_locked(now: datetime, *, source_readings: AutoMoveSourceRead
         return []
     configured = read_auto_move_rules()
     rules = [rule for rule in configured if isinstance(rule, AutoMoveRule)]
+    canceled = frozenset(rule.entry_id for rule in rules
+                         if moves.group_stop_request(rule.group, _scheduled_batch_id(rule), "") is not None)
+    if canceled:
+        if not dry_run:
+            _remove_auto_move_entries(canceled)
+        rules = [rule for rule in rules if rule.entry_id not in canceled]
     lines = [rule.reason for rule in configured if isinstance(rule, UnreadableNextMoveLog)]
     state = _load_state()
     original = deepcopy(state)

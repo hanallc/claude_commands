@@ -16,6 +16,7 @@ import unittest
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -46,7 +47,7 @@ class SingleSessionMoveNoticeTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        _ = self.enterContext(scratch_account_home(self.home, {}, clear=True))
+        _ = self.enterContext(scratch_account_home(self.home, {"XDG_STATE_HOME": str(self.home / "state")}, clear=True))
 
     def move_lines(self, kind: Literal["unit", "showrunner", "top-level"], target: str, *, dry_run: bool) -> list[str]:
         owner = inventory.ListedSession("session-alpha", 123, "fixture-start", "alpha", kind,
@@ -129,7 +130,7 @@ class GroupMoveLockTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        _ = cast(object, self.enterContext(scratch_account_home(home, {}, clear=True)))
+        _ = cast(object, self.enterContext(scratch_account_home(home, {"XDG_STATE_HOME": str(home / "state")}, clear=True)))
         _ = self.enterContext(redirect_stderr(io.StringIO()))
 
     def hand_wait(self) -> moves.HandMoveWait:
@@ -193,6 +194,78 @@ class GroupMoveLockTests(unittest.TestCase):
         self.assertFalse(record.active)
         self.assertIsInstance(record.members[0].state, moves.MemberMoveFailed)
 
+    def test_stopped_move_keeps_its_saved_end_and_member_counts(self) -> None:
+        now = datetime(2026, 12, 2, 12, tzinfo=timezone.utc)
+        end = now + timedelta(minutes=1)
+        rows = (
+            moves.MoveMemberProgress(moves.MoveMember("moved", "moved"),
+                                      moves.MemberMoved(end, end - now, "start", "claude5")),
+            moves.MoveMemberProgress(moves.MoveMember("skipped", "skipped"),
+                                      moves.MemberMoveFailed(end, timedelta(), "Stopped by nate", "claude5",
+                                                             failure_kind=moves.MoveFailureKind.USER_STOP),
+                                      source_account="claude4"),
+        )
+        progress = moves.MoveProgress("d" * 32, "units", "claude5", "", moves.MoveInitiator.CONSOLE, now, rows,
+                                      selection_id="e" * 32, stopped=moves.StoppedGroupMove("claude6", end, restored=True))
+        moves.write_move_progress(moves.TrackedMove(progress, moves.own_claim_owner(), end, ended=end))
+
+        finished = moves.read_tracked_move(progress.batch_id)
+        self.assertEqual(finished.ended, end)
+        self.assertEqual(finished.progress.selection_id, "e" * 32)
+        self.assertEqual(finished.progress.stopped, moves.StoppedGroupMove("claude6", end, restored=True))
+        self.assertEqual((finished.progress.moved_count, finished.progress.not_moved_count), (1, 1))
+        self.assertFalse(finished.progress.active)
+        self.assertEqual(finished.progress.members[1].source_account, "claude4")
+        skipped = finished.progress.members[1].state
+        assert isinstance(skipped, moves.MemberMoveFailed)
+        self.assertEqual((skipped.failure_kind, skipped.reason), (moves.MoveFailureKind.USER_STOP, "Stopped by nate"))
+
+    def test_stopping_a_batch_clears_only_its_unchanged_latest_requests(self) -> None:
+        obsolete = moves.LatestMoveRequest("a" * 32, "group:units")
+        newer = moves.LatestMoveRequest("b" * 32, "group:units")
+        cleared, replaced, unrelated = (fixture_runtime_id(name) for name in ("cleared", "replaced", "unrelated"))
+        moves.write_latest_request(cleared, obsolete)
+        moves.write_latest_request(replaced, obsolete)
+        moves.write_latest_request(unrelated, newer)
+        before = moves.pending_move_requests()
+        moves.write_latest_request(replaced, newer)
+        with patch.object(moves, "pending_move_requests", return_value=before):
+            moves.remove_group_batch_requests(obsolete.request_id)
+        self.assertIsInstance(moves.read_latest_request(cleared), moves.NoLatestMoveRequest)
+        self.assertEqual(moves.read_latest_request(replaced), newer)
+        self.assertEqual(moves.read_latest_request(unrelated), newer)
+
+    def test_stopping_a_batch_keeps_recovery_on_its_original_destination(self) -> None:
+        at = datetime(2026, 12, 2, 12, tzinfo=timezone.utc)
+        identity = fixture_runtime_id("stop-move-needs-recovery")
+        failure = moves.MemberMoveFailed(at, timedelta(), "The start failed.", "claude5", stopped=True)
+        interrupted = moves.MemberMoveFailed(at, timedelta(), "Stopped by nate", "claude5", stopped=True,
+                                             failure_kind=moves.MoveFailureKind.USER_STOP)
+        unconfirmed = moves.MemberMoveFailed(at, timedelta(), "The stop result was lost.", "claude5")
+        cases = (("resume failed", failure, False, failure),
+                 ("admission before the signal", moves.MemberMoving(at, "claude5"), True, interrupted),
+                 ("unconfirmed stop", unconfirmed, True, replace(unconfirmed, stopped=True)))
+        for index, (case, state, receipt, expected) in enumerate(cases, start=1):
+            with self.subTest(case=case):
+                batch = f"{index:032x}"
+                member = moves.MoveMemberProgress(moves.MoveMember(identity, "needs recovery"), state)
+                progress = moves.MoveProgress(batch, "units", "claude5", "", moves.MoveInitiator.CONSOLE, at, (member,))
+                moves.write_latest_request(identity, moves.LatestMoveRequest(batch, "group:units"))
+                if receipt:
+                    self.assertTrue(moves.record_group_admission(batch, identity, identity, "claude5"))
+                    self.assertFalse(moves.record_group_admission(batch, identity, identity, "claude6"))
+                    self.assertEqual(moves.group_admission_target(batch, identity), "claude5")
+                moves.finish_stopped_group_batch(moves.TrackedMove(progress, moves.own_claim_owner(), at),
+                                                moves.GroupStopRequest("claude6", "prior selection", at))
+
+                recovery = moves.read_latest_request(identity)
+                assert isinstance(recovery, moves.LatestMoveRequest)
+                self.assertNotEqual(recovery.request_id, batch)
+                self.assertEqual(recovery.target, "claude5")
+                finished = moves.read_tracked_move(batch)
+                self.assertEqual(finished.progress.members[0].state, expected)
+                self.assertEqual((finished.progress.moved_count, finished.progress.not_moved_count), (0, 1))
+
 
 class MoveRegistryTests(unittest.TestCase):
     home: Path = Path()
@@ -202,7 +275,7 @@ class MoveRegistryTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        _ = self.enterContext(scratch_account_home(self.home, {}, clear=True))
+        _ = self.enterContext(scratch_account_home(self.home, {"XDG_STATE_HOME": str(self.home / "state")}, clear=True))
         self.directory = session_records.sessions_dir()
         self.directory.mkdir(parents=True)
         _ = self.enterContext(patch.object(session_records, "process_start", return_value="generation"))
@@ -454,7 +527,7 @@ class MoveJournalTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        _ = cast(object, self.enterContext(scratch_account_home(self.home, {}, clear=True)))
+        _ = cast(object, self.enterContext(scratch_account_home(self.home, {"XDG_STATE_HOME": str(self.home / "state")}, clear=True)))
 
     def common(self, *, tool: str = "codex", subject: str = "workers") -> moves.MoveCommon:
         self.assertIn(tool, ("claude", "codex"))
@@ -1058,7 +1131,7 @@ class WorkerGroupPendingTests(StaffTestCase):
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"UNIT_RUN_DIR": "", "PLAN_DELEGATE_BOARD_DIR": ""})))
         home = Path(os.environ["HOME"])
         home.mkdir(parents=True, exist_ok=True)
-        _ = self.enterContext(scratch_account_home(home, {}, clear=False))
+        _ = self.enterContext(scratch_account_home(home, {"XDG_STATE_HOME": str(home / "state")}, clear=False))
         Path(os.environ["NOTIFIER_SESSIONS_DIR"]).mkdir(parents=True, exist_ok=True)
         _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
         _ = (home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "fixture@example.invalid"}}))
