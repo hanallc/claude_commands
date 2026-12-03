@@ -2418,7 +2418,7 @@ HAND_ORIGIN = HandOrigin()
 
 @dataclass(frozen=True)
 class RefusalOrigin:
-    window: Literal["weekly", "five_hour", "unknown"]
+    window: role_map.RecordedRefusalWindow
     reset: KnownReset | NoResetKnown = field(default_factory=NoResetKnown)
 
 
@@ -2432,7 +2432,7 @@ MoveOrigin = RefusalOrigin | HandOrigin | AutoOrigin
 
 class MoveOriginFields(TypedDict):
     cause: Literal["refusal", "by hand", "auto"]
-    window: Literal["weekly", "five_hour", "unknown"]
+    window: role_map.RecordedRefusalWindow
     reset: NotRequired[str]
 
 
