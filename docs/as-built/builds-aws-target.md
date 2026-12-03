@@ -2243,13 +2243,20 @@ Running shows the local preparation step on natedev while it has a reservation.
 After preparation releases the reservation, Running shows the repository, job and GPU machine.
 The held slot of the same run adds no row.
 The queue claim ID names the GPU trial folder under `~/.local/state/gpu-size-trial`.
-The box's `request.json` records its `instance_type` for the Machine cell.
+Before launch, the Machine cell uses the type from `online.json`, a single type in the trial's `request.json`, or the runner's `--box-type`.
+After launch, the feed uses the actual type from the selected box's `launch.json`.
+For older launch records, the feed uses the type from the online selection or the matching running booking.
 The box's `launch.json` supplies `launched_at` in epoch seconds and `spot_price` with `usd_per_hour` and `zone`.
 The feed uses those local records for the Cost cell.
 The feed uses the instance ID in `launch.json` when present.
 For older journals, the feed finds the instance ID in the running booking.
 The feed caches successful ledger reads by file version.
 After a failed read, the feed tries again on the next reading.
+
+A CPU gate row shows the box type pin or the only eligible configured type before selection.
+The gate's `launch.json` supplies the selected type before launch and the launched type after launch.
+The kept Hana CPU row uses the type in `hana/setup.json` for the assigned instance.
+The Machine cell shows `—` when the type is unknown.
 
 - `check`, `build` and `doc` run `cargo check`, `cargo build` and `cargo doc` on a standard Spot box.
 - `example` runs `cargo clippy` for the requested examples on a standard Spot box.
@@ -2259,9 +2266,9 @@ After a failed read, the feed tries again on the next reading.
 
 The standard guest uses the Standard Spot quota. It omits the NVIDIA drivers and the hardware Vulkan check.
 The worker counts pending and running Standard Spot instances by their default vCPUs.
-If the local table lacks a type, the worker requests its default vCPUs from EC2.
-This request requires `ec2:DescribeInstanceTypes` on the scaler identity.
-The worker skips a region if it cannot read a required count.
+The worker uses known vCPU counts for current families and supported burstable sizes. It requests other counts from EC2.
+The GPU trial scaler policy grants `ec2:DescribeInstanceTypes` after the next `deploy.py up`.
+If a lookup fails, the worker skips the region. A failure at the final quota check makes the worker try the next eligible offer.
 The GPU guest uses the G and VT Spot quota.
 
 `build` prints no binary path because the box ends with the step.

@@ -1735,6 +1735,7 @@ class FakeGpuAws:
         self.pending_types: dict[str, tuple[str, ...]] = {}
         self.spot_cpu_options: dict[str, dict[str, int]] = {}
         self.spot_default_vcpus: dict[str, int] = {}
+        self.denied_instance_type_regions: set[str] = set()
         self.instance_type_reads: list[tuple[str, tuple[str, ...]]] = []
         self.nextest_status = 'complete'
         self.nextest_exit = 0
@@ -1842,6 +1843,9 @@ class FakeGpuAws:
         elif operation == 'describe-instance-types':
             sizes = tuple(arguments[arguments.index('--instance-types') + 1:arguments.index('--output')])
             self.instance_type_reads.append((region, sizes))
+            if region in self.denied_instance_type_regions:
+                return subprocess.CompletedProcess(arguments, 255, '',
+                    'An error occurred (UnauthorizedOperation) when calling the DescribeInstanceTypes operation: fixture')
             reply = {'InstanceTypes': [
                 {'InstanceType': size, 'VCpuInfo': {'DefaultVCpus': self.spot_default_vcpus[size]}}
                 for size in sizes if size in self.spot_default_vcpus]}
@@ -2231,6 +2235,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 expected: dict[str, object] = {'region': region, 'zone': launched_zone}
                 if case != 'report write fails':
                     expected['instance'] = instance
+                    expected['instance_type'] = size
                 if case in ('AWS launch time', 'first describe has the launch time', 'later describe has the launch time',
                             'describe time write retries'):
                     expected['launched_at'] = launched_at
@@ -3110,16 +3115,17 @@ print('\n200', end='')
             't3.micro': {'CoreCount': 1, 'ThreadsPerCore': 2},
             'm5.2xlarge': {'CoreCount': 2, 'ThreadsPerCore': 2},
         }
-        self.fake.spot_default_vcpus = {'t3.micro': 2, 't3.nano': 2}
+        self.fake.spot_default_vcpus = {'m4.large': 2, 'c4.8xlarge': 36}
         for size, first_quota, second_quota, running, pending, excluded, price, quota_code, reads in (
             ('g6.2xlarge', 20, 8, 'g6.xlarge', 'vt1.3xlarge', (), '.4', 'L-3819A6DF', []),
             ('c7a.4xlarge', 20, 16, 'c7a.xlarge', 'm7a.xlarge',
              ('g6.xlarge', 'vt1.3xlarge', 'p5.48xlarge', 'x2idn.16xlarge',
               'dl1.24xlarge', 'inf2.xlarge', 'trn1.32xlarge'), '.24', 'L-34B43A08', []),
-            ('c7a.4xlarge', 21, 16, 't3.micro', 'm7a.xlarge', (), '.24', 'L-34B43A08', [(first, ('t3.micro',))]),
-            ('c7a.4xlarge', 20, 16, 't3.small', 't3.nano', (), '.24', 'L-34B43A08',
-             [(first, ('t3.nano', 't3.small'))]),
+            ('c7a.4xlarge', 21, 16, 't3.micro', 'm7a.xlarge', (), '.24', 'L-34B43A08', []),
+            ('c7a.4xlarge', 20, 16, 'm4.large', 'c5.metal', (), '.24', 'L-34B43A08',
+             [(first, ('c5.metal', 'm4.large'))]),
             ('c7a.4xlarge', 20, 16, 'm5.2xlarge', '', (), '.24', 'L-34B43A08', []),
+            ('c7a.4xlarge', 48, 16, 'c4.8xlarge', '', (), '.24', 'L-34B43A08', [(first, ('c4.8xlarge',))]),
         ):
             with self.subTest(size=size, running=running):
                 self.fake.quotas = {first: first_quota, second: second_quota}
@@ -3216,32 +3222,55 @@ print('\n200', end='')
         self.assertIsInstance(select({}), trial.NoEligibleHanaGpuOffer)
 
     def test_hana_retries_in_another_region_after_a_spot_quota_refusal(self) -> None:
-        size = 'g6.2xlarge'
         first, second, _third = conf.read('cloud_gate').words('spot_candidate_regions')
-        self.fake.quotas = {first: 8, second: 8}
         self.add_nextest_zone(first + 'b')
-        self.fake.zone_prices[first, size] = {first + 'a': Decimal('.2'), first + 'b': Decimal('.3')}
-        self.fake.live_prices[second, size] = Decimal('.4')
-        self.fake.launch_errors[first, size] = (
-            'An error occurred (MaxSpotInstanceCountExceeded) when calling the RunInstances operation: fixture')
-        code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
-        self.assertEqual(code, 0, errors)
-        self.assertEqual([request[0] for request in self.fake.launch_requests], [first, second])
-        first_launch = self.fake.events.index('run-instances')
-        self.assertEqual(self.fake.events[:first_launch].count('describe-instance-type-offerings'), 2)
-        retry_events = self.fake.events[first_launch + 1:]
-        self.assertNotIn('describe-instance-type-offerings', retry_events)
-        self.assertEqual(retry_events.count('describe-spot-price-history'), 1)
-        self.assertEqual([event for event in retry_events if event.startswith('get-service-quota:')],
-                         ['get-service-quota:' + second])
-        refused, launched = self.book.read_snapshot().gate_reservations
-        self.assertEqual((refused.region, launched.region), (first, second))
-        self.assertNotEqual(refused.attempt, launched.attempt)
-        self.assertIsInstance(refused.state, ledger.GateAbsent)
-        self.assertIsInstance(launched.state, ledger.GateTerminated)
-        self.assertEqual(self.fake.events.count('put-object'), 5)
-        self.assertNotIn('put-object', retry_events)
-        self.assertNotIn('describe-spot-instance-requests', self.fake.events)
+        upload = self.worker.artifacts
+        for size, vcpus, next_zone_price, next_region_price, refusal_event, launch_regions in (
+            ('g6.2xlarge', 8, '.3', '.4', 'run-instances', [first, second]),
+            ('c7a.4xlarge', 16, '.22', '.24', 'describe-instance-types', [second]),
+        ):
+            with self.subTest(refusal=refusal_event):
+                self.fake.quotas = {first: vcpus, second: vcpus}
+                self.fake.zone_prices[first, size] = {first + 'a': Decimal('.2'), first + 'b': Decimal(next_zone_price)}
+                self.fake.live_prices[second, size] = Decimal(next_region_price)
+                self.fake.events.clear()
+                self.fake.launch_requests.clear()
+                self.fake.objects.clear()
+                booking_start = len(self.book.read_snapshot().gate_reservations)
+                if refusal_event == 'run-instances':
+                    self.fake.launch_errors[first, size] = (
+                        'An error occurred (MaxSpotInstanceCountExceeded) when calling the RunInstances operation: fixture')
+                    code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
+                    self.assertEqual(code, 0, errors)
+                else:
+                    def deny_lookup_after_upload(folder: Path, online: dict[str, object]) -> None:
+                        upload(folder, online)
+                        if online['region'] == first:
+                            self.fake.used_types[first] = ('c5.metal',)
+                            self.fake.denied_instance_type_regions.add(first)
+
+                    request = trial.HanaGpuRequest(('--workspace',), (size,), step=trial.CargoStep('check'))
+                    with (self.hana_run_fixture(request.instance_types, request.arguments, step=request.step),
+                          mock.patch.object(self.worker, 'artifacts', side_effect=deny_lookup_after_upload)):
+                        result = trial.run_nextest(self.root, 'a' * 40, request)
+                    self.assertEqual(result.exit_code, 0)
+                    self.assertEqual(self.fake.instance_type_reads, [(first, ('c5.metal',))])
+                self.assertEqual([request[0] for request in self.fake.launch_requests], launch_regions)
+                refusal = self.fake.events.index(refusal_event)
+                self.assertEqual(self.fake.events[:refusal].count('describe-instance-type-offerings'), 2)
+                retry_events = self.fake.events[refusal + 1:]
+                self.assertNotIn('describe-instance-type-offerings', retry_events)
+                self.assertEqual(retry_events.count('describe-spot-price-history'), 1)
+                self.assertEqual([event for event in retry_events if event.startswith('get-service-quota:')],
+                                 ['get-service-quota:' + second])
+                refused, launched = self.book.read_snapshot().gate_reservations[booking_start:]
+                self.assertEqual((refused.region, launched.region), (first, second))
+                self.assertNotEqual(refused.attempt, launched.attempt)
+                self.assertIsInstance(refused.state, ledger.GateAbsent)
+                self.assertIsInstance(launched.state, ledger.GateTerminated)
+                self.assertEqual(self.fake.events.count('put-object'), 5)
+                self.assertNotIn('put-object', retry_events)
+                self.assertNotIn('describe-spot-instance-requests', self.fake.events)
 
     def add_nextest_zone(self, zone: str) -> None:
         regional = next(row for row in ledger.rows(self.deployment, 'regions') if row['region'] == self.fake.region)
