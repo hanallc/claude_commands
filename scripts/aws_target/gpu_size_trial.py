@@ -1624,22 +1624,11 @@ def toml_value(value: object) -> str:
     raise ValueError('Unsupported TOML value')
 
 
-def hana_junit_arguments(root: Path, source: Path, report: Path, arguments: tuple[str, ...],
-                         build_options: tuple[str, ...]) -> tuple[list[str], tuple[str, ...]]:
-    """Set the report path in the config selected by the caller."""
+def hana_junit_arguments(root: Path, source: Path, report: Path) -> list[str]:
+    """Set the report path in a copy of the repository config."""
     config = source / '.config' / 'nextest.toml'
-    remaining = arguments
-    for index, option in enumerate(build_options):
-        if option == '--config-file' and index + 1 < len(build_options):
-            config = source / build_options[index + 1]
-            remaining = arguments[:index] + arguments[index + 2:]
-            break
-        if option.startswith('--config-file='):
-            config = source / option.partition('=')[2]
-            remaining = arguments[:index] + arguments[index + 1:]
-            break
     try:
-        text = config.read_text() if remaining != arguments or config.is_file() else ''
+        text = config.read_text() if config.is_file() else ''
         fields = mapping(cast(object, tomllib.loads(text)))
         profiles = mapping(fields.setdefault('profile', {}))
         _ = profiles.setdefault('default', {})
@@ -1651,8 +1640,8 @@ def hana_junit_arguments(root: Path, source: Path, report: Path, arguments: tupl
         _ = private_config.write_text(''.join(f'{toml_value(key)} = {toml_value(value)}\n'
                                               for key, value in fields.items()))
     except (OSError, ValueError):
-        return [], arguments
-    return ['--config-file', str(private_config)], remaining
+        return []
+    return ['--config-file', str(private_config)]
 
 
 def record_junit_start(path: Path, steps: dict[str, float]) -> None:
@@ -1689,7 +1678,7 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
     else:
         environment.update(read_test_environment(request.get(HANA_TEST_ENVIRONMENT, {})))
         empty_policy = [] if '--no-tests=warn' in build_options else ['--no-tests', 'fail']
-        junit_arguments, arguments = hana_junit_arguments(root, source, report, arguments, build_options)
+        junit_arguments = hana_junit_arguments(root, source, report)
         command = [cargo, 'nextest', 'run', *locked, *offline,
                    '--target-dir', str(target), *empty_policy, '--color', 'never',
                    '--message-format', 'libtest-json', '--message-format-version', '0.1',
@@ -2097,6 +2086,14 @@ def saved_shared_inputs(folder: Path, online: dict[str, object], manifest: dict[
         inputs += [SharedGpuInput('source.tar', folder / 'source.tar', ledger.text(hashes, 'source.tar')),
                    SharedGpuInput('cargo-home.tar', folder / 'cargo-home', ledger.text(online, 'cargo_home_sha256'))]
     return inputs
+
+
+def gpu_trial_request_keys(online: dict[str, object]) -> dict[str, str]:
+    if 'request_keys' in online:
+        saved = mapping(online['request_keys'])
+        return {name: ledger.text(saved, name) for name in GPU_TRIAL_REQUEST_INPUTS}
+    prefix = GPU_TRIAL_REQUEST_PREFIX + ledger.text(online, 'trial')
+    return {name: prefix + '/' + name for name in GPU_TRIAL_REQUEST_INPUTS}
 
 
 def gpu_signing_key(api: AwsCli) -> s3_presign.SigningKey:
@@ -2662,7 +2659,8 @@ class GpuTrialWorker:
         standard_spot = isinstance(mode, HanaGpuRequest) and mode.quota_class is ledger.SpotQuotaClass.STANDARD
         guest = guest_program(require_hardware_vulkan=not standard_spot)
         guest_hash = hashlib.sha256(guest.encode()).hexdigest()
-        if online.get('uploaded') and (comparison or online.get('guest_sha256') == guest_hash):
+        uploaded = online.get('uploaded') is True
+        if uploaded and (comparison or online.get('guest_sha256') == guest_hash):
             if 'bucket_region' not in online:
                 online['bucket_region'] = self.gates.api.region
                 save_online_trial(folder / 'online.json', online)
@@ -2678,12 +2676,32 @@ class GpuTrialWorker:
             try:
                 lifetime_s = ledger.instant(online, 'lifetime_minutes') * 60
                 _ = self.trial_upload_timeout(online, lifetime_s, 2, s3_checks=len(GPU_SHARED_INPUTS))
-                with TemporaryDirectory(prefix='upload-', dir=folder) as directory:
+                with TemporaryDirectory(prefix='upload-', dir=folder) as directory, ExitStack() as transfer:
                     staging = Path(directory)
-                    cargo = staging / 'cargo-home.tar'
-                    archive_cargo_home(folder / 'cargo-home', cargo)
-                    cargo_hash = digest(cargo)
                     hashes = mapping(manifest['sha256'])
+                    prefix = GPU_TRIAL_REQUEST_PREFIX + ledger.text(online, 'trial')
+                    saved: dict[str, object] = {**online, 'uploaded': True, 'bucket_region': bucket_region}
+                    if uploaded and 'cargo_home_sha256' in online:
+                        cargo_hash = ledger.text(online, 'cargo_home_sha256')
+                        bundle_sizes = dict(mapping(online['bundle_sizes']))
+                        inputs_to_upload: list[tuple[str, Path]] = []
+                    else:
+                        cargo = staging / 'cargo-home.tar'
+                        archive_cargo_home(folder / 'cargo-home', cargo)
+                        cargo_hash = digest(cargo)
+                        last_stop_at = (ledger.instant(online, 'stop_at') if 'stop_at' in online else
+                                        int(self.gates.clock()) + lifetime_s * len(string_list(online['types'])))
+                        inputs = [SharedGpuInput(name, cargo if name == cargo.name else folder / name,
+                                                 cargo_hash if name == cargo.name else ledger.text(hashes, name))
+                                  for name in GPU_SHARED_INPUTS]
+                        _ = self.trial_upload_timeout(online, lifetime_s, 2, s3_checks=len(inputs))
+                        inputs_to_upload = transfer.enter_context(self.verified_shared_uploads(
+                            ledger.text(online, 'bucket'), inputs, last_stop_at=last_stop_at))
+                        if comparison:
+                            inputs_to_upload.append((prefix + '/hana-tests.tar.zst', folder / 'hana-tests.tar.zst'))
+                        bundle_sizes = {entry.name: entry.path.stat().st_size for entry in inputs}
+                        saved.update(closure_by_sha256=True, cargo_home_sha256=cargo_hash,
+                                     shared_inputs_valid_through=last_stop_at)
                     hashes['cargo-home.tar'] = cargo_hash
                     hashes['guest.py'] = guest_hash
                     _ = (staging / 'guest.py').write_bytes(guest.encode())
@@ -2695,25 +2713,18 @@ class GpuTrialWorker:
                         archive.add(staging / 'guest.py', arcname='guest.py')
                         archive.add(staging / 'manifest.json', arcname='manifest.json')
                     stream.flush()
-                    prefix = GPU_TRIAL_REQUEST_PREFIX + str(online['trial'])
-                    bucket = ledger.text(online, 'bucket')
-                    last_stop_at = (ledger.instant(online, 'stop_at') if 'stop_at' in online else
-                                    int(self.gates.clock()) + lifetime_s * len(string_list(online['types'])))
-                    inputs = [SharedGpuInput(name, cargo if name == cargo.name else folder / name,
-                                             ledger.text(hashes, name)) for name in GPU_SHARED_INPUTS]
-                    _ = self.trial_upload_timeout(online, lifetime_s, 2, s3_checks=len(inputs))
-                    with self.verified_shared_uploads(bucket, inputs, last_stop_at=last_stop_at) as uploads:
-                        files = [(prefix + '/payload.tar', payload), *uploads]
-                        if comparison:
-                            files.append((prefix + '/hana-tests.tar.zst', folder / 'hana-tests.tar.zst'))
-                        files.append((prefix + '/manifest.json', staging / 'manifest.json'))
-                        self.upload_trial_inputs(online, files, lifetime_s)
-                    bundle_sizes = {entry.name: entry.path.stat().st_size for entry in inputs}
+                    payload_hash = digest(payload)
+                    if uploaded:
+                        prefix += '/payloads/' + payload_hash
+                    keys = {name: prefix + '/' + name for name in GPU_TRIAL_REQUEST_INPUTS}
+                    files = [(keys['payload.tar'], payload), *inputs_to_upload,
+                             (keys['manifest.json'], staging / 'manifest.json')]
                     bundle_sizes['payload.tar'] = os.fstat(stream.fileno()).st_size
-                    online.update(uploaded=True, bucket_region=bucket_region, bundle_sizes=bundle_sizes,
-                                  closure_by_sha256=True, cargo_home_sha256=cargo_hash,
-                                  guest_sha256=guest_hash, payload_sha256=digest(payload), shared_inputs_valid_through=last_stop_at)
-                    save_online_trial(folder / 'online.json', online)
+                    saved.update(request_keys=keys, manifest_sha256=digest(staging / 'manifest.json'),
+                                 guest_sha256=guest_hash, payload_sha256=payload_hash, bundle_sizes=bundle_sizes)
+                    self.upload_trial_inputs(online, files, lifetime_s)
+                    save_online_trial(folder / 'online.json', saved)
+                    online.update(saved)
             finally:
                 _ = host_trial_folder(folder)
                 try:
@@ -2745,12 +2756,12 @@ class GpuTrialWorker:
     def trial_input_expirations(self, online: dict[str, object], *, comparison: bool) -> dict[str, float]:
         prefix = GPU_TRIAL_REQUEST_PREFIX + ledger.text(online, 'trial') + '/'
         bucket = ledger.text(online, 'bucket')
-        names: list[str] = list(GPU_TRIAL_REQUEST_INPUTS)
+        keys = gpu_trial_request_keys(online)
         if comparison:
-            names.append('hana-tests.tar.zst')
+            keys['hana-tests.tar.zst'] = prefix + 'hana-tests.tar.zst'
         if not online.get('closure_by_sha256'):
-            names.append('closure.export')
-        return {name: self.required_input_expiration(bucket, prefix + name) for name in names}
+            keys['closure.export'] = prefix + 'closure.export'
+        return {name: self.required_input_expiration(bucket, key) for name, key in keys.items()}
 
     def signed_links(self, folder: Path, online: dict[str, object], request: dict[str, object]) -> dict[str, str]:
         signing = gpu_signing_key(self.gates.api)
@@ -2768,7 +2779,7 @@ class GpuTrialWorker:
         # Older trials uploaded the closure under the trial prefix.
         closure_key = (gpu_shared_input_key('closure.export', closure_hash) if online.get('closure_by_sha256')
                        else prefix + '/closure.export')
-        links = {'payload': url('GET', prefix + '/payload.tar'), 'closure': url('GET', closure_key),
+        links = {'payload': url('GET', gpu_trial_request_keys(online)['payload.tar']), 'closure': url('GET', closure_key),
                  'finished': url('PUT', result_prefix + '/finished.json'),
                  'progress': url('PUT', result_prefix + '/progress.json'),
                  'progress_seconds': str(cloud_gate.settings().whole('gpu_size_trial.progress_seconds')),

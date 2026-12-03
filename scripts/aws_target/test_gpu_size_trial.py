@@ -254,15 +254,12 @@ elif name == 'cargo':
         workflow = self.root / 'ci.yml'
         _ = workflow.write_text('env:\n  HANA_NEXTEST_VERSION: "0.9.143"\n')
         nextest_config = self.root / 'nextest.toml'
-        _ = nextest_config.write_text('[profile.ci.junit]\npath = "existing.xml"\nstore-failure-output = false\n')
-        caller_config = self.root / 'caller.toml'
-        _ = caller_config.write_text('[profile.ci]\njunit = { path = "caller.xml", store-failure-output = false, '
+        _ = nextest_config.write_text('[profile.ci]\njunit = { path = "existing.xml", store-failure-output = false, '
                                      + 'store-success-output = true }\n')
         with tarfile.open(folder / 'source.tar', 'w') as archive:
             archive.add(workspace, arcname='Cargo.toml')
             archive.add(workflow, arcname='.github/workflows/ci.yml')
             archive.add(nextest_config, arcname='.config/nextest.toml')
-            archive.add(caller_config, arcname='caller.toml')
         arguments = ['--profile', 'ci', '--test', 'shader_variants', '-E', 'package(hana_mimesis_tools)']
         manifest = {'commit': 'a' * 40, 'tree': 'b' * 40, 'nextest': 'cargo-nextest 0.9.143',
                     'hana_nextest': {'arguments': arguments, 'instance_types': ['g6.2xlarge']},
@@ -291,7 +288,6 @@ def report_test_start():
     junit = config['profile'][profile]['junit']
     if profile == 'ci':
         assert not junit['store-failure-output']
-    if progress_mode.startswith('caller config'):
         assert junit['store-success-output']
     started = datetime.datetime.now(datetime.timezone.utc)
     if progress_mode == 'invalid JUnit time':
@@ -346,7 +342,7 @@ elif name == 'cargo':
             policy = 'warn' if '--no-tests=warn' in args else args[args.index('--no-tests') + 1]
             print('warning: no tests to run', file=sys.stderr)
             sys.exit(0 if policy == 'warn' else 4)
-        if progress_mode in ('short test', 'invalid JUnit time', 'lingering stderr') or progress_mode.startswith('caller config'):
+        if progress_mode in ('short test', 'invalid JUnit time', 'lingering stderr'):
             report_test_start()
             print(os.environ['FIXTURE_NEXTEST_PLAN'], end='', file=sys.stderr, flush=True)
             if progress_mode == 'lingering stderr':
@@ -414,8 +410,6 @@ while time.monotonic() < deadline:
                 ('0.9.143', hardware, '', 'record'),
                 ('0.9.143', hardware, '', 'split start'),
                 ('0.9.143', hardware, '', 'short test'),
-                ('0.9.143', hardware, '', 'caller config separate'),
-                ('0.9.143', hardware, '', 'caller config equals'),
                 ('0.9.143', hardware, '', 'invalid JUnit time'),
                 ('0.9.143', hardware, '', 'lingering stderr'),
                 ('0.9.143', hardware, '', 'slow sizes'),
@@ -429,14 +423,9 @@ while time.monotonic() < deadline:
                 manifest['nextest'] = 'cargo-nextest ' + version
                 selection = (['--workspace', '-E', 'package(hana_mimesis_tools)', '--no-tests=warn']
                              if progress_mode == 'empty package' else arguments)
-                if progress_mode == 'caller config separate':
-                    selection = [*selection, '--config-file', 'caller.toml']
-                if progress_mode == 'caller config equals':
-                    selection = [*selection, '--config-file=caller.toml']
                 manifest['hana_nextest'] = {'arguments': selection, 'instance_types': ['g6.2xlarge']}
                 trial.write_json(folder / 'manifest.json', manifest)
-                caller_junit = progress_mode.startswith('caller config')
-                short_run = progress_mode in ('short test', 'invalid JUnit time', 'lingering stderr') or caller_junit
+                short_run = progress_mode in ('short test', 'invalid JUnit time', 'lingering stderr')
                 trial.write_json(folder / 'links.json', dict(links, progress_seconds='30' if short_run else '1'))
                 result = subprocess.run([sys.executable, str(guest)], capture_output=True, text=True,
                     timeout=TEST_HANG_GUARD_SECS,
@@ -458,7 +447,7 @@ while time.monotonic() < deadline:
                     size_report = trial.read_json(sizes)
                     self.assertEqual(size_report['cargo_target_bytes'], len(b'fixture build output'))
                     self.assertIsNone(size_report['nextest_archive_bytes'])
-                if progress_mode == 'short test' or caller_junit:
+                if progress_mode == 'short test':
                     end_of_tests = float((folder / 'source' / 'test-end').read_text())
                     steps = trial.mapping(document['steps'])
                     self.assertEqual(steps['test start'], float((folder / 'source' / 'test-start').read_text()))
@@ -477,12 +466,7 @@ while time.monotonic() < deadline:
                 shutil.rmtree(folder / 'target')
                 calls.unlink()
                 records_progress = progress_mode in ('record', 'split start')
-                if caller_junit:
-                    self.assertEqual(document['status'], 'complete')
-                    result_fields = trial.mapping(document['nextest'])
-                    self.assertEqual((result_fields['exit_code'], result_fields['stdout'], result_fields['stderr']),
-                                     (0, NEXTEST_PASSED, NEXTEST_PLAN))
-                elif progress_mode == 'empty target':
+                if progress_mode == 'empty target':
                     with self.assertRaisesRegex(ValueError, 'Cargo nextest selected no tests'):
                         _ = trial.nextest_result(document, 'fixture-attempt', manifest)
                 else:
@@ -1754,6 +1738,7 @@ class FakeGpuAws:
         self.put_keys: list[str] = []
         self.on_put: Callable[[str], None] | None = None
         self.put_times_out = False
+        self.refuse_manifest_upload = False
         self.nextest_sizes: dict[str, int] = {}
         self.session_token = ''
         self.instances: dict[str, str] = {}
@@ -1843,6 +1828,9 @@ class FakeGpuAws:
             reply = {}
         elif operation == 'put-object':
             key = arguments[arguments.index('--key') + 1]
+            if self.refuse_manifest_upload and key.endswith('/manifest.json'):
+                return subprocess.CompletedProcess(arguments, 1, '',
+                    'An error occurred (AccessDenied) when calling the PutObject operation: fixture')
             if self.put_times_out:
                 self.pause(timeout)
                 raise subprocess.TimeoutExpired(arguments, timeout)
@@ -2252,6 +2240,12 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 code, output, errors = self.nextest_cli((size,), arguments)
                 self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT, errors)
                 self.assertEqual(output, '')
+        for config_option in (('--config-file', 'caller.toml'), ('--config-file=caller.toml',)):
+            with self.subTest(config_option=config_option):
+                code, output, errors = self.nextest_cli((size,), ('--test', 'shader_variants', *config_option))
+                self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT, errors)
+                self.assertEqual(output, '')
+                self.assertIn('Hana refuses repair flags and command path overrides', errors)
         self.assertEqual(self.fake.events, [])
         for stdout, stderr, names in (('', '', ()),
                 (NEXTEST_PASSED, '    Starting 2 tests across 1 binary\n', ()),
@@ -3204,6 +3198,8 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             ('downloaded result with step times', True, True, 0, False),
             ('saved offers with a legacy allowance', True, False, 0, True),
             ('saved offers with an old guest', True, False, 0, False),
+            ('missing guest checksum after cleanup', True, False, 0, False),
+            ('failed manifest upload after cleanup', True, False, 0, False),
         )
         for name, saved_offers, running_box, offer_reads, legacy_allowance in cases:
             with self.subTest(case=name):
@@ -3216,7 +3212,9 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 saved_steps = {'launch': 1, 'import': 61, 'build start': 121, 'test start': 301, 'end': 541}
                 result_download = self.worker.read_nextest_result
                 interrupted_download = name == 'downloaded result with step times'
-                old_guest = name == 'saved offers with an old guest'
+                cleaned_inputs = name in ('missing guest checksum after cleanup', 'failed manifest upload after cleanup')
+                old_guest = name == 'saved offers with an old guest' or cleaned_inputs
+                failed_upload = name == 'failed manifest upload after cleanup'
 
                 def add_step_times(key: str) -> None:
                     result = key.removesuffix('progress.json') + 'finished.json'
@@ -3274,23 +3272,68 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                         self.fake.quota_timeouts.add(refused_region)
                         if running_box:
                             self.fake.quota_timeouts.add(unavailable_region)
+                    path = folder / 'online.json'
+                    online = trial.read_json(path)
+                    old_keys = [prefix + 'payload.tar', prefix + 'manifest.json']
+                    old_pair = {key: self.fake.objects[key] for key in old_keys}
+                    if cleaned_inputs:
+                        trial.remove_run_inputs(folder, self.fake.now, trial.validate_prepared(folder).identity)
+                        if name == 'missing guest checksum after cleanup':
+                            del online['guest_sha256'], online['request_keys'], online['manifest_sha256']
+                            trial.write_json(path, online)
+                    resumed = trial.GpuTrialWorker(self.worker.gates, self.worker.launch_times)
+                    if failed_upload:
+                        failed_put_start = len(self.fake.put_keys)
+                        with (mock.patch.object(self.fake, 'refuse_manifest_upload', True),
+                              self.assertRaisesRegex(AwsUnavailable, 'put-object: AccessDenied')):
+                            resumed.execute(folder, deployment)
+                        partial_key, = self.fake.put_keys[failed_put_start:]
+                        self.assertNotIn(partial_key, old_keys)
+                        self.assertEqual({key: self.fake.objects[key] for key in old_keys}, old_pair)
+                        still_active = trial.read_json(path)
+                        for field in ('request_keys', 'guest_sha256', 'payload_sha256', 'manifest_sha256'):
+                            self.assertEqual(still_active[field], online[field])
+                        self.assertEqual(self.fake.launch_requests[request_start:], [first])
+                        expired = datetime.fromtimestamp(self.fake.now - 1, UTC)
+                        for key in old_keys:
+                            self.fake.expirations[key] = f'expiry-date="{format_datetime(expired, usegmt=True)}"'
                     event_start = len(self.fake.events)
                     put_start = len(self.fake.put_keys)
-                    old_payload = self.fake.objects[prefix + 'payload.tar']
-                    trial.GpuTrialWorker(self.worker.gates, self.worker.launch_times).execute(folder, deployment)
+                    resumed.execute(folder, deployment)
                     retry_events = self.fake.events[event_start:]
                     if old_guest:
-                        self.assertEqual(self.fake.put_keys[put_start:], [prefix + 'payload.tar', prefix + 'manifest.json'])
+                        active = trial.read_json(path)
+                        new_keys = trial.mapping(active['request_keys'])
+                        payload_key = ledger.text(new_keys, 'payload.tar')
+                        manifest_key = ledger.text(new_keys, 'manifest.json')
+                        self.assertEqual(self.fake.put_keys[put_start:], [payload_key, manifest_key])
+                        self.assertNotIn(payload_key, old_keys)
+                        self.assertNotIn(manifest_key, old_keys)
+                        self.assertEqual({key: self.fake.objects[key] for key in old_keys}, old_pair)
                         first_launch = retry_events.index('run-instances:' + size)
                         self.assertEqual(retry_events[:first_launch].count('put-object'), 2)
-                        payload = self.fake.objects[prefix + 'payload.tar']
-                        self.assertNotEqual(payload, old_payload)
+                        payload = self.fake.objects[payload_key]
+                        self.assertNotEqual(payload, old_pair[old_keys[0]])
+                        packed_manifest = self.fake.objects[manifest_key]
                         with tarfile.open(fileobj=BytesIO(payload)) as archive:
                             guest = archive.extractfile('guest.py')
-                            assert guest is not None
-                            guest_hash = hashlib.sha256(guest.read()).hexdigest()
-                        remote_manifest = trial.mapping(cast(object, json.loads(self.fake.objects[prefix + 'manifest.json'])))
-                        self.assertEqual(trial.mapping(remote_manifest['sha256'])['guest.py'], guest_hash)
+                            bundled = archive.extractfile('manifest.json')
+                            assert guest is not None and bundled is not None
+                            guest_bytes = guest.read()
+                            self.assertEqual(guest_bytes, trial.guest_program().encode())
+                            self.assertEqual(bundled.read(), packed_manifest)
+                        remote_manifest = trial.mapping(cast(object, json.loads(packed_manifest)))
+                        self.assertEqual(trial.mapping(remote_manifest['sha256'])['guest.py'],
+                                         hashlib.sha256(guest_bytes).hexdigest())
+                        self.assertEqual(active['manifest_sha256'], hashlib.sha256(packed_manifest).hexdigest())
+                        self.assertEqual(active['payload_sha256'], hashlib.sha256(payload).hexdigest())
+                        user_data = ledger.text(self.fake.launches[-1], 'UserData')
+                        download = next(line for line in user_data.splitlines() if line.startswith('download payload.tar '))
+                        url = next(word for word in shlex.split(download) if word.startswith('https://'))
+                        self.assertEqual(urlsplit(url).path, '/' + payload_key)
+                        self.assertIn(str(active['payload_sha256']), shlex.split(download))
+                        first_booking = self.book.read_snapshot().gate_reservations[booking_start]
+                        self.assertEqual(active['stop_at'], first_booking.expires - trial.HANA_EXPIRY_MARGIN_SECONDS)
                     self.assertEqual(retry_events.count('describe-instance-type-offerings'), offer_reads)
                     self.assertEqual(retry_events.count('describe-spot-price-history'), offer_reads + int(not running_box))
                     self.assertNotIn('get-service-quota:' + refused_region, retry_events)
@@ -3316,7 +3359,9 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                     refused, launched = bookings
                     self.assertIsInstance(refused.state, ledger.GateAbsent)
                 self.assertIsInstance(launched.state, ledger.GateTerminated)
-                if old_guest:
+                if failed_upload:
+                    self.assertEqual(self.fake.events.count('put-object') - uploads, 9)
+                elif old_guest:
                     self.assertEqual(self.fake.events.count('put-object') - uploads, 7)
                 else:
                     self.assertEqual(self.fake.events.count('put-object') - uploads, 5)
@@ -3428,11 +3473,14 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         manifest_path = self.folder / 'manifest.json'
         comparison = trial.read_json(manifest_path)
         hana = {**comparison, 'hana_nextest': {'arguments': ['--test', 'fixture'], 'instance_types': ['g6.2xlarge']}}
+        replacement = trial.GPU_TRIAL_REQUEST_PREFIX + 'a' * 32 + '/payloads/' + 'd' * 64
+        resumed = dict(online, request_keys={'payload.tar': replacement + '/payload.tar',
+                                            'manifest.json': replacement + '/manifest.json'})
         # Measure these limits with the bootstrap at 814dc23e3b.
-        for manifest, old_size in ((hana, 16655), (comparison, 22286)):
-            with self.subTest(hana='hana_nextest' in manifest):
+        for manifest, saved, old_size in ((hana, online, 16655), (hana, resumed, 16655), (comparison, online, 22286)):
+            with self.subTest(hana='hana_nextest' in manifest, replacement='request_keys' in saved):
                 trial.write_json(manifest_path, manifest)
-                links = self.worker.signed_links(self.folder, online, request)
+                links = self.worker.signed_links(self.folder, saved, request)
                 script = trial.gpu_user_data(links, system, toolchain, start + 3600, start + 3300)
                 self.assertLessEqual(len(script.encode()), min(old_size, 16384))
 
