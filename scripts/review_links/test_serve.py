@@ -125,6 +125,26 @@ def console_probe(actions: bytes) -> bytes:
 </script>"""
 
 
+HOLD_DELIVERED_CLEAR_RECEIPT = br"""
+ function holdClearReceipt(win){
+  const fetchPage=win.fetch.bind(win);
+  let release,received=false,refreshRead=false;
+  const receipt=new Promise(resolve=>{release=resolve;});
+  win.fetch=async(url,options)=>{
+   const response=await fetchPage(url,options);
+   if(String(url).startsWith('/send-hold/') && !options?.method &&
+      response.ok && response.headers.get('X-Send-Hold')!=='pending'){
+    received=true;
+    await receipt;
+   }
+   if(url===win.location.pathname && !options?.method && received && response.ok) refreshRead=true;
+   return response;
+  };
+  return {release,get received(){return received;},get refreshRead(){return refreshRead;}};
+ }
+"""
+
+
 def png_chunk(kind: bytes, data: bytes) -> bytes:
     chunk = kind + data
     return struct.pack(">I", len(data)) + chunk + struct.pack(">I", zlib.crc32(chunk))
@@ -321,6 +341,23 @@ def close_console_firefox() -> None:
             browser.close()
         finally:
             shutil.rmtree(root, ignore_errors=True)
+
+
+def delivered_pointer(*actions: dict[str, object], row: int | None = None) -> None:
+    browser, _ = console_firefox()
+    sequence = list(actions)
+    if row is not None:
+        x, y = cast(list[int], browser.script("""
+const frame=document.querySelector('iframe[data-console-page="delivered"]');
+const title=frame.contentDocument.querySelector('[name="clear"][value="'+arguments[0]+'"]').closest('li')
+ .querySelector('.delivered-title');
+const pane=frame.getBoundingClientRect(),box=title.getBoundingClientRect();
+return [Math.floor(pane.left+box.left+box.width/2),Math.floor(pane.top+box.top+box.height/2)];
+""", [row]))
+        sequence.insert(0, {"type": "pointerMove", "origin": "viewport", "x": x, "y": y, "duration": 0})
+    _ = browser.command("WebDriver:PerformActions", {"actions": [{
+        "type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"}, "actions": sequence,
+    }]})
 
 
 class HandlerCalls:
@@ -8387,45 +8424,23 @@ addEventListener('DOMContentLoaded', async () => {
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
     def test_browser_delivered_opens_the_next_row_after_clear_undo_fades(self) -> None:
         def click_next(_keeper: staff.StaffRow, _status: change_page.DeliveryStatus) -> None:
-            browser, _ = console_firefox()
-            x, y = cast(list[int], browser.script("""
-const frame=document.querySelector('iframe[data-console-page="delivered"]');
-const title=frame.contentDocument.querySelector('[name="clear"][value="499"]').closest('li')
- .querySelector('.delivered-title');
-const pane=frame.getBoundingClientRect(),box=title.getBoundingClientRect();
-return [Math.floor(pane.left+box.left+box.width/2),Math.floor(pane.top+box.top+box.height/2)];
-""", []))
-            _ = browser.command("WebDriver:PerformActions", {"actions": [{
-                "type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"},
-                "actions": [{"type": "pointerMove", "origin": "viewport", "x": x, "y": y, "duration": 0},
-                            {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}],
-            }]})
+            delivered_pointer({"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}, row=499)
 
-        notice, root = self.check_console_browser(console_probe(br"""
+        notice, root = self.check_console_browser(console_probe(HOLD_DELIVERED_CLEAR_RECEIPT + br"""
  const frame=document.querySelector('iframe[data-console-page="delivered"]');
  const row=number=>frame.contentDocument.querySelector('[name="clear"][value="'+number+'"]')?.closest('li');
  await until(()=>row(504) && row(499) && row(493),'Delivered did not show three rows.');
- const page=frame.contentDocument,win=frame.contentWindow;
+ const page=frame.contentDocument;
  const next=row(499),title=next.querySelector('.delivered-title');
  const toggle=next.querySelector('[data-delivered-toggle]');
- const fetchPage=win.fetch.bind(win);
- let releaseReceipt,clearSent=false,clicks=0;
- const receipt=new Promise(resolve=>{releaseReceipt=resolve;});
- win.fetch=async(url,options)=>{
-  const response=await fetchPage(url,options);
-  if(String(url).startsWith('/send-hold/') && !options?.method &&
-     response.ok && response.headers.get('X-Send-Hold')!=='pending'){
-   clearSent=true;
-   await receipt;
-  }
-  return response;
- };
+ const clear=holdClearReceipt(frame.contentWindow);
+ let clicks=0;
  title.addEventListener('click',event=>{if(event.isTrusted) clicks++;});
  const undo=()=>document.querySelector('[data-send-undo]:not([hidden]) button');
  try{
   row(504).querySelector('[name="clear"]').click();
   await until(undo,'Clear did not show Undo.');
-  await until(()=>clearSent && !undo(),'Undo did not fade before the Clear receipt arrived.');
+  await until(()=>clear.received && !undo(),'Undo did not fade before the Clear receipt arrived.');
   await step('Click the next row once.');
   check(clicks===1 && title.isConnected && next===row(499) && !next.querySelector('[data-send-held]') &&
    !next.hasAttribute('data-send-held'),'The click must reach the same row with no hold.');
@@ -8433,7 +8448,7 @@ return [Math.floor(pane.left+box.left+box.width/2),Math.floor(pane.top+box.top+b
   check(!toggle.disabled && next.querySelector('[name="clear"]').disabled,
    'The pending Clear disables Clear buttons and keeps row toggles available.');
  }finally{
-  releaseReceipt();
+  clear.release();
  }
  await until(()=>!row(504) && row(499).querySelector('[name="clear"]:enabled') &&
   row(499).querySelector('iframe.delivered-item:not([hidden])'),
@@ -8445,59 +8460,33 @@ return [Math.floor(pane.left+box.left+box.width/2),Math.floor(pane.top+box.top+b
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
     def test_browser_delivered_keeps_the_next_row_during_a_clear_refresh(self) -> None:
-        def pointer(actions: list[dict[str, object]]) -> None:
-            browser, _ = console_firefox()
-            _ = browser.command("WebDriver:PerformActions", {"actions": [{
-                "type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"}, "actions": actions,
-            }]})
-
         def press_next(_keeper: staff.StaffRow, _status: change_page.DeliveryStatus) -> None:
-            browser, _ = console_firefox()
-            x, y = cast(list[int], browser.script("""
-const frame=document.querySelector('iframe[data-console-page="delivered"]');
-const title=frame.contentDocument.querySelector('[name="clear"][value="499"]').closest('li')
- .querySelector('.delivered-title');
-const pane=frame.getBoundingClientRect(),box=title.getBoundingClientRect();
-return [Math.floor(pane.left+box.left+box.width/2),Math.floor(pane.top+box.top+box.height/2)];
-""", []))
-            pointer([{"type": "pointerMove", "origin": "viewport", "x": x, "y": y, "duration": 0},
-                     {"type": "pointerDown", "button": 0}])
+            delivered_pointer({"type": "pointerDown", "button": 0}, row=499)
 
         def release_next(_keeper: staff.StaffRow, _status: change_page.DeliveryStatus) -> None:
-            pointer([{"type": "pointerUp", "button": 0}])
+            delivered_pointer({"type": "pointerUp", "button": 0})
 
-        _ = self.check_console_browser(console_probe(br"""
+        _ = self.check_console_browser(console_probe(HOLD_DELIVERED_CLEAR_RECEIPT + br"""
  const frame=document.querySelector('iframe[data-console-page="delivered"]');
  const row=number=>frame.contentDocument.querySelector('[name="clear"][value="'+number+'"]')?.closest('li');
  await until(()=>row(504) && row(499),'Delivered did not show both rows.');
- const page=frame.contentDocument,win=frame.contentWindow;
+ const page=frame.contentDocument;
  const form=()=>page.querySelector('[data-delivered]');
  const next=row(499),title=next.querySelector('.delivered-title');
- const fetchPage=win.fetch.bind(win);
- let releaseReceipt,clearSent=false,refreshRead=false,pressed=false;
- const receipt=new Promise(resolve=>{releaseReceipt=resolve;});
- win.fetch=async(url,options)=>{
-  const response=await fetchPage(url,options);
-  if(String(url).startsWith('/send-hold/') && !options?.method &&
-     response.ok && response.headers.get('X-Send-Hold')!=='pending'){
-   clearSent=true;
-   await receipt;
-  }
-  if(url===win.location.pathname && !options?.method && clearSent && response.ok) refreshRead=true;
-  return response;
- };
+ const clear=holdClearReceipt(frame.contentWindow);
+ let pressed=false;
  title.addEventListener('pointerdown',event=>{pressed=event.isTrusted;});
  const undo=()=>document.querySelector('[data-send-undo]:not([hidden]) button');
  try{
   row(504).querySelector('[name="clear"]').click();
   await until(undo,'Clear did not show Undo.');
-  await until(()=>clearSent && !undo(),'Undo did not fade before the Clear receipt arrived.');
+  await until(()=>clear.received && !undo(),'Undo did not fade before the Clear receipt arrived.');
   await step('Press the next row.');
   check(pressed,'The pointer press did not reach the next row.');
  }finally{
-  releaseReceipt();
+  clear.release();
  }
- await until(()=>!row(504) && refreshRead && !form().dataset.sending,
+ await until(()=>!row(504) && clear.refreshRead && !form().dataset.sending,
   'The receipt refresh did not update Delivered before the pointer release.');
  await step('Release the next row.');
  check(row(499)?.querySelector('[data-delivered-toggle]').getAttribute('aria-expanded')==='true',
