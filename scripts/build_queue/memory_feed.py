@@ -1325,6 +1325,7 @@ class TooltipOwnerOverride(TypedDict):
 
 class MacBuildRow(RowQueueNotes, NamedQueueRow, RunFolderField):
     kind: Literal["mac-build"]
+    kill_ref: NotRequired[str]
     row_owner: QueueRowName
     cpu: NotRequired[CpuUse]
     cpu_share: NotRequired[CpuShare]
@@ -4061,7 +4062,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                   for slot in sorted((gate.between_steps(state) for state in explanation.decided_from.slots
                                       if gate.slot_in_force(state, explanation.now)),
                                      key=lambda slot: (slot.expires_at, slot.reservation))}
-    held_run_keys: dict[str, str] = {}
+    held_run_rows: dict[str, RunRow] = {}
     walk: list[RunRow] = []
     cpu_records = local_cpu_records()
     step_seconds: dict[str, float] = {}
@@ -4110,8 +4111,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         step_host = admission_records.execution_host(step, machine) if step is not None else machine
         step_home = run_homes.get(step_host, "")
         run_key = hashlib.sha256(hold.memory.owner.encode()).hexdigest()[:24]
-        if step is None:
-            held_run_keys[hold.memory.owner] = run_key
         walk.append({**row_labels,
                      "run_key": run_key,
                      "name_parts": parts if staff_names.parts_text(parts) == display_name else staff_names.text_parts(display_name),
@@ -4149,6 +4148,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
               and (reference := between_steps_kill_reference(
                   held.run, kill_action.staff_session(members.members, held.identity.staff_id)))):
             walk[-1]["kill_ref"] = reference
+        if step is None:
+            held_run_rows[hold.memory.owner] = walk[-1]
         if program_memory is not None:
             trace_rows.append((hold.memory.owner, walk[-1]["started_at"]))
     if program_memory is not None:
@@ -4163,11 +4164,15 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     remote_groups: set[str] = set()
     hidden_hold_keys: set[str] = set()
 
-    def hide_remote_hold(run: LiveBuildRun | NoLiveBuildRun) -> None:
-        if isinstance(run, LiveBuildRun):
-            key = held_run_keys.get(admission_records.run_owner(run.pid, run.start_time))
-            if key is not None:
-                hidden_hold_keys.add(key)
+    def replace_hold_with_remote_row(run: LiveBuildRun | NoLiveBuildRun, row: RunRow | MacBuildRow) -> None:
+        if not isinstance(run, LiveBuildRun):
+            return
+        held = held_run_rows.get(admission_records.run_owner(run.pid, run.start_time))
+        if held is None or (key := held.get("run_key")) is None:
+            return
+        hidden_hold_keys.add(key)
+        if "kill_ref" not in row and (reference := held.get("kill_ref")):
+            row["kill_ref"] = reference
 
     guest_placements: set[str] = set()
     guest_start_limit_seconds: float | None = None
@@ -4277,7 +4282,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row["kill_ref"] = reference
             if (remote_row.get("guest_run") or remote_row.get("guest_unconfirmed")
                     or remote_row.get("scaler_run") or remote_row.get("assignment_target")):
-                hide_remote_hold(step.owner_run)
+                replace_hold_with_remote_row(step.owner_run, remote_row)
             walk.append(remote_row)
             continue
         if isinstance(memory, admission_records.UnownedSliceMemory):
@@ -4472,7 +4477,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                                    tooltip_owner=members.placement_tooltip_owner(placed) if placed is not None else None)
             work_rows.append(mac_row)
             if placed is not None:
-                hide_remote_hold(placed.owner_run)
+                replace_hold_with_remote_row(placed.owner_run, mac_row)
     # The held slot still contributes to memory totals (List 718).
     work_rows = [row for row in work_rows
                  if not row.get("between_steps") or row.get("run_key") not in hidden_hold_keys]

@@ -4473,6 +4473,44 @@ const refresh = createPageRefresh(tick);
             else:
                 between.assert_not_called()
 
+    def test_remote_row_keeps_the_verified_kill_of_its_hidden_hold(self) -> None:
+        inputs = captured_reading().explanation.decided_from
+        run = LiveBuildRun(101, "77", inputs.now - 60)
+        director = staff.StaffRow(staff.StaffId("panes"), "unit", "panes", staff.StaffRoot(),
+                                 current_session=staff.StaffId("director-session"))
+        facts = admission_records.EndedStepFacts("build", admission_records.PackageNotRecorded(),
+            admission_records.EndedStepFactNotRecorded(), "/fixture", director.id)
+        slot = admission_records.BetweenStepsSlot(run, "previous", admission_records.GIB, inputs.now + 10, facts)
+        gpu = admission_records.RunningStep("remote-session", "fixture", "gate", "/fixture", 0,
+            admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
+            pid=admission_records.PidNotRecorded(), started_at=inputs.now - 30,
+            assignment_host="hana-gpu", assignment_target="hana-gpu", owner_run=run)
+        reading = gate.queue_read_from(replace(inputs, running=(gpu,), slots=(slot,)), admission_policy_fixture())
+        hold_candidate = kill_action.GateRunCandidate(run.pid, run.start_time, "director-session", "verify.sh")
+        hold_stop = kill_action.GateKillTarget(hold_candidate, kill_action.GateChild(run.pid, run.start_time, "verify.sh"),
+                                               director.id, "panes, a unit director", "panes", "unit director")
+        remote_candidate = kill_action.GateRunCandidate(run.pid, run.start_time, gpu.session_id, "gate")
+        remote_stop = replace(hold_stop, candidate=remote_candidate)
+        no_route = kill_action.NoStopRoute()
+        for hold, remote, expected in ((hold_stop, no_route, hold_candidate.reference),
+                                       (no_route, remote_stop, remote_candidate.reference),
+                                       (hold_stop, remote_stop, remote_candidate.reference),
+                                       (no_route, no_route, None)):
+            with (self.subTest(hold=hold, remote=remote),
+                  mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+                  mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((director,))),
+                  mock.patch.object(memory_feed, "host_name", return_value="natedev"),
+                  mock.patch.object(gate, "process_table", return_value={}),
+                  mock.patch.object(kill_action, "between_steps_target", return_value=hold),
+                  mock.patch.object(kill_action, "gate_target", return_value=remote)):
+                page = memory_feed.reading()
+                row, = page["walk"]
+                self.assertEqual(row.get("machine"), "hana-gpu")
+                self.assertEqual(row.get("kill_ref"), expected)
+                payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+                _tips, table = self.render_assignment_table(payload)
+                self.assertEqual(re.findall(r'data-kill-ref="([^"]+)"', table), [expected] if expected else [])
+
     def test_live_run_between_steps_shows_as_between_steps_not_unowned_processes(self) -> None:
         # List 718: the natedev owner of a guest run showed in the "unowned processes" group.
         live = leftover_step(30, small=True)
