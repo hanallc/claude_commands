@@ -115,6 +115,8 @@ def registry_text(overrides: RegistryOverrides = NO_OVERRIDES, *,
         elif line.strip() and not line.lstrip().startswith("#"):
             sections.setdefault(section, {})[line.strip()] = None
     replaced = set(replace_sections)
+    if not base_text:
+        _ = sections.setdefault("production.claude", {}).setdefault("showrunner", "opus:high")
     replaced.update(section for section, rows in overrides.items() if isinstance(rows, ExactRows))
     for section in replaced:
         sections[section] = {}

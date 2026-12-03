@@ -3,7 +3,7 @@
 #
 # Usage:
 #   verify <command> [<package>] [flags]
-#   verify test,lint,doc [<package>]
+#   verify test,lint,doc [<package>] [--gpu-tests only|none]
 #   verify check + lint + test <package> + doc --mac "<reason>"
 #
 # A verb list accepts test, lint, and doc once each, in any order.
@@ -29,6 +29,7 @@
 #   --saved              final: read a saved workspace pass
 #   --tree <tree>        final --saved: select a tree
 #   --filter <name>      test: select names; repeat to select more names
+#   --gpu-tests only|none  test, final: select Hana GPU tests or all other tests
 #   --run-ignored only   test: run only ignored tests, with optional filters
 #   --features <list>    check, test, doc, build: enable Cargo features
 #   --no-cache           test, lint: ignore saved results
@@ -66,6 +67,9 @@
 #
 # --test <name> runs one integration test target.
 # Repeat --filter <name> to select tests that contain any named text.
+# --gpu-tests only selects Hana GPU tests and uses only GPU targets.
+# --gpu-tests none selects all other tests.
+# The GPU selection also applies to any name, target, or ignored-test selection.
 # --run-ignored only selects ignored tests; with no package, all packages.
 # Do not combine an integration test target with --filter.
 # --features <list> enables features for the package.
@@ -174,6 +178,9 @@
 #
 # Check all workspace targets, then run selected tests with nextest on natedev.
 # Add workspace.metadata.dev.features to both steps.
+# --gpu-tests only selects Hana GPU tests and uses only GPU targets for nextest.
+# --gpu-tests none selects all other tests.
+# Both modes keep the check step and save passes by test selection.
 # Check examples, but do not link them in nextest.
 # Refuse examples that contain tests or set test = true.
 # Run the full check and tests every time. Do not run lint or formatting.
@@ -265,14 +272,33 @@ parse_routing_arguments() {
     GPU_RUN_FLAGS=()
     ARGS=()
     while [[ $# -gt 0 ]]; do
+        if ! verify_option_takes_value "$1"; then
+            case "$1" in
+                --no-cache)
+                    NO_CACHE=1
+                    ;;
+                --attached)
+                    # The detach step reads this flag before this parser runs.
+                    if [[ "$CMD" != build ]]; then
+                        echo 'verify.sh: --attached is a build flag: verify.sh build <package> --attached.' >&2
+                        exit 2
+                    fi
+                    ;;
+                *)
+                    ARGS+=("$1")
+                    ;;
+            esac
+            shift
+            continue
+        fi
         case "$1" in
+            --gpu-tests) ;;
             --target)
                 if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == -* || -n "$PINNED_TARGET" ]]; then
                     echo 'verify.sh: --target needs one configured target, including natedev.' >&2
                     exit 2
                 fi
                 PINNED_TARGET=$2
-                shift 2
                 ;;
             --box-type|--region|--outside-daily-limit)
                 if [[ $# -lt 2 || "${2:-}" =~ ^[[:space:]]*$ || "${2:-}" == --* ]]; then
@@ -280,19 +306,6 @@ parse_routing_arguments() {
                     exit 2
                 fi
                 GPU_RUN_FLAGS+=("$1" "$2")
-                shift 2
-                ;;
-            --no-cache)
-                NO_CACHE=1
-                shift
-                ;;
-            --attached)
-                # The detach step reads this flag before this parser runs.
-                if [[ "$CMD" != build ]]; then
-                    echo 'verify.sh: --attached is a build flag: verify.sh build <package> --attached.' >&2
-                    exit 2
-                fi
-                shift
                 ;;
             --mac)
                 if [[ $# -lt 2 || "${2:-}" =~ ^[[:space:]]*$ || "${2:-}" == --* ]]; then
@@ -300,7 +313,6 @@ parse_routing_arguments() {
                     exit 2
                 fi
                 MAC_ONLY=1 MAC_REASON=$2
-                shift 2
                 ;;
             --env)
                 name=${2:-}
@@ -309,7 +321,6 @@ parse_routing_arguments() {
                     exit 2
                 fi
                 MAC_ENV_NAMES+=("$name")
-                shift 2
                 ;;
             --fetch)
                 if [[ "$MAC_FETCH_GIVEN" == 1 ]]; then
@@ -321,7 +332,6 @@ parse_routing_arguments() {
                     exit 2
                 fi
                 MAC_FETCH_GIVEN=1 MAC_FETCH=${2%/}
-                shift 2
                 ;;
             --local)
                 if [[ $# -lt 2 || "${2:-}" =~ ^[[:space:]]*$ || "${2:-}" == --* ]]; then
@@ -336,13 +346,14 @@ parse_routing_arguments() {
                 fi
                 LOCAL_ONLY=1
                 LOCAL_REASON=$2
-                shift 2
                 ;;
             *)
                 ARGS+=("$1")
                 shift
+                continue
                 ;;
         esac
+        shift 2
     done
     if [[ "$MAC_ONLY" == 1 && "$LOCAL_ONLY" == 1 ]]; then
         echo 'verify.sh: --mac and --local cannot be used together.' >&2
@@ -397,9 +408,10 @@ parse_routing_arguments() {
 }
 
 
+# The queue reads this case pattern to find the options that take a value.
 verify_option_takes_value() {
     case "$1" in
-        --tree|--test|--name|--run-ignored|--features|--filter|--bin|--example|--target|--env|--fetch|--mac|--local)
+        --tree|--test|--name|--run-ignored|--features|--filter|--gpu-tests|--bin|--example|--target|--env|--fetch|--mac|--local|--box-type|--region|--outside-daily-limit)
             return 0 ;;
         *) return 1 ;;
     esac
@@ -416,6 +428,9 @@ parse_command_arguments() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --workspace) command_help "$CMD" >&2; exit 2 ;;
+            --gpu-tests)
+                [[ $# -ge 2 ]] || { command_help "$CMD" >&2; exit 2; }
+                shift 2 ;;
             --saved)
                 [[ "$CMD" == final ]] || { usage; exit 2; }
                 SAVED_FINAL=1; shift ;;
@@ -435,10 +450,13 @@ parse_command_arguments() {
                 fi
                 ignored_only=1
                 COMMAND_ARGS+=("$1" "$2"); shift 2 ;;
-            --features|--filter|--bin|--example|--target|--env|--fetch|--mac|--local)
-                [[ $# -ge 2 ]] || { command_help "$CMD" >&2; exit 2; }
-                COMMAND_ARGS+=("$1" "$2"); shift 2 ;;
-            --*) COMMAND_ARGS+=("$1"); shift ;;
+            --*)
+                if verify_option_takes_value "$1"; then
+                    [[ $# -ge 2 ]] || { command_help "$CMD" >&2; exit 2; }
+                    COMMAND_ARGS+=("$1" "$2"); shift 2
+                else
+                    COMMAND_ARGS+=("$1"); shift
+                fi ;;
             *)
                 [[ -z "$VERIFY_PACKAGE" ]] || { command_help "$CMD" >&2; exit 2; }
                 VERIFY_PACKAGE=$1; shift ;;
@@ -493,6 +511,76 @@ parse_verify_step_list() {
     done
 }
 
+# Validate GPU arguments before reading the configuration.
+read_gpu_test_options() {
+    local verb=${1:-} saved=0
+    GPU_TEST_MODE="" GPU_TEST_PIN=""
+    (( $# )) || return 0
+    shift
+    while (( $# )); do
+        case "$1" in
+            --gpu-tests|--gpu-tests=*)
+                if [[ "$verb" != test && "$verb" != final ]]; then
+                    echo 'verify.sh: --gpu-tests applies only to test and final.' >&2
+                    exit 2
+                fi
+                if [[ "$1" != --gpu-tests || -n "$GPU_TEST_MODE" || ( "${2:-}" != only && "${2:-}" != none ) ]]; then
+                    echo 'verify.sh: use --gpu-tests only or --gpu-tests none once.' >&2
+                    exit 2
+                fi
+                GPU_TEST_MODE=$2
+                ;;
+            --target) GPU_TEST_PIN=${2:-} ;;
+            --mac) GPU_TEST_PIN=mac ;;
+            --local) GPU_TEST_PIN=natedev ;;
+            --saved) saved=1 ;;
+        esac
+        if (( $# >= 2 )) && verify_option_takes_value "$1"; then shift 2; else shift; fi
+    done
+    if [[ "$verb" == final && "$saved" == 0 && -z "$GPU_TEST_PIN" ]]; then GPU_TEST_PIN=natedev; fi
+}
+
+read_gpu_test_config() {
+    local mode=$1 pin=$2 options selection
+    options=$(CLAUDE_PYTHON="${CLAUDE_PYTHON:-python3}" CLAUDE_DISABLE_DATACLASS_CODE_CACHE=1 \
+        PYTHONDONTWRITEBYTECODE=1 "$VERIFY_START_DIR/../lib/py" -c '
+import hashlib
+import sys
+with open(sys.argv[1]) as package_root:
+    exec(package_root.read(), {"__file__": package_root.name})
+from scripts.lib import conf
+
+def required_text(config, key):
+    value = config.origin(key, str)
+    if isinstance(value, conf.UsableLiveValue) and value.value.strip():
+        return value.value
+    raise ValueError(f"{config.source}: {key} requires a value")
+
+try:
+    config = conf.read("build_targets")
+    expression = required_text(config, "gpu_test_filter")
+    targets = required_text(config, "gpu_test_targets").split() if sys.argv[2] == "only" else []
+except (OSError, ValueError) as error:
+    print("verify.sh: " + " ".join(str(error).splitlines()), file=sys.stderr)
+    sys.exit(2)
+print(expression)
+print(hashlib.sha256(expression.encode()).hexdigest())
+print(" ".join(targets))
+' "$VERIFY_START_DIR/../lib/package_root.py" "$mode") || exit 2
+    {
+        IFS= read -r selection
+        IFS= read -r GPU_TEST_KEY
+        IFS= read -r GPU_TEST_TARGETS || true
+    } <<< "$options"
+    GPU_TEST_SELECTION="($selection)"
+    if [[ "$mode" == none ]]; then
+        GPU_TEST_SELECTION="not $GPU_TEST_SELECTION"
+    elif [[ -n "$pin" && " $GPU_TEST_TARGETS " != *" $pin "* ]]; then
+        printf 'verify.sh: --gpu-tests only requires a GPU target. %q is outside gpu_test_targets.\n' "$pin" >&2
+        exit 2
+    fi
+}
+
 VERIFY_QUERY_ARGS=("$@")
 if [[ "${1:-}" == --session-dir ]]; then
     VERIFY_QUERY_ARGS=("${VERIFY_QUERY_ARGS[@]:2}")
@@ -518,12 +606,24 @@ case "${1:-}" in
         ;;
 esac
 
+VERIFY_START_DIR="${BASH_SOURCE[0]%/*}"
+[[ "$VERIFY_START_DIR" != "${BASH_SOURCE[0]}" ]] || VERIFY_START_DIR=.
+VERIFY_START_DIR="$(cd -- "$VERIFY_START_DIR" && pwd -P)"
 VERIFY_VERBS=()
+VERIFY_COMMA_PACKAGE=()
+VERIFY_COMMA_GPU_ARGS=()
+GPU_TEST_MODE="" GPU_TEST_PIN=""
+GPU_TEST_SELECTION="" GPU_TEST_TARGETS="" GPU_TEST_KEY=""
+gpu_step_options=()
 if [[ "${VERIFY_QUERY_ARGS[0]:-}" == *,* ]]; then
     verify_list_verbs='test|lint|doc'
+    comma_args=("${VERIFY_QUERY_ARGS[@]:1}")
+    if [[ ${#comma_args[@]} -gt 0 && "${comma_args[0]}" != -* && "${comma_args[0]}" != + ]]; then
+        VERIFY_COMMA_PACKAGE=("${comma_args[0]}")
+        comma_args=("${comma_args[@]:1}")
+    fi
     if [[ ! "${VERIFY_QUERY_ARGS[0]}" =~ ^($verify_list_verbs)(,($verify_list_verbs))+$ ||
-            ${#VERIFY_QUERY_ARGS[@]} -gt 2 || "${VERIFY_QUERY_ARGS[1]:-}" == -* ||
-            "${VERIFY_QUERY_ARGS[1]:-}" == + ]]; then
+            ( ${#comma_args[@]} -gt 0 && "${comma_args[0]}" != --gpu-tests ) ]]; then
         echo 'verify.sh: a verb list accepts only test, lint, doc and one optional package. Use commas between verbs.' >&2
         exit 2
     fi
@@ -536,15 +636,34 @@ if [[ "${VERIFY_QUERY_ARGS[0]:-}" == *,* ]]; then
         fi
         seen_verbs+="$verb,"
     done
+    if (( ${#comma_args[@]} )); then
+        if [[ "$seen_verbs" != *,test,* ]]; then
+            echo 'verify.sh: --gpu-tests applies only to test and final.' >&2
+            exit 2
+        fi
+        if (( ${#comma_args[@]} > 2 )); then
+            echo 'verify.sh: use --gpu-tests only or --gpu-tests none once.' >&2
+            exit 2
+        fi
+        read_gpu_test_options test "${comma_args[@]}"
+        VERIFY_COMMA_GPU_ARGS=("${comma_args[@]}")
+    fi
+elif (( ${#VERIFY_STEP_LENGTHS[@]} )); then
+    offset=0
+    for length in "${VERIFY_STEP_LENGTHS[@]}"; do
+        read_gpu_test_options "${VERIFY_STEP_WORDS[@]:offset:length}"
+        if [[ -n "$GPU_TEST_MODE" ]]; then gpu_step_options+=("$GPU_TEST_MODE" "$GPU_TEST_PIN"); fi
+        offset=$((offset + length))
+    done
+else
+    read_gpu_test_options "${VERIFY_QUERY_ARGS[@]}"
 fi
 # A removed verb refuses before the script copy.
 if [[ "${VERIFY_QUERY_ARGS[0]:-}" == example-test ]]; then
     echo 'verify.sh: example-test is removed: examples carry no tests (user, 2026-10-04).' >&2
     exit 2
 fi
-VERIFY_START_DIR="${BASH_SOURCE[0]%/*}"
-[[ "$VERIFY_START_DIR" != "${BASH_SOURCE[0]}" ]] || VERIFY_START_DIR=.
-VERIFY_START_DIR="$(cd -- "$VERIFY_START_DIR" && pwd -P)"
+
 VERIFY_OWNED_PIN=""
 
 finish_verify_script_pin() {
@@ -764,16 +883,11 @@ compose_nextest_args() {
             FILTER="($FILTER)"
         fi
         TEST_FILTER="${PKG:+package($PKG) & }$FILTER"
-    elif [[ -n "$TARGET" ]]; then
-        # Integration test target names are unique across the workspace,
-        # so --test builds just that binary, under the workspace's
-        # feature resolution.
-        NEXTEST_ARGS=(--no-fail-fast --workspace --test "$TARGET")
-        if [[ -n "$PKG" ]]; then NEXTEST_ARGS+=(-E "package($PKG)"); fi
-        NEXTEST_ARGS+=("${FEATURE_FLAGS[@]}")
-        return
     else
         TEST_FILTER="${PKG:+package($PKG)}"
+    fi
+    if [[ -n "${GPU_TEST_SELECTION:-}" ]]; then
+        TEST_FILTER="${TEST_FILTER:+$TEST_FILTER & }$GPU_TEST_SELECTION"
     fi
     # Build only the targets this package's tests live in
     # (verify_metadata.py): --lib, which cannot be narrowed to one member
@@ -784,15 +898,19 @@ compose_nextest_args() {
     # tests stay in so a phase runs the package's integration tests
     # alongside its unit tests. The lint half's clippy checks all
     # workspace targets with all features.
-    take_test_targets
-    NEXTEST_ARGS=(--no-fail-fast --workspace "${TEST_SELECTION[@]}")
+    if [[ -n "$TARGET" ]]; then
+        NEXTEST_ARGS=(--no-fail-fast --workspace --test "$TARGET")
+    else
+        take_test_targets
+        NEXTEST_ARGS=(--no-fail-fast --workspace "${TEST_SELECTION[@]}")
+    fi
     if [[ -n "$TEST_FILTER" ]]; then NEXTEST_ARGS+=(-E "$TEST_FILTER"); fi
     NEXTEST_ARGS+=("${FEATURE_FLAGS[@]}")
     if [[ "$ignored_only" == 1 ]]; then
         NEXTEST_ARGS+=(--run-ignored only)
     fi
     # Filters and ignored-test selections must match tests.
-    if [[ ${#FILTERS[@]} -eq 0 && "$ignored_only" == 0 ]]; then
+    if [[ -z "$TARGET" && ${#FILTERS[@]} -eq 0 && "$ignored_only" == 0 ]]; then
         NEXTEST_ARGS+=(--no-tests=warn)
     fi
 }
@@ -840,7 +958,8 @@ if (( ${#VERIFY_STEP_LENGTHS[@]} )); then validate_verify_step_list; fi
 
 # Trace the helper in its interpreter. CPU time excludes child processes.
 # The normal path starts no extra interpreter.
-if [[ -n "${VERIFY_PY_TRACE:-}" ]]; then
+prepare_verify_python_trace() {
+    [[ -n "${VERIFY_PY_TRACE:-}" ]] || return 0
     if [[ "$VERIFY_PY_TRACE" != /* ]]; then export VERIFY_PY_TRACE="$PWD/$VERIFY_PY_TRACE"; fi
     export VERIFY_TRACE_REAL_PY="$PY"
     PY="${VERIFY_PY_TRACE}.$$.runner"
@@ -897,17 +1016,22 @@ exec(compile(source, filename, "exec"), module.__dict__)
 ' "${EPOCHREALTIME:-$(date +%s)}" "$@"
 VERIFY_TRACE_RUNNER
     chmod +x "$PY"
-fi
+}
 # Read-only queries run before environment setup and build admission.
 if [[ "${VERIFY_QUERY_ARGS[0]:-}" == final-pass ]]; then
     command_help final >&2
     exit 2
 fi
+VERIFY_FINAL_QUERY=0
 if [[ "${VERIFY_QUERY_ARGS[0]:-}" == final && " ${VERIFY_QUERY_ARGS[*]} " == *" --saved "* ]]; then
     CMD=final
     parse_command_arguments "${VERIFY_QUERY_ARGS[@]:1}"
     export CLAUDE_PYTHON="${CLAUDE_PYTHON:-python3}"
-    exec "$PY" "$VERIFY_START_DIR/final_pass.py" query "$VERIFY_START_DIR/verify.sh" "$SAVED_TREE"
+    if [[ -z "$GPU_TEST_MODE" ]]; then
+        prepare_verify_python_trace
+        exec "$PY" "$VERIFY_START_DIR/final_pass.py" query "$VERIFY_START_DIR/verify.sh" "$SAVED_TREE"
+    fi
+    VERIFY_FINAL_QUERY=1
 fi
 # A fresh index reads the working files without flags from the real index.
 prepared_copy_matches_index() (
@@ -925,66 +1049,83 @@ prepared_copy_matches_index() (
     [[ "$working" == "$indexed" ]]
 )
 
-VERIFY_REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-if [[ "${BUILDLOG_PREPARED_COPY:-}" == "$VERIFY_REPO_ROOT" ]] &&
-        ! prepared_copy_matches_index "$VERIFY_REPO_ROOT" 2>/dev/null; then
-    printf '%s\n' 'verify.sh: the prepared copy has edits outside the index. Stage or commit them first.' >&2
-    exit 2
-fi
-if [[ ! -f "$VERIFY_REPO_ROOT/Cargo.toml" ]]; then
-    printf 'verify.sh: %s has no Cargo.toml; verify.sh checks Cargo repositories only\n' "$VERIFY_REPO_ROOT" >&2
-    if [[ -f "$VERIFY_REPO_ROOT/scripts/copies/copies.py" ]]; then
-        printf '%s\n' 'claude_commands: From the worktree root, run ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run --repo . --commit HEAD -- ./scripts/lib/py scripts/production/gate.py --affected' >&2
+prepare_verify_environment() {
+    VERIFY_REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+    if [[ "${BUILDLOG_PREPARED_COPY:-}" == "$VERIFY_REPO_ROOT" ]] &&
+            ! prepared_copy_matches_index "$VERIFY_REPO_ROOT" 2>/dev/null; then
+        printf '%s\n' 'verify.sh: the prepared copy has edits outside the index. Stage or commit them first.' >&2
+        exit 2
     fi
-    exit 2
-fi
-# Create the inherited temporary parent before environment commands use it.
-VERIFY_INVOKE_DIR="${BASH_SOURCE[0]%/*}"
-[[ "$VERIFY_INVOKE_DIR" != "${BASH_SOURCE[0]}" ]] || VERIFY_INVOKE_DIR=.
-source "$VERIFY_INVOKE_DIR/../lint/invoke.sh" --prepare-temp || exit 2
-# Load the environment once through the shared helper, before tool setup or records.
-if [[ -n "${VERIFY_NIX_ENV_REEXEC:-}" ]]; then
-    if [[ -n "${IN_NIX_SHELL:-}" ]]; then
-        printf '%s\n' 'verify.sh: not in the nix shell; re-running under nix_env.py exec' >&2
-    elif [[ -n "${NIX_ENV_ENVRC:-}" ]]; then
-        printf '%s\n' 'verify.sh: nix_env.py re-exec still has no nix shell (IN_NIX_SHELL unset)' >&2
-        exit 1
-    fi
-elif [[ -z "${IN_NIX_SHELL:-}" ]]; then
-    VERIFY_NIX_SCRIPT_DIR="${BASH_SOURCE[0]%/*}"
-    [[ "$VERIFY_NIX_SCRIPT_DIR" != "${BASH_SOURCE[0]}" ]] || VERIFY_NIX_SCRIPT_DIR=.
-    VERIFY_NIX_SCRIPT_DIR="$(cd -- "$VERIFY_NIX_SCRIPT_DIR" && pwd -P)"
-    export VERIFY_NIX_ENV_REEXEC=1
-    VERIFY_NIX_COMMAND=("$PY" -S "${VERIFY_NIX_SCRIPT_DIR%/*}/lib/nix_env.py"
-        exec "$VERIFY_NIX_SCRIPT_DIR/${BASH_SOURCE[0]##*/}" "$@")
-    if [[ -z "$VERIFY_OWNED_PIN" ]]; then exec "${VERIFY_NIX_COMMAND[@]}"; fi
-
-    # Keep the owner shell until the launcher and its command have ended.
-    VERIFY_NIX_PRIOR_JOB=${!:-}
-    VERIFY_NIX_CHILD=""
-    stop_verify_nix_launcher() {
-        local status="$1" child="${VERIFY_NIX_CHILD:-${!:-}}"
-        trap '' INT TERM HUP
-        if [[ -n "$child" && "$child" != "$VERIFY_NIX_PRIOR_JOB" ]] && kill -TERM "$child" 2>/dev/null; then
-            wait "$child" || true
+    if [[ ! -f "$VERIFY_REPO_ROOT/Cargo.toml" ]]; then
+        printf 'verify.sh: %s has no Cargo.toml; verify.sh checks Cargo repositories only\n' "$VERIFY_REPO_ROOT" >&2
+        if [[ -f "$VERIFY_REPO_ROOT/scripts/copies/copies.py" ]]; then
+            printf '%s\n' 'claude_commands: From the worktree root, run ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run --repo . --commit HEAD -- ./scripts/lib/py scripts/production/gate.py --affected' >&2
         fi
-        exit "$status"
-    }
-    trap 'stop_verify_nix_launcher 130' INT
-    trap 'stop_verify_nix_launcher 143' TERM
-    trap 'stop_verify_nix_launcher 129' HUP
-    "${VERIFY_NIX_COMMAND[@]}" <&0 &
-    VERIFY_NIX_CHILD=$!
-    VERIFY_NIX_STATUS=0
-    wait "$VERIFY_NIX_CHILD" || VERIFY_NIX_STATUS=$?
-    exit "$VERIFY_NIX_STATUS"
-fi
-unset VERIFY_NIX_ENV_REEXEC
+        exit 2
+    fi
+    # Create the inherited temporary parent before environment commands use it.
+    VERIFY_INVOKE_DIR="${BASH_SOURCE[0]%/*}"
+    [[ "$VERIFY_INVOKE_DIR" != "${BASH_SOURCE[0]}" ]] || VERIFY_INVOKE_DIR=.
+    source "$VERIFY_INVOKE_DIR/../lint/invoke.sh" --prepare-temp || exit 2
+    # Load the environment once through the shared helper, before tool setup or records.
+    if [[ -n "${VERIFY_NIX_ENV_REEXEC:-}" ]]; then
+        if [[ -n "${IN_NIX_SHELL:-}" ]]; then
+            printf '%s\n' 'verify.sh: not in the nix shell; re-running under nix_env.py exec' >&2
+        elif [[ -n "${NIX_ENV_ENVRC:-}" ]]; then
+            printf '%s\n' 'verify.sh: nix_env.py re-exec still has no nix shell (IN_NIX_SHELL unset)' >&2
+            exit 1
+        fi
+    elif [[ -z "${IN_NIX_SHELL:-}" ]]; then
+        prepare_verify_python_trace
+        VERIFY_NIX_SCRIPT_DIR="${BASH_SOURCE[0]%/*}"
+        [[ "$VERIFY_NIX_SCRIPT_DIR" != "${BASH_SOURCE[0]}" ]] || VERIFY_NIX_SCRIPT_DIR=.
+        VERIFY_NIX_SCRIPT_DIR="$(cd -- "$VERIFY_NIX_SCRIPT_DIR" && pwd -P)"
+        export VERIFY_NIX_ENV_REEXEC=1
+        VERIFY_NIX_COMMAND=("$PY" -S "${VERIFY_NIX_SCRIPT_DIR%/*}/lib/nix_env.py"
+            exec "$VERIFY_NIX_SCRIPT_DIR/${BASH_SOURCE[0]##*/}" "$@")
+        if [[ -z "$VERIFY_OWNED_PIN" ]]; then exec "${VERIFY_NIX_COMMAND[@]}"; fi
+
+        # Keep the owner shell until the launcher and its command have ended.
+        VERIFY_NIX_PRIOR_JOB=${!:-}
+        VERIFY_NIX_CHILD=""
+        stop_verify_nix_launcher() {
+            local status="$1" child="${VERIFY_NIX_CHILD:-${!:-}}"
+            trap '' INT TERM HUP
+            if [[ -n "$child" && "$child" != "$VERIFY_NIX_PRIOR_JOB" ]] && kill -TERM "$child" 2>/dev/null; then
+                wait "$child" || true
+            fi
+            exit "$status"
+        }
+        trap 'stop_verify_nix_launcher 130' INT
+        trap 'stop_verify_nix_launcher 143' TERM
+        trap 'stop_verify_nix_launcher 129' HUP
+        "${VERIFY_NIX_COMMAND[@]}" <&0 &
+        VERIFY_NIX_CHILD=$!
+        VERIFY_NIX_STATUS=0
+        wait "$VERIFY_NIX_CHILD" || VERIFY_NIX_STATUS=$?
+        exit "$VERIFY_NIX_STATUS"
+    fi
+    unset VERIFY_NIX_ENV_REEXEC
+}
+if (( ! VERIFY_FINAL_QUERY )); then prepare_verify_environment "$@"; fi
 
 BUILD_OVERRIDE_GUARD_DIR="${BASH_SOURCE[0]%/*}"
 [[ "$BUILD_OVERRIDE_GUARD_DIR" != "${BASH_SOURCE[0]}" ]] || BUILD_OVERRIDE_GUARD_DIR=.
 source "$BUILD_OVERRIDE_GUARD_DIR/../build_hold/override_guard.sh" || exit 2
 build_override_refusal "${BASH_SOURCE[0]}" direct/verify.sh || exit 2
+if (( ${#VERIFY_STEP_LENGTHS[@]} )); then
+    for (( offset=0; offset<${#gpu_step_options[@]}; offset+=2 )); do
+        read_gpu_test_config "${gpu_step_options[offset]}" "${gpu_step_options[offset+1]}"
+    done
+elif [[ -n "$GPU_TEST_MODE" ]]; then
+    read_gpu_test_config "$GPU_TEST_MODE" "$GPU_TEST_PIN"
+fi
+prepare_verify_python_trace
+if (( VERIFY_FINAL_QUERY )); then
+    export VERIFY_STATE_DIR="${VERIFY_STATE_DIR:-$HOME/.local/state/verify}/gpu-tests-$GPU_TEST_MODE-$GPU_TEST_KEY"
+    exec "$PY" "$VERIFY_START_DIR/final_pass.py" query "$VERIFY_START_DIR/verify.sh" "$SAVED_TREE"
+fi
+
 BUILD_HELPER_ROOT="$(build_helper_root "${BASH_SOURCE[0]}")" || exit 2
 UNIT_ENV_SHIM="${BASH_SOURCE[0]%/*}/../lib/unit_env.sh"
 [[ ! -r "$UNIT_ENV_SHIM" ]] || source "$UNIT_ENV_SHIM"
@@ -1061,14 +1202,18 @@ finish_verify_verb_list() {
 
 run_verify_verbs() {
     local verb length offset=0 status step_list=0
-    local -a session_args=()
+    local -a session_args=() words=()
     if (( VERIFY_SESSION_TEMP_REQUESTED )); then session_args=(--session-dir "$UNIT_SESSION_DIR"); fi
     if (( ${#VERIFY_STEP_LENGTHS[@]} )); then
         step_list=1
     fi
     for verb in ${VERIFY_VERBS[@]+"${VERIFY_VERBS[@]}"}; do
-        VERIFY_STEP_LENGTHS+=("$(( $# + 1 ))")
-        VERIFY_STEP_WORDS+=("$verb" "$@")
+        words=("$verb" ${VERIFY_COMMA_PACKAGE[@]+"${VERIFY_COMMA_PACKAGE[@]}"})
+        if [[ "$verb" == test ]]; then
+            words+=(${VERIFY_COMMA_GPU_ARGS[@]+"${VERIFY_COMMA_GPU_ARGS[@]}"})
+        fi
+        VERIFY_STEP_LENGTHS+=("${#words[@]}")
+        VERIFY_STEP_WORDS+=("${words[@]}")
     done
     # Close the startup helper before the children open their own helpers.
     exec 70>&- 71<&-
@@ -1077,7 +1222,7 @@ run_verify_verbs() {
     VERIFY_VERB_PREVIOUS_JOB=${!:-}
     trap 'finish_verify_verb_list "$?" "$BASH_COMMAND"' EXIT
     for length in "${VERIFY_STEP_LENGTHS[@]}"; do
-        env -u UNIT_DETACHED_RECORD UNIT_DETACHED_RUN=1 VERIFY_STEP_LIST_RUN="${BUILDLOG_RUN:-}" bash "$VERIFY_START_DIR/verify.sh" \
+        env -u UNIT_DETACHED_RECORD UNIT_DETACHED_RUN=1 bash "$VERIFY_START_DIR/verify.sh" \
             ${session_args[@]+"${session_args[@]}"} "${VERIFY_STEP_WORDS[@]:offset:length}" <&0 &
         status=0
         wait "$!" || status=$?
@@ -1308,7 +1453,8 @@ HOLD_LINT=0
 # Status 101 permits repairs for lint findings and compile errors.
 # A kill or a lint hold prevents repairs.
 first_judgment_permits_repair() {
-    [[ "$HOLD_LINT" == 0 && "$1" == 101 && "${RUN_LAST_ATTEMPT_KILLED:-0}" == 0 ]] && ! grep -qE "process didn.t exit successfully:.*signal:" "$2"
+    [[ "$HOLD_LINT" == 0 && "$1" == 101 && "${RUN_LAST_ATTEMPT_KILLED:-0}" == 0 \
+        && "${CLIPPY_DIAGNOSTICS_INCOMPLETE:-0}" == 0 ]] && ! grep -qE "process didn.t exit successfully:.*signal:" "$2"
 }
 
 publish_step_state() {
@@ -1409,6 +1555,8 @@ run_step() {
     local cargo_index=0 BUILDLOG_VERIFY_POSITION=1
     local linux_coverage=0 coverage_candidate=0
     local VERIFY_WAIT_DIR=${HOLD_WAIT_DIR:-}
+    local PINNED_TARGET=${PINNED_TARGET:-} HANA_GPU_COST_ACTIVE=0
+    local -a HANA_GPU_COST_ARGS=()
     STEP_PASSED_MAC_TARGET=""
     if [[ "${command[0]:-}" == env ]]; then
         cargo_index=1
@@ -1438,6 +1586,12 @@ run_step() {
                     VERIFY_WAIT_DIR="$HOLD_WAIT_DIR/wait-${command[cargo_index]}"
                 fi ;;
         esac
+    fi
+    if [[ "$CMD" == lint && "$PINNED_TARGET" == hana-gpu ]] &&
+        { [[ "${command[cargo_index]:-}" != clippy ]] || step_writes_tree "$@"; }; then
+        PINNED_TARGET=natedev
+        local -x BUILDLOG_PINNED_TARGET=natedev
+        local MAC_LEAVE_SETTINGS=""
     fi
     local -x BUILDLOG_VERIFY_VERB="${CMD:-}" BUILDLOG_VERIFY_CALL="${VERIFY_CALL_TEXT:-}"
     local -x BUILDLOG_VERIFY_TOTAL="${VERIFY_STEP_COUNT:-1}"
@@ -1492,6 +1646,7 @@ run_step() {
     RUN_LAST_ATTEMPT_KILLED=0
     step_log="$(mktemp "${HOLD_WAIT_DIR:-${TMPDIR:-/tmp}}/step-output.XXXXXX")"
     if buildlog_step_compiles "$@"; then
+        if [[ "$PINNED_TARGET" == hana-gpu ]]; then HANA_GPU_COST_ACTIVE=1; fi
         if [[ "${CMD:-}" == doc && -n "${DOC_REPO_TOP:-}" && "${BUILDLOG_PREPARED_COPY:-}" != "$DOC_REPO_TOP" ]]; then
             VERIFY_COPY_SOURCE=$DOC_REPO_TOP
         elif [[ "$STEP_WRITES_TREE" == 0 && -n "${COPIES_STEP_SOURCE:-}" &&
@@ -1504,7 +1659,8 @@ run_step() {
         LINT_REPAIR_REUSED_GRANT=0
         if [[ -f "${HOLD_WAIT_DIR:-/nonexistent}/lint-held" ]]; then HOLD_LINT=1; fi
         if buildlog_step_compiles "$@"; then
-            route_compiling_step "$@" || { status=$?; rm -f "$step_log"; return "$status"; }
+            route_compiling_step "$@" || { status=$?; finish_hana_gpu_cost; rm -f "$step_log"; return "$status"; }
+            finish_hana_gpu_cost
             if [[ "$STEP_RAN_ON_MAC" == 1 ]]; then
                 rm -f "$step_log"
                 if (( coverage_candidate )) && [[ "${LINT_MAC_FIX:-0}" == 0 ]] && needs_natedev_followup; then
@@ -2158,7 +2314,7 @@ buildlog_initialize_run verify_helper "$STEP_RECORD_SCRIPT"
 
 shift
 if (( ${#VERIFY_VERBS[@]} || ${#VERIFY_STEP_LENGTHS[@]} )); then
-    run_verify_verbs "$@"
+    run_verify_verbs
     exit 0
 fi
 if [[ "$CMD" == example-test ]]; then
@@ -2189,6 +2345,9 @@ parse_routing_arguments "$@"
 parse_command_arguments "${ARGS[@]}"
 set -- ${COMMAND_ARGS[@]+"${COMMAND_ARGS[@]}"}
 if [[ "$CMD" == final && -z "$VERIFY_PACKAGE" && -z "$PINNED_TARGET" && "$MAC_ONLY" == 0 && "$LOCAL_ONLY" == 0 ]]; then
+    if [[ -n "$GPU_TEST_MODE" ]]; then
+        export VERIFY_STATE_DIR="${VERIFY_STATE_DIR:-$HOME/.local/state/verify}/gpu-tests-$GPU_TEST_MODE-$GPU_TEST_KEY"
+    fi
     FINAL_PASS_START="$("$PY" "$FINAL_PASS_SCRIPT" start "${BASH_SOURCE[0]}")"
     trap 'final_status=$?; finish_verify_run "$final_status"; finish_verify_script_pin; exit "$final_status"' EXIT
 fi
@@ -2579,7 +2738,7 @@ BUILDLOG_MAC_COPY_S=""
 BUILDLOG_MAC_COPY_COUNT=""
 BUILDLOG_MAC_COPY_NATEDEV_S=""
 export BUILDLOG_TARGET=""
-if [[ "$CMD" == test && ( " ${ARGS[*]} " == *" --filter "* || " ${ARGS[*]} " == *" --run-ignored "* ) ]]; then
+if [[ "$CMD" == test && ( -n "$GPU_TEST_MODE" || " ${ARGS[*]} " == *" --filter "* || " ${ARGS[*]} " == *" --run-ignored "* ) ]]; then
     FILTER_RUN=1
 fi
 if [[ "$CMD" == test && "$LOCAL_ONLY" -eq 1 ]]; then
@@ -2617,6 +2776,9 @@ tree_key() {
         done < <(printf '%s\n' "${names[@]}" | LC_ALL=C sort -u)
     fi
     if [[ "$CMD" == test ]]; then
+        if [[ -n "${GPU_TEST_MODE:-}" ]]; then
+            words+=(--gpu-tests "$GPU_TEST_MODE" --gpu-test-filter "$GPU_TEST_SELECTION" --gpu-test-targets "$GPU_TEST_TARGETS")
+        fi
         for name in ${VERIFY_USER_ENVIRONMENT[@]+"${VERIFY_USER_ENVIRONMENT[@]}"}; do
             words+=(--env "${name%%=*}")
         done
@@ -2673,6 +2835,18 @@ stop_assigned_gpu_unit() {
     fi
 }
 
+finish_hana_gpu_cost() {
+    [[ "${HANA_GPU_COST_ACTIVE:-0}" == 1 ]] || return 0
+    HANA_GPU_COST_ACTIVE=0
+    local cost
+    if [[ ${#HANA_GPU_COST_ARGS[@]} == 0 ]]; then
+        cost='0 USD, no box launched'
+    elif ! cost=$(verify_helper "$BUILD_TARGETS_SCRIPT" hana-gpu-cost "${HANA_GPU_COST_ARGS[@]}"); then
+        cost='unknown (the ledger reader failed)'
+    fi
+    printf 'verify.sh: hana-gpu cost: %s\n' "$cost" || true
+}
+
 cancel_tree_run() {
     after_tree_change || return 0
     local runner_pid status=$TREE_CHANGED_STATUS
@@ -2710,6 +2884,7 @@ cancel_tree_run() {
         printf 'verify.sh: cancelled — the tree changed while %s ran%s, so this result would be stale. Resubmit the %s when your edits are done.\n' "$CMD" "$changed_path" "$CMD" >&2
     fi
     note_event cancelled "${RUN_STARTED}" "$(( SECONDS - RUN_STARTED ))" "" 0 "$TREE_CHANGED_STATUS"
+    finish_hana_gpu_cost
     exit "$status"
 }
 
@@ -2932,6 +3107,7 @@ forward_mac_runner_signal() {
         rm -f "$MAC_LOG_FILE"
     fi
     note_event interrupted "$SECONDS" 0 "" 0 "$exit_status"
+    finish_hana_gpu_cost
     exit "$exit_status"
 }
 
@@ -3041,14 +3217,30 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     local runner="$MAC_RUNNER"
     if [[ "$selected_target" == hana-gpu ]]; then
         runner="${LIVE_BUILD_TARGETS_SCRIPT:-$BUILD_TARGETS_SCRIPT}"
+        HANA_GPU_COST_ARGS+=(--assignment "$PLACEMENT_EPISODE" "$PLACEMENT_ATTEMPT")
         runner_args=(run-hana-gpu --assignment-file "$PLACEMENT_ASSIGNMENT_FILE"
             --repo-root "$runner_root" --package "$PKG"
             --result-file "$MAC_RESULT_FILE" --kind "$remote_kind"
             ${GPU_RUN_FLAGS[@]+"${GPU_RUN_FLAGS[@]}"} -- "${PLACEMENT_COMMAND[@]}")
     fi
+    local runner_stdout_fd runner_stderr_fd runner_stdout_pid runner_stderr_pid
+    runner_stdout_fd=$(first_free_fd 74)
+    eval "exec $runner_stdout_fd> "'>(
+        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+        exec tee -a /dev/fd/9
+    )'
+    runner_stdout_pid=${!:-}
+    runner_stderr_fd=$(first_free_fd 74)
+    eval "exec $runner_stderr_fd> "'>(
+        eval "exec $runner_stdout_fd>&-"
+        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+        exec tee -a /dev/fd/9 >&2
+    )'
+    runner_stderr_pid=${!:-}
     MAC_RUNNER_PRIOR_JOB=${!:-}
     MAC_RUNNER_LAUNCHING=1
     (
+        eval "exec $runner_stdout_fd>&- $runner_stderr_fd>&-"
         if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then eval "exec $VERIFY_SESSION_TEMP_FD<&-"; fi
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
         if [[ -n "$MAC_SOURCE_ROOT" && "$runner_root" == "$MAC_SOURCE_ROOT" ]]; then
@@ -3061,19 +3253,20 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             VERIFY_PY_HELPER=VERIFY_MAC_ENV_PY exec_verify_live_python -c "$VERIFY_MAC_ENV_PY" "$runner" "${runner_args[@]}" \
                 3< <(printf '%s\0' "${VERIFY_MAC_ENVIRONMENT[@]}")
         fi
-    ) > >(
-        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        exec tee -a /dev/fd/9
-    ) 2> >(
-        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        exec tee -a /dev/fd/9 >&2
-    ) &
+    ) >&"$runner_stdout_fd" 2>&"$runner_stderr_fd" &
     MAC_RUNNER_PID=$!
     MAC_RUNNER_LAUNCHING=0
+    eval "exec $runner_stdout_fd>&- $runner_stderr_fd>&-"
     if wait "$MAC_RUNNER_PID"; then
         runner_status=0
     else
         runner_status=$?
+    fi
+    if [[ "$selected_target" == hana-gpu && "$MAC_VERB" == clippy && "$runner_status" == 101 && -n "${CLIPPY_LOG:-}" ]]; then
+        # Drain both streams before the repair check reads the diagnostics.
+        if ! wait "$runner_stdout_pid" || ! wait "$runner_stderr_pid" || ! cat "$MAC_LOG_FILE" >>"$CLIPPY_LOG"; then
+            CLIPPY_DIAGNOSTICS_INCOMPLETE=1
+        fi
     fi
     if [[ "$mac_owns_watch" == 1 ]]; then finish_tree_watch; fi
     trap - INT TERM HUP
@@ -3146,6 +3339,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     if [[ "$selected_is_mac" == 0 ]]; then
         BUILDLOG_MAC="" BUILDLOG_MAC_REASON="" BUILDLOG_MAC_S="" BUILDLOG_MAC_HOLDER=""
     fi
+    if [[ "$selected_target" == hana-gpu && ( "$result_word" == passed || "$result_word" == failed ) ]]; then
+        HANA_GPU_COST_ARGS+=(--completed)
+    fi
     case "$result_word" in
         declined|lost|hana_command_admission_refused)
             if [[ "$result_word" == declined && -n "$result_seconds" ]]; then
@@ -3167,11 +3363,12 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             exec 9>&-
             rm -f "$MAC_LOG_FILE"
             MAC_LOG_FILE=""
-            if [[ "${linux_coverage:-0}" == 1 ]]; then
+            if [[ "${linux_coverage:-0}" == 1 || "$selected_target" == hana-gpu ]]; then
                 printf 'verify.sh: %s failed on %s (exit %s).\n' "$MAC_VERB" "$selected_target" "$runner_status" >&2
             fi
             if [[ "$MAC_FINISH_CALL" == 0 ]]; then return "$runner_status"; fi
             note_event failed "${SECONDS}" 0 "" 0 "$runner_status"
+            finish_hana_gpu_cost
             exit "$runner_status"
             ;;
         passed)
@@ -3189,12 +3386,16 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 exec 9>&-
                 rm -f "$MAC_LOG_FILE"
                 MAC_LOG_FILE=""
+                if [[ "$selected_target" == hana-gpu ]]; then
+                    printf 'verify.sh: %s passed on %s.\n' "$MAC_VERB" "$selected_target"
+                fi
                 return 0
             fi
             if [[ "$selected_is_mac" == 0 ]]; then
                 record_mac_pass "$MAC_LOG_FILE" "$result_seconds"
                 echo "verify.sh: PASS on $selected_target (Linux)."
                 note_event ran "${SECONDS}" 0 "" 0 0
+                finish_hana_gpu_cost
                 exit 0
             fi
             finish_mac_pass "$MAC_LOG_FILE" "$result_seconds"
@@ -3245,6 +3446,9 @@ initialize_step_record() {
     if [[ "$MAC_ONLY" == 1 ]]; then arguments+=(--mac); fi
     if [[ "$LOCAL_ONLY" == 1 ]]; then arguments+=(--local "$LOCAL_REASON"); fi
     if [[ -n "$PINNED_TARGET" ]]; then arguments+=(--target "$PINNED_TARGET"); fi
+    if [[ "$CMD" == test && "${GPU_TEST_MODE:-}" == only ]]; then
+        arguments+=(--gpu-test-targets "$GPU_TEST_TARGETS")
+    fi
     answer=$(verify_helper "$BUILD_TARGETS_SCRIPT" "${arguments[@]}") || status=$?
     if (( status != 0 )); then
         printf 'verify.sh: target eligibility check failed (exit %s); step refused\n' "$status" >&2
@@ -3541,6 +3745,7 @@ pinned_target_refuse() {
     [[ "$reason" != command ]] || reason="the target cannot run this command"
     printf 'verify.sh: target %s refused: %s\n' "$PINNED_TARGET" "$reason" >&2
     note_event failed "$SECONDS" 0 "" 0 2
+    finish_hana_gpu_cost
     exit 2
 }
 
@@ -3580,6 +3785,7 @@ PLACEMENT_STEP_NUMBER=0
 PLACEMENT_CALL_NUMBER=0
 PLACEMENT_EPISODE=""
 PLACEMENT_OWNER_PID=$$
+PLACEMENT_ADOPTED_ASSIGNMENT=0
 PLACEMENT_EVIDENCE_EPISODE=""
 PLACEMENT_COMMAND=()
 PLACEMENT_ASSIGNMENT_FILE=""
@@ -3633,15 +3839,12 @@ placement_once() {
     local LINT_QUEUE_LEAVE_HOOK=${LINT_QUEUE_LEAVE_HOOK:-} BUILDLOG_MAC_IDLE_HOOK=""
     if [[ -z "${COPIES_STEP_SOURCE:-}" || "${STEP_WRITES_TREE:-0}" == 1 ]]; then LINT_QUEUE_LEAVE_HOOK=""; fi
     local parent_run=${BUILDLOG_RUN:-}
-    # The parent marker lets a list step keep its queue place during checkout.
-    local BUILDLOG_RUN=$parent_run
-    if [[ -n "${VERIFY_COPY_SOURCE:-}" && "${VERIFY_STEP_LIST_RUN:-}" != "$parent_run" ]]; then BUILDLOG_RUN=""; fi
-    export BUILDLOG_RUN
     if [[ -z "$PLACEMENT_EPISODE" ]]; then
         PLACEMENT_STEP_NUMBER=$((PLACEMENT_STEP_NUMBER + 1))
         local step_id="$BUILDLOG_CALL_ID-step-$PLACEMENT_STEP_NUMBER"
         PLACEMENT_EPISODE=$step_id
         PLACEMENT_OWNER_PID=$$
+        PLACEMENT_ADOPTED_ASSIGNMENT=0
         if [[ "$refresh_source" == 0 ]]; then
             PLACEMENT_EPISODE="${BUILDLOG_FIRST_STEP_EPISODE:-$PLACEMENT_EPISODE}"
             PLACEMENT_SINCE="${BUILDLOG_FIRST_STEP_SINCE:-${BUILDLOG_MEM_WAIT_SINCE:-${EPOCHREALTIME:-$(date +%s)}}}"
@@ -3679,9 +3882,21 @@ placement_once() {
         --kind "$CMD" --source-key "$PLACEMENT_SOURCE_KEY" --session-id "$PLACEMENT_SESSION"
         --sidecar "${BUILDLOG_PEAK:+$BUILDLOG_PEAK.cgroup}" --token "$token"
         --assignment-file "$PLACEMENT_ASSIGNMENT_FILE" --shell-state "$PLACEMENT_GRANT_FILE")
-    [[ -z "${BUILDLOG_RUN:-}" ]] || placement_args+=(--run "$BUILDLOG_RUN")
+    if [[ "${GPU_TEST_MODE:-}" == only && "${PLACEMENT_COMMAND[0]:-}" == cargo && "${PLACEMENT_COMMAND[1]:-}" == nextest ]]; then
+        placement_args+=(--gpu-test-targets "$GPU_TEST_TARGETS")
+    fi
+    # An adopted copy replays the parent's request with its original owner.
+    if [[ -n "$parent_run" && ( -z "${VERIFY_COPY_SOURCE:-}" || "${PLACEMENT_ADOPTED_ASSIGNMENT:-0}" == 0 ) ]]; then
+        placement_args+=(--run "$parent_run")
+    fi
     if [[ -n "${PINNED_TARGET:-}" ]]; then
         placement_args+=(--target "$PINNED_TARGET")
+        if [[ "$PINNED_TARGET" == hana-gpu ]]; then
+            local gpu_flag
+            for ((gpu_flag = 0; gpu_flag < ${#GPU_RUN_FLAGS[@]}; gpu_flag += 2)); do
+                [[ "${GPU_RUN_FLAGS[gpu_flag]}" != --region ]] || placement_args+=(--region "${GPU_RUN_FLAGS[gpu_flag+1]}")
+            done
+        fi
     elif [[ "${STEP_FORCE_MAC:-0}" != 0 ]]; then
         placement_args+=(--target mac)
     fi
@@ -3699,6 +3914,7 @@ placement_once() {
         IFS=$'\t' read -r PLACEMENT_PROVIDER STEP_ASSIGNED_TARGET STEP_ASSIGNED_HOST STEP_ASSIGNED_SLOT \
             PLACEMENT_EPISODE PLACEMENT_ATTEMPT <<< "$BUILDLOG_FIRST_STEP_ROUTE"
         PLACEMENT_OWNER_PID="${parent_run%%:*}"
+        PLACEMENT_ADOPTED_ASSIGNMENT=1
         PLACEMENT_SINCE="$BUILDLOG_FIRST_STEP_SINCE"
         export BUILDLOG_PLACEMENT_EPISODE="$PLACEMENT_EPISODE"
         unset BUILDLOG_FIRST_STEP_ASSIGNMENT BUILDLOG_FIRST_STEP_ROUTE BUILDLOG_FIRST_STEP_SINCE
@@ -5195,6 +5411,7 @@ verify_cleanup() {
         interrupted) outcome=interrupted ;;
     esac
     note_event "${outcome}" "${RUN_STARTED}" $(( SECONDS - RUN_STARTED )) "" 0 "${code}" || true
+    finish_hana_gpu_cost
     apply_placement_outcome
     finish_hold_wait
     [[ -z "${MEM_KILL_FILE:-}" ]] || rm -f "$MEM_KILL_FILE"
@@ -5459,6 +5676,7 @@ run_lint_judgment() {
         # Store diagnostics in the watch directory for cancellation cleanup.
         # Keep admission and the step record in run().
         CLIPPY_LOG="$(mktemp "${TREE_WATCH_DIR:-${TMPDIR:-/tmp}}/clippy.XXXXXX")"
+        local CLIPPY_DIAGNOSTICS_INCOMPLETE=0
         clippy_status=0
         # Use the existing tee to record diagnostics.
         # Keep wait and cancellation messages visible.
@@ -5868,7 +6086,11 @@ clean_tree()
         fi
         run cargo check --workspace --all-targets "${FEATURE_FLAGS[@]}"
         FINAL_TEST_SELECTION=(--workspace --tests)
-        if [[ -n "$VERIFY_PACKAGE" ]]; then FINAL_TEST_SELECTION+=(-E "package($VERIFY_PACKAGE)"); fi
+        TEST_FILTER="${VERIFY_PACKAGE:+package($VERIFY_PACKAGE)}"
+        if [[ -n "$GPU_TEST_MODE" ]]; then
+            TEST_FILTER="${TEST_FILTER:+$TEST_FILTER & }$GPU_TEST_SELECTION"
+        fi
+        if [[ -n "$TEST_FILTER" ]]; then FINAL_TEST_SELECTION+=(-E "$TEST_FILTER"); fi
         VERIFY_TEST_ENV_NAMES=""
         for VERIFY_ENV_ENTRY in ${VERIFY_TEST_ENVIRONMENT[@]+"${VERIFY_TEST_ENVIRONMENT[@]}"}; do
             export "$VERIFY_ENV_ENTRY"
@@ -5876,7 +6098,12 @@ clean_tree()
         done
         export VERIFY_TEST_ENV_NAMES
         NEXTEST_ARGS=("${FINAL_TEST_SELECTION[@]}" "${FEATURE_FLAGS[@]}")
-        run_nextest "${NEXTEST_ARGS[@]}"
+        if [[ -n "$GPU_TEST_MODE" ]]; then NEXTEST_ARGS+=(--no-tests=warn); fi
+        if [[ "$PINNED_TARGET" == hana-gpu ]]; then
+            run_local_test
+        else
+            run_nextest "${NEXTEST_ARGS[@]}"
+        fi
         ;;
     *)
         usage

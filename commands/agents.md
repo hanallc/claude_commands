@@ -1,6 +1,6 @@
 ---
 description: Show, pause, exit, resume, clone, retire, rename, move, reboot, restart, or stop sessions. Remove strays, transfer sessions, add producers, and set models.
-argument-hint: 'help | status [ACCOUNT] [--json] [--here] | pause NAME [--finish-step] [--keep-workers] --why TEXT | exit NAME [--finish-step] --why TEXT | pause --production SHOWRUNNER [--except UNIT ...] [--finish-step] [--keep-workers] --why TEXT | resume NAME [--why TEXT] [--to ACCOUNT] | resume PRODUCER --resend-opening-prompt | resume --production SHOWRUNNER | clone NAME NEW_NAME | retire NAME [--to PRODUCER] | rename OLD NEW [--to-doc PATH] [--to-branch NAME] | move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT] | reboot [--dry-run] | restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here] | stop SESSION [--dry-run] | stop --all [--dry-run] [--only ID[,ID...]] [--account ACCOUNT] | remove-stray NAME SESSION | transfer NAME [--model MODEL --effort EFFORT] | add-producer NAME [--model MODEL] [--effort EFFORT] [--job TEXT] | set-model ROLE MODEL [EFFORT]'
+argument-hint: 'help | status [ACCOUNT] [--json] [--here] | pause NAME [--finish-step] [--keep-workers] --why TEXT | exit NAME [--finish-step] --why TEXT | pause --production SHOWRUNNER [--except UNIT ...] [--finish-step] [--keep-workers] --why TEXT | resume NAME [--why TEXT] [--to ACCOUNT] | resume PRODUCER --resend-opening-prompt | resume --production SHOWRUNNER | clone NAME NEW_NAME | retire NAME [--to PRODUCER] | rename OLD NEW [--to-doc PATH] [--to-branch NAME] | move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT] | stop-move GROUP | reboot [--dry-run] | restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here] | stop SESSION [--dry-run] | stop --all [--dry-run] [--only ID[,ID...]] [--account ACCOUNT] | remove-stray NAME SESSION | transfer NAME [--model MODEL --effort EFFORT] | add-producer NAME [--model MODEL] [--effort EFFORT] [--job TEXT] | set-model ROLE MODEL [EFFORT]'
 ---
 
 Use the `agents` program.
@@ -16,11 +16,13 @@ Use the `agents` program.
   When nate asks in his own words for a pause where the workers continue, use `--keep-workers` without a question to him.
   For a Codex director, the command refuses `--keep-workers` and offers the default pause.
   A production pause reports each refusal and pauses the other selected directors.
+- A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 - Use `agents resume --production SHOWRUNNER` to resume its units.
 - `agents resume NAME [--why TEXT] [--to ACCOUNT]`: resume a staff name, staff id, launch reference, or native session id.
 - Use `agents clone NAME NEW_NAME` to fork a live Claude or Codex session beside its source tab.
 - Use `agents rename OLD NEW [--to-doc PATH] [--to-branch NAME]` to rename a staff member.
 - Use `agents move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT]` to move Claude sessions to a numbered account.
+- Use `agents stop-move GROUP` to stop a running move of `units`, `showrunners`, or `producers`.
 - Use `agents retire NAME` to remove the staff record and tab. For an active unit, the command also starts checkout cleanup. It keeps conversation files.
   For a showrunner, retire or transfer its units first. Detach or retire its child showrunners first.
   Use a staff ID when a unit and a showrunner have the same name.

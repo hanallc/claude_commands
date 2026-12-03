@@ -2,6 +2,7 @@ scripts/agents/worker_lifecycle.py
 scripts/alerts/__init__.py
 scripts/alerts/switch.py
 scripts/aws_target/__init__.py
+scripts/aws_target/gate_pin.py
 scripts/aws_target/hana_generation.py
 scripts/aws_target/hana_guest.py
 scripts/aws_target/hana_protocol.py

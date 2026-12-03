@@ -1,7 +1,7 @@
 """Move a private unit worktree with native session evidence and row lifecycle calls."""
 from __future__ import annotations
 
-from scripts.agents import remote
+from scripts.agents import member_launch, remote
 from scripts.herdr import pane_launch, herdr_types
 
 import io
@@ -23,6 +23,7 @@ from unittest import mock
 
 from scripts.accounts import accounts
 from scripts.message import review_hold, send, sessions
+from scripts.message.codex_test_support import write_codex_account
 from scripts.production import fake_unit_host, production_admission, production_doc, session_staff, staff, the_list, unit_move, unit_queue
 from scripts.production.add_unit_test_support import AddUnitTestCase
 from scripts.production.cli_fixture import invoke_cli
@@ -30,7 +31,10 @@ from scripts.production.rename_unit_test_support import FolderRenameFixture, Fol
 from scripts.production.rename_rerun_test_support import file_versions, saved_fixture
 # RenameDisplays keeps the real Herdr.panes. Import it before setUpModule patches that method.
 from scripts.production.rename_test_support import RenameDisplays
-from scripts.production.staff_test_support import fixture_member, fixture_unit_saved_name, fixture_worker
+from scripts.production.staff_test_support import (
+    create_staff_launch_claude_account, fixture_member, fixture_unit_saved_name, fixture_worker,
+)
+from scripts.whoami import note_file
 from scripts.agents import pane_record, restart, shutdown_record
 from scripts.lib import build_folders, limit_stops
 from scripts.lint.memory_test_support import write_config_fixture
@@ -109,6 +113,19 @@ class AddUnitResumeFolderTests(AddUnitTestCase):
 
 
 class UnitFolderMoveTests(FolderRenameFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        create_staff_launch_claude_account("claude2", "claude2@example.invalid")
+        write_codex_account(self.home / ".codex1", note_file.notes_dir(), "codex1")
+
+    def configured_backend(self, family: Literal["claude", "codex"]) -> member_launch.ConfiguredLaunch:
+        # Supply a launch policy to test a Codex folder move.
+        if family == "codex":
+            return member_launch.ConfiguredLaunch(note_file.NumberedAccountLabel("codex", 1),
+                                                  member_launch.ModelId("gpt-test"), member_launch.Effort("high"))
+        return member_launch.configured_launch(self.owner.id)
+
     def move_folder(self, destination: Path | None = None) -> subprocess.CompletedProcess[str]:
         arguments = ["move-folder", "--unit", str(self.owner.id), "--to", str(destination or self.destination)]
         return invoke_cli(unit_move, lambda: unit_move.main(arguments), arguments, dict(os.environ), self.checkout)
@@ -657,7 +674,14 @@ class UnitFolderMoveTests(FolderRenameFixture):
                 resumed: list[tuple[str, list[str]]] = []
                 def liveness(identity: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
                     self.assertEqual(identity, self.owner.current_session)
-                    return sessions.LiveSessionProcess(998041) if backend.live else sessions.SessionNotLive()
+                    return sessions.LiveSessionProcess(998041) if backend.live and kind == "claude" else sessions.SessionNotLive()
+                def conversation(identity: str, _family: str = "", *,
+                                 codex: herdr.CodexConversations | None = None,
+                                 kind: Literal["claude", "codex"] = kind,
+                                 ) -> herdr.LiveConversation | herdr.StoppedConversation:
+                    del codex
+                    self.assertEqual(identity, self.owner.current_session)
+                    return herdr.LiveConversation(kind, (998041,)) if backend.live else herdr.StoppedConversation()
                 def stop(row: staff.StaffRow, client: object, *, kind: Literal["claude", "codex"] = kind) -> bool:
                     stopped = backend.stop(row, client)
                     self.publish_session_process(kind, live=False)
@@ -671,8 +695,11 @@ class UnitFolderMoveTests(FolderRenameFixture):
                            opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout: int, *, agent: str,
                            reported_unknown: str = "", codex: herdr.CodexConversations | herdr.CodexLaunchRead = herdr.CodexLaunchRead.CURRENT,
                            client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW,
+                           configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff =
+                           member_launch.LAUNCH_WITHOUT_STAFF,
                            kind: Literal["claude", "codex"] = kind) -> herdr.AgentLaunched:
                     _ = (session, opening, timeout, agent, codex, client)
+                    self.assertIsInstance(configured, member_launch.ConfiguredLaunch)
                     self.assertEqual(reported_unknown, "")
                     self.assertFalse(backend.live)
                     self.assertEqual(target, herdr.ExistingPane("w1:p1", "kept-terminal"))
@@ -691,7 +718,10 @@ class UnitFolderMoveTests(FolderRenameFixture):
                     argv = [kind, "--resume" if kind == "claude" else "resume", self.owner.current_session] if backend.live else ["zsh"]
                     return {"process_info": {"shell_pid": 998040, "foreground_process_group_id": pid,
                         "foreground_processes": [{"pid": pid, "name": kind if backend.live else "zsh", "argv": argv}]}}
+                configured = self.configured_backend(kind)
                 with (backend.installed(), mock.patch.object(restart, "start_row", side_effect=real_start),
+                      mock.patch.object(member_launch, "configured_launch", return_value=configured),
+                      mock.patch.object(herdr, "read_conversation", side_effect=conversation),
                       mock.patch.object(restart, "stop_row", side_effect=stop),
                       mock.patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude1", self.home / ".claude")),
                       mock.patch.object(accounts, "account_dir", return_value=self.home / ".claude"),
@@ -708,7 +738,7 @@ class UnitFolderMoveTests(FolderRenameFixture):
                     result = self.move_folder()
                     self.assertEqual((result.returncode, result.stderr), (0, ""))
                     self.assert_moved(backend)
-                    self.assertEqual(len(resumed), 1)
+                    self.assertEqual(len(resumed), 1, result.stdout + result.stderr)
                     arguments = resumed[0][1]
                     flag = "--resume" if kind == "claude" else "resume"
                     self.assertEqual(arguments[arguments.index(flag) + 1], self.owner.current_session)
@@ -1004,8 +1034,8 @@ class UnitFolderMoveTests(FolderRenameFixture):
         unknown = herdr.UnknownConversation("source (conversation unreadable)")
         target = herdr.NewTab("w1", self.owner.name)
         prepared = herdr.PreparedAgentEnvironment(self.source, {})
-        with (mock.patch.object(accounts, "role_account", return_value=accounts.CodexWorkersAccount(
-                  "codex1", self.home / ".codex1")),
+        configured = self.configured_backend("codex")
+        with (mock.patch.object(member_launch, "configured_launch", return_value=configured),
               mock.patch.object(herdr, "read_conversation", return_value=unknown),
               mock.patch.object(restart, "session_launch", return_value=("codex", {}, ["resume", self.owner.current_session])),
               mock.patch.object(client, "saved_row_tab", return_value=target),
@@ -1027,8 +1057,8 @@ class UnitFolderMoveTests(FolderRenameFixture):
                                           "workspace_id": "w1", "label": self.owner.name}]
         unknown = herdr.UnknownConversation("source (conversation unreadable)")
         before = file_versions(self.records)
-        with (mock.patch.object(accounts, "role_account", return_value=accounts.CodexWorkersAccount(
-                  "codex1", self.home / ".codex1")),
+        configured = self.configured_backend("codex")
+        with (mock.patch.object(member_launch, "configured_launch", return_value=configured),
               mock.patch.object(herdr, "read_conversation", return_value=unknown),
               mock.patch.object(restart, "session_launch", return_value=("codex", {}, ["resume", self.owner.current_session])),
               mock.patch.object(client, "saved_row_tab", return_value=herdr.ExistingPane("w1:p1", "")),

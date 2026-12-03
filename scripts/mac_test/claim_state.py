@@ -346,6 +346,8 @@ class RemoteJobClaim(ClaimOwnerRecord):
     cleanup_previous_proc_start: NotRequired[str]
     instance_generation: NotRequired[str]
     slot: NotRequired[Literal[1]]  # The Hana adapter still writes this field.
+    gpu_region: NotRequired[str]  # An empty string reserves a GPU claim before region selection.
+    gpu_region_pin: NotRequired[str]  # An empty string marks a run without a region pin.
     replaced_reservation: NotRequired[ReplacedMacReservation]
 
 
@@ -938,6 +940,10 @@ def decode_run(values: dict[str, object], path: Path, *, moved_from_claim: bool 
         slot = values.get('slot')
         if type(slot) is int and slot == 1:
             remote['slot'] = 1
+    if "gpu_region" in values:
+        remote["gpu_region"] = required_string(values, "gpu_region", path)
+    if "gpu_region_pin" in values:
+        remote["gpu_region_pin"] = required_string(values, "gpu_region_pin", path)
     if "cleanup_pending" in values:
         if values["cleanup_pending"] is not True:
             raise StateReadError(f"{path} has an invalid cleanup_pending")
@@ -1105,7 +1111,9 @@ def target_claim_scope(paths: StatePaths, worktree: str) -> ClaimScope:
 
 def claim_files(paths: StatePaths) -> tuple[Path, ...]:
     try:
-        repository_files = sorted(paths.claims.glob("*.json"))
+        repository_files = sorted(path for path in paths.claims.iterdir() if path.name.endswith(".json"))
+    except FileNotFoundError:
+        repository_files = []
     except OSError as error:
         raise ClaimStateUnreadable(paths.claims, error) from error
     return (paths.run, *repository_files)

@@ -253,7 +253,7 @@ class PaneRecordTests(unittest.TestCase):
                     self.assertEqual(arguments, expected)
                     self.assertEqual(entry["model"], model)
                 else:
-                    expected = ["resume", "codex-thread"] + (["--model", model] if model else [])
+                    expected = ["resume", "codex-thread"]
                     self.assertEqual(pane_record.resume_arguments(entry), expected + (policy if recorded else []))
                 if recorded:
                     self.assertEqual(entry.get("codex_policy", []), policy)

@@ -843,12 +843,30 @@ send._bound_relay(message, 2, [], {}, attempt)
             "text_difference": {"first_difference": 0, "approved_window": STAND_IN, "sent_window": original[:32]},
         }
         other_target = "session:other"
+
+        def transport(message: send.Message, timeout: float, command: list[str], env: dict[str, str],
+                      attempt: send.ClaudeDeliveryAttempt) -> send.RelayTransportResponse:
+            observed = run_bound_fixture(message, timeout, command, env, attempt)
+            if message.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT:
+                return replace(observed, forward=send.RelayRequestNotForwarded())
+            return observed
+
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             (home / ".claude").mkdir()
             _ = write_registry(home / ".claude/config/models.conf")
             _ = (home / ".claude.json").write_text(json.dumps({
                 "oauthAccount": {"emailAddress": "fixture@example.invalid"}}))
+            gpg = home / "bin/gpg"
+            gpg.parent.mkdir()
+            _ = gpg.write_text("#!/bin/sh\nprintf '%s\\n' fixture-token\n")
+            gpg.chmod(0o700)
+            token_file = home / ".config/claude/oauth-token.gpg"
+            token_file.parent.mkdir(parents=True)
+            private_result: dict[str, object] = {"type": "result", "is_error": False, "result": "private relay output"}
+            error_result: dict[str, object] = {"type": "result", "is_error": True,
+                                               "result": "API error: 503\n  Service unavailable"}
+            stderr = "relay stderr\n"
             for label, code, events, outcome, detail, mismatches in (
                 ("approved", 0, stream(INIT, call(STAND_IN), answer(OK)), "sent", "; verbatim;", []),
                 ("changed message", 0, stream(INIT, call(original), answer(OK)), "sent",
@@ -866,25 +884,50 @@ send._bound_relay(message, 2, [], {}, attempt)
                  stream(INIT, call(original), answer(OK), call(STAND_IN, "refused"),
                         answer("already approved", "refused", error=True)),
                  "sent", "guard set the approved input; forwarded 1 of 2 SendMessage calls", [changed_message]),
+                ("Mac announcement without a call", 1, stream(INIT, private_result), "queued",
+                 "relay exit 1: the relay made no SendMessage call", []),
+                ("Mac announcement with an error result", 1, stream(INIT, error_result), "queued",
+                 "relay exit 1: the relay made no SendMessage call: API error: 503 Service unavailable", []),
+                ("Mac announcement login failure", 1,
+                 stream(INIT, {"type": "assistant", "error": "authentication_failed"}, private_result),
+                 "queued", "Mac relay login failed", []),
+                ("Mac announcement login failure with an error result", 1,
+                 stream(INIT, {"type": "assistant", "error": "authentication_failed"},
+                        {"type": "result", "is_error": True, "result": "Not logged in · Please run /login"}),
+                 "queued", "Mac relay login failed", []),
             ):
                 state = home / label
+                announcement = label.startswith("Mac announcement")
+                if announcement:
+                    _ = token_file.write_text("fixture ciphertext")
                 with (
                     self.subTest(label=label),
-                    mock.patch.dict(os.environ, {"HOME": str(home), "PATH": os.environ["PATH"], "USER_ZONE": "America/New_York"}, clear=True),
+                    mock.patch.dict(os.environ, {"HOME": str(home), "PATH": f"{gpg.parent}{os.pathsep}{os.environ['PATH']}",
+                                                 "USER_ZONE": "America/New_York"}, clear=True),
                     mock.patch.object(send, "now", return_value=at),
                     scratch_accounts_config() as config,
-                    mock.patch.object(send, "_bound_relay", side_effect=run_bound_fixture),
+                    mock.patch.object(send, "_bound_relay", side_effect=transport),
                     mock.patch.object(send, "claude_binary", return_value="claude"),
                     mock.patch.object(send, "STATE", state),
-                    mock.patch.object(send, "run", return_value=(code, events, "")) as launch,
+                    mock.patch.object(send, "run", return_value=(code, events, stderr)) as launch,
                 ):
                     _ = write_send_config(config / "send.conf", "")
                     message = fixture_bound_message("uds:/recipient", "sender-address", "Preview", original,
                                                     "sdlc · roles · worker test")
+                    if announcement:
+                        message = replace(message, message_kind=review_hold.SessionMessageKind.USER_ANNOUNCEMENT)
                     self.assertEqual(send.agent_text(message, via_relay=True), displayed)
                     result = send.relay(message, 10)
                     self.assertEqual(result.outcome, outcome, result.detail)
-                    self.assertIn(detail, result.detail)
+                    if announcement:
+                        self.assertEqual(result.detail, detail)
+                    else:
+                        self.assertIn(detail, result.detail)
+                    raw = state / "relay" / f"{send.file_name(message.to)}.jsonl"
+                    if announcement:
+                        self.assertFalse(raw.exists())
+                    else:
+                        self.assertEqual(raw.read_text(), events + stderr)
                     self.assertEqual(relay_mismatches(state), mismatches)
                     if code is None:
                         self.assertIsInstance(result, send.UncertainRelayDelivery)
@@ -1430,8 +1473,17 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
     def test_normal_messages_wait_in_both_pause_modes(self) -> None:
         for keep_workers in (False, True):
             with self.subTest(keep_workers=keep_workers):
-                _ = self.pause_recipient(keep_workers=keep_workers)
-                _ = self.paused_message("linus", f"The next review is ready for pause mode {keep_workers}.")
+                paused = self.pause_recipient(keep_workers=keep_workers)
+                path = self.paused_message("linus", f"The next review is ready for pause mode {keep_workers}.")
+                self.assertEqual(self.relayed, [])
+                held = path.read_bytes()
+                body = f"Announcement for pause mode {keep_workers}."
+                result = self.send_producer(body, "--announcement")
+                self.assertEqual(result.outcome, "sent", result.detail)
+                self.assertEqual([message.text for message in self.relayed], [body])
+                self.assertEqual(path.read_bytes(), held)
+                self.assertEqual(self.staff_rows["recipient"], paused)
+                self.relayed.clear()
         self.assertEqual(self.relayed, [])
 
     def test_pause_notice_and_continuation_pass_a_producer_batch(self) -> None:
@@ -2721,13 +2773,23 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         result = self.send_producer("New update.")
         self.assertEqual(result.outcome, "sent", result.detail)
         self.assertEqual([message.text for message in self.relayed], ["New update."])
-        for trigger in ("send", "typed-prompt", "session-start"):
+        for trigger in ("send", "typed-prompt", "session-start", "announcement"):
             with self.subTest(trigger=trigger):
                 session = f"legacy-{trigger}"
                 self.session(session, session)
                 reports = write_legacy_hold(self.root, session, send.now().timestamp() - 60)
                 initial = len(self.relayed)
-                if trigger != "send":
+                if trigger == "announcement":
+                    path = self.root / ".local/state/adhoc_review/.holds" / f"{session}.json"
+                    held = path.read_bytes()
+                    announcement = "Announcement during the review hold."
+                    result = send.send(local_options(["--to", f"session:{session}", "--text", announcement,
+                                                     "--announcement"]))
+                    self.assertEqual(result.outcome, "sent", result.detail)
+                    self.assertEqual([message.text for message in self.relayed[initial:]], [announcement])
+                    self.assertEqual(path.read_bytes(), held)
+                    initial += 1
+                elif trigger != "send":
                     self.release_legacy_hold_from_hook(session, trigger)
                     self.assertEqual(len(self.relayed), initial + 1)
                 for body in ("Update after upgrade.", "Next update."):
@@ -2837,6 +2899,13 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         review_hold.record_user_prompt(key, at.timestamp())
         with mock.patch.object(send, "now", return_value=at + timedelta(seconds=10)):
             self.assertEqual(self.send_producer("Report while nate types.").outcome, "kept")
+            held = key.state_path.read_bytes()
+            announcement = "Announcement while the showrunner types."
+            result = self.send_producer(announcement, "--announcement")
+            self.assertEqual(result.outcome, "sent", result.detail)
+            self.assertEqual([message.text for message in self.relayed[1:]], [announcement])
+            self.assertEqual(key.state_path.read_bytes(), held)
+            _ = self.relayed.pop()
         self.release_producer_batch(at + timedelta(seconds=60))
         self.assertEqual(len(self.relayed), 2)
         self.assertIn("Report while nate types.", self.batch_text(self.relayed[1]))
@@ -3141,11 +3210,28 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
     def test_urgent_send_delivers_the_active_producer_batch_once(self) -> None:
         for flag in ("argument", "prefix", "interrupted release", "lost Codex reply",
-                     "Codex prepared", "Codex prepared before thread change"):
+                     "Codex prepared", "Codex prepared before thread change", "announcement"):
             with self.subTest(flag=flag):
                 at = self.producer_batch()
                 if "Codex" in flag:
                     self.check_codex_batch_recovery(at, flag)
+                    continue
+                if flag == "announcement":
+                    report = "Report held before the announcement."
+                    self.assertEqual(self.send_producer(report).outcome, "kept")
+                    key = review_hold.BatchRecipientKey(str(self.staff_rows["recipient"].id))
+                    held = key.state_path.read_bytes()
+                    body = "Announcement during the producer batch."
+                    args = ("--announcement", "--key", "batch-announcement", "--repeat-minutes", "30")
+                    result = self.send_producer(body, *args)
+                    self.assertEqual(result.outcome, "sent", result.detail)
+                    self.assertEqual(self.log()[-1]["outcome"], "sent")
+                    self.assertEqual(self.send_producer(body, *args).outcome, "sent")
+                    self.assertEqual([message.text for message in self.relayed], [body, body])
+                    self.assertEqual(key.state_path.read_bytes(), held)
+                    self.release_producer_batch(at + timedelta(seconds=60))
+                    self.assertEqual(len(self.relayed), 3)
+                    self.assertEqual(self.batch_text(self.relayed[2]).count(report), 1)
                     continue
                 self.assertEqual(self.send_producer("Report to include.").outcome, "kept")
                 self.assertEqual(self.relayed, [])
@@ -3315,6 +3401,46 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         outcomes = [send.send(local_options(plain)).outcome for _ in range(2)]
         outcomes += [send.send(local_options(keyed)).outcome for _ in range(2)]
         self.assertEqual(outcomes, ["sent", "sent", "held", "skipped"])
+        self.assertEqual(len(self.relayed), 2)
+        result = send.send(local_options([*keyed, "--announcement"]))
+        self.assertEqual(result.outcome, "sent", result.detail)
+        self.assertEqual(len(self.relayed), 3)
+
+    def test_announcement_passes_the_repeat_guard(self) -> None:
+        _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
+        body = "The build is ready."
+        for expected in ("sent", "sent", "held"):
+            self.assertEqual(self.send("--text", body).outcome, expected)
+        for _ in range(2):
+            result = self.send("--text", body, "--announcement")
+            self.assertEqual(result.outcome, "sent", result.detail)
+        self.assertEqual(self.send("--text", body).outcome, "held")
+        self.assertEqual([message.text for message in self.relayed], [body] * 4)
+
+    def test_announcement_passes_the_repeat_guard_in_a_producer_batch(self) -> None:
+        _ = self.producer_batch()
+        _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
+        offline = send.SessionIdWithoutLiveRecipient(send.ConversationRecipient(send.machine(), "recipient"))
+        body = "The build is ready."
+        with mock.patch.object(send, "relay_plan", return_value=offline):
+            for expected in ("kept", "kept", "held"):
+                self.assertEqual(self.send_producer(body).outcome, expected)
+            result = self.send_producer(body, "--announcement")
+            self.assertEqual(result.outcome, "kept", result.detail)
+
+    def test_announcement_passes_the_repeat_window_in_a_producer_batch(self) -> None:
+        _ = self.producer_batch()
+        _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
+        body = "The build is ready."
+        key = ("--key", "build-ready", "--repeat-minutes", "30")
+        for _ in range(2):
+            self.assertEqual(self.send_producer(body, "--urgent").outcome, "sent")
+        self.assertIsInstance(self.send_producer(body, "--urgent", *key), send.RepeatGuardHeld)
+        offline = send.SessionIdWithoutLiveRecipient(send.ConversationRecipient(send.machine(), "recipient"))
+        with mock.patch.object(send, "relay_plan", return_value=offline):
+            self.assertEqual(self.send_producer(body, *key).outcome, "skipped")
+            result = self.send_producer(body, "--announcement", *key)
+            self.assertEqual(result.outcome, "kept", result.detail)
         self.assertEqual(len(self.relayed), 2)
 
     def test_named_processes_are_distinct_and_a_busy_guard_admits_delivery(self) -> None:
@@ -5024,10 +5150,13 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
     def test_absent_session_address_queues_and_logs_queue_without_a_relay(self) -> None:
         with mock.patch.object(postmaster, "attempt", side_effect=AssertionError("no live recipient")):
-            result = send.send(local_options(["--to", "session:gone", "--from", "Sender", "--text", "body"]))
-        self.assertEqual(result.outcome, "queued")
+            for flags in ((), ("--announcement",)):
+                with self.subTest(flags=flags):
+                    result = send.send(local_options(["--to", "session:gone", "--from", "Sender",
+                                                     "--text", "body", *flags]))
+                    self.assertEqual(result.outcome, "queued")
+                    self.assertTrue({"via", "postmaster", "seconds"}.isdisjoint(self.log()[-1]))
         self.assertEqual(self.relayed, [])
-        self.assertTrue({"via", "postmaster", "seconds"}.isdisjoint(self.log()[-1]))
 
     def test_skipped_message_has_no_claude_route_fields(self) -> None:
         _ = send.acknowledge("route-key")

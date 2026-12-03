@@ -536,7 +536,9 @@ printf '%s\\n' '{answer}'
                        for path in (self.root / "sessions").glob("*.json")]
             session_id = next((str(row["sessionId"]) for row in records if row["name"] == to), "")
             if session_id:
-                transcript = next((self.root / ".claude/projects").rglob(f"{session_id}.jsonl"))
+                transcript = next((path for home in (".claude2", ".claude")
+                                   for path in (self.root / home / "projects").rglob(f"{session_id}.jsonl")), None)
+                assert transcript is not None, f"Missing fixture transcript for {session_id}"
                 environment.update({"STUB_TRANSCRIPT": str(transcript),
                                     "CLAUDE_PROJECTS_DIR": str(transcript.parent.parent),
                                     "CLAUDE_WORKER_SEND_SCRIPT": str(self.root / "send"),

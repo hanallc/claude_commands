@@ -83,6 +83,8 @@ def retry_account_move(batch_id: str, member: str) -> accounts_page.Saved | acco
         detail = diagnostic.strip() if isinstance(diagnostic, str) and diagnostic.strip() else str(error)
         return accounts_page.SaveFailed(_retry_failure_text(f"{type(error).__name__}: {detail}"))
     if isinstance(result, stop_resume.ConsoleRetryRefused):
+        if isinstance(result.reason, moves.MoveRetryRefusal):
+            return accounts_page.Refused(result.reason.value)
         return accounts_page.Refused(_retry_failure_text(result.reason))
     return accounts_page.Saved()
 
@@ -1751,7 +1753,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         route = urlsplit(self.path)
         fixture_options = route.path == review_page.NEW_ITEM_PATH and route.query == "page=list"
         held = route.path.startswith(send_hold.HOLD_PATH + "/")
-        fixture_page = (route.path in LIST_ACTION_PATHS or route.path == delivered_page.PAGE_PATH
+        delivered_item = route.path.startswith(delivered_page.ITEM_PATH)
+        fixture_page = (route.path in LIST_ACTION_PATHS or route.path == delivered_page.PAGE_PATH or delivered_item
                         or route.path in ("/console", "/console/")
                         or route.path.startswith(f"{studio_page.AVATAR_PATH}/"))
         if server.mode is ServerMode.LIST_FIXTURE and not fixture_page and not fixture_options and not held:
@@ -1795,6 +1798,22 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.html_response(503, change_page.document("<p>The Delivered page is not available.</p>", "Delivered"))
                 return None
             self.html_response(200, owned_document(content, "delivered"))
+            return None
+        if delivered_item:
+            if self.tailscale_refusal() or not self.same_origin():
+                self.send_error(403)
+                return None
+            key = unquote(route.path.removeprefix(delivered_page.ITEM_PATH))
+            try:
+                with server.list_store_access(), server.staff_read_scope():
+                    content = delivered_page.render_item(server.root, key, status=server.delivery_status,
+                                                         review_records=server.list_review_records())
+            except (OSError, ValueError):
+                self.html_response(503, change_page.document("<p>The List item could not open.</p>", "Delivered"))
+                return None
+            fields = parse_qs(route.query)
+            delivery = server.item_delivery_pending(fields.get("delivery", [""])[0])
+            self.html_response(200, with_image_tools(content), delivery_pending=delivery)
             return None
         if route.path == settings_page.PAGE_PATH:
             if self.tailscale_refusal() or not self.same_origin():
@@ -3362,8 +3381,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         delivery = server.item_delivery_pending(fields.get('delivery', [''])[0])
         try:
             with server.list_store_access(), server.staff_read_scope():
-                if fields.get("detail") == ["1"]:
-                    self.studio_item_detail(fields.get("item", [""])[0], delivery)
+                detail = fields.get("detail")
+                if detail in (["1"], ["row"]):
+                    self.studio_item_detail(fields.get("item", [""])[0], delivery, include_row=detail == ["row"])
                     return
                 page = (server.studio_cache.read(query) if server.mode is ServerMode.LIVE
                         else server.studio_document(query))
@@ -3432,8 +3452,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 except OSError as error:
                     print(f"review-links queue start message: {error}", file=sys.stderr)
 
-    def studio_item_detail(self, key: str, delivery: bool) -> None:
-        """Serve the details of one Studio item."""
+    def studio_item_detail(self, key: str, delivery: bool, *, include_row: bool) -> None:
+        """Serve the details or row of one Studio item."""
         if self.tailscale_refusal() or not self.same_origin():
             self.send_error(403)
             return
@@ -3449,8 +3469,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.send_error(404)
             return
         reviews = server.list_review_records()
-        content = list_page.render_item_detail(server.root, entry, status=server.delivery_status,
-                                               review_records=reviews)
+        if include_row:
+            content = list_page.render(server.root, include_counts=False, status=server.delivery_status,
+                                       review_records=reviews, inline_item=entry)
+        else:
+            content = list_page.render_item_detail(server.root, entry, status=server.delivery_status,
+                                                   review_records=reviews)
         self.html_response(200, content, delivery_pending=delivery)
 
     def studio_avatar(self, relative: str) -> BinaryIO | None:
