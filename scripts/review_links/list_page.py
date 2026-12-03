@@ -16,7 +16,6 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, tzinfo
 from enum import Enum, StrEnum
 from functools import cache, partial
-from importlib import import_module
 from pathlib import Path
 from typing import Literal, NamedTuple, NotRequired, TypedDict, cast
 from urllib.parse import SplitResult, parse_qs, quote, unquote, urlsplit
@@ -3443,10 +3442,14 @@ def validate_held_action(root: Path, body: str) -> None:
 def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None = None, *,
                 review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK,
                 include_detail: bool = False, accepted_hold: bool = False,
-                top_priority: TopPriority = TopPriority.HIDDEN) -> tuple[ListActionSubmission, SavedActionState | None]:
+                top_priority: TopPriority = TopPriority.HIDDEN,
+                clear_closed_item: Callable[[Path, str], str] | None = None
+                ) -> tuple[ListActionSubmission, SavedActionState | None]:
     """Save an item action after the server checks its token."""
     fields = list_action_fields(body)
     keeper, identity, request, prefix = _list_request(fields) if accepted_hold else _signed_list_request(root, fields)
+    if "clear_delivered" in fields and clear_closed_item is None:
+        raise question_record.AnswerRefused("Use the Close form for this Delivered item.")
     action, words, until = fields["action"][0], fields["words"][0], fields["until"][0]
     if action == "remove":
         words = words if words.strip() else ""
@@ -3525,9 +3528,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
                                       _notice_delivery(keeper, read_edit.item, request, status or change_page.DeliveryStatus(root)), words)
     elif action == "remove":
         changed_item = _save_close(keeper, identity, request, prefix, words, submitted)
-        if "clear_delivered" in fields and changed_item.state is the_list.ItemState.CLOSED:
-            clear_closed_item = cast(Callable[[Path, str], str],
-                                     import_module("scripts.review_links.delivered_page").clear_closed_item)
+        if clear_closed_item is not None and "delivered_key" in fields and changed_item.state is the_list.ItemState.CLOSED:
             clear_failure = clear_closed_item(root, fields["delivered_key"][0])
         delivery = _notice_delivery(keeper, changed_item, request, status or change_page.DeliveryStatus(root))
     else:

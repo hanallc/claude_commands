@@ -4463,7 +4463,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 submission, current = list_page.save_action(
                     server.root, body, server.delivery_status,
                     review_records=server.list_review_records(), include_detail=True,
-                    accepted_hold=accepted_hold, top_priority=list_page.TopPriority.SHOWN)
+                    accepted_hold=accepted_hold, top_priority=list_page.TopPriority.SHOWN,
+                    clear_closed_item=delivered_page.clear_closed_item)
         except the_list.RepairCheckRefused as error:
             if fields.get("action") == [the_list.ReportVerdict.NOT_FIXED]:
                 receipt = list_page.NotFixedReceipt(request=error.request, state=list_page.NotFixedReceiptState.REFUSED)

@@ -8601,6 +8601,66 @@ addEventListener('DOMContentLoaded', async () => {
         self.check_delivered_close_and_clear("new revision")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
+    def test_browser_delivered_closes_two_rows_with_independent_undo(self) -> None:
+        with capture_sender("send_to_staff") as send:
+            notice, root = self.check_console_browser(console_probe(br"""
+ const frame=document.querySelector('iframe[data-console-page="delivered"]');
+ const clear=number=>frame.contentDocument.querySelector('[name="clear"][value="'+number+'"]');
+ const row=number=>clear(number)?.closest('li');
+ const shown=number=>Boolean(row(number)?.getClientRects().length);
+ const undo=message=>[...document.querySelectorAll('[data-send-undo]:not([hidden]) button')]
+  .find(button=>button.parentElement.querySelector('span').textContent===message);
+ await until(()=>frame.contentDocument.readyState==='complete' && row(504) && row(499),
+  'Delivered did not load both rows.');
+ const close=async number=>{
+  const toggle=row(number)?.querySelector('[data-delivered-toggle]');
+  check(toggle,'Delivered did not show the toggle for item #'+number+'.');
+  if(toggle.getAttribute('aria-expanded')!=='true') toggle.click();
+  const button=()=>row(number)?.querySelector('.delivered-item')?.contentDocument
+   ?.querySelector('[data-detail]:not([hidden]) [value="remove"]:enabled');
+  await until(button,'Item #'+number+' did not show Close item.');
+  button().click();
+  const message='Close and clear #'+number+'.';
+  await until(()=>undo(message),'Item #'+number+' did not show Undo.');
+  check(!shown(number),'Close hides item #'+number+' during Undo.');
+  return undo(message);
+ };
+ const startPair=async()=>{
+  const first=await close(504),second=await close(499);
+  check(first.isConnected && !shown(504),'Both Close actions are pending.');
+  return [first,second];
+ };
+ let [first,second]=await startPair();
+ first.click();
+ await until(()=>shown(504),'Undo did not restore item #504.');
+ check(second.isConnected && !shown(499),'Undo #504 leaves Close #499 pending.');
+ second.click();
+ await until(()=>shown(499) && !clear(504).disabled,'Undo did not restore item #499.');
+
+ clear(504).click();
+ await until(()=>undo('Clear #504.'),'Clear #504 did not show Undo.');
+ second=await close(499);
+ second.click();
+ await until(()=>shown(499),'Undo did not restore item #499 during Clear.');
+ check(undo('Clear #504.') && !shown(504),'Undo Close #499 leaves Clear #504 pending.');
+ undo('Clear #504.').click();
+ await until(()=>shown(504) && !clear(504).disabled,'Undo did not restore Clear #504.');
+
+ [first]=await startPair();
+ await first.parentElement.getAnimations()[0].finished;
+ await until(()=>!row(504) && !row(499) && frame.contentDocument.querySelector('header button:enabled'),
+  'Both Close actions did not clear their rows.');
+"""), undo_seconds=10, console_page="delivered")
+        current = version_notice.read(root)
+        self.assertEqual(current.changes, tuple(replace(change, cleared=change.number in (499, 504))
+                                                for change in notice.changes))
+        for target in current.changes:
+            if target.number in (499, 504):
+                keeper, identity = target.key.split("/")
+                self.assertIs(the_list.load(staff.StaffId(keeper), identity).state, the_list.ItemState.CLOSED)
+        self.assertEqual(send.call_count, 2)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
     def test_browser_delivered_restores_the_row_when_close_fails(self) -> None:
         self.check_delivered_close_and_clear("close failure")
 
@@ -8681,8 +8741,8 @@ addEventListener('DOMContentLoaded', async () => {
   close().click();
   check(!shown(row()),'Close item removes the row at once.');
   await until(undo,'Close item did not show Undo.');
-  check(message()===clearMessage && toast().querySelector('[data-send-undo-bar]'),
-   'Close item uses the Clear message and countdown bar.');
+  check(message()==='Close and clear #504.' && toast().querySelector('[data-send-undo-bar]'),
+   'Close item names both actions and shows the countdown bar.');
  };
  await submitClose();
  await step('Check that the close hold has saved nothing.');

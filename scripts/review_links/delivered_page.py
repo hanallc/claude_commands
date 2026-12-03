@@ -209,7 +209,8 @@ SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_fra
           + page_frame.LIST_ROW_TOGGLE_SCRIPT + r"""(() => {
 const content=document.querySelector('[data-delivered]');
 const clearControls={querySelectorAll:()=>content.querySelectorAll('button[name=clear]')};
-let saving=false,itemFrame=null;
+const clearingRows=new Set();
+let clearGeneration=0,refreshAfterClear=false,itemFrame=null;
 const failure=document.querySelector('#delivered-failure');
 const deliveryFailures=new Map();
 let clearFailure='';
@@ -310,7 +311,7 @@ function createItem(row){
  card.title='Item '+button.querySelector('.list-toggle-number').textContent;
  card.listDrafts=listDrafts;
  card.beginDeliveredClose=()=>{
-  const clear=holdClear(row.querySelector('button[name="clear"]'));
+  const clear=holdClear(row.querySelector('button[name="clear"]'),true);
   clear?.hold.hide();
   return clear;
  };
@@ -410,7 +411,7 @@ function confirmClear(rows){
  markRows(content);
 }
 function deliveredHoldsReload(keys){
- return saving || keys.some(key=>{
+ return clearingRows.size || keys.some(key=>{
   const draft=listDrafts.get(key);
   return draft?.words || draft?.schedule || draft?.unconfirmed?.size || reviewDraftsByItem.get(key)?.size;
  }) || [...content.querySelectorAll('.delivered-item')].some(card=>
@@ -422,7 +423,7 @@ async function refresh(_supersede,current){
   signal:AbortSignal.timeout(Number(content.dataset.requestTimeoutSeconds)*1000)});
  if(!response.ok) throw new Error('The delivered items are unavailable.');
  const page=new DOMParser().parseFromString(await response.text(),'text/html');
- if(!current() || saving || window.frameElement?.hidden) return;
+ if(!current() || clearingRows.size || window.frameElement?.hidden) return;
  const form=page.querySelector('[data-delivered]');
  if(!form) throw new Error('The delivered items are unavailable.');
  const keys=[...form.querySelectorAll('[data-delivered-key]')].map(row=>row.dataset.deliveredKey);
@@ -444,22 +445,24 @@ async function refresh(_supersede,current){
  return pageRefreshFacts(page);
 }
 const refreshPage=createPageRefresh(refresh,()=>content.dataset.refreshSeconds,
- ()=>saving ? 'A clear is pending.' : '');
-function holdClear(button){
+ ()=>clearingRows.size ? 'A clear is pending.' : '');
+function holdClear(button,closeItem=false){
  const form=content;
- if(!button || saving || cardSubmitBlocked(form)) return;
+ if(!button || (!closeItem && cardSubmitBlocked(form))) return;
  const all=button.value==='all';
  const rows=all ? [...form.querySelectorAll('[data-delivered-key]')] : [button.closest('[data-delivered-key]')];
  const [row,...companions]=rows;
- if(!row) return;
+ if(!row || rows.some(row=>clearingRows.has(row))) return;
  const openedItem=itemFrame?.hidden ? null : itemFrame;
  const hold=holdCard(row,undefined,{companions});
- saving=true;
+ rows.forEach(row=>clearingRows.add(row));
+ clearGeneration++;
  refreshPage.abandon();
  clearFailure='';
  showFailures();
  setCardSubmitting(form,true,clearControls);
- const undoText=all ? 'Clear all delivered items.' : 'Clear #'+button.value+'.';
+ const undoText=closeItem ? 'Close and clear #'+button.value+'.'
+  : all ? 'Clear all delivered items.' : 'Clear #'+button.value+'.';
  function releaseClear(){
   setCardSubmitting(form,false,clearControls);
   if(document.activeElement===document.body){
@@ -476,9 +479,16 @@ function holdClear(button){
   }
   if(confirmed) confirmClear(rows);
   else hold.restore();
-  saving=false;
+  rows.forEach(row=>clearingRows.delete(row));
+  refreshAfterClear ||= confirmed || refreshRows;
+  if(clearingRows.size) return;
+  const generation=clearGeneration;
   if(!confirmed) releaseClear();
-  if(confirmed || refreshRows) await refreshPage.refresh(true);
+  if(refreshAfterClear){
+   await refreshPage.refresh(true);
+   if(generation!==clearGeneration) return;
+   refreshAfterClear=false;
+  }
   if(confirmed) releaseClear();
   refreshPage.changed();
  }};
