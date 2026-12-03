@@ -30,9 +30,10 @@ IMAGE_SOURCE_HASH = ROOT / 'scripts/aws_target/hana_image.sha256'
 
 # The guest does not ship these imports for host operations, tests, and type annotations.
 UNSHIPPED_IMPORTS = {
+    'aws_target/gate_pin.py': {'aws_target/config.py', 'aws_target/run_cost.py'},
     'build_queue/admission_client.py': {'accounts/__init__.py', 'accounts/outage_alerts.py',
         'message/send_budget.py', 'message/send_result.py', 'message/session_send.py', 'notify/push_texts.py'},
-    'build_queue/first_step.py': {'aws_target/gate_pin.py', 'build_hold/build_hold.py'},
+    'build_queue/first_step.py': {'build_hold/build_hold.py'},
     'build_queue/queue_wait.py': {'hooks/checkpoint_gate.py', 'lib/shell_test_support.py'},
     'build_queue/snapshot_codec.py': {'message/unit_labels.py'},
     'build_queue/step_estimator.py': {'lint/tmp_sweep.py'},
