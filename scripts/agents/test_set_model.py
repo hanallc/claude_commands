@@ -17,9 +17,9 @@ from types import SimpleNamespace
 from typing import ClassVar, cast, override
 from unittest.mock import patch
 
-from scripts.agents import remote, set_model, shutdown, worker_lifecycle
+from scripts.agents import pane_record, producer_creation, remote, restart, set_model, shutdown, worker_lifecycle
 from scripts.herdr import herdr
-from scripts.lib import models_registry
+from scripts.lib import atomic_file, models_registry
 from scripts.message import codex_daemon
 from scripts.production import session_staff, staff, unit_lookup
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -53,6 +53,8 @@ fable=medium,high
 opus=opus
 fable=fable
 """
+CODEX_REGISTRY = REGISTRY.replace("claude:fable:high", "codex:gpt-6.1-sol:medium").replace(
+    "claude:opus:medium", "codex:gpt-6.1-sol:medium")
 OPUS_ID = "claude-opus-5-5"
 OPUS_COMMAND = f"/model {OPUS_ID}"
 DAEMON = codex_daemon.CodexDaemon(Path("/fixture"), Path("/fixture/control.sock"))
@@ -306,10 +308,10 @@ class SetModelTests(unittest.TestCase):
             ("codex", "astra", "gpt-6-astra medium", ("/model gpt-6.2-astra --reasoning=high",)),
         ):
             with self.subTest(model=model):
-                _ = self.registry.write_text(REGISTRY)
+                _ = self.registry.write_text(REGISTRY if family == "claude" else CODEX_REGISTRY)
                 FakeHerdr.calls.clear()
                 pane = self.row("brain", FakePane(family, "Fixture history", status=initial))
-                with patch.object(models_registry, "save_registry", wraps=models_registry.save_registry) as writer:
+                with patch.object(models_registry, "write_text_atomic", wraps=atomic_file.write_text_atomic) as writer:
                     for _ in range(2):
                         self.assert_panes(self.invoke("producers", model, "high", panes=(pane,)), 0, "100 percent\n")
                     writer.assert_called_once()
@@ -318,6 +320,7 @@ class SetModelTests(unittest.TestCase):
                 self.assertEqual(FakeHerdr.calls, [("brain", "native-brain", command) for command in submitted])
 
     def test_f001_preserves_unsent_text(self) -> None:
+        _ = self.registry.write_text(CODEX_REGISTRY)
         command = "/model gpt-6.2-sol --reasoning=high"
         for draft in (command, " "):
             with self.subTest(draft=draft):
@@ -328,6 +331,7 @@ class SetModelTests(unittest.TestCase):
                 self.assertEqual(FakeHerdr.calls, [])
 
     def test_f012_and_f015_confirm_from_fresh_rollout_records(self) -> None:
+        _ = self.registry.write_text(CODEX_REGISTRY)
         command = "/model gpt-6.2-sol --reasoning=high"
         match = codex_settings_record("native-brain", "gpt-6.2-sol", "high")
         conflict = codex_settings_record("native-brain", "gpt-6.2-sol", "medium")
@@ -359,6 +363,7 @@ class SetModelTests(unittest.TestCase):
                 self.assertEqual(FakeHerdr.calls, [("brain", "native-brain", command)])
 
     def test_f012_checks_for_user_input_after_the_first_settings_match(self) -> None:
+        _ = self.registry.write_text(CODEX_REGISTRY)
         command = "/model gpt-6.2-sol --reasoning=high"
         for name, record, problem in (
             ("mixed", {
@@ -393,6 +398,7 @@ class SetModelTests(unittest.TestCase):
                 self.assertEqual(waits, [herdr.PANE_POLL_SECONDS])
 
     def test_f017_does_not_wait_after_a_user_prompt(self) -> None:
+        _ = self.registry.write_text(CODEX_REGISTRY)
         prompt = json.dumps({
             "type": "event_msg",
             "payload": {"type": "user_message", "message": "new user prompt"},
@@ -407,6 +413,7 @@ class SetModelTests(unittest.TestCase):
         self.assertEqual(waits, [])
 
     def test_f012_rejects_settings_that_change_during_the_final_target_check(self) -> None:
+        _ = self.registry.write_text(CODEX_REGISTRY)
         fixture = FakePane("codex", "Fixture history")
         pane = self.row("brain", fixture)
         check_target = FakeHerdr.check_command_target
@@ -420,6 +427,7 @@ class SetModelTests(unittest.TestCase):
             self.assert_panes(self.invoke("producers", "sol", panes=(pane,)), 1, "brain: unconfirmed\n")
 
     def test_f015_ignores_screen_confirmation(self) -> None:
+        _ = self.registry.write_text(CODEX_REGISTRY)
         receipt = "• Model changed to gpt-6.2-sol high for this session only"
         fixture = FakePane("codex", f"Fixture history\n{receipt}", refuses=True, status="gpt-6.2-sol high")
         pane = self.row("brain", fixture)
@@ -437,6 +445,7 @@ class SetModelTests(unittest.TestCase):
                 self.assertEqual([call[-1] for call in FakeHerdr.calls], [OPUS_COMMAND, "/effort high"])
 
     def test_f002_the_same_terminal_can_change_conversations(self) -> None:
+        _ = self.registry.write_text(CODEX_REGISTRY)
         fixture = FakePane("codex", "Fixture history", next_conversation="native-other")
         self.assert_panes(self.invoke("producers", "sol", panes=(self.row("brain", fixture),)),
                           1, "brain: brain: the conversation changed\n")
@@ -446,10 +455,65 @@ class SetModelTests(unittest.TestCase):
                       for name, refuses in (("brain", False), ("morty", True)))
         self.assert_panes(self.invoke("producers", "opus", "high", panes=panes), 1, "morty: the screen did not confirm the model\n")
 
-    def test_no_running_session_changes_only_the_default(self) -> None:
-        self.assert_panes(self.invoke("producers", "opus"), 0, "100 percent\n")
-        self.assertEqual(models_registry.producer_defaults().value(), "claude:opus:high")
+    def test_no_running_session_changes_all_producer_rows_and_the_default(self) -> None:
+        for effort in ("high", "medium"):
+            with self.subTest(default_effort=effort):
+                _ = self.registry.write_text(REGISTRY.replace("model=claude:fable:high", f"model=claude:fable:{effort}"))
+                self.assert_panes(self.invoke("producers", "fable", "medium"), 0, "100 percent\n")
+                self.assertEqual(models_registry.producer_defaults().value(), "claude:fable:medium")
+                self.assertEqual(models_registry.parse_registry(self.registry.read_text())["producers"], {
+                    "brain": "claude:fable:medium",
+                    "morty": "claude:fable:medium",
+                })
         self.assertEqual(FakeHerdr.calls, [])
+
+    def test_producer_restart_uses_the_new_model_and_effort(self) -> None:
+        row = self.member("brain")
+        identity = str(row.current_session)
+        entry = pane_record.launch("fixture", identity, str(self.root), {},
+                                   ["claude", "--resume", identity, "--model", "fable", "--effort", "high"])
+        self.assert_panes(self.invoke("producers", "opus", "medium", absent=(row,)), 0, "100 percent\n")
+        kind, _, arguments = restart.producer_resume(row, entry, mode=pane_record.NORMAL_CLAUDE_RESUME)
+        self.assertEqual(kind, "claude")
+        self.assertEqual(arguments[:2], ["--resume", identity])
+        self.assertEqual(arguments[arguments.index("--model") + 1], "opus")
+        self.assertEqual(arguments[arguments.index("--effort") + 1], "medium")
+
+    def test_producer_harness_change_refuses_the_whole_update(self) -> None:
+        for registry, family, requested in ((REGISTRY, "claude", "sol"), (CODEX_REGISTRY, "codex", "opus")):
+            with self.subTest(family=family):
+                _ = self.registry.write_text(registry)
+                pane = self.row("brain", FakePane(family, "Fixture history"))
+                self.assertEqual(self.invoke("producers", requested, panes=(pane,)), (
+                    2, "", f"set-model: brain: producer uses {family}. Use agents transfer to change its harness.\n"))
+                self.assertEqual(self.registry.read_text(), registry)
+                self.assertEqual(FakeHerdr.calls, [])
+
+    def test_pending_producer_creation_refuses_the_whole_update(self) -> None:
+        registry = REGISTRY + "\n[producer_creations]\nbrain=mac:" + "a" * 32 + "\n"
+        _ = self.registry.write_text(registry)
+        pane = self.row("morty", FakePane("claude", "Fixture history"))
+        with patch.object(producer_creation, "retry", return_value="agents add-producer brain") as retry:
+            self.assertEqual(self.invoke("producers", "opus", panes=(pane,)), (
+                2, "", "set-model: brain: producer creation is pending. Run agents add-producer brain on mac.\n"))
+        retry.assert_called_once_with("brain")
+        self.assertEqual(self.registry.read_text(), registry)
+        self.assertEqual(FakeHerdr.calls, [])
+
+    def test_retirement_before_the_save_keeps_the_profile_deleted(self) -> None:
+        save = models_registry.save_registry
+
+        def retire_before_save(path: Path, before: str, after: str | Callable[[str], str], description: str, *,
+                               preserve_producer_rows: bool) -> models_registry.SavedRegistry:
+            if not preserve_producer_rows:
+                retired = before.replace("brain=claude:fable:high\n", "")
+                self.assertTrue(save(path, before, retired, "retire producer brain").changed)
+            return save(path, before, after, description, preserve_producer_rows=preserve_producer_rows)
+
+        pane = self.row("brain", FakePane("claude", "Fixture history"))
+        with patch.object(models_registry, "save_registry", side_effect=retire_before_save):
+            self.assert_panes(self.invoke("producers", "opus", panes=(pane,)), 0, "100 percent\n")
+        self.assertEqual(models_registry.parse_registry(self.registry.read_text())["producers"], {"morty": "claude:opus:high"})
 
     def test_f014_default_save_failure_suppresses_success_with_no_running_sessions(self) -> None:
         with patch.object(models_registry, "save_registry", side_effect=OSError("fixture save failure")):
@@ -492,27 +556,30 @@ class SetModelTests(unittest.TestCase):
             self.assert_panes(self.invoke("producers", "opus", absent=(row,)), 1, "brain: mac did not report a result for the session\n")
 
     def test_f004_daemon_thread_without_a_pane_is_named(self) -> None:
+        _ = self.registry.write_text(CODEX_REGISTRY)
         row = self.member("brain")
         threads = [codex_daemon.DaemonSession(row.current_session, str(self.root), "idle")]
         with patch.object(codex_daemon, "read_daemons", return_value=[codex_daemon.DaemonRead(DAEMON, threads)]):
             self.assert_panes(self.invoke("producers", "sol", absent=(row,)), 1, "brain: the live session has no herdr pane\n")
 
-    def test_f005_keep_existing_overrides_and_seed_only_confirmed_rows(self) -> None:
+    def test_f005_update_existing_profiles_and_add_only_confirmed_missing_rows(self) -> None:
         live = tuple(self.row(name, FakePane("claude", "Fixture history")) for name in ("brain", "new"))
         absent = (self.member("morty"), self.member("stopped"))
         self.assert_panes(self.invoke("producers", "opus", panes=live, absent=absent), 0, "100 percent\n")
         self.assertEqual(models_registry.parse_registry(self.registry.read_text())["producers"], {
-            "brain": "claude:fable:high",
-            "morty": "claude:opus:medium",
+            "brain": "claude:opus:high",
+            "morty": "claude:opus:high",
             "new": "claude:opus:high",
         })
 
     def test_f006_refresh_catalog_and_confirm_the_exact_version(self) -> None:
+        _ = self.registry.write_text(CODEX_REGISTRY)
         self.write_cache("gpt-6.3-sol")
         (self.root / "last_success").unlink()
         pane = self.row("brain", FakePane("codex", "Fixture history"))
         self.assert_panes(self.invoke("producers", "sol", panes=(pane,)), 0, "100 percent\n")
         self.assertIn(("brain", "native-brain", "/model gpt-6.3-sol --reasoning=high"), FakeHerdr.calls)
+        _ = self.registry.write_text(REGISTRY)
         pane = self.row("brain", FakePane("claude", "Fixture history", model_receipt="Opus 5.4"))
         self.assert_panes(self.invoke("producers", "opus", panes=(pane,)), 1, "brain: the screen did not confirm the model\n")
         self.assertEqual(FakeHerdr.calls[-1], ("brain", "native-brain", OPUS_COMMAND))
@@ -549,11 +616,13 @@ class SetModelTests(unittest.TestCase):
         self.assertEqual(FakeHerdr.calls[0][-1], "/model claude-opus-5-6")
 
     def test_f008_the_ultra_composer_accepts_a_model_change(self) -> None:
+        _ = self.registry.write_text(CODEX_REGISTRY)
         fixture = FakePane("codex", "Fixture history", marker="»", status="gpt-6.1-sol ultra")
         self.assert_panes(self.invoke("producers", "sol", panes=(self.row("brain", fixture),)), 0, "100 percent\n")
         self.assertEqual(FakeHerdr.calls, [("brain", "native-brain", "/model gpt-6.2-sol --reasoning=high")])
 
     def test_f009_keep_completed_results_when_the_peer_disconnects(self) -> None:
+        _ = self.registry.write_text(CODEX_REGISTRY)
         rows = (self.member("brain"), self.member("morty"))
         with patch.object(remote, "run_remote", side_effect=[
             (0, '{"staff-brain": ["pane", ""], "staff-morty": ["pane", ""]}'),
@@ -589,11 +658,12 @@ class SetModelTests(unittest.TestCase):
         ])
 
     def test_f010_publication_failure_keeps_local_saves_and_pane_results(self) -> None:
+        _ = self.registry.write_text(CODEX_REGISTRY)
         panes = tuple(self.row(name, FakePane("codex", "Fixture history", refuses=refuses))
                       for name, refuses in (("new", False), ("morty", True)))
         save = models_registry.save_registry
 
-        def fail_publication(path: Path, before: str, after: str, description: str, *,
+        def fail_publication(path: Path, before: str, after: str | Callable[[str], str], description: str, *,
                              preserve_producer_rows: bool) -> models_registry.SavedRegistry:
             saved = save(path, before, after, description, preserve_producer_rows=preserve_producer_rows)
             return saved._replace(publication=models_registry.RegistryPublication.UNCONFIRMED, detail="fixture SSH failure")

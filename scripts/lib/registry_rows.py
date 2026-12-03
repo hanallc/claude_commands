@@ -67,7 +67,14 @@ def rows(text: str) -> dict[tuple[str, str], RegistryRow]:
 
 def replay_pending(head: str, local: str, target: str) -> str:
     """Put the rows that local changed from head onto target."""
-    return replay(target, changes(head, local), False)
+    return replay(target, pending_changes(head, local, target), False)
+
+
+def pending_changes(head: str, local: str, target: str) -> list[RowChange]:
+    """Preserve producer profile deletions in the target."""
+    deleted = rows(head).keys() - rows(target).keys()
+    return [change for change in changes(head, local)
+            if change.section != "producers" or (change.section, change.key) not in deleted]
 
 
 def changes(before: str, after: str) -> list[RowChange]:

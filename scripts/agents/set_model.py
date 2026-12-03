@@ -1,4 +1,4 @@
-"""Set a staff role's model default and verify the change in each live pane."""
+"""Save the model and effort for a staff role. Verify the change in each live pane."""
 
 from __future__ import annotations
 
@@ -9,12 +9,13 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import cast
 
-from scripts.agents import remote, worker_lifecycle
+from scripts.agents import producer_creation, remote, worker_lifecycle
 from scripts.herdr import herdr
 from scripts.lib import conf, models_registry, operation_deadline, registry_rows
 from scripts.lib.transcripts import open_transcript
@@ -80,11 +81,24 @@ def _change(section: str, key: str, value: str) -> registry_rows.RowChange:
     return registry_rows.RowChange(section, key, f"{key}={value}")
 
 
+def producer_changes(registry: dict[str, dict[str, str]], word: str,
+                     target: models_registry.LaunchSettings) -> list[registry_rows.RowChange]:
+    if pending := registry.get(producer_creation.SECTION):
+        name = min(pending)
+        marker = producer_creation.Marker.parse(pending[name])
+        raise staff.StaffRefused(f"{name}: producer creation is pending. Run {producer_creation.retry(name)} on {marker.machine}.")
+    profiles = registry.get("producers", {})
+    for name, value in profiles.items():
+        family = models_registry.parse_producer_profile(value).family
+        if family != target.kind:
+            raise staff.StaffRefused(f"{name}: producer uses {family}. Use agents transfer to change its harness.")
+    profile = f"{target.kind}:{word}:{target.effort}"
+    return [_change("producer_defaults", "model", profile),
+            *(_change("producers", name, profile) for name in profiles)]
+
+
 def default_changes(role: Role, word: str, target: models_registry.LaunchSettings) -> list[registry_rows.RowChange]:
     pair = f"{word}:{target.effort}"
-    profile = f"{target.kind}:{pair}"
-    if role.kind == "producer":
-        return [_change("producer_defaults", "model", profile)]
     if role.kind in ("unit", "showrunner"):
         key = "director" if role.kind == "unit" else "showrunner"
         return [_change(f"production.{target.kind}", key, pair)]
@@ -517,20 +531,22 @@ def _update_sessions(rows: list[staff.StaffRow], target: models_registry.LaunchS
                                         SessionState.NO_PANE), limit={"kind": "while link alive"})}
 
 
-def _save(path: Path, before: str, after: str, description: str, label: str, *,
-          preserve_producer_rows: bool = False) -> tuple[str, bool]:
+def _save(path: Path, before: str, after: str | Callable[[str], str], description: str, label: str, *,
+          preserve_producer_rows: bool = False) -> models_registry.SavedRegistry | None:
     try:
         saved = models_registry.save_registry(path, before, after, description,
                                              preserve_producer_rows=preserve_producer_rows)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"{label}: local save failed: {error}", file=sys.stderr)
         print(f"{label}: publication skipped", file=sys.stderr)
-        return before, False
+        return None
+    if callable(after) and not saved.changed:
+        return saved
     local = "saved locally" if saved.changed else "local rows are current"
     print(f"{label}: {local}", file=sys.stderr)
     detail = f": {saved.detail}" if saved.detail else ""
     print(f"{label}: publication {saved.publication}{detail}", file=sys.stderr)
-    return saved.text, saved.publication != models_registry.RegistryPublication.UNCONFIRMED
+    return saved
 
 
 def run(role_name: str, model: str, effort: str) -> int:
@@ -543,20 +559,35 @@ def run(role_name: str, model: str, effort: str) -> int:
     path, before = configuration.path, configuration.text
     target = models_registry.requested_model(model, effort, configuration)
     rows = role_rows(staff.initial_snapshot(), role)
-    after = registry_rows.replay(before, default_changes(role, model, target), False)
     description = f"set {role_name} to {model} {effort}"
     registry_ok = True
-    if registry_rows.values(before) != registry_rows.values(after):
-        after, registry_ok = _save(path, before, after, description, "role default")
+    known_profiles = set(models_registry.parse_registry(before).get("producers", {}))
+    after = before
+    if role.kind == "producer":
+        def edit(current: str) -> str:
+            registry = models_registry.parse_registry(current)
+            known_profiles.update(registry.get("producers", {}))
+            return registry_rows.replay(current, producer_changes(registry, model, target), False)
+
+        saved = _save(path, before, edit, description, "role default")
+        if saved is None:
+            return 1
+        after = saved.text
+        registry_ok = saved.publication != models_registry.RegistryPublication.UNCONFIRMED
+    else:
+        after = registry_rows.replay(before, default_changes(role, model, target), False)
+        if registry_rows.values(before) != registry_rows.values(after):
+            saved = _save(path, before, after, description, "role default")
+            registry_ok = saved is not None and saved.publication != models_registry.RegistryPublication.UNCONFIRMED
     results = _update_sessions(rows, target, _checks(settings))
     if role.kind == "producer":
-        profiles = models_registry.parse_registry(after).get("producers", {})
+        known_profiles.update(models_registry.parse_registry(after).get("producers", {}))
         missing = [_change("producers", row.name, f"{target.kind}:{model}:{target.effort}") for row in rows
-                   if row.name not in profiles and results[row.id].state == SessionState.CONFIRMED]
+                   if row.name not in known_profiles and results[row.id].state == SessionState.CONFIRMED]
         if missing:
-            _, profiles_ok = _save(path, after, registry_rows.replay(after, missing, False),
-                                   description, "producer profiles", preserve_producer_rows=True)
-            registry_ok = registry_ok and profiles_ok
+            saved = _save(path, after, registry_rows.replay(after, missing, False),
+                          description, "producer profiles", preserve_producer_rows=True)
+            registry_ok = registry_ok and saved is not None and saved.publication != models_registry.RegistryPublication.UNCONFIRMED
     failed = False
     for row in rows:
         result = results[row.id]

@@ -628,12 +628,15 @@ def store_registry(registry: Path, before: str, after: str, description: str, *,
     return saved.text
 
 
-def save_registry(registry: Path, before: str, after: str, description: str, *,
+def save_registry(registry: Path, before: str, after: str | Callable[[str], str], description: str, *,
                   additive_catalog: bool = False, preserve_producer_rows: bool = False) -> SavedRegistry:
-    """Return the local save and the outcome of publication."""
+    """Save explicit changes or compute an edit under the registry lock."""
     path = registry.resolve()
-    changes = [row for row in registry_rows.changes(before, after)
-               if not additive_catalog or row.section in ("codex.agents", "codex.families")]
+    if callable(after) and (additive_catalog or preserve_producer_rows):
+        raise ValueError("a locked registry edit needs no replay options")
+    changes = ([row for row in registry_rows.changes(before, after)
+                if not additive_catalog or row.section in ("codex.agents", "codex.families")]
+               if isinstance(after, str) else [])
     replay = registry_rows.replay_pending
     if preserve_producer_rows:
         keys = {(row.section, row.key) for row in changes}
@@ -642,7 +645,7 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
 
         def replay_preserving_producers(head: str, local: str, target: str) -> str:
             existing = registry_rows.values(target)
-            pending = [row for row in registry_rows.changes(head, local)
+            pending = [row for row in registry_rows.pending_changes(head, local, target)
                        if (row.section, row.key) not in keys or (row.section, row.key) not in existing]
             return registry_rows.replay(target, pending, False)
 
@@ -660,14 +663,19 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
         if preserve_producer_rows:
             existing = registry_rows.values(latest)
             changes = [row for row in changes if (row.section, row.key) not in existing]
-        result = registry_rows.replay(latest, changes, additive_catalog) if changes else latest
+        if callable(after):
+            result = after(latest)
+        else:
+            result = registry_rows.replay(latest, changes, additive_catalog) if changes else latest
         if changes and additive_catalog:
             replay = _catalog_replay(latest, result, changes)
         changed = registry_rows.values(latest) != registry_rows.values(result)
         if changed:
-            if latest == before and not additive_catalog:
+            if isinstance(after, str) and latest == before and not additive_catalog:
                 result = registry_rows.space_groups(after)
             write_text_atomic(path, result)
+        elif callable(after):
+            return SavedRegistry(latest, False, RegistryPublication.LOCAL_ONLY)
     if not isinstance(target, SharedRegistry) or path != DEFAULT_PATH.resolve():
         return SavedRegistry(result, changed, RegistryPublication.LOCAL_ONLY)
     publish = os.environ.get("MODELS_CONFIG_PUBLISH")
