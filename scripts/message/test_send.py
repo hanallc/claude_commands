@@ -1530,7 +1530,11 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         sealed = self.continuation_file()
         self.assertEqual(sealed.read_bytes(), path.read_bytes())
         self.outcome = send.Result("sent", "fixture accepted the next message")
-        late = send.send(local_options(["--to", "session:recipient", "--text", "Report before receipt recovery."]))
+        review = local_options(["--to", "session:recipient", "--text", "Review before receipt recovery.",
+                                "--review-delivery", "--urgent", "--key", "review:after-seal",
+                                "--recipient-key", str(row.id), "--repeat-minutes", "60"])
+        self.assertEqual(self.paused_message("linus", "Report before receipt recovery."), path)
+        late = send.send(review)
         self.assertEqual(late.outcome, "kept")
         self.assertEqual(send.pending("session:recipient"), "")
         assert resume.key is not None
@@ -1545,6 +1549,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(self.followup_file(), followup.path)
         self.assertEqual(self.relayed[-1].key, followup.key)
         self.assertEqual(followup.path.read_text().count("Report before receipt recovery."), 1)
+        self.assertEqual(followup.path.read_text().count("Review before receipt recovery."), 1)
         self.assertEqual(send.pending("session:recipient"), "")
 
     def test_a_crash_after_the_seal_leaves_the_director_held_until_delivery(self) -> None:

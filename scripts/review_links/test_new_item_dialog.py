@@ -1657,12 +1657,17 @@ const open = async () => {
   const focusVisible = field('#who').matches(':focus-visible') ? 'visible' : 'hidden';
   field('#drawing').getContext('2d').fillRect(0, 0, 8, 10);
   const pixels = field('#drawing').toDataURL();
+  main.insertAdjacentHTML('afterbegin',
+   '<p data-page-status data-state="Late">Late · 51 s ago · The feed has stopped.</p>');
   scrollTo({top:240,behavior:'instant'});
   await open();
+  field('[data-page-status]').textContent = 'Live · 0 s ago';
   check(wire.length === 1, 'Opening New item sends one live snapshot.');
   const snapshot = new DOMParser().parseFromString(await captureText(wire[0].page_capture), 'text/html');
   const copy = selector => snapshot.querySelector(selector);
   check(!copy('script,#review-new-item,[data-new-item-draft]'), 'The snapshot omits scripts and New item.');
+  check(copy('[data-page-status]').textContent === 'Late · 51 s ago · The feed has stopped.',
+        'The snapshot keeps the status text from when New item opened.');
   check(copy('#question[open]') && copy('#question-body').textContent.includes('Loaded question body'),
         'The snapshot keeps the loaded question open.');
   check(copy('#answer').value === 'An unsent answer.' && copy('#who').value === 'Typed name',

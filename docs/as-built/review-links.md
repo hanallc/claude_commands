@@ -1092,6 +1092,7 @@ The server starts a screenshot when the dialog opens with **Include a screenshot
 The browser copies the live document before it opens New item.
 The copy keeps open rows, open windows, loaded text, form values, canvas pixels, scroll positions, and the focus ring.
 The copy omits page scripts and the New item window.
+The copy keeps the status text shown when the browser takes the snapshot.
 The server renders the copy in Firefox at the same viewport size and theme.
 The console address supplies the base for relative asset paths.
 The server restores scroll positions and focus after layout.
@@ -3608,20 +3609,28 @@ The question message also includes the title and the look-for points.
 For a removed picture it gives the picture id.
 The message includes the List id for a linked picture.
 
-A private answer record outside the picture folder saves the words, delivery key and confirmed recipients.
-A retry uses the saved delivery key and sends only to recipients that have no confirmation.
-The live picture gets `feedback_at` after all recipients confirm the send.
-The page then hides the card unless a new question answer needs review.
+A private answer record outside the picture folder saves the words, delivery key, confirmed receivers, and pause holds.
+A retry uses the saved delivery key and sends only to receivers that still need a send.
+The live picture gets `feedback_at` after each receiver gets the words or the message service holds them during a pause.
+The page hides the picture unless a new question answer needs review.
+An answer that entered a pause hold shows one delivery line per receiver.
+For a confirmed send, the line says **got it**.
+For a pause hold, the line says **held while paused; gets your words after resume**.
+For a receiver who still needs a send, the line says **not sent yet**.
+The message service delivers the held words after resume.
+Mockups uses the saved handoff result on each read.
 Delete saves the picture reference, title, and look-for points before it removes the picture folder.
 The server deletes the folder under `images/.review-link-images.lock`.
 An open card can still send an answer after deletion.
 The page shows only the fading Undo message, which names the recipients.
 If a save or delivery fails, the server answers 503 and names the step or recipient.
-On reload, each pending answer for a removed picture shows its saved title and look-for points.
-It also shows the saved words, **Not sent yet**, and a **Retry** button.
+On reload, one card for the removed picture shows its saved title, look-for points, and pending answers.
+If a delete occurs during the read, the Removed card takes the place of the live card.
+Each pending answer shows its saved words and receiver status.
+A failed send has a **Retry** button.
 Older records without a saved title show the picture id.
 The page also shows Retry if the picture folder remains after its record is removed.
-The retry card leaves the page when delivery is confirmed.
+The retry control leaves the page when delivery or a pause hold accounts for each receiver.
 The browser keeps editable drafts separate from saved answer attempts.
 Each edit saves the draft in the tab.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.
@@ -3635,8 +3644,9 @@ The tab sends each request ID with the generation of the server that served its 
 A server restart loses the receipts.
 The new server acknowledges a request for an earlier generation when the request never reached it, so the snapshot shows its result.
 Mockups and Review check the script version before the snapshot sequence so a rollback can reload the page.
-A reload restores the drafts, including drafts for removed pictures.
-The card list keeps its column when no picture card is left, so a draft card for a removed picture keeps the full width.
+A reload restores drafts to their live picture forms.
+The tab discards drafts when the snapshot shows that a picture is removed or its answer is complete.
+The tab shows saved answers for removed pictures when delivery still needs a retry or uses a pause hold.
 If draft storage fails, the page keeps the drafts in memory and blocks automatic reloads.
 While one request is active for a picture, its submit buttons are disabled.
 The buttons remain disabled until response handling and card removal finish.
