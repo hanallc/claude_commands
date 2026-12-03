@@ -348,15 +348,21 @@ The Builds page shows both attempts in Running with the recorded job, unit, and 
 The page shows the guest attempt name and `cleanup unconfirmed` above Running when the terminal report needs cleanup or both local owners end.
 This also applies when the start report is missing.
 The page also shows `cleanup unconfirmed` when a guest slot needs end proof for `unreachable_wait_seconds`.
-The queue sends one Placement recovery alert to builds for that attempt.
-The queue starts guest reconciliation at most once per `unreachable_wait_seconds` for each attempt.
+Before it sends a Placement recovery alert to builds, the queue reads the end proof journal for that attempt.
+A `proven` or `not started` row prevents the alert, including after a service restart.
+The alert names a missing Mac hardware UUID when the journal does not identify the Mac.
+The queue limits successful reconcile starts to one per attempt per `unreachable_wait_seconds`.
+A failed start or an existing unit does not use the interval.
+The admission state saves the last successful start for each held attempt across service restarts.
 The queue releases the slot after it settles the attempt with end proof.
 The existing outage rule can also close the attempt after a full outage and a confirmed coordinator exit.
 Before launch permission, the gate saves the physical Mac's hardware UUID and the managed QEMU PID and start time.
 It saves these values when the managed process serves the recorded guest.
 The arm request checks the Mac UUID and checks the process before and after SSH.
 If a different machine ID answers, recovery checks the recorded Mac route.
-Recovery also checks the hardware UUID when the record has one.
+Recovery checks the saved Mac hardware UUID.
+If the legacy row has no UUID, recovery uses the single UUID saved for the same route in other journal rows.
+A missing UUID or conflicting UUIDs leave the slot held.
 Launchd must own the only current QEMU process.
 If the record identifies the saved QEMU process, that process must have ended.
 For a legacy row without a saved QEMU identity, the current process must start after the last `awaiting arm` row.

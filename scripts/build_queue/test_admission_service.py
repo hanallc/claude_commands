@@ -2071,12 +2071,89 @@ class GuestPlacementProbeTests(unittest.TestCase):
                 attempt = execution_identity.attempt_key(assignment.episode, assignment.attempt)
                 alert.assert_called_once_with("builds",
                     f"Mac Linux cleanup unconfirmed for devtools: test named (attempt {assignment.attempt}). "
-                    + f"The guest slot is still held after {limit} seconds.", once_key=f"guest-cleanup-{attempt}")
+                    + f"The guest slot is still held after {limit} seconds. The Mac hardware UUID is unknown for this route.",
+                    once_key=f"guest-cleanup-{attempt}")
                 fixture.clock.advance(limit)
                 _ = fixture.run_pass()
                 _ = fixture.server.alerts.submit(lambda: None).result(timeout=5)
                 alert.assert_called_once()
             self.assertEqual(reconcile.call_count, 3)
+
+    def test_saved_guest_proof_suppresses_an_alert_before_the_worker_reads_it(self) -> None:
+        from scripts.alerts import switch
+        from scripts.build_queue.placement_test_support import (
+            ManualEvidenceWorker, PlacementFixture, assignment_for, consume_guest_permission, guest_gate,
+            mac_linux_and_natedev_request, publish_candidate, write_guest_proof,
+        )
+        from scripts.build_targets import target_config
+        from scripts.lib import conf
+
+        for proof in ("proven", "not started"):
+            for restart in (False, True):
+                with (self.subTest(proof=proof, restart=restart),
+                      PlacementFixture(private_child_starts=True) as fixture,
+                      mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker),
+                      mock.patch.object(switch, "allowed", return_value=True),
+                      mock.patch.object(service.AdmissionAlertSend, "send", return_value=True) as alert):
+                    request = mac_linux_and_natedev_request(fixture)
+                    _ = publish_candidate(fixture, request)
+                    assignment = assignment_for(fixture, request)
+                    holder = guest_gate(fixture, assignment)
+                    grant, = consume_guest_permission(fixture, assignment, holder, proof_required=True)
+                    assert isinstance(grant, wire.FirstAuthorization), grant
+                    _ = fixture.server.handle_request(wire.ExecutionReport(
+                        "completed", assignment, grant.claim, execution_identity.ExecutionEvidenceUnavailable(
+                            "cleanup unconfirmed", fixture.clock.now()), outcome=placement.AttemptCompleted(0),
+                        path=placement.DispatchPathPending("cleanup unconfirmed")))
+                    key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
+                    self.assertIsInstance(fixture.server.assignments[key].terminal_report, placement.TerminalAttemptReport)
+                    write_guest_proof(fixture, grant.claim, result=proof, detail="The guest gave end proof")
+                    limit = target_config.unreachable_wait_seconds(conf.read("build_targets"))
+                    fixture.clock.advance(limit + 1)
+                    if restart:
+                        fixture.restart()
+                    _ = fixture.run_pass()
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=5)
+                    alert.assert_not_called()
+
+    def test_guest_reconcile_keeps_its_last_start_across_a_restart(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            ManualEvidenceWorker, PlacementFixture, assignment_for, consume_guest_permission, guest_gate,
+            mac_linux_and_natedev_request, publish_candidate, write_guest_launch,
+        )
+        from scripts.build_targets import mac_linux, target_config
+        from scripts.lib import conf
+
+        with (PlacementFixture(private_child_starts=True) as fixture,
+              mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker),
+              mock.patch.object(mac_linux, "reconcile_unproven", return_value=True) as start):
+            request = mac_linux_and_natedev_request(fixture)
+            key = publish_candidate(fixture, request).key
+            assignment = assignment_for(fixture, request)
+            holder = guest_gate(fixture, assignment)
+            grant, = consume_guest_permission(fixture, assignment, holder, proof_required=True)
+            assert isinstance(grant, wire.FirstAuthorization), grant
+            write_guest_launch(fixture, grant.claim, holder)
+            fixture.end_owner(holder)
+            _ = fixture.run_pass()
+            worker = fixture.server.host_readers[key].worker
+            assert isinstance(worker, ManualEvidenceWorker)
+            self.assertEqual(worker.probe_next(), key)
+            start.assert_called_once()
+            _ = fixture.run_pass()
+
+            fixture.clock.advance(1)
+            fixture.restart()
+            worker = fixture.server.host_readers[key].worker
+            assert isinstance(worker, ManualEvidenceWorker)
+            self.assertEqual(worker.probe_next(), key)
+            start.assert_called_once()
+
+            limit = target_config.unreachable_wait_seconds(conf.read("build_targets"))
+            fixture.clock.advance(limit)
+            _ = fixture.run_pass()
+            self.assertEqual(worker.probe_next(), key)
+            self.assertEqual(start.call_count, 2)
 
     def test_an_abandoned_guest_keeps_its_slot_until_cleanup_has_proof(self) -> None:
         from scripts.build_queue.placement_test_support import (

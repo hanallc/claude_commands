@@ -2715,9 +2715,14 @@ fi
         with (patch.object(subprocess, 'run', side_effect=duplicate) as start,
               patch.object(mac_linux, 'prove_kept_guest_end', return_value=mac_linux.GuestEndPending('guest unavailable')),
               redirect_stderr(io.StringIO()) as errors):
-            _ = mac_linux.reconcile_unproven(episode, attempt)
+            self.assertFalse(mac_linux.reconcile_unproven(episode, attempt))
             start.assert_called_once()
             self.assertEqual(errors.getvalue(), '')
+            with patch('scripts.aws_target.cloud_gate.start_reconcile_service', side_effect=OSError('no bus')):
+                self.assertFalse(mac_linux.reconcile_unproven(episode, attempt))
+            self.assertIn('no bus', errors.getvalue())
+            _ = errors.seek(0)
+            _ = errors.truncate()
             mac_linux.reconcile_guest_end(episode, attempt)
             self.assertEqual(errors.getvalue(), 'Mac Linux guest reconcile failed: guest unavailable\n')
 
@@ -4885,7 +4890,7 @@ with (patch.object(conf, 'read', read_config),
                 with self.subTest(armed=armed, fields=fields):
                     self.check_guest_retirement(fields, processes, 'e' * 32, mac_uuid, armed=armed,
                                                 retired=False, missing=missing,
-                                                checks_manager='managed_process' not in fields)
+                                                checks_manager='mac_hardware_uuid' in fields and 'managed_process' not in fields)
 
     def test_replacement_guest_warns_once_with_an_old_attempt_marker(self) -> None:
         mac_uuid = '12345678-1234-1234-1234-123456789abc'
@@ -4907,7 +4912,37 @@ with (patch.object(conf, 'read', read_config),
                     ('process outside launchd job', self.managed_qemu(43, 1, after), False)):
                 with self.subTest(armed=armed, reason=reason):
                     self.check_guest_retirement({}, f'10 1 {before} manager\n' + processes, 'e' * 32, mac_uuid,
-                                                armed=armed, retired=retired)
+                                                armed=armed, retired=retired, known_macs=((mac_uuid, 'mac'),))
+
+    def test_legacy_guest_retirement_requires_a_known_mac_on_the_same_route(self) -> None:
+        mac_uuid = '12345678-1234-1234-1234-123456789abc'
+        other_mac = '87654321-1234-1234-1234-123456789abc'
+        start = 'Tue Dec 3 12:00:01 2024'
+        processes = f'10 1 {start} manager\n' + self.managed_qemu(43, 10, start)
+        for armed in (True, False):
+            for known_macs, observed, retired in (
+                    ((), mac_uuid, False),
+                    (((mac_uuid, 'other-route'),), mac_uuid, False),
+                    (((mac_uuid, 'mac'),), other_mac, False),
+                    (((mac_uuid, 'mac'), (other_mac, 'mac')), mac_uuid, False),
+                    (((mac_uuid, 'mac'),), mac_uuid, True)):
+                with self.subTest(armed=armed, known_macs=known_macs, observed=observed):
+                    self.check_guest_retirement({}, processes, 'e' * 32, observed,
+                                                armed=armed, retired=retired, known_macs=known_macs)
+
+    def test_legacy_guest_launch_has_an_explicit_mac_identity_state(self) -> None:
+        mac_uuid = '12345678-1234-1234-1234-123456789abc'
+        for fields, expected in (({}, mac_linux.LegacyMacIdentityUnknown()),
+                                 ({'mac_hardware_uuid': mac_uuid}, mac_linux.LegacyMacIdentityKnown(mac_uuid))):
+            with self.subTest(fields=fields):
+                self.check_guest_retirement(fields, '', 'e' * 32, mac_uuid, armed=False, retired=False)
+                row = cast(dict[str, str], json.loads(target_config.mac_linux_end_proof_journal().read_text()))
+                attempt = int(row['attempt'][-32:], 16)
+                launch = mac_linux._read_guest_end(self.placed.episode, attempt)  # pyright: ignore[reportPrivateUsage]
+                assert isinstance(launch, mac_linux.GuestLaunchRecovery)
+                evidence = launch.retirement_evidence
+                assert isinstance(evidence, mac_linux.LegacyGuestRetirement)
+                self.assertEqual(evidence.mac_identity, expected)
 
     def test_impossible_qemu_start_keeps_the_guest_slot_held(self) -> None:
         mac_uuid = '12345678-1234-1234-1234-123456789abc'
@@ -4937,7 +4972,7 @@ with (patch.object(conf, 'read', read_config),
 
     def check_guest_retirement(self, fields: dict[str, str], processes: str, machine: str, mac_uuid: str, *,
                                armed: bool, retired: bool, missing: str = '', checks_manager: bool = False,
-                               old_warning: bool = False) -> None:
+                               old_warning: bool = False, known_macs: tuple[tuple[str, str], ...] = ()) -> None:
         settings = replace(mac_linux.read_settings(conf.read(self.registry)), ssh_hops=('mac', 'linux-guest'))
         guest = mac_linux.ArmedGuestAttempt('kept-attempt', 'f' * 32, 'boot-id', 10, settings.guest_user, '/fixture')
         episode = self.placed.episode
@@ -4951,7 +4986,10 @@ with (patch.object(conf, 'read', read_config),
             'guest_user': settings.guest_user, 'guest_checkout': {'machine_id': guest.machine_id, 'path': guest.checkout},
             'holder': {'pid': 42, 'start': '123'}, **fields}
         saved: dict[str, object] = {**common, 'result': 'unproven', 'armed': guest.to_record()}
-        rows = (launch, saved) if armed else (launch,)
+        anchors = tuple({**launch, 'attempt': execution_identity.attempt_key(episode, uuid4().hex),
+                         'mac_hardware_uuid': known_mac, 'mac_host': host}
+                        for known_mac, host in known_macs)
+        rows = (*anchors, launch, saved) if armed else (*anchors, launch)
         _ = journal.write_text('\n'.join(map(json.dumps, rows)) + '\n')
 
         def run(command: tuple[str, ...], _timeout: float) -> subprocess.CompletedProcess[str]:
