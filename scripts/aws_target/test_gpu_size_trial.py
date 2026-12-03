@@ -838,6 +838,33 @@ elif name == 'cargo':
         self.assertEqual(trial.digest(shared), checksum)
         self.assertTrue((third / 'closure.export').samefile(cache / trial.closure_root_key(changed) / 'closure.export'))
 
+    def test_closure_cache_syncs_files_and_folders_before_linking_the_export(self) -> None:
+        root = trial.trial_root()
+        folder = root / 'trial'
+        folder.mkdir(parents=True)
+        roots = ('/nix/store/fixture',)
+        cache = root / trial.CLOSURE_CACHE
+        entry = cache / trial.closure_root_key(roots)
+        closure = folder / 'closure.export'
+        synced: list[tuple[int, bool]] = []
+
+        def record_sync(descriptor: int) -> None:
+            self.assertFalse(closure.exists())
+            synced.append((os.fstat(descriptor).st_ino, entry.exists()))
+
+        with (mock.patch.object(subprocess, 'run', side_effect=write_fixture_closure),
+              mock.patch.object(os, 'fsync', side_effect=record_sync)):
+            _ = trial.cache_closure_export(folder, 'nix-store', roots, {})
+
+        self.assertEqual(synced, [
+            ((entry / 'closure.export').stat().st_ino, False),
+            ((entry / 'sha256').stat().st_ino, False),
+            (entry.stat().st_ino, False),
+            (cache.stat().st_ino, True),
+            (root.stat().st_ino, True),
+        ])
+        self.assertTrue(closure.samefile(entry / 'closure.export'))
+
     def test_interrupted_closure_export_never_publishes_a_partial_entry(self) -> None:
         folder = trial.trial_root() / 'trial'
         folder.mkdir(parents=True)

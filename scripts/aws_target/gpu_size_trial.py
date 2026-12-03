@@ -48,6 +48,7 @@ from scripts.build_targets import target_config
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport
 from scripts.buildlog import repository
 from scripts.lib import conf, process_stop
+from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
 
@@ -925,8 +926,10 @@ def cache_closure_export(folder: Path, nix_store: str, roots: Sequence[str], env
                 with (pending / name).open('xb') as output:
                     _ = subprocess.run([nix_store, '--export', *sorted(set(roots))],
                                        stdout=output, check=True, env=environment)
+                    output.flush()
+                    os.fsync(output.fileno())
                 checksum = digest(pending / name)
-                _ = (pending / 'sha256').write_text(checksum + '\n', encoding='ascii')
+                write_text_atomic(pending / 'sha256', checksum + '\n', new_file_mode=0o600)
                 _ = pending.rename(entry)
         else:
             if not stat.S_ISDIR(entry.lstat().st_mode) or not stat.S_ISREG((entry / name).lstat().st_mode):
@@ -937,6 +940,9 @@ def cache_closure_export(folder: Path, nix_store: str, roots: Sequence[str], env
             if not re.fullmatch(rb'[0-9a-f]{64}\n', value):
                 raise ValueError('The closure cache entry has an invalid SHA-256 checksum')
             checksum = value[:-1].decode('ascii')
+        # Confirm the directory entries again if a previous sync failed.
+        sync_folder(cache)
+        sync_folder(cache.parent)
         os.link(entry / name, folder / name, follow_symlinks=False)
     return checksum
 
