@@ -24,7 +24,7 @@ from collections.abc import Mapping, Callable, Generator, Iterable, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum, StrEnum
 from functools import cached_property
 from importlib import import_module
@@ -526,6 +526,23 @@ class ResumePending:
 @dataclass(frozen=True)
 class Exited(HoldRecord):
     """The director and workers have an exit request."""
+
+
+@dataclass(frozen=True)
+class SessionProcessGeneration:
+    """The PID and OS start identity of a live native process."""
+
+    pid: int
+    start: str
+
+
+@dataclass(frozen=True)
+class ProvedSessionStart:
+    """A native hook identifies the process and its staff row."""
+
+    staff_id: StaffId
+    native_id: StaffId
+    process_generation: SessionProcessGeneration
 
 
 @dataclass(frozen=True)
@@ -3349,6 +3366,45 @@ def exit(reference: str, why: str) -> StaffRow:
     return _hold(reference, why, Exited)
 
 
+def _session_started_at(start: str) -> datetime:
+    """Convert the OS start identity to the time used by exit records."""
+    if sys.platform == "darwin":
+        return datetime.strptime(start, "%a %b %d %H:%M:%S %Y").replace(tzinfo=timezone.utc)
+    since_boot = int(start) / os.sysconf("SC_CLK_TCK")
+    boot = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
+    return datetime.fromtimestamp(boot + since_boot, timezone.utc)
+
+
+def _record_session_start(identity: StaffId, session: StaffId, started_at: datetime) -> None:
+    if not is_owner():
+        _ = _remote(["record-start", identity, session, started_at.isoformat()])
+        return
+
+    def edit(rows: list[StaffRow]) -> None:
+        row = _row_by_id(rows, identity)
+        if row is None or row.current_session != session or not isinstance(row.exited, Exited):
+            return
+        try:
+            since = datetime.fromisoformat(row.exited.since)
+        except ValueError:
+            return
+        if since.tzinfo is not None and started_at > since:
+            rows[rows.index(row)] = replace(row, exited=Active())
+
+    _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
+
+
+def record_start(proof: ProvedSessionStart) -> None:
+    """Clear an exit only for a proved start of the current conversation after that exit."""
+    from scripts.message import session_records as sessions
+
+    with slot_operation(proof.staff_id, str(proof.staff_id)):
+        process = proof.process_generation
+        if process.start and sessions.process_start(process.pid) == process.start:
+            started_at = _session_started_at(process.start)
+            _record_session_start(proof.staff_id, proof.native_id, started_at)
+
+
 def resume(reference: str) -> StaffRow:
     """Remove the pause or exit record."""
     return set_hold(reference, Active())
@@ -4345,6 +4401,7 @@ class _Arguments:
     clear: str | None = None
     producer: str = ""
     hold_record: str = ""
+    started_at: str = ""
     hold_write: str = HoldWrite.GUARDED
     resume_key: str = ""
     restore_pause: bool = False
@@ -4414,6 +4471,11 @@ def _parser() -> argparse.ArgumentParser:
     _ = hold.add_argument("--record", dest="hold_record", default="{}")
     _ = hold.add_argument("--hold-write", choices=tuple(HoldWrite), help=argparse.SUPPRESS)
     _ = hold.add_argument("--json", action="store_true")
+    start = verbs.add_parser("record-start", help=argparse.SUPPRESS)
+    _ = start.add_argument("target")
+    _ = start.add_argument("runtime_id")
+    _ = start.add_argument("started_at")
+    _ = start.add_argument("--json", action="store_true")
     begin_resume_cmd = verbs.add_parser("begin-resume", help=argparse.SUPPRESS)
     _ = begin_resume_cmd.add_argument("target")
     _ = begin_resume_cmd.add_argument("--record", dest="hold_record", required=True)
@@ -4586,6 +4648,14 @@ def _expected_document(arguments: _Arguments) -> LiveDoc | WrappedDoc | DocUnfil
 
 
 def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot | RetiredUnitRemoval | tuple[StaffId, ...] | None:
+    if arguments.verb == "record-start":
+        if not is_owner():
+            raise StaffRefused("the staff owner must record the start")
+        started_at = datetime.fromisoformat(arguments.started_at)
+        if started_at.tzinfo is None:
+            raise StaffRefused("the start time must include its time zone")
+        _record_session_start(StaffId(arguments.target), native_id(arguments.runtime_id), started_at)
+        return None
     if arguments.verb == "set-worker-role":
         return set_worker_role(StaffId(arguments.target), KnownWorkerRole(cast(WorkerRole, arguments.value)))
     if arguments.verb in ("set-run", "clear-run"):
@@ -4855,7 +4925,7 @@ def _main(arguments: _Arguments) -> int:
     seed_text = sys.stdin.read() if arguments.verb in ("apply-seed", "remove-retired-unit") else ""
     use_operation = is_owner() and not arguments.row_write and arguments.verb not in (
         "set-worker-role", "set-home", "set-run", "clear-run", "transfer-producer", "remove-retired-unit",
-        "set-hold", "begin-resume", "finish-resume")
+        "set-hold", "begin-resume", "finish-resume", "record-start")
     with operation() if use_operation else nullcontext():
         result = _mutate(arguments, seed_text)
     if isinstance(result, (RetiredUnitRemoved, RetiredUnitAlreadyAbsent, RetiredUnitRemovalRefused)):
