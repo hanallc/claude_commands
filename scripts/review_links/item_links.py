@@ -11,11 +11,40 @@ from urllib.parse import urlencode
 from scripts.review_links import page_frame
 
 _TAG_END = r"""(?:[^>"']|"[^"]*"|'[^']*')*>"""
-_REFERENCE = re.compile(
+_MARKUP = re.compile(
     r"<!--.*?-->|<(?P<skip>a|code|pre|script|style)(?=[\s>])" + _TAG_END + r".*?</(?P=skip)\s*>"
-    + r"|</?[a-z]" + _TAG_END + r"|(?P<ticks>`+).*?(?P=ticks)(?!`)"
-    + r"|(?<![\w#&])(?:(?P<lead>(?:item|list)[ \t]+)|[#l])(?P<number>[0-9]+)(?!\w)",
+    + r"|</?(?P<tag>[a-z][\w:-]*)" + _TAG_END,
     re.IGNORECASE | re.DOTALL,
+)
+_LINE_TAGS = frozenset({"br", "div", "li", "p", "pre", "section", "h1", "h2", "h3", "h4", "h5", "h6"})
+_BACKTICK_RUN = re.compile(r"`+")
+_ADDRESS_TOKEN = re.compile(r"""[^\s<>"'`]+""")
+_ADDRESS_MARKER = re.compile(
+    r"""
+    [/\\]
+    | ^[\[(]*[a-z][a-z0-9+.-]*:[^.,:;!?)]
+    | (?:^|(?<=[\w\])]))\?(?=[\w%#=])
+    | (?<=[\w\])])\#(?=[\w%])
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+_DIGITS = re.compile(r"[0-9]+")
+_REFERENCE = re.compile(
+    r"""
+    ^[ \t]*item[ \t]+(?P<heading>[0-9]+):
+    | (?<![\w#&])(?:
+        item[ \t]+[0-9]+[ \t]+of[ \t]+(?:the[ \t]+)?[0-9]+(?!\w)
+        | list[ \t]+[0-9]+[ \t]+times\b
+        | (?:color|pr|attempt)[ \t]+\#[0-9]+(?!\w)
+        | (?<![.-])[\w-]+(?:\.[\w-]+)+[ \t]+l[0-9]+(?!\w)
+        | l[0-9]+[ \t]+cache\b
+        | items[ \t]+(?P<sequence>[0-9]+(?!\w)
+            (?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)[0-9]+(?!\w))+)
+        | (?P<label>[#l][0-9]+)(?!\w)
+        | (?:item|list)[ \t]+(?P<number>[0-9]+)(?!\w)
+    )
+    """,
+    re.IGNORECASE | re.MULTILINE | re.VERBOSE,
 )
 
 NUMBER_STYLE = """
@@ -46,32 +75,94 @@ type ItemLinkLookup = Callable[[int], ItemLinkTarget | None]
 NO_ITEM_TARGETS: Mapping[int, ItemLinkTarget] = MappingProxyType({})
 
 
-def _reference_number(match: re.Match[str]) -> int:
-    digits = match["number"]
-    try:
-        return int(digits) if digits is not None else 0
-    except ValueError:
-        return 0
+@dataclass(frozen=True)
+class ItemReference:
+    start: int
+    end: int
+    number: int
+
+
+def _outside_code(text: str) -> Iterator[tuple[int, int]]:
+    runs = list(_BACKTICK_RUN.finditer(text))
+    # Match each run with the next complete run of the same length.
+    next_end: dict[int, int] = {}
+    closing_end: dict[int, int] = {}
+    for run in reversed(runs):
+        length = run.end() - run.start()
+        if length in next_end:
+            closing_end[run.start()] = next_end[length]
+        next_end[length] = run.end()
+    start = 0
+    for run in runs:
+        if run.start() >= start and (end := closing_end.get(run.start())) is not None:
+            yield start, run.start()
+            start = end
+    yield start, len(text)
+
+
+def _label_spans(text: str, starts_line: bool) -> Iterator[tuple[int, int]]:
+    for start, end in _outside_code(text):
+        addresses = (token for token in _ADDRESS_TOKEN.finditer(text, start, end)
+                     if _ADDRESS_MARKER.search(token[0]))
+        address = next(addresses, None)
+        for match in _REFERENCE.finditer(text, start, end):
+            while address is not None and address.end() <= match.start():
+                address = next(addresses, None)
+            if address is not None and address.start() < match.end():
+                continue
+            if match["sequence"] is not None:
+                for number in _DIGITS.finditer(text, *match.span("sequence")):
+                    yield number.span()
+            elif match["label"] is not None:
+                yield match.span("label")
+            elif match["number"] is not None:
+                yield match.span("number")
+            elif match["heading"] is not None and match.start() == 0 and not starts_line:
+                yield match.span("heading")
+
+
+def _text_references(text: str, offset: int, starts_line: bool) -> Iterator[ItemReference]:
+    for start, end in _label_spans(text, starts_line):
+        try:
+            number = int(text[start:end].lstrip("#Ll"))
+        except ValueError:
+            continue
+        if number:
+            yield ItemReference(offset + start, offset + end, number)
+
+
+def _references(markup: str) -> Iterator[ItemReference]:
+    start, starts_line = 0, True
+    for tag in _MARKUP.finditer(markup):
+        text = markup[start:tag.start()]
+        yield from _text_references(text, start, starts_line)
+        if "\n" in text:
+            starts_line = not text.rsplit("\n", 1)[1].strip()
+        elif text.strip():
+            starts_line = False
+        if (tag["tag"] or tag["skip"] or "").lower() in _LINE_TAGS:
+            starts_line = True
+        elif tag["skip"]:
+            starts_line = False
+        start = tag.end()
+    yield from _text_references(markup[start:], start, starts_line)
 
 
 def reference_numbers(markup: str) -> Iterator[int]:
     """Read item numbers from the same text nodes that can contain links."""
-    for match in _REFERENCE.finditer(markup):
-        if number := _reference_number(match):
-            yield number
+    for reference in _references(markup):
+        yield reference.number
 
 
 def link_html(markup: str, lookup: ItemLinkLookup, location: ItemLinkLocation) -> str:
     """Link references in text nodes. Keep tags, links and code as they are."""
-    def link(match: re.Match[str]) -> str:
-        number = _reference_number(match)
-        if not number:
-            return match[0]
-        target = lookup(number)
+    parts: list[str] = []
+    end = 0
+    for reference in _references(markup):
+        target = lookup(reference.number)
         if target is None:
-            return match[0]
-        lead = match["lead"] or ""
-        label = match[0][len(lead):]
+            continue
+        label = markup[reference.start:reference.end]
         href = target.fragment()
         if location is ItemLinkLocation.STUDIO_DIALOG:
             attrs = ' data-list-linked-card aria-haspopup="dialog"'
@@ -79,7 +170,9 @@ def link_html(markup: str, lookup: ItemLinkLookup, location: ItemLinkLocation) -
             attrs = ' target="_top"'
             href = "/console/?" + urlencode({"page": "studio", "at.studio": page_frame.STUDIO_PAGE_PATH + href})
         href = html.escape(href, quote=True)
-        return (lead + f'<a class="list-number-reference"{attrs} href="{href}"'
-                + f' title="{html.escape(target.title, quote=True)}">{label}</a>')
-
-    return _REFERENCE.sub(link, markup)
+        parts.append(markup[end:reference.start])
+        parts.append(f'<a class="list-number-reference"{attrs} href="{href}"'
+                     + f' title="{html.escape(target.title, quote=True)}">{label}</a>')
+        end = reference.end
+    parts.append(markup[end:])
+    return "".join(parts)

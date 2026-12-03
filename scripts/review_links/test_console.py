@@ -574,7 +574,7 @@ addEventListener('load',async()=>{
                 second = the_list.add(keeper, "Check the second result", owner=keeper, number=2264, source="test",
                                       changes={})
                 dialog_draft = the_list.update(keeper, dialog_draft.id, {"related_to": (second.number,)}, source="test")
-                linked_review = investigation.file(keeper, "Check the result", "Read the review.", waiting_why="Work continues.")
+                linked_review = investigation.file(keeper, "Check the result", "Read item 2262.", waiting_why="Work continues.")
                 review_key = review_items.investigation_record_key(linked_review)
                 second = the_list.link(keeper, second.id, (review_key,), source="test")
                 draft = the_list.update(keeper, draft.id, {"related_to": (closed.number, dialog_draft.number)},
@@ -758,6 +758,34 @@ addEventListener('load',async()=>{
   check(!reopened.isConnected && editorRestored(form),'F008: A link to the suspended item restores its editor directly.');
   close();
   check(!dialog.open && page.activeElement===draftLink,'F008: Close focuses the original Studio link.');
+
+  const consolePage=document;
+  const nestedWords='Keep this feedback from Review.\nKeep  these spaces.';
+  const nestedEditor=await openDialogEditor();
+  itemLink(dialogItem(2263),2264).click();
+  const nestedFrame=await openLinkedReview();
+  feedbackField(nestedFrame).value=nestedWords;
+  const nestedPage=nestedFrame.contentDocument;
+  const nestedLink=nestedPage.querySelector('a.list-number-reference');
+  check(nestedLink?.textContent==='2262' && nestedLink.target==='_top','F011: Review renders the closed item link.');
+  nestedPage.addEventListener('click',event=>{
+   check(event.defaultPrevented,'F011: Console must handle the nested link.');
+   // Keep the probe running if native navigation would replace it.
+   event.preventDefault();
+  },{once:true});
+  nestedLink.click();
+  if(!nestedFrame.isConnected) await until(()=>dialogItem(2262),'The nested link did not load item 2262.');
+  check(window.frameElement.contentDocument===consolePage && studio.contentDocument===page,
+   'F011: Console and Studio must keep their documents.');
+  check(dialog.open && dialogItem(2262) && !dialogItem(2263) && !nestedFrame.isConnected,
+   'F011: The nested link opens only the closed target.');
+  close();
+  check(editorRestored(nestedEditor),'F011: Close restores the same Description editor, words, and focus.');
+  itemLink(dialogItem(2263),2264).click();
+  const nestedReopened=await openLinkedReview();
+  check(feedbackField(nestedReopened).value===nestedWords,'F011: Review keeps the exact unsent feedback.');
+  close();
+  close();
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 },{once:true});

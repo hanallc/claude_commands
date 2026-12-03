@@ -983,6 +983,14 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
       readyDocument = doc;
       reloading = false;
       doc.addEventListener('click', openFrameLink);
+      if (entry.dataset.page === 'studio') {
+        doc.addEventListener('console-document-ready', event => {
+          const card = event.target;
+          if (card.matches?.('[data-list-review-dialog] iframe')) {
+            card.contentDocument?.addEventListener('click', openFrameLink);
+          }
+        }, true);
+      }
       frame.contentWindow.addEventListener('hashchange', recordPlace);
       frame.contentWindow.addEventListener('keydown', actions.escape, true);
       if (pendingPlace) applyPlace();
