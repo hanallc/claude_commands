@@ -1026,8 +1026,8 @@ The deployment resolves the pinned image by its Name and owner in each region.
 It copies the image when the region has no matching image.
 No per-region image setting is required.
 All boxes use signed links to the home bucket.
-`gpu_size_trial.transfer_usd_per_gb` prices GPU bundle downloads outside the `aws_target.conf` region.
-The ledger uses the uploaded closure and payload sizes and charges each launched box for one bundle.
+`gpu_size_trial.transfer_usd_per_gb` estimates GPU bundle download costs outside the `aws_target.conf` region.
+The run record uses the uploaded closure and payload sizes to estimate one bundle download per run.
 One GB equals 1,000,000,000 bytes.
 
 `deploy.py prices` prints region, type, zone, and Spot price without resource identities.

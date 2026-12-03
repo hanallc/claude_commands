@@ -420,6 +420,27 @@ def gate_time_price_table(comparisons: Sequence[run_cost.GateTimeComparison]) ->
     return spot_table.Table(f'32-vCPU {gate} break-even', headers, frozenset((2, 3, 4, 6, 7, 8, 9)), rows, 'rows')
 
 
+def gpu_transfer_estimates(directory: Path, now: int, days: int) -> str:
+    """Show saved transfer estimates for recent GPU runs."""
+    try:
+        reservations = ledger.CostLedger(directory).read_snapshot().gate_reservations
+    except ledger.LedgerUnavailable:
+        return ''
+    rows: list[str] = []
+    for run in sorted(reservations, key=lambda row: row.at, reverse=True):
+        transfer = run.gpu_bundle_transfer
+        if (now - days * 86400 <= run.at <= now and isinstance(run.state, (ledger.GateRunning, ledger.GateTerminated))
+                and isinstance(transfer, ledger.GpuBundleTransfer)):
+            start = datetime.fromtimestamp(run.at, UTC).strftime('%Y-%m-%d %H:%M:%S')
+            rows.append(f'<tr><td>{start}</td><td>{escape(run.region)}</td><td>{escape(run.instance_type)}</td>'
+                        + f'<td class="n">{transfer.size_bytes:,}</td><td class="n">{transfer.usd:.4f}</td></tr>')
+    if not rows:
+        return ''
+    return ('<div class="scroll"><table><caption>GPU bundle transfer estimates</caption><thead><tr>'
+            + '<th>Start (UTC)</th><th>Region</th><th>Type</th><th class="n">Bytes</th>'
+            + '<th class="n">Estimate (USD)</th></tr></thead><tbody>' + ''.join(rows) + '</tbody></table></div>')
+
+
 def without_prices(table: spot_table.Table) -> spot_table.Table:
     """Omit the Spot price and estimate that the Prices and quotas card shows."""
     keep = [index for index, header in enumerate(table.headers)
@@ -786,6 +807,9 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
     source = console_theme.with_theme(Path(__file__).with_name(PAGE_NAME).read_text(encoding='utf-8'))
     requests = waiting_quota_requests(directory)
     source = record_table.with_empty_result(source)
+    run_tables = '<div id="run-tables"></div>'
+    source = source.replace(run_tables, run_tables + gpu_transfer_estimates(directory, now,
+                            configuration.whole('run_cost_days')), 1)
     # A '</' in a cell must not end the script element.
     data['render_seconds'] = time.perf_counter() - started
     page = (page_frame.template(source, 'AWS', 'aws')

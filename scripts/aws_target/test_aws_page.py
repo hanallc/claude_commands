@@ -1052,6 +1052,23 @@ class AwsPagePlacementScoresTests(ledger_test_support.CostFixture):
 
 
 class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
+    def test_page_shows_the_transfer_estimate_for_the_remote_gpu_run(self) -> None:
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        remote = ledger.GateReservation('remote', now - 600, now, Decimal('.48'), Decimal(0),
+            state=ledger.GateTerminated(now, 'i-remote'), instance_type='g6.2xlarge', region='eu-south-2',
+            gpu_bundle_transfer=ledger.GpuBundleTransfer(9_750_000_000, Decimal('.195')))
+        home = replace(remote, attempt='home', region='us-east-2', gpu_bundle_transfer=ledger.NoGpuBundleTransfer())
+        pending = replace(remote, attempt='pending', state=ledger.GateLaunchPending())
+        with ledger.CostLedger(self.state).transaction() as state:
+            state.gate_reservations = [remote, home, pending]
+
+        page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings).read_text()
+        table = page.split('<caption>GPU bundle transfer estimates</caption>', 1)[1].split('</table>', 1)[0]
+        self.assertIn('Estimate (USD)', table)
+        self.assertIn('<td>eu-south-2</td><td>g6.2xlarge</td><td class="n">9,750,000,000</td>'
+                      + '<td class="n">0.1950</td>', table)
+        self.assertEqual(table.count('</td></tr>'), 1)
+
     def test_page_compares_the_lowest_run_cost_for_each_size_in_each_region(self) -> None:
         now = ledger_test_support.instant('2026-01-15T12:00:00Z')
         east, west, north = 'us-east-2', 'us-west-2', 'eu-north-1'

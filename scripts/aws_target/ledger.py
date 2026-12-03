@@ -39,7 +39,7 @@ from scripts.aws_target.config import (
 
 InstanceState = Literal["pending", "running", "stopping", "stopped", "shutting-down", "terminated", "unknown"]
 SpendingPurpose = Literal["deployment", "start", "admission"]
-ChargeKind = Literal["instance", "fixed", "transfer", "explorer", "reconciliation"]
+ChargeKind = Literal["instance", "fixed", "explorer", "reconciliation"]
 
 LEDGER_VERSION = 2
 LAUNCH_JOURNAL_LOCK = "cloud-gate-launches.lock"
@@ -217,6 +217,7 @@ class NoGpuBundleTransfer:
 
 @dataclass(frozen=True)
 class GpuBundleTransfer:
+    """The bytes and estimated cost of one GPU bundle download."""
     size_bytes: int
     usd: Decimal
 
@@ -255,14 +256,10 @@ def gate_charge_source(attempt: str) -> str:
     return 'gate:' + attempt
 
 
-def gpu_bundle_charge_source(attempt: str) -> str:
-    return 'GPU bundle transfer:' + attempt
-
-
 def outside_daily_limit_sources(reservations: Sequence[GateReservation]) -> frozenset[str]:
     """Name the charge intervals of the runs that the daily limit does not count."""
-    return frozenset(source for row in reservations if isinstance(row.daily_limit, OutsideDailyLimit)
-                     for source in (gate_charge_source(row.attempt), gpu_bundle_charge_source(row.attempt)))
+    return frozenset(gate_charge_source(row.attempt) for row in reservations
+                     if isinstance(row.daily_limit, OutsideDailyLimit))
 
 
 def gate_is_open(reservation: GateReservation) -> bool:
@@ -1599,8 +1596,6 @@ def _charges(state: LedgerEvidence, settings: SpendingSettings, now: int, *,
             allowance = gate_allowance(reservation)
             intervals.append(ChargedInterval(reservation.at, reservation.at, allowance.usd,
                                              'gate storage and transfer:' + reservation.attempt + ' (' + allowance.source + ')', 'fixed'))
-            if transfer := _gpu_bundle_charge(reservation):
-                intervals.append(transfer)
     for charge in hana_intervals(state, pricing_end, settings.box_minimum_seconds):
         if charge.start == charge.end:
             if charge.start >= window_start:
@@ -1972,11 +1967,10 @@ class SpendGroupCost:
 
 @dataclass(frozen=True)
 class OutsideDailyLimitSpend:
-    """The runs outside the daily limit, their costs, and the words that authorize them."""
+    """The gate runs of one day that nate put outside daily_limit_usd, their compute cost and his words."""
     runs: int = 0
     usd: Decimal = Decimal(0)
     words: tuple[str, ...] = ()
-    transfer_usd: Decimal = Decimal(0)
 
 
 @dataclass(frozen=True)
@@ -1996,7 +1990,6 @@ class BillSoFar:
     """The AWS bill read of a day that shows the estimate because its bill has not settled."""
     usd: Decimal
     machine: Decimal
-    outside_transfer_usd: Decimal = Decimal(0)
 
 
 @dataclass(frozen=True)
@@ -2264,50 +2257,14 @@ def day_compute_intervals(start: int, end: int, minimum_seconds: int, rate_for_d
     return tuple(intervals)
 
 
-def _gpu_bundle_charge(reservation: GateReservation) -> ChargedInterval | None:
-    transfer = reservation.gpu_bundle_transfer
-    if isinstance(transfer, GpuBundleTransfer) and isinstance(reservation.state, (GateRunning, GateTerminated)):
-        return ChargedInterval(reservation.at, reservation.at, transfer.usd,
-                               gpu_bundle_charge_source(reservation.attempt), 'transfer')
-    return None
-
-
-def gpu_bundle_estimates_by_day(reservations: Sequence[GateReservation], now: int) -> dict[int, list[ChargedInterval]]:
-    """Group saved transfer estimates by UTC day number."""
-    days: dict[int, list[ChargedInterval]] = {}
-    for row in reservations:
-        if row.at <= now and (charge := _gpu_bundle_charge(row)) is not None and charge.usd > 0:
-            days.setdefault(row.at // 86400, []).append(charge)
-    return days
-
-
-def billed_gpu_bundle_charges(bill: ChargeRead, estimates: Sequence[ChargedInterval]) -> tuple[ChargedInterval, ...]:
-    """Split the UTC day's billed transfer in proportion to the saved estimates."""
-    if not estimates:
-        return ()
-    amount = sum((row.usd for row in bill.usage_types if spend_group(row.usage_type) == 'data transfer'), Decimal(0))
-    if amount <= 0:
-        return ()
-    total = sum((row.usd for row in estimates), Decimal(0))
-    shares: list[ChargedInterval] = []
-    weight = assigned = Decimal(0)
-    for estimate in estimates:
-        weight += estimate.usd
-        through_run = amount * (weight / total)
-        shares.append(replace(estimate, start=bill.period_start, end=bill.period_end, usd=through_run - assigned))
-        assigned = through_run
-    return tuple(shares)
-
-
 def trial_gate_cost(reservation: GateReservation, minimum_seconds: int) -> Decimal:
     """Keep the full maximum for open boxes and book confirmed box costs."""
     if isinstance(reservation.state, GateAbsent):
         return Decimal(0)
     if isinstance(reservation.state, GateTerminated):
         evidence = LedgerEvidence(gate_reservations=[reservation])
-        transfer = reservation.gpu_bundle_transfer
         return (sum((row.usd for row in gate_compute_intervals(evidence, reservation.state.at, minimum_seconds)), Decimal(0))
-                + gate_allowance(reservation).usd + (transfer.usd if isinstance(transfer, GpuBundleTransfer) else Decimal(0)))
+                + gate_allowance(reservation).usd)
     return (reservation.usd_per_hour * Decimal(max(minimum_seconds, reservation.expires - reservation.at))
             / Decimal(3600) + reservation.allowance_usd)
 
@@ -2416,7 +2373,6 @@ def _spend_parts(state: LedgerEvidence, settings: SpendingSettings, readings: Se
     hana_storage, _months = spending_periods(
         [row for row in hana_intervals(state, now, minimum) if row.source == 'Hana storage'], utc)
     bills = _shown_bills(readings, now)
-    transfer_estimates = gpu_bundle_estimates_by_day(state.gate_reservations, now) if estimate_days else {}
     zero = Decimal(0)
     shown: list[DailySpend] = []
     for day in days:
@@ -2426,11 +2382,8 @@ def _spend_parts(state: LedgerEvidence, settings: SpendingSettings, readings: Se
         parts = SpendParts(machine, hana_storage.get(day.day, zero),
                            max(zero, inside_booked.get(day.day, zero) - inside.get(day.day, zero)),
                            max(zero, outside_booked.get(day.day, zero) - outside_used.get(day.day, zero)))
-        so_far = None
-        if bill is not None and day.day in estimate_days:
-            transfers = billed_gpu_bundle_charges(bill, transfer_estimates.get(bill.period_start // 86400, ()))
-            so_far = BillSoFar(bill.actual_usd, _bill_machine(bill), sum(
-                (row.usd for row in transfers if row.source in outside), zero))
+        so_far = (BillSoFar(bill.actual_usd, _bill_machine(bill)) if bill is not None and day.day in estimate_days
+                  else None)
         shown.append(replace(day, parts=parts, bill_so_far=so_far))
     return tuple(shown)
 
@@ -2484,9 +2437,6 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
         base_costs = tuple(row for row in base.intervals if row.kind not in ('explorer', 'instance'))
     compute_days: dict[int, list[tuple[GateReservation, ChargedInterval]]] = {}
     gate_days: dict[int, list[GateReservation]] = {}
-    transfer_days = gpu_bundle_estimates_by_day(state.gate_reservations, now)
-    billed_transfers = {day: billed_gpu_bundle_charges(bill, transfer_days.get(bill.period_start // 86400, ()))
-                        for day, bill in bills.items()}
     older_days: dict[int, list[ChargedInterval]] = {}
     for row in state.gate_reservations:
         gate_days.setdefault(row.at // 86400, []).append(row)
@@ -2496,8 +2446,6 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
                    if memory is None else memory.gate_charges(row, now))
         for charge in charges:
             compute_days.setdefault(charge.start // 86400, []).append((row, charge))
-    billed_transfer_totals = {day: sum((row.usd for row in shares), Decimal(0))
-                              for day, shares in billed_transfers.items()}
     for charge in older:
         older_days.setdefault(charge.start // 86400, []).append(charge)
     estimate_older_days: dict[int, list[ChargedInterval]] = {}
@@ -2540,16 +2488,13 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
         bill, newest = (bills.get(key), latest) if key not in estimate_days else (None, settled)
         day_index = start // 86400
         reservations = gate_days.get(day_index, ())
-        transfers = billed_transfers[key] if bill is not None else transfer_days.get(day_index, ())
         runs = sum(isinstance(row.state, (GateRunning, GateTerminated)) for row in reservations)
         outside = [row for row in reservations if isinstance(row.state, (GateRunning, GateTerminated))
                    and isinstance(row.daily_limit, OutsideDailyLimit)]
-        outside_transfers = {gpu_bundle_charge_source(row.attempt) for row in outside}
         outside_daily_limit = OutsideDailyLimitSpend(len(outside), sum(
             (_overlap(charge, start, end) for row, charge in compute_days.get(day_index, ())
              if isinstance(row.daily_limit, OutsideDailyLimit)), Decimal(0)),
-            tuple(dict.fromkeys(row.daily_limit.words for row in outside if isinstance(row.daily_limit, OutsideDailyLimit))),
-            sum((row.usd for row in transfers if row.source in outside_transfers), Decimal(0)))
+            tuple(dict.fromkeys(row.daily_limit.words for row in outside if isinstance(row.daily_limit, OutsideDailyLimit))))
         if bill is not None:
             kept_remaining = {key: period_cost(charges, start, end) for key, charges in hana_by_region.items()}
             for row in bill.usage_types:
@@ -2562,9 +2507,7 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
                     groups[spend_group(row.usage_type)] -= kept
                     groups['kept-machine compute'] += kept
             groups['other'] += bill.actual_usd - sum(groups.values(), Decimal(0))
-            for transfer in transfers:
-                include(transfer)
-            include(ChargedInterval(start, end, bill.actual_usd - billed_transfer_totals[key], 'AWS bill', 'reconciliation'))
+            include(ChargedInterval(start, end, bill.actual_usd, 'AWS bill', 'reconciliation'))
             source = 'AWS bill'
         else:
             source = 'estimated from the newest bill' if newest is not None else 'estimated from configured prices'
@@ -2574,12 +2517,8 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
                     if exposures is None:
                         exposures = tuple(state.run_exposures(settings.observation_max_age_seconds))
                     idle = _uses_idle_bill_carry(key, start, end, newest, saved_days, exposures)
-                previous_transfers = billed_transfer_totals[newest.day]
                 for group in _carried_bill_groups(newest, idle=idle):
-                    amount = group.usd
-                    if group.group == 'data transfer' and amount > 0:
-                        amount = max(Decimal(0), amount - previous_transfers)
-                    groups[group.group] += amount
+                    groups[group.group] += group.usd
                 include(ChargedInterval(start, end, sum(groups.values(), Decimal(0)), 'newest bill non-compute', 'fixed'))
             else:
                 groups['storage'] += period_cost(base_costs, start, end)
@@ -2594,9 +2533,6 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
                     groups[spend_group('SpotUsage:' + reservation.instance_type)] += _overlap(charge, start, end)
                     include(charge)
         if bill is None:
-            for transfer in transfers:
-                groups['data transfer'] += transfer.usd
-                include(transfer)
             for charge in hana:
                 groups['storage' if charge.kind == 'fixed' else 'kept-machine compute'] += _overlap(charge, start, end)
                 include(charge)
