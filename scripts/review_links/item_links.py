@@ -2,10 +2,11 @@
 
 import html
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
+from urllib.parse import urlencode
 
 from scripts.review_links import page_frame
 
@@ -45,24 +46,39 @@ type ItemLinkLookup = Callable[[int], ItemLinkTarget | None]
 NO_ITEM_TARGETS: Mapping[int, ItemLinkTarget] = MappingProxyType({})
 
 
+def _reference_number(match: re.Match[str]) -> int:
+    digits = match["number"]
+    try:
+        return int(digits) if digits is not None else 0
+    except ValueError:
+        return 0
+
+
+def reference_numbers(markup: str) -> Iterator[int]:
+    """Read item numbers from the same text nodes that can contain links."""
+    for match in _REFERENCE.finditer(markup):
+        if number := _reference_number(match):
+            yield number
+
+
 def link_html(markup: str, lookup: ItemLinkLookup, location: ItemLinkLocation) -> str:
     """Link references in text nodes. Keep tags, links and code as they are."""
     def link(match: re.Match[str]) -> str:
-        digits = match["number"]
-        if digits is None:
-            return match[0]
-        try:
-            number = int(digits)
-        except ValueError:
+        number = _reference_number(match)
+        if not number:
             return match[0]
         target = lookup(number)
         if target is None:
             return match[0]
         lead = match["lead"] or ""
         label = match[0][len(lead):]
-        attrs = ' data-list-linked-card aria-haspopup="dialog"' if location is ItemLinkLocation.STUDIO_DIALOG else ''
-        path = page_frame.STUDIO_PAGE_PATH if location is ItemLinkLocation.STUDIO_PAGE else ''
-        href = html.escape(path + target.fragment(), quote=True)
+        href = target.fragment()
+        if location is ItemLinkLocation.STUDIO_DIALOG:
+            attrs = ' data-list-linked-card aria-haspopup="dialog"'
+        else:
+            attrs = ' target="_top"'
+            href = "/console/?" + urlencode({"page": "studio", "at.studio": page_frame.STUDIO_PAGE_PATH + href})
+        href = html.escape(href, quote=True)
         return (lead + f'<a class="list-number-reference"{attrs} href="{href}"'
                 + f' title="{html.escape(target.title, quote=True)}">{label}</a>')
 

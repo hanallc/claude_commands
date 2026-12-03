@@ -2620,7 +2620,9 @@ Linked items and Changes use the same table: 14 px text, 11 px column heads and 
 The item number is the link. The title follows it in plain text.
 The Description and question text link existing item numbers in the forms `item N`, `#N`, `List N`, and `LN`.
 The links use the Linked items number style and show the item title on hover.
-In Studio, a link opens the item dialog. In Review, including the Questions filter, a link opens the item in Studio.
+In Studio, a link opens the item dialog and reads a closed item on demand.
+An open card updates its links and hover titles when the targets change.
+In Review and its Questions filter, a link opens the Console Studio page and keeps the Review card open.
 Other numbers, existing links, and code keep their original form.
 State shows **✓ on main** under the badge when the item is Repaired, Delivered or Done, or was one of those before it closed.
 `the_list.reached_main` is the one rule for this mark.

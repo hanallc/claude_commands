@@ -30,7 +30,7 @@ from scripts.production import investigation, producer_map, staff
 from scripts.production.change_routing import UnavailableProduction
 from scripts.rebuild import need
 from scripts.review_links import (
-    change_browser, change_page, console, for_you, investigations_page, page_frame, record_table, review_link,
+    change_browser, change_page, console, for_you, investigations_page, item_links, page_frame, record_table, review_link,
     review_submissions, serve,
 )
 from scripts.review_links.browser_test_support import firefox_probe_results, firefox_until_complete
@@ -522,6 +522,38 @@ addEventListener('load', async () => {
                 studio_home: b'<textarea name="words" aria-label="Tell draft"></textarea>',
                 "/console/review.html": review_links,
             }, "/console/?" + query, "firefox"), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for this browser test.")
+    def test_review_item_number_opens_studio_and_keeps_the_question_open(self) -> None:
+        studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio",
+                                    console.AvailablePage(page_frame.STUDIO_PAGE_PATH))
+        review = console.ConsolePage("review", "Review", "inbox", "Review",
+                                     console.AvailablePage("/console/review.html"))
+        target = item_links.ItemLinkTarget("keeper", 2262, "Compare the result", True)
+        link = item_links.link_html("Check item 2262.", {2262: target}.get, item_links.ItemLinkLocation.STUDIO_PAGE)
+        question = f'<details open><summary>The question</summary><p>{link}</p></details>'
+        probe = b"""<script>
+addEventListener('load',async()=>{
+ const failures=[];
+ const review=document.querySelector('[data-console-page="review"]');
+ const question=review.contentDocument.querySelector('details');
+ question.querySelector('a').click();
+ const studio=document.querySelector('[data-console-page="studio"]');
+ const place=new URL(location.href).searchParams;
+ if(studio?.hidden!==false || place.get('page')!=='studio' ||
+    studio.getAttribute('src')!=='/console/studio.html#item=keeper%2FL2262&reveal=1')
+  failures.push('The link must open the item at its Studio place.');
+ document.querySelector('[data-page="review"]').click();
+ if(review.hidden || review.contentDocument.querySelector('details[open]')!==question)
+  failures.push('Review must keep its open question.');
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+},{once:true});
+</script>"""
+        shell = console.render((studio, review), console.UnavailablePage()).replace(b"</body>", probe + b"</body>")
+        self.assertEqual(window_probe_results({
+            "/console/": shell, page_frame.STUDIO_PAGE_PATH: b"<title>Studio fixture</title>",
+            "/console/review.html": question.encode(),
+        }, "/console/?page=review", "firefox"), [[]])
 
     def test_builds_url_resolves_from_its_public_function(self) -> None:
         folder = self.root / "snapshots/builds"

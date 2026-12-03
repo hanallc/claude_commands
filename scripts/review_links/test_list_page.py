@@ -1236,6 +1236,43 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
  check(recordIsOpen(row),'The source item remains open.');
 ''', reduced_motion=True, add_item=False, open_number=source.number)
 
+        prose_source = self.add("Compare numbers in prose", number=2269)
+        _ = the_list.update(MORTY.id, prose_source.id, {
+            "description": "Compare item 2262 with item 2270.",
+        }, source="morty")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const description=(await openRow(row(2269))).querySelector('[data-description-text]');
+ const links=description.querySelectorAll('a');
+ check(links.length===1 && links[0].title==='The title of the linked item',
+  'The card links only the existing item.');
+ window.proseVersion=row(2269).dataset.listCardVersion;
+""")
+            edits = ("rename the target", "add the target")
+            for edit in edits:
+                with self.subTest(edit=edit):
+                    if edit == "rename the target":
+                        _ = the_list.update(MORTY.id, target.id, {"title": "Renamed target"}, source="morty")
+                        expected = ["Renamed target"]
+                        changed = 2262
+                    else:
+                        _ = self.add("New target", number=2270)
+                        expected = ["Renamed target", "New target"]
+                        changed = 2270
+                    self.studio_review_check(r"""
+ const expected=EXPECTED;
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await until(()=>row(CHANGED)?.querySelector('[data-label="Item"] strong')?.textContent===expected.at(-1));
+ const source=row(2269);
+ const links=recordDetails(source).querySelectorAll('[data-description-text] a');
+ check(recordIsOpen(source) && source.dataset.listCardVersion!==window.proseVersion,
+  'The source stays open with a new card version.');
+ check(JSON.stringify([...links].map(link=>link.title))===JSON.stringify(expected),
+  'The open card has the current links and hover titles.');
+ window.proseVersion=source.dataset.listCardVersion;
+""".replace("EXPECTED", json.dumps(expected)).replace("CHANGED", str(changed)))
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_description_edits_scrolls_and_the_folded_log_ends_the_item(self) -> None:
         long_words = "\n".join(f"Line {number} of the ask." for number in range(1, 21))
@@ -1721,8 +1758,12 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
     def test_browser_switch_off_hides_closed_items_and_a_link_still_opens_one(self) -> None:
         middle = self.add("Check the middle result", number=1)
         source = self.add("Check the first result", number=2)
-        _ = the_list.update(MORTY.id, source.id, {"related_to": (middle.number,)}, source="morty")
+        prose_target = self.add("Check the prose result", number=3)
+        _ = the_list.update(MORTY.id, source.id, {
+            "related_to": (middle.number,), "description": "Compare item 3.",
+        }, source="morty")
         _ = the_list.close(MORTY.id, middle.id, "The middle log is complete.", source="morty")
+        _ = the_list.close(MORTY.id, prose_target.id, "The prose log is complete.", source="morty")
         # Item 1009: the Settings switch is off by default.
         with (patch.object(settings_page, "studio_shows_closed", return_value=False),
               self.studio_review_server() as origin):
@@ -1740,6 +1781,18 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
  await until(()=>recordDetails(opened())?.querySelector('.list-log'));
  check(opened().dataset.number==='1' && recordDetails(opened()).textContent.includes('The middle log is complete.'),
   'A link in an open item still opens the closed item.');
+ close();
+ check(!row(3),'The page has not loaded the closed item named only in prose.');
+ recordDetails(row(2)).querySelector('[data-description-text] a').click();
+ const overlay=dialog.querySelector('[data-list-linked-overlay]');
+ await until(()=>opened()?.dataset.number==='3' || overlay.querySelector('[role=status]')?.textContent!=='Loading the item…');
+ check(opened()?.dataset.number==='3','The prose link opens the closed item in the dialog.');
+ if(opened()){
+  const detail=await readyDetail(opened());
+  check(detail.textContent.includes('The prose log is complete.'),'The dialog shows the closed item details.');
+ }
+ check(recordIsOpen(row(2)) && !document.querySelector('[data-list] [data-number="3"]'),
+  'The source stays open and the closed row stays hidden.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")

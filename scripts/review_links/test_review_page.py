@@ -2340,8 +2340,9 @@ function installCardTransport(view){
         snapshot = review_page.build_snapshot(self.root)
         with patch.object(the_list, 'load', side_effect=AssertionError('A Review body read a List item.')):
             body = snapshot.body(key).decode()
-        href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(keeper, target.number)
-        anchor = (f'<a class="list-number-reference" href="{href}"'
+        place = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(keeper, target.number)
+        href = html.escape('/console/?' + urlencode({'page': 'studio', 'at.studio': place}))
+        anchor = (f'<a class="list-number-reference" target="_top" href="{href}"'
                   ' title="Compare &lt;the&gt; results">2262</a>')
         self.assertIn(f'check item {anchor}?', body)
         self.assertIn(f'Use List {anchor} after 3 runs.', body)

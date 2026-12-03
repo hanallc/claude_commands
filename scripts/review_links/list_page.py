@@ -1355,6 +1355,26 @@ class AnswerLinks:
         return item_link_target(self.keeper, item) if item is not None else None
 
 
+def prose_link_targets(entry: ListRecord, links: ListLinks) -> tuple[item_links.ItemLinkTarget, ...]:
+    """Give the targets that can change the links in a card's prose."""
+    item = entry.item
+    texts = [(the_list.item_description(item), True)]
+    for question in item.questions:
+        texts.append((question.words, False))
+        if question.answer is not None:
+            texts.append((question.answer.text, False))
+    for exchange in item.filed_exchanges:
+        if exchange.source is list_exchange.Source.LIST:
+            continue
+        texts.extend(((exchange.question, False), (exchange.question, True)))
+        if isinstance(exchange.answer, list_exchange.ExchangeAnswer):
+            texts.extend(((exchange.answer.text, False), (exchange.answer.text, True)))
+    numbers = {number for words, paragraphs in texts if words
+               for number in item_links.reference_numbers(item_text_html(words, paragraphs=paragraphs))}
+    targets = AnswerLinks(entry.keeper, links)
+    return tuple(target for number in sorted(numbers) if (target := targets.target(number)) is not None)
+
+
 def question_text_html(text: str, links: AnswerLinks | None, *, paragraphs: bool = False) -> str:
     markup = item_text_html(text, paragraphs=paragraphs)
     return (item_links.link_html(markup, links.target, item_links.ItemLinkLocation.STUDIO_DIALOG)
@@ -2905,11 +2925,14 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     linked_review_versions = (() if reviews is LinkedReviewRead.AFTER_RENDER
                               else tuple(reviews[key] for key in keys if key in reviews))
     sequence = ItemSequence.of(item, links)
+    prose_targets = prose_link_targets(entry, links)
+    prose_version = hashlib.sha256(repr(prose_targets).encode()).hexdigest()[:24] if prose_targets else ''
     version_data = (item, mark, visibility, parked, related_card_version(entry, linked_records, links, sequence),
-                    linked_review_versions, change_read, change_versions)
+                    linked_review_versions, change_read, change_versions, prose_version)
     # A new signing key needs fresh forms even when the item stays the same.
     card_version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
     return (f'<tbody data-list-item{attrs} data-list-card-version="{card_version}" data-detail-revision="{card_version}"'
+            + f' data-list-prose-version="{prose_version}"'
             + f'{hidden_attr}><tr class="list-row">' + row
             + f'</tr><tr data-detail id="{panel}" hidden><td colspan="{len(HEADERS)}"></td></tr></tbody>')
 
@@ -6085,6 +6108,7 @@ let pendingInlineRepairDeliveries=0;
 const actionPath=content.dataset.listPath || location.pathname;
 const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
 const closedFilterRows=list=>JSON.parse(list.dataset.closedRows || '[]');
+const hasClosedRow=(list,key)=>closedFilterRows(list).some(row=>row.key===key);
 // Item 1009: the Settings switch; when it is off, a closed item shows only while a link or the reader opens it.
 const closedShown=()=>content.dataset.showClosed!=='false';
 const closedHidden=data=>!closedShown() && chipFor(data)==='closed' &&
@@ -6753,7 +6777,8 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
   const answersChanged=form?.elements.change_read?.value!==nextForm?.elements.change_read?.value;
   const changesChanged=previous?.dataset.changesRevision!==next?.dataset.changesRevision;
   const itemChanged=inlineHost && snapshot.dataset.listCardVersion!==item.dataset.listCardVersion;
-  const replaceDetails=answersChanged || itemChanged;
+  const proseChanged=snapshot.dataset.listProseVersion!==item.dataset.listProseVersion;
+  const replaceDetails=answersChanged || itemChanged || proseChanged;
   if(!replaceDetails && !changesChanged) return;
   const deferForPark=()=>{
    if(!dateTimePickerOpen(shown)) return false;
@@ -6782,6 +6807,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
     keepOpenLogs(detail);
     row.dataset.detailRevision=revision;
     row.dataset.listCardVersion=snapshot.dataset.listCardVersion;
+    row.dataset.listProseVersion=snapshot.dataset.listProseVersion;
     for(const name of ['unreadChange','changeAnswerTime','unreadAnswer','unreadDelivery','openQuestion',
         'waitingForAnswer','openAsk','openFollowup','questionUpdate']){
      if(name in snapshot.dataset) row.dataset[name]=snapshot.dataset[name];
@@ -8930,7 +8956,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   const overlayCurrent=()=>current() && !saving && view.openItem===item &&
    item.dataset.detailRevision===revision && !listEditorOpen(item);
   let snapshot=fresh && rowIn(fresh,item.dataset.key);
-  if(!snapshot && inlineHost){
+  if(!snapshot && (inlineHost || fresh && hasClosedRow(fresh,item.dataset.key))){
    try{snapshot=await readListRow(item.dataset.key,signal);}catch(_){return;}
   }
   if(!snapshot || !overlayCurrent()) return;
@@ -8957,6 +8983,14 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  }
  if(!fresh) throw new Error('The page has no list.');
  const open=tableView.openItem;
+ if(open && !rowIn(fresh,open.dataset.key) && hasClosedRow(fresh,open.dataset.key)){
+  const closed=await readListRow(open.dataset.key,signal).catch(()=>null);
+  if(!current() || held() || open!==tableView.openItem) return newer;
+  if(closed){
+   closed.dataset.closedRow='';
+   fresh.querySelector('.list-table table').append(closed);
+  }
+ }
  const overlay=activeListCard?.item;
  const pending=[open,overlay].map(item=>{
   const next=item && rowIn(fresh,item.dataset.key);
@@ -9353,7 +9387,7 @@ async function showListCard(link,key){
  reviewClose.disabled=false;
  if(!reviewDialog.open) showListReviewDialog();
  reviewClose.focus({preventScroll:true});
- if(!source && inlineHost){
+ if(!source && (inlineHost || closedKeys.has(resolveListKey(content,key)))){
   const status=document.createElement('p');
   status.role='status';
   status.textContent='Loading the item…';

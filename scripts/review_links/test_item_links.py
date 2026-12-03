@@ -27,7 +27,15 @@ class ItemLinkTests(unittest.TestCase):
             ("<code>L2262</code> and `List 2262`", "<code>L2262</code> and `List 2262`"),
             ('<span title="item 2262 > #2262">Plain text</span>', '<span title="item 2262 > #2262">Plain text</span>'),
         )
-        for markup, expected in cases:
-            with self.subTest(markup=markup):
-                self.assertEqual(item_links.link_html(markup, lookup, item_links.ItemLinkLocation.STUDIO_DIALOG),
-                                 expected)
+        dialog = item_links.ItemLinkLocation.STUDIO_DIALOG
+        studio = item_links.ItemLinkLocation.STUDIO_PAGE
+        studio_anchor = ('<a class="list-number-reference" target="_top"'
+                         ' href="/console/?page=studio&amp;at.studio=%2Fconsole%2Fstudio.html'
+                         '%23item%3Dkeeper%252FL2262%26reveal%3D1"'
+                         ' title="Read &lt;the&gt; &quot;target&quot; &amp; result">')
+        for markup, expected, location in (
+            *((markup, expected, dialog) for markup, expected in cases),
+            ("List 2262", f"List {studio_anchor}2262</a>", studio),
+        ):
+            with self.subTest(markup=markup, location=location):
+                self.assertEqual(item_links.link_html(markup, lookup, location), expected)
