@@ -44,6 +44,7 @@ class PromotionCase:
     autolib: bool = True
     approval: Approval = Approval.NO_ASK
     ask_words: str = ""
+    stop_text: str = ""
 
 
 class PublicItemsTests(ScriptRepositoryTestCase):
@@ -112,6 +113,9 @@ class PublicItemsTests(ScriptRepositoryTestCase):
             PromotionCase("Nate approved the name", "pub fn approved() {}\n", approval=Approval.STUDIO,
                           ask_words="Approve `sample fn approved`."),
             PromotionCase("no Approval ask", "pub fn missing() {}\n", ("sample fn missing",)),
+            PromotionCase("stop message tells the caller how to request approval", "pub fn request() {}\n",
+                          ("sample fn request",),
+                          stop_text="Ask the producer of the item to open an Approval ask that names each item."),
             PromotionCase("open Approval ask", "pub fn pending() {}\n", ("sample fn pending",),
                           approval=Approval.OPEN, ask_words="Approve `sample fn pending`."),
             PromotionCase("withdrawn Approval ask", "pub fn withdrawn() {}\n", ("sample fn withdrawn",),
@@ -136,6 +140,24 @@ class PublicItemsTests(ScriptRepositoryTestCase):
             PromotionCase("module and grouped re-export", "pub mod visible {}\nmod hidden { pub struct T; }\n" +
                           "pub use hidden::{\n    T as Alias,\n};\n",
                           ("sample mod visible", "sample struct T", "sample use Alias")),
+            PromotionCase("Studio approval covers a same-name re-export",
+                          "mod hidden { pub struct Exported; }\npub use hidden::Exported;\n",
+                          approval=Approval.STUDIO, ask_words="Approve `sample struct Exported`."),
+            PromotionCase("a re-export with no declaration approval still waits",
+                          "mod hidden { pub struct Allowed; pub struct Unapproved; }\n" +
+                          "pub use hidden::{Allowed, Unapproved};\n",
+                          ("sample use Unapproved",),
+                          before={_LIB: "mod hidden { pub struct Allowed; pub struct Unapproved; }\n"},
+                          approval=Approval.STUDIO, ask_words="Approve `sample struct Allowed`."),
+            PromotionCase("a declaration approval in another crate does not cover the re-export",
+                          "pub use other::Remote;\nmod hidden { pub struct Local; }\npub use hidden::Local;\n",
+                          ("sample use Remote",),
+                          before={f"{_CRATE}/Cargo.toml": '[package]\nname = "sample"\n[dependencies]\n' +
+                                  'other = { path = "../other" }\n',
+                                  "crates/other/Cargo.toml": '[package]\nname = "other"\n',
+                                  "crates/other/src/lib.rs": "pub struct Remote;\n"},
+                          approval=Approval.STUDIO,
+                          ask_words="Approve `other struct Remote` and `sample struct Local`."),
             PromotionCase("test builds", '#[cfg(test)]\npub fn test_only() {}\n' +
                           '#[cfg(any(test, feature = "test"))]\nmod test_code { pub type TestType = i32; }\n',
                           ("sample fn test_only", "sample type TestType")),
@@ -152,7 +174,8 @@ class PublicItemsTests(ScriptRepositoryTestCase):
                           "pub enum ExistingError { Invalid, Missing }\n" +
                           "macro_rules! make { () => { pub struct Generated; } }\n",
                           before={_LIB: "pub enum ExistingError { Invalid }\n"}),
-            PromotionCase("start approval", "pub struct FineAdjustmentChanged;\n", package="hana-diegetic"),
+            PromotionCase("start approval", "mod hidden { pub struct FineAdjustmentChanged; }\n" +
+                          "pub use hidden::FineAdjustmentChanged;\n", package="hana-diegetic"),
             PromotionCase("parents distinguish public fields and methods",
                           "pub struct First { pub size: i32 }\npub struct Second { pub size: i32 }\n" +
                           "impl First { pub fn resize(&self) {} }\n" +
@@ -185,6 +208,8 @@ class PublicItemsTests(ScriptRepositoryTestCase):
                     assert isinstance(result, public_items.WaitingPromotion)
                     self.assertEqual(tuple(item.name.text() for item in result.items), case.waiting)
                     self.assertIn(case.source_file, result.message())
+                    if case.stop_text:
+                        self.assertIn(case.stop_text, result.message())
                 else:
                     self.assertIsInstance(result, public_items.ApprovedPromotion)
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
 from hashlib import sha256
@@ -79,7 +79,8 @@ class WaitingPromotion:
 
     def message(self) -> str:
         details = ", ".join(f"{item.name.crate} {item.file} {item.name.declaration.text()}" for item in self.items)
-        return "Nate's approval is required for these public items. " + details
+        return (f"Nate's approval is required for these public items. {details}\n"
+                "Ask the producer of the item to open an Approval ask that names each item.")
 
 
 class PublicCheckError(ValueError):
@@ -444,11 +445,19 @@ def _start_approvals() -> frozenset[PublicName]:
                      for row in rows)
 
 
-def _studio_approvals(wanted: set[str]) -> set[str]:
+def _approval_names(name: PublicName) -> set[str]:
+    names = {name.text()}
+    if name.declaration.kind == "use":
+        names.update(PublicName(name.crate, Declaration(kind, name.declaration.name)).text() for kind in _DECLARATIONS)
+    return names
+
+
+def _studio_approvals(accepted_names: Collection[set[str]]) -> set[str]:
     from scripts.production import change_routing, the_list
     from scripts.review_links import go_ledger
 
     root = change_routing.review_root()
+    wanted = {name for names in accepted_names for name in names}
     approved: set[str] = set()
     for path in (root / go_ledger.LEDGER_FOLDER).glob("*.json"):
         try:
@@ -466,7 +475,7 @@ def _studio_approvals(wanted: set[str]) -> set[str]:
                 and any(isinstance(change.what, the_list.GoGiven) and change.what.ask == ask and change.source == "nate"
                         for change in item.log)):
             approved.update(matches)
-            if approved == wanted:
+            if all(not approved.isdisjoint(names) for names in accepted_names):
                 break
     return approved
 
@@ -482,8 +491,12 @@ def check(git: Callable[..., str], blobs: Callable[[set[str]], dict[str, bytes]]
         return OutsideHanaMain()
     if len(hana) != len(urls):
         raise PublicCheckError("Origin also pushes outside Hana. Use a Hana origin for this promotion.")
-    start = _start_approvals()
-    additions = [item for item in _new_items(git, blobs, base, tip) if item.name not in start]
-    approved: set[str] = _studio_approvals({item.name.text() for item in additions}) if additions else set()
-    waiting = tuple(item for item in additions if item.name.text() not in approved)
+    start = {name.text() for name in _start_approvals()}
+    pending: dict[PublicItem, set[str]] = {}
+    for item in _new_items(git, blobs, base, tip):
+        names = _approval_names(item.name)
+        if names.isdisjoint(start):
+            pending[item] = names
+    approved: set[str] = _studio_approvals(pending.values()) if pending else set()
+    waiting = tuple(item for item, names in pending.items() if names.isdisjoint(approved))
     return WaitingPromotion(waiting) if waiting else ApprovedPromotion()

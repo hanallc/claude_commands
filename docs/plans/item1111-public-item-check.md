@@ -21,6 +21,7 @@ Use `crate kind Parent::name` for a field or method.
 Nate's Studio Go saves a `GoGiven` on that List item.
 Known limit: a session that holds the Studio page token can submit a Go as Nate.
 A rebase or signature change keeps approval for the same key.
+A `pub use` can use an approval for a declaration of the same name and a different kind in the same crate.
 The check reads the List only for new names that still need approval.
 
 The start file holds the five prior approvals.
@@ -28,5 +29,6 @@ The check pins the file's SHA-256 hash.
 Remove the file and its code path after the approved names reach main.
 
 The gate lists the crate, file, and declaration for each name that still needs approval.
+The stop message directs the caller to ask the item's producer to open an Approval ask that names each item.
 Measure a typical 50-commit check on a numbered Hana copy and a List read with an approved ask.
 The target for a typical check is under 0.1 seconds.

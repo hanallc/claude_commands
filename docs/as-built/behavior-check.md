@@ -30,8 +30,11 @@ It accepts moves within a crate and renames to a type name ending in `Error` wit
 Name each declaration in a Studio Approval ask's What.
 Use backticks around `crate kind name` or `crate kind Parent::name`.
 The check requires Nate's saved Studio Go or an entry in `scripts/lib/public_items_start.toml`.
+A `pub use` can use an approval for a declaration of the same name and a different kind in the same crate.
 Known limit: a session that holds the Studio page token can submit a Go as Nate.
-The start file has a pinned SHA-256 hash. The check lists the crate, file, and declaration for each missing approval.
+The start file has a pinned SHA-256 hash.
+The check lists the crate, file, and declaration for each missing approval.
+The stop message directs the caller to ask the item's producer to open an Approval ask that names each item.
 
 The check reads added public names. Dwight's review covers changed signatures, new trait impls, enum variants, and trait methods.
 The check skips macro output.
