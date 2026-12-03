@@ -5435,9 +5435,15 @@ window.fetch=()=>new Promise(resolve=>{
             self.assertEqual(list_page.saved_action_state(MORTY.id, item.id)["parked_until"], "Nov 17 21:00 EST")
 
     def test_old_closed_log_uses_the_closing_words_renderer(self) -> None:
-        log = self.legacy_log("- 2026-11-16 18:10:00+00:00 Closed: The **check** passed. — nate")
-        self.assertIn("Closing words</dt><dd>", log)
-        self.assertIn("The <strong>check</strong> passed.", log)
+        asker_close = {"time": NOW.isoformat(), "source": "nate", "action": "Closed",
+                       "fields": {"closing_words": "The **check** passed.", "closer_name": OWNER.name}}
+        for line in ("- 2026-11-16 18:10:00+00:00 Closed: The **check** passed. — nate",
+                     "- " + json.dumps(asker_close)):
+            with self.subTest(line=line):
+                log = self.legacy_log(line)
+                self.assertIn("Closing words</dt><dd>", log)
+                self.assertIn("The <strong>check</strong> passed.", log)
+                self.assertNotIn(OWNER.name, log)
 
     def test_old_log_keeps_unparseable_notes_as_text(self) -> None:
         log = self.legacy_log(

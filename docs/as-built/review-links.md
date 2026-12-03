@@ -3318,13 +3318,15 @@ If that write fails, the List row stays open and Nate can still answer.
 If the source is already closed, the command saves the same details before filing.
 After the source write, ordinary filing or a retry saves the closed exchange and the closing words together.
 The **Closed** log entry credits `--source` for the closing words.
-For a non-producer, the **Closed** log entry also records the closer's name.
+For a non-producer, the saved **Closed** log entry also records the closer's name. Studio omits this field.
 If filing failed after a withdrawal, the asker or the item's producer can close the question.
-If the source saved closing words before filing failed, a retry uses those words and shows them if you supplied different words.
-The command returns success after it verifies the saved words and the receipt for the closed exchange.
+If ordinary filing saved the closed row before the receipt failed, the retry keeps the row's closing words.
+A retry keeps the saved words while the close needs a List write, receipt sync, or notice receipt.
+If you supply different words during recovery, the command shows the saved words when recovery completes.
+After the close completes, the command refuses different words.
 After a producer close saves, an asker with a staff row receives one notice with the item, closer, and saved words.
 The notice uses the source saved with the close to name whose words they are.
-A notice failure leaves the close saved. Repeat the close with the same words to send the notice again.
+A notice failure leaves the close saved. Repeat the close to send the notice again.
 The type edit requires a receipt for a due notice.
 If the source question is missing or the exchange ID or asker differs, ask the List keeper to check the linked records.
 If two questions claim the same initial answer, ask the List keeper to resolve which question the reply answers.
