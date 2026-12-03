@@ -180,7 +180,6 @@ class Run:
     unit: str | None
     zone: str | None
     box: run_cost.FinishedGateRun
-    transfer_usd: Decimal
 
     @property
     def bill_key(self) -> run_cost.BilledKey:
@@ -239,14 +238,12 @@ def runs_by_day(state: ledger.LedgerEvidence, rows: Sequence[dict[str, object]],
         unit = recorded_unit(launch.get("unit")) or recorded_unit(identity.unit if identity else None) or None
         first = date.fromisoformat(bill_day(start))
         last = date.fromisoformat(bill_day(max(start, end - 1)))
-        transfer = reservation.gpu_bundle_transfer if reservation is not None else ledger.NoGpuBundleTransfer()
         for offset in range((last - first).days + 1):
             day = first + timedelta(days=offset)
             left, right = ledger.period_bounds(day, BILL_ZONE)
             seconds = max(0, min(end, right) - max(start, left))
-            transfer_usd = transfer.usd if offset == 0 and isinstance(transfer, ledger.GpuBundleTransfer) else Decimal(0)
             days[day.isoformat()].append(Run(attempt, start, job, unit, zone, run_cost.FinishedGateRun(
-                size, region, mode, day.isoformat(), Decimal(0), Decimal(seconds)), transfer_usd))
+                size, region, mode, day.isoformat(), Decimal(0), Decimal(seconds))))
     return days
 
 
@@ -406,7 +403,7 @@ def per_run(cost: Decimal, count: int) -> AmountPerRun:
     return {"runs": count, "cost_usd": usd(cost), "per_run_usd": usd(cost / count if count else Decimal(0))}
 
 
-def day_row(day: str, amount: Decimal | None, compute: Decimal, bill: ledger.ChargeRead | None, runs: list[Run],
+def day_row(day: str, amount: Decimal | None, compute_and_transfer: Decimal, bill: ledger.ChargeRead | None, runs: list[Run],
             costs: dict[str, Decimal], names: dict[str, str], hana_cost: Decimal,
             hana_runs: Sequence[HanaRun], hana_costs: dict[str, Decimal], hana_idle: int | None) -> Day:
     by_job: dict[str | None, list[Decimal]] = defaultdict(list)
@@ -414,7 +411,7 @@ def day_row(day: str, amount: Decimal | None, compute: Decimal, bill: ledger.Cha
     details: list[RunCost] = []
     total = previous = Decimal(0)
     for run in sorted(runs, key=lambda row: (row.start, row.attempt)):
-        total += costs.get(run.attempt, Decimal(0)) + run.transfer_usd
+        total += costs.get(run.attempt, Decimal(0))
         rounded = total.quantize(CENT)
         cost = rounded - previous
         previous = rounded
@@ -448,7 +445,7 @@ def day_row(day: str, amount: Decimal | None, compute: Decimal, bill: ledger.Cha
         {"unit": unit, "runs": len(by_unit[unit]),
          "cost_usd": usd(sum(by_unit[unit], Decimal(0)) + (idle if unit is None else 0))}
         for unit in sorted(by_unit, key=lambda name: (name is None, name or ""))]
-    attributed = (compute + sum((run.transfer_usd for run in runs), Decimal(0))).quantize(CENT)
+    attributed = compute_and_transfer.quantize(CENT)
     unrecorded_compute = attributed - rounded_total
     no_run = (amount.quantize(CENT) if amount is not None else Decimal(0)) - attributed
     state: Literal["estimate", "billed", "final", "none"]
@@ -471,6 +468,7 @@ def day_rows(state: ledger.LedgerEvidence, days: Sequence[ledger.DailySpend], re
     amounts = daily_charge_totals(days, zone)
     spends = {row.day: row for row in days}
     runs = runs_by_day(state, launches, instant, names, home)
+    transfer_estimates = ledger.gpu_bundle_estimates_by_day(state.gate_reservations, instant)
     hana_compute = hana_compute_by_day(state, settings, readings, instant) if settings is not None else {}
     hana_runs = hana_runs_by_day(state, instant)
     first_bill = min(bills, default=bill_day(instant))
@@ -499,12 +497,15 @@ def day_rows(state: ledger.LedgerEvidence, days: Sequence[ledger.DailySpend], re
         hana_paid = hana_spot if spend is not None else {}
         costs: dict[str, Decimal] = defaultdict(Decimal)
         compute_total = Decimal(0)
+        transfers: tuple[ledger.ChargedInterval, ...] = ()
         if bill is not None:
             amount = bill.actual_usd
             costs, hana_paid = billed_run_costs(bill, active, hana_spot)
             compute_total = sum((row.usd for row in bill.usage_types
                                  if "SpotUsage:" in row.usage_type or "BoxUsage:" in row.usage_type), Decimal(0))
+            transfers = ledger.billed_gpu_bundle_charges(bill, transfer_estimates.get(bill.period_start // 86400, ()))
         elif spend is not None:
+            transfers = tuple(row for row in spend.intervals if row.kind == "transfer")
             for charge in spend.intervals:
                 if charge.kind == "instance":
                     compute_total += charge.usd
@@ -512,10 +513,17 @@ def day_rows(state: ledger.LedgerEvidence, days: Sequence[ledger.DailySpend], re
                     compute_total += carried_compute
                 if charge.source.startswith("gate:"):
                     costs[charge.source.removeprefix("gate:")] += charge.usd
+        transfer_costs = {row.source: row.usd for row in transfers}
+        transfer_total = Decimal(0)
+        for run in active:
+            transfer = transfer_costs.get(ledger.gpu_bundle_charge_source(run.attempt), Decimal(0))
+            costs[run.attempt] = costs.get(run.attempt, Decimal(0)) + transfer
+            transfer_total += transfer
         attempts = hana_runs.get(day, [])
         hana_costs = hana_attempt_costs(attempts, compute, hana_spot, hana_paid)
-        result.append(day_row(day, amount, compute_total, bill, active, costs, names, sum(hana_paid.values(), Decimal(0)),
-                              attempts, hana_costs, hana_idle_seconds(compute, attempts)))
+        result.append(day_row(day, amount, compute_total + transfer_total, bill, active, costs, names,
+                              sum(hana_paid.values(), Decimal(0)), attempts, hana_costs,
+                              hana_idle_seconds(compute, attempts)))
     return result
 
 

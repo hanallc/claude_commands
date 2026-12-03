@@ -829,13 +829,13 @@ class LedgerTests(CostFixture):
         evidence = self.book.read_snapshot()
         evidence.gate_reservations.extend((first, replace(first, attempt='gpu-second'),
             replace(first, attempt='gpu-today', at=midnight, expires=midnight + 600, state=ledger.GateRunning('i-today'))))
-        bill = ledger.ChargeRead('2026-01-15', midnight, self.start, midnight, Decimal('.43'), Decimal(0), Decimal(0), (
-            ledger.UsageTypeCost('USE2-EUS2-AWS-Out-Bytes', Decimal('.40'), Decimal(20), 'GB'),
+        bill = ledger.ChargeRead('2026-01-15', midnight, self.start, midnight, Decimal('.48'), Decimal(0), Decimal(0), (
+            ledger.UsageTypeCost('USE2-EUS2-AWS-Out-Bytes', Decimal('.45'), Decimal(20), 'GB'),
             ledger.UsageTypeCost('DataTransfer-Out-Bytes', Decimal('.03'), Decimal(1), 'GB')))
         settings = config.read_settings(self.settings)
         today = ledger.gate_spend_days(evidence, settings, (bill,), midnight + 300)[-1]
         self.assertEqual(today.day, '2026-01-16')
-        self.assertEqual(next(group.usd for group in today.groups if group.group == 'data transfer'), Decimal('.23'))
+        self.assertEqual(next(group.usd for group in today.groups if group.group == 'data transfer'), Decimal('.20'))
 
     def test_gpu_transfer_leaves_the_retained_resource_reserve_intact(self) -> None:
         self.inventory(self.start, '31')
@@ -877,6 +877,38 @@ class LedgerTests(CostFixture):
         next_box = ledger.GateReservation('next', now, now + 1200, Decimal('.6'), Decimal(0),
                                          instance_type='g6.2xlarge', region='eu-south-2')
         self.assertIsInstance(self.book.reserve_gate(self.settings, next_box), ledger.GateReserved)
+
+    def test_billed_gpu_transfer_outside_the_daily_limit_still_counts_for_the_month(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        self.text_setting('accounting_zone', 'America/New_York')
+        self.costs({'daily_limit_usd': '.26', 'monthly_limit_usd': '400'})
+        midnight = self.start + 86400
+        booking = ledger.GateReservation('outside', midnight - 600, midnight, Decimal(0), Decimal(0),
+            state=ledger.GateTerminated(midnight, 'i-gpu'), instance_type='g6.2xlarge', region='eu-south-2',
+            daily_limit=OutsideDailyLimit('run the GPU trials'),
+            gpu_bundle_transfer=ledger.GpuBundleTransfer(30_000_000_000, Decimal('.60')))
+        counted = replace(booking, attempt='counted', daily_limit=COUNTED_IN_DAILY_LIMIT,
+                          gpu_bundle_transfer=ledger.GpuBundleTransfer(15_000_000_000, Decimal('.30')))
+        with self.book.transaction() as state:
+            state.gate_reservations = [booking, counted]
+        bill = ledger.ChargeRead('2026-01-15', midnight, self.start, midnight, Decimal('.72'), Decimal(0), Decimal(0), (
+            ledger.UsageTypeCost('USE2-EUS2-AWS-Out-Bytes', Decimal('.72'), Decimal(45), 'GB'),))
+        self.write_complete_bill_fixture(bill)
+        request = ledger.GateReservation('next', midnight, midnight + 1200, Decimal('.18'), Decimal(0),
+                                        instance_type='g6.2xlarge', region='eu-south-2')
+        self.assertEqual(self.book.gate_booking_refusal(self.book.read_snapshot(), self.settings, request), '')
+        settings = config.read_settings(self.settings)
+        settled = replace(settings, cost_explorer_unchanged_reads=1)
+        day = next(row for row in self.book.spend_days(settled, midnight) if row.day == bill.day)
+        self.assertEqual(day.outside_daily_limit.transfer_usd, Decimal('.48'))
+        self.assertEqual(spend.day_card(day, bill_so_far=False).outside, Decimal('.48'))
+        days = self.book.spend_days(settings, midnight)
+        estimate = next(row for row in days if row.day == bill.day)
+        self.assertEqual(spend.day_card(estimate, bill_so_far=False).outside, Decimal('.60'))
+        self.assertEqual(spend.day_card(estimate, bill_so_far=True).outside, Decimal('.48'))
+        self.costs({'daily_limit_usd': '.26', 'monthly_limit_usd': '.77'})
+        self.assertEqual(self.book.gate_booking_refusal(self.book.read_snapshot(), self.settings, request), 'monthly_limit')
 
     def test_gpu_trial_still_obeys_the_daily_limit(self) -> None:
         self.inventory(self.start)

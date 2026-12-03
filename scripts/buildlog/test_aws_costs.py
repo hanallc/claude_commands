@@ -1,5 +1,6 @@
 """Check the costs shown for AWS runs."""
 
+from dataclasses import replace
 from decimal import Decimal
 
 from scripts.aws_target import config, ledger
@@ -36,3 +37,21 @@ class AwsCostsTests(CostFixture):
                 self.assertEqual(yesterday['no_run_usd'], '0.03' if bills else '0.00')
                 self.assertEqual(yesterday['unrecorded_compute_usd'], '0.00')
                 self.assertEqual(today['runs_list'][0]['cost_usd'], '0.12')
+
+    def test_billed_gpu_runs_split_the_billed_transfer(self) -> None:
+        start = instant('2026-01-15T00:00:00+00:00')
+        midnight = start + 86400
+        box = ledger.GateReservation('first', start, start + 900, Decimal('.48'), Decimal(0),
+            state=ledger.GateTerminated(start + 900, 'i-first'), instance_type='g6.2xlarge', region='eu-south-2',
+            gpu_bundle_transfer=ledger.GpuBundleTransfer(10_000_000_000, Decimal('.20')))
+        second = replace(box, attempt='second', gpu_bundle_transfer=ledger.GpuBundleTransfer(
+            20_000_000_000, Decimal('.40')))
+        state = ledger.LedgerEvidence(gate_reservations=[box, second])
+        bill = ledger.ChargeRead('2026-01-15', midnight, start, midnight, Decimal('.34'), Decimal(0), Decimal(0), (
+            ledger.UsageTypeCost('EUS2-SpotUsage:g6.2xlarge', Decimal('.24'), Decimal('.50'), 'Hrs'),
+            ledger.UsageTypeCost('USE2-EUS2-AWS-Out-Bytes', Decimal('.10'), Decimal(30), 'GB')))
+        _today, billed = aws_costs.day_rows(state, (), (bill,), (), None, {}, 'us-east-2', midnight)
+        self.assertEqual([row['cost_usd'] for row in billed['runs_list']], ['0.15', '0.19'])
+        self.assertEqual(billed['unrecorded_compute_usd'], '0.00')
+        self.assertEqual(billed['no_run_usd'], '0.00')
+        self.assertEqual(billed['amount_usd'], '0.34')
