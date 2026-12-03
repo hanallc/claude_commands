@@ -3247,14 +3247,7 @@ class AdmissionServer:
             self.assignments = state.assignments
             self.current_assignments = state.current_assignments
             self.remote_verify_slots = state.remote_verify_slots
-            for episode, key in self.current_assignments.items():
-                saved = self.assignments[key]
-                if (key not in self.remote_verify_slots and self._remote_verify_step_active(key)
-                        and saved.assignment.destination.provider != "local"
-                        and isinstance(saved.permission, placement.PermissionConsumed)
-                        and (request := self.placement_requests.get(episode)) is not None
-                        and not isinstance(request.purpose, placement.SpeculativeCopy)):
-                    self._release_remote_verify_slot(request, key)
+            self._bind_remote_verify_slots()
             for slot in tuple(self.verify_run_slots.values()):
                 self._release_unused_verify_slot(slot)
             self.mac_outages = state.mac_outages
@@ -3865,15 +3858,27 @@ class AdmissionServer:
             child = parent
         return owner
 
-    def _release_remote_verify_slot(self, request: wire.PlacementRequest, attempt: str) -> None:
+    def _bind_remote_verify_slot(self, request: wire.PlacementRequest, attempt: str) -> VerifyRunSlot | None:
         if request.owner.host != self.host or not isinstance(request.identity.verify, records.VerifyCall):
-            return
+            return None
         repository = profile_repository_name(request.profile)
         owner = self._verify_slot_owner(wire.Owner(request.owner.pid, request.owner.start_time), request.run, repository)
         key = VerifyRunSlot(repository, owner).key
         self.remote_verify_slots[attempt] = key
-        if (slot := self.verify_run_slots.get(key)) is not None:
-            self._release_unused_verify_slot(slot)
+        return self.verify_run_slots.get(key)
+
+    def _bind_remote_verify_slots(self) -> None:
+        # The ancestor's slot can first appear after the child starts remotely.
+        for episode, attempt in self.current_assignments.items():
+            bound = self.remote_verify_slots.get(attempt)
+            if bound is not None and bound in self.verify_run_slots:
+                continue
+            saved = self.assignments[attempt]
+            if (self._remote_verify_step_active(attempt) and saved.assignment.destination.provider != "local"
+                    and isinstance(saved.permission, placement.PermissionConsumed)
+                    and (request := self.placement_requests.get(episode)) is not None
+                    and not isinstance(request.purpose, placement.SpeculativeCopy)):
+                _ = self._bind_remote_verify_slot(request, attempt)
 
     def _remote_verify_step_active(self, attempt: str) -> bool:
         saved = self.assignments.get(attempt)
@@ -5786,6 +5791,7 @@ class AdmissionServer:
                         self.verify_run_slots[slot.key] = replace(slot,
                             use=PendingVerifyGrants(frozenset({admission.reservation_id})))
                         self._watch_owner(slot.owner)
+                        self._bind_remote_verify_slots()
                     elif isinstance(current.use, PendingVerifyGrants):
                         self.verify_run_slots[slot.key] = replace(current,
                             use=PendingVerifyGrants(current.use.reservations | {admission.reservation_id}))
@@ -8278,7 +8284,8 @@ done
         # A speculative copy repeats a step of the run, so it is not a step of its own.
         if destination.provider != "local" and not isinstance(submitted.purpose, placement.SpeculativeCopy):
             self._granted(submitted.run, _placed_step(submitted))
-            self._release_remote_verify_slot(submitted, key)
+            if (slot := self._bind_remote_verify_slot(submitted, key)) is not None:
+                self._release_unused_verify_slot(slot)
         self._watch_owner(wire.Owner(request.holder.pid, request.holder.start_time))
         status = wire.DispatchStatus(assignment, saved.state, saved.permission)
         self.ledger["dispatch:" + key] = ReplayEntry(status, LiveGrant())

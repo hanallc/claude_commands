@@ -1931,6 +1931,8 @@ When the queue authorizes a remote step, it releases the run's natedev slot if n
 If a local grant still uses the slot, the queue checks again when that grant ends.
 The slot becomes free when the last local grant ends during the remote step.
 This also applies when the remote step starts before the local grant.
+When the parent takes its slot, the service checks the process chain of each active remote Verify step without a slot.
+It saves the link to the parent's slot even when the child's request gave no run identity.
 A speculative copy keeps the slot with its local step.
 A later local step takes a slot through the queue with its memory grant.
 After the outer Verify process exits, the service keeps the slot until all local grants that use it end.
