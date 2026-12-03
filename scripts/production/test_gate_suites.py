@@ -14,6 +14,7 @@ import time
 import subprocess
 import select
 import shutil
+import sqlite3
 from types import SimpleNamespace
 from dataclasses import replace
 from pathlib import Path
@@ -22,6 +23,7 @@ from collections.abc import Generator, Sequence
 from unittest import mock
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope
 from scripts.aws_target.gate_pin import NO_PIN, GatePin
+from scripts.buildlog import index
 from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_records, placement
 from scripts.build_queue.admission_test_support import only_admitted
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
@@ -31,7 +33,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import affected_modules, checkpoint_gate, gate
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.copies import copies
-from scripts.lib import git_index, process_group, scratch
+from scripts.lib import git_index, limit_stops, process_group, scratch
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.test_times import gate_record
 from scripts.production.gate_modules import GateRefused, discover_test_modules, test_module_name
@@ -104,9 +106,11 @@ class MergeGateSuitesTests(GateSuitesFixture):
                       mock.patch.object(gate, "start_gate_job", side_effect=start),
                       mock.patch.object(os, "wait4", side_effect=reap),
                       mock.patch.object(process_group, "send_process_group"),
+                      mock.patch.object(limit_stops, "record") as stop,
                       contextlib.redirect_stdout(io.StringIO())):
                     run = gate.run_suites(self.checkout, machine=machine,
                                                time_limit=gate_record.GateTimeLimit(10))
+                stop.assert_not_called()
                 self.assertTrue(run.passed, run.time_limit_report)
                 self.assertEqual(run.jobs[0].returncode, 0)
                 self.assertEqual(run.jobs[0].killed_for, "")
@@ -117,6 +121,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
     def test_final_rerun_cannot_pass_after_the_gate_deadline(self) -> None:
         now = 0.0
         attempts = 0
+        commit = self.git(self.checkout, "rev-parse", "--short=12", "HEAD")
 
         def start(*arguments: object) -> gate.RunningGateJob:
             nonlocal now, attempts
@@ -137,26 +142,46 @@ class MergeGateSuitesTests(GateSuitesFixture):
             nonlocal now
             now += seconds
 
-        with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(time, "monotonic", side_effect=lambda: now),
-              mock.patch.object(time, "sleep", side_effect=advance),
-              mock.patch.object(gate, "start_gate_job", side_effect=start),
-              mock.patch.object(os, "wait4", side_effect=reap),
-              mock.patch.object(process_group, "send_process_group"),
-              contextlib.redirect_stdout(io.StringIO()) as output):
-            run = gate.run_suites(self.checkout, machine=gate.WholeMachine(rerun_failed_modules=True),
-                                  time_limit=gate_record.GateTimeLimit(10))
+        config = Path(self.environment["CONF_DIR"]) / "gate.conf"
+        for source in ("history", "guest"):
+            with self.subTest(source=source), mock.patch.dict(os.environ, self.environment):
+                now = 0.0
+                attempts = 0
+                time_limit = gate_record.GateTimeLimit(10)
+                if source == "history":
+                    _ = write_config_fixture(config, "gate_time_limit_factor=100")
+                    with contextlib.closing(sqlite3.connect(":memory:")) as connection:
+                        index.create_schema(connection)
+                        connection.execute("""INSERT INTO gate_runs
+                            (id, started_at, step, vcpus, max_jobs, status, aborted, selection, wall_s, modules_run)
+                            VALUES ('gate', '2026-01-01', 'gate', 8, 8, 0, 0, 'full', 0.1, 1)""").close()
+                        time_limit = gate_record.history_time_limit(connection, 8, (), 8, False)
+                    _ = write_config_fixture(config, "gate_time_limit_factor=200")
 
-        self.assertEqual(attempts, 2)
-        self.assertFalse(run.passed, output.getvalue())
-        self.assertIn("limit 10 s; elapsed 10.030 s; running modules: hooks/test_first.py", run.time_limit_report)
-        self.assertEqual(len(run.executions), 2)
-        first, rerun = run.executions
-        self.assertEqual(first.returncode, 1)
-        self.assertNotEqual(rerun.returncode, 0)
-        self.assertTrue(rerun.killed_for.startswith("time limit:"))
-        self.assertEqual(run.jobs, (rerun,))
-        self.assertNotIn("passed on rerun alone", output.getvalue())
+                with (mock.patch.object(time, "monotonic", side_effect=lambda: now),
+                      mock.patch.object(time, "sleep", side_effect=advance),
+                      mock.patch.object(gate, "start_gate_job", side_effect=start),
+                      mock.patch.object(os, "wait4", side_effect=reap),
+                      mock.patch.object(process_group, "send_process_group"),
+                      mock.patch.object(limit_stops, "record") as stop,
+                      contextlib.redirect_stdout(io.StringIO()) as output):
+                    run = gate.run_suites(self.checkout, machine=gate.WholeMachine(rerun_failed_modules=True),
+                                          time_limit=time_limit)
+
+                if source == "history":
+                    stop.assert_called_once_with(limit_stops.ConfigLimit("gate", "gate_time_limit_factor"), 100.0, f"gate {commit}")
+                else:
+                    stop.assert_not_called()
+                self.assertEqual(attempts, 2)
+                self.assertFalse(run.passed, output.getvalue())
+                self.assertIn("limit 10 s; elapsed 10.030 s; running modules: hooks/test_first.py", run.time_limit_report)
+                self.assertEqual(len(run.executions), 2)
+                first, rerun = run.executions
+                self.assertEqual(first.returncode, 1)
+                self.assertNotEqual(rerun.returncode, 0)
+                self.assertTrue(rerun.killed_for.startswith("time limit:"))
+                self.assertEqual(run.jobs, (rerun,))
+                self.assertNotIn("passed on rerun alone", output.getvalue())
 
     def test_time_limit_notice_resolves_staff_ids_and_unit_names(self) -> None:
         from scripts.message import roster, send
