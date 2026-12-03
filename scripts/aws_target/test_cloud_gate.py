@@ -2063,7 +2063,21 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(self.fake.launches[-1]['ClientToken'], 'attempt-1')
         self.assertEqual(self.fake.launches[-1]['NetworkInterfaces'], [{'DeviceIndex': 0, 'SubnetId': 'us-east-2b',
             'Groups': ['fixture-group'], 'AssociatePublicIpAddress': True}])
-        self.assertNotIn('variants', cloud_gate.read(self.folder / 'launch.json'))
+        self.assertEqual(cloud_gate.read(self.folder / 'launch.json')['variants'], [asdict(row) for row in variants])
+
+    def test_old_variant_offset_keeps_the_next_variant_after_a_region_leaves_config(self) -> None:
+        worker, _ = self.steering_fixture()
+        east, west = ledger.rows(self.deployment, 'regions')
+        retired = {**west, 'region': 'ap-south-1', 'subnets': [{'id': 'retired-a', 'zone': 'ap-south-1a'}]}
+        self.deployment['regions'] = [east, retired, west]
+        cloud_gate.save(self.folder / 'launch.json', {'variant': 9})
+
+        self.assertEqual(worker.launch(self.folder, self.request, self.deployment), 'i-fixture')
+
+        launch, = self.fake.launches
+        self.assertEqual(launch['ClientToken'], 'attempt-9')
+        self.assertEqual(launch['NetworkInterfaces'], [{'DeviceIndex': 0, 'SubnetId': 'us-west-2a',
+            'Groups': ['fixture-group'], 'AssociatePublicIpAddress': True}])
 
     def test_remote_transfer_does_not_change_the_per_hour_order(self) -> None:
         worker, variants = self.steering_fixture()
@@ -2391,6 +2405,29 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         calls = [command for command in self.fake.commands if 'describe-instances' in command]
         self.assertEqual([command[command.index('--region') + 1] for command in calls], ['us-east-2', 'us-west-2'])
         self.assertIsInstance(self.book.read_snapshot().gate_reservations[0].state, ledger.GateAbsent)
+
+    def test_expired_pending_sweep_finds_a_box_in_a_saved_stack_region(self) -> None:
+        text_setting(self.root / 'cloud_gate.conf', 'regions', 'us-east-2')
+        retired = 'ap-south-1'
+        cloud_gate.save(self.state / 'gate-deployment.json', self.deployment)
+        cloud_gate.save(self.state / 'regional-stacks.json', {retired: 'fixture-retired'})
+        _ = self.book.reserve_gate(self.settings, ledger.GateReservation(
+            'lost', int(self.now), int(self.now) + 1, Decimal('.8'), Decimal('.02')))
+        self.advance(2)
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            self.fake.has_instance = arguments[arguments.index('--region') + 1] == retired
+            return self.fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=transport), self.book,
+            self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+        worker.reconcile()
+
+        calls = [command for command in self.fake.commands if 'describe-instances' in command and '--filters' in command]
+        self.assertEqual([command[command.index('--region') + 1] for command in calls], ['us-east-2', retired])
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertIsInstance(booking.state, ledger.GateTerminated)
+        self.assertTrue(self.fake.terminated)
 
     def test_complete_result_keeps_log_and_confirms_termination(self) -> None:
         outcome = self.execute()

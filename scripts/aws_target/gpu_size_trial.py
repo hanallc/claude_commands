@@ -2848,25 +2848,11 @@ class GpuTrialWorker:
                   regional_claim: bool) -> None:
         path = folder / 'online.json'
         empty: dict[str, object] = {}
-        regional = next((row for row in ledger.rows(deployment, 'regions') if row['region'] == online['region']), empty)
-        if not regional:
-            raise ValueError('The saved GPU trial region has no gate deployment')
-        region = ledger.text(regional, 'region')
-        values = cloud_gate.settings()
-        allowed_regions = (mode.regions(values) if isinstance(mode, HanaGpuRequest)
-                           else configured_regions(values, 'spot_candidate_regions'))
-        regional_subnets = ledger.rows(regional, 'subnets')
-        if isinstance(mode, GpuSizeComparison) and 'offerings' not in online and region in allowed_regions:
-            online['offerings'] = {size: [subnet['zone'] for subnet in self.offered_zones(regional, size)]
-                                   for size in cast(list[str], online['types'])}
-            cloud_gate.save(path, online)
-        online['bucket'] = deployment['bucket']
-        self.gates.charges()
-        self.artifacts(folder, online)
+        regional: dict[str, object] = {}
+        region = ledger.text(online, 'region')
         trial_id = ledger.text(online, 'trial')
         sizes = string_list(online['types'])
         for index, size in enumerate(sizes):
-            price = mapping(online['prices'])[size]
             attempt = online_gpu_attempt_id(online, size)
             box = gpu_box(folder, trial_id, size, attempt)
             box.mkdir(parents=True, exist_ok=True)
@@ -2890,9 +2876,24 @@ class GpuTrialWorker:
                     raise ValueError('The previous GPU box termination remains unconfirmed')
                 self.finish_nextest(folder, box, size, attempt, manifest)
                 return
-            if region not in allowed_regions:
-                raise ValueError(f'The saved GPU trial region is outside the configured regions: {region}')
-            maximum = conf.decimal(str(price))
+            if not regional:
+                regional = next((row for row in ledger.rows(deployment, 'regions') if row['region'] == region), empty)
+                if not regional:
+                    raise ValueError('The saved GPU trial region has no gate deployment')
+                values = cloud_gate.settings()
+                allowed_regions = (mode.regions(values) if isinstance(mode, HanaGpuRequest)
+                                   else configured_regions(values, 'spot_candidate_regions'))
+                if region not in allowed_regions:
+                    raise ValueError(f'The saved GPU trial region is outside the configured regions: {region}')
+                if isinstance(mode, GpuSizeComparison) and 'offerings' not in online:
+                    online['offerings'] = {candidate: [subnet['zone'] for subnet in self.offered_zones(regional, candidate)]
+                                           for candidate in sizes}
+                    cloud_gate.save(path, online)
+                online['bucket'] = deployment['bucket']
+                self.gates.charges()
+                self.artifacts(folder, online)
+            regional_subnets = ledger.rows(regional, 'subnets')
+            maximum = conf.decimal(str(mapping(online['prices'])[size]))
             offer: PricedSubnet | str = 'price unavailable'
             if isinstance(mode, HanaGpuRequest):
                 if size not in allowed_types:

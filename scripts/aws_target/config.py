@@ -53,25 +53,19 @@ def cloud_gate_off_reason(switch: AwsOff | AwsSwitchUnusable) -> str:
     return switch.reason if isinstance(switch, AwsSwitchUnusable) else CLOUD_GATE_OFF_REASON
 
 
-def supported_region(region: str) -> bool:
-    return region.startswith(('us-', 'eu-'))
-
-
 def configured_regions(values: conf.ConfigRead, key: Literal['regions', 'spot_candidate_regions'] = 'regions'
                        ) -> tuple[str, ...]:
-    """Read the supported regions in configuration order."""
-    return tuple(region for region in values.words(key) if supported_region(region))
+    """Read the region list in configuration order."""
+    return values.words(key)
 
 
 def gate_regions(home: str, configuration: conf.ConfigRead | None = None) -> tuple[str, ...]:
     """Read the ordered regions permitted by the account policy."""
     values = configuration if configuration is not None else conf.read_or_repository('cloud_gate')
-    regions = values.words('regions')
+    regions = configured_regions(values)
     if not regions or regions[0] != home or len(set(regions)) != len(regions):
         raise ValueError('regions must start with the home region and contain no duplicates')
-    if not supported_region(home):
-        raise ValueError('The gate home region must start with us- or eu-')
-    return tuple(region for region in regions if supported_region(region))
+    return regions
 
 
 # The cloud_gate keys of the gate types (List 1051). Only a --box-type run takes a type of the second list.

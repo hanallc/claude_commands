@@ -927,10 +927,11 @@ The paired trial uses the existing `cloud_gate.conf` settings.
 
 The deployed region list comes from `regions` in `cloud_gate.conf`.
 The list must start with the home region and must not repeat a region.
-The readers use entries with a `us-` or `eu-` prefix.
+The lists in `cloud_gate.conf` set the regions for new launches.
 `us-east-2` is the home region for shared artifacts.
 The gate skips removed regions when it reads saved launch variants.
 The gate uses saved instance and stack records to complete recovery and cleanup.
+If a booking has no region, cleanup searches the configured regions and the regions in saved records.
 The gate ranks deployed types and public zones by the Spot USD per hour before launch.
 Equal prices retain the configured region, type, and zone order.
 Capacity refusals and unsupported types select the next variant.

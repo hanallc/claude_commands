@@ -666,6 +666,23 @@ def cleanup_requests(paths: Sequence[Path], worker: GateWorker) -> bool:
     return cleanup_attempts(attempts, worker) and complete
 
 
+def cleanup_regions(worker: GateWorker) -> tuple[str, ...]:
+    """Read all known regions for a booking that has no region."""
+    directory = worker.book.directory
+    regions = [*configured_regions(settings()), worker.api.region]
+    with suppress(FileNotFoundError):
+        deployment = read(directory / 'gate-deployment.json')
+        if 'regions' in deployment:
+            regions.extend(ledger.text(row, 'region') for row in ledger.rows(deployment, 'regions'))
+        elif 'region' in deployment:
+            regions.append(ledger.text(deployment, 'region'))
+    with suppress(FileNotFoundError):
+        regions.extend(read(directory / 'regional-stacks.json'))
+    regions.extend(row.region for row in worker.book.read_snapshot().gate_reservations if row.region)
+    regions.extend(region for row in worker.book.launches() if isinstance(region := row.get('region'), str) and region)
+    return tuple(dict.fromkeys(regions))
+
+
 def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker) -> bool:
     """Request terminations before discovery and retain unconfirmed bookings."""
     complete = True
@@ -694,7 +711,7 @@ def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker)
                 worker.book.resolve_gate(reservation.attempt, ledger.GateAbsent(int(worker.clock())),
                                          expected_owner=reservation.owner)
             else:
-                regions = (reservation.region,) if reservation.region else configured_regions(settings())
+                regions = (reservation.region,) if reservation.region else ()
                 uncertain.append(UncertainGateLaunch(reservation, regions, 'Name=tag:GateAttempt,Values=' + reservation.attempt))
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             print('gate cleanup: ' + str(error), file=sys.stderr)
@@ -702,12 +719,15 @@ def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker)
     progress = worker.request_terminations(boxes, deadline)
     boxes = progress.pending
     complete = complete and not progress.skipped
+    discovery_regions: tuple[str, ...] = ()
     for launch in uncertain:
         reservation = launch.reservation
         try:
             found = False
             all_lookups_after_expiry = True
-            for region in launch.regions:
+            if not launch.regions and not discovery_regions:
+                discovery_regions = cleanup_regions(worker)
+            for region in launch.regions or discovery_regions:
                 lookup_started = worker.clock()
                 reply = worker.cleanup_call(region, 'describe-instances', '--filters', launch.filter, deadline=deadline)
                 if reply == 'deadline reached':
@@ -725,7 +745,7 @@ def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker)
                     found = True
                     break
             if not found:
-                if not launch.regions or not all_lookups_after_expiry:
+                if not all_lookups_after_expiry:
                     complete = False
                 else:
                     worker.book.resolve_gate(reservation.attempt, ledger.GateAbsent(int(worker.clock())),
@@ -1347,7 +1367,10 @@ class GateWorker:
         values = settings()
         sizes = pin.gate_types(values)
         allowed_regions = set(configured_regions(values))
-        deployed = run_cost.deployed_gate_variants(deployment, sizes, allowed_regions)
+        regional_rows = {ledger.text(row, 'region'): row for row in ledger.rows(deployment, 'regions')}
+        legacy_offset = resuming and 'variants' not in launch
+        # Resolve an old offset in deployment order before checking which regions can launch.
+        deployed = run_cost.deployed_gate_variants(deployment, sizes, regional_rows if legacy_offset else allowed_regions)
         if 'instance_types' in deployment:
             if deployed.unsupported_types:
                 print(f'Cloud gate skips {" ".join(deployed.unsupported_types)}: the stack does not allow it. Run deploy.py up.',
@@ -1378,10 +1401,11 @@ class GateWorker:
         if 'variants' in launch:
             variants = [GateLaunchVariant(ledger.text(row, 'region'), ledger.text(row, 'instance_type'),
                 ledger.text(row, 'subnet_id'), ledger.text(row, 'zone')) for row in ledger.rows(launch, 'variants')]
+        elif legacy_offset:
+            launch['variants'] = [asdict(variant) for variant in variants]
         saved_order = {key: launch[key] for key in ('variants', 'spot_price_reads', 'unauthorized_types') if key in launch}
         unauthorized = list(cast(list[str], launch.get('unauthorized_types', [])))
         self.price_read_evidence = ledger.rows(launch, 'spot_price_reads') if 'spot_price_reads' in launch else ()
-        regional_rows = {ledger.text(row, 'region'): row for row in ledger.rows(deployment, 'regions')}
         index = ledger.instant(launch, 'variant') if launch else 0
         unreachable: set[str] = set()
         refused_pools = {
@@ -1411,7 +1435,7 @@ class GateWorker:
             earlier_call_may_have_launched = False
             variant = variants[offset]
             pool = ledger.SpotQuotaPool(variant.region, ledger.spot_quota_class(variant.instance_type))
-            if (variant.region not in allowed_regions or variant.instance_type in unauthorized
+            if (variant.region not in allowed_regions or variant.region not in regional_rows or variant.instance_type in unauthorized
                     or variant.region in unreachable or pool in refused_pools):
                 continue
             regional = regional_rows[variant.region]

@@ -1013,7 +1013,8 @@ The route accepts workspace tests and tests selected by package, target, or name
 `regions` and `spot_candidate_regions` list the same 11 US and EU regions in `cloud_gate.conf`.
 The first region must match the home region in `aws_target.conf`.
 The list must contain at least one region and must not repeat a region.
-The gate uses configured regions with a `us-` or `eu-` prefix.
+The lists in `cloud_gate.conf` set the regions for new launches.
+Cleanup can query regions from saved bookings, launches, and stack records.
 Each gate tries its types, regions and zones in order of expected USD per run.
 `region_transfer_usd` sets the transfer USD per gate for a far region.
 `unmeasured_region_extra_seconds` adds seconds to the borrowed box time of a region without its own runs.

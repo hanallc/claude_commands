@@ -2689,6 +2689,34 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         url = next(word for word in shlex.split(download) if word.startswith('https://'))
         self.assertEqual(urlsplit(url).hostname, f'fixture-bucket.s3.{bucket_region}.amazonaws.com')
 
+    def test_hana_finishes_a_saved_booking_after_its_region_leaves_the_deployment(self) -> None:
+        trial_id = self.prepare_assigned_trial()
+        size = 'g6.2xlarge'
+        _, retired, _ = conf.read('cloud_gate').words('spot_candidate_regions')
+        self.fake.quotas = {retired: 8}
+        self.fake.live_prices = {(retired, size): Decimal('.44')}
+        with (mock.patch.object(self.fake, 'unconfirmed', True),
+              mock.patch.object(self.worker, 'finish_nextest',
+                                side_effect=InterruptedError('before saving the receipt')),
+              self.assertRaisesRegex(InterruptedError, 'before saving the receipt')):
+            self.worker.run_trial(self.folder, self.deployment, self.fake.manifest)
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertEqual(booking.region, retired)
+        self.assertIsInstance(booking.state, ledger.GateRunning)
+        self.deployment['regions'] = [row for row in ledger.rows(self.deployment, 'regions') if row['region'] != retired]
+        candidates = conf.read('cloud_gate').words('spot_candidate_regions')
+        override_fixture_settings(conf.path('cloud_gate'),
+                                  'spot_candidate_regions=' + ' '.join(region for region in candidates if region != retired))
+
+        self.worker.run_trial(self.folder, self.deployment, self.fake.manifest)
+
+        self.assertEqual(len(self.fake.launches), 1)
+        self.assertEqual(trial.read_json(self.folder / 'online-result.json'), {
+            'trial': trial_id, 'status': 'complete', 'attempt': booking.attempt, 'instance_type': size,
+        })
+        ended, = self.book.read_snapshot().gate_reservations
+        self.assertIsInstance(ended.state, ledger.GateTerminated)
+
     def test_hana_offer_checks_used_quota_and_rechecks_after_upload(self) -> None:
         size = 'g6.2xlarge'
         first, second, _third = conf.read('cloud_gate').words('spot_candidate_regions')
@@ -2759,7 +2787,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 ]
                 self.fake.quotas = {ohio: 8, region: 8, outside: 8}
                 override_fixture_settings(conf.path('cloud_gate'),
-                    f'spot_candidate_regions={ohio} {region} {outside}\n'
+                    f'spot_candidate_regions={ohio} {region}\n'
                     + 'gpu_size_trial_gp3_usd_per_gib_month_by_region=' + json.dumps({region: gp3_rate}) + '\n')
                 self.fake.live_prices = {
                     (ohio, size): Decimal('.44'), (region, size): Decimal(spot), (outside, size): Decimal('.10'),

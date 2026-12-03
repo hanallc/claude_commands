@@ -686,7 +686,7 @@ def region_numbers(values: conf.ConfigRead, key: str) -> dict[str, Decimal]:
                for region, value in ledger.mapping(cast(object, json.loads(values.text(key)))).items()}
     if any(not region or value < 0 for region, value in numbers.items()):
         raise ValueError(f'{key} needs region names and nonnegative numbers')
-    return {region: value for region, value in numbers.items() if config.supported_region(region)}
+    return numbers
 
 
 @dataclass(frozen=True)
