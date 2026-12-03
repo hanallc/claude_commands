@@ -1649,6 +1649,48 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
                                      reduced_motion=True, add_item=False, markup=initial, open_number=2)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_deep_links_open_in_view(self) -> None:
+        for number in range(1, 41):
+            _ = self.add(f"Open item {number}", number=number)
+        closed = self.add("Closed item", number=41)
+        _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="nate")
+        with (patch.object(settings_page, "studio_shows_closed", return_value=False),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ check(row(40).getBoundingClientRect().top>=innerHeight,'The target starts below the viewport.');
+ check(!recordIsOpen(row(40)) && !row(41),'The home page leaves both target cards closed.');
+""")
+            for number, reveal in ((40, ""), (41, "&reveal=1")):
+                place = studio_page.PAGE_PATH + list_page.item_link(MORTY.id, number) + reveal
+                for address in (place, "/console/?" + urlencode({"page": "studio", "at.studio": place})):
+                    with self.subTest(address=address):
+                        self.chrome().navigate("about:blank")
+                        self.chrome().navigate(origin + address)
+                        self.studio_review_check(r"""
+ const frame=document.querySelector('iframe[data-console-page="studio"]');
+ const view=frame?.contentWindow ?? window;
+ const target=()=>view.document.querySelector('[data-list-item][data-number="TARGET_NUMBER"]');
+ const isOpen=()=>target()?.querySelector('.list-toggle').getAttribute('aria-expanded')==='true' &&
+  target().querySelector('.list-panel');
+ const deadline=performance.now()+4000;
+ while(!isOpen() && performance.now()<deadline) await paint();
+ await paint();
+ const bounds=target()?.querySelector('.list-row').getBoundingClientRect();
+ const header=target()?.closest('table')?.tHead?.getBoundingClientRect();
+ check(isOpen(),'The target card opens.');
+ check(bounds?.height>0 && bounds.top>=Math.max(0,header?.bottom ?? 0) && bounds.bottom<=view.innerHeight,
+  'The target row is in view. Scroll '+view.scrollY+', row '+bounds?.top+'.');
+ const key='TARGET_KEY';
+ const item=place=>new URLSearchParams(new URL(place,location.href).hash.slice(1)).get('item');
+ check(item(view.location.href)===key,'The Studio place contains the target.');
+ if(frame){
+  const saved=new URL(location.href).searchParams.get('at.studio');
+  check(saved && item(saved)===key,'The Console records the Studio place.');
+ }
+""".replace("TARGET_NUMBER", str(number)).replace("TARGET_KEY", f"{MORTY.id}/L{number}"))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_closed_link_opens_its_closed_target_on_demand(self) -> None:
         leaf = self.add("Check the last result", number=1)
         middle = self.add("Check the middle result", number=2)

@@ -9951,7 +9951,7 @@ document.addEventListener('click',event=>{
  reviewDialog.append(frame);
  showReviewCard(card);
 });
-tableView.place();
+tableView.place({revealOnLoad:!inlineHost});
 tableView.bind();bindListControls();tableView.apply(true);
 if(inlineHost){
  document.listItemHasWork=listItemHasWork;
