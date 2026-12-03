@@ -7068,6 +7068,29 @@ def change_backfill_reverse_text(row: ScannedListRow, keys: Sequence[str], sourc
     return _replace_list_fields(after, note, {"reviews": json.dumps(reviews, ensure_ascii=False)}).encode()
 
 
+def _picture_referenced_numbers() -> set[int]:
+    """Find List destinations in picture records and saved answers."""
+    from scripts.production import change_routing
+    from scripts.review_links import image_store
+
+    folder = change_routing.review_root() / image_store.IMAGES_FOLDER
+    try:
+        entries = tuple(folder.iterdir())
+    except FileNotFoundError:
+        return set()
+    numbers: set[int] = set()
+    for entry in entries:
+        if image_store.IDENTITY.fullmatch(entry.name) and not entry.is_symlink() and entry.is_dir():
+            record = image_store.read_record(entry)
+            if "list_item" in record:
+                numbers.add(int(record["list_item"][1:]))
+    for identity in image_store.deleted_answer_ids(folder):
+        answers = image_store.read_answers(folder, identity)
+        if "list_item" in answers:
+            numbers.add(int(answers["list_item"][1:]))
+    return numbers
+
+
 def change_backfill_referenced_numbers(records: Iterable[ScannedListRow]) -> set[int]:
     """Find the List numbers that saved records refer to."""
     from scripts.review_links import review_submissions
@@ -7103,6 +7126,7 @@ def change_backfill_referenced_numbers(records: Iterable[ScannedListRow]) -> set
             numbers.add(int(value))
         else:
             numbers.add(investigation.ListDestination.decode(value).number)
+    numbers.update(_picture_referenced_numbers())
     return numbers
 
 

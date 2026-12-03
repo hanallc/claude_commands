@@ -49,7 +49,7 @@ from scripts.production.change_review import Invisible, Malformed, Visible
 from scripts.production.change_review_test_support import (
     fixture_image, fixture_row_image, pictured_changes, pictured_publication, pictured_review_lines,
 )
-from scripts.review_links import change_page, console, image_store, review_events, review_later
+from scripts.review_links import change_page, console, image_store, images, review_events, review_later
 
 # Importable once change_review has put scripts/lib on the path.
 from scripts.lib import scratch
@@ -4199,6 +4199,51 @@ class ActionTest(unittest.TestCase):
         self.assertEqual((status, error), (0, ""))
         self.assertIn("Removed 1 new items. Kept 1 edited or referenced new items.", output)
         self.assertEqual(the_list.load(KEEPER_ID, "L1").reviews, ())
+
+    def test_backfill_restore_keeps_picture_destinations(self) -> None:
+        args, backup = self._backfill_setup()
+        self.assertEqual(run(*args, "--write", *backup)[::2], (0, ""))
+        root = self.path.parent / "review-links"
+        shot = self.path.parent / "fixture.png"
+        _ = shot.write_bytes(b"private picture")
+        owner = staff.StaffId(DEMO_ID)
+        with mock.patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}):
+            picture = images.register(shot, "Check the panel", owner, "List 1", list_item="L1")
+            removed = images.register(shot, "Check the font", owner, "List 2", list_item="L2")
+            images.delete(root, removed["id"])
+            status, output, error = run(*args, "--restore", backup[-1])
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("Removed 0 new items. Kept 2 edited or referenced new items.", output)
+        self.assertEqual(the_list.load(KEEPER_ID, "L1").reviews, ())
+        self.assertEqual(the_list.load(KEEPER_ID, "L2").reviews, ())
+        self.assertTrue(all(not row.get("Item") for row in change_review.review_rows(self.path)))
+        directory = images.images_root(root)
+        self.assertEqual(image_store.read_record(directory / picture["id"]).get("list_item"), "L1")
+        self.assertEqual(image_store.read_answers(directory, removed["id"]).get("list_item"), "L2")
+
+    def test_backfill_restore_checks_references_before_changing_either_side(self) -> None:
+        args, backup = self._backfill_setup()
+        self.assertEqual(run(*args, "--write", *backup)[::2], (0, ""))
+        owner = staff.StaffId(DEMO_ID)
+        record = investigation.file(owner, "Inspect the List item", "Check the item.", waiting_why="Check the item.")
+        path = investigation.review_record_path(owner, record.id)
+        _ = investigation.file_on_list(path, lambda _: investigation.ListDestination(KEEPER_ID, 1))
+        original = path.read_bytes()
+        _ = path.write_bytes(original + b"\xff")
+        saved = (self.path, Path(backup[-1]) / "publication.json",
+                 *(the_list.folder(KEEPER_ID) / f"L{number}.md" for number in (1, 2)))
+        before = {file: file.read_bytes() for file in saved}
+        status, output, error = run(*args, "--restore", backup[-1])
+        self.assertEqual((status, output), (1, ""))
+        self.assertIn("utf-8", error)
+        self.assertEqual({file: file.read_bytes() for file in saved}, before)
+
+        _ = path.write_bytes(original)
+        status, output, error = run(*args, "--restore", backup[-1])
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("Removed 1 new items. Kept 1 edited or referenced new items.", output)
+        self.assertEqual(the_list.load(KEEPER_ID, "L1").reviews, ())
+        self.assertTrue(all(not row.get("Item") for row in change_review.review_rows(self.path)))
 
     def test_backfill_restore_keeps_a_closed_pair_with_a_saved_item_cell(self) -> None:
         item = the_list.add(KEEPER_ID, "Existing", owner=staff.StaffId(DEMO_ID), source="test", changes={})
