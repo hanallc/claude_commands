@@ -7838,7 +7838,7 @@ done
                     evidence = (self.host_evidence(gpu_key) if gpu_key is not None else
                         placement.EvidenceNeeded(placement.TARGET_READING_UNAVAILABLE))
                     capacity = hana_gpu_capacity(request.constraints.hana_gpu_region, gpu_grants, policy.gpu_tests.slots,
-                        evidence, earlier_grant_ids=self._earlier_hana_gpu_grant_ids(request))
+                        evidence, earlier_grant_ids=self._earlier_hana_gpu_grant_ids(request, evidence))
                     if not isinstance(capacity, placement.AllowedHost):
                         self.placement_eligibility[request.episode] = tuple(
                             replace(item, eligibility=capacity) if item.destination == destination else item
@@ -7891,8 +7891,11 @@ done
             if records.waiter_owner(row) in local_order], slots=tuple(self.slots.values()), cargo_folders=cargo_folders,
             pending_remote_starts=frozenset(pending_remote_starts), placement_candidates=named), deferred
 
-    def _earlier_hana_gpu_grant_ids(self, request: wire.PlacementRequest) -> frozenset[str]:
-        """Find grants for lower-numbered steps of the same live Verify call."""
+    def _earlier_hana_gpu_grant_ids(self, request: wire.PlacementRequest,
+                                   evidence: placement.HostEvidence | placement.EvidenceNeeded) -> frozenset[str]:
+        """Find earlier grants in the same live Verify call after a new provider reading."""
+        if not (isinstance(evidence, placement.FreshHostEvidence) and evidence.observed_at > request.since):
+            return frozenset()
         run, verify = request.run, request.identity.verify
         if not (isinstance(run, wire.RunIdentity) and isinstance(verify, records.VerifyCall) and self._run_alive(run)):
             return frozenset()

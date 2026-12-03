@@ -123,6 +123,7 @@ class HanaGpuPlacementTests(unittest.TestCase):
                 ("later step", 2, 1),
                 ("adopted claim", 1, 2),
                 ("cleanup pending", 1, 2),
+                ("cached reading without a claim", 1, 2),
                 ("run ended", 1, 2),
             ):
                 run = fixture.run_owner()
@@ -139,20 +140,24 @@ class HanaGpuPlacementTests(unittest.TestCase):
                 cleanup_claims = (pending,) if state == "cleanup pending" else ()
                 if state == "run ended":
                     fixture.end_run(run)
+                cached_without_claim = state == "cached reading without a claim"
+                cached_at = fixture.clock.now()
                 fixture.clock.advance(1)
                 fixture.allow_next_start()
                 next_step = final_step(run, waiting_position)
+                fixture.clock.advance(1)
                 with self.subTest(state=state):
                     key = fixture.server.host_evidence_key(next_step, destination)
                     regions = ((reference.claim_id, Pinned("us-east-1")),) if claims or cleanup_claims else ()
-                    evidence = placement.HanaGpuHostEvidence(key, fixture.clock.now(), "fixture", ALLOWED_HOST,
+                    observed_at = cached_at if cached_without_claim else fixture.clock.now()
+                    evidence = placement.HanaGpuHostEvidence(key, observed_at, "fixture", ALLOWED_HOST,
                         claims=claims, cleanup_claims=cleanup_claims, claim_regions=regions)
                     fixture.provider_evidence[key] = evidence
                     fixture.server.publish_host_evidence(evidence)
                     reply, = fixture.connect(next_step).replies()
                     assert isinstance(reply, wire.PlacementWait), reply
                     self.assertEqual(reply.eligibility[0].eligibility, placement.TemporaryExclusion("busy"))
-                    if cleanup_claims:
+                    if cleanup_claims or cached_without_claim:
                         fixture.clock.advance(1)
                         _ = publish_candidate(fixture, next_step)
                         reply, = fixture.connect(next_step).replies()
