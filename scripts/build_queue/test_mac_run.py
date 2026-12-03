@@ -2153,7 +2153,8 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
         self.assertEqual(failed.exception.__notes__, [f"Mac claim release failed: {refused.reason}"])
 
     def test_release_stops_its_provider_lock_wait_at_the_stop_limit(self) -> None:
-        _ = (self.root / "build_admission.conf").write_text("# range: 5e-324..\nprogram_stop_seconds=0.2\n")
+        _ = (self.root / "build_admission.conf").write_text(
+            "# range: 5e-324..\nprogram_stop_seconds=0.2\n# range: 5e-324..\nsource_alert_retry_seconds=1\n")
         self.paths.lock.parent.mkdir(parents=True)
         with self.paths.lock.open("a+") as holder:
             unlock = Timer(3, fcntl.flock, (holder.fileno(), fcntl.LOCK_UN))

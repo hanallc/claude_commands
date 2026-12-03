@@ -1493,7 +1493,7 @@ fi
             + 'run.time_limit_seconds=7\nssh.connect_attempts=3\n')
         _ = write_config_fixture(config / 'mac_test.conf', 'unreachable_backoff_s=30\n')
         _ = (config / 'build_admission.conf').write_text(
-            '# range: 0.01..\nquery_timeout_seconds=1\n', encoding='utf-8')
+            '# range: 0.01..\nquery_timeout_seconds=1\n# range: 5e-324..\nsource_alert_retry_seconds=1\n', encoding='utf-8')
         _ = (config / 'machines.conf').write_text(
             'aliases=natedev mac\nnatedev.platform=linux\nnatedev.hosts=natedev\n'
             + 'mac.platform=darwin\nmac.hosts=fixture-mac\n', encoding='utf-8')
@@ -2978,7 +2978,7 @@ fi
     def test_stream_collects_the_report_timeout_before_returning(self) -> None:
         timeout = 0.2
         _ = (self.root / 'config/build_admission.conf').write_text(
-            f'# range: 0.01..\nquery_timeout_seconds={timeout}\n', encoding='utf-8')
+            f'# range: 0.01..\nquery_timeout_seconds={timeout}\n# range: 5e-324..\nsource_alert_retry_seconds=1\n', encoding='utf-8')
         start = mac_linux.run_start_line('stream-attempt')
         program = f'import sys; print({start!r}, file=sys.stderr); print("reply")'
         address = str(Path(self.enterContext(short_socket_directory())) / 'report.sock')

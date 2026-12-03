@@ -1218,7 +1218,7 @@ class AwsGatePlacementTests(unittest.TestCase):
 
 class PlacementTests(unittest.TestCase):
     def test_invalid_guest_index_keeps_the_guest_and_scaler_busy(self) -> None:
-        with (PlacementFixture(private_child_starts=True) as fixture,
+        with (PlacementFixture(private_child_starts=True, alert_transport=service.session_alert_transport) as fixture,
               mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker),
               mock.patch.object(service, "mac_linux_provider", return_value=mock.Mock(
                   settlement=mock.Mock(return_value=placement.Pending("guest end unproven"))))):
@@ -1266,8 +1266,7 @@ class PlacementTests(unittest.TestCase):
 
     def test_guest_recovery_command_names_the_service_state_root(self) -> None:
         with (PlacementFixture(private_child_starts=True) as fixture,
-              mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker),
-              mock.patch.object(service, "send_admission_alert", return_value=True)):
+              mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)):
             root = fixture.root / "target state"
             with mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(root)}):
                 request = mac_linux_and_natedev_request(fixture, natedev=False)
@@ -1296,7 +1295,7 @@ class PlacementTests(unittest.TestCase):
             sent.set()
             return True
 
-        with (PlacementFixture(private_child_starts=True) as fixture,
+        with (PlacementFixture(private_child_starts=True, alert_transport=service.session_alert_transport) as fixture,
               mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker),
               mock.patch.object(service, "mac_linux_provider", return_value=provider),
               mock.patch.object(service, "send_admission_alert", side_effect=send, create=True)):
@@ -1345,7 +1344,7 @@ class PlacementTests(unittest.TestCase):
             sent.set()
             return True
 
-        with (PlacementFixture(private_child_starts=True) as fixture,
+        with (PlacementFixture(private_child_starts=True, alert_transport=service.session_alert_transport) as fixture,
               mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker),
               mock.patch.object(service, "scaler_provider", return_value=provider),
               mock.patch.object(service, "send_admission_alert", side_effect=send) as alert):
@@ -4163,10 +4162,8 @@ class PlacementTests(unittest.TestCase):
                 self.assertNotIn(guest.episode, fixture.server.current_assignments)
 
     def test_unindexed_guest_replacement_expires_after_restart(self) -> None:
-        send = mock.Mock(return_value=True)
         with (PlacementFixture(private_child_starts=True) as fixture,
               mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker),
-              mock.patch.object(service, "send_admission_alert", send),
               mock.patch.object(mac_linux, "reconcile_unproven") as reconcile):
             request = mac_linux_and_natedev_request(fixture)
             key = publish_candidate(fixture, request).key
@@ -4243,8 +4240,7 @@ class PlacementTests(unittest.TestCase):
     def test_reused_episode_waits_for_another_coordinators_guest_settlement(self) -> None:
         for proof_late in (False, True):
             with (self.subTest(proof_late=proof_late), PlacementFixture(private_child_starts=True) as fixture,
-                  mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker),
-                  mock.patch.object(service, "send_admission_alert", return_value=True)):
+                  mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)):
                 guest, claim, key = self.cancel_unindexed_guest_owner(fixture)
                 attempt = execution_identity.attempt_key(guest.episode, guest.attempt)
                 new_request = replace(mac_linux_and_natedev_request(fixture, natedev=False), episode=guest.episode)
@@ -4277,8 +4273,7 @@ class PlacementTests(unittest.TestCase):
 
     def test_reused_episode_times_out_when_a_proved_guest_still_has_a_pending_start(self) -> None:
         with (PlacementFixture(private_child_starts=True) as fixture,
-              mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker),
-              mock.patch.object(service, "send_admission_alert", return_value=True)):
+              mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)):
             guest, claim, key = self.cancel_unindexed_guest_owner(fixture)
             attempt = execution_identity.attempt_key(guest.episode, guest.attempt)
             pending = claim_state.pending_start_path(claim_state.state_paths(guest.destination.target),
@@ -4319,8 +4314,7 @@ class PlacementTests(unittest.TestCase):
 
     def test_reused_episode_times_out_when_the_first_marker_clear_check_is_late(self) -> None:
         with (PlacementFixture(private_child_starts=True) as fixture,
-              mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker),
-              mock.patch.object(service, "send_admission_alert", return_value=True)):
+              mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)):
             guest, claim, key = self.cancel_unindexed_guest_owner(fixture)
             attempt = execution_identity.attempt_key(guest.episode, guest.attempt)
             pending = claim_state.pending_start_path(claim_state.state_paths(guest.destination.target),
@@ -4351,8 +4345,7 @@ class PlacementTests(unittest.TestCase):
 
     def test_reused_episode_expires_at_its_own_deadline_after_restart(self) -> None:
         with (PlacementFixture(private_child_starts=True) as fixture,
-              mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker),
-              mock.patch.object(service, "send_admission_alert", return_value=True)):
+              mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)):
             guest, _, _ = self.cancel_unindexed_guest_owner(fixture)
             attempt = execution_identity.attempt_key(guest.episode, guest.attempt)
             new_request = replace(mac_linux_and_natedev_request(fixture, natedev=False), episode=guest.episode)
@@ -5954,6 +5947,11 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                     self.assertEqual(reply, wire.Refused(
                         "Refused: this request names no source. The session id 'submitting-session' resolves to "
                         + "no staff row and no session name. Run it from a named session, or set CLAUDE_SESSION_NAME."))
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                    line, = (fixture.root / "admission-alerts.jsonl").read_text().splitlines()
+                    alert = cast(dict[str, str], json.loads(line))
+                    self.assertEqual(alert["recipient"], "bob")
+                    self.assertIn("Build queue refused a run with no named source.", alert["message"])
                     continue
                 self.assertIsInstance(reply, wire.PlacementWait)
                 # A land changes the candidate policy, and the newer client sends its command kind.

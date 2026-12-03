@@ -42,9 +42,10 @@ class PlacementFixture(AdmissionFixture):
 
     read_host_evidence: Callable[[placement.HostEvidenceKey], placement.HostEvidence]
 
-    def __init__(self, *, private_child_starts: bool = False) -> None:
+    def __init__(self, *, private_child_starts: bool = False,
+                 alert_transport: service.AdmissionAlertTransport | None = None) -> None:
         self.provider_evidence: dict[placement.HostEvidenceKey, placement.HostEvidence] = {}
-        super().__init__(private_child_starts=private_child_starts)
+        super().__init__(private_child_starts=private_child_starts, alert_transport=alert_transport)
 
     @override
     def read_provider(self, key: placement.HostEvidenceKey) -> placement.HostEvidence:

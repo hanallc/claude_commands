@@ -1998,6 +1998,7 @@ class MemoryConfig:
     unreachable_limit_seconds: float
     source_check_seconds: float
     source_settle_seconds: float
+    source_alert_retry_seconds: float
     request_max_bytes: int
     program_first_peaks: Mapping[str, int]
     program_sample_seconds: float
@@ -2118,6 +2119,7 @@ def read_memory_config(*, report: bool = True) -> MemoryConfig:
                 unreachable_limit_seconds=number("unreachable_limit_seconds"),
                 source_check_seconds=number("source_check_seconds"),
                 source_settle_seconds=number("source_settle_seconds"),
+                source_alert_retry_seconds=number("source_alert_retry_seconds"),
                 request_max_bytes=whole("request_max_bytes"), program_first_peaks=first_peaks,
                 program_sample_seconds=number("program_sample_seconds"), program_stop_seconds=number("program_stop_seconds"),
                 peak_wave_seconds=number("peak_wave_seconds"),

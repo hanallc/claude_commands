@@ -448,24 +448,34 @@ class SourceAlertClear:
 
 
 @dataclass
+class SourceAlertAttempt:
+    delivered: bool
+    completed_at: float
+
+
+@dataclass
 class SourceAlertJob:
     entry: SourceAlert | SourceAlertClear
-    future: Future[bool] | None = None
+    future: Future[SourceAlertAttempt] | None = None
+    last_failure_at: float = -math.inf
+
+
+class AdmissionAlertTransport(Protocol):
+    def __call__(self, recipient: str, message: str, *, once_key: str = "") -> bool: ...
 
 
 class AdmissionAlertSend:
     """Track the bounded sender without waiting for the ledger update."""
 
-    def __init__(self, launch_gate: offload.CaptureLaunchGate) -> None:
+    def __init__(self, launch_gate: offload.CaptureLaunchGate, transport: AdmissionAlertTransport) -> None:
         self.launch_gate: offload.CaptureLaunchGate = launch_gate
+        self.transport: AdmissionAlertTransport = transport
         self.active: threading.Lock = threading.Lock()
 
     def send(self, recipient: str, message: str, once_key: str = "") -> bool:
         token = _ALERT_SEND.set(self)
         try:
-            if once_key:
-                return send_admission_alert(recipient, message, once_key=once_key)
-            return send_admission_alert(recipient, message)
+            return self.transport(recipient, message, once_key=once_key)
         finally:
             _ALERT_SEND.reset(token)
 
@@ -527,6 +537,12 @@ def send_admission_alert(recipient: str, message: str, *, once_key: str = "") ->
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         print(f"memory admission: alert to {recipient} failed: {error}", file=sys.stderr)
     return False
+
+
+def session_alert_transport(recipient: str, message: str, *, once_key: str = "") -> bool:
+    if once_key:
+        return send_admission_alert(recipient, message, once_key=once_key)
+    return send_admission_alert(recipient, message)
 
 
 def deliver_reading_alert(sender: AdmissionAlertSend, claimed: outage_alerts.AlertClaim,
@@ -2924,7 +2940,8 @@ class AdmissionServer:
                  job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
                  scaler_reader: ScalerReader | None = None,
                  caller_role: Callable[[int], named_machines.CallerRole] | None = None,
-                 mac_queue_caller: Callable[[int], bool] | None = None) -> None:
+                 mac_queue_caller: Callable[[int], bool] | None = None,
+                 alert_transport: AdmissionAlertTransport = session_alert_transport) -> None:
         from scripts.mac_test import offload
 
         state_dir = state_dir.resolve()
@@ -3018,10 +3035,10 @@ class AdmissionServer:
         self.reading_alert_delivery: ReadingAlertDelivery | NoReadingAlertDelivery = NoReadingAlertDelivery()
         self.capture_launch_gate: offload.CaptureLaunchGate = offload.CaptureLaunchGate()
         self.closing: threading.Event = self.capture_launch_gate.closed
-        self.reading_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
-        self.settlement_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
-        self.source_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
-        self.no_client_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
+        self.reading_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate, alert_transport)
+        self.settlement_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate, alert_transport)
+        self.source_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate, alert_transport)
+        self.no_client_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate, alert_transport)
         # The notices sent for runs whose clients are still stopped; send.py keeps each key across restarts.
         self.no_client_notices: set[str] = set()
         self.reading_alert_needs_clear: bool = True
@@ -3280,8 +3297,11 @@ class AdmissionServer:
         for job in self.source_alert_jobs:
             future = job.future
             if future is not None and future.done():
-                if future.exception() is None and future.result():
+                attempt = future.result() if future.exception() is None else None
+                if attempt is not None and attempt.delivered:
                     continue
+                if isinstance(job.entry, SourceAlert):
+                    job.last_failure_at = attempt.completed_at if attempt is not None else self.clock.monotonic()
                 job.future = None
             pending_alerts.append(job)
         self.source_alert_jobs = pending_alerts
@@ -3358,26 +3378,46 @@ class AdmissionServer:
         self._submit_source_alert_jobs()
         self._drain_lifecycle()
 
-    def _submit_source_alert_jobs(self) -> None:
+    def _source_alert_heads(self) -> Generator[SourceAlertJob]:
         folders: set[str] = set()
         for job in self.source_alert_jobs:
+            if job.entry.prefix not in folders:
+                folders.add(job.entry.prefix)
+                yield job
+
+    def _source_alert_ready_at(self, job: SourceAlertJob) -> float:
+        if job.last_failure_at == -math.inf:
+            return -math.inf
+        configuration = self.last_usable_configuration
+        if isinstance(configuration, NoPass):
+            return math.inf
+        return job.last_failure_at + configuration.source_alert_retry_seconds
+
+    def _next_source_alert_retry(self) -> float:
+        return min((self._source_alert_ready_at(job) for job in self._source_alert_heads()
+                    if job.future is None and job.last_failure_at != -math.inf), default=math.inf)
+
+    def _submit_source_alert_jobs(self) -> None:
+        now = self.clock.monotonic()
+        for job in self._source_alert_heads():
             pending = job.entry
-            if pending.prefix in folders:
-                continue
-            folders.add(pending.prefix)
             # Persist this entry's completion before starting the next entry for the folder.
-            if job.future is not None:
+            if job.future is not None or now < self._source_alert_ready_at(job):
                 continue
             if isinstance(pending, SourceAlert):
                 action = partial(deliver_source_refusal, pending, now=self.clock.now, send=self.source_alert_send.send)
             else:
                 action = partial(clear_source_refusal, pending.prefix, pending.observed_at)
-            future = self.alerts.submit(action)
+            future = self.alerts.submit(partial(self._run_source_alert_job, action))
             job.future = future
-            future.add_done_callback(self._wake_for_source_alert)
+            future.add_done_callback(partial(self._wake_for_source_alert, pending))
 
-    def _wake_for_source_alert(self, job: Future[bool]) -> None:
-        if job.exception() is None and job.result():
+    def _run_source_alert_job(self, action: Callable[[], bool]) -> SourceAlertAttempt:
+        delivered = action()
+        return SourceAlertAttempt(delivered, self.clock.monotonic())
+
+    def _wake_for_source_alert(self, entry: SourceAlert | SourceAlertClear, job: Future[SourceAlertAttempt]) -> None:
+        if isinstance(entry, SourceAlert) or (job.exception() is None and job.result().delivered):
             self.alerts.wake(self.priority_events)
 
     def _unwatch(self, descriptor: int) -> None:
@@ -10050,7 +10090,8 @@ done
         now = self.clock.monotonic()
         # While steps wait, the effective pass interval is the larger of the waiting interval and the minimum pass gap.
         due = max(self.next_pass, self._pass_allowed_at())
-        delay = min(timeout, max(0, min(due, self.next_source_check, self.next_config_watch_retry) - now))
+        delay = min(timeout, max(0, min(due, self.next_source_check, self.next_config_watch_retry,
+                                      self._next_source_alert_retry()) - now))
         ready = self.epoll.poll(-1 if delay == float("inf") else delay)
         connections = {descriptor: ConnectionReadiness(connection, events) for descriptor, events in ready
                        if (connection := self.connections.get(descriptor)) is not None}
@@ -10138,6 +10179,8 @@ done
         if self.clock.monotonic() >= self.next_source_check:
             self._check_sources()
         if not self.stopped:
+            if self.clock.monotonic() >= self._next_source_alert_retry():
+                self._submit_source_alert_jobs()
             self._check_outage_alert()
             _notify("WATCHDOG=1")
 

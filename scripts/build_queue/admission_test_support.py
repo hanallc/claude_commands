@@ -140,12 +140,14 @@ class ObservedAdmissionServer(service.AdmissionServer):
                  host_probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] | None = None,
                  job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
                  caller_role: Callable[[int], named_machines.CallerRole] | None = None,
-                 mac_queue_caller: Callable[[int], bool] | None = None) -> None:
+                 mac_queue_caller: Callable[[int], bool] | None = None,
+                 alert_transport: service.AdmissionAlertTransport = service.session_alert_transport) -> None:
         self.check_access: Callable[[str], None] = check_access
         self.before_admission: Callable[[], None] = before_admission
         self.wake_lock: threading.Lock = threading.Lock()
         super().__init__(state_dir, clock, readings, proc, fault=fault, socket_path=socket_path, host_probe=host_probe,
-                         job_start_reader=job_start_reader, caller_role=caller_role, mac_queue_caller=mac_queue_caller)
+                         job_start_reader=job_start_reader, caller_role=caller_role, mac_queue_caller=mac_queue_caller,
+                         alert_transport=alert_transport)
 
     @override
     def close(self) -> None:
@@ -447,11 +449,15 @@ class AdmissionFixture(ExitStack):
     """Every server test uses this temporary state, socket, clock and owner set."""
     def __init__(self, *, root: Path | None = None, log_dir: Path | None = None,
                  state_dir: Path | None = None, skip_idle_spacing: bool = False, private: bool = False,
-                 private_child_starts: bool = False) -> None:
+                 private_child_starts: bool = False,
+                 alert_transport: service.AdmissionAlertTransport | None = None) -> None:
         super().__init__()
         if not hasattr(os, "pidfd_open") or not Path("/sys/fs/cgroup/cgroup.controllers").exists():
             raise unittest.SkipTest("admission service needs Linux pidfd and cgroup v2")
         self.root: Path = root if root is not None else Path(self.enter_context(tempfile.TemporaryDirectory()))
+        self.alert_lock: threading.Lock = threading.Lock()
+        self.alert_transport: service.AdmissionAlertTransport = (
+            self.record_alert if alert_transport is None else alert_transport)
         try:
             self.enter_context(mock.patch.dict(os.environ, gate_isolation_environment(self.root)))
             self.temporary: Path = self.root / "tmp"
@@ -519,13 +525,20 @@ class AdmissionFixture(ExitStack):
             raise
         _ = self.callback(lambda: self.server.close())
 
+    def record_alert(self, recipient: str, message: str, *, once_key: str = "") -> bool:
+        record = json.dumps({"recipient": recipient, "message": message, "once_key": once_key})
+        with self.alert_lock, (self.root / "admission-alerts.jsonl").open("a", encoding="utf-8") as stream:
+            _ = stream.write(record + "\n")
+        return True
+
     def new_server(self, *, start: bool = True) -> ObservedAdmissionServer:
         server = ObservedAdmissionServer(self.state_dir, self.clock, self.readings, self.proc,
                                          fault=self.fault, socket_path=self.socket_path, check_access=self.require_loop_turn,
                                          before_admission=self.advance_idle_spacing, host_probe=self.read_provider,
                                          job_start_reader=self.read_job_start,
                                          caller_role=lambda pid: self.caller_role(pid),
-                                         mac_queue_caller=lambda pid: self.mac_queue_caller(pid))
+                                         mac_queue_caller=lambda pid: self.mac_queue_caller(pid),
+                                         alert_transport=self.alert_transport)
         if start:
             server.start()
         return server
@@ -1354,6 +1367,8 @@ def caller_provider_controls(test: unittest.TestCase, fixture: AdmissionFixture)
 def caller_admission(test: unittest.TestCase, root: Path, environment: dict[str, str],
                      *, skip_idle_spacing: bool = True) -> AdmissionFixture:
     """Use the one server for existing caller fixtures and their child processes."""
+    if not environment.get("CLAUDE_SESSION_NAME"):
+        environment["CLAUDE_SESSION_NAME"] = FIXTURE_OWNER
     existing = _caller_services.get(environment.get("ADMISSION_SOCKET", ""))
     if existing is not None and existing.root == root and not existing.server.closed:
         if not skip_idle_spacing:
@@ -1373,9 +1388,6 @@ def caller_admission(test: unittest.TestCase, root: Path, environment: dict[str,
 
     fixture.server.host_probe = provider
     _ = environment.setdefault("LINT_CONFIG_READER", os.environ["LINT_CONFIG_READER"])
-    if not records.owner_given(environment):
-        # A child process with no owner says the fixture started it, so the queue never refuses it.
-        environment["CLAUDE_SESSION_NAME"] = FIXTURE_OWNER
     for key in ("XDG_CACHE_HOME", "USER_ZONE", "ADMISSION_SOCKET", "BUILDLOG_PROC", "BUILDLOG_MEMINFO",
                 "BUILDLOG_MEMORY_PRESSURE", "BUILDLOG_BUILDS_CGROUP", "BUILDLOG_CI_CGROUP", "BUILDLOG_LIVE_MEMORY_TRIPWIRE"):
         environment[key] = os.environ[key]
