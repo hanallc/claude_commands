@@ -9,6 +9,7 @@ The List checks the saved owner under the write lock and names the caller in the
 If the configured List folder has no such item, an owner update uses a unique legacy folder that holds it.
 The owner update counts links to the same folder once.
 It reads and saves the item with the physical folder's keeper.
+When no keeper's List folder is the physical folder, it keeps the keeper whose link it followed.
 The owner cannot select a folder with `--keeper`.
 An owner update preserves the unread state and the unread entry.
 The List sends no message for this update.

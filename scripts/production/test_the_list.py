@@ -2931,6 +2931,23 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                                 eta=the_list.EtaStatus.PAUSED, updated=updated, log=(*item.log, entry)))
         self.assertEqual(self.notices, [])
 
+    def test_owner_update_through_a_folder_link_saves_the_linked_folder(self) -> None:
+        item = self.add(changes={"owner": RUNNER.id, "producer": OTHER.id})
+        configured = the_list.folder(MORTY.id)
+        linked = record_store.state_root() / "legacy" / "saved-list"
+        linked.parent.mkdir(parents=True)
+        _ = configured.rename(linked)
+        configured.symlink_to(linked, target_is_directory=True)
+        # legacy/list holds the same item, but the link names legacy/saved-list.
+        copy_list_item(item.id, source_keeper=MORTY.id, destination_keeper=staff.StaffId("legacy"))
+        other = the_list.folder(staff.StaffId("legacy")) / f"{item.id}.md"
+        before = other.read_bytes()
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):
+            self.assertEqual(self.command("update", "--id", item.id, "--latest-status", "The plan is ready."),
+                             (0, "", ""))
+        self.assertEqual(the_list.load(MORTY.id, item.id).latest_status, "The plan is ready.")
+        self.assertEqual(other.read_bytes(), before)
+
     def test_producer_can_set_working_but_cannot_set_closed(self) -> None:
         item = self.add(changes={"producer": OTHER.id})
         with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):

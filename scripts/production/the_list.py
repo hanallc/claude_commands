@@ -3313,7 +3313,11 @@ def _write_handoff_stamps(stamps: dict[str, str]) -> None:
 def _index_keeper(keeper: staff.StaffId) -> staff.StaffId:
     # The index names the keeper that display_list_records reads, not an alias folder.
     physical = list_folder_identity(keeper)
-    return staff.StaffId(physical.parent.name) if physical.parent.parent == record_store.state_root().resolve() else keeper
+    if physical.parent.parent != record_store.state_root().resolve():
+        return keeper
+    # A link to a folder with another name, such as legacy/saved-list, has no keeper of its own.
+    derived = staff.StaffId(physical.parent.name)
+    return derived if list_folder_identity(derived) == physical else keeper
 
 
 def _handoff_row(keeper: staff.StaffId, item: ListItem) -> HandoffIndexRow | None:
