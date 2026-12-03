@@ -322,11 +322,12 @@ def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
     try:
         claims = tuple(mac_test.read_claims(mac_test.StatePaths(paths.mac_state)))
         work = read_record(paths.mac_state / mac_test.MAC_WORK_OBSERVATIONS)
-        for claim in claims:
-            observed = work.get(claim_state.pending_start_key(claim_state.claim_identity(claim.record)))
-            if (mac_idle_alert.nonnegative_time(observed)
-                    and 0 <= now - cast(float, observed) <= mac_idle_alert.read_idle_config().stale_seconds):
-                return NatedevJobOnMac()
+        latest_work = max((cast(float, observed) for claim in claims
+                           if mac_idle_alert.nonnegative_time(
+                               observed := work.get(claim_state.pending_start_key(claim_state.claim_identity(claim.record))))
+                           and cast(float, observed) <= now), default=None)
+        if latest_work is not None and now - latest_work > mac_idle_alert.read_idle_config().stale_seconds:
+            latest_work = None
         live = tuple(claim for claim in claims
                      if mac_test.run_holds_work(claim.record))
         block = mac_test.read_block(paths.mac_state / "block.json")
@@ -335,15 +336,24 @@ def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
                 and isinstance(block.waiting_on, mac_test.WaitingOnCiMacJob)):
             return NatedevJobOnMac()
         try:
-            until = float((paths.mac_state / "unreachable_until").read_text())
+            with (paths.mac_state / "unreachable_until").open() as backoff:
+                until = float(backoff.read())
+                backoff_written = os.fstat(backoff.fileno()).st_mtime
         except FileNotFoundError:
-            until = 0.0
+            until = backoff_written = 0.0
         if not math.isfinite(until):
             return MacStateUnreadable("unreachable_until is not finite")
+        if until > now and (latest_work is None or backoff_written > latest_work):
+            return MacUnreachable(until)
+        try:
+            failed_at = (paths.mac_state / "failed_probe").stat().st_mtime
+        except FileNotFoundError:
+            failed_at = None
+        if latest_work is not None and (failed_at is None or failed_at <= latest_work):
+            return NatedevJobOnMac()
         if until > now:
             return MacUnreachable(until)
-        failed_probe = (paths.mac_state / "failed_probe").exists()
-        if not failed_probe:
+        if failed_at is None:
             if not isinstance(block, mac_test.NoMacBlock):
                 return IdleReservation("blocked", block.holder, block.reason, block.delivery, live)
             if live:
@@ -355,7 +365,7 @@ def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
             config = mac_test.read_config()
             if config.ci_repo and isinstance(mac_test.ci_activity(config), mac_test.CiMacJobRunning):
                 return NatedevJobOnMac()
-        if failed_probe:
+        if failed_at is not None:
             return MacUnreachable(until)
         return FreeMac(sum(mac_test.run_is_kept(claim.record) for claim in claims))
     except (OSError, ValueError, UnicodeError) as error:
