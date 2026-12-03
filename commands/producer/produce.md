@@ -109,6 +109,7 @@ For a legacy item, use `the_list.py update --keeper <keeper> --id L<n> --next-st
 A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 Run an `update` command from a List message as it is.
 Use `--title`, `--description`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, `--needs-me-sentence`, `--evidence`, or `--add-evidence`.
+Only nate can change a Description that he saved in Studio.
 A Working item needs an owner and an ETA: a date, or `Waiting for nate`.
 Use `--mark` or `--clear-mark` for Needs me, Blocked, Paused or New answer.
 A mark keeps the state and queue place of a New, Queued or Working item.

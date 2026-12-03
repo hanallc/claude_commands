@@ -6287,7 +6287,7 @@ def added_words(item: ListItem) -> str:
 
 
 def item_description(item: ListItem) -> str:
-    """Give the saved description or use the report or filing words."""
+    """Give the saved description, the report words, or the words that filed the item."""
     if item.description:
         return item.description
     return item.report.words if isinstance(item.report, ListReport) else added_words(item)
@@ -6743,7 +6743,7 @@ def save_link_item(keeper: staff.StaffId, identity: str, request: PageRequest) -
 _LAUNCHER = "~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py"
 _PRODUCER_UPDATE_FIELDS = ("title", "done_when", "unit", "latest_status", "next_step", "eta", "state", "next_check",
                            "owner", "related_to", "blocked_by", "evidence", "add_evidence", "needs_me_sentence",
-                           "item_type")
+                           "item_type", "description")
 _PRODUCER_SCHEDULE_FIELDS = ("start", "do", "repeat", "scope")
 _PRODUCER_MARK_OPTIONS = ("mark", "clear_mark")
 _PRODUCER_UPDATE_OPTIONS = tuple("--" + field.replace("_", "-") for field in (
@@ -6756,7 +6756,7 @@ def _check_producer_update_fields(fields: Iterable[str]) -> None:
                                            _PRODUCER_MARK_OPTIONS, {"description"})
     refused = sorted("--" + field.replace("_", "-") for field in refused_fields)
     if refused:
-        raise ListError(f"producers can update only {', '.join((*_PRODUCER_UPDATE_OPTIONS, '--description'))}. "
+        raise ListError(f"producers can update only {', '.join(_PRODUCER_UPDATE_OPTIONS)}. "
                         + f"Refused options: {', '.join(refused)}")
 
 
@@ -6872,6 +6872,9 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
                     raise ListError("The description changed. Check the current description before saving.")
             elif item.title != page_edit.form_words:
                 raise ListError("The title changed. Check the current title before saving.")
+        elif "description" in changes and any(
+                isinstance(entry.what, PageRequest) and entry.what.action == "edit-description" for entry in item.log):
+            raise ListError("Nate saved this description in Studio. Only Nate can change it there.")
         state = changes.get("state", item.state)
         if state is ItemState.CLOSED and not type_only:
             raise ListError("use close to record closing words and a time")
@@ -9161,6 +9164,8 @@ def _check_cli_text_limits(changes: ItemChanges, add_evidence: str | None) -> No
     for field, value in (("latest_status", changes.get("latest_status")), ("next_step", changes.get("next_step"))):
         if value is not None:
             lengths.append((f"max_chars.{field}", "--" + field.replace("_", "-"), len(value)))
+    if "description" in changes:
+        lengths.append(("max_chars.latest_status", "--description", len(changes["description"])))
     if "evidence" in changes:
         longest = max(map(len, changes["evidence"].splitlines()), default=0)
         lengths.append(("max_chars.evidence_line", "--evidence", longest))
@@ -9216,7 +9221,8 @@ def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evi
         value = options.get(key)
         if isinstance(value, str):
             changes[key] = value
-    if isinstance(description := options.get("description"), str):
+    description = options.get("description")
+    if isinstance(description, str):
         changes["description"] = _description_text(description)
     owner_id = options.get("owner")
     if isinstance(owner_id, str):
@@ -9256,7 +9262,7 @@ def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evi
                     if isinstance(value, (EtaDescription, CheckCondition)))
     console_text.require((changes.get("title", ""), changes.get("next_step", ""), changes.get("latest_status", ""),
                           changes.get("evidence", ""), changes.get("done_when", ""), add_evidence or "",
-                          changes.get("needs_me_sentence", ""),
+                          changes.get("needs_me_sentence", ""), changes.get("description", ""),
                           *descriptions, *(dependency.condition for dependency in changes.get("blocked_by", ()))),
                          "list field", refusal=ListError)
     return changes
@@ -9568,8 +9574,6 @@ def _parser(prog: str) -> argparse.ArgumentParser:
             default_keeper = (" (defaults to the configured List folder, then a unique legacy folder)"
                               if name == "update" else " (defaults to morty's)")
             _ = command.add_argument("--keeper", type=staff.StaffId, help=_KEEPER_HELP + default_keeper)
-        if name == "update":
-            _ = command.add_argument("--description", help="the description to save on the item")
         if name == "not-fixed":
             _ = command.add_argument("--words", required=True, help="nate's words, quoted as he said them")
             _ = command.add_argument("--reason", required=True,
@@ -9602,6 +9606,8 @@ def _parser(prog: str) -> argparse.ArgumentParser:
             _ = command.add_argument("--scope", type=ScheduleScope,
                                      choices=(ScheduleScope.THIS, ScheduleScope.FOLLOWING, ScheduleScope.ALL),
                                      default=ScheduleScope.UNSPECIFIED)
+        if name == "update":
+            _ = command.add_argument("--description", help="the description shown in Studio")
         if name == "add":
             _ = command.add_argument("--number", type=int)
         elif name == "park":

@@ -24,6 +24,10 @@ The log names the producer as the source or uses Morty's `--source`.
 The List commands save the unit name when `add` or `update` receives a known unit staff ID.
 The List keeps any other unit text as written.
 Studio and List show the staff name for a stored unit ID when the staff snapshot has that row.
+Use `the_list.py update --description "<text>"` to save the Description and log the change.
+The CLI checks the text and uses the character limit for the latest status.
+Only nate can change a Description that he saved in Studio.
+Before the first save, Description shows the report words or the words that filed the item.
 An After link sets the Blocked mark and keeps the state.
 When only completed After links hold the item, the List clears Blocked and starts the item.
 The List then sends its owner one message with the done items (List 1114). A failed send keeps the item Working.

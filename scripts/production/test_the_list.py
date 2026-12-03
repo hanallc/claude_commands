@@ -447,6 +447,10 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(the_list.load(destination.keeper, item.id), item)
         path = the_list.folder(destination.keeper) / f"{item.id}.md"
         before = path.read_bytes(), path.stat().st_mtime_ns
+        status_limit = LIST_TEXT_LIMITS["max_chars.latest_status"]
+        settings = self.list_config.read_text().replace(f"max_chars.latest_status={status_limit}",
+                                                        "max_chars.latest_status=70000")
+        _ = self.list_config.write_text(settings)
         too_large = (r"\Athe_list: The description must leave room for an edit in the List page's "
                      rf"{the_list.LIST_POST_MAX_BYTES:,}-byte form limit\.\n\Z")
         cases = (
@@ -463,6 +467,15 @@ class TheListTests(unittest.TestCase):
         saved = the_list.save_description(destination.keeper, item.id, "b" * 32, report.words, " A longer ask.\n\nTwo parts. ")
         self.assertEqual((saved.description, the_list.item_description(saved)), ("A longer ask.\n\nTwo parts.",) * 2)
         self.assertEqual(the_list.load(destination.keeper, item.id), saved)
+        self.assertEqual(saved.log[-1].source, "nate")
+        self.assertEqual(saved.log[-1].what, the_list.FieldChange("Updated", {"description": saved.description}))
+        for source in ("morty", "nate"):
+            with self.subTest(source=source):
+                result = self.command("update", "--id", item.id, "--source", source, "--description", "Agent words.",
+                                      "--next-step", "Check the new words.")
+                self.assertEqual(result, (1, "", "the_list: Nate saved this description in Studio. "
+                                                 + "Only Nate can change it there.\n"))
+                self.assertEqual(the_list.load(destination.keeper, item.id), saved)
         self.assertEqual(the_list.item_description(self.add()), "")
 
         encoded = "é" * 9_000
@@ -995,6 +1008,11 @@ class TheListTests(unittest.TestCase):
         code, _, errors = self.command(*update, "--add-evidence", "Read /tmp/screen.png.")
         self.assertEqual(code, 1)
         self.assertIn("omit-file-path: /tmp/screen.png", errors)
+        self.assertEqual(the_list.load(MORTY.id, identity), item)
+
+        code, _, errors = self.command(*update, "--description", "Read /tmp/proof.txt.")
+        self.assertEqual(code, 1)
+        self.assertIn("omit-file-path: /tmp/proof.txt", errors)
         self.assertEqual(the_list.load(MORTY.id, identity), item)
 
         code, _, errors = self.command(*update, "--add-evidence", "Both labels are visible.")
@@ -2358,6 +2376,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             ("next-step", "next_step", "max_chars.next_step"),
             ("add-evidence", "evidence", "max_chars.evidence_line"),
             ("evidence", "evidence", "max_chars.evidence_line"),
+            ("description", "description", "max_chars.latest_status"),
         )
         for option, field, key in cases:
             limit = LIST_TEXT_LIMITS[key]
@@ -2367,7 +2386,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             if option == "evidence":
                 at_limit += "\nA second line."
                 over_limit = "A first line.\n" + over_limit
-            for action in ("add", "update"):
+            for action in ("update",) if option == "description" else ("add", "update"):
                 with self.subTest(action=action, option=option):
                     if action == "add":
                         command = ("add", "--item-type", "Task", "--source", "nate", "--title", "Check the limit", "--owner", RUNNER.id)
@@ -2668,7 +2687,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     + f"Run `{launcher} update --id L{number}` to update it. "
                     + "Use any of `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, "
                     + "`--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, "
-                    + "`--evidence`, `--add-evidence`, `--needs-me-sentence`, `--item-type`, `--mark`, `--clear-mark`."))
+                    + "`--evidence`, `--add-evidence`, `--needs-me-sentence`, `--item-type`, `--description`, "
+                    + "`--mark`, `--clear-mark`."))
                 self.assertEqual(showrunner, (RUNNER.id, f"dwight is the producer of item {number}: Build plan. "
                     + "Send design questions on this item to dwight."))
         self.assertEqual(len(self.notices), 4)
@@ -2857,7 +2877,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
             self.assertEqual(self.command("update", "--id", str(item.number), "--latest-status", "The plan is ready.",
                                           "--next-step", "Review the plan.", "--eta", "No time yet",
-                                          "--title", "Publish the plan", "--done-when", "The plan is public."),
+                                          "--title", "Publish the plan", "--done-when", "The plan is public.",
+                                          "--description", "Publish the complete plan."),
                              (0, "", ""))
             self.assertEqual(self.command("update", "--id", item.id, "--eta", "Delivered", "--source", "morty"), (0, "", ""))
         saved = the_list.load(MORTY.id, item.id)
@@ -2865,10 +2886,12 @@ the_list.fire_scheduled(timedelta(minutes=2))
                          ("The plan is ready.", "Review the plan.", the_list.EtaStatus.DELIVERED))
         self.assertEqual((saved.title, saved.done_when), ("Publish the plan", "The plan is public."))
         self.assertEqual((saved.producer, saved.owner), (OTHER.id, RUNNER.id))
+        self.assertEqual(the_list.item_description(saved), "Publish the complete plan.")
         self.assertEqual([entry.source for entry in saved.log], ["nate", "dwight", "dwight"])
         self.assertEqual(saved.log[-2].what, the_list.FieldChange("Updated", {
             "latest_status": "The plan is ready.", "next_step": "Review the plan.", "eta": the_list.EtaStatus.NO_TIME_YET,
-            "title": "Publish the plan", "done_when": "The plan is public."}))
+            "title": "Publish the plan", "done_when": "The plan is public.",
+            "description": "Publish the complete plan."}))
         for caller, supplied_source, source in ((OTHER, "morty", "dwight"), (MORTY, "check", "check")):
             with self.subTest(description_caller=caller.name):
                 item = self.add(changes={"producer": OTHER.id})
@@ -2982,6 +3005,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             for option, value in (("--eta", "Paused"), ("--state", "Working"), ("--next-check", START.isoformat()),
                                   ("--title", "New title"), ("--done-when", "The plan is public."),
                                   ("--unit", "unit-board"), ("--evidence", "An updated result."),
+                                  ("--description", "Change the description."),
                                   ("--add-evidence", "An additional result."), ("--owner", RUNNER.id),
                                   ("--blocked-by", "L2:ready"), ("--related-to", "L2")):
                 with self.subTest(option=option):
@@ -3089,8 +3113,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     self.assertEqual((result, output), (1, ""))
                     self.assertIn("producers can update only --title, --done-when, --unit, --latest-status, "
                                   + "--next-step, --eta, --state, --next-check, --owner, --related-to, --blocked-by, "
-                                  + "--evidence, --add-evidence, --needs-me-sentence, --item-type, --mark, --clear-mark, "
-                                  + "--description.", error)
+                                  + "--evidence, --add-evidence, --needs-me-sentence, --item-type, --description, "
+                                  + "--mark, --clear-mark.", error)
                     self.assertIn(f"Refused options: {field}", error)
                     self.assertEqual(the_list.load(MORTY.id, item.id), item)
         owner_fields = (
