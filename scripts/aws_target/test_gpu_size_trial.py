@@ -2000,10 +2000,59 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertTrue(ledger.gate_is_open(booking))
         self.assertTrue(cloud_gate.cleanup_due(booking, int(self.fake.now)))
 
+    def test_assigned_nextest_reports_the_spot_reason_while_cleanup_is_pending(self) -> None:
+        claim = 'a' * 32
+        self.fake.lose_nextest_result = True
+        self.fake.state_reason = {'Code': 'Server.SpotInstanceTermination', 'Message': 'Spot capacity was reclaimed'}
+
+        def shut_down(_region: str, instance: str) -> None:
+            self.fake.instances[instance] = 'shutting-down'
+
+        self.fake.on_instance_read = shut_down
+        with (redirect_stderr(StringIO()), self.assertRaisesRegex(ValueError, '^Spot reclaimed: Spot capacity was reclaimed')):
+            _ = self.run_assigned_nextest_with_pending_cleanup(claim)
+
+        self.assertTrue(trial.assigned_gpu_cleanup_pending(claim))
+        self.assertFalse(trial.assigned_gpu_cleanup_confirmed(claim))
+
+    def test_unreadable_launch_record_keeps_the_gpu_claim_until_reconciliation(self) -> None:
+        claim = 'a' * 32
+        self.fake.lose_nextest_result = True
+
+        def damage_launch(_region: str, instance: str) -> None:
+            self.fake.instances[instance] = 'shutting-down'
+            attempt = ledger.text(self.fake.launches[-1], 'ClientToken')
+            box = trial.gpu_box(trial.trial_root() / claim, claim, 'g6.2xlarge', attempt)
+            _ = (box / 'launch.json').write_text('{')
+            self.fake.on_instance_read = lambda _region, _instance: None
+
+        self.fake.on_instance_read = damage_launch
+        start_reconcile = cloud_gate.GateWorker.start_reconcile
+        with (mock.patch.object(self.worker.gates, 'start_reconcile',
+                  side_effect=lambda: start_reconcile(self.worker.gates)),
+              mock.patch.object(cloud_gate, 'start_reconcile_service') as reconcile,
+              redirect_stderr(StringIO()), self.assertRaises(ValueError)):
+            _ = self.run_assigned_nextest_with_pending_cleanup(claim)
+
+        book = ledger.CostLedger(target_config.ssh_target_state_directory('aws'))
+        booking, = book.read_snapshot().gate_reservations
+        self.assertIsInstance(booking.cleanup, ledger.GateCleanupPending)
+        reconcile.assert_called_once()
+        self.assertTrue(trial.assigned_gpu_cleanup_pending(claim))
+        self.assertFalse(trial.assigned_gpu_cleanup_confirmed(claim))
+
+        self.fake.instances['i-fixture-1'] = 'terminated'
+        with mock.patch.object(self.worker.gates, 'book', book):
+            self.worker.gates.reconcile()
+
+        self.assertTrue(trial.assigned_gpu_cleanup_confirmed(claim))
+        settled, = book.read_snapshot().gate_reservations
+        self.assertFalse(ledger.gate_is_open(settled))
+
     def test_assigned_nextest_refuses_an_unconfirmed_cleanup_without_a_result(self) -> None:
         self.fake.lose_nextest_result = True
         with (redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors,
-              self.assertRaisesRegex(ValueError, '^The Hana GPU service has no cleanup confirmation$')):
+              self.assertRaisesRegex(ValueError, '^The Hana GPU box reached its stop time without a result')):
             _ = self.run_assigned_nextest_with_pending_cleanup('b' * 32)
         self.assertEqual(output.getvalue(), '')
         self.assertNotIn('end of the machine requested, not yet confirmed', errors.getvalue())
@@ -2011,7 +2060,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
     def test_incomplete_nextest_result_stays_a_failure_with_cleanup_pending(self) -> None:
         self.fake.nextest_status = 'incomplete'
         with (redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors,
-              self.assertRaisesRegex(ValueError, '^The Hana GPU service has no cleanup confirmation$')):
+              self.assertRaisesRegex(ValueError, '^GPU box termination remains unconfirmed; the next box cannot launch$')):
             _ = self.run_assigned_nextest_with_pending_cleanup('c' * 32, stale_complete_receipt=True)
         self.assertEqual(output.getvalue(), '')
         self.assertNotIn(trial.PENDING_END_NOTICE, errors.getvalue())
@@ -3764,8 +3813,8 @@ sys.exit(status)
 
     def test_uncertain_termination_preserves_the_first_error(self) -> None:
         cleanup_error = 'GPU box termination remains unconfirmed; the next box cannot launch'
-        cleanup_failure = 'Cannot read the fixture launch record'
-        read_json = trial.read_json
+        cleanup_failure = 'Cannot read the fixture cleanup state'
+        cleanup = self.worker.cleanup
         self.fake.unconfirmed = True
         cases = (
             ('result-read-failed', False),
@@ -3783,13 +3832,13 @@ sys.exit(status)
                 booking_start = len(self.book.read_snapshot().gate_reservations)
                 self.fake.fail_result = True
 
-                def read_launch(path: Path) -> dict[str, object]:
-                    if fail_cleanup and path.name == 'launch.json':
+                def finish_cleanup(path: Path) -> bool:
+                    if fail_cleanup:
                         raise OSError(cleanup_failure)
-                    return read_json(path)
+                    return cleanup(path)
 
                 with (redirect_stdout(StringIO()),
-                      mock.patch.object(trial, 'read_json', new=read_launch),
+                      mock.patch.object(self.worker, 'cleanup', new=finish_cleanup),
                       self.assertRaisesRegex(ValueError, 'termination remains unconfirmed') as raised):
                     self.worker.execute(folder, self.deployment)
 

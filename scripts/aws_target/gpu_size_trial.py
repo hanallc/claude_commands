@@ -2086,6 +2086,11 @@ class GpuTrialWorker:
         trial_id = str(read_json(folder / 'manifest.json')['trial'])
         attempts: list[cloud_gate.GateCleanupAttempt] = []
         for reservation in self.open_trial_bookings(trial_id):
+            # Use the ledger when it identifies the box and region.
+            if (isinstance(reservation.cleanup, ledger.GateCleanupPending)
+                    or isinstance(reservation.state, ledger.GateRunning) and reservation.region):
+                attempts.append(cloud_gate.GateCleanupAttempt(reservation, {}, False))
+                continue
             box = gpu_box(folder, trial_id, reservation.instance_type, reservation.attempt)
             path = box / 'launch.json'
             recorded = path.is_file()
@@ -2719,12 +2724,12 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
                 if cleanup_pending:
                     print(PENDING_END_NOTICE, file=sys.stderr, flush=True)
                 return result
-        if cleanup_pending:
-            raise ValueError('The Hana GPU service has no cleanup confirmation')
-        if outcome is not None:
+        if outcome is not None and not cleanup_pending:
             raise ValueError(str(outcome.get('reason', 'The Hana GPU worker did not complete')))
         if error.is_file():
             raise ValueError(ledger.text(read_json(error), 'reason'))
+        if cleanup_pending:
+            raise ValueError('The Hana GPU service has no cleanup confirmation')
         remove_unstarted_inputs()
         raise ValueError(f'The Hana GPU worker exited with status {status} and has no result')
 
