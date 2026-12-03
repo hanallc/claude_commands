@@ -50,7 +50,8 @@ from scripts.build_queue import admission_code
 # Preserve the schema check across the imports below.
 ADMISSION_VERSION_AT_IMPORT = admission_code.admission_code_version(installed.code_root / "scripts")
 
-from scripts.aws_target import gate_dispatch, gpu_size_trial, hana_box, ledger, remote, run_cost
+from scripts.aws_target import cloud_gate, gate_dispatch, gpu_size_trial, hana_box, hana_execution, hana_result, hana_transport
+from scripts.aws_target import ledger, remote, run_cost
 from scripts.aws_target.config import account_settings_path, default_gate_types, money
 from scripts.aws_target.daily_limit import OutsideDailyLimit, command_daily_limit
 from scripts.aws_target.gate_pin import BOX_TYPE_FLAG, Pinned, command_pin
@@ -660,6 +661,7 @@ class RunningMachineFields(TypedDict):
     machine_name: NotRequired[str]
     launch: NotRequired[RunningLaunch]
     spot_price: NotRequired[RunningSpotPrice]
+    download: NotRequired[cloud_gate.DownloadFields | None]
 
 
 class RowQueueNotes(CallNotes):
@@ -735,6 +737,96 @@ def running_cost_bookings(directory: Path, _stamp: conf.ConfigurationStamp) -> t
                  if isinstance(row.state, (ledger.GateLaunchPending, ledger.GateRunning)))
 
 
+@lru_cache(maxsize=256)
+def running_gpu_booking(directory: Path, stamp: conf.ConfigurationStamp, trial: str, attempt: str,
+                        region: str, instance: str) -> ledger.GateReservation | None:
+    matches = [row for row in running_cost_bookings(directory, stamp)
+               if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == trial
+               and (row.attempt == attempt if attempt else isinstance(row.state, ledger.GateRunning))
+               and (not region or row.region == region)
+               and (not instance or isinstance(row.state, ledger.GateRunning) and row.state.instance_id == instance)]
+    return matches[0] if len(matches) == 1 else None
+
+
+@lru_cache(maxsize=256)
+def cached_aws_record(path: Path, _stamp: conf.ConfigurationStamp) -> dict[str, object]:
+    return remote.read_record(path)
+
+
+def aws_record(path: Path) -> dict[str, object]:
+    return cached_aws_record(path, conf.ConfigurationStamp.from_stat(path.stat()))
+
+
+def available_aws_record(path: Path) -> dict[str, object]:
+    try:
+        return aws_record(path)
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def record_text(record: dict[str, object], key: str) -> str:
+    value = record.get(key)
+    return value if isinstance(value, str) else ""
+
+
+@lru_cache(maxsize=256)
+def cached_gpu_record(path: Path, _stamp: conf.ConfigurationStamp) -> dict[str, object]:
+    return gpu_size_trial.read_json(path)
+
+
+def available_gpu_record(path: Path) -> dict[str, object]:
+    try:
+        return cached_gpu_record(path, conf.ConfigurationStamp.from_stat(path.lstat()))
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+@lru_cache(maxsize=128)
+def gpu_online_inputs(path: Path, stamp: conf.ConfigurationStamp) -> tuple[dict[str, object], int | None]:
+    online = cached_gpu_record(path, stamp)
+    return online, gpu_size_trial.gpu_bundle_size(online)
+
+
+def running_download(size: int | None, source: str, destination: str) -> cloud_gate.DownloadFields | None:
+    version = ()
+    if source and destination and source != destination and size is not None:
+        active = conf.path("cloud_gate")
+        repository = conf.repository_root() / "config" / active.name
+        version = tuple((path, conf.file_stamp(path)) for path in (active, repository))
+    return cached_running_download(size, source, destination, version)
+
+
+@lru_cache(maxsize=128)
+def cached_running_download(size: int | None, source: str, destination: str,
+                            _version: tuple[tuple[Path, conf.ConfigurationStamp | conf.UnstampedConfiguration], ...]
+                            ) -> cloud_gate.DownloadFields | None:
+    try:
+        estimate = cloud_gate.estimate_transfer(size, source, destination)
+    except (ValueError, ArithmeticError):
+        return None
+    return estimate.fields() if estimate else None
+
+
+def saved_download(record: dict[str, object]) -> cloud_gate.DownloadFields | None:
+    try:
+        download = ledger.mapping(record.get("download"))
+        size = ledger.nonnegative_integer(download, "size_bytes") if download.get("size_bytes") is not None else None
+        usd = ledger.text(download, "usd")
+        _ = money(usd)
+    except (ValueError, ArithmeticError):
+        return None
+    return {"size_bytes": size, "usd": usd}
+
+
+@lru_cache(maxsize=64)
+def hana_journal_source(path: Path, _stamp: conf.ConfigurationStamp) -> tuple[hana_result.HanaAttemptKey, str]:
+    journal = remote.read_record(path)
+    request = ledger.mapping(journal.get("request"))
+    key = hana_result.decode_attempt_key(request.get("key"))
+    manifest = ledger.mapping(journal.get("source_update_manifest", request.get("manifest")))
+    return key, ledger.text(manifest, "bundle_sha256")
+
+
 @lru_cache(maxsize=1)
 def gpu_runner_parser() -> argparse.ArgumentParser:
     return build_targets.parser()
@@ -778,14 +870,27 @@ class RunningAwsPrices:
         return target_config.ssh_target_state_directory("aws").resolve()
 
     @cached_property
+    def bookings_stamp(self) -> conf.ConfigurationStamp | conf.UnstampedConfiguration:
+        return conf.file_stamp(ledger.CostLedger(self.directory).path)
+
+    @cached_property
     def bookings(self) -> tuple[ledger.GateReservation, ...]:
-        stamp = conf.file_stamp(ledger.CostLedger(self.directory).path)
+        stamp = self.bookings_stamp
         if not isinstance(stamp, conf.ConfigurationStamp):
             return ()
         try:
             return running_cost_bookings(self.directory, stamp)
         except (OSError, ValueError, RecursionError):
             return ()
+
+    def gpu_booking(self, trial: str, attempt: str = "", region: str = "", instance: str = "") -> ledger.GateReservation | None:
+        stamp = self.bookings_stamp
+        if not isinstance(stamp, conf.ConfigurationStamp):
+            return None
+        try:
+            return running_gpu_booking(self.directory, stamp, trial, attempt, region, instance)
+        except (OSError, ValueError, RecursionError):
+            return None
 
     def assignment(self, step: admission_records.RunningStep, target: str,
                    provider: Literal["scaler", "ssh"]
@@ -886,14 +991,18 @@ class RunningAwsPrices:
 
     def gpu_box_fields(self, trial: Path, claim_id: str) -> RunningMachineFields:
         """Read the box named by the online selection or its running booking."""
-        fallback: ledger.GateReservation | None = None
+        booking: ledger.GateReservation | None = None
+        online: dict[str, object] = {}
+        bundle_size: int | None = None
+        online_path = trial / "online.json"
         try:
             try:
-                online = gpu_size_trial.read_json(trial / "online.json")
+                online, bundle_size = gpu_online_inputs(online_path, conf.ConfigurationStamp.from_stat(online_path.lstat()))
             except FileNotFoundError:
-                fallback, = (row for row in self.bookings if isinstance(row.state, ledger.GateRunning)
-                             and isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == claim_id)
-                size, attempt = fallback.instance_type, fallback.attempt
+                booking = self.gpu_booking(claim_id)
+                if booking is None:
+                    return {}
+                size, attempt = booking.instance_type, booking.attempt
             else:
                 if online.get("trial") != claim_id:
                     return {}
@@ -906,26 +1015,34 @@ class RunningAwsPrices:
             return {}
 
         fields: RunningMachineFields = {"machine_name": size}
-        try:
-            launch = gpu_size_trial.read_json(box / "launch.json")
-            region = ledger.text(launch, "region")
-        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        launch = available_gpu_record(box / "launch.json")
+        request = available_gpu_record(box / "request.json")
+        if request.get("trial") != claim_id or request.get("attempt") != attempt:
+            request = {}
+        launch_region = record_text(launch, "region")
+        request_region = record_text(request, "region")
+        region = launch_region or request_region or record_text(online, "region")
+        reported_instance = launch.get("instance")
+        instance = reported_instance if isinstance(reported_instance, str) else ""
+        if booking is not None and (not isinstance(booking.state, ledger.GateRunning)
+                or region and region != booking.region or instance and instance != booking.state.instance_id):
             return fields
-        instance = launch.get("instance")
-        if fallback is not None:
-            if (not isinstance(fallback.state, ledger.GateRunning) or region != fallback.region
-                    or instance and instance != fallback.state.instance_id):
-                return fields
-            instance = fallback.state.instance_id
-        if not isinstance(instance, str) or not instance:
-            instance = next((row.state.instance_id for row in self.bookings
-                if isinstance(row.state, ledger.GateRunning) and row.attempt == attempt
-                and row.region == region and isinstance(row.trial, ledger.GateTrialBudget)
-                and row.trial.trial_id == claim_id), "")
-        if instance:
+        download = saved_download(request) if region == request_region else None
+        if booking is None and (download is None or not instance):
+            booking = self.gpu_booking(claim_id, attempt, region, instance)
+        if booking is not None:
+            region = region or booking.region
+            if isinstance(booking.state, ledger.GateRunning):
+                instance = booking.state.instance_id
+            if download is None and isinstance(transfer := booking.gpu_bundle_transfer, ledger.GpuBundleTransfer):
+                download = cloud_gate.TransferEstimate(transfer.size_bytes, transfer.usd).fields()
+        if instance and region:
             fields["launch"] = self.launch_timing(region, instance, launch.get("launched_at"))
             if isinstance(launched_size := launch.get("instance_type"), str) and EC2_INSTANCE_TYPE.fullmatch(launched_size):
                 fields["machine_name"] = launched_size
+        if download is None and region and (source := record_text(online, "bucket_region")):
+            download = running_download(bundle_size, source, region)
+        fields["download"] = download
         try:
             price = ledger.mapping(launch.get("spot_price"))
             rate = money(str(price.get("usd_per_hour")))
@@ -979,14 +1096,17 @@ class RunningAwsPrices:
             return hana_box.HanaUnprovisioned()
 
     def hana_cpu(self, step: admission_records.RunningStep) -> RunningMachineFields:
-        """Use the setup type when the row identifies the provisioned instance."""
+        """Read the setup type and the download for the assigned attempt."""
         size, instance = self.hana_setup.get("instance_type"), self.hana_setup.get("instance")
         if not isinstance(size, str) or not isinstance(instance, str) or not instance:
             return {}
         evidence = step.execution
-        if isinstance(evidence, execution_identity.ObservedExecution) and isinstance(
-                observed := evidence.identity, execution_identity.CloudExecution):
-            return {"machine_name": size} if observed.instance == instance else {}
+        observed = evidence.identity if isinstance(evidence, execution_identity.ObservedExecution) else None
+        fields: RunningMachineFields = {}
+        if isinstance(observed, execution_identity.CloudExecution):
+            if observed.instance != instance:
+                return {}
+            fields["machine_name"] = size
         match = self.assignment(step, "hana-aws", "ssh")
         if match is not None and isinstance(lifecycle := self.hana_lifecycle, hana_box.HanaLifecycleEvidence):
             saved, _request = match
@@ -994,8 +1114,32 @@ class RunningAwsPrices:
             if (lifecycle.deployment.instance == instance
                     and lifecycle.deployment.deployment == self.hana_setup.get("deployment")
                     and any(work.execution == claim.claim_id and work.active for work in lifecycle.claims)):
-                return {"machine_name": size}
-        return {}
+                fields["machine_name"] = size
+                if not isinstance(observed, execution_identity.CloudExecution) or observed.attempt == claim.attempt:
+                    fields["download"] = self.hana_download(claim, lifecycle)
+        return fields
+
+    def hana_download(self, claim: placement.ProviderClaimReference,
+                      lifecycle: hana_box.HanaLifecycleEvidence) -> cloud_gate.DownloadFields | None:
+        deployment = lifecycle.deployment
+        try:
+            journal = hana_execution.execution_path(self.directory, claim.claim_id)
+            key, digest = hana_journal_source(journal, conf.ConfigurationStamp.from_stat(journal.stat()))
+            if ((key.claim_id, key.episode, key.attempt) != (claim.claim_id, claim.episode, claim.attempt)
+                    or key.generation.deployment != deployment.deployment):
+                return None
+            if (isinstance(boot := lifecycle.boot, hana_box.VerifiedBoot)
+                    and (key.generation.boot_id, key.generation.start_token) != (boot.boot_id, boot.start_token)):
+                return None
+            path = hana_transport.source_download_path(self.directory / "hana", deployment.deployment, digest)
+            upload = aws_record(path)
+            if "download" in upload:
+                return saved_download(upload) if upload.get("destination_region") == deployment.region else None
+            size = ledger.nonnegative_integer(upload, "size_bytes")
+            source = ledger.text(upload, "source_region")
+        except (OSError, ValueError, RecursionError):
+            return None
+        return running_download(size, source, deployment.region)
 
     def gate_box(self, folder: Path, directory: Path, *, expected_instance: str = "") -> RunningMachineFields:
         try:
@@ -1004,26 +1148,35 @@ class RunningAwsPrices:
                 outcome = ledger.mapping(cast(object, json.loads(outcome_path.read_text())))
                 if outcome.get("status") != "pending":
                     return {}
-            launch = ledger.mapping(cast(object, json.loads((folder / "launch.json").read_text())))
-            if not launch.get("instance") and not expected_instance:
-                if "arguments" in launch:
-                    size = ledger.text(ledger.mapping(launch["arguments"]), "InstanceType")
-                else:
-                    variants = ledger.rows(launch, "variants")
-                    size = ledger.text(variants[ledger.nonnegative_integer(launch, "variant")], "instance_type")
-                return {"machine_name": size}
-            instance = ledger.text(launch, "instance")
-            if not instance or expected_instance and expected_instance != instance:
+            launch = aws_record(folder / "launch.json")
+            instance = record_text(launch, "instance")
+            if expected_instance and expected_instance != instance:
                 return {}
-            size = ledger.text(ledger.mapping(launch["arguments"]), "InstanceType")
-            region, zone = ledger.text(launch, "region"), ledger.text(launch, "zone")
+            if "arguments" in launch:
+                size = ledger.text(ledger.mapping(launch["arguments"]), "InstanceType")
+                region = record_text(launch, "region")
+            else:
+                variant = ledger.rows(launch, "variants")[ledger.nonnegative_integer(launch, "variant")]
+                size = ledger.text(variant, "instance_type")
+                region = record_text(variant, "region")
         except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
             return {}
         fields: RunningMachineFields = {"machine_name": size} if size else {}
         if not region:
             return fields
+        if "download" in launch:
+            fields["download"] = saved_download(launch)
+        else:
+            inputs = available_aws_record(folder / cloud_gate.GATE_UPLOAD_INPUTS)
+            if source := record_text(inputs, "source_region"):
+                size_bytes = inputs.get("size_bytes")
+                fields["download"] = running_download(size_bytes if type(size_bytes) is int and size_bytes >= 0 else None,
+                                                      source, region)
+        if not instance:
+            return fields
         fields["launch"] = self.launch_timing(region, instance, launch.get("launched_at"))
-        rate = self.zone_prices(directory).get((region, size, zone))
+        zone = record_text(launch, "zone")
+        rate = self.zone_prices(directory).get((region, size, zone)) if zone else None
         if rate is not None:
             fields["spot_price"] = {"usd_per_hour": format(rate.normalize(), "f"),
                                     "source": ledger.SAVED_SPOT_PRICE, "zone": zone}
@@ -5022,6 +5175,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             host_label = running_row.get("machine") or LOCAL_TARGET
             if (running_row.get("kind") == "cloud" or running_row.get("scaler_run")
                     or host_label in AWS_MACHINE_TARGETS or running_row.get("assignment_target") in AWS_MACHINE_TARGETS):
+                _ = running_row.setdefault("download", None)
                 name = running_row.get("machine_name", "")
                 if name == host_label or not EC2_INSTANCE_TYPE.fullmatch(name):
                     running_row["machine_name"] = "—"

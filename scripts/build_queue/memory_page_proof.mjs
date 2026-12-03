@@ -4394,6 +4394,7 @@ try {
               {...running,name:'hana nextest',unit:'queue',machine:'claude-aws',tokens:6,
                 machine_name:'c7a.4xlarge',started_at:tokenReview.read_at-3600,
                 launch:{launch_id:'eu-south-2:i-original',elapsed_seconds:1800},
+                download:{size_bytes:10400000000,usd:'0.8736'},
                 spot_price:{usd_per_hour:'0.60',source:'saved Spot price',zone:'eu-south-2b'}},
               {...running,name:'tools nextest',unit:'tests',machine:'natedev',machine_name:'natedev',pid:51},
             ];
@@ -4500,8 +4501,9 @@ try {
                 const cost=costCell();
                 const tokens=rows.map(row=>value(row.dataset.tip,'Tokens'));
                 const hourly=value(cost.dataset.tip,'Spot price');
+                const download=value(cost.dataset.tip,'Download');
                 const costLabels=[...document.querySelectorAll('#tip dt')].map(cell=>cell.textContent);
-                const columns={tokens,hourly,costLabels,reportResult,
+                const columns={tokens,hourly,download,costLabels,reportResult,
                   headers:[iconHeader.querySelector('svg')!==null,
                     iconHeader.nextElementSibling.textContent,iconHeader.nextElementSibling.nextElementSibling.textContent],
                   tokenColumns:table.querySelectorAll('th.tokens,td.tokens').length,
@@ -4529,8 +4531,10 @@ try {
                 result('Live rate decrease');
 
                 moveClock(180);
-                await read(updateRow(lower,{spot_price:undefined}));
+                await read(updateRow(lower,{spot_price:undefined,download:null}));
                 result('Live price missing');
+                columns.unknownDownload=value(costCell().dataset.tip,'Download');
+                hideTip();
                 moveClock(240);
                 await read(lower);
                 result('Live price returns');
@@ -4667,7 +4671,9 @@ try {
             assert.equal(runColumns.tokenColumns,0);
             assert.deepEqual(runColumns.tokens,['6','—']);
             assert.equal(runColumns.hourly,'$0.60 / hr');
-            assert.deepEqual(runColumns.costLabels,['Spot price']);
+            assert.equal(runColumns.download,'9.7 GiB · $0.87');
+            assert.deepEqual(runColumns.costLabels,['Spot price','Download']);
+            assert.equal(runColumns.unknownDownload,'—');
             assert.deepEqual(runColumns.reportResult,{reads:1,draws:1,queueCommitAges:[1,2,3],shown:true});
             assert.deepEqual([runColumns.initial,runColumns.afterTick,runColumns.afterClockChange],['$0.30','$0.31','$0.32']);
             assert.equal(runColumns.feedReads,0);

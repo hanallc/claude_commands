@@ -655,6 +655,38 @@ class MemoryHoverTests(unittest.TestCase):
         cells = table.findall(".//td[@class='machine-label']/span")
         self.assertEqual([cell.text for cell in cells], ["g6.2xlarge", "—", "Feed value", "Mac"])
 
+    def test_running_gpu_and_cpu_cost_tooltips_show_the_download(self) -> None:
+        reading = {"total": 64, "read_at": 200, "walk": [
+            {"key": "gpu", "name": "nextest", "machine": "hana-gpu", "machine_name": "g6.2xlarge",
+             "assignment_target": "hana-gpu", "download": {"size_bytes": 10_400_000_000, "usd": "0.8736"},
+             "spot_price": {"usd_per_hour": "0.4"}},
+            {"key": "cpu", "name": "test affected", "kind": "cloud", "machine": "aws", "machine_name": "c7a.4xlarge",
+             "download": {"size_bytes": None, "usd": "0"}, "spot_price": {"usd_per_hour": "0.1343"}},
+            {"key": "unknown", "name": "test all", "kind": "cloud", "machine": "aws", "machine_name": "—",
+             "download": None},
+        ]}
+        table_html, tip_html = cast(tuple[str, list[str]], self.page_expression("""(renderWalk(data), [
+          $('walk').innerHTML, data.walk.map(row => tooltipHtml('run-cost:' + row.key, data))])""",
+            reading, walk=True))
+        table = ElementTree.fromstring(f"<root>{table_html}</root>")
+        cells = table.findall(".//td[@data-cost-row]")
+        self.assertEqual([cell.get("data-tip") for cell in cells], ["run-cost:gpu", "run-cost:cpu", "run-cost:unknown"])
+        self.assertEqual([list(ElementTree.fromstring(tip).itertext()) for tip in tip_html], [
+            ["Spot price", "$0.40 / hr", "Download", "9.7 GiB · $0.87"],
+            ["Spot price", "$0.1343 / hr", "Download", "— · $0.00"],
+            ["Spot price", "—", "Download", "—"],
+        ])
+
+    def test_running_cost_tooltip_requires_the_feeds_aws_download_field(self) -> None:
+        reading = {"total": 64, "read_at": 200, "walk": [
+            {"key": "priced", "name": "test affected", "kind": "cloud", "machine": "aws",
+             "machine_name": "c7a.4xlarge", "spot_price": {"usd_per_hour": "0.4"}}]}
+        html = self.page_expression("(renderWalk(data), $('walk').innerHTML)", reading, walk=True)
+        table = ElementTree.fromstring(f"<root>{html}</root>")
+        cell = table.find(".//td[@data-cost-row='priced']")
+        assert cell is not None
+        self.assertIsNone(cell.get("data-tip"))
+
     def test_older_same_name_rows_omit_a_filtered_showrunner(self) -> None:
         cases: tuple[tuple[str, dict[str, object]], ...] = (
             ("native Mac", {"kind": "mac-build", "machine": "mac"}),

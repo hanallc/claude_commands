@@ -39,7 +39,8 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 from scripts.accounts import outage_alerts
-from scripts.aws_target import aws_cli, config as aws_config, gate_dispatch, gpu_size_trial, hana_box, hana_result, ledger
+from scripts.aws_target import aws_cli, cloud_gate, config as aws_config, gate_dispatch, gpu_size_trial, hana_box
+from scripts.aws_target import hana_execution, hana_protocol, hana_result, hana_transport, ledger, remote
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.aws_target.hana_generation import HanaHostGeneration
 from scripts.aws_target.ledger_test_support import account_fixture_path, install_cost_settings, numeric_settings, text_setting
@@ -2217,6 +2218,29 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertEqual(replacement_id, untimed_id)
         self.assertEqual((unpriced_id, unpriced_replacement_id), (original_id, replacement_id))
 
+    def test_cpu_gate_uses_saved_upload_evidence_before_the_instance_exists(self) -> None:
+        reading, dispatch = self.scaler_type_fixture()
+        _ = write_config_fixture(dispatch.binding.account_settings, "region=eu-south-2\n")
+        _ = write_config_fixture(self.root / "cloud_gate.conf", "gpu_size_trial.transfer_usd_per_gb=0.08\n")
+        folder = self.root / "cpu-gate"
+        folder.mkdir()
+        _ = dispatch.binding.journal.write_text(wire.encode_record(replace(dispatch, folders=(folder,))))
+        cloud_gate.save(folder / cloud_gate.GATE_UPLOAD_INPUTS, {"size_bytes": 10_400_000_000, "source_region": "us-east-2"})
+        for region, expected in (("eu-south-2", Decimal("0.832")), ("us-east-2", Decimal(0)), ("", None)):
+            with self.subTest(region=region):
+                cloud_gate.save(folder / "launch.json", {"variant": 0,
+                    "variants": [{"region": region, "instance_type": "c7a.4xlarge"}]})
+                linked, unlinked = (row for row in self.read_aws_rows_without_processes(reading)["walk"]
+                                    if row.get("scaler_run"))
+                self.assertNotIn("launch", linked)
+                self.assertIsNone(unlinked.get("download"))
+                download = linked.get("download")
+                if expected is None:
+                    self.assertIsNone(download)
+                else:
+                    assert download is not None
+                    self.assertEqual((download["size_bytes"], Decimal(download["usd"])), (10_400_000_000, expected))
+
     def test_running_cost_retries_a_failed_ledger_read_without_a_file_change(self) -> None:
         now = 200_000
         book = ledger.CostLedger(target_config.ssh_target_state_directory("aws").resolve())
@@ -2371,6 +2395,55 @@ process.stdout.write($("leftover-rows").innerHTML);
                 self.assertIn(f'<span class="machine" data-machine="aws-hana">{expected}</span>', table)
                 self.assertNotIn(">aws-hana</span>", table)
 
+    def test_hana_cpu_download_uses_the_archive_in_its_attempt_request(self) -> None:
+        _ = write_config_fixture(self.root / "cloud_gate.conf", "gpu_size_trial.transfer_usd_per_gb=0.08\n")
+        reading, claim, _ = self.running_ssh_fixture("hana-aws", "aws-hana", "check")
+        directory = target_config.ssh_target_state_directory("aws")
+        deployment = hana_box.DeploymentIdentity("hana-deployment", "i-hana", "sir-hana", "eu-south-2")
+        atomic_file.write_text_atomic(directory / "hana" / "setup.json", json.dumps(
+            {"deployment": deployment.deployment, "instance": deployment.instance, "instance_type": "c7a.4xlarge"}))
+        active = hana_box.HanaLifecycleEvidence(deployment, hana_box.Lifecycle.READY, hana_box.VerifiedBoot("boot", "start"),
+            hana_box.NoOperation(), hana_box.NoDeliveredPermit(), (hana_box.WorkClaim(claim.claim_id, "token", 100, True),), 100)
+        key = hana_result.HanaAttemptKey(claim.episode, claim.attempt, claim.claim_id,
+                                       HanaHostGeneration(deployment.deployment, "start", "boot"))
+        digest = "b" * 64
+        manifest = hana_protocol.SourceManifest(1, "hana", "a" * 40, digest,
+            "https://bucket.s3.us-east-2.amazonaws.com/source", (), ("cargo", "check"), (), (), "c" * 64,
+            runtime_abi=hana_protocol.RUNTIME_ABI)
+        request = hana_protocol.HanaExecutionRequest(key, manifest, 1, execution_identity.SourceKeyKnown("hana-source"),
+            manifest.argv, hana_result.LogicalStepLink("call", key.episode))
+        journal = hana_execution.execution_path(directory, claim.claim_id)
+        upload = hana_transport.source_download_path(directory / "hana", deployment.deployment, digest)
+        atomic_file.write_text_atomic(upload, json.dumps({"size_bytes": 2_000_000_000, "source_region": "us-east-2"}))
+        other = replace(request, key=replace(key, attempt="other-attempt"))
+        with mock.patch.object(hana_box.HanaController, "read_saved_lifecycle", return_value=active):
+            for saved, expected in ((other, None), (request, {"size_bytes": 2_000_000_000, "usd": "0.16"})):
+                atomic_file.write_text_atomic(journal, json.dumps({"request": hana_protocol.request_fields(saved)}))
+                page = self.read_aws_rows_without_processes(reading)
+                row, = (row for row in page["walk"] if row.get("machine") == "aws-hana")
+                self.assertIn("download", row)
+                self.assertEqual(row.get("download"), expected)
+
+        original = {"size_bytes": 2_000_000_000, "usd": "0.27"}
+        complete = {"size_bytes": 4_000_000_000, "usd": "0.54"}
+        repair = replace(request, manifest=replace(manifest, bundle_sha256="d" * 64))
+        repair_upload = hana_transport.source_download_path(directory / "hana", deployment.deployment,
+                                                           repair.manifest.bundle_sha256)
+        for path, download in ((upload, original), (repair_upload, complete)):
+            atomic_file.write_text_atomic(path, json.dumps({"destination_region": deployment.region, "download": download}))
+        saved_request = {"request": hana_protocol.request_fields(request)}
+        repaired = {**saved_request, "source_update_attempted": True,
+                    "source_update_manifest": hana_protocol.request_fields(repair)["manifest"]}
+        with (mock.patch.object(hana_box.HanaController, "read_saved_lifecycle", return_value=active),
+              mock.patch.object(remote, "read_record", wraps=remote.read_record) as read):
+            for count, (record, expected) in enumerate(((saved_request, original), (repaired, complete)), start=1):
+                atomic_file.write_text_atomic(journal, json.dumps(record))
+                for _ in range(2):
+                    page = self.read_aws_rows_without_processes(reading)
+                    row, = (row for row in page["walk"] if row.get("machine") == "aws-hana")
+                    self.assertEqual(row.get("download"), expected)
+                self.assertEqual(read.call_args_list.count(mock.call(journal)), count)
+
     def test_running_gpu_cost_uses_the_selected_trial_box(self) -> None:
         reading, claim, _ = self.running_ssh_fixture("hana-gpu", "hana-gpu", "nextest")
         now = reading.explanation.now
@@ -2394,7 +2467,8 @@ process.stdout.write($("leftover-rows").innerHTML);
                 row, = (row for row in page["walk"] if row.get("machine") == target)
                 self.assertEqual(row.get("machine_name"), size)
                 self.assertNotIn("launch", row)
-        _ = (box / "request.json").write_text(json.dumps({"instance_type": size, "attempt": attempt}))
+        _ = (box / "request.json").write_text(json.dumps({"instance_type": size, "attempt": attempt,
+            "trial": claim.claim_id, "region": "eu-south-2", "download": {"size_bytes": 2_000_000_000, "usd": "0.16"}}))
         _ = (first_box / "request.json").write_text(json.dumps({"instance_type": size, "attempt": "refused"}))
         _ = (first_box / "launch.json").write_text(json.dumps({"region": "us-east-2", "zone": "us-east-2a"}))
 
@@ -2452,6 +2526,104 @@ process.stdout.write($("leftover-rows").innerHTML);
             row, = (row for row in page["walk"] if row.get("machine") == target)
             self.assertEqual(row.get("machine_name"), "—")
             self.assertNotIn("launch", row)
+
+    def test_gpu_download_uses_the_cached_request_without_reading_the_ledger(self) -> None:
+        reading, claim, _ = self.running_ssh_fixture("hana-gpu", "hana-gpu", "nextest")
+        trial = gpu_size_trial.trial_root() / claim.claim_id
+        size, attempt = "g6.2xlarge", "a" * 64
+        box = gpu_size_trial.gpu_box(trial, claim.claim_id, size, attempt)
+        box.mkdir(parents=True)
+        cloud_gate.save(trial / "online.json", {"trial": claim.claim_id, "types": [size], "selected_attempt": attempt,
+                        "bucket_region": "us-east-2", "region": "eu-south-2"})
+        download = {"size_bytes": 10_400_000_000, "usd": "0.8736"}
+        request = box / "request.json"
+        cloud_gate.save(request, {"trial": claim.claim_id, "attempt": attempt, "region": "eu-south-2", "download": download})
+        book = ledger.CostLedger(target_config.ssh_target_state_directory("aws"))
+        book.path.parent.mkdir(parents=True, exist_ok=True)
+        with (mock.patch.object(ledger.CostLedger, "read_snapshot", side_effect=AssertionError("Read the cost ledger")),
+              mock.patch.object(cloud_gate, "estimate_transfer", side_effect=AssertionError("Repriced the attempt")),
+              mock.patch.object(gpu_size_trial, "read_json", wraps=gpu_size_trial.read_json) as read):
+            for instance in ("i-gpu", "i-next-gpu"):
+                with self.subTest(instance=instance):
+                    cloud_gate.save(book.path, {"changed": instance})
+                    cloud_gate.save(box / "launch.json", {"instance": instance, "region": "eu-south-2"})
+                    row, = (row for row in self.read_aws_rows_without_processes(reading)["walk"]
+                            if row.get("machine") == "hana-gpu")
+                    self.assertEqual(row.get("download"), download)
+            self.assertEqual(read.call_args_list.count(mock.call(request)), 1)
+
+    def test_cached_gpu_records_refuse_symbolic_links(self) -> None:
+        claim, size, attempt, region = "hana-claim", "g6.2xlarge", "a" * 64, "eu-south-2"
+        trial = self.root / "gpu-trial"
+        box = gpu_size_trial.gpu_box(trial, claim, size, attempt)
+        online, request, launch = trial / "online.json", box / "request.json", box / "launch.json"
+        cloud_gate.save(online, {"trial": claim, "types": [size], "selected_attempt": attempt, "region": region})
+        download = {"size_bytes": 2_000_000_000, "usd": "0.16"}
+        cloud_gate.save(request, {"trial": claim, "attempt": attempt, "region": region, "download": download})
+        cloud_gate.save(launch, {"region": region, "instance": "i-gpu"})
+        prices = memory_feed.RunningAwsPrices(self.root, 3000, 3000)
+        for path, rejected in ((online, "machine_name"), (request, "download"), (launch, "launch")):
+            with self.subTest(path=path):
+                self.assertIsNotNone(prices.gpu_box_fields(trial, claim).get(rejected))
+                target = path.with_name(path.name + ".target")
+                _ = path.rename(target)
+                path.symlink_to(target)
+                self.assertIsNone(prices.gpu_box_fields(trial, claim).get(rejected))
+                path.unlink()
+                _ = target.rename(path)
+
+    def test_gpu_download_uses_the_exact_bookings_saved_estimate(self) -> None:
+        reading, claim, _ = self.running_ssh_fixture("hana-gpu", "hana-gpu", "nextest")
+        _ = write_config_fixture(self.root / "cloud_gate.conf", "gpu_size_trial.transfer_usd_per_gb=0.08\n")
+        trial = gpu_size_trial.trial_root() / claim.claim_id
+        size, attempt, region = "g6.2xlarge", "a" * 64, "eu-south-2"
+        box = gpu_size_trial.gpu_box(trial, claim.claim_id, size, attempt)
+        online = trial / "online.json"
+        cloud_gate.save(online, {"trial": claim.claim_id, "types": [size], "selected_attempt": attempt, "region": region,
+            "bucket_region": "us-east-2", "bundle_sizes": {"closure.export": 2_000_000_000}})
+        cloud_gate.save(box / "request.json", {"trial": claim.claim_id, "attempt": attempt, "region": region, "download": None})
+        now = int(reading.explanation.now)
+        book = ledger.CostLedger(target_config.ssh_target_state_directory("aws"))
+        booking = ledger.GateReservation(attempt, now - 5, now + 3600, Decimal("0.5"), Decimal(0),
+            state=ledger.GateRunning("i-gpu"), instance_type=size, region=region,
+            trial=ledger.GateTrialBudget(claim.claim_id, Decimal(1)),
+            gpu_bundle_transfer=ledger.GpuBundleTransfer(2_000_000_000, Decimal("0.33")))
+        with book.transaction() as evidence:
+            evidence.gate_reservations.extend((replace(booking, attempt="b" * 64, state=ledger.GateLaunchPending(),
+                gpu_bundle_transfer=ledger.GpuBundleTransfer(3_000_000_000, Decimal("0.42"))), booking))
+        with mock.patch.object(ledger.CostLedger, "read_snapshot", autospec=True,
+                               side_effect=ledger.CostLedger.read_snapshot) as read:
+            for selection_saved in (True, True, False):
+                if not selection_saved:
+                    online.unlink()
+                page = self.read_aws_rows_without_processes(reading)
+                row, = (row for row in page["walk"] if row.get("machine") == "hana-gpu")
+                self.assertEqual(row.get("download"), {"size_bytes": 2_000_000_000, "usd": "0.33"})
+            self.assertEqual(read.call_count, 1)
+
+    def test_running_download_cache_uses_the_current_transfer_rate(self) -> None:
+        configuration = self.root / "cloud_gate.conf"
+        for rate, usd in (("0.08", "0.16"), ("0.15", "0.30")):
+            _ = write_config_fixture(configuration, f"gpu_size_trial.transfer_usd_per_gb={rate}\n")
+            self.assertEqual(memory_feed.running_download(2_000_000_000, "us-east-2", "eu-south-2"),
+                             {"size_bytes": 2_000_000_000, "usd": usd})
+
+    def test_gpu_uses_the_selected_region_and_reports_zero_without_a_bundle_size(self) -> None:
+        reading, claim, _ = self.running_ssh_fixture("hana-gpu", "hana-gpu", "nextest")
+        trial = gpu_size_trial.trial_root() / claim.claim_id
+        trial.mkdir(parents=True)
+        online: dict[str, object] = {"trial": claim.claim_id, "types": ["g6.2xlarge"],
+            "selected_attempt": "a" * 64, "bucket_region": "us-east-2"}
+        _ = write_config_fixture(self.root / "cloud_gate.conf", "gpu_size_trial.transfer_usd_per_gb=0.08\n")
+        for selection, expected in (({}, None), ({"region": "us-east-2"}, {"size_bytes": None, "usd": "0"}),
+                ({"region": "eu-south-2", "bundle_sizes": {"closure.export": 6_000_000_000, "payload.tar": 4_000_000_000}},
+                 {"size_bytes": 10_000_000_000, "usd": "0.80"})):
+            with self.subTest(selection=selection):
+                cloud_gate.save(trial / "online.json", {**online, **selection})
+                row, = (row for row in self.read_aws_rows_without_processes(reading)["walk"]
+                        if row.get("machine") == "hana-gpu")
+                self.assertEqual(row.get("download"), expected)
+                self.assertNotIn("launch", row)
 
     def read_aws_rows_without_processes(self, reading: admission_records.QueueRead,
                                        *, snapshot_age: float = 0) -> memory_feed.MemoryPage:

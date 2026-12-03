@@ -3182,6 +3182,18 @@ Before selection, it uses a single type in the trial's `request.json` or the run
 After launch, `launch.json` supplies the actual instance type when it has that field.
 The feed reads `launched_at` and `spot_price` from the box's `launch.json`.
 The Cost cell uses the saved hourly price and increases while the box runs on the live page.
+Each AWS Cost tooltip shows the hourly Spot price and the download size and cost.
+The GPU worker saves the estimate in the selected attempt's `request.json` before booking the box.
+The feed uses the exact booking's saved estimate when the GPU request has no estimate.
+The CPU gate saves the byte count and bucket region after it uploads the inputs.
+The CPU gate saves the estimate when it records the launch region.
+The CPU gate continues if the upload record write fails, and the tooltip shows `Download —`.
+The feed uses the current Hana CPU source digest to find its saved estimate.
+The feed can show an estimate before AWS assigns an instance ID.
+The shared estimator uses `gpu_size_trial.transfer_usd_per_gb` for downloads between regions.
+The feed recalculates estimates from unsaved prices when the rate configuration changes.
+For a same-region download, the estimator returns $0.00 even when the size is unknown.
+The tooltip shows `—` for an unknown price, download size, or estimate.
 
 Before a CPU gate selects a box, the feed shows the pin or the only eligible configured type.
 When the gate records a selection, the feed shows that type from the linked `launch.json`.

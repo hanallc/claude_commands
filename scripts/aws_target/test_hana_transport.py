@@ -13,7 +13,7 @@ from unittest import mock
 
 from scripts.aws_target import hana_provider, hana_transport
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable
-from scripts.aws_target.ledger_test_support import install_aws_fixture_settings
+from scripts.aws_target.ledger_test_support import install_aws_fixture_settings, override_fixture_settings
 from scripts.lib import conf
 from scripts.lib.build_copies_test_support import private_copy_config
 
@@ -30,6 +30,10 @@ class HanaTransportPolicyTests(unittest.TestCase):
                     '# whole: 1..\naws_timeout_s=7\n# whole: 1..\nsource_upload_timeout_s=77\n'
                     + '# whole: 1..604800\nsource_url_seconds=3600\n')
                 configuration = conf.read(settings)
+                override_fixture_settings(conf.path('cloud_gate'), '# range: 0..\ngpu_size_trial.transfer_usd_per_gb=0.08')
+                setup = root / 'hana' / 'setup.json'
+                setup.parent.mkdir()
+                _ = setup.write_text(json.dumps({'deployment': 'fixture-deployment', 'region': 'eu-south-2'}))
                 calls: list[tuple[str, float]] = []
                 objects: dict[str, bytes] = {}
                 def execute(arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float,
@@ -56,9 +60,20 @@ class HanaTransportPolicyTests(unittest.TestCase):
                 _ = payload.write_bytes(b'fixture bundle')
                 digest = 'a' * 64
                 transport.put_if_absent(digest, payload)
+                download = root / 'hana' / 'source-downloads' / 'fixture-deployment' / (digest + '.json')
+                record = {'size_bytes': 14, 'source_region': 'us-east-2', 'destination_region': 'eu-south-2',
+                          'download': {'size_bytes': 14, 'usd': '0.00000000112'}}
+                self.assertEqual(json.loads(download.read_bytes()), record)
                 _ = payload.write_bytes(b'changed fixture bundle')
                 transport.put_if_absent(digest, payload)
+                self.assertEqual(json.loads(download.read_bytes()), record)
                 self.assertEqual(objects['source/fixture-deployment/' + digest], b'fixture bundle')
+                _ = payload.write_bytes(b'a complete source bundle')
+                repair = 'c' * 64
+                transport.put_if_absent(repair, payload)
+                repair_download = download.with_name(repair + '.json')
+                self.assertEqual(json.loads(repair_download.read_bytes()), {**record, 'size_bytes': 24,
+                    'download': {'size_bytes': 24, 'usd': '0.00000000192'}})
                 url = transport.signed_get(digest)
                 self.assertIn('/source/fixture-deployment/' + digest, url)
                 self.assertTrue(all(timeout == (77 if operation == 'put-object' else 7) for operation, timeout in calls))

@@ -1906,6 +1906,16 @@ def saved_shared_inputs(folder: Path, online: dict[str, object], manifest: dict[
     return inputs
 
 
+def gpu_bundle_size(online: dict[str, object]) -> int | None:
+    """Count the saved bundle archives that the GPU box downloads."""
+    try:
+        sizes = mapping(online.get('bundle_sizes'))
+        shared = GPU_SHARED_INPUTS if 'cargo_home_sha256' in online else ('closure.export',)
+        return sum(ledger.nonnegative_integer(sizes, name) for name in (*shared, 'payload.tar'))
+    except ValueError:
+        return None
+
+
 def gpu_signing_key(api: AwsCli) -> s3_presign.SigningKey:
     reply = api.call('export-credentials', '--format', 'process', service='configure')
     return s3_presign.SigningKey(ledger.text(reply, 'AccessKeyId'), ledger.text(reply, 'SecretAccessKey'),
@@ -2936,23 +2946,20 @@ class GpuTrialWorker:
             tag_expires = expires - expiry_backstop_s
             reservation_expires = expires if comparison else expires + HANA_EXPIRY_MARGIN_SECONDS
             account = conf.read(self.gates.settings_path)
+            source_region = ledger.text(online, 'bucket_region')
+            size_bytes = gpu_bundle_size(online)
+            estimate = cloud_gate.estimate_transfer(size_bytes, source_region, region)
             transfer: ledger.GpuBundleTransfer | ledger.NoGpuBundleTransfer = ledger.NoGpuBundleTransfer()
-            if region != ledger.text(online, 'bucket_region'):
-                if 'bundle_sizes' not in online:
+            if region != source_region:
+                if estimate is None or size_bytes is None:
                     raise ValueError('The uploaded GPU bundle has no saved sizes. Prepare a new trial for this region.')
-                sizes_bytes = mapping(online['bundle_sizes'])
-                bundle_names = ['closure.export', 'payload.tar']
-                if 'cargo_home_sha256' in online:
-                    bundle_names += ['source.tar', 'cargo-home.tar']
-                size_bytes = sum(ledger.nonnegative_integer(sizes_bytes, name) for name in bundle_names)
-                values = conf.read_or_repository('cloud_gate', missing_keys_from_repository=True)
-                rate = values.value('gpu_size_trial.transfer_usd_per_gb', money)
-                transfer = ledger.GpuBundleTransfer(size_bytes, Decimal(size_bytes) * rate / 10**9)
+                transfer = ledger.GpuBundleTransfer(size_bytes, estimate.usd)
             root_gib = int(str(online['root_gib']))
             poll_seconds = gate_settings.whole('gpu_size_trial_result_poll_s')
             booked_seconds = reservation_expires - now
             request: dict[str, object] = {'attempt': attempt, 'trial': online['trial'], 'mode': 'gpu-size-trial',
-                'commit': manifest['commit'], 'instance_type': size, 'started': now, 'expires': expires, 'stop_at': stop_at}
+                'commit': manifest['commit'], 'instance_type': size, 'started': now, 'expires': expires, 'stop_at': stop_at,
+                'region': region, 'download': estimate.fields() if estimate else None}
             poll_window_seconds, keys_per_check = (
                 (stop_at - now, 2) if isinstance(mode, HanaGpuRequest) else (booked_seconds, 3))
             extra_cost = gpu_box_extra_cost(gate_settings, account, region, root_gib=root_gib, booked_seconds=booked_seconds,

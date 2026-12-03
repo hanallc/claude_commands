@@ -2094,6 +2094,42 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(cloud_gate.read(self.folder / 'launch.json')['region'], 'us-west-2')
         self.assertTrue(all(row['region'] in ('us-east-2', 'us-west-2') for row in self.book.launches()))
 
+    def test_gate_records_the_uploaded_bytes_and_uses_the_bucket_region_at_launch(self) -> None:
+        override_fixture_settings(self.root / 'cloud_gate.conf', '# range: 0..\ngpu_size_trial.transfer_usd_per_gb=0.08')
+        size_bytes = 1_000_000_000
+        sent_sizes: list[int] = []
+        def upload(_bucket: str, uploads: Sequence[tuple[str, Path]]) -> None:
+            sent_sizes.extend(path.stat().st_size for _, path in uploads)
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake), self.book,
+            self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+        request_bytes = (self.folder / 'request.json').stat().st_size
+        with (self.folder / 'source.bundle').open('wb') as data:
+            _ = data.truncate(size_bytes - request_bytes - len(gate_box.GUEST.encode()))
+        with (mock.patch.object(worker, 'upload_all', side_effect=upload),
+              mock.patch.object(cloud_gate, 'estimate_transfer', wraps=cloud_gate.estimate_transfer) as estimate):
+            self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
+        self.assertEqual(sum(sent_sizes), size_bytes)
+        estimate.assert_called_once_with(size_bytes, 'us-east-2', 'fixture-region')
+        self.assertEqual(cloud_gate.read(self.folder / cloud_gate.GATE_UPLOAD_INPUTS),
+                         {'size_bytes': size_bytes, 'source_region': 'us-east-2'})
+        self.assertEqual(cloud_gate.read(self.folder / 'launch.json')['download'], {'size_bytes': size_bytes, 'usd': '0.08'})
+
+    def test_gate_launch_continues_when_the_upload_record_write_fails(self) -> None:
+        upload_record = self.folder / cloud_gate.GATE_UPLOAD_INPUTS
+        cloud_gate.save(upload_record, {'size_bytes': 1_000_000_000, 'source_region': 'fixture-region'})
+        save = cloud_gate.save
+        def save_record(path: Path, row: dict[str, object]) -> None:
+            if path == upload_record:
+                raise OSError('The upload record is read-only')
+            save(path, row)
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake), self.book,
+            self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+        with (mock.patch.object(worker, 'upload_all') as upload,
+              mock.patch.object(cloud_gate, 'save', side_effect=save_record)):
+            self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
+        upload.assert_called_once()
+        self.assertIsNone(cloud_gate.read(self.folder / 'launch.json')['download'])
+
     def current_files_fixture(self) -> None:
         repo = self.root / 'current-files-repo'
         repo.mkdir()

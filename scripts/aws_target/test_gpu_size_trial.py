@@ -2672,7 +2672,9 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             self.worker.run_trial(self.folder, self.deployment, self.fake.manifest)
 
         self.replace('region', remote)
-        with mock.patch.object(self.worker.gates, 'api', self.worker.gates.api.in_region(remote)):
+        with (mock.patch.object(self.worker.gates, 'api', self.worker.gates.api.in_region(remote)),
+              mock.patch.object(cloud_gate, 'estimate_transfer', wraps=cloud_gate.estimate_transfer) as estimate,
+              mock.patch.object(trial, 'gpu_bundle_size', wraps=trial.gpu_bundle_size) as bundle_size):
             self.worker.run_trial(self.folder, self.deployment, self.fake.manifest)
 
         booking, = self.book.read_snapshot().gate_reservations
@@ -2681,8 +2683,14 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         sizes = ledger.mapping(online['bundle_sizes'])
         size_bytes = sum(ledger.nonnegative_integer(sizes, name)
                          for name in ('closure.export', 'payload.tar', 'source.tar', 'cargo-home.tar'))
+        estimate.assert_called_once_with(size_bytes, bucket_region, remote)
+        bundle_size.assert_called_once()
         self.assertEqual(booking.gpu_bundle_transfer,
                          ledger.GpuBundleTransfer(size_bytes, size_bytes * rate / 10**9))
+        box = trial.gpu_box(self.folder, ledger.text(online, 'trial'), booking.instance_type, booking.attempt)
+        request = trial.read_json(box / 'request.json')
+        self.assertEqual(request['region'], remote)
+        self.assertEqual(request['download'], {'size_bytes': size_bytes, 'usd': format(size_bytes * rate / 10**9, 'f')})
         self.assertEqual(online.get('bucket_region'), bucket_region)
         launch, = self.fake.launches
         user_data = ledger.text(launch, 'UserData')

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Callable, Generator, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 import fcntl
@@ -19,11 +19,22 @@ import subprocess
 import tarfile
 from typing import Protocol, cast
 
-from scripts.aws_target import hana_protocol, hana_provider, hana_render, hana_source, s3_presign
+from scripts.aws_target import cloud_gate, hana_protocol, hana_provider, hana_render, hana_source, ledger, remote, s3_presign
 from scripts.aws_target.aws_cli import AwsUnavailable
 from scripts.copies import copies
 from scripts.lib import build_folders, conf, copy_record, git_files
-from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
+
+
+SOURCE_DEPLOYMENT = re.compile(r'[A-Za-z0-9_-]+')
+SOURCE_DIGEST = re.compile(r'[0-9a-f]{64}')
+
+
+def source_download_path(directory: Path, deployment: str, sha256: str) -> Path:
+    """Locate the upload record for the archive named in a Hana request."""
+    if not SOURCE_DEPLOYMENT.fullmatch(deployment) or not SOURCE_DIGEST.fullmatch(sha256):
+        raise ValueError('The Hana source download key is invalid')
+    return directory / 'source-downloads' / deployment / (sha256 + '.json')
 
 
 class SourceObjects(Protocol):
@@ -36,22 +47,24 @@ class SourceObjects(Protocol):
 class AwsSourceObjects:
     def __init__(self, provider: hana_provider.AwsHanaProvider, configuration: conf.ConfigRead,
                  deployment: str, *, clock: Callable[[], float]):
-        if not re.fullmatch(r'[A-Za-z0-9_-]+', deployment):
+        if not SOURCE_DEPLOYMENT.fullmatch(deployment):
             raise hana_protocol.SourceRefused('InvalidDeployment: source prefix is invalid')
         self.provider: hana_provider.AwsHanaProvider = provider
         self.timeout: int = configuration.whole('aws_timeout_s')
         self.upload_timeout: int = configuration.whole('source_upload_timeout_s')
         self.url_seconds: int = configuration.whole('source_url_seconds')
+        self.deployment: str = deployment
         self.prefix: str = 'source/' + deployment + '/'
         self.clock: Callable[[], float] = clock
 
     def key(self, sha256: str) -> str:
-        if not re.fullmatch(r'[0-9a-f]{64}', sha256):
+        if not SOURCE_DIGEST.fullmatch(sha256):
             raise hana_protocol.SourceRefused('InvalidDigest: source key is invalid')
         return self.prefix + sha256
 
     def put_if_absent(self, sha256: str, source: Path) -> None:
         """Use S3's conditional write instead of an existence check and upload race."""
+        already_uploaded = False
         try:
             _ = self.provider.api.call('put-object', '--bucket', self.provider.bucket, '--key', self.key(sha256),
                 '--body', str(source), '--if-none-match', '*', service='s3api', timeout_s=self.upload_timeout)
@@ -61,6 +74,31 @@ class AwsSourceObjects:
         except AwsUnavailable as error:
             if not re.search(r'\((?:PreconditionFailed|412)\)', str(error)):
                 raise
+            already_uploaded = True
+
+        directory = self.provider.directory.parent
+        path = source_download_path(directory, self.deployment, sha256)
+        try:
+            if already_uploaded and path.exists():
+                return
+            size = source.stat().st_size
+            source_region = self.provider.api.region
+            destination_region = ''
+            estimate = None
+            with suppress(OSError, ValueError, ArithmeticError, RecursionError):
+                setup = remote.read_record(directory / 'setup.json')
+                if setup.get('deployment') == self.deployment:
+                    destination_region = ledger.text(setup, 'region')
+                    estimate = cloud_gate.estimate_transfer(size, source_region, destination_region)
+            record = json.dumps({'size_bytes': size, 'source_region': source_region, 'destination_region': destination_region,
+                                 'download': estimate.fields() if estimate else None}) + '\n'
+            if already_uploaded:
+                _ = create_text_atomic(path, record)
+            else:
+                write_text_atomic(path, record, new_file_mode=0o600)
+        except OSError:
+            # The upload can proceed if the estimate is unavailable.
+            pass
 
     def signed_get(self, sha256: str) -> str:
         credentials = self.provider.api.call('export-credentials', '--format', 'process',

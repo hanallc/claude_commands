@@ -30,14 +30,14 @@ import sys
 import tempfile
 from threading import Lock, local
 import time
-from typing import BinaryIO, Final, Literal, cast, final, get_args
+from typing import BinaryIO, Final, Literal, TypedDict, cast, final, get_args
 from uuid import uuid4
 
 from scripts.aws_target import admin_secrets, gate_box, gate_dispatch, gate_source, key_refusal, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_cli import aws_error_code
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock
 from scripts.aws_target.config import (AwsOn, account_settings_path, allowed_gate_types, aws_switch, cloud_gate_off_reason,
-    gate_deployment, gate_regions, read_settings)
+    gate_deployment, gate_regions, money, read_settings)
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
                                            daily_limit_scope)
 from scripts.aws_target.gate_pin import BOX_TYPE_PIN, NO_PIN, REGION_PIN, GatePin, saved_pin
@@ -173,6 +173,36 @@ def retryable_cloud_failure(outcome: dict[str, object]) -> RetryableCloudFailure
 
 def settings() -> conf.ConfigRead:
     return conf.read_or_repository('cloud_gate')
+
+
+GATE_UPLOAD_INPUTS = 'download-inputs.json'
+
+
+class DownloadFields(TypedDict):
+    size_bytes: int | None
+    usd: str
+
+
+@dataclass(frozen=True)
+class TransferEstimate:
+    size_bytes: int | None
+    usd: Decimal
+
+    def fields(self) -> DownloadFields:
+        return {'size_bytes': self.size_bytes, 'usd': format(self.usd, 'f')}
+
+
+def estimate_transfer(size_bytes: int | None, source_region: str, destination_region: str) -> TransferEstimate | None:
+    """Estimate one input download at the configured price per decimal GB."""
+    if not source_region or not destination_region:
+        return None
+    if source_region == destination_region:
+        return TransferEstimate(size_bytes, Decimal(0))
+    if size_bytes is None:
+        return None
+    values = conf.read_or_repository('cloud_gate', missing_keys_from_repository=True)
+    rate = values.value('gpu_size_trial.transfer_usd_per_gb', money)
+    return TransferEstimate(size_bytes, Decimal(size_bytes) * rate / 10**9)
 
 
 LIFETIME_LIMIT = limit_stops.ConfigLimit('cloud_gate', 'lifetime_minutes')
@@ -1323,7 +1353,8 @@ class GateWorker:
         self.book.resolve_gate(attempt, ledger.GateRunning(instance), instance_type=size)
         return instance
 
-    def launch(self, folder: Path, request: dict[str, object], deployment: dict[str, object]) -> str | CloudDeclined:
+    def launch(self, folder: Path, request: dict[str, object], deployment: dict[str, object], *,
+               upload_record_available: bool = True) -> str | CloudDeclined:
         attempt = ledger.text(request, 'attempt')
         mode = ledger.text(request, 'mode')
         self.book.require_gate_launchable(attempt)
@@ -1371,11 +1402,16 @@ class GateWorker:
                     return CloudDeclined(NO_GATE_RUN_TIME_VARIANT)
                 launch = {'variant': 0, 'variants': [asdict(row) for row in variants],
                     'spot_price_reads': [dict(region=row.region, seconds=row.seconds, used=row.used) for row in readings]}
+            if not upload_record_available:
+                launch['download'] = None
             save(path, launch)
         if 'variants' in launch:
             variants = [GateLaunchVariant(ledger.text(row, 'region'), ledger.text(row, 'instance_type'),
                 ledger.text(row, 'subnet_id'), ledger.text(row, 'zone')) for row in ledger.rows(launch, 'variants')]
+        upload_record_available = upload_record_available and ('download' not in launch or launch['download'] is not None)
         saved_order = {key: launch[key] for key in ('variants', 'spot_price_reads', 'unauthorized_types') if key in launch}
+        if not upload_record_available:
+            saved_order['download'] = None
         unauthorized = list(cast(list[str], launch.get('unauthorized_types', [])))
         self.price_read_evidence = ledger.rows(launch, 'spot_price_reads') if 'spot_price_reads' in launch else ()
         regional_rows = {ledger.text(row, 'region'): row for row in ledger.rows(deployment, 'regions')}
@@ -1388,6 +1424,16 @@ class GateWorker:
             and row.get('error_code') in run_cost.QUOTA_REFUSALS
         }
         fresh_assignment = request.get('placement_claim') is not None
+
+        @cache
+        def download_to(region: str) -> TransferEstimate | None:
+            if not upload_record_available:
+                return None
+            with suppress(OSError, ValueError, ArithmeticError, RecursionError):
+                inputs = read(folder / GATE_UPLOAD_INPUTS)
+                size = ledger.nonnegative_integer(inputs, 'size_bytes') if inputs.get('size_bytes') is not None else None
+                return estimate_transfer(size, ledger.text(inputs, 'source_region'), region)
+            return None
 
         @cache
         def startup_seconds() -> float | GateStartupUnmeasured:
@@ -1485,6 +1531,8 @@ class GateWorker:
                 arguments['ImageId'] = ledger.text(regional, 'image')
             launch = {**saved_order, 'variant': offset, 'region': self.box_region, 'zone': zone, 'gate_time_limit_s': seconds,
                       'gate_time_limit_factor': factor, 'arguments': {'ClientToken': arguments['ClientToken'], 'InstanceType': size}}
+            if download := download_to(self.box_region):
+                launch['download'] = download.fields()
             api = self.regional_api(self.box_region)
             self.book.gate_region(attempt, self.box_region)
             self.size_vcpus = vcpus
@@ -1605,6 +1653,7 @@ class GateWorker:
 
     def _start(self, folder: Path, request: dict[str, object], deployment: dict[str, object], *,
                new_launch: bool) -> str | CloudDeclined:
+        upload_record_available = True
         with ExitStack() as stack:
             with self._cli_timing.step('launch_access'):
                 _ = stack.enter_context(self._launch_access(request, deployment))
@@ -1632,8 +1681,16 @@ class GateWorker:
                     timings = folder / 'module_seconds.json'
                     _ = timings.write_text(json.dumps(seconds, sort_keys=True))
                     uploads.append(('requests/' + attempt + '.module_seconds.json', timings))
+                try:
+                    size_bytes = sum(path.stat().st_size for _, path in uploads)
+                except OSError:
+                    size_bytes = None
                 self.upload_all(bucket, uploads)
-        return self.launch(folder, request, deployment)
+                try:
+                    save(folder / GATE_UPLOAD_INPUTS, {'size_bytes': size_bytes, 'source_region': self.api.region})
+                except OSError:
+                    upload_record_available = False
+        return self.launch(folder, request, deployment, upload_record_available=upload_record_available)
 
     def execute(self, folder: Path, request: dict[str, object], deployment: dict[str, object]) -> dict[str, object]:
         timing = _GateAttemptCliTimings(self.book.directory, request, self.clock)

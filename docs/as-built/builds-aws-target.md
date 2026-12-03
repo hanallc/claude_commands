@@ -1119,6 +1119,8 @@ The repository visibility and `clone_url` stay in place until an AWS gate proof 
 The controller packs the candidate commit and the captured `origin/main` commit with the objects in their trees.
 The pack contains no older commits or objects found only in older trees.
 The scaler uploads the pack once to the home bucket alongside the request and guest program.
+After upload, the worker saves the bucket region and total bytes in the attempt's `download-inputs.json`.
+The launch journal saves the download estimate for the selected region.
 Each launch region receives a signed GET and the expected SHA-256.
 The launch journal keeps the client token, instance type, and other launch metadata.
 The worker saves the AWS `LaunchTime` in epoch seconds as `launched_at` in `launch.json` with the instance ID.
@@ -1670,6 +1672,11 @@ At $0.02 per decimal GB, this costs $0.00014215344; the configured value rounds 
 `region_transfer_usd` holds a JSON map from far regions to their transfer USD per gate.
 Each value is about 10 MB per gate, the 2026-11-14 bill, at that region's inter-region transfer price.
 A region outside the map uses `remote_region_transfer_usd`.
+The Running table estimates a specific download from its recorded inputs and destination.
+CPU and GPU attempts use `gpu_size_trial.transfer_usd_per_gb` for downloads between regions.
+The GPU worker saves its estimate in the selected attempt's request before it creates the booking.
+The Hana CPU sender saves the byte count, bucket region, and estimate for each archive it uploads.
+A source repair has its own archive and estimate.
 Equal costs keep configured order.
 Missing or stale prices follow fresh prices.
 Without applicable fresh prices, the gate preserves configured order except for capacity cooldowns.

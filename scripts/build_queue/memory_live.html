@@ -2324,8 +2324,14 @@ function tooltipRows(key, rawData) {
   const [kind, index] = key.split(':');
   if (kind === 'aws-cost') return awsCostTip(index);
   if (kind === 'run-cost') {
-    const price = runningRows.displays.get(key.slice('run-cost:'.length))?.price;
-    return price ? [field('Spot price', `$${price.usd_per_hour} / hr`)] : [];
+    const display = runningRows.displays.get(key.slice('run-cost:'.length));
+    if (!display) return [];
+    const {price, download} = display;
+    const rate = price ? `${runningUsd(price.usd_per_hour, price.usd_per_hour.split('.')[1]?.length ?? 0)} / hr` : '—';
+    const size = download?.size_bytes;
+    const sizeText = size == null ? '—' : formatRamAmount(size, nearestTenth(measuredTenths(size)));
+    const transfer = download ? `${sizeText} · ${runningUsd(download.usd)}` : '—';
+    return [field('Spot price', rate), field('Download', transfer)];
   }
   if (kind === 'row' || kind === 'wait') return stepTooltip(key, data);
   if (kind === 'held') {
@@ -4117,7 +4123,15 @@ $("kill-form").addEventListener("submit", async event => {
   await refreshKill();
 });
 
-const RUN_COST_FORMAT = new Intl.NumberFormat("en-US", {style:"currency", currency:"USD"});
+const RUN_COST_FORMAT = new Map();
+function runningUsd(amount, digits = 2) {
+  const maximumFractionDigits = Math.max(2, Math.min(digits, 100));
+  if (!RUN_COST_FORMAT.has(maximumFractionDigits)) {
+    RUN_COST_FORMAT.set(maximumFractionDigits, new Intl.NumberFormat("en-US", {style:"currency", currency:"USD",
+      minimumFractionDigits:2, maximumFractionDigits}));
+  }
+  return RUN_COST_FORMAT.get(maximumFractionDigits).format(amount);
+}
 let runningCostTimer;
 let runningRows = {origins:new Map(), displays:new Map(), previewOnly:new Set()};
 function runningCostsAreLive() {
@@ -4148,7 +4162,8 @@ function runningRowsFor(d, live, now, preview) {
     const hasRate = Number.isFinite(rate) && rate >= 0;
     const seconds = timed && live ? (now - launches.get(launchId)) / 1000 : elapsed;
     const shownCost = timed && hasRate ? rate * seconds / 3600 : null;
-    displays.set(row.key, {launchId, machine:runningMachine(row), price:hasRate ? price : null, shownCost});
+    displays.set(row.key, {launchId, machine:runningMachine(row), price:hasRate ? price : null,
+      download:row.download, shownCost});
   }
   const previewOnly = new Set();
   if (preview) {
@@ -4180,10 +4195,14 @@ function runningMachineHtml(machine) {
     (machine.state ? ` ${esc(machine.state)}` : "");
 }
 function runningCostText(display) {
-  return display?.shownCost == null ? "—" : RUN_COST_FORMAT.format(display.shownCost);
+  return display?.shownCost == null ? "—" : runningUsd(display.shownCost);
+}
+function runningCostTip(key, display) {
+  return display?.download !== undefined ? `run-cost:${key}` : undefined;
 }
 function runCostCell(key, display) {
-  const tip = display?.price ? ` data-tip="run-cost:${esc(key)}"` : "";
+  const keyForTip = runningCostTip(key, display);
+  const tip = keyForTip ? ` data-tip="${esc(keyForTip)}"` : "";
   const text = runningCostText(display);
   return `<td class="run-cost${text === "—" ? " cost-missing" : ""}"${tip} data-cost-row="${esc(key)}">${text}</td>`;
 }
@@ -4206,7 +4225,7 @@ function showRunningDisplays() {
     const machine = runningMachineHtml(display?.machine);
     if (cell.previousElementSibling.innerHTML !== machine) cell.previousElementSibling.innerHTML = machine;
     const text = runningCostText(display);
-    const tip = display?.price ? `run-cost:${cell.dataset.costRow}` : undefined;
+    const tip = runningCostTip(cell.dataset.costRow, display);
     if (tip !== cell.dataset.tip) {
       if (tip) cell.dataset.tip = tip;
       else delete cell.dataset.tip;
