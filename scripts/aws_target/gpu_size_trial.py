@@ -1603,7 +1603,7 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
     offline = [] if '--offline' in build_options or '--frozen' in build_options else ['--offline']
     target = root / 'target'
     target.mkdir()
-    environment.update(CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS='8', NEXTEST_EXPERIMENTAL_LIBTEST_JSON='1')
+    environment.update(CARGO_TARGET_DIR=str(target), NEXTEST_EXPERIMENTAL_LIBTEST_JSON='1')
     cargo = environment.get('GPU_TRIAL_CARGO', 'cargo')
     if verb:
         if verb == 'doc':
@@ -1615,6 +1615,7 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
         command = [cargo, 'nextest', 'run', *locked, *offline,
                    '--target-dir', str(target), *empty_policy, '--color', 'never',
                    '--message-format', 'libtest-json', '--message-format-version', '0.1', *arguments]
+    environment['CARGO_BUILD_JOBS'] = str(len(os.sched_getaffinity(0)))
     progress_seconds = int(str(links['progress_seconds']))
     step = 'build start'
     tail_bytes = 4096

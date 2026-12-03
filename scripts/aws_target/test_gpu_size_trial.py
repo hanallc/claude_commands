@@ -295,7 +295,7 @@ elif name == 'cargo':
             print(json.dumps(args), file=log)
         assert Path('Cargo.toml').is_file()
         assert target.is_dir() and not list(target.iterdir())
-        assert os.environ['CARGO_BUILD_JOBS'] == '8'
+        assert os.environ['CARGO_BUILD_JOBS'] == str(len(os.sched_getaffinity(0)))
         assert os.environ['CARGO_NET_OFFLINE'] == 'true'
         if progress_mode in ('empty package', 'empty target'):
             policy = 'warn' if '--no-tests=warn' in args else args[args.index('--no-tests') + 1]
@@ -427,6 +427,19 @@ elif name == 'cargo':
                 shutil.rmtree(folder / 'source')
                 shutil.rmtree(folder / 'target')
                 calls.unlink()
+
+    def test_hana_nextest_uses_all_16_available_cpus_for_cargo(self) -> None:
+        cargo = self.root / 'cargo'
+        _ = cargo.write_text('#!/bin/sh\nprintf "%s" "$CARGO_BUILD_JOBS"\n')
+        cargo.chmod(0o700)
+        manifest: dict[str, object] = {'commit': 'a' * 40, 'tree': 'b' * 40,
+            'hana_nextest': {'arguments': [], trial.HANA_TEST_ENVIRONMENT: {'CARGO_BUILD_JOBS': '8'}}}
+        links: dict[str, object] = {'attempt': 'fixture-attempt', 'progress_seconds': '1'}
+        with mock.patch.object(os, 'sched_getaffinity', return_value=set(range(16)), create=True):
+            result = trial.run_hana_nextest(self.root, self.root, manifest, links,
+                                            {'GPU_TRIAL_CARGO': str(cargo)}, require_hardware_vulkan=False)
+        self.assertEqual(result['exit_code'], 0)
+        self.assertEqual(result['stdout'], '16')
 
     def test_a_cargo_step_passes_on_its_exit_status_alone(self) -> None:
         cargo = trial.HanaGpuRequest(('--workspace',), ('g6.2xlarge',), step=trial.CargoStep('check'))
