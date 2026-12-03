@@ -13,7 +13,6 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
-import errno
 from functools import partial
 from importlib import import_module
 import fcntl
@@ -3677,13 +3676,19 @@ def _mac_open_file_holders_remain(output: str) -> bool:
             return True
         try:
             pid = int(text)
-            if pid <= 0 or not executable(pid).startswith("/System/"):
-                return True
         except ValueError:
             return True
-        except OSError as error:
-            if error.errno not in (errno.ESRCH, errno.ENOENT):
+        try:
+            if pid <= 0 or not executable(pid).startswith("/System/"):
                 return True
+        except OSError:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            except (OSError, OverflowError):
+                pass
+            return True
     return False
 
 

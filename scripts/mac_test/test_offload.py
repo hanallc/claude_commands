@@ -1697,19 +1697,31 @@ class FixedFolderRouteTests(unittest.TestCase):
         indexer = "/System/Library/Frameworks/CoreServices.framework/Support/mdworker_shared"
         normal = "/Users/fixture/.cargo/bin/cargo-nextest"
         identity = claim_state.ClaimIdentity("old", "episode", "attempt")
-        for case, paths, command_match, held in (
-            ("indexer", {71: indexer}, False, False),
-            ("mixed", {71: indexer, 72: normal}, False, True),
-            ("lookup-refused", {73: errno.EACCES}, False, True),
-            ("gone", {74: errno.ESRCH, 75: errno.ENOENT}, False, False),
-            ("command-match", {71: indexer}, True, True),
+
+        def clear_record(record: Path) -> None:
+            write_stdlib_tool(tools / "lsof", "raise SystemExit(0)\n")
+            write_stdlib_tool(tools / "pgrep", "raise SystemExit(1)\n")
+            offload.clear_fixed_folder_record(offload.SavedOffloadFolder(record))
+
+        for case, paths, probe_error, command_match, held in (
+            ("indexer", {71: indexer}, None, False, False),
+            ("mixed", {71: indexer, 72: normal}, None, False, True),
+            ("lookup-refused", {73: errno.EACCES}, PermissionError(), False, True),
+            ("missing-path", {74: errno.ENOENT}, None, False, True),
+            ("missing-text-vnode", {75: errno.ESRCH}, None, False, True),
+            ("probe-failed", {76: errno.ENOENT}, OSError(errno.EIO, "probe failed"), False, True),
+            ("gone", {77: errno.ESRCH, 78: errno.ENOENT}, ProcessLookupError(), False, False),
+            ("command-match", {71: indexer}, None, True, True),
         ):
-            with self.subTest(case=case):
+            with self.subTest(case=case), ExitStack() as cleanup:
                 state = offload.fixed_folder_record(identity, "mac", case).path
                 record = Path.home() / state
                 with mock.patch.object(sys, "stdin", io.StringIO("+")), redirect_stdout(io.StringIO()):
                     self.assertEqual(mac_queue_worker.hold_offload_folder("mac", "hana", "demo", state), 1)
-                records = "".join(f"p{pid}\nn/System/Library/dyld\nn{self.checkout}/source.rs\n" for pid in paths)
+                _ = cleanup.callback(clear_record, record)
+                records = "".join(f"p{pid}\nftxt\nn/System/Library/dyld\n"
+                                  + (f"ftxt\nn{path}\n" if isinstance(path, str) else "")
+                                  + f"f3\nn{self.checkout}/source.rs\n" for pid, path in paths.items())
                 write_stdlib_tool(tools / "lsof", f"print({records!r}, end='')\n")
                 write_stdlib_tool(tools / "pgrep", "print(71)\n" if command_match else "raise SystemExit(1)\n")
 
@@ -1720,7 +1732,9 @@ class FixedFolderRouteTests(unittest.TestCase):
                     return path
 
                 read_executable = mock.Mock(side_effect=executable)
-                with mock.patch.object(offload, "MacProcessExecutable", return_value=read_executable):
+                probe = mock.Mock(return_value=None, side_effect=probe_error)
+                with (mock.patch.object(offload, "MacProcessExecutable", return_value=read_executable),
+                      mock.patch.object(os, "kill", probe)):
                     if held:
                         with self.assertRaisesRegex(BlockingIOError, "the checkout can still have work"):
                             offload.check_fixed_folder_clearance(self.checkout)
@@ -1733,12 +1747,10 @@ class FixedFolderRouteTests(unittest.TestCase):
                     read_executable.assert_not_called()
                 else:
                     self.assertEqual(read_executable.call_args_list, [mock.call(pid) for pid in paths] * 2)
+                self.assertEqual(probe.call_args_list, [mock.call(pid, 0) for pid, path in paths.items()
+                                                       if isinstance(path, int)] * 2)
                 self.assertEqual(record.exists(), held)
                 self.assertEqual(build_folders.copy_keep_file(self.checkout).exists(), held)
-                if held:
-                    write_stdlib_tool(tools / "lsof", "raise SystemExit(0)\n")
-                    write_stdlib_tool(tools / "pgrep", "raise SystemExit(1)\n")
-                    offload.clear_fixed_folder_record(offload.SavedOffloadFolder(record))
 
     def test_stale_fixed_folder_keeps_a_checkout_with_an_open_file(self) -> None:
         _ = self.enterContext(mock.patch.object(offload, "HOST_PLATFORM", "darwin"))
