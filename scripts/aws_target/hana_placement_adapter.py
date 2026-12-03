@@ -653,7 +653,7 @@ def read_gpu_evidence(transport: HanaGpuNextestTransport, key: placement.HostEvi
             cleanup_pending = record.get('cleanup_pending')
             reference = placement.ProviderClaimReference('ssh', destination.target, held.scope,
                 record['claim_id'], record['episode'], record['attempt'])
-            if region := record.get('gpu_region'):
+            if region := record.get('gpu_region_pin', record.get('gpu_region', '')):
                 claim_regions.append((reference.claim_id, Pinned(region)))
             if cleanup_pending:
                 cleanup.append(placement.RetainedCleanupClaim(reference, 'Hana GPU cleanup is pending'))
@@ -752,13 +752,14 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
     if not isinstance(process, process_start.Started):
         raise ValueError('The Hana GPU claim holder is unavailable')
     holder = placement.ClaimHolderIdentity(store.host_name(), pid, process.start)
+    region_pin = pin.region.value if isinstance(pin.region, Pinned) else ''
     record: claim_state.RemoteJobClaim = {
         'claim_id': claim_id, 'episode': assignment.episode, 'attempt': assignment.attempt,
         'submitting_session': claim_state.session_id(assignment.session), 'pid': holder.pid,
         'proc_start': holder.start_time, 'what': 'Hana GPU nextest', 'worktree': str(repo),
         'since': datetime.now(UTC).isoformat(), 'repo_name': scope.name, 'repo_key': scope.key,
         'slot': 1, 'remote_host': transport.host, 'instance_generation': gpu_command_generation(command),
-        'gpu_region': pin.region.value if isinstance(pin.region, Pinned) else '',
+        'gpu_region': region_pin, 'gpu_region_pin': region_pin,
     }
 
     def check_step() -> tuple[str, ...]:

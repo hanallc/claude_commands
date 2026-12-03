@@ -2272,6 +2272,7 @@ class ClientArguments(argparse.Namespace):
     kind: str = ""
     source_key: str = ""
     target: str = ""
+    region: str = ""
     run: str = ""
     parent_episode: str = ""
     call_started: float = 0.0
@@ -2409,6 +2410,10 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             routing, selection,
             writes_tree=args.writes_tree)
         constraints = replace(constraints, cargo_folder=cargo_folder)
+        if args.target == "hana-gpu" and args.region:
+            from scripts.aws_target.gate_pin import gate_pin
+
+            constraints = replace(constraints, hana_gpu_region=gate_pin("", args.region).region)
         if args.mac_only and not args.writes_tree:
             constraints = replace(constraints, selection=placement.MacOnlyHost())
         prerequisite = (placement.TokenRequired(placement.TokenReadinessUnchecked())
@@ -2545,6 +2550,7 @@ def main(argv: list[str] | None = None) -> int:
     placement_parser = subcommands.add_parser("place-step")
     for name in ("episode", "repo-root", "package", "kind", "source-key", "target", "session-id", "run", "sidecar", "parent-episode"):
         _ = placement_parser.add_argument("--" + name, default="")
+    _ = placement_parser.add_argument("--region", default="")
     _ = placement_parser.add_argument("--cargo-folder", type=Path)
     _ = placement_parser.add_argument("--pid", type=int, default=os.getppid())
     _ = placement_parser.add_argument("--since", type=float, required=True)

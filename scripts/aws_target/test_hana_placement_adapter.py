@@ -1,11 +1,14 @@
 """Check the evidence for an assigned Hana GPU result."""
 
 from dataclasses import replace
+import json
 import unittest
 
-from scripts.aws_target import test_hana_placement
+from scripts.aws_target import hana_placement_adapter as adapter, test_hana_placement
 from scripts.aws_target.gate_pin import gate_pin
-from scripts.build_queue import execution_identity, placement
+from scripts.build_queue import admission_protocol as wire, admission_records as records, execution_identity, placement
+from scripts.build_targets import target_config
+from scripts.build_targets.execution_transport import HanaGpuNextestTransport
 from scripts.mac_test import claim_state
 
 
@@ -44,6 +47,31 @@ class HanaPlacementAdapterTests(unittest.TestCase):
         remaining, = claim_state.read_claims(claim_state.state_paths('hana-gpu'))
         self.assertEqual(remaining.record['claim_id'], placement.assigned_claim_reference(first).claim_id)
         self.assertEqual(remaining.record.get('gpu_region'), 'us-east-1')
+        self.assertEqual(remaining.record.get('gpu_region_pin'), 'us-east-1')
+
+    def test_an_automatic_region_counts_only_as_a_total_queue_claim(self) -> None:
+        fixture = self.fixture()
+        status, _, _, _ = fixture.run_fake_gpu(0, confirm_cleanup=False)
+        self.assertEqual(status, 0)
+        held, = claim_state.read_claims(claim_state.state_paths('hana-gpu'))
+        _ = held.path.write_text(json.dumps({**held.record, 'gpu_region': 'us-east-1'}))
+
+        assignment = fixture.assignment
+        constraints = placement.PlacementConstraints(assignment.source_key, fixture.command, str(fixture.root),
+            fixture.package, assignment.session, (placement.PlacementCandidate(assignment.destination),),
+            placement.PinnedHost('hana-gpu'), command_kind='test')
+        profile = records.StepProfile('hana', 'nextest', 'fixture', records.ExpectedPeak(1024, 'fallback', 0))
+        request = wire.PlacementRequest(assignment.episode, assignment.owner, assignment.since, profile, constraints)
+        key = placement.HostEvidenceKey(assignment.destination, assignment.session, fixture.command, 'fixture',
+            str(fixture.root), fixture.package, command_kind='test')
+        target = target_config.configured_ssh_target('hana-gpu')
+        transport = adapter.read_execution_transport(target)
+        assert isinstance(transport, HanaGpuNextestTransport), transport
+        evidence = adapter.read_gpu_evidence(transport, key, request)
+        assert isinstance(evidence, placement.HanaGpuHostEvidence), evidence
+        retained, = evidence.cleanup_claims
+        self.assertEqual(retained.reference.claim_id, held.record['claim_id'])
+        self.assertEqual(evidence.claim_regions, ())
 
     def test_a_busy_region_refuses_a_pinned_run(self) -> None:
         fixture = self.fixture()

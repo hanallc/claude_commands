@@ -5,7 +5,7 @@ try:
 except FileNotFoundError:
     pass
 
-from collections import Counter, deque
+from collections import deque
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
@@ -2270,20 +2270,16 @@ def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: i
         claims.update(evidence.claim_regions)
     if len(claims) >= slots:
         return placement.TemporaryExclusion("busy")
+    if not isinstance(region, Pinned):
+        return placement.AllowedHost()
 
     try:
         settings = replace(_provider_configuration().read("cloud_gate"), repository_allowed=True)
         region_limit = settings.whole("hana_gpu_runs_per_region")
-        candidate_regions = set(settings.words("spot_candidate_regions"))
     except (OSError, conf.Unusable) as error:
         return placement.EvidenceNeeded(str(error))
-    pinned = Counter(held.value for held in claims.values() if isinstance(held, Pinned))
-    if isinstance(region, Pinned) and pinned[region.value] >= region_limit:
+    if sum(held == region for held in claims.values()) >= region_limit:
         return placement.TemporaryExclusion("busy")
-    if not isinstance(region, Pinned) or region.value in candidate_regions:
-        free = sum(max(0, region_limit - pinned[name]) for name in candidate_regions)
-        if free <= len(claims) - pinned.total():
-            return placement.TemporaryExclusion("busy")
     return placement.AllowedHost()
 
 
