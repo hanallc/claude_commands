@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 import sqlite3
 from pathlib import Path
@@ -12,7 +12,7 @@ import sys
 import time
 from typing import TYPE_CHECKING, cast
 
-from scripts.aws_target import ledger, run_cost
+from scripts.aws_target import ledger, run_cost, spend as aws_spend
 from scripts.lib import conf
 from scripts.lib.build_steps import read_step_names
 
@@ -50,16 +50,17 @@ def daily_spend_lines(spends: list[ledger.DailySpend], limit: Decimal, today: st
     lines.extend(('| Day (UTC) | Total | 32-CPU compute | 16-CPU compute | Kept-machine compute | Storage | Other | Gate runs | Source |',
                   '|---|---:|---:|---:|---:|---:|---:|---:|---|'))
     groups = (*ledger.SPEND_GROUPS[:2], 'kept-machine compute', 'storage')
+    utc_today = date.fromisoformat(today)
     for spend in spends:
         source = daily_spend_source(spend)
-        bill = _bill_so_far_for_display(spend)
-        if bill is not None:
-            lines.append(f'| {spend.day} | ${bill.usd:.2f} | — | — | — | — | — | {spend.runs} | {source} |')
+        total = aws_spend.shown_day(spend, utc_today).card.total()
+        if _bill_so_far_for_display(spend) is not None:
+            lines.append(f'| {spend.day} | ${total:.2f} | — | — | — | — | — | {spend.runs} | {source} |')
             continue
         amounts = {row.group: row.usd for row in spend.groups}
         cells = [f'${amounts.get(group, Decimal(0)):.2f}' for group in groups]
         other = sum((usd for group, usd in amounts.items() if group not in groups), Decimal(0))
-        lines.append(f'| {spend.day} | ${spend.usd:.2f} | ' + ' | '.join(cells)
+        lines.append(f'| {spend.day} | ${total:.2f} | ' + ' | '.join(cells)
                      + f' | ${other:.2f} | {spend.runs} | {source} |')
     return [*lines, '']
 

@@ -290,6 +290,22 @@ class AwsReportTests(MeasurementFixture):
                 self.assertIn(f'32-CPU gate compute is {share} of the spend on those days.', lines)
         self.assertEqual(report.spend_analysis(spends[:1], limit, today, 2), [])
 
+    def test_daily_totals_include_outside_bookings_and_sum_to_month_to_date(self) -> None:
+        spends = (
+            ledger.DailySpend(DAY, 'estimated from configured prices', (
+                ledger.SpendGroupCost('storage', Decimal('2.00')),), 1,
+                parts=ledger.SpendParts(booked_outside=Decimal('0.50'))),
+            ledger.DailySpend('2026-01-14', 'AWS bill', (
+                ledger.SpendGroupCost('storage', Decimal('1.00')),), 1),
+        )
+        with mock.patch.object(ledger.CostLedger, 'spend_days', return_value=spends):
+            output = self.render()
+        table = output.split('| Source |\n', 1)[1].split('\n\n', 1)[0]
+        totals = [Decimal(line.split('|')[2].strip().removeprefix('$'))
+                  for line in table.splitlines() if line.startswith('| 2026-01-')]
+        self.assertEqual(totals, [Decimal('2.50'), Decimal('1.00')])
+        self.assertIn(f'**Month to date (UTC 2026-01): ${sum(totals):.2f} of ', output)
+
     def test_daily_spend_shows_every_month_estimate_day(self) -> None:
         spends = tuple(
             ledger.DailySpend(day, source, (ledger.SpendGroupCost('storage', Decimal('1')),), 1, Decimal(0))
@@ -576,12 +592,12 @@ class AwsReportTests(MeasurementFixture):
             ledger.SpendGroupCost('storage', Decimal('3.00')),
             ledger.SpendGroupCost('other', Decimal('1.55')),
         ), 3, bill_so_far=ledger.BillSoFar(Decimal('45.41'), Decimal('14.27')))
-        for today, heading in ((DAY, 'Today'), ('2026-01-16', 'Latest day')):
+        for today, heading, row_total in ((DAY, 'Today', '17.55'), ('2026-01-16', 'Latest day', '45.41')):
             with self.subTest(heading=heading):
                 lines = aws_report.daily_spend_lines([bill_so_far], Decimal(20), today)
                 self.assertEqual((lines[0], lines[4]), (
                     f'**{heading} (UTC {DAY}, provisional bill): $45.41 of the $20.00 daily limit. 3 gate runs.**',
-                    f'| {DAY} | $45.41 | — | — | — | — | — | 3 | provisional bill |',
+                    f'| {DAY} | ${row_total} | — | — | — | — | — | 3 | provisional bill |',
                 ))
         for amount in (Decimal('-0.0000036'), Decimal('0.0000036')):
             with self.subTest(amount=amount):
