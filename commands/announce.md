@@ -13,6 +13,7 @@ Treat `$ARGUMENTS` as the user's message. Send it without changes. Show the comm
 
 The command selects all roster groups on both machines, including producers. It arrives at once, also through a pause, a batch hold and a review hold.
 It skips workers without an open session and omits them from the report.
+The `Sessions not reached` line lists each missed session and its reason.
 The footer names the recipient groups and asks them to keep the message within those groups.
 
 Put a role flag after `--all` to give a group its own version. Omit only the part that does not concern that group.
