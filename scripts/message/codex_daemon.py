@@ -15,7 +15,7 @@ import struct
 import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import cast, final
@@ -64,14 +64,21 @@ class Queued:
     """Codex accepted the message for the requested thread."""
 
 
+class QueueRequestProgress(Enum):
+    NOT_STARTED = "the queue request did not start"
+    MAY_HAVE_STARTED = "the queue request may have started"
+
+
 @dataclass(frozen=True)
 class QueueFailed:
     reason: str
+    progress: QueueRequestProgress = field(default=QueueRequestProgress.MAY_HAVE_STARTED, compare=False)
 
 
 @dataclass(frozen=True)
 class QueueTimedOut:
     seconds: float
+    progress: QueueRequestProgress = field(default=QueueRequestProgress.MAY_HAVE_STARTED, compare=False)
 
 
 @dataclass(frozen=True)
@@ -187,8 +194,8 @@ class _WebSocket:
 
     def _send_bytes(self, payload: bytes) -> None:
         self._prepare_operation()
-        self._socket.sendall(payload)
         self.writes += 1
+        self._socket.sendall(payload)
         _ = self._deadline.remaining_seconds()
 
     def _receive_exact(self, size: int) -> bytes:
@@ -383,14 +390,15 @@ def _queue_socket(socket_path: Path, thread_id: str, text: str, timeout: float,
         return Queued()
     except (OSError, ValueError) as error:
         submitted = before_queue is not None and client is not None and client.writes > before_queue
+        progress = QueueRequestProgress.MAY_HAVE_STARTED if submitted else QueueRequestProgress.NOT_STARTED
         if isinstance(error, TimeoutError):
             if message_id and submitted:
                 return QueueUnconfirmed(f"Codex queue acceptance is unconfirmed after {timeout:g} s")
-            return QueueTimedOut(timeout)
+            return QueueTimedOut(timeout, progress)
         reason = str(error).splitlines()[0] if str(error).splitlines() else type(error).__name__
         if message_id and submitted and not isinstance(error, _RequestRejected):
             return QueueUnconfirmed(reason)
-        return QueueFailed(reason)
+        return QueueFailed(reason, progress)
     finally:
         if client is not None:
             client.close()

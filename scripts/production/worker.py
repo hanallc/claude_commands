@@ -3542,6 +3542,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     if isinstance(evidence, detached_runs.UncertainResultDelivery):
                         failed(state.row, evidence.reason, action=RestoreFailureAction.INSPECT_WORKER)
                         continue
+                    retry_result = evidence is detached_runs.RetryableWorkerResult.PENDING
                     if (isinstance(evidence, detached_runs.WorkerResultReceipt)
                             and not _accepted_result_assignment(state.row, passed, evidence)):
                         failed(state.row, "The result receipt does not prove assignment acceptance",
@@ -3597,6 +3598,9 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                             report.restored.add(state.row.id)
                         continue
                     if recovery is not CompletionRecovery.PENDING_CLOSE and parked:
+                        if retry_result:
+                            hold.defer_until_unlock((run, "resume pending results"),
+                                lambda run=run, identity=state.row.id: detached_runs.resume_pending_worker_results(run, identity))
                         if isinstance(state, worker_panes.ClosedWorker):
                             if isinstance(report, RestoreReport):
                                 report.skipped[state.row.id] = "The worker remains parked for its result"
@@ -3639,11 +3643,15 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                                 if isinstance(closed, worker_panes.Closed):
                                     changed = True
                                     continue
-                    if recovery in pending_completion:
+                    if recovery in pending_completion and not (
+                            retry_result and recovery is CompletionRecovery.WAITING_ON_RUNS):
                         failed(state.row, recovery.value, notice=f"{name}: {recovery.value}")
                         continue
                     if recover_first:
                         plan = _resume_needed(state, (run, *held_runs), current_record)
+                    if (plan is None and retry_result
+                            and (not isinstance(state, worker_panes.OpenWorker) or state.status.idle)):
+                        plan = WorkerResume(BusyPass(str(passed["instance_id"])))
                     if isinstance(plan, DispatchEvidenceUnknown):
                         failed(state.row, plan.reason, notice=f"anomaly: {name}: {plan.reason}")
                         continue
@@ -3711,6 +3719,17 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     row = state.row
                     resumed_record = staff.authority_snapshot() if row != current else current_record
                     with staff.supplied_snapshot(resumed_record):
+                        if retry_result and isinstance(plan.step, BusyPass):
+                            replay = detached_runs.submit_finished_worker_result(
+                                run, row, input_lock=hold, worker_input=detached_runs.WorkerResultInput.TYPE,
+                                pane_wait=detached_runs.CompletionPaneWait.READY_NOW)
+                            if isinstance(replay, detached_runs.ConfirmedPaneResult):
+                                resume_sent = True
+                                changed = True
+                                _ = cleanup.pop_all()
+                                if isinstance(report, RestoreReport):
+                                    report.restored.add(row.id)
+                                continue
                         resumed = resume(state, plan)
                     if isinstance(resumed, DispatchEvidenceUnknown):
                         failed(row, resumed.reason, notice=f"anomaly: {name}: {resumed.reason}")

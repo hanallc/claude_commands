@@ -7305,6 +7305,39 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             self.assertEqual(output.getvalue(), f"FAILED: {detail}\n")
         self.assertEqual(send.pending("codex:thread-one"), "")
 
+        recipient = self.daemon_owner()
+        recipient.socket.parent.mkdir(parents=True, exist_ok=True)
+        for failure, queued in (("disconnect", False), ("disconnect", True),
+                                ("timeout", False), ("timeout", True)):
+            with self.subTest(failure=failure, queue_request_written=queued):
+                thread = f"thread-{failure}-{queued}"
+                observed = self.recipient_roster([self.daemon_row(thread)], [])
+                requests: list[str] = []
+
+                def daemon(connection: socket.socket) -> None:
+                    initialize = receive_frame(connection)
+                    if queued:
+                        reply(connection, initialize, {})
+                        self.assertEqual(receive_frame(connection)["method"], "initialized")
+                        requests.append(cast(str, receive_frame(connection)["method"]))
+                    if failure == "timeout":
+                        self.assertEqual(connection.recv(1), b"")
+
+                try:
+                    with (FakeDaemon(recipient.socket, daemon),
+                          mock.patch.object(roster, "roster", return_value=observed)):
+                        result = send.send(local_options([
+                            "--to", f"codex:{thread}", "--from", "test", "--text", "hello", "--timeout", "0.5",
+                        ]))
+                finally:
+                    recipient.socket.unlink(missing_ok=True)
+                self.assertEqual(requests, ["thread/queue/add"] if queued else [])
+                self.assertEqual(result.outcome, "failed")
+                if queued:
+                    self.assertNotIsInstance(result, send.DeliveryNotStarted)
+                else:
+                    self.assertIsInstance(result, send.DeliveryNotStarted)
+
     def test_keyed_review_can_retry_when_the_deadline_precedes_the_queue_write(self) -> None:
         written: list[dict[str, object]] = []
 

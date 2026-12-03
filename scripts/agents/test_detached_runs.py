@@ -17,6 +17,7 @@ import math
 import multiprocessing
 import os
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -40,13 +41,13 @@ from unittest.mock import ANY, MagicMock, call, patch
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.production.staff_test_support import isolated_staff_file
 from scripts.lib.signal_test_support import install_signal_pid_guard
-from scripts.agents import detached_run_process, detached_run_record, detached_runs, pane_record, worker_lifecycle
+from scripts.agents import catch_up, detached_run_process, detached_run_record, detached_runs, pane_record, worker_lifecycle
 from scripts.agents.detached_runs import deliver_in_fresh_process
 from scripts.astra import astra_roles
 from scripts.buildlog import treekey
 from scripts.build_hold import build_hold, hold_enforcer, shared_state_defaults
 from scripts.direct import progress_history, recorder_state
-from scripts.lib import (atomic_file, conf, process_group, process_start, process_stop, session_call, transcripts,
+from scripts.lib import (atomic_file, conf, file_lock, process_group, process_start, process_stop, session_call, transcripts,
                          unit_runs)
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.atomic_file import write_text_atomic
@@ -1085,7 +1086,8 @@ class DetachedRunsTests(unittest.TestCase):
         path = self.finished_run("late-blocked-notice")
         lock = path.with_name(f".{path.stem}.blocked-notice.lock")
         send_notice = detached_runs._send_blocked_worker_notice  # pyright: ignore[reportPrivateUsage]
-        relay = send.BlockedWorkerResult("fixture blocked", lambda _text, _key: self.fail("The notice was sent."))
+        relay = send.BlockedWorkerResult("fixture blocked", self.unit,
+                                        lambda _text, _key: self.fail("The notice was sent."))
         with self.prune_before_run_lock(path, lock), self.assertRaisesRegex(SystemExit, "is not a run record"):
             send_notice(path, relay)
         self.assertEqual(self.run_files(path.stem), [])
@@ -7729,6 +7731,68 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertIn("FAIL (exit 9)", text)
         self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], f"sent: worker {row.name} at w1:p1")
 
+        self.holder_sender.close()
+        holder_pane = "w1:p0"
+        holder = self.fixture.parent
+        holder_pid = self.fixture.world.foreground[holder_pane][0]
+        route = send.CodexPaneRecipient(f"codex:{holder.current_session}",
+                                       herdr.HerdrPlace(self.fixture.world.session, holder_pane), holder.current_session)
+        native_process = self.fixture.world.native_process
+        run = self.fixture.world.run
+
+        unavailable = roster.RosterEntry(
+            "fixture", "codex", "unit director", holder.name, "starting",
+            roster.CannotReceiveMessages("fixture holder route is unavailable"), str(self.fixture.root),
+            roster.NoShowrunner(), roster.NoDirector(), roster.NotAWorker(),
+            thread=roster.CodexThread(holder.current_session),
+        )
+        for cause, prefix in (("registry changing", detached_runs.FAILED_RESULT_PUSH),
+                              ("launch refused", detached_runs.FAILED_RESULT_PUSH),
+                              ("holder cannot receive", detached_runs.FAILED_RESULT_PUSH),
+                              ("transport failed", detached_runs.UNCONFIRMED_RESULT_PUSH)):
+            with self.subTest(cause=cause):
+                stopped = self.fixture.worker(cause.replace(" ", "-"), family="codex")
+                failed = self.record(stopped, stopped.name)
+                failed.update(status="finished", pid=DEAD_PID, exit_code=101, pane_dispatch_id="")
+                failed_path = Path(failed["log"]).with_suffix(".json")
+                write_text_atomic(failed_path, json.dumps(failed))
+                attempts: list[str] = []
+
+                def process(pid: int, kind: str, reported: str = "") -> herdr.NativeAgentProcess:
+                    if cause == "registry changing" and pid == holder_pid:
+                        attempts.append("registry")
+                        raise herdr.NativeRegistryChanging("fixture native registry identity is unavailable")
+                    return native_process(pid, kind, reported)
+
+                def deliver_to_pane(*arguments: str, deadline: float = math.inf) -> str:
+                    if arguments[:3] == ("agent", "prompt", holder_pane):
+                        attempts.append("prompt")
+                        if cause == "launch refused":
+                            raise herdr.HerdrCommandNotStarted("fixture prompt launch failed")
+                        raise herdr_types.HerdrFailure("fixture lost the transport response")
+                    return run(*arguments, deadline=deadline)
+
+                entries = [unavailable] if cause == "holder cannot receive" else []
+                with (contextlib.ExitStack() as routing,
+                      patch.object(roster, "roster", return_value=roster.Roster(entries, [])),
+                      patch.object(herdr, "native_process", side_effect=process),
+                      patch.object(self.fixture.world, "run", side_effect=deliver_to_pane)):
+                    if not entries:
+                        _ = routing.enter_context(patch.object(send, "resolve_recipient", return_value=route))
+                    delivery = detached_runs.deliver(failed, detached_runs.CompletedCommand(101))
+                if cause == "registry changing":
+                    self.assertIn("registry", attempts)
+                    self.assertNotIn("prompt", attempts)
+                elif cause == "holder cannot receive":
+                    self.assertEqual(attempts, [])
+                    self.assertIn("fixture holder route is unavailable", delivery)
+                else:
+                    self.assertEqual(attempts, ["prompt"])
+                self.assertTrue(delivery.startswith(prefix), delivery)
+                saved = worker_lifecycle.read_json_object(failed_path)
+                self.assertEqual(saved["delivery"], delivery)
+                self.assertNotIn("delivered_at", saved)
+
     def test_exhausted_result_push_retries_the_alert_until_the_director_accepts(self) -> None:
         row = self.fixture.worker()
         for outcome, response, retries, seconds in (
@@ -8458,6 +8522,260 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertIn("delivered_at", saved)
         self.assertNotIn("push_alert_attempted", saved)
 
+    def check_delivery_retry(self, verb: str, case: str) -> None:
+        if case in ("stopped worker holder queues", "closed worker holder queues", "Codex holder queues",
+                    "automatic interrupted holder queues", "automatic closed holder queues",
+                    "automatic holder refusal then acceptance", "automatic holder queues before worker retirement"):
+            self.check_queued_holder_receipt(case)
+            return
+        if case in ("director reports saved failure", "showrunner reports saved failure"):
+            self.check_nonworker_delivery_failure(case)
+            return
+        fixture_session(self.fixture.parent.current_session, staff.ClaudeBackend())
+        row = self.fixture.worker("retry-" + verb + "-" + case.replace(" ", "-"), family="codex")
+        pane = "w1:p1"
+        self.fixture.world.add(row, pane, family="codex")
+        dispatch, _ = self.begin_pane_pass(row)
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.CodexBackend)
+        transcript = worker_admission.transcript_source(row, backend).resolve()
+        self.inputs.clear()
+        record = self.record(row, row.name)
+        attempted_at = time.time()
+        pane_attempt = case in ("proved absence", "different transcript path", "replaced transcript file",
+                                "pending pane attempt", "operator after transcript replacement",
+                                "operator sees an older receipt")
+        definite_failure = case in ("alerted failure before input", "readiness lost before input")
+        operator = case.startswith("operator ")
+        prefix = detached_runs.UNCONFIRMED_WORKER_RESULT if pane_attempt else detached_runs.UNCONFIRMED_RESULT_PUSH
+        unconfirmed = prefix + "failed: result delivery has no receipt"
+        failure_before_input = detached_runs.FAILED_RESULT_PUSH + "failed: the registry was unavailable"
+        record.update(status="finished", pid=DEAD_PID, exit_code=101, pane_dispatch_id=dispatch,
+                      finished_at=datetime.fromtimestamp(attempted_at, timezone.utc).isoformat(),
+                      completion_pending=True, push_alert_attempted=True,
+                      delivery=failure_before_input if definite_failure else unconfirmed,
+                      worker_result_attempt={"session": row.current_session, "submitted_at": attempted_at,
+                                             "transcript_path": str(transcript),
+                                             "transcript_identity": file_lock.device_key(transcript)})
+        if operator and not pane_attempt:
+            del record["worker_result_attempt"]
+        if case == "pending pane attempt":
+            record["delivery"] = detached_runs.WORKER_INPUT_CHECKPOINT
+            attempt = record.get("worker_result_attempt")
+            assert attempt is not None
+            attempt["returned_at"] = "pending"
+        lock_cases = ("transport lock defers uncertain delivery", "worker lock defers uncertain delivery")
+        if case in ("legacy retry with an attempt", "transcript active after retry was deferred",
+                    "legacy retry reports the operator command", *lock_cases):
+            record["delivery"] = detached_runs.RETRY_WORKER_RESULT
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+
+        if case in ("legacy retry reports the operator command", *lock_cases):
+            before = path.read_bytes()
+            self.notices.clear()
+            with contextlib.ExitStack() as locks, contextlib.redirect_stderr(io.StringIO()) as errors:
+                if case == "transport lock defers uncertain delivery":
+                    stream = locks.enter_context(path.with_name(f".{path.stem}.transport.lock").open("a"))
+                    fcntl.flock(stream, fcntl.LOCK_EX)
+                elif case == "worker lock defers uncertain delivery":
+                    _ = locks.enter_context(worker_panes.worker_id_lock(row.id))
+                code = detached_runs.main([verb, str(path)])
+            self.assertEqual(code, 1)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(self.inputs, [])
+            command = shlex.join(["detached_runs.py", "deliver", "--assert-not-received", str(path)])
+            line, = errors.getvalue().splitlines()
+            self.assertIn(path.stem, line)
+            self.assertIn(command, line)
+            self.assertEqual(self.notices, [])
+            return
+
+        if case == "operator recovers an interrupted pass":
+            arguments = ["progress_history.py", "finish-phase", "--session-dir", str(self.run_dir),
+                         "--status", "completed"]
+            with patch.object(progress_history, "_close_interrupted_workers"), patch.object(sys, "argv", arguments):
+                progress_history.main()
+            self.assertEqual(worker_panes.worker_pass(row, self.run_dir).get("status"), "interrupted")
+            record.update(exit_code=143, stop_pass_requested=True, stop_reason="Private stop.")
+            write_text_atomic(path, json.dumps(record))
+            self.notices.clear()
+            command = ["deliver", "--assert-not-received", str(path)]
+            with contextlib.redirect_stderr(io.StringIO()) as errors:
+                code = detached_runs.main(command)
+            self.assertEqual(code, 1)
+            self.assertEqual(len(self.notices), 1)
+            self.assertIn(shlex.join(["detached_runs.py", *command]), errors.getvalue())
+            target, text = self.notices[0]
+            director = self.fixture.parent.current_session
+            self.assertEqual(target, f"session:{director}")
+            self.assertIn(f"Detached run: {path.stem}", text.splitlines())
+            self.assertIn("Result: STOPPED (exit 143)", text.splitlines())
+            saved = worker_lifecycle.read_json_object(path)
+            self.assertTrue(str(saved["delivery"]).startswith(detached_runs.INTERRUPTED_PASS_DELIVERY))
+            self.assertEqual(saved.get("holder_result_receipt"), "awaiting")
+            source = catch_up.find_transcript(director)
+            entry = json.dumps({"type": "user", "message": {"role": "user", "content": text}})
+            write_text_atomic(source, source.read_text() + entry + "\n")
+            self.assertEqual(detached_runs.main(command), 0)
+            self.assertEqual(worker_lifecycle.read_json_object(path).get("holder_result_receipt"), "confirmed")
+            self.assertEqual(self.notices, [(target, text)])
+            self.assertEqual(self.inputs, [])
+            return
+
+        def append_transcript_activity() -> None:
+            with transcript.open("a", encoding="utf-8") as stream:
+                _ = stream.write(json.dumps({
+                    "type": "event_msg",
+                    "timestamp": datetime.fromtimestamp(attempted_at + 1, timezone.utc).isoformat(),
+                    "payload": {"type": "user_message", "message": "Check the other fixture."},
+                }) + "\n")
+
+        if case in ("transcript active after attempt", "transcript active after retry was deferred"):
+            append_transcript_activity()
+        if case == "operator sees an older receipt":
+            test_worker.DispatchAgent(self.fixture).append(
+                pane, "user", f"Detached run: {path.stem}\nRun finished: private verification")
+        if case in ("different transcript path", "replaced transcript file",
+                    "operator after transcript replacement", "operator sees an older receipt"):
+            replacement = transcript.with_name("new-" + transcript.name)
+            write_text_atomic(replacement, "" if case == "operator sees an older receipt" else transcript.read_text())
+            if case in ("replaced transcript file", "operator after transcript replacement"):
+                _ = replacement.replace(transcript)
+            else:
+                if case == "operator sees an older receipt":
+                    older = transcript.with_name("saved-" + transcript.name)
+                    write_text_atomic(older, transcript.read_text())
+                    _ = older.replace(transcript)
+                os.utime(replacement, (attempted_at + 1, attempted_at + 1))
+                self.assertEqual(worker_admission.transcript_source(row, backend).resolve(), replacement)
+        if case in ("proved absence", "pending pane attempt", "different transcript path", "replaced transcript file"):
+            self.assertTrue(self.fixture.world.stop(row, self.fixture.world))
+            if case in ("proved absence", "pending pane attempt"):
+                membership = staff.snapshot()
+                stopped = worker_panes.observe_worker(self.fixture.parent.id, row, membership)
+                assert isinstance(stopped, worker_panes.StoppedWorker)
+                passed = worker_panes.worker_pass(row, self.run_dir, record=membership)
+                with worker_panes.worker_id_lock(row.id):
+                    evidence = detached_runs.restore_result_evidence(self.run_dir, stopped, passed, membership)
+                self.assertIsInstance(evidence, detached_runs.UncertainResultDelivery)
+                if verb == "deliver":
+                    self.fixture.world.add(row, pane, family="codex")
+        if case == "pending holder relay":
+            self.check_pending_holder_relay(row, record, path, pane)
+        elif case == "holder transcript unreadable":
+            find_transcript = catch_up.find_transcript
+
+            def read_source(session: str) -> Path:
+                if session == self.fixture.parent.current_session:
+                    raise OSError("fixture holder transcript read failed")
+                return find_transcript(session)
+
+            with patch.object(catch_up, "find_transcript", side_effect=read_source):
+                _ = detached_runs.main([verb, str(path)])
+        elif case == "readiness lost before input":
+            ready_checks = 0
+
+            def readiness(target: str) -> herdr.WorkerReadiness:
+                nonlocal ready_checks
+                self.assertEqual(target, pane)
+                ready_checks += 1
+                return {"agent_status": herdr.AgentStatus.IDLE, "interactive_ready": ready_checks == 1}
+
+            with patch.object(self.fixture.world, "readiness", side_effect=readiness):
+                _ = detached_runs.main([verb, str(path)])
+            self.assertGreaterEqual(ready_checks, 2)
+            self.assertEqual(self.inputs, [])
+            saved = worker_lifecycle.read_json_object(path)
+            self.assertEqual(saved["delivery"], failure_before_input)
+
+        blocked = ("proved absence", "pending pane attempt", "different transcript path", "replaced transcript file",
+                   "holder transcript unreadable", "pending holder relay", "transcript active after attempt",
+                   "quiet attempt with uncertain holder outcome", "legacy retry with an attempt",
+                   "transcript active after retry was deferred")
+        if case in blocked:
+            if case not in ("holder transcript unreadable", "pending holder relay"):
+                _ = detached_runs.main([verb, str(path)])
+            self.assertEqual(self.inputs, [])
+            saved = worker_lifecycle.read_json_object(path)
+            if case in ("holder transcript unreadable", "pending holder relay"):
+                self.assertTrue(str(saved["delivery"]).startswith(prefix), saved)
+            else:
+                self.assertEqual(saved["delivery"], record.get("delivery"))
+            self.assertNotIn("worker_result_receipt", saved)
+            return
+
+        if operator:
+            command = ["deliver", "--assert-not-received", str(path)]
+            if case == "operator sees an older receipt":
+                with contextlib.redirect_stderr(io.StringIO()) as errors:
+                    code = detached_runs.main(command)
+                self.assertEqual(code, 1)
+                self.assertIn("the saved transcript already contains the result", errors.getvalue())
+                self.assertEqual(self.inputs, [])
+                self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], unconfirmed)
+                return
+            with contextlib.redirect_stderr(io.StringIO()):
+                _ = detached_runs.main(["deliver", str(path)])
+            self.assertEqual(self.inputs, [])
+            self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], unconfirmed)
+            if case in ("operator continues after deferral", "operator refuses unknown pane", "operator refuses busy pane"):
+                with (patch.object(self.fixture.world, "readiness", return_value={
+                        "agent_status": herdr.AgentStatus.IDLE, "interactive_ready": False}),
+                      contextlib.redirect_stderr(io.StringIO()) as errors):
+                    code = detached_runs.main(command)
+                self.assertEqual(code, 1)
+                self.assertIn(shlex.join(["detached_runs.py", *command]), errors.getvalue())
+                deferred = path.read_bytes()
+                self.assertEqual(self.inputs, [])
+                if case == "operator continues after deferral":
+                    with (patch.object(worker_panes, "worker_run", side_effect=OSError("the worker run cannot be read")),
+                          contextlib.redirect_stderr(io.StringIO()) as errors):
+                        code = detached_runs.main(command)
+                    self.assertEqual(code, 1)
+                    self.assertIn(shlex.join(["detached_runs.py", *command]), errors.getvalue())
+                    self.assertEqual(path.read_bytes(), deferred)
+                    self.assertEqual(self.inputs, [])
+                else:
+                    state = "unknown" if case == "operator refuses unknown pane" else "working"
+                    self.fixture.world.locations[pane]["agent_status"] = state
+                    with contextlib.redirect_stderr(io.StringIO()) as errors:
+                        code = detached_runs.main(command)
+                    self.assertEqual(code, 1)
+                    self.assertIn("not known to be idle" if state == "unknown" else "pane is busy", errors.getvalue())
+                    self.assertEqual(path.read_bytes(), deferred)
+                    self.assertEqual(self.inputs, [])
+                    self.fixture.world.locations[pane]["agent_status"] = "idle"
+            self.assertEqual(detached_runs.main(command), 0)
+            self.assertIsInstance(detached_runs.read_worker_result_receipt(worker_lifecycle.read_json_object(path)),
+                                  detached_runs.WorkerResultReceipt)
+        else:
+            self.assertEqual(detached_runs.main([verb, str(path)]), 0)
+        self.assertEqual(len(self.inputs), 1)
+        target, prompt = self.inputs[0]
+        self.assertEqual(target, pane)
+        self.assertIn(f"Detached run: {path.stem}", prompt.splitlines())
+        self.assertIn("Result: FAIL (exit 101)", prompt.splitlines())
+        body = prompt.removesuffix("\n</system-reminder>")
+        self.assertEqual(body.splitlines()[-1], f"End your final reply with this line alone: DONE {dispatch}")
+
+        write_text_atomic(path, json.dumps(record))
+        self.assertEqual(detached_runs.main([verb, str(path)]), 0)
+        self.assertEqual(self.inputs, [(target, prompt)])
+        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], f"already delivered: {path.stem}")
+
+    def check_pending_holder_relay(self, row: staff.StaffRow, record: detached_runs.RunRecord,
+                                   path: Path, pane: str) -> None:
+        self.assertTrue(self.fixture.world.stop(row, self.fixture.world))
+        record["delivery"] = ""
+        write_text_atomic(path, json.dumps(record))
+        with patch.object(send, "_send", return_value=send.Result("failed", "holder may still take the result")):
+            delivery = detached_runs.deliver(record, detached_runs.CompletedCommand(101))
+        self.assertTrue(delivery.startswith(detached_runs.UNCONFIRMED_RESULT_PUSH), delivery)
+        self.fixture.world.add(row, pane, family="codex")
+        _ = detached_runs.main(["deliver", str(path)])
+        self.assertNotIn("worker_result_attempt", worker_lifecycle.read_json_object(path))
+
     def test_reap_saves_finished_before_a_staff_lookup_fails(self) -> None:
         row = self.fixture.worker(family="codex")
         record = self.record(row, "orphan-lookup")
@@ -9078,6 +9396,14 @@ class PaneRunDeliveryTests(unittest.TestCase):
             self.assertIn("director unavailable", errors.getvalue())
             pending = cast(dict[str, object], json.loads(Path(records[0]["log"]).with_suffix(".json").read_text()))
             self.assertTrue(pending["completion_pending"])
+            holder = self.fixture.parent.current_session
+            fixture_session(holder, staff.ClaudeBackend())
+            source = catch_up.find_transcript(holder)
+            second = Path(records[1]["log"]).with_suffix(".json")
+            (text,) = [body for _, body in self.notices if f"Detached run: {second.stem}" in body.splitlines()]
+            append_transcript_message(source, "user", text)
+            self.assertEqual(detached_runs.main(["deliver-deferred", str(second)]), 0)
+            self.assertEqual(worker_lifecycle.read_json_object(second).get("holder_result_receipt"), "confirmed")
             with patch.object(detached_run_process, "supervisor_match", return_value=True) as supervisor_match:
                 self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
                 self.assertEqual(len(calls), 2)
@@ -9975,9 +10301,12 @@ class PaneRunDeliveryTests(unittest.TestCase):
         record["pane_dispatch_id"] = ""
         path = Path(record["log"]).with_suffix(".json")
         write_text_atomic(path, json.dumps(record))
+        transcript = send.worker_result_transcript(row, staff.snapshot())
+        assert isinstance(transcript, send.WorkerResultTranscript)
 
         def unexpected_outcome(*_args: object, receipt: send.WorkerResultSubmission, **_options: object) -> send.Result:
             _ = receipt.before_input()
+            _ = receipt.at_boundary(time.time(), transcript)
             return send.Result("retry", "fixture unexpected submit outcome")
 
         with patch.object(send, "deliver_worker_text", new=unexpected_outcome):
@@ -10176,6 +10505,31 @@ class PaneRunDeliveryTests(unittest.TestCase):
             with self.subTest(stop="checkpoint_interruption_then_done", family=family):
                 self.check_checkpoint_interruption_then_done(family)
 
+        for verb, result in (
+            ("deliver", "proved absence"), ("deliver-deferred", "proved absence"),
+            ("deliver", "readiness lost before input"), ("deliver", "different transcript path"),
+            ("deliver", "replaced transcript file"), ("deliver-deferred", "holder transcript unreadable"),
+            ("deliver", "pending holder relay"), ("deliver-deferred", "alerted failure before input"),
+            ("deliver", "transcript active after attempt"), ("deliver-deferred", "transcript active after retry was deferred"),
+            ("deliver", "pending pane attempt"), ("deliver", "legacy retry with an attempt"),
+            ("deliver", "operator confirms no receipt"), ("deliver", "operator after transcript replacement"),
+            ("deliver", "operator sees an older receipt"), ("deliver", "operator continues after deferral"),
+            ("deliver", "operator refuses unknown pane"), ("deliver", "operator refuses busy pane"),
+            ("deliver", "quiet attempt with uncertain holder outcome"),
+            ("deliver", "operator recovers an interrupted pass"), ("deliver", "legacy retry reports the operator command"),
+            ("deliver", "transport lock defers uncertain delivery"), ("deliver", "worker lock defers uncertain delivery"),
+            ("deliver", "stopped worker holder queues"), ("deliver", "closed worker holder queues"),
+            ("deliver", "Codex holder queues"), ("deliver", "director reports saved failure"),
+            ("deliver", "showrunner reports saved failure"),
+            ("deliver", "automatic interrupted holder queues"), ("deliver", "automatic closed holder queues"),
+            ("deliver", "automatic holder refusal then acceptance"),
+            ("deliver", "automatic holder queues before worker retirement"),
+        ):
+            with self.subTest(verb=verb, result=result):
+                if pane in self.fixture.world.locations:
+                    self.fixture.world.remove_pane(pane)
+                self.check_delivery_retry(verb, result)
+
     def check_checkpoint_interruption_then_done(self, family: Literal["claude", "codex"]) -> None:
         agent = test_worker.DispatchAgent(self.fixture)
         row = self.fixture.worker(f"checkpoint-{family}", family=family)
@@ -10234,6 +10588,120 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertTrue(any(result.startswith("sent: worker ") for result in results))
         self.assertIn("already delivered", detached_runs.deliver(record, detached_runs.CompletedCommand(0)))
         self.assertEqual(self.notices, [])
+
+    def check_nonworker_delivery_failure(self, case: str) -> None:
+        membership = staff.snapshot()
+        owner = self.fixture.parent if case == "director reports saved failure" else membership.parent_of(self.fixture.parent)
+        assert owner is not None
+        fixture_session(owner.current_session, staff.ClaudeBackend())
+        record = self.record(owner, case.replace(" ", "-"))
+        failure = detached_runs.UNCONFIRMED_RESULT_PUSH + "failed: the result transport lost its reply"
+        record.update(status="finished", pid=DEAD_PID, exit_code=1, delivery=failure)
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        before = path.read_bytes()
+
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(detached_runs.main(["deliver", str(path)]), 1)
+        self.assertEqual(errors.getvalue().splitlines(), [f"detached_runs: {path.stem}: {failure}"])
+        self.assertEqual(path.read_bytes(), before)
+
+    def check_queued_holder_receipt(self, case: str) -> None:
+        holder = self.fixture.parent.current_session
+        fixture_session(holder, staff.ClaudeBackend())
+        self.inputs.clear()
+        self.notices.clear()
+        row = self.fixture.worker(case.replace(" ", "-"))
+        automatic = case.startswith("automatic ")
+        interrupted = case == "automatic interrupted holder queues"
+        retired = case == "automatic holder queues before worker retirement"
+        if case == "stopped worker holder queues":
+            self.fixture.world.add(row, "w1:p1", live=False)
+        record = self.record(row, row.name)
+        record.update(status="finished", pid=DEAD_PID, exit_code=1, pane_dispatch_id="",
+                      delivery="" if automatic else detached_runs.RETRY_WORKER_RESULT, push_alert_attempted=True)
+        if interrupted:
+            self.fixture.world.add(row, "w1:p1")
+            dispatch, _ = self.begin_pane_pass(row)
+            record.update(started_at=time.time(), pane_dispatch_id=dispatch, exit_code=143,
+                          stop_pass_requested=True, stop_reason="Private stop.", command_group=DEAD_PID)
+            arguments = ["progress_history.py", "finish-phase", "--session-dir", str(self.run_dir),
+                         "--status", "completed"]
+            with patch.object(progress_history, "_close_interrupted_workers"), patch.object(sys, "argv", arguments):
+                progress_history.main()
+            self.assertEqual(worker_panes.worker_pass(row, self.run_dir).get("status"), "interrupted")
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        command = ["deliver", str(path)] if automatic else ["deliver", "--assert-not-received", str(path)]
+        continuation = ["deliver-deferred", str(path)] if automatic else command
+        continuations = [continuation]
+        if retired:
+            continuations.append(["deliver", "--assert-not-received", str(path)])
+
+        if case == "automatic holder refusal then acceptance":
+            refusal = send.RefusedRelayRequest("refused", "The holder cannot receive the result.")
+            with patch.object(send, "_send", return_value=refusal) as refuse, contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(detached_runs.main(command), 1)
+            refuse.assert_called_once()
+            saved = worker_lifecycle.read_json_object(path)
+            self.assertNotIn("holder_result_receipt", saved)
+            self.assertEqual(saved["delivery"], detached_runs.FAILED_RESULT_PUSH + f"refused: {refusal.detail}")
+
+        def queue_result(options: send.Options, *, membership: staff.StaffSnapshot) -> send.Result:
+            _ = self.holder_notice(options, membership=membership)
+            if case == "Codex holder queues" or interrupted:
+                return send.Result("sent", "queued on Codex session fixture")
+            return send.Result("queued", "the holder is offline")
+
+        with (patch.object(send, "_send", side_effect=queue_result),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(detached_runs.main(command), 0 if automatic else 1)
+        if not automatic:
+            self.assertIn(shlex.join(["detached_runs.py", *command]), errors.getvalue())
+        (target, text), = self.notices
+        self.assertEqual(target, f"session:{holder}")
+        self.assertIn(f"Detached run: {path.stem}", text.splitlines())
+        if interrupted:
+            self.assertIn("Result: STOPPED (exit 143)", text.splitlines())
+            _ = self.begin_pane_pass(row)
+        if automatic:
+            self.assertEqual(self.inputs, [])
+
+        if retired:
+            self.assertIsNotNone(staff.retire(row.id))
+        self.assertNotIn(path.stem, detached_runs.prune_finished(path.parent))
+        awaiting = worker_lifecycle.read_json_object(path)
+        self.assertEqual(awaiting.get("holder_result_receipt"), "awaiting")
+        if automatic:
+            with patch.object(subprocess, "Popen", return_value=SimpleNamespace(wait=lambda: 0)) as spawn:
+                detached_runs.reap_orphan(path)
+            spawn.assert_called_once()
+            argv = cast(list[str], spawn.call_args.args[0])
+            self.assertEqual(argv[2:], continuation)
+        with contextlib.redirect_stderr(io.StringIO()):
+            for arguments in continuations:
+                with self.subTest(continuation=arguments[0]):
+                    self.assertEqual(detached_runs.main(arguments), 1)
+        self.assertEqual(self.notices, [(target, text)])
+        source = catch_up.find_transcript(holder)
+        entry = json.dumps({"type": "user", "message": {"role": "user", "content": text}})
+        write_text_atomic(source, source.read_text() + entry + "\n")
+
+        for arguments in continuations:
+            with self.subTest(continuation=arguments[0]):
+                if arguments is not continuation:
+                    write_text_atomic(path, json.dumps(awaiting))
+                self.assertEqual(detached_runs.main(arguments), 0)
+                confirmed = worker_lifecycle.read_json_object(path)
+                self.assertEqual(confirmed.get("holder_result_receipt"), "confirmed")
+                if retired:
+                    recipient = {"staff_id": self.fixture.parent.id, "session": holder}
+                    self.assertEqual(awaiting.get("holder_result_recipient"), recipient)
+                    self.assertEqual(confirmed.get("holder_result_recipient"), recipient)
+        self.assertEqual(self.notices, [(target, text)])
+        self.assertEqual(self.inputs, [])
+        self.assertIn(path.stem, detached_runs.prune_finished(path.parent))
+        self.assertFalse(path.exists())
 
     def test_distinct_run_ids_deliver_the_same_done_message_separately(self) -> None:
         row = self.fixture.worker(family="codex")

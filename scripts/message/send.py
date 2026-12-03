@@ -869,6 +869,10 @@ class WorkerMessageUnconfirmed(Result):
     """The ordinary message may have reached the worker pane."""
 
 
+class DeliveryNotStarted(Result):
+    """The send could not reach the recipient input."""
+
+
 class WorkerResultNotSubmitted(Result):
     """The prompt failed before it could send input."""
 
@@ -886,6 +890,7 @@ class WorkerResultHolderRelay:
     """The holder can receive the result after the worker lock releases."""
 
     detail: str
+    holder: staff.StaffRow
     send_to_holder: Callable[[str, str], Result]
 
 
@@ -1046,12 +1051,16 @@ class RecipientLookupFailed:
     reason: str
 
 
-class RecipientNameMissing(SystemExit):
-    """The recipient name has no staff row or live session."""
+class RecipientLookupRefused(SystemExit):
+    """Recipient lookup stopped before transport."""
 
     def __init__(self, reason: str) -> None:
         super().__init__(2)
         self.reason: str = reason
+
+
+class RecipientNameMissing(RecipientLookupRefused):
+    """The recipient name has no staff row or live session."""
 
 
 @dataclass(frozen=True)
@@ -2999,11 +3008,11 @@ def relay_socket(message: Message, timeout: float, *,
     if isinstance(selection, FixedStaffLookup):
         plan = fixed_plan(selection)
         if isinstance(plan, ClaudeRoutingFailed):
-            return message, Result("failed", plan.failure.reason)
+            return message, DeliveryNotStarted("failed", plan.failure.reason)
         message = plan.message
     attempt = message.claude_attempt
     if not isinstance(attempt, ClaudeDeliveryAttempt):
-        return message, Result("failed", "no Claude delivery attempt was selected")
+        return message, DeliveryNotStarted("failed", "no Claude delivery attempt was selected")
     started = time.monotonic()
     result = relay(message, timeout)
     if not isinstance(result, ConfirmedSocketMiss):
@@ -3011,29 +3020,29 @@ def relay_socket(message: Message, timeout: float, *,
     if isinstance(selection, FixedStaffLookup):
         replacement = fixed_plan(selection)
         if isinstance(replacement, ClaudeRoutingFailed):
-            return message, Result("failed", f"{result.detail}; {replacement.failure.reason}")
+            return message, DeliveryNotStarted("failed", f"{result.detail}; {replacement.failure.reason}")
         if replacement.message.to == message.to:
-            return message, Result("failed", f"{result.detail}; no replacement socket for staff ID {selection.to}")
+            return message, DeliveryNotStarted("failed", f"{result.detail}; no replacement socket for staff ID {selection.to}")
         retried = relay(replacement.message, max(1.0, timeout - (time.monotonic() - started)))
         return replacement.message, retried
     mailbox = attempt.recipient
     if isinstance(mailbox, RelayProcessRecipient):
         mailbox = mailbox.reply_to
     if isinstance(mailbox, NoRelayReplyMailbox):
-        return message, Result("failed", f"{result.detail}; {dead_socket_reason(message.to)}")
+        return message, DeliveryNotStarted("failed", f"{result.detail}; {dead_socket_reason(message.to)}")
     registry = sessions.read_registry()
     # A staff mailbox follows the member's current session; its review is keyed by the staff id, not the session.
     if isinstance(mailbox, StaffClaudeRecipient):
         member = staff.snapshot().by_id(mailbox.staff_id)
         if member is None or member.awaits_legacy_removal:
-            return message, Result("failed", "the staff recipient is unavailable")
+            return message, DeliveryNotStarted("failed", "the staff recipient is unavailable")
         mailbox = StaffClaudeRecipient(member.id, ConversationRecipient(machine(), str(member.current_session)))
     plan = _claude_delivery_plan(message, mailbox, registry, sessions.running_records(registry))
     if isinstance(plan, ClaudeRoutingFailed):
-        return message, Result("failed", plan.failure.reason)
+        return message, DeliveryNotStarted("failed", plan.failure.reason)
     address = conversation_recipient(mailbox).address
     if isinstance(attempt.recipient, RelayProcessRecipient) and isinstance(plan, SessionIdWithoutLiveRecipient):
-        return message, Result("failed", f"{result.detail}; {dead_socket_reason(message.to)}")
+        return message, DeliveryNotStarted("failed", f"{result.detail}; {dead_socket_reason(message.to)}")
     if isinstance(plan, SessionIdWithoutLiveRecipient) or plan.message.claude_attempt == attempt:
         return message, Result("queued", result.detail, receiver=address)
     retried = relay(plan.message, max(1.0, timeout - (time.monotonic() - started)))
@@ -3584,7 +3593,7 @@ def _messageable_recipient(entry: roster.RosterEntry) -> SessionRecipient:
         if isinstance(entry.pane, HerdrPlace):
             return CodexPaneRecipient(address, entry.pane, address.removeprefix("codex:"))
         if not isinstance(entry.daemon, codex_daemon.CodexDaemon):
-            usage_error(f"{address} has no owning Codex daemon")
+            _recipient_lookup_refused(f"{address} has no owning Codex daemon")
         return CodexSessionRecipient(
             address,
             address.removeprefix("codex:"),
@@ -3597,7 +3606,12 @@ def _messageable_recipient(entry: roster.RosterEntry) -> SessionRecipient:
 def _cannot_receive_message(entry: roster.RosterEntry) -> NoReturn:
     from scripts.message import roster
 
-    usage_error(roster.cannot_receive_message_text(entry))
+    _recipient_lookup_refused(roster.cannot_receive_message_text(entry))
+
+
+def _recipient_lookup_refused(reason: str) -> NoReturn:
+    print(f"send.py: {reason}", file=sys.stderr)
+    raise RecipientLookupRefused(reason)
 
 
 def _ambiguous_name(name: str, entries: list[roster.RosterEntry]) -> NoReturn:
@@ -3613,7 +3627,7 @@ def _ambiguous_name(name: str, entries: list[roster.RosterEntry]) -> NoReturn:
         account = f", {entry.account.label}" if isinstance(entry.account, roster.AccountLabel) else ""
         owner = (f", {entry.daemon.home}" if isinstance(entry.daemon, codex_daemon.CodexDaemon) else "")
         lines.append(f"  {recipient} ({entry.role}{account}{owner})")
-    usage_error("\n".join(lines))
+    _recipient_lookup_refused("\n".join(lines))
 
 
 def _sender_staff_row(membership: staff.StaffSnapshot) -> staff.StaffRow | NoStaffSender:
@@ -3966,7 +3980,7 @@ def resolve_recipient(
     to = target.to if isinstance(target, FixedStaffLookup) else target
     fixed_member = target.member(membership) if isinstance(target, FixedStaffLookup) else NoStaffRecipient()
     if isinstance(fixed_member, RecipientLookupFailed):
-        usage_error(fixed_member.reason)
+        _recipient_lookup_refused(fixed_member.reason)
     problems = observed.diagnostics
     native = not isinstance(target, FixedStaffLookup) and to.startswith("session:")
     check_closed = skip_closed and to.startswith("codex:")
@@ -3981,7 +3995,7 @@ def resolve_recipient(
         member = (fixed_member if native or isinstance(fixed_member, staff.StaffRow)
                   else _staff_recipient_match(to, membership, observed=observed.entries))
         if isinstance(member, RecipientLookupFailed):
-            usage_error(member.reason)
+            _recipient_lookup_refused(member.reason)
         if (not check_closed and not isinstance(scope, NamedMachine)
                 and isinstance(member, staff.StaffRow) and _local_worker(member, membership)):
             return PaneWorkerRecipient(member)
@@ -3990,7 +4004,7 @@ def resolve_recipient(
                 if anomaly.row.id == member.id:
                     if check_closed:
                         return RecipientLookupFailed(anomaly.diagnostic)
-                    usage_error(anomaly.diagnostic)
+                    _recipient_lookup_refused(anomaly.diagnostic)
         if isinstance(scope, NamedMachine):
             return RemoteDelivery(scope.host, (f"codex:{member.current_session}" if to.startswith("codex:")
                                               else to if to.startswith("worker:") else staff_queue_key(member.id))
@@ -4014,7 +4028,7 @@ def resolve_recipient(
         if isinstance(member, NoStaffRecipient) and not native:
             fallback = resolve_staff_recipient(to, membership, observed=observed.entries)
             if isinstance(fallback, RecipientLookupFailed):
-                usage_error(fallback.reason)
+                _recipient_lookup_refused(fallback.reason)
             if isinstance(fallback, staff.StaffRow):
                 return resolve_recipient(str(fallback.id), scope, observed, membership=membership, records=records)
         resolution_scope = LocalOnly() if native and sessions.addressed(to, records or []) is not None else scope
@@ -4043,7 +4057,7 @@ def resolve_recipient(
                 return RemoteDelivery(route.host, staff_queue_key(member.id))
             return route
         if isinstance(result, LocalRosterIncomplete):
-            usage_error(f"absence of {to} here is not proven; use an address or --machine")
+            _recipient_lookup_refused(f"absence of {to} here is not proven; use an address or --machine")
         if isinstance(result, RecipientSearchFailed):
             related = _recipient_roster_problems(to, problems, observed, membership)
             reason = (f"recipient lookup failed for {to!r}"
@@ -4051,7 +4065,7 @@ def resolve_recipient(
                       else result.reason)
             return RecipientLookupFailed(reason)
         if to.startswith("worker:"):
-            usage_error(f"no roster session has address {to}")
+            _recipient_lookup_refused(f"no roster session has address {to}")
         if to.startswith("codex:"):
             from scripts.whoami.agent_accounts import codex_home_display
 
@@ -4065,7 +4079,7 @@ def resolve_recipient(
             if isinstance(target, FixedStaffLookup):
                 if isinstance(director_hold, review_hold.DirectorPauseHold):
                     return RecipientLookupFailed(f"no live session answers to staff ID {to}")
-                usage_error(f"no live session answers to staff ID {to}")
+                _recipient_lookup_refused(f"no live session answers to staff ID {to}")
             return QueuedStaffRecipient(address, member.name, str(member.current_session))
         if to.startswith("session:"):
             return ClaudeRecipient(to)
@@ -4080,7 +4094,7 @@ def resolve_recipient(
             owner = _conversation_staff_owner(to[8:], membership)
             checked = _checked_staff_recipient(to, owner)
             if isinstance(checked, RecipientLookupFailed):
-                usage_error(checked.reason)
+                _recipient_lookup_refused(checked.reason)
         failed = isinstance(route, RecipientLookupFailed)
         return route
     finally:
@@ -4945,7 +4959,7 @@ def relay(message: Message, timeout: float) -> Result:
     from scripts.lib import models_registry
     attempt = message.claude_attempt
     if not isinstance(attempt, ClaudeDeliveryAttempt):
-        return Result("failed", "no Claude delivery attempt was selected")
+        return DeliveryNotStarted("failed", "no Claude delivery attempt was selected")
     claude = claude_binary()
     if claude is None:
         return Result("queued", "no claude binary found")
@@ -4979,14 +4993,14 @@ def relay(message: Message, timeout: float) -> Result:
     except mac_fallback_token.TokenDecryptFailed:
         return Result("queued", f"gpg-agent is cold on {machine()}: run github-warmup there")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        return Result("failed", f"cannot prepare the relay: {error}")
+        return DeliveryNotStarted("failed", f"cannot prepare the relay: {error}")
     command = [str(Path(__file__).resolve().parents[1] / "lib/py"), "-c", RELAY_EXEC, str(STATE / "relay_senders"), message.sender, *command]
     with session_folder.prepare_launch(launch, relay_env, Path.home()) as folder:
         observed = _bound_relay(message, timeout, command, folder, attempt)
     if isinstance(observed, unit_lookup.ClaudeSocketAbsent):
         return ConfirmedSocketMiss("queued", observed.reason)
     if isinstance(observed, unit_lookup.SocketUnavailable):
-        return Result("failed", observed.reason)
+        return DeliveryNotStarted("failed", observed.reason)
     if isinstance(observed, Result):
         return observed
     code, out, err = observed.code, observed.stdout, observed.stderr
@@ -5015,7 +5029,12 @@ def relay(message: Message, timeout: float) -> Result:
         if isinstance(observed.forward, RelayRequestForwarded) and not isinstance(result, UncertainRelayDelivery):
             return (result._replace(detail="the relay did not confirm delivery")
                     if isinstance(token_made, datetime) else result)
-        return _unaccepted_relay(observed.forward, f"relay timed out after {timeout:g} s")
+        reason = f"relay timed out after {timeout:g} s"
+        if isinstance(observed.forward, RelayRequestNotForwarded):
+            return DeliveryNotStarted("failed", reason)
+        return _unaccepted_relay(observed.forward, reason)
+    if isinstance(observed.forward, RelayRequestNotForwarded) and result.outcome == "failed":
+        result = DeliveryNotStarted(*result)
     if isinstance(token_made, datetime):
         return result._replace(detail="the relay did not confirm delivery")
     if result.outcome == "queued" and code != 0:
@@ -5122,7 +5141,7 @@ def deliver_codex(
     if isinstance(selection, FixedStaffLookup):
         current = _current_staff_session(selection, ExpectedStaffSession(recipient.thread_id))
         if isinstance(current, RecipientLookupFailed):
-            return Result("failed", current.reason)
+            return DeliveryNotStarted("failed", current.reason)
     if isinstance(recipient, CodexPaneRecipient):
         return _deliver_codex_pane(message, recipient, text, timeout, repeat=pane_repeat,
                                    logical_recipient=review_recipient, aliases=pane_aliases)
@@ -5154,9 +5173,13 @@ def deliver_codex(
     if isinstance(queued, codex_daemon.Queued):
         return Result("sent", f"queued on Codex session {recipient.name}")
     if isinstance(queued, codex_daemon.QueueTimedOut):
+        if queued.progress is codex_daemon.QueueRequestProgress.NOT_STARTED:
+            return DeliveryNotStarted("failed", f"timed out after {queued.seconds:g} s")
         if message.once_per_key:
             return UncertainRelayDelivery("failed", f"timed out after {queued.seconds:g} s")
         return Result("failed", f"timed out after {queued.seconds:g} s")
+    if queued.progress is codex_daemon.QueueRequestProgress.NOT_STARTED:
+        return DeliveryNotStarted("failed", queued.reason)
     return Result("failed", queued.reason)
 
 
@@ -5174,8 +5197,8 @@ def _release_codex_pane_claim(key: str, recipient: StableRecipient, started: dat
     try:
         _forget_delivery(key, recipient.value, started)
     except OSError as release_error:
-        return Result("failed", f"{error}. Cannot release the Codex pane claim: {release_error}")
-    return Result("failed", str(error))
+        return DeliveryNotStarted("failed", f"{error}. Cannot release the Codex pane claim: {release_error}")
+    return DeliveryNotStarted("failed", str(error))
 
 
 def _submit_codex_batch_pane(key: str, recipient: CodexPaneRecipient, text: str, timeout: float) -> Result:
@@ -5227,11 +5250,13 @@ def _submit_codex_pane(message: Message, recipient: CodexPaneRecipient, text: st
     confirmation_error = ""
     try:
         _prompt_pane(recipient.place, text, target=recipient.thread_id, timeout=timeout)
-    except (herdr_types.HerdrFailure, OSError) as error:
+    except herdr.HerdrCommandNotStarted as error:
         if key is None:
-            return Result("failed", str(error))
-        if isinstance(error, herdr.HerdrCommandNotStarted):
-            return _release_codex_pane_claim(key, identity, started, error)
+            return DeliveryNotStarted("failed", str(error))
+        return _release_codex_pane_claim(key, identity, started, error)
+    except (herdr_types.HerdrFailure, OSError, subprocess.SubprocessError) as error:
+        if key is None:
+            return WorkerMessageUnconfirmed("failed", str(error))
         confirmation_error = str(error) or CODEX_PANE_UNCONFIRMED
     if key is not None:
         try:
@@ -6130,6 +6155,14 @@ def send(options: Options) -> Result:
     return send_with_membership(options)
 
 
+def send_result_push(options: Options) -> Result:
+    """Return recipient lookup refusals as results for detached runs."""
+    try:
+        return send(options)
+    except RecipientLookupRefused as error:
+        return DeliveryNotStarted("failed", error.reason)
+
+
 def finish_pause_delivery(options: Options, files: review_hold.PauseFiles, result: Result) -> Result:
     try:
         with review_hold.pause_lock(files.identity):
@@ -6220,7 +6253,7 @@ def send_with_membership(options: Options) -> Result:
         membership = (staff.snapshot() if options.to != USER
                       else staff.StaffSnapshot(()))
     except staff.StaffUnreadable as error:
-        usage_error(f"staff lookup for {options.to!r}: {error}")
+        _recipient_lookup_refused(f"staff lookup for {options.to!r}: {error}")
     if not isinstance(options.recipient_identity, LogicalRecipientIdentity):
         return _send(options, membership=membership)
     identity = Message(options.recipient_identity.name, options.sender or default_sender(),
@@ -6242,7 +6275,7 @@ def _prompt_pane(place: HerdrPlace, text: str, *, target: str, timeout: float,
         proof = herdr.SubmitStarts(int(timeout * 1000))
         before_prompt()
         client.prompt(place.pane, text, target=target, proof=proof, on_submission=submission)
-    except (herdr_types.HerdrFailure, OSError) as error:
+    except (herdr_types.HerdrFailure, herdr.NativeRegistryUnavailable, OSError, subprocess.SubprocessError) as error:
         if not submission.may_have_submitted:
             raise herdr.HerdrCommandNotStarted(str(error)) from error
         raise
@@ -6257,13 +6290,43 @@ class WorkerResultProbe:
     before_holder: Callable[[], object] = lambda: None
 
     def received(self, worker: staff.StaffRow, membership: staff.StaffSnapshot) -> bool:
-        from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START
         from scripts.production import worker_admission
 
+        if worker.kind != "worker":
+            return self.received_in_session(worker.current_session)
         backend = membership.backends.get(worker.id, staff.BACKEND_UNAVAILABLE)
         if isinstance(backend, staff.BackendUnavailable):
             raise ValueError("worker transcript backend is unavailable")
         source = worker_admission.transcript_source(worker, backend)
+        return self._received_in(source)
+
+    def received_in_session(self, session: str) -> bool:
+        from scripts.agents import catch_up
+
+        try:
+            source = catch_up.find_transcript(session)
+        except catch_up.NoSavedTranscript as error:
+            raise ValueError(str(error)) from error
+        return self.received_at_current_path(source)
+
+    def received_at_current_path(self, path: Path) -> bool:
+        transcript = _result_transcript_identity(path)
+        if isinstance(transcript, UnverifiedWorkerResultTranscript):
+            raise ValueError(transcript.value)
+        return self.received_in(transcript)
+
+    def received_in(self, transcript: WorkerResultTranscript) -> bool:
+        if _result_transcript_identity(transcript.path) != transcript:
+            raise ValueError("the worker transcript changed before the result check")
+        received = self._received_in(transcript.path)
+        if _result_transcript_identity(transcript.path) != transcript:
+            raise ValueError("the worker transcript changed during the result check")
+        return received
+
+    def _received_in(self, source: Path) -> bool:
+        from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START
+        from scripts.production import worker_admission
+
         incomplete = False
         for entry in worker_admission.transcript_entries(source, set()):
             if isinstance(entry, worker_admission.TornTranscriptRecord):
@@ -6331,17 +6394,22 @@ class UnverifiedWorkerResultTranscript(Enum):
 
 @dataclass(frozen=True)
 class WorkerResultSubmission:
-    """Confirm new pane input and record when the input call returns."""
+    """Save the input boundary before submission and confirm the receipt afterward."""
 
     wait_for_idle: bool = False
     before_input: Callable[[], object] = lambda: None
     worker_only: bool = False
     at_boundary: Callable[[float, WorkerResultTranscript | UnverifiedWorkerResultTranscript], object] = (
         lambda _submitted_at, _transcript: None)
+    after_transport: Callable[[float], object] = lambda returned_at: None
 
 
 class NoResultTranscript(Enum):
     UNRECORDED = "the selected session does not have a transcript"
+
+
+class IncompleteResultTranscriptTail(ValueError):
+    """The last transcript record is incomplete."""
 
 
 def _result_transcript_source(worker: staff.StaffRow, membership: staff.StaffSnapshot
@@ -6367,6 +6435,8 @@ def _result_transcript_cursors(source: Path, stream: str
     records = worker_admission.transcript_records(
         source, boundary=worker_admission.TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL)
     for entry, cursor in worker_panes.transcript_record_cursors(records, stream):
+        if isinstance(entry, worker_admission.IncompleteTranscriptTail):
+            raise IncompleteResultTranscriptTail("worker transcript has incomplete records")
         if isinstance(entry, worker_admission.TornTranscriptRecord):
             raise ValueError("worker transcript has incomplete records")
         yield entry, cursor
@@ -6378,6 +6448,14 @@ def _result_transcript_identity(source: Path) -> WorkerResultTranscript | Unveri
         return WorkerResultTranscript(resolved, file_lock.device_key(resolved))
     except (OSError, ValueError, RuntimeError):
         return UnverifiedWorkerResultTranscript.UNAVAILABLE
+
+
+def worker_result_transcript(worker: staff.StaffRow, membership: staff.StaffSnapshot
+                             ) -> WorkerResultTranscript | UnverifiedWorkerResultTranscript:
+    source = _result_transcript_source(worker, membership)
+    if isinstance(source, NoResultTranscript):
+        return UnverifiedWorkerResultTranscript.UNAVAILABLE
+    return _result_transcript_identity(source)
 
 
 @dataclass(frozen=True)
@@ -6455,35 +6533,63 @@ def _confirm_worker_result(worker: staff.StaffRow, pane: str, terminal: str, tex
                                  worker_panes.worker_input_digest(submitted))
 
 
-def worker_result_input_matches(worker: staff.StaffRow, membership: staff.StaffSnapshot, run_id: str,
-                                expected: worker_panes.TranscriptCursor, input_digest: str) -> bool:
+class WorkerResultInputEvidence(Enum):
+    MISSING = "the transcript does not match the result receipt"
+    RECORDED = "the transcript records the result input"
+    ANSWERED = "the transcript records a reply or a later turn"
+
+
+def worker_result_input_evidence(worker: staff.StaffRow, membership: staff.StaffSnapshot, run_id: str,
+                                 expected: worker_panes.TranscriptCursor, input_digest: str, *,
+                                 check_followup: bool = True, later_run_started_at: float = 0) -> WorkerResultInputEvidence:
     from scripts.herdr import worker_panes
     from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START
     from scripts.production import worker_admission
+    from scripts.usage.rollouts import parse_timestamp
 
     source = _result_transcript_source(worker, membership)
     if isinstance(source, NoResultTranscript):
-        return False
+        return WorkerResultInputEvidence.MISSING
     stream = worker_panes.transcript_stream(worker, source)
     if stream != expected.stream:
-        return False
-    for entry, cursor in _result_transcript_cursors(source, stream):
+        return WorkerResultInputEvidence.MISSING
+    records = _result_transcript_cursors(source, stream)
+    for entry, cursor in records:
         if cursor.position != expected.position:
             continue
         if cursor != expected or entry.get("isMeta") is True:
-            return False
+            return WorkerResultInputEvidence.MISSING
         text = worker_admission.transcript_entry(entry, set())
         if not text.startswith("user:\n"):
-            return False
+            return WorkerResultInputEvidence.MISSING
         body = text.removeprefix("user:\n")
         if worker_panes.worker_input_digest(body) != input_digest:
-            return False
+            return WorkerResultInputEvidence.MISSING
         body = body.strip()
         if body.startswith(SCRIPT_ENVELOPE_START) and body.endswith(SCRIPT_ENVELOPE_END):
             body = body.removeprefix(SCRIPT_ENVELOPE_START).removesuffix(SCRIPT_ENVELOPE_END).strip()
         first, _, rest = body.partition("\n")
-        return first == f"Detached run: {run_id}" and bool(rest.strip())
-    return False
+        if first != f"Detached run: {run_id}" or not rest.strip():
+            return WorkerResultInputEvidence.MISSING
+        if check_followup:
+            recorded_at = parse_timestamp(entry.get("timestamp"))
+            if recorded_at is not None and 0 < recorded_at.timestamp() < later_run_started_at:
+                return WorkerResultInputEvidence.ANSWERED
+            try:
+                for later, _ in records:
+                    text = worker_admission.transcript_entry(later, set())
+                    if text.startswith(("assistant:\n", "user:\n")):
+                        return WorkerResultInputEvidence.ANSWERED
+            except IncompleteResultTranscriptTail:
+                return WorkerResultInputEvidence.RECORDED
+        return WorkerResultInputEvidence.RECORDED
+    return WorkerResultInputEvidence.MISSING
+
+
+def worker_result_input_matches(worker: staff.StaffRow, membership: staff.StaffSnapshot, run_id: str,
+                                expected: worker_panes.TranscriptCursor, input_digest: str) -> bool:
+    return worker_result_input_evidence(worker, membership, run_id, expected, input_digest,
+                                        check_followup=False) is WorkerResultInputEvidence.RECORDED
 
 
 class OrdinaryWorkerMessage(Enum):
@@ -6508,13 +6614,18 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
     holder = membership.parent_of(worker)
     worker_only = isinstance(receipt, (WorkerResultProbe, WorkerResultSubmission)) and receipt.worker_only
     if holder is None:
-        return Result("retry" if worker_only else "failed", f"{worker.name}: worker holder is unavailable")
+        return DeliveryNotStarted("retry" if worker_only else "failed", f"{worker.name}: worker holder is unavailable")
 
     def send_to_holder(fallback_reason: str, body: str) -> Result:
         address = f"session:{holder.current_session}"
         options = parse(["--here", "--to", address, "--from", sender, "--timeout", str(timeout),
                          "--text", f"Worker {worker.name}: {one_line(fallback_reason)}\n{body}"])
-        return _send(options._replace(selection=WorkerHolderRecipient(address, holder.id)), membership=membership)
+        try:
+            return _send(options._replace(selection=WorkerHolderRecipient(address, holder.id)), membership=membership)
+        except RecipientLookupRefused as error:
+            if isinstance(receipt, WorkerResultSubmission):
+                return DeliveryNotStarted("failed", error.reason)
+            raise
 
     if not reason:
         try:
@@ -6527,8 +6638,6 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
             checking_target = False
             attempting_input = False
             boundary: worker_panes.TranscriptCursor | NoResultTranscript = NoResultTranscript.UNRECORDED
-            transcript: WorkerResultTranscript | UnverifiedWorkerResultTranscript = (
-                UnverifiedWorkerResultTranscript.UNAVAILABLE)
             ordinary_states = (herdr.AgentStatus.WORKING, herdr.AgentStatus.IDLE, herdr.AgentStatus.DONE)
 
             def check_readiness() -> None:
@@ -6542,7 +6651,7 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                     raise _WorkerResultReadinessFailure("worker is not ready for input")
 
             def require_idle() -> None:
-                nonlocal checking_target, attempting_input, boundary, transcript
+                nonlocal checking_target, attempting_input, boundary
                 checking_target = False
                 check_readiness()
                 assert isinstance(receipt, (WorkerResultProbe, WorkerResultSubmission))
@@ -6553,7 +6662,7 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                     except (OSError, ValueError, subprocess.SubprocessError) as error:
                         raise _WorkerResultReadinessFailure(f"worker transcript is unavailable: {error}") from error
                     boundary = captured.cursor
-                    transcript = captured.transcript
+                    _ = receipt.at_boundary(time.time(), captured.transcript)
                     check_readiness()
                 attempting_input = True
 
@@ -6585,7 +6694,7 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                     if isinstance(selection, FixedStaffLookup):
                         current = _current_staff_session(selection, ExpectedStaffSession(worker.current_session))
                         if isinstance(current, RecipientLookupFailed):
-                            return Result("failed", current.reason)
+                            return DeliveryNotStarted("failed", current.reason)
                     checking_target = True
                     prompt_text = review_text or text
                     proof = herdr.SubmitStarts(int(timeout * 1000))
@@ -6602,6 +6711,9 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                         return PaneTextDelivered("sent", f"worker {worker.name} at {state.pane}")
                 except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
                     reason = str(error) or type(error).__name__
+                    if (isinstance(receipt, WorkerResultSubmission) and not result_submission.may_have_submitted
+                            and isinstance(error, herdr.NativeRegistryUnavailable)):
+                        return DeliveryNotStarted("failed", reason)
                     if isinstance(receipt, WorkerResultSubmission) and (
                             checking_target or isinstance(error, _WorkerResultReadinessFailure)):
                         return WorkerResultNotReady("retry", reason)
@@ -6628,7 +6740,7 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                         raise
                 finally:
                     if isinstance(receipt, WorkerResultSubmission) and result_submission.may_have_submitted:
-                        _ = receipt.at_boundary(time.time(), transcript)
+                        _ = receipt.after_transport(time.time())
                 if isinstance(receipt, (WorkerResultProbe, WorkerResultSubmission)):
                     try:
                         if isinstance(receipt, WorkerResultSubmission):
@@ -6649,7 +6761,7 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                     if state.status != herdr.AgentStatus.BLOCKED or worker_only:
                         return Result("retry", reason)
                     if not isinstance(selection, FixedStaffLookup):
-                        return BlockedWorkerResult(reason, send_to_holder)
+                        return BlockedWorkerResult(reason, holder, send_to_holder)
         elif state is None:
             reason = "worker observation is unavailable"
         elif isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
@@ -6666,7 +6778,7 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
     if isinstance(selection, FixedStaffLookup):
         return Result("failed", reason)
     if isinstance(receipt, WorkerResultSubmission):
-        return WorkerResultHolderRelay(reason, send_to_holder)
+        return WorkerResultHolderRelay(reason, holder, send_to_holder)
     if isinstance(receipt, WorkerResultProbe):
         _ = receipt.before_holder()
     return send_to_holder(reason, text)
@@ -6916,7 +7028,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     else:
         member = resolve_staff_recipient(target, membership, observed=observed.entries)
     if isinstance(member, RecipientLookupFailed):
-        usage_error(member.reason)
+        _recipient_lookup_refused(member.reason)
     mailbox: ClaudeMailbox | NoRelayReplyMailbox = NO_RELAY_REPLY_MAILBOX
     if native:
         host = options.scope.host if isinstance(options.scope, NamedMachine) else machine()
@@ -7214,7 +7326,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
             from scripts.message import failed_lookup
 
             _ = notices.callback(failed_lookup.report, sender, options.to, f"FAILED: {route.reason}")
-            result = Result("failed", route.reason)
+            result = DeliveryNotStarted("failed", route.reason)
         elif isinstance(route, RemoteDelivery):
             forwarded = options._replace(selection=ForwardedConversation(route.address)) if route.selected_conversation else options
             result = remote(message, route.host, forwarded)
