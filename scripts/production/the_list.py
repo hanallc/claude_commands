@@ -35,7 +35,7 @@ from tempfile import TemporaryFile
 from time import monotonic
 from typing import IO, TYPE_CHECKING, ClassVar, Literal, NewType, TypedDict, cast
 from unicodedata import category
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from scripts.agents import remote, worker_lifecycle
@@ -8589,17 +8589,20 @@ def image_list_folder_keeper(identity: str) -> staff.StaffId:
     """Find the List folder that holds this item, including old folders."""
     if re.fullmatch(r"L[1-9][0-9]*", identity) is None:
         raise ListError("Use a List item id such as L324.")
-    return _unique_list_folder_keeper(identity)
+    return _single_list_folder_keeper(identity, tuple(_list_folder_keepers(identity)))
 
 
-def _unique_list_folder_keeper(identity: str) -> staff.StaffId:
-    candidates = tuple(record_store.owner_state_paths(
-        record_store.state_root(), f"list/{identity}.md", strict=True))
-    if not candidates:
+def _list_folder_keepers(identity: str) -> Iterator[staff.StaffId]:
+    for path in record_store.owner_state_paths(record_store.state_root(), f"list/{identity}.md", strict=True):
+        yield staff.StaffId(path.parent.parent.name)
+
+
+def _single_list_folder_keeper(identity: str, keepers: Collection[staff.StaffId]) -> staff.StaffId:
+    if not keepers:
         raise ListError(f"No List item {identity}.")
-    if len(candidates) != 1:
+    if len(keepers) != 1:
         raise ListError(f"More than one List folder holds {identity}.")
-    return staff.StaffId(candidates[0].parent.parent.name)
+    return next(iter(keepers))
 
 
 def image_list_keeper(identity: str) -> staff.StaffId:
@@ -8973,6 +8976,31 @@ OWNER_KINDS: tuple[staff.Kind, ...] = ("showrunner", "unit", "producer")
 OWNER_REFUSAL = "owner must name a showrunner, unit or producer staff id"
 
 
+@cache
+def _list_post_limit() -> int:
+    """Read the request size limit from the List POST guard."""
+    server = Path(__file__).resolve().parents[1] / "review_links" / "serve.py"
+    source = server.read_text(encoding="utf-8")
+    _, _, methods = source.partition("\n    def list_post(")
+    method, _, _ = methods.partition("\n    def ")
+    guard = re.search(r'if not 0 < length <= ([0-9_]+):\s+raise ValueError\("invalid List request size"\)', method)
+    if guard is None:
+        raise ListError("The List page form size limit is unavailable.")
+    return int(guard[1])
+
+
+def _check_cli_description_size(keeper: staff.StaffId, identity: str, description: str) -> None:
+    limit = _list_post_limit()
+    # Reserve space for a replacement of the same encoded size.
+    words = json.dumps([description, description], ensure_ascii=False, separators=(",", ":"))
+    body = urlencode({"keeper": keeper, "id": identity, "request": "0" * 32 + "." + "0" * 32,
+                      "token": "0" * 64, "action": "edit-description", "words": words, "until": ""})
+    # Count the bytes that URLSearchParams sends for a tilde or an asterisk.
+    size = len(body) + 2 * (body.count("~") - body.count("%2A"))
+    if size > limit:
+        raise ListError(f"The description must leave room for an edit in the List page's {limit:,}-byte form limit.")
+
+
 def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evidence: str | None) -> ItemChanges:
     options = cast(dict[str, object], vars(args))
     changes: ItemChanges = {}
@@ -9218,7 +9246,6 @@ _CALLER_FIRST_HELP = " (defaults to your folder if it holds the item, else morty
 
 class _KeeperRouting(StrEnum):
     CALLER_FIRST = "caller-first"
-    UPDATE = "update"
     CONFIGURED = "configured"
 
 
@@ -9245,8 +9272,6 @@ def _record_keeper(morty: staff.StaffId | _NoActiveMorty, caller: staff.StaffId,
             return caller
     if morty is _NoActiveMorty.UNAVAILABLE:
         raise ListError("default List routing requires one active morty staff row")
-    if policy is _KeeperRouting.UPDATE and not record_store.saved_path_exists(_store(morty).path(identity)):
-        return _unique_list_folder_keeper(identity)
     return morty
 
 
@@ -9433,7 +9458,10 @@ def _cli_owner_update(args: argparse.Namespace, record: staff.StaffSnapshot, cal
                                if key not in {"command", "id"} and value is not None
                                and value is not ScheduleScope.UNSPECIFIED)
     identity = _cli_item_id(cast(str, args.id))
-    keeper = _record_keeper(_cli_list_keeper(record).id, caller.member.id, identity, None, policy=_KeeperRouting.UPDATE)
+    keeper = _cli_list_keeper(record).id
+    if not record_store.saved_path_exists(_store(keeper).path(identity)):
+        keepers = {list_folder_identity(candidate): candidate for candidate in _list_folder_keepers(identity)}
+        keeper = _single_list_folder_keeper(identity, keepers.values())
     _ = _update(keeper, identity, _cli_changes(args, record, None), source=caller.member.name, assigned_to=caller,
                 schedule_edits={}, delivery=DeliveryRule.FIXED, state_rules=StateRules.MODEL, members=record)
 
@@ -9595,7 +9623,7 @@ def main(argv: list[str] | None = None) -> int:
         if name == "update":
             identity = _cli_item_id(cast(str, args.id))
             keeper = _record_keeper(list_keeper.id, caller.id, identity, cast(staff.StaffId | None, args.keeper),
-                                    policy=_KeeperRouting.UPDATE)
+                                    policy=_KeeperRouting.CONFIGURED)
             if assigned_to is not AllItems.INCLUDED:
                 options = cast(dict[str, object], vars(args))
                 _check_producer_update_fields(key for key, value in options.items()
@@ -9604,20 +9632,17 @@ def main(argv: list[str] | None = None) -> int:
             reassigns = cast(str | None, args.producer) is not None or cast(str | None, args.owner) is not None
             if keeper != list_keeper.id and reassigns:
                 raise ListError("move the item to morty's List before you change its producer or owner")
-            if assigned_to is not AllItems.INCLUDED:
-                _ = _update(keeper, identity, _cli_changes(args, record, add_evidence), source=source or "",
-                            add_evidence=add_evidence or "", assigned_to=caller,
-                            schedule_edits=_cli_schedule_edits(args), schedule_scope=schedule_scope, say_schedule=True,
-                            delivery=DeliveryRule.FIXED, state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args),
-                            members=record)
-                return 0
-            if source is None:
+            if assigned_to is AllItems.INCLUDED and source is None:
                 parser.error("update requires --source for morty")
-            changed = _update(keeper, identity, _cli_changes(args, record, add_evidence), source=source,
-                              add_evidence=add_evidence or "", schedule_edits=_cli_schedule_edits(args),
+            changes = _cli_changes(args, record, add_evidence)
+            if "description" in changes:
+                _check_cli_description_size(keeper, identity, changes["description"])
+            scope = AllItems.INCLUDED if assigned_to is AllItems.INCLUDED else caller
+            changed = _update(keeper, identity, changes, source=source or "",
+                              add_evidence=add_evidence or "", assigned_to=scope, schedule_edits=_cli_schedule_edits(args),
                               schedule_scope=schedule_scope, say_schedule=True, delivery=DeliveryRule.FIXED,
                               state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args), members=record)
-            if isinstance(changed, UnchangedEdit):
+            if assigned_to is not AllItems.INCLUDED or isinstance(changed, UnchangedEdit):
                 return 0
             return notify_producer_assignment(changed.item, changed.before.producer, keeper, caller=caller.id)
         if name == "deliver":

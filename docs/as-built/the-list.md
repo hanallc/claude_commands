@@ -6,14 +6,17 @@ The owner is a showrunner, a unit or a producer (List 1114).
 A unit or showrunner can use `the_list.py update` on its own item (List 1674).
 It can change only the latest status, next step and ETA.
 The List checks the saved owner under the write lock and names the caller in the log.
-If the configured List folder has no such item, the command uses a unique legacy folder that holds it.
+If the configured List folder has no such item, an owner update uses a unique legacy folder that holds it.
+The owner update counts links to the same folder once.
 The owner cannot select a folder with `--keeper`.
 An owner update preserves the unread state and the unread entry.
 The List sends no message for this update.
 The item producer can also update the other fields that `the_list.py update` permits for producers.
 Morty can update any item with its full set of update fields.
+Producers and Morty must use `--keeper` to update an item in a legacy folder.
 Use `the_list.py update --description` to save a description as the item's producer or Morty (List 1698).
 The command removes spaces and line breaks from the ends and refuses empty text.
+The command reserves space in the encoded List form for a replacement of the same encoded size.
 The log names the producer as the source or uses Morty's `--source`.
 The List commands save the unit name when `add` or `update` receives a known unit staff ID.
 The List keeps any other unit text as written.

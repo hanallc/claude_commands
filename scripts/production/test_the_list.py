@@ -447,9 +447,19 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(the_list.load(destination.keeper, item.id), item)
         path = the_list.folder(destination.keeper) / f"{item.id}.md"
         before = path.read_bytes(), path.stat().st_mtime_ns
-        self.assertEqual(self.command("update", "--id", item.id, "--description", "  \n ", "--source", "morty"),
-                         (1, "", "the_list: Write a description before you save it.\n"))
-        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        too_large = r"\Athe_list: The description must leave room for an edit in the List page's [\d,]+-byte form limit\.\n\Z"
+        cases = (
+            ("empty", "  \n ", r"\Athe_list: Write a description before you save it\.\n\Z"),
+            ("encoded text", "界" * 12_000, too_large),
+            ("encoded replacement", "é" * 9_000, too_large),
+        )
+        for label, description, refusal in cases:
+            with self.subTest(description=label):
+                code, output, errors = self.command("update", "--id", item.id, "--description", description,
+                                                    "--source", "morty")
+                self.assertEqual((code, output), (1, ""))
+                self.assertRegex(errors, refusal)
+                self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
         saved = the_list.save_description(destination.keeper, item.id, "b" * 32, report.words, " A longer ask.\n\nTwo parts. ")
         self.assertEqual((saved.description, the_list.item_description(saved)), ("A longer ask.\n\nTwo parts.",) * 2)
         self.assertEqual(the_list.load(destination.keeper, item.id), saved)
@@ -2849,15 +2859,20 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(self.notices, [])
 
     def test_unit_and_showrunner_update_their_own_items_without_a_message(self) -> None:
-        cases = ((RUNNER, "unread", MORTY.id), (OWNER, "unread", MORTY.id),
-                 (RUNNER, "read", MORTY.id), (RUNNER, "unread", BOB.id))
-        for owner, unread_state, keeper in cases:
-            with self.subTest(owner=owner.name, unread_state=unread_state, keeper=keeper):
+        cases = ((RUNNER, "unread", MORTY.id, False), (OWNER, "unread", MORTY.id, False),
+                 (RUNNER, "read", MORTY.id, False), (RUNNER, "unread", BOB.id, False),
+                 (RUNNER, "unread", BOB.id, True))
+        for owner, unread_state, keeper, folder_alias in cases:
+            with self.subTest(owner=owner.name, unread_state=unread_state, keeper=keeper, folder_alias=folder_alias):
                 item = self.add(changes={"owner": owner.id, "producer": OTHER.id})
                 if keeper != MORTY.id:
                     copy_list_item(item.id, source_keeper=MORTY.id, destination_keeper=keeper)
                     (the_list.folder(MORTY.id) / f"{item.id}.md").unlink()
                     item = the_list.load(keeper, item.id)
+                if folder_alias:
+                    alias = the_list.folder(OTHER.id)
+                    alias.parent.mkdir(parents=True, exist_ok=True)
+                    alias.symlink_to(the_list.folder(keeper), target_is_directory=True)
                 if unread_state == "read":
                     item = the_list.mark_read(keeper, item.id, source="nate")
                 target = the_list.unread_update(item)
@@ -5544,6 +5559,15 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertEqual(self.command("update", "--id", item.id, "--owner", "nate", "--eta", "Nov 20"), (0, "", ""))
         self.assertEqual(the_list.load(MORTY.id, item.id).owner, the_list.UnassignedOwner.NATE)
         self.assertEqual(the_list.load(BOB.id, item.id), item)
+        configured = the_list.folder(MORTY.id) / f"{item.id}.md"
+        configured.unlink()
+        for caller, options in ((BOB, ()), (MORTY, ("--source", "morty"))):
+            with self.subTest(caller=caller.name):
+                with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": caller.current_session}):
+                    self.assertEqual(self.command("update", "--id", item.id, "--next-step", "Check it.", *options),
+                                     (1, "", f"the_list: {item.id}: no list item for owner {MORTY.id}\n"))
+                self.assertEqual(the_list.load(BOB.id, item.id), item)
+                self.assertFalse(configured.exists())
 
     def test_page_mark_read_notice_for_mortys_item_skips_the_producers_legacy_copy(self) -> None:
         item = self.legacy_item(BOB, the_list.ItemState.WORKING, marks=frozenset({the_list.ItemMark.NEEDS_ME}))
