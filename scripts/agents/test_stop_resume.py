@@ -6161,7 +6161,9 @@ class StopResumeTests(unittest.TestCase):
         identity = self.entry["session_id"]
         registry = sessions.sessions_dir() / "456.json"
         socket_path = str(self.root / "456.sock")
-        settings = conf.read("shutdown")
+        shutdown_config = self.root / "configuration" / "shutdown.conf"
+        _ = write_config_fixture(shutdown_config, "start_seconds=20\nopening_prompt_seconds=90\n")
+        settings = conf.read(shutdown_config)
         ready_at = settings.number("start_seconds") + 1
         opening_seconds = settings.number("opening_prompt_seconds")
         owner = unit_lookup.ProvedLiveUnit(unit_lookup.LiveClaude("alpha", identity, socket_path, 456),
@@ -6324,6 +6326,9 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(self.client.closed, [])
 
     def test_move_records_the_callers_process_account_instead_of_a_stale_source(self) -> None:
+        shutdown_config = self.root / "configuration" / "shutdown.conf"
+        _ = write_config_fixture(shutdown_config, "stay_seconds=10\n")
+        stay_seconds = conf.read(shutdown_config).number("stay_seconds")
         for label in ("codex1", "codex2"):
             home = self.root / f".{label}"
             home.mkdir(exist_ok=True)
@@ -6363,7 +6368,7 @@ class StopResumeTests(unittest.TestCase):
                     if stay == "complete":
                         return ""
                     if stay == "deadline":
-                        self.clock.elapsed = deadline - min(0.05, conf.read("shutdown").number("stay_seconds") / 2)
+                        self.clock.elapsed = deadline - min(0.05, stay_seconds / 2)
                     with patch.object(stop_resume, "_same_process", side_effect=observe_process):
                         return _REAL_CHECK_STAY(session, pane, account_label, pid, generation, requester, why)
 
@@ -6481,10 +6486,15 @@ class StopResumeTests(unittest.TestCase):
                 self.assertEqual(moves.read_moves(), [])
 
     def test_move_records_and_reports_an_immediate_resume_exit(self) -> None:
-        identity = self.entry["session_id"]
-        for family, target, missing_start in (("claude", "claude4", False), ("codex", "codex1", False),
-                                              ("codex", "codex1", True)):
-            with self.subTest(family=family, missing_start=missing_start):
+        from scripts.accounts import unit_watchdog
+
+        for family, target, unit, missing_start in (
+                ("claude", "claude4", "", False),
+                ("codex", "codex1", "", False),
+                ("codex", "codex1", "", True),
+                ("claude", "claude4", "typesafe", False)):
+            with self.subTest(family=family, unit=unit, missing_start=missing_start):
+                identity = fixture_runtime_id(unit) if unit else self.entry["session_id"]
                 moves.store_file().unlink(missing_ok=True)
                 if family == "codex":
                     home = self.root / f".{target}"
@@ -6500,6 +6510,12 @@ class StopResumeTests(unittest.TestCase):
                                        backend=staff.CodexBackend(source))
                     entry = self.entry.copy()
                     entry.update(kind="codex", config_dir=str(source), environment={"CODEX_HOME": str(source)})
+                    pane_record.write("agents", entry)
+                if unit:
+                    parent = fixture_member("showrunner", name="linus")
+                    _ = fixture_member("unit", name=unit, parent=parent.id, runtime_id=identity)
+                    entry = self.entry.copy()
+                    entry.update(session_id=identity, name=unit)
                     pane_record.write("agents", entry)
                 up = stop_resume.ClaudeUp(identity, "w1:p2", target)
                 def process_home(pid: int) -> account.ProcessCodexHome:
@@ -6526,6 +6542,9 @@ class StopResumeTests(unittest.TestCase):
                       patch.object(session_records, "process_start", return_value=None if missing_start else "generation-1"),
                       patch.object(os, "kill", side_effect=check_pid) as probe,
                       patch.object(stop_resume, "_same_process", return_value=False) as observed,
+                      patch.object(unit_watchdog, "run", return_value=[]) as watchdog,
+                      patch.object(staff_sources, "unit_parent", return_value=staff_sources.UnitProduction(
+                          "linus", str(self.root / "production.md"))),
                       patch.object(showrunners, "tell", return_value="told director") as tell):
                     result = stop_resume.move_sessions([identity], target, why="auto: head", requester="director")
                 self.assertIsInstance(result[0], stop_resume.ResumePending)
@@ -6533,14 +6552,19 @@ class StopResumeTests(unittest.TestCase):
                 self.assertEqual([entry["kind"] for entry in entries], ["requested", "failed"])
                 failed = entries[-1]
                 assert failed["kind"] == "failed"
-                self.assertIn(f"stopped 0.0 s after its move or resume to {target}", failed["reason"])
+                if unit:
+                    self.assertEqual(failed["reason"], f"linus/{unit} stopped 0.0 s after its move to {target}")
+                    self.assertNotIn(identity, failed["reason"])
+                    watchdog.assert_called_once()
+                else:
+                    self.assertIn(f"stopped 0.0 s after its move or resume to {target}", failed["reason"])
                 if missing_start:
                     probe.assert_any_call(456, 0)
                     observed.assert_not_called()
                 else:
                     observed.assert_called_once_with(456, "generation-1")
                 tell.assert_called_once()
-                self.assertEqual(tell.call_args.args[0], "director")
+                self.assertEqual(tell.call_args.args[0], "linus" if unit else "director")
                 self.assertIn(target, str(cast(object, tell.call_args.args[2])))
 
     def test_move_records_and_reports_a_resume_failure(self) -> None:
