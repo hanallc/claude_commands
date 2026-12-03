@@ -1854,6 +1854,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.json_response(200, {**payload, **extra})
             return None
         if route.path == accounts_page.PAGE_PATH:
+            fields = parse_qs(route.query, keep_blank_values=True)
+            if "role_order_result" in fields:
+                self.accounts_role_order_result(fields["role_order_result"])
+                return None
             try:
                 content = cast(ReviewLinksServer, self.server).accounts_cache.get()
             except (OSError, ValueError) as error:
@@ -4212,7 +4216,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         self.json_response(status, response)
 
     def accounts_role_order(self, action: str, role: str, expected: str) -> None:
-        """Apply the studio order that the operator confirmed."""
+        """Start the studio order that the operator confirmed."""
         if not builds_operator(self.client_address):
             self.json_response(403, {"reason": "Studio role orders require the operator's Tailscale account."})
             return
@@ -4222,11 +4226,33 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         server = cast(ReviewLinksServer, self.server)
         try:
-            result = shutdown.run_role_order(action, role, expected=expected)
-        except (OSError, ValueError, conf.Unusable, staff.StaffRefused, subprocess.SubprocessError) as error:
+            key = server.start_accounts_role_order(action, role, expected)
+        except RuntimeError as error:
             print(f"review-links studio role order: {error}", file=sys.stderr)
-            result = shutdown.RoleOrderResult(1, "The studio role order could not be confirmed.")
-        server.accounts_cache = AccountsPageCache()
+            self.json_response(503, {"reason": "The studio role order could not start."})
+            return
+        if key is None:
+            self.json_response(409, {"reason": "Another studio role order is running."})
+        else:
+            self.json_response(202, {"state": "running", "key": key})
+
+    def accounts_role_order_result(self, keys: list[str]) -> None:
+        if not builds_operator(self.client_address):
+            self.json_response(403, {"reason": "Studio role orders require the operator's Tailscale account."})
+            return
+        if len(keys) != 1 or not re.fullmatch(r"[0-9a-f]{32}", keys[0]):
+            self.json_response(400, {"reason": "Send one studio role order key."})
+            return
+        server = cast(ReviewLinksServer, self.server)
+        with server.accounts_role_order_lock:
+            report = server.accounts_role_orders.get(keys[0])
+        if report is None:
+            self.json_response(404, {"reason": "The studio role order report is unavailable."})
+            return
+        if not report.done():
+            self.json_response(202, {"state": "running"})
+            return
+        result = report.result()
         if result.order is not None:
             self.json_response(200, {"state": "saved", "order": result.order.fields(), "warning": result.detail})
         else:
@@ -5211,6 +5237,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
             except (OSError, ValueError) as error:
                 print(f"review-links move recovery: {error}", file=sys.stderr)
         self.accounts_cache: AccountsPageCache = AccountsPageCache()
+        self.accounts_role_order_lock: threading.Lock = threading.Lock()
+        self.accounts_role_orders: dict[str, Future[shutdown.RoleOrderResult]] = {}
         self.review_cache: review_page.ReviewSnapshotCache = ConsoleReviewSnapshotCache(
             self.root, start_worker=False, initialize_on_start=initialize_review and mode is ServerMode.LIVE,
             staff_scope=self.staff_read_scope, report=journal_line if initialize_review and mode is ServerMode.LIVE
@@ -5287,6 +5315,28 @@ class ReviewLinksServer(ThreadingHTTPServer):
     def start_image_request(self, request_id: str) -> None:
         with self._image_request_lock:
             self._image_requests_started.append(request_id)
+
+    def start_accounts_role_order(self, action: str, role: str, expected: str) -> str | None:
+        key = secrets.token_hex(16)
+        report: Future[shutdown.RoleOrderResult] = Future()
+
+        def apply_order() -> None:
+            try:
+                result = shutdown.run_role_order(action, role, expected=expected, key=key)
+            except Exception as error:
+                print(f"review-links studio role order: {error}", file=sys.stderr)
+                result = shutdown.RoleOrderResult(1, "The studio role order could not be confirmed.")
+            self.accounts_cache = AccountsPageCache()
+            report.set_result(result)
+
+        with self.accounts_role_order_lock:
+            if any(not pending.done() for pending in self.accounts_role_orders.values()):
+                return None
+            threading.Thread(target=apply_order, name="studio-role-order").start()
+            self.accounts_role_orders[key] = report
+            if len(self.accounts_role_orders) > 16:
+                del self.accounts_role_orders[next(iter(self.accounts_role_orders))]
+        return key
 
     def finish_image_request(self, request_id: str) -> None:
         with self._image_request_lock:
@@ -5774,6 +5824,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
             for path, stamp in stamps.items():
                 if (stamp is ModuleStampUnavailable.UNREADABLE or stamp[0] >= STARTED_NS
                         or (path in self.module_stamps and self.module_stamps[path] != stamp)):
+                    with self.accounts_role_order_lock:
+                        if any(not report.done() for report in self.accounts_role_orders.values()):
+                            return
                     with self.delivery_status.locked():
                         if self.delivery_status.request_attempts or self.delivery_status.question_jobs:
                             return

@@ -46,6 +46,7 @@ import argparse
 import json
 import os
 import re
+import select
 import shlex
 import signal
 import subprocess
@@ -163,7 +164,7 @@ STUDIO_ROLES: tuple[tuple[str, staff.Kind], ...] = (
 STUDIO_ROLE_NAMES = tuple(name for name, _ in STUDIO_ROLES)
 STUDIO_PAUSE_REASON = "studio role order"
 ROLE_ORDER_CHANGED = 2
-STUDIO_ORDER_HOOK_READ_LIMIT: remote.TimeLimit = {"kind": "time limit", "seconds": 2.0}
+STUDIO_ORDER_HOOK_SECONDS = 2.0
 
 
 @dataclass(frozen=True)
@@ -236,10 +237,9 @@ def _role_order_path() -> Path:
     return staff.record_path().with_name("studio-role-order.json")
 
 
-def current_role_order(*, local: bool = False, hook: bool = False) -> RoleOrder | None:
+def current_role_order(*, local: bool = False) -> RoleOrder | None:
     if not local and not staff.is_owner():
-        limit = STUDIO_ORDER_HOOK_READ_LIMIT if hook else remote.STANDARD_TIME_LIMIT
-        code, output = run_remote(["_role-order-current"], limit=limit)
+        code, output = run_remote(["_role-order-current"], limit=remote.STANDARD_TIME_LIMIT)
         if code:
             raise OSError("Cannot read the current studio role order.")
         return RoleOrder.decode(output) if output else None
@@ -254,11 +254,52 @@ def studio_workers_paused(local: bool) -> bool:
     return order is not None and order.action == "pause"
 
 
-def studio_order_message(hook: bool = False) -> tuple[str, str] | None:
-    order = current_role_order(hook=hook)
+def studio_order_message() -> tuple[str, str] | None:
+    order = current_role_order()
     if order is None or order.applying or (order.action == "resume" and order.incomplete_roles):
         return None
     return order.key, order.message()
+
+
+def _role_order_delivery_lock() -> Path:
+    return _role_order_path().with_suffix(".delivery.lock")
+
+
+@contextmanager
+def studio_hook_order() -> Generator[tuple[str, str] | None]:
+    """Keep the order current until the hook writes its output."""
+    if staff.is_owner():
+        if not _role_order_path().exists():
+            yield None
+            return
+        with exclusive(_role_order_delivery_lock(), wait=False) as lock:
+            yield studio_order_message() if lock is LockResult.ACQUIRED else None
+        return
+
+    command = ['ssh', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=2', '-o', 'ServerAliveCountMax=2',
+               other_machine(), '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/agents/shutdown.py" _role-order-hook']
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          text=True) as peer:
+        assert peer.stdin is not None and peer.stdout is not None
+        try:
+            ready, _, _ = select.select([peer.stdout], [], [], STUDIO_ORDER_HOOK_SECONDS)
+            line = cast(str, peer.stdout.readline()) if ready else ""
+            if not line:
+                raise OSError("Cannot read the current studio role order.")
+            response = cast(object, json.loads(line))
+            match response:
+                case None:
+                    yield None
+                case [str(key), str(message)]:
+                    yield key, message
+                case _:
+                    raise ValueError("The studio role order reply is invalid.")
+        finally:
+            peer.stdin.close()
+            try:
+                _ = peer.wait(timeout=STUDIO_ORDER_HOOK_SECONDS)
+            except subprocess.TimeoutExpired:
+                peer.kill()
 
 
 def _role_order_rows(role: str, record: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
@@ -453,12 +494,15 @@ def _remote_role_workers(key: str, identities: list[str]) -> int:
     return 0
 
 
-def run_role_order(action: str, role: str, *, expected: str | None = None) -> RoleOrderResult:
+def run_role_order(action: str, role: str, *, expected: str | None = None, key: str | None = None) -> RoleOrderResult:
     if action not in ("pause", "resume") or role not in STUDIO_ROLE_NAMES:
         raise ValueError("Choose pause or resume and one studio role.")
+    if key is not None and (expected is None or not re.fullmatch(r"[0-9a-f]{32}", key)):
+        raise ValueError("The studio role order key is invalid.")
     if not staff.is_owner():
         arguments = [action, "--role", role] if expected is None else ["_role-order-confirm", action, role, expected]
-        code, output = run_remote(arguments)
+        code, output = (run_remote(arguments) if key is None else
+                        run_remote([*arguments, key], limit={"kind": "while link alive"}))
         if expected is not None and code == 0:
             result = cast(dict[str, object], json.loads(output))
             response_code, detail = result.get("code"), result.get("detail")
@@ -482,9 +526,10 @@ def run_role_order(action: str, role: str, *, expected: str | None = None) -> Ro
         if action == "resume":
             resume_workers.update(row.id for row in selected if row.kind == "worker"
                                   and isinstance(row.paused, staff.Paused) and not isinstance(row.exited, staff.Exited))
-        order = RoleOrder(action, role, uuid4().hex, datetime.now(timezone.utc).isoformat(),
+        order = RoleOrder(action, role, key or uuid4().hex, datetime.now(timezone.utc).isoformat(),
                           tuple(sorted(resume_workers)), applying=True)
-        write_text_atomic(path, order.encode() + "\n")
+        with exclusive(_role_order_delivery_lock()):
+            write_text_atomic(path, order.encode() + "\n")
         rows = {row.id: row for row in selected}
         rows.update((row.id, row) for row in record.rows if _has_studio_hold(row))
         return _finish_role_order(path, order, rows, selected, affected)
@@ -1469,10 +1514,16 @@ def main(argv: list[str] | None = None) -> int:
         if order is not None:
             print(order.encode())
         return 0
-    if len(arguments) == 4 and arguments[0] == "_role-order-confirm" and staff.is_owner():
+    if arguments == ["_role-order-hook"] and staff.is_owner():
+        with studio_hook_order() as current:
+            print(json.dumps(current), flush=True)
+            _ = sys.stdin.read(1)
+        return 0
+    if len(arguments) in (4, 5) and arguments[0] == "_role-order-confirm" and staff.is_owner():
         try:
             with redirect_stdout(sys.stderr):
-                result = run_role_order(arguments[1], arguments[2], expected=arguments[3])
+                result = run_role_order(arguments[1], arguments[2], expected=arguments[3],
+                                        key=arguments[4] if len(arguments) == 5 else None)
             print(json.dumps({"code": result.code, "detail": result.detail,
                               "order": result.order.fields() if result.order is not None else None}))
             return 0

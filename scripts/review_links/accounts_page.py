@@ -2406,7 +2406,7 @@ const roleOrderDialog=document.querySelector('#role-pause-confirm');
 const roleOrderError=roleOrderDialog.querySelector('#role-order-error');
 const roleOrderGo=roleOrderDialog.querySelector('[data-role-pause-go]');
 const roleOrderCancel=roleOrderDialog.querySelector('[data-role-pause-cancel]');
-let roleOrderButton=null,roleOrderSaving=false,roleOrderWarning='';
+let roleOrderButton=null,roleOrderSaving=false,roleOrderWarning=null;
 const hold=()=>roleOrderButton ? (roleOrderSaving ? 'The studio role order is running.' : 'The studio role order is open.')
  : selected ? 'A color is being edited.' : moveButton ? 'An account move is being chosen.'
  : pendingSaves.size ? 'Colors are being saved.' : pendingMoves.size ? 'An account move is being saved.'
@@ -2497,6 +2497,20 @@ document.addEventListener('click',event=>{
  roleOrderCancel.focus({preventScroll:true});
  updates.abandon();
 });
+async function readRoleOrderReport(key,seconds){
+ const path=location.pathname+'?'+new URLSearchParams({role_order_result:key});
+ for(;;){
+  const response=await fetch(path,{cache:'no-store',signal:AbortSignal.timeout(seconds*1000)});
+  const report=await response.json();
+  if(response.ok && report.state==='running'){
+   await new Promise(resolve=>setTimeout(resolve,1000));
+   continue;
+  }
+  if(!response.ok || report.state!=='saved' || report.order?.key!==key)
+   throw new Error(report.reason || 'The studio role order could not be confirmed.');
+  return report;
+ }
+}
 roleOrderGo.addEventListener('click',async ()=>{
  if(!roleOrderButton || roleOrderSaving) return;
  const button=roleOrderButton;
@@ -2504,7 +2518,7 @@ roleOrderGo.addEventListener('click',async ()=>{
  const body=new URLSearchParams({role_order,role:button.dataset.rolePauseRequest,
   previous_order:button.closest('[data-role-pause-card]').dataset.roleOrder});
  const buttons=roleOrderDialog.querySelectorAll('button');
- const seconds=Number(document.querySelector('main').dataset.stopTimeoutSeconds);
+ const seconds=Number(document.querySelector('main').dataset.requestTimeoutSeconds);
  showActionFailure(roleOrderError);
  roleOrderSaving=true;
  buttons.forEach(control=>control.disabled=true);
@@ -2513,11 +2527,10 @@ roleOrderGo.addEventListener('click',async ()=>{
  try{
   const response=await fetch(location.pathname,{method:'POST',body,signal:AbortSignal.timeout(seconds*1000)});
   const result=await response.json();
-  if(!response.ok || result.state!=='saved' || !result.order?.key)
+  if(!response.ok || result.state!=='running' || !result.key)
    throw new Error(result.reason || 'The studio role order could not be confirmed.');
-  button.closest('[data-role-pause-card]').dataset.roleOrder=result.order.key;
-  roleOrderWarning=result.warning || '';
-  showActionFailure(view.querySelector('#role-order-result'),roleOrderWarning);
+  const report=await readRoleOrderReport(result.key,seconds);
+  roleOrderWarning={key:result.key,text:report.warning || ''};
   saved=true;
  }catch(error){
   showActionFailure(roleOrderError,saveTimeoutWords(error,seconds) || error.message);
@@ -2674,7 +2687,8 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   if(loginFocused) view.querySelector('[data-read-logins]')?.focus({preventScroll:true});
   showLoginReadError();
   const roleOrderResult=view.querySelector('#role-order-result');
-  if(roleOrderResult) showActionFailure(roleOrderResult,roleOrderWarning);
+  if(roleOrderWarning?.key!==view.querySelector('[data-role-pause-card]')?.dataset.roleOrder) roleOrderWarning=null;
+  if(roleOrderResult) showActionFailure(roleOrderResult,roleOrderWarning?.text || '');
   showCountTooltip(countCell(document.activeElement));
   return pageRefreshFacts(page);
 }

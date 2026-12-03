@@ -6382,21 +6382,52 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         order = shutdown.RoleOrder("pause", "units", "a" * 32, "2026-12-03T16:00:00+00:00")
         recipient = send.CodexQueueOwner("fixture-order-thread")
         with (mock.patch.object(staff, "is_owner", return_value=False),
-              mock.patch.object(shutdown, "run_remote", side_effect=[(255, ""), (0, order.encode()),
-                                                                    (0, order.encode())]) as remote_read,
               redirect_stdout(io.StringIO()) as output):
-            self.assertEqual(send.pending(recipient, emit=True, output=send.CodexHookContext("SessionStart")), "")
+            with mock.patch.dict(os.environ, {"SSH_SNAPSHOT": ""}):
+                self.assertEqual(send.pending(recipient, emit=True, output=send.CodexHookContext("SessionStart")), "")
             self.assertEqual(output.getvalue(), "")
             tool = send.CodexHookContext("PostToolUse")
-            self.assertEqual(send.pending(recipient, emit=True, output=tool), order.message())
-            self.assertEqual(send.pending(recipient, emit=True, output=tool), "")
+            with mock.patch.dict(os.environ, {"SSH_SNAPSHOT": json.dumps([order.key, order.message()])}):
+                self.assertEqual(send.pending(recipient, emit=True, output=tool), order.message())
+                self.assertEqual(send.pending(recipient, emit=True, output=tool), "")
         self.assertEqual(json.loads(output.getvalue()), {"hookSpecificOutput": {
             "hookEventName": "PostToolUse", "additionalContext": order.message(),
         }})
-        self.assertEqual(remote_read.call_count, 3)
-        for read in remote_read.call_args_list:
-            self.assertEqual(read.args, (["_role-order-current"],))
-            self.assertEqual(read.kwargs, {"limit": {"kind": "time limit", "seconds": 2.0}})
+        calls = (self.root / "ssh.jsonl").read_text().splitlines()
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all("_role-order-hook" in call for call in calls))
+
+    def test_codex_hook_delivers_a_studio_order_when_its_queue_is_unreadable(self) -> None:
+        order = shutdown.RoleOrder("pause", "units", "a" * 32, "2026-12-03T16:00:00+00:00")
+        recipient = send.CodexQueueOwner("fixture-order-thread")
+        path = send.queue_path(f"session-{recipient.thread_id}")
+        path.parent.mkdir(exist_ok=True)
+        _ = path.write_bytes(b"\xff\n")
+        _ = staff.record_path().with_name("studio-role-order.json").write_text(order.encode(), encoding="utf-8")
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(send.pending(recipient, emit=True, output=send.CodexHookContext("SessionStart")),
+                             order.message())
+        self.assertEqual(json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"], order.message())
+        self.assertEqual(path.read_bytes(), b"\xff\n")
+        self.assertTrue(send.once_accepted(f"studio-order:{order.key}:codex:{recipient.thread_id}"))
+
+    def test_codex_hook_delivers_the_order_current_after_the_queue_read(self) -> None:
+        previous = shutdown.RoleOrder("pause", "units", "a" * 32, "2026-12-03T16:00:00+00:00")
+        current = shutdown.RoleOrder("resume", "units", "b" * 32, "2026-12-03T16:01:00+00:00")
+        path = staff.record_path().with_name("studio-role-order.json")
+        _ = path.write_text(previous.encode(), encoding="utf-8")
+        recipient = send.CodexQueueOwner("fixture-order-thread")
+
+        def replace_order(_queue: Path) -> list[send.QueueRow]:
+            _ = path.write_text(current.encode(), encoding="utf-8")
+            return []
+
+        with (mock.patch.object(send, "_read_queue_rows", side_effect=replace_order),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(send.pending(recipient, emit=True, output=send.CodexHookContext("PostToolUse")),
+                             current.message())
+        self.assertEqual(json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"], current.message())
+        self.assertFalse(send.once_accepted(f"studio-order:{previous.key}:codex:{recipient.thread_id}"))
 
     def test_codex_pending_follows_the_stable_owner_after_a_thread_change(self) -> None:
         member = staff.StaffRow(staff.StaffId("fixed"), "producer", "Agent", staff.StaffRoot(),

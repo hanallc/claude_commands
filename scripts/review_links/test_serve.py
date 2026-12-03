@@ -17687,18 +17687,40 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.post(accounts_page.PAGE_PATH, form)[0], 200)
         self.assertEqual(json.loads(state.read_text()), receipt)
 
-    def test_accounts_order_returns_the_applied_order_with_announcement_failures(self) -> None:
-        order = shutdown.RoleOrder("pause", "units", "b" * 32, "2026-12-03T16:00:00+00:00")
+    def test_accounts_order_returns_a_key_before_delivery_and_reports_failures_by_key(self) -> None:
         warning = "Fixture worker could not receive the announcement."
         body = urlencode({"role_order": "pause", "role": "units", "previous_order": "a" * 32})
         origin = f"http://127.0.0.1:{self.port}"
+        release_delivery = threading.Event()
+
+        def deliver(action: str, role: str, *, expected: str, key: str) -> shutdown.RoleOrderResult:
+            self.assertTrue(release_delivery.wait(TEST_HANG_GUARD_SECS), expected)
+            order = shutdown.RoleOrder(action, role, key, "2026-12-03T16:00:00+00:00")
+            return shutdown.RoleOrderResult(1, warning, order)
+
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(serve, "builds_operator", return_value=True),
-              patch.object(shutdown, "run_role_order", return_value=shutdown.RoleOrderResult(1, warning, order)) as run):
-            status, content = self.post(accounts_page.PAGE_PATH, body, origin=origin)
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(content), {"state": "saved", "order": json.loads(order.encode()), "warning": warning})
-        run.assert_called_once_with("pause", "units", expected="a" * 32)
+              patch.object(shutdown, "run_role_order", side_effect=deliver) as run):
+            try:
+                status, content = self.post(accounts_page.PAGE_PATH, body, origin=origin)
+                self.assertEqual(status, 202)
+                accepted = cast(dict[str, str], json.loads(content))
+                self.assertEqual(accepted["state"], "running")
+                key = accepted["key"]
+                path = accounts_page.PAGE_PATH + "?role_order_result="
+                waiting = self.request(path + key)
+                self.assertEqual((waiting.status, json.loads(waiting.body)), (202, {"state": "running"}))
+                self.assertEqual(self.request(path + "c" * 32).status, 404)
+            finally:
+                release_delivery.set()
+            with self.server.accounts_role_order_lock:
+                report = self.server.accounts_role_orders[key]
+            order = report.result(timeout=TEST_HANG_GUARD_SECS).order
+            assert order is not None
+            finished = self.request(path + key)
+        self.assertEqual((finished.status, json.loads(finished.body)),
+                         (200, {"state": "saved", "order": json.loads(order.encode()), "warning": warning}))
+        run.assert_called_once_with("pause", "units", expected="a" * 32, key=key)
 
     def test_accounts_post_saves_and_clears_a_producers_next_move(self) -> None:
         from scripts.accounts import accounts, next_moves
