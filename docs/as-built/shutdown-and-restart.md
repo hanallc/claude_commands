@@ -290,6 +290,9 @@ The batch writes its output to its move log.
 The supervisor needs a restart request; an exited child alone does not cause a restart.
 A saved launch keeps its conversation marks but cannot replace an explicit destination account.
 The batch includes the existing stay observation before it records a confirmed or failed move outcome.
+A failed unit stay observation names the unit by its full staff name.
+The batch marks progress ended in its final write.
+The Accounts page can save a recovered Claude result after that mark or proof that the writer process is gone.
 
 Each move and unit attachment acquires the native session lock first.
 If the session has a staff row, the operation also acquires that row lock.
