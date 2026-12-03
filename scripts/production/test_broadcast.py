@@ -199,8 +199,8 @@ class BroadcastTests(unittest.TestCase):
         for command in commands:
             self.assertEqual(command[:1], ["--to"])
             self.assertEqual(command[2:4], ["--from", "natedev"])
-            self.assertEqual(command[4:7], ["--here", "--announcement", "--text"])
-            self.assertEqual(len(command), 8)
+            self.assertIn(command[4:-2], (["--here"], ["--here", "--announcement"]))
+            self.assertEqual(command[-2], "--text")
         return commands
 
     def sent_texts(self) -> dict[str, str]:
@@ -795,11 +795,12 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual(self.ssh_calls(), [])
         self.assertTrue(self.sends())
         self.assertTrue(all("--here" in command for command in self.sends()))
+        self.assertFalse(any("--announcement" in command for command in self.sends()))
 
     def test_both_machines_deliver_each_selected_recipient_once_and_name_both_in_the_closing_line(self) -> None:
         self.peer_rows = [replace(entry("Mac Claude", "session:mac-claude"), machine="mac"),
                           replace(entry("Mac Codex", "codex:mac-thread", kind="codex"), machine="mac")]
-        result, output, errors = self.run_main("--all", "all", "--agents", "agents", here=False)
+        result, output, errors = self.run_main("--announcement", "--all", "all", "--agents", "agents", here=False)
         self.assertEqual((result, errors), (0, ""), output)
         self.assertEqual(len(self.sends()), 5)
         peer = self.peer_sends()

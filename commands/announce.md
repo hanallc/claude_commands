@@ -9,9 +9,9 @@ Treat `$ARGUMENTS` as the user's message. Send it without changes. Show the comm
 
 ## Delivery
 
-`~/.claude/scripts/lib/py ~/.claude/scripts/production/broadcast.py --from <your session name> --all "From the user (via <your session name>): <message>"`
+`~/.claude/scripts/lib/py ~/.claude/scripts/production/broadcast.py --announcement --from <your session name> --all "From the user (via <your session name>): <message>"`
 
-The command selects all roster groups on both machines, including producers.
+The command selects all roster groups on both machines, including producers. It arrives at once, also through a pause, a batch hold and a review hold.
 It skips workers without an open session and omits them from the report.
 The footer names the recipient groups and asks them to keep the message within those groups.
 
