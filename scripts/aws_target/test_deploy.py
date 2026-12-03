@@ -267,6 +267,18 @@ elif operation == 'describe-spot-price-history':
                                  'SpotPrice': '0.1'}]})
 elif operation == 'get-service-quota':
     reply({'Quota': {'Value': 128}})
+elif operation == 'list-buckets':
+    reply({'Buckets': []})
+elif operation == 'delete-objects':
+    (root / 'list-objects-v2.json').write_text('{}')
+    reply({})
+elif operation == 'delete-bucket':
+    name = args[args.index('--bucket') + 1]
+    buckets = root / 'list-buckets.json'
+    current = json.loads(buckets.read_text())
+    current['Buckets'] = [row for row in current['Buckets'] if row['Name'] != name]
+    buckets.write_text(json.dumps(current))
+    reply({})
 elif operation == 'get-cost-and-usage':
     period = args[args.index('--time-period') + 1]
     assert all(len(part.split('=')[1]) == 10 for part in period.split(','))
@@ -4924,6 +4936,22 @@ sys.exit(7)
         gpu_instance = gpu_statements[0]
         self.assertEqual(ledger.mapping(ledger.mapping(gpu_instance['Condition'])['Null'])['aws:RequestTag/GpuSizeTrial'], 'false')
         self.assertIn('ec2:InstanceProfile', ledger.mapping(ledger.mapping(gpu_instance['Condition'])['ArnEquals']))
+        granted = [statement for statement in gpu_statements if 's3:ResourceAccount' in
+                   ledger.mapping(ledger.mapping(statement.get('Condition', {})).get('StringEquals', {}))]
+        bucket_scope, object_scope = granted
+        self.assertIn('s3:ListBucket', cast(list[str], bucket_scope['Action']))
+        self.assertCountEqual(cast(list[str], object_scope['Action']),
+                              ('s3:GetObject', 's3:PutObject', 's3:AbortMultipartUpload'))
+        for statement, suffix in ((bucket_scope, ''), (object_scope, '/requests/gpu-size-trial/*')):
+            self.assertEqual(ledger.mapping(ledger.mapping(statement['Condition'])['StringEquals'])['s3:ResourceAccount'],
+                             {'Ref': 'AWS::AccountId'})
+            arns = ledger.rows(statement, 'Resource')
+            self.assertCountEqual([ledger.text(row, 'Fn::Sub') for row in arns],
+                                 ['arn:${AWS::Partition}:s3:::cloud-claude-gate-${DeploymentId}-' + area + '-*' + suffix
+                                  for area in ('us', 'eu')])
+        create, = (statement for statement in gpu_statements
+                   if 's3:CreateBucket' in cast(list[str], statement['Action']))
+        self.assertEqual(create['Resource'], bucket_scope['Resource'])
 
     def test_gate_deployment_rejects_a_change_to_a_rust_resource(self) -> None:
         subject, commands = self.gate_fixture('Instance')
@@ -5439,6 +5467,38 @@ else: raise AssertionError(args)
         self.assertIn('admin.gpg, and the box image', output.getvalue())
         self.assertIn('--approve-destroy', output.getvalue())
         self.assertEqual({path: path.read_bytes() for path in self.root.rglob('*') if path.is_file()}, before)
+
+    def test_down_removes_only_the_deployments_lazy_gpu_buckets(self) -> None:
+        _ = self.removal_fixture()
+        identity = remote.read_record(self.state / 'deployment.json')
+        deployment = ledger.text(identity, 'deployment_id')
+        prefix = 'cloud-claude-gate-' + deployment
+        region = 'eu-central-1'
+        bucket = prefix + '-' + region
+        unrelated = [prefix, 'cloud-claude-gate-another-us-west-2']
+        for file, contents in (
+            ('list-buckets', {'Buckets': [{'Name': name} for name in [bucket, *unrelated]]}),
+            ('get-bucket-tagging', {'TagSet': [{'Key': 'GateDeployment', 'Value': deployment},
+                                             {'Key': 'Workload', 'Value': 'cloud-claude-gate'}]}),
+            ('list-multipart-uploads', {'Uploads': [{'Key': 'requests/gpu-size-trial/incomplete', 'UploadId': 'one'}]}),
+            ('list-objects-v2', {'Contents': [{'Key': 'requests/gpu-size-trial/closure/export'}]}),
+        ):
+            write_text_atomic(self.root / (file + '.json'), json.dumps(contents))
+        write_text_atomic(self.root / 'abort-multipart-upload.json', '{}')
+
+        success, output = self.down_output()
+
+        self.assertTrue(success, output)
+        self.assertIn(f'removed: regional GPU bucket {bucket}', output)
+        operations = ('abort-multipart-upload', 'delete-objects', 'delete-bucket')
+        for operation in operations:
+            command, = self.commands(operation)
+            args = cast(list[str], command['args'])
+            self.assertEqual(args[args.index('--bucket') + 1], bucket)
+            self.assertEqual(args[args.index('--expected-bucket-owner') + 1], identity['account_id'])
+            self.assertEqual(args[args.index('--region') + 1], region)
+        self.assertEqual([row['Name'] for row in ledger.rows(remote.read_record(self.root / 'list-buckets.json'), 'Buckets')],
+                         unrelated)
 
     def test_down_removes_resources_and_preserves_spend_and_other_profiles(self) -> None:
         devices = self.removal_fixture()

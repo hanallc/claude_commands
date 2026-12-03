@@ -1144,6 +1144,10 @@ Teardown verifies the live deployment tag before it empties the home bucket.
 Each S3 request for this deletion specifies the expected account owner.
 If a late write blocks deletion, teardown verifies the stack and bucket again before it retries.
 Teardown removes `gate-deployment.json` with the other local deployment records.
+Run `deploy.py down --workload gates --approve-destroy` to remove the regional GPU input buckets.
+After it removes the scaler and the stacks, teardown finds the regional buckets by deployment name.
+It verifies the account owner, deployment tag, and workload tag.
+It aborts incomplete uploads, empties each bucket, and deletes it.
 
 The guest reads the NixOS metadata cache or the cloud-init metadata cache without network requests.
 It omits `instance_running_at` when the cache is absent or invalid.
@@ -1844,6 +1848,11 @@ A separate policy statement permits the configured GPU types with the existing t
 The CPU gate statement remains unchanged.
 
 After deployment, `deploy.py up --workload gates --approve-resources` checks GPU access with the trial scaler profile.
+Run `deploy.py up --workload gates --approve-resources` once to install the regional GPU bucket grant.
+This grant permits creation and setup of the deployment's EU and US GPU input buckets.
+It permits object operations under `requests/gpu-size-trial/` in those buckets.
+The command creates the home bucket as part of the home stack.
+The first GPU run in a supported region creates that region's input bucket.
 Setup compares the profile's caller ARN with the stack's scaler user ARN. A mismatch fails setup.
 It reads instances, offerings, Spot prices, and quota in the home region.
 It uses the trial's Cost Explorer reader and probes local credential export.
@@ -1867,6 +1876,20 @@ Setup directs the user to check the grant for authorization failures or repeat s
 The probe creates no EC2 instance. The pilot still checks capacity and guest boot.
 
 Each box imports the signed closure download and reboots once.
+The worker uploads the payload, source, and Cargo home to the box's regional bucket.
+The bucket name is `cloud-claude-gate-<DeploymentId>-<region>`.
+The worker applies the home bucket's encryption, public access block, TLS policy, lifecycle, and tags.
+The lifecycle expires objects after `artifact_days` and aborts incomplete multipart uploads after one day.
+The worker finds existing regional buckets by name.
+It uses the home bucket in the home region and if the scaler lacks the grant or the name exceeds 63 characters.
+Regions outside the EU and US use the home bucket.
+On a regional closure cache miss, the worker seeds the home bucket if necessary and uses an S3 multipart copy.
+The worker checks the size and SHA-256 before it signs the regional download.
+Later runs reuse the verified closure in that region.
+The worker signs input links for the bucket's region and sends results to the home bucket.
+The run that copies the closure records the transfer estimate once.
+Later runs with regional inputs have no download transfer estimate.
+Runs that use the home bucket from another region retain the bundle download estimate.
 The prepared system enables NVIDIA Vulkan and starts the trial runner.
 The runner uploads each run's report and memory rows separately.
 The wrapper records `ru_maxrss` for the largest single process of each test.
@@ -1880,7 +1903,7 @@ A saved budget stop ends the trial.
 After an online run ends, the worker saves its result or error before removing the archive, closure export, source tar, and Cargo cache.
 It removes the temporary upload payload after upload, including an upload failure.
 Metadata, results, and logs remain for comparison.
-A restart uses saved hashes and uploaded inputs when upload completed.
+A restart uses the saved input bucket, hashes, and uploaded inputs when upload completed.
 A failure before upload requires a new preparation.
 
 Cleanup reports the last known states for each region with unconfirmed terminations.

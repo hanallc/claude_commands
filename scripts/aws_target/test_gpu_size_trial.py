@@ -29,7 +29,7 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
-from scripts.aws_target import cloud_gate, gpu_size_trial as trial, ledger
+from scripts.aws_target import cloud_gate, deploy, gpu_size_trial as trial, ledger
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, largest_gate_vcpus
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
@@ -1635,6 +1635,14 @@ class FakeGpuAws:
         self.events: list[str] = []
         self.discoveries: list[int] = []
         self.objects: dict[str, bytes] = {}
+        self.allow_regional_buckets = False
+        self.regional_buckets: dict[str, str] = {}
+        self.regional_objects: dict[str, dict[str, bytes]] = {}
+        self.bucket_setup: dict[str, dict[str, object]] = {}
+        self.object_headers: dict[tuple[str, str], dict[str, object]] = {}
+        self.copy_parts: dict[int, bytes] = {}
+        self.copies: list[tuple[str, str, str]] = []
+        self.put_locations: list[tuple[str, str, str]] = []
         self.expirations: dict[str, str] = {}
         self.put_keys: list[str] = []
         self.on_put: Callable[[str], None] | None = None
@@ -1691,6 +1699,8 @@ class FakeGpuAws:
             raise AssertionError('Unexpected external command: ' + str(arguments))
         offset = arguments.index('--region')
         region, service, operation = arguments[offset + 1:offset + 4]
+        bucket = arguments[arguments.index('--bucket') + 1] if '--bucket' in arguments else ''
+        objects = self.regional_objects.get(bucket, self.objects)
         self.events.append(operation)
         reply: dict[str, object]
         if operation == 'get-service-quota':
@@ -1716,22 +1726,75 @@ class FakeGpuAws:
             reply = {'SpotPriceHistory': [{'InstanceType': size, 'AvailabilityZone': zone,
                 'SpotPrice': str(price), 'Timestamp': datetime.fromtimestamp(self.now, UTC).isoformat()}
                 for zone, price in prices.items()]}
+        elif service == 'sts' and operation == 'get-caller-identity':
+            reply = {'Account': '123456789012'}
+        elif operation == 'head-bucket':
+            if bucket not in self.regional_buckets:
+                return subprocess.CompletedProcess(arguments, 1, '',
+                    'An error occurred (404) when calling the HeadBucket operation: Not Found')
+            reply = {'BucketRegion': self.regional_buckets[bucket]}
+        elif operation == 'create-bucket':
+            if not self.allow_regional_buckets:
+                return subprocess.CompletedProcess(arguments, 1, '',
+                    'An error occurred (AccessDenied) when calling the CreateBucket operation: fixture')
+            configuration = ledger.mapping(cast(object, json.loads(arguments[arguments.index('--create-bucket-configuration') + 1])))
+            self.regional_buckets[bucket] = str(configuration.get('LocationConstraint', 'us-east-1'))
+            self.regional_objects[bucket] = {}
+            self.bucket_setup[bucket] = {'put-bucket-tagging': {'TagSet': configuration['Tags']}}
+            reply = {}
+        elif operation == 'get-bucket-tagging':
+            if 'put-bucket-tagging' not in self.bucket_setup[bucket]:
+                return subprocess.CompletedProcess(arguments, 1, '',
+                    'An error occurred (NoSuchTagSet) when calling the GetBucketTagging operation: fixture')
+            reply = ledger.mapping(self.bucket_setup[bucket]['put-bucket-tagging'])
+        elif operation in ('put-bucket-tagging', 'put-public-access-block', 'put-bucket-encryption',
+                           'put-bucket-lifecycle-configuration', 'put-bucket-policy'):
+            request = arguments[arguments.index('--expected-bucket-owner') + 3]
+            self.bucket_setup[bucket][operation] = cast(object, json.loads(request))
+            reply = {}
         elif service == 's3' and operation == 'cp':
             self.objects[arguments[8].split('/', 3)[3]] = b'fixture large upload'
             reply = {}
         elif operation == 'put-object':
             key = arguments[arguments.index('--key') + 1]
-            self.objects[key] = Path(arguments[arguments.index('--body') + 1]).read_bytes()
+            objects[key] = Path(arguments[arguments.index('--body') + 1]).read_bytes()
             self.put_keys.append(key)
+            self.put_locations.append((region, bucket, key))
             if self.on_put is not None:
                 self.on_put(key)
             reply = {}
         elif operation == 'head-object':
             key = arguments[arguments.index('--key') + 1]
-            if key not in self.objects:
+            if key not in objects:
                 return subprocess.CompletedProcess(arguments, 1, '',
                     'An error occurred (403) when calling the HeadObject operation: Forbidden')
-            reply = {'Expiration': self.expirations[key]} if key in self.expirations else {}
+            reply = {'ContentLength': len(objects[key]), 'ETag': hashlib.sha256(objects[key]).hexdigest(),
+                     **self.object_headers.get((bucket, key), {})}
+            if key in self.expirations:
+                reply['Expiration'] = self.expirations[key]
+        elif operation == 'create-multipart-upload':
+            key = arguments[arguments.index('--key') + 1]
+            self.object_headers[bucket, key] = {'Metadata': cast(object, json.loads(arguments[arguments.index('--metadata') + 1]))}
+            self.copy_parts.clear()
+            reply = {'UploadId': 'fixture-copy'}
+        elif operation == 'upload-part-copy':
+            source, key = arguments[arguments.index('--copy-source') + 1].split('/', 1)
+            data = self.regional_objects.get(source, self.objects)[key]
+            if '--copy-source-range' in arguments:
+                first, last = arguments[arguments.index('--copy-source-range') + 1].removeprefix('bytes=').split('-')
+                data = data[int(first):int(last) + 1]
+            self.copy_parts[int(arguments[arguments.index('--part-number') + 1])] = data
+            self.copies.append((source, bucket, key))
+            digest = hashlib.sha256(data)
+            reply = {'CopyPartResult': {'ETag': digest.hexdigest(),
+                                        'ChecksumSHA256': base64.b64encode(digest.digest()).decode()}}
+        elif operation == 'complete-multipart-upload':
+            key = arguments[arguments.index('--key') + 1]
+            data = [self.copy_parts[number] for number in sorted(self.copy_parts)]
+            objects[key] = b''.join(data)
+            checksum = hashlib.sha256(b''.join(hashlib.sha256(part).digest() for part in data))
+            self.object_headers[bucket, key]['ChecksumSHA256'] = base64.b64encode(checksum.digest()).decode() + f'-{len(data)}'
+            reply = {}
         elif operation == 'list-objects-v2':
             prefix = arguments[arguments.index('--prefix') + 1]
             self.events[-1] += ':' + prefix.rsplit('/', 1)[-1]
@@ -1912,7 +1975,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         payload = self.folder / 'large-payload'
         with payload.open('wb') as stream:
             _ = stream.truncate(5 * 1024**3)
-        self.worker.upload('fixture-bucket', 'large-payload', payload, 5)
+        self.worker.upload(trial.GpuTrialBucket('fixture-bucket', self.fake.region), 'large-payload', payload, 5)
         self.assertEqual(self.fake.events, ['cp'])
         self.assertIn('large-payload', self.fake.objects)
 
@@ -3184,23 +3247,72 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
     def test_hana_books_the_uploaded_bundle_only_outside_the_home_region(self) -> None:
         size = 'g6.2xlarge'
         home = conf.read(self.settings).text('region')
-        remote = 'eu-south-2'
+        remote = 'eu-central-1'
+        long_region = 'us-gov-west-1'
         values = conf.path('cloud_gate')
-        override_fixture_settings(values, f'spot_candidate_regions={home} {remote}\n'
+        override_fixture_settings(values, f'spot_candidate_regions={home} {remote} {long_region}\n'
             + '# range: 0..\ngpu_size_trial.transfer_usd_per_gb=0.02')
         regions = ledger.rows(self.deployment, 'regions')
-        self.deployment['regions'] = [regions[0], dict(regions[1], region=remote,
-            subnets=[{'id': 'subnet-fixture', 'zone': remote + 'a'}])]
-        self.fake.quotas = {home: 8, remote: 8}
-        self.fake.live_prices = {(home, size): Decimal('.44'), (remote, size): Decimal('.44')}
-        for region in (remote, home):
-            with self.subTest(region=region):
+        self.deployment['regions'] = [regions[0], *(dict(regions[1], region=region,
+            subnets=[{'id': 'subnet-fixture', 'zone': region + 'a'}]) for region in (remote, long_region))]
+        self.fake.quotas = dict.fromkeys((home, remote, long_region), 8)
+        self.fake.live_prices = {(region, size): Decimal('.44') for region in self.fake.quotas}
+        self.deployment['deployment_id'] = 'd' * 32
+        trial.write_json(self.root / 'targets/aws/gate-deployment.json', self.deployment)
+        closure = self.folder / 'closure.export'
+        with closure.open('wb') as stream:
+            _ = stream.truncate(11 * 1024**2)
+        ledger.mapping(self.fake.manifest['sha256'])['closure.export'] = trial.digest(closure)
+        _ = self.enterContext(mock.patch.object(trial, 'GPU_CLOSURE_COPY_PART_BYTES', 5 * 1024**2))
+        name = f"cloud-claude-gate-{'d' * 32}-{remote}"
+        for case, region, grant, copied in (('old grant', remote, False, False), ('home', home, False, False),
+                                             ('long name', long_region, False, False),
+                                             ('first regional run', remote, True, True),
+                                             ('next regional run', remote, True, False)):
+            with self.subTest(case=case):
+                self.fake.allow_regional_buckets = grant
+                started = len(self.fake.events)
+                puts = len(self.fake.put_locations)
+                launches = len(self.fake.launches)
                 code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(region))
                 self.assertEqual(code, 0, errors)
                 trial_id = ledger.text(self.fake.manifest, 'trial')
                 booking = self.book.read_snapshot().gate_reservations[-1]
                 self.assertEqual(booking.region, region)
-                if region == remote:
+                if grant:
+                    events = self.fake.events[started:]
+                    self.assertEqual(self.fake.regional_buckets, {name: remote})
+                    self.assertIn('head-bucket', events)
+                    self.assertEqual('create-bucket' in events, copied)
+                    objects = self.fake.regional_objects[name]
+                    prefix = trial.GPU_TRIAL_REQUEST_PREFIX + trial_id + '/'
+                    manifest = ledger.mapping(cast(object, json.loads(objects[prefix + 'manifest.json'])))
+                    keys = {kind: trial.gpu_shared_input_key(kind, ledger.text(ledger.mapping(manifest['sha256']), kind))
+                            for kind in ('closure.export', 'source.tar', 'cargo-home.tar')}
+                    closure_key = keys['closure.export']
+                    self.assertEqual(objects[closure_key], self.fake.objects[closure_key])
+                    self.assertEqual(events.count('complete-multipart-upload'), int(copied))
+                    self.assertEqual(self.fake.copies, [('fixture-bucket', name, closure_key)] * 3)
+                    expected = [prefix + 'manifest.json', prefix + 'payload.tar']
+                    if copied:
+                        expected += [keys['source.tar'], keys['cargo-home.tar']]
+                    self.assertCountEqual(self.fake.put_locations[puts:], [(remote, name, key) for key in expected])
+                    launch, = self.fake.launches[launches:]
+                    downloads = {words[1]: urlsplit(words[-1]) for line in ledger.text(launch, 'UserData').splitlines()
+                                 if line.startswith('download ') and (words := shlex.split(line))}
+                    for kind, key in {**keys, 'payload.tar': prefix + 'payload.tar'}.items():
+                        self.assertEqual(downloads[kind].hostname, f'{name}.s3.{remote}.amazonaws.com')
+                        self.assertEqual(downloads[kind].path, '/' + key)
+                    size_bytes = len(objects[closure_key])
+                    self.assertEqual(booking.gpu_bundle_transfer,
+                                     ledger.GpuBundleTransfer(size_bytes, Decimal(size_bytes) * Decimal('0.00000000002'))
+                                     if copied else ledger.NoGpuBundleTransfer())
+                elif region != home:
+                    self.assertIn('Use the home bucket', errors)
+                    self.assertEqual(self.fake.regional_buckets, {})
+                    if region == long_region:
+                        self.assertIn('exceeds 63 characters', errors)
+                        self.assertNotIn('create-bucket', self.fake.events[started:])
                     prefix = trial.GPU_TRIAL_REQUEST_PREFIX + trial_id + '/'
                     manifest = ledger.mapping(cast(object, json.loads(self.fake.objects[prefix + 'manifest.json'])))
                     hashes = ledger.mapping(manifest['sha256'])
@@ -3211,6 +3323,29 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                                      ledger.GpuBundleTransfer(size_bytes, Decimal(size_bytes) * Decimal('0.00000000002')))
                 else:
                     self.assertEqual(booking.gpu_bundle_transfer, ledger.NoGpuBundleTransfer())
+        setup = self.fake.bucket_setup[name]
+        source = ledger.mapping(cast(object, json.loads(deploy.TEMPLATE.read_text())))
+        resources = ledger.mapping(source['Resources'])
+        bucket = ledger.mapping(ledger.mapping(resources['GateBucket'])['Properties'])
+        self.assertEqual(setup['put-public-access-block'], bucket['PublicAccessBlockConfiguration'])
+        encryption = ledger.rows(ledger.mapping(bucket['BucketEncryption']), 'ServerSideEncryptionConfiguration')[0]
+        self.assertEqual(ledger.rows(ledger.mapping(setup['put-bucket-encryption']), 'Rules'),
+                         ({'ApplyServerSideEncryptionByDefault': encryption['ServerSideEncryptionByDefault']},))
+        lifecycle = ledger.rows(ledger.mapping(bucket['LifecycleConfiguration']), 'Rules')[0]
+        rule = ledger.rows(ledger.mapping(setup['put-bucket-lifecycle-configuration']), 'Rules')[0]
+        self.assertEqual(rule, {'ID': lifecycle['Id'], 'Status': lifecycle['Status'], 'Filter': {'Prefix': ''},
+            'Expiration': {'Days': conf.read('cloud_gate').whole('artifact_days')},
+            'AbortIncompleteMultipartUpload': lifecycle['AbortIncompleteMultipartUpload']})
+        tags = {ledger.text(tag, 'Key'): tag['Value']
+                for tag in ledger.rows(ledger.mapping(setup['put-bucket-tagging']), 'TagSet')}
+        account = conf.read(self.settings)
+        self.assertEqual(tags, {account.text('cost_explorer_tag_key'): account.text('cost_explorer_tag_value'),
+                               'GateDeployment': self.deployment['deployment_id'],
+                               'Workload': 'cloud-claude-gate', 'Name': 'cloud-claude-gate'})
+        policy = ledger.mapping(ledger.mapping(resources['GateBucketPolicy'])['Properties'])
+        home_tls, = ledger.rows(ledger.mapping(policy['PolicyDocument']), 'Statement')
+        regional_tls, = ledger.rows(ledger.mapping(setup['put-bucket-policy']), 'Statement')
+        self.assertEqual(regional_tls, {**home_tls, 'Resource': [f'arn:aws:s3:::{name}', f'arn:aws:s3:::{name}/*']})
 
     def test_hana_region_pin_takes_no_other_region(self) -> None:
         size = 'g6.2xlarge'

@@ -1259,6 +1259,82 @@
               "Resource": {
                 "Fn::Sub": "${GateBucket.Arn}/requests/gpu-size-trial/*"
               }
+            },
+            {
+              "Effect": "Allow",
+              "Action": [
+                "s3:CreateBucket",
+                "s3:TagResource"
+              ],
+              "Resource": [
+                {
+                  "Fn::Sub": "arn:${AWS::Partition}:s3:::cloud-claude-gate-${DeploymentId}-us-*"
+                },
+                {
+                  "Fn::Sub": "arn:${AWS::Partition}:s3:::cloud-claude-gate-${DeploymentId}-eu-*"
+                }
+              ],
+              "Condition": {
+                "StringEquals": {
+                  "aws:RequestTag/GateDeployment": {
+                    "Ref": "DeploymentId"
+                  },
+                  "aws:RequestTag/Workload": "cloud-claude-gate"
+                },
+                "StringEqualsIfExists": {
+                  "s3:LocationConstraint": "${aws:RequestedRegion}"
+                }
+              }
+            },
+            {
+              "Effect": "Allow",
+              "Action": [
+                "s3:ListBucket",
+                "s3:GetBucketTagging",
+                "s3:PutBucketTagging",
+                "s3:PutBucketPublicAccessBlock",
+                "s3:PutEncryptionConfiguration",
+                "s3:PutLifecycleConfiguration",
+                "s3:PutBucketPolicy"
+              ],
+              "Resource": [
+                {
+                  "Fn::Sub": "arn:${AWS::Partition}:s3:::cloud-claude-gate-${DeploymentId}-us-*"
+                },
+                {
+                  "Fn::Sub": "arn:${AWS::Partition}:s3:::cloud-claude-gate-${DeploymentId}-eu-*"
+                }
+              ],
+              "Condition": {
+                "StringEquals": {
+                  "s3:ResourceAccount": {
+                    "Ref": "AWS::AccountId"
+                  }
+                }
+              }
+            },
+            {
+              "Effect": "Allow",
+              "Action": [
+                "s3:GetObject",
+                "s3:PutObject",
+                "s3:AbortMultipartUpload"
+              ],
+              "Resource": [
+                {
+                  "Fn::Sub": "arn:${AWS::Partition}:s3:::cloud-claude-gate-${DeploymentId}-us-*/requests/gpu-size-trial/*"
+                },
+                {
+                  "Fn::Sub": "arn:${AWS::Partition}:s3:::cloud-claude-gate-${DeploymentId}-eu-*/requests/gpu-size-trial/*"
+                }
+              ],
+              "Condition": {
+                "StringEquals": {
+                  "s3:ResourceAccount": {
+                    "Ref": "AWS::AccountId"
+                  }
+                }
+              }
             }
           ]
         }

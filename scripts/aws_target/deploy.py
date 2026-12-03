@@ -35,7 +35,7 @@ from typing import ClassVar, TypedDict, cast, final
 from uuid import uuid4
 
 
-from scripts.aws_target.controller_lock import HanaCommandAccess, account_stack_lock, hana_command_lock
+from scripts.aws_target.controller_lock import HanaCommandAccess, account_stack_lock, control_lock, hana_command_lock
 from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_source, hana_box, hana_image, hana_replacement, hana_replacement_record, hana_spend, ledger, plan_identity, plan_run, quota_requests, remote, retained, spot_end, teardown
 from scripts.aws_target.aws_cli import aws_error_code, command_arguments
 from scripts.aws_target.aws_target import AwsCli, AwsExecutor, AwsUnavailable, execute_command, fetch_account_charges, fetch_spot_prices, spot_quota, largest_gate_vcpus as largest_gate_vcpus, snapshot as read_price_snapshot
@@ -3359,13 +3359,57 @@ class Deployment:
     def down(self, *, approve_destroy: bool = False) -> bool:
         if not approve_destroy:
             print(teardown.DRY_RUN)
+            print('down would empty and delete the regional GPU input buckets.')
             return True
         self._check_credentials()
         settings = read_deployment_settings(self.settings_path)
         with (self._require_account_stack('down'), self._require_hana_control('down'),
               step('down', 'removing local and cloud resources', self.settings_path)):
-            return teardown.TargetRemoval(self.settings_path, self.directory, self.output, self.admin,
-                self._api(settings), self.execute, tailnet=box.tailnet_request, clock=self.clock).run()
+            removal = teardown.TargetRemoval(self.settings_path, self.directory, self.output, self.admin,
+                self._api(settings), self.execute, tailnet=box.tailnet_request, clock=self.clock)
+            if not removal.run():
+                return False
+            try:
+                with control_lock(self.directory / 'gpu-size-trial' / 'uploads'):
+                    remove_gpu_input_buckets(removal.api, removal.identity)
+            except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
+                print('regional GPU buckets: refused: ' + self.admin.redact(str(error)))
+                return False
+            return True
+
+
+def remove_gpu_input_buckets(api: AwsCli, identity: teardown.RemovalIdentity) -> None:
+    from scripts.aws_target.gpu_size_trial import gpu_bucket_prefix, is_gpu_bucket_region
+
+    prefix = gpu_bucket_prefix(identity.deployment_id)
+    reply = api.call('list-buckets', '--prefix', prefix, service='s3api')
+    for row in ledger.rows(reply, 'Buckets'):
+        bucket = ledger.text(row, 'Name')
+        if not bucket.startswith(prefix):
+            continue
+        region = bucket.removeprefix(prefix)
+        if region == identity.region or not is_gpu_bucket_region(region):
+            continue
+        if row.get('BucketRegion', region) != region:
+            raise ValueError(f'The regional GPU bucket {bucket} is in a different region')
+        target = api.in_region(region)
+        location = ('--bucket', bucket, '--expected-bucket-owner', identity.account_id)
+        try:
+            tags = target.call('get-bucket-tagging', *location, service='s3api')
+        except AwsUnavailable as error:
+            if aws_error_code(error) == 'NoSuchBucket':
+                continue
+            raise
+        ownership = {ledger.text(tag, 'Key'): tag.get('Value') for tag in ledger.rows(tags, 'TagSet')}
+        if ownership.get('GateDeployment') != identity.deployment_id or ownership.get('Workload') != 'cloud-claude-gate':
+            raise ValueError(f'The regional GPU bucket {bucket} has incorrect ownership tags')
+        uploads = target.call('list-multipart-uploads', *location, service='s3api')
+        for upload in ledger.rows({'Uploads': uploads.get('Uploads', [])}, 'Uploads'):
+            _ = target.call('abort-multipart-upload', *location, '--key', ledger.text(upload, 'Key'),
+                            '--upload-id', ledger.text(upload, 'UploadId'), service='s3api')
+        teardown.empty_gate_bucket(target, bucket, deployment=identity.deployment_id, account_id=identity.account_id)
+        _ = target.call('delete-bucket', *location, service='s3api')
+        print(f'removed: regional GPU bucket {bucket}')
 
 
 def gate_parameters(settings: DeploymentSettings, values: conf.ConfigRead, partition: str, account: str,

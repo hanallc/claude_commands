@@ -6,6 +6,7 @@ except FileNotFoundError:
     pass
 
 import argparse
+import base64
 import inspect
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, ExitStack, redirect_stdout, suppress
@@ -31,6 +32,7 @@ from tempfile import TemporaryDirectory
 import time
 import tomllib
 from typing import cast, final, Literal
+from urllib.parse import quote
 from uuid import uuid4
 
 from scripts.aws_target import cloud_gate, ledger, run_cost, s3_presign
@@ -96,6 +98,7 @@ RUN_INPUT_NAMES = ('hana-tests.tar.zst', 'closure.export', 'source.tar', 'payloa
 CLOSURE_CACHE = '.closure-cache'
 GPU_TRIAL_ARTIFACT_PREFIX = 'artifacts/gpu-size-trial/'
 GPU_TRIAL_REQUEST_PREFIX = 'requests/gpu-size-trial/'
+GPU_CLOSURE_COPY_PART_BYTES = 1024**3
 GPU_SHARED_INPUTS = {'closure.export': ('closure', '.export'),
                      'source.tar': ('source', '.tar'),
                      'cargo-home.tar': ('cargo-home', '.tar')}
@@ -1927,8 +1930,33 @@ def archive_cargo_home(cargo_home: Path, destination: Path) -> None:
 
 
 @dataclass(frozen=True)
+class GpuTrialBucket:
+    name: str
+    region: str
+
+
+def gpu_bucket_prefix(deployment_id: str) -> str:
+    return f'cloud-claude-gate-{deployment_id}-'
+
+
+def is_gpu_bucket_region(region: str) -> bool:
+    return re.fullmatch(r'(eu|us)-[a-z0-9-]+-[0-9]+', region) is not None
+
+
+def gpu_input_bucket(online: dict[str, object]) -> GpuTrialBucket:
+    return GpuTrialBucket(ledger.text(online, 'bucket'), ledger.text(online, 'bucket_region'))
+
+
+def gpu_result_bucket(online: dict[str, object]) -> GpuTrialBucket:
+    if 'result_bucket' in online:
+        return GpuTrialBucket(ledger.text(online, 'result_bucket'), ledger.text(online, 'result_bucket_region'))
+    return gpu_input_bucket(online)
+
+
+@dataclass(frozen=True)
 class GpuInputAvailable:
     expires_at: float
+    metadata: dict[str, object]
 
 
 @dataclass(frozen=True)
@@ -1945,6 +1973,45 @@ class SharedGpuInput:
     @property
     def key(self) -> str:
         return gpu_shared_input_key(self.name, self.checksum)
+
+
+@dataclass(frozen=True)
+class ClosureCopyPart:
+    first: int
+    last: int
+    sha256: bytes
+
+
+def closure_copy_parts(entry: SharedGpuInput, size: int) -> list[ClosureCopyPart]:
+    whole = hashlib.sha256()
+    parts: list[ClosureCopyPart] = []
+    part_bytes = max(GPU_CLOSURE_COPY_PART_BYTES, (size + 9999) // 10000)
+    with (open_regular_input(entry.path) as descriptor,
+          os.fdopen(descriptor, 'rb', closefd=False) as content):
+        for first in range(0, size, part_bytes):
+            end = min(first + part_bytes, size)
+            part = hashlib.sha256()
+            remaining = end - first
+            while remaining:
+                chunk = content.read(min(remaining, 8 * 1024**2))
+                if not chunk:
+                    raise ValueError('The prepared GPU closure became shorter during verification')
+                remaining -= len(chunk)
+                part.update(chunk)
+                whole.update(chunk)
+            parts.append(ClosureCopyPart(first, end - 1, part.digest()))
+        if not parts or content.read(1) or whole.hexdigest() != entry.checksum:
+            raise ValueError('The prepared GPU closure differs from its saved size or SHA-256')
+    return parts
+
+
+def regional_closure_metadata(head: dict[str, object], entry: SharedGpuInput, size: int) -> dict[str, object]:
+    metadata = mapping(head.get('Metadata', {}))
+    checksum = head.get('ChecksumSHA256')
+    if (head.get('ContentLength') != size or metadata.get('sha256') != entry.checksum
+            or not isinstance(checksum, str) or checksum != metadata.get('multipart-sha256')):
+        raise ValueError('The regional GPU closure has an incorrect size or SHA-256')
+    return metadata
 
 
 def saved_shared_inputs(folder: Path, online: dict[str, object], manifest: dict[str, object]) -> list[SharedGpuInput]:
@@ -2133,7 +2200,7 @@ def gpu_box(folder: Path, trial_id: str, size: str, attempt: str) -> Path:
 
 
 def save_online_trial(path: Path, online: dict[str, object]) -> None:
-    cloud_gate.save(path, {key: value for key, value in online.items() if key != 'bucket'})
+    cloud_gate.save(path, online)
 
 
 @dataclass(frozen=True)
@@ -2357,46 +2424,175 @@ class GpuTrialWorker:
                      if price.zone == subnet['zone'] and price.instance_type == size and price.usd_per_hour <= maximum]
         return available or ('price above max' if prices else 'price unavailable')
 
-    def upload(self, bucket: str, key: str, path: Path, timeout_s: int) -> None:
+    def prepare_input_bucket(self, home: GpuTrialBucket, deployment_id: str, region: str) -> GpuTrialBucket:
+        if region == home.region or not is_gpu_bucket_region(region):
+            return home
+        name = gpu_bucket_prefix(deployment_id) + region
+        if len(name) > 63:
+            print(f'GPU input bucket {name} exceeds 63 characters. Use the home bucket.', file=sys.stderr)
+            return home
+        api = self.gates.regional_api(region)
+        account = ledger.text(api.call('get-caller-identity', service='sts'), 'Account')
+        location = ('--bucket', name, '--expected-bucket-owner', account)
+        locks = self.gates.book.directory / 'gpu-size-trial' / 'uploads'
+        with control_lock(locks):
+            policy = read_settings(self.gates.settings_path)
+            ownership = {policy.cost_explorer_tag_key: policy.cost_explorer_tag_value,
+                         'GateDeployment': deployment_id, 'Workload': 'cloud-claude-gate'}
+            tags = [{'Key': key, 'Value': value} for key, value in ownership.items()]
+            try:
+                head = api.call('head-bucket', *location, service='s3api')
+            except cloud_gate.AwsServiceFailure as error:
+                if error.code not in ('403', '404', 'Forbidden', 'NotFound', 'NoSuchBucket', 'AccessDenied'):
+                    raise
+                # S3 can return 403 for a missing bucket when the caller lacks ListBucket.
+                configuration: dict[str, object] = {'Tags': tags}
+                if region != 'us-east-1':
+                    configuration['LocationConstraint'] = region
+                try:
+                    _ = api.call('create-bucket', '--bucket', name, '--create-bucket-configuration',
+                                 json.dumps(configuration), service='s3api')
+                except cloud_gate.AwsServiceFailure as create_error:
+                    if create_error.code in ('403', 'Forbidden', 'AccessDenied'):
+                        print(f'The scaler cannot create the GPU input bucket in {region}. Use the home bucket.',
+                              file=sys.stderr)
+                        return home
+                    if create_error.code != 'BucketAlreadyOwnedByYou':
+                        raise
+                    head = api.call('head-bucket', *location, service='s3api')
+                else:
+                    head = {}
+            if head.get('BucketRegion', region) != region:
+                raise ValueError(f'The GPU input bucket {name} is in a different region')
+            reply = api.call('get-bucket-tagging', *location, service='s3api')
+            current = {ledger.text(tag, 'Key'): tag.get('Value') for tag in ledger.rows(reply, 'TagSet')}
+            if current.get('GateDeployment') != deployment_id or current.get('Workload') != 'cloud-claude-gate':
+                raise ValueError(f'The GPU input bucket {name} has incorrect ownership tags')
+            if current.get('Name') != 'cloud-claude-gate':
+                public_access = dict.fromkeys(('BlockPublicAcls', 'IgnorePublicAcls', 'BlockPublicPolicy',
+                                               'RestrictPublicBuckets'), True)
+                _ = api.call('put-public-access-block', *location, '--public-access-block-configuration',
+                             json.dumps(public_access), service='s3api')
+                encryption = {'Rules': [{'ApplyServerSideEncryptionByDefault': {'SSEAlgorithm': 'AES256'}}]}
+                _ = api.call('put-bucket-encryption', *location, '--server-side-encryption-configuration',
+                             json.dumps(encryption), service='s3api')
+                rule = {'ID': 'GateArtifacts', 'Status': 'Enabled', 'Filter': {'Prefix': ''},
+                        'Expiration': {'Days': cloud_gate.settings().whole('artifact_days')},
+                        'AbortIncompleteMultipartUpload': {'DaysAfterInitiation': 1}}
+                _ = api.call('put-bucket-lifecycle-configuration', *location, '--lifecycle-configuration',
+                             json.dumps({'Rules': [rule]}), service='s3api')
+                arn = f'arn:aws:s3:::{name}'
+                tls = {'Version': '2012-10-17', 'Statement': [{'Effect': 'Deny', 'Principal': '*', 'Action': 's3:*',
+                    'Resource': [arn, arn + '/*'], 'Condition': {'Bool': {'aws:SecureTransport': 'false'}}}]}
+                _ = api.call('put-bucket-policy', *location, '--policy', json.dumps(tls), service='s3api')
+                # The Name tag marks completion of setup.
+                _ = api.call('put-bucket-tagging', *location, '--tagging',
+                             json.dumps({'TagSet': [*tags, {'Key': 'Name', 'Value': 'cloud-claude-gate'}]}), service='s3api')
+        return GpuTrialBucket(name, region)
+
+    def upload(self, bucket: GpuTrialBucket, key: str, path: Path, timeout_s: int) -> None:
+        api = self.gates.regional_api(bucket.region)
         if path.stat().st_size < 5 * 1024**3:
-            _ = self.gates.api.call('put-object', '--bucket', bucket, '--key', key, '--body', str(path),
+            _ = api.call('put-object', '--bucket', bucket.name, '--key', key, '--body', str(path),
                 service='s3api', timeout_s=timeout_s)
         else:
-            _ = self.gates.api.call('cp', str(path), 's3://' + bucket + '/' + key, '--only-show-errors', service='s3', timeout_s=timeout_s)
+            _ = api.call('cp', str(path), 's3://' + bucket.name + '/' + key, '--only-show-errors', service='s3', timeout_s=timeout_s)
 
-    def input_availability(self, bucket: str, key: str) -> GpuInputAvailable | GpuInputMissing:
+    def input_availability(self, bucket: GpuTrialBucket, key: str, *,
+                           verify_checksum: bool = False) -> GpuInputAvailable | GpuInputMissing:
+        checksum_mode = ('--checksum-mode', 'ENABLED') if verify_checksum else ()
         try:
-            metadata = self.gates.api.call('head-object', '--bucket', bucket, '--key', key, service='s3api')
+            metadata = self.gates.regional_api(bucket.region).call(
+                'head-object', '--bucket', bucket.name, '--key', key, *checksum_mode, service='s3api')
         except AwsUnavailable as error:
             code = error.code if isinstance(error, cloud_gate.AwsServiceFailure) else aws_error_code(error, allow_status=True)
             if code in ('403', '404'):
                 return GpuInputMissing()
             raise
         if 'Expiration' not in metadata:
-            return GpuInputAvailable(math.inf)
+            return GpuInputAvailable(math.inf, metadata)
         expiry_date = re.search(r'\bexpiry-date="([^"]+)"', ledger.text(metadata, 'Expiration'))
         if expiry_date is None:
             raise ValueError('The S3 object expiration has no expiry date')
         expiration = parsedate_to_datetime(expiry_date[1])
         if expiration.tzinfo is None:
             raise ValueError('The S3 object expiration has no time zone')
-        return GpuInputAvailable(expiration.timestamp())
+        return GpuInputAvailable(expiration.timestamp(), metadata)
 
-    def required_input_expiration(self, bucket: str, key: str) -> float:
+    def required_input_expiration(self, bucket: GpuTrialBucket, key: str) -> float:
         evidence = self.input_availability(bucket, key)
         if isinstance(evidence, GpuInputMissing):
             raise ValueError(f'The GPU trial input {key} is missing or unreadable. Prepare a new GPU trial.')
         return evidence.expires_at
 
+    def copy_regional_closure(self, origin: GpuTrialBucket, destination: GpuTrialBucket,
+                              entry: SharedGpuInput, size: int, owner: str, timeout_s: int) -> None:
+        parts = closure_copy_parts(entry, size)
+        source = self.input_availability(origin, entry.key)
+        if isinstance(source, GpuInputMissing):
+            self.upload(origin, entry.key, entry.path, timeout_s)
+            source = self.input_availability(origin, entry.key)
+        if isinstance(source, GpuInputMissing) or source.metadata.get('ContentLength') != size:
+            raise ValueError('The home GPU closure has a missing or incorrect size')
+
+        api = self.gates.regional_api(destination.region)
+        location = ('--bucket', destination.name, '--key', entry.key)
+        composite = hashlib.sha256(b''.join(part.sha256 for part in parts)).digest()
+        checksum = base64.b64encode(composite).decode('ascii') + f'-{len(parts)}'
+        metadata = {'sha256': entry.checksum, 'multipart-sha256': checksum, 'copied-for': owner}
+        created = api.call('create-multipart-upload', *location, '--checksum-algorithm', 'SHA256',
+                           '--metadata', json.dumps(metadata), service='s3api')
+        upload = ('--upload-id', ledger.text(created, 'UploadId'))
+        copy_from = ('--copy-source', quote(origin.name + '/' + entry.key),
+                     '--copy-source-if-match', ledger.text(source.metadata, 'ETag'))
+        completed: list[dict[str, object]] = []
+        try:
+            for number, part in enumerate(parts, 1):
+                # S3 requires a source larger than 5 MB when the request specifies a range.
+                byte_range = ('--copy-source-range', f'bytes={part.first}-{part.last}') if len(parts) > 1 else ()
+                copied = api.call('upload-part-copy', *location, *upload, *copy_from, *byte_range,
+                                  '--part-number', str(number), service='s3api', timeout_s=timeout_s)
+                result = mapping(copied['CopyPartResult'])
+                expected = base64.b64encode(part.sha256).decode('ascii')
+                if result.get('ChecksumSHA256') != expected:
+                    raise ValueError('The copied GPU closure part differs from the prepared closure')
+                completed.append({'PartNumber': number, 'ETag': ledger.text(result, 'ETag'), 'ChecksumSHA256': expected})
+            _ = api.call('complete-multipart-upload', *location, *upload, '--multipart-upload', json.dumps({'Parts': completed}),
+                         service='s3api', timeout_s=timeout_s)
+        except BaseException:
+            with suppress(AwsUnavailable, subprocess.SubprocessError):
+                _ = api.call('abort-multipart-upload', *location, *upload, service='s3api')
+            raise
+        verified = api.call('head-object', *location, '--checksum-mode', 'ENABLED', service='s3api')
+        _ = regional_closure_metadata(verified, entry, size)
+
     @contextmanager
-    def verified_shared_uploads(self, bucket: str, inputs: Sequence[SharedGpuInput], *,
-                                last_stop_at: int) -> Generator[list[tuple[str, Path]]]:
+    def verified_shared_uploads(self, folder: Path, online: dict[str, object], inputs: Sequence[SharedGpuInput], *,
+                                last_stop_at: int, timeout_s: int) -> Generator[list[tuple[str, Path]]]:
+        bucket = gpu_input_bucket(online)
+        origin = gpu_result_bucket(online)
         locks = self.gates.book.directory / 'gpu-size-trial' / 'uploads'
         with control_lock(locks), ExitStack() as staging:
             uploads: list[tuple[str, Path]] = []
             for entry in inputs:
                 key = entry.key
-                evidence = self.input_availability(bucket, key)
+                regional_closure = entry.name == 'closure.export' and bucket != origin
+                evidence = self.input_availability(bucket, key, verify_checksum=regional_closure)
+                if regional_closure:
+                    sizes = mapping(online.get('bundle_sizes', {}))
+                    size = ledger.nonnegative_integer(sizes, entry.name) if entry.name in sizes else entry.path.stat().st_size
+                    owner = ledger.text(online, 'trial')
+                    copies = mapping(online.get('regional_closure_copies', {}))
+                    if isinstance(evidence, GpuInputAvailable) and evidence.expires_at > last_stop_at:
+                        item = regional_closure_metadata(evidence.metadata, entry, size)
+                        if item.get('copied-for') != owner or bucket.name in copies:
+                            continue
+                    else:
+                        self.copy_regional_closure(origin, bucket, entry, size, owner, timeout_s)
+                    copies[bucket.name] = {'size_bytes': size}
+                    online['regional_closure_copies'] = copies
+                    save_online_trial(folder / 'online.json', online)
+                    continue
                 if isinstance(evidence, GpuInputAvailable) and evidence.expires_at > last_stop_at:
                     until = ('with no expiration' if math.isinf(evidence.expires_at) else
                              f'until {datetime.fromtimestamp(evidence.expires_at, UTC):%Y-%m-%d %H:%M UTC}')
@@ -2421,7 +2617,7 @@ class GpuTrialWorker:
                 online['bucket_region'] = self.gates.api.region
                 save_online_trial(folder / 'online.json', online)
             return
-        bucket_region = self.gates.api.region
+        bucket = gpu_input_bucket(online)
         payload = folder / 'payload.tar'
         payload_names = ['runtime.env', 'gpu-trial.nix', 'closure.json', 'request.json', 'guest.py']
         manifest = read_json(folder / 'manifest.json')
@@ -2450,12 +2646,12 @@ class GpuTrialWorker:
                         archive.add(staging / 'manifest.json', arcname='manifest.json')
                     stream.flush()
                     prefix = GPU_TRIAL_REQUEST_PREFIX + str(online['trial'])
-                    bucket = ledger.text(online, 'bucket')
                     lifetime_s = ledger.instant(online, 'lifetime_minutes') * 60
                     last_stop_at = int(self.gates.clock()) + lifetime_s * len(string_list(online['types']))
                     inputs = [SharedGpuInput(name, cargo if name == cargo.name else folder / name,
                                              ledger.text(hashes, name)) for name in GPU_SHARED_INPUTS]
-                    with self.verified_shared_uploads(bucket, inputs, last_stop_at=last_stop_at) as uploads:
+                    with self.verified_shared_uploads(folder, online, inputs, last_stop_at=last_stop_at,
+                                                      timeout_s=lifetime_s) as uploads:
                         self.upload(bucket, prefix + '/payload.tar', payload, lifetime_s)
                         for key, path in uploads:
                             self.upload(bucket, key, path, lifetime_s)
@@ -2464,7 +2660,7 @@ class GpuTrialWorker:
                     self.upload(bucket, prefix + '/manifest.json', staging / 'manifest.json', lifetime_s)
                     bundle_sizes = {entry.name: entry.path.stat().st_size for entry in inputs}
                     bundle_sizes['payload.tar'] = os.fstat(stream.fileno()).st_size
-                    online.update(uploaded=True, bucket_region=bucket_region, bundle_sizes=bundle_sizes,
+                    online.update(uploaded=True, bundle_sizes=bundle_sizes,
                                   closure_by_sha256=True, cargo_home_sha256=cargo_hash,
                                   payload_sha256=digest(payload), shared_inputs_valid_through=last_stop_at)
                     save_online_trial(folder / 'online.json', online)
@@ -2488,9 +2684,10 @@ class GpuTrialWorker:
         if ('shared_inputs_valid_through' in online
                 and stop_at <= ledger.instant(online, 'shared_inputs_valid_through')):
             return
-        bucket = ledger.text(online, 'bucket')
+        bucket = gpu_input_bucket(online)
         inputs = saved_shared_inputs(folder, online, manifest)
-        with self.verified_shared_uploads(bucket, inputs, last_stop_at=last_stop_at) as uploads:
+        with self.verified_shared_uploads(folder, online, inputs, last_stop_at=last_stop_at,
+                                          timeout_s=lifetime_s) as uploads:
             for key, path in uploads:
                 self.upload(bucket, key, path, lifetime_s)
         online['shared_inputs_valid_through'] = last_stop_at
@@ -2498,7 +2695,7 @@ class GpuTrialWorker:
 
     def trial_input_expirations(self, online: dict[str, object], *, comparison: bool) -> dict[str, float]:
         prefix = GPU_TRIAL_REQUEST_PREFIX + ledger.text(online, 'trial') + '/'
-        bucket = ledger.text(online, 'bucket')
+        bucket = gpu_input_bucket(online)
         names = ['payload.tar', 'manifest.json']
         if comparison:
             names.append('hana-tests.tar.zst')
@@ -2509,12 +2706,14 @@ class GpuTrialWorker:
     def signed_links(self, folder: Path, online: dict[str, object], request: dict[str, object]) -> dict[str, str]:
         signing = gpu_signing_key(self.gates.api)
         now = int(self.gates.clock())
-        bucket_region = ledger.text(online, 'bucket_region')
+        inputs = gpu_input_bucket(online)
+        results = gpu_result_bucket(online)
         prefix = GPU_TRIAL_REQUEST_PREFIX + str(online['trial'])
         def url(method: str, key: str) -> str:
-            return s3_presign.presign(method, str(online['bucket']) + '.s3.' + bucket_region + '.amazonaws.com', key,
-                                    bucket_region, signing, datetime.fromtimestamp(now, UTC),
-                                    max(1, int(str(request['expires'])) - now))
+            bucket = inputs if method == 'GET' else results
+            return s3_presign.presign(method, f'{bucket.name}.s3.{bucket.region}.amazonaws.com', key,
+                                     bucket.region, signing, datetime.fromtimestamp(now, UTC),
+                                     max(1, int(str(request['expires'])) - now))
         result_prefix = GPU_TRIAL_ARTIFACT_PREFIX + str(request['attempt'])
         manifest = read_json(folder / 'manifest.json')
         hashes = mapping(manifest['sha256'])
@@ -2615,7 +2814,7 @@ class GpuTrialWorker:
     def collect(self, folder: Path, box: Path, request: dict[str, object], online: dict[str, object],
                 poll_seconds: int) -> None:
         prefix = 'artifacts/gpu-size-trial/' + str(request['attempt'])
-        bucket = ledger.text(online, 'bucket')
+        bucket = gpu_result_bucket(online).name
         stop_at = ledger.instant(request, 'stop_at')
         while True:
             final_check = self.gates.clock() >= stop_at
@@ -2685,7 +2884,7 @@ class GpuTrialWorker:
                         poll_seconds: int, *, instance: str) -> None:
         attempt = ledger.text(request, 'attempt')
         prefix = GPU_TRIAL_ARTIFACT_PREFIX + attempt
-        bucket = ledger.text(online, 'bucket')
+        bucket = gpu_result_bucket(online).name
         api = self.gates.regional_api(ledger.text(online, 'region'))
         started = ledger.instant(request, 'started')
         stop_at = ledger.instant(request, 'stop_at')
@@ -2787,7 +2986,6 @@ class GpuTrialWorker:
                 if 'offerings' in online:
                     offerings = mapping(online['offerings'])
                     online['offerings'] = {size: [row['zone'] for row in ledger.rows(offerings, size)] for size in offerings}
-                _ = online.pop('bucket', None)
                 cloud_gate.save(path, online)
         else:
             if any(isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == manifest['trial']
@@ -2890,6 +3088,14 @@ class GpuTrialWorker:
                     raise
                 attempt = gpu_attempt_id(ledger.text(online, 'trial'), candidate.instance_type,
                                          candidate.region, candidate.zone)
+                if candidate.region != refusal.region and mode.quota_class is ledger.SpotQuotaClass.G_AND_VT:
+                    home = gpu_result_bucket(online)
+                    bucket = self.prepare_input_bucket(home, ledger.text(online, 'deployment_id'), candidate.region)
+                    if bucket != gpu_input_bucket(online):
+                        _ = online.pop('uploaded', None)
+                        _ = online.pop('shared_inputs_valid_through', None)
+                        online.update(bucket=bucket.name, bucket_region=bucket.region,
+                                      result_bucket=home.name, result_bucket_region=home.region)
                 online.update(region=candidate.region, types=[candidate.instance_type], selected_zone=candidate.zone,
                               selected_attempt=attempt)
                 save_online_trial(path, online)
@@ -2908,11 +3114,21 @@ class GpuTrialWorker:
             online['offerings'] = {size: [subnet['zone'] for subnet in self.offered_zones(regional, size)]
                                    for size in cast(list[str], online['types'])}
             cloud_gate.save(path, online)
-        online['bucket'] = deployment['bucket']
+        home = GpuTrialBucket(ledger.text(deployment, 'bucket'), self.gates.api.region)
+        region = ledger.text(regional, 'region')
+        gpu = isinstance(mode, GpuSizeComparison) or mode.quota_class is ledger.SpotQuotaClass.G_AND_VT
+        if 'bucket' not in online:
+            if online.get('uploaded'):
+                online['bucket'] = home.name
+            else:
+                bucket = self.prepare_input_bucket(home, ledger.text(online, 'deployment_id'), region) if gpu else home
+                online.update(bucket=bucket.name, bucket_region=bucket.region,
+                              result_bucket=home.name, result_bucket_region=home.region)
+        _ = online.setdefault('bucket_region', home.region)
+        save_online_trial(path, online)
         self.gates.charges()
         self.artifacts(folder, online)
         trial_id = ledger.text(online, 'trial')
-        region = ledger.text(regional, 'region')
         sizes = string_list(online['types'])
         for index, size in enumerate(sizes):
             price = mapping(online['prices'])[size]
@@ -2920,7 +3136,8 @@ class GpuTrialWorker:
             box = gpu_box(folder, trial_id, size, attempt)
             box.mkdir(parents=True, exist_ok=True)
             result_path = box / 'result.json'
-            previous = next((row for row in self.gates.book.read_snapshot().gate_reservations if row.attempt == attempt), None)
+            reservations = self.gates.book.read_snapshot().gate_reservations
+            previous = next((row for row in reservations if row.attempt == attempt), None)
             if isinstance(mode, GpuSizeComparison) and previous is not None:
                 if not self.recover_comparison_box(folder, box, trial_id, previous):
                     return
@@ -2980,7 +3197,7 @@ class GpuTrialWorker:
             if ('shared_inputs_valid_through' in online
                     and now + lifetime - stop_margin_s > ledger.instant(online, 'shared_inputs_valid_through')
                     and saved_stop is None):
-                bucket = ledger.text(online, 'bucket')
+                bucket = gpu_input_bucket(online)
                 for entry in saved_shared_inputs(folder, online, manifest):
                     input_expirations[entry.name] = self.required_input_expiration(bucket, entry.key)
                 now = int(self.gates.clock())
@@ -2995,7 +3212,11 @@ class GpuTrialWorker:
             reservation_expires = expires if comparison else expires + HANA_EXPIRY_MARGIN_SECONDS
             account = conf.read(self.gates.settings_path)
             transfer: ledger.GpuBundleTransfer | ledger.NoGpuBundleTransfer = ledger.NoGpuBundleTransfer()
-            if region != ledger.text(online, 'bucket_region'):
+            bucket = gpu_input_bucket(online)
+            copies = mapping(online.get('regional_closure_copies', {}))
+            regional_copy = mapping(copies.get(bucket.name, {}))
+            size_bytes = 0
+            if region != bucket.region:
                 if 'bundle_sizes' not in online:
                     raise ValueError('The uploaded GPU bundle has no saved sizes. Prepare a new trial for this region.')
                 sizes_bytes = mapping(online['bundle_sizes'])
@@ -3003,6 +3224,11 @@ class GpuTrialWorker:
                 if 'cargo_home_sha256' in online:
                     bundle_names += ['source.tar', 'cargo-home.tar']
                 size_bytes = sum(ledger.nonnegative_integer(sizes_bytes, name) for name in bundle_names)
+            elif regional_copy and not any(row.attempt == regional_copy.get('attempt') for row in reservations):
+                size_bytes = ledger.nonnegative_integer(regional_copy, 'size_bytes')
+                regional_copy['attempt'] = attempt
+                save_online_trial(path, online)
+            if size_bytes or region != bucket.region:
                 values = conf.read_or_repository('cloud_gate', missing_keys_from_repository=True)
                 rate = values.value('gpu_size_trial.transfer_usd_per_gb', money)
                 transfer = ledger.GpuBundleTransfer(size_bytes, Decimal(size_bytes) * rate / 10**9)
