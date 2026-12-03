@@ -2948,12 +2948,12 @@ class RefusalWatchTests(unittest.TestCase):
                 field: {"rate_limit_info": info} if field == "apiErrorParams" else info,
                 "message": {"model": "<synthetic>", "content": [{"type": "text", "text": text}]}}
 
-    def write_models(self) -> None:
+    def write_models(self, *, director: str = "opus") -> None:
         registry = conf.path("models")
         _ = registry.write_text("\n".join((
             "[claude.families]", *(f"{name}={name}" for name in sorted(CLAUDE_FAMILIES)), "",
             "[producers]", "brain=claude:fable:high", "morty=claude:fable:high", "",
-            "[production.claude]", "director=opus:xhigh", "showrunner=opus:high", "")))
+            "[production.claude]", f"director={director}:xhigh", "showrunner=opus:high", "")))
 
     def test_fable_overage_refusal_entry_gives_a_fable_family_refusal_with_its_reset(self) -> None:
         self.write_models()
@@ -3074,7 +3074,7 @@ class RefusalWatchTests(unittest.TestCase):
         stored = refusals.load()[f"claude:{SOURCE_LOGIN}:fable"]
         self.assertEqual(stored.window, refusals.FableWeeklyWindow())
 
-    def test_group_member_on_another_family_places_the_group_with_an_unknown_family(self) -> None:
+    def test_group_member_on_another_family_does_not_change_the_group_placement_family(self) -> None:
         self.write_models()
         _ = self.groups()
         _ = self.owner("opus-unit", host="unit")
@@ -3094,7 +3094,34 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual(accounts.group_family("units"), refusals.ModelFamily("opus"))
         with patch.object(accounts, "placement", side_effect=place):
             _ = self.cli()
-        self.assertEqual(families, [refusals.UNKNOWN_FAMILY])
+        self.assertEqual(families, [refusals.ModelFamily("opus")])
+
+    def test_fable_refusals_keep_opus_units_on_their_account_and_notify_each_showrunner_once(self) -> None:
+        self.write_models()
+        path = self.groups()
+        _ = self.enterContext(staff_test_support.isolated_staff_file(self.home / "staff.json", {}))
+        self.reading(SOURCE_LOGIN, 36, fable_left=0)
+        self.reading(TARGET_LOGIN, 1, reset=NOW + timedelta(days=1), fable_left=1)
+        expected: list[tuple[str, str]] = []
+        for unit, showrunner in (("cargo-liner-style", "cargo"), ("tonnage", "ships")):
+            parent = staff_test_support.fixture_member("showrunner", name=showrunner)
+            member = staff_test_support.fixture_member("unit", name=unit, parent=parent.id)
+            owner = self.owner(member.current_session, host="unit")
+            owner["name"] = unit
+            _ = self.family_transcript(member.current_session, assistant_entry("claude-fable-5-2"),
+                self.family_refusal_entry(entry_id=f"{unit}-refusal", resets_at=int(WEEKLY_RESET.timestamp())))
+            line = f"{unit} refused on Fable until Fri 2026-10-16 08:00 EDT; units launch on Opus and stay on claude1."
+            expected.append((f"staff:{parent.id}", line))
+
+        for tick in (NOW, NOW + timedelta(minutes=2)):
+            with self.subTest(tick=tick):
+                WatchTime.at = tick
+                code, _, error = self.cli()
+                self.assertEqual((code, error), (0, ""))
+                self.assertEqual(stored_group_labels(path), {"units": "claude1", "showrunners": "claude3"})
+                self.assertEqual(self.moves.batches, [])
+                self.assertEqual(moves.read_moves(), [])
+                self.assertCountEqual([(job.recipient, job.text) for jobs in self.head_deliveries for job in jobs], expected)
 
     def test_producers_next_move_skips_a_fable_refused_account_and_showrunners_next_move_uses_it(self) -> None:
         self.write_models()
@@ -4109,16 +4136,37 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual({command.session_id for command in self.moves.calls}, {first.id, second.id})
 
     def test_refusal_of_one_unit_moves_every_live_unit_and_leaves_showrunners(self) -> None:
-        path = self.groups()
-        _ = self.owner("refused-unit", host="unit")
-        _ = self.owner("healthy-unit", host="unit")
+        refused = self.owner("refused-unit", host="unit")
+        healthy = self.owner("healthy-unit", host="unit")
         _ = self.owner("healthy-showrunner", host="herdr", label="claude3")
-        _ = self.transcript("refused-unit")
-        _ = self.cli()
-        self.assertEqual(len(self.moves.calls), 2)
-        self.assertEqual({command.session_id for command in self.moves.calls}, {"refused-unit", "healthy-unit"})
-        self.assertEqual({command.target for command in self.moves.calls}, {"claude3"})
-        self.assertEqual(stored_group_labels(path), {"units": "claude3", "showrunners": "claude3"})
+        self.reading(SOURCE_LOGIN, 36, fable_left=0)
+        self.reading("main@example.invalid", 80, reset=NOW + timedelta(days=6), fable_left=80)
+        self.reading(TARGET_LOGIN, 1, reset=NOW + timedelta(days=1), fable_left=1)
+        for director, limit, message, window in (("opus", "seven_day", "weekly limit", "weekly"),
+                                                 ("fable", "seven_day_fable", FABLE_LIMIT_TEXT, "weekly_fable")):
+            with self.subTest(director=director, limit=limit):
+                self.write_models(director=director)
+                path = self.groups()
+                for member in (refused, healthy):
+                    member["config_dir"] = str(accounts.account_dir("claude1"))
+                refusals.store_file().unlink(missing_ok=True)
+                self.moves.calls.clear()
+                _ = self.family_transcript("refused-unit", assistant_entry("claude-fable-5-2"),
+                    self.family_refusal_entry(entry_id=limit, limit=limit, text=message,
+                                              resets_at=int(WEEKLY_RESET.timestamp())))
+                _ = self.cli()
+                self.assertEqual(len(self.moves.calls), 2)
+                self.assertEqual({command.session_id for command in self.moves.calls}, {"refused-unit", "healthy-unit"})
+                self.assertEqual({command.target for command in self.moves.calls}, {"claude3"})
+                self.assertEqual(stored_group_labels(path), {"units": "claude3", "showrunners": "claude3"})
+                history = accounts.roles_history_file().read_text().splitlines()
+                row = cast(dict[str, object], json.loads(history[-1]))
+                self.assertEqual((row["group"], row["label"], row["window"], row["reset"]),
+                                 ("units", "claude3", window, WEEKLY_RESET.isoformat()))
+                transition = accounts.group_transition("units")
+                assert isinstance(transition, accounts.GroupTransition)
+                assert isinstance(transition.origin, accounts.RefusalOrigin)
+                self.assertEqual(transition.origin.window, window)
 
     def test_classified_showrunner_without_update_timer_moves_with_its_group(self) -> None:
         path = self.groups(showrunners="claude1")
