@@ -680,9 +680,7 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                + f' data-waiting-images="{" ".join(waiting)}">'
                + f'{read_status}{"".join(cards)}</div><p hidden data-empty></p></div></div>'
                + '<template data-image-draft-template><article><h2 class="image-title"></h2>'
-               + _answer_form("", "", "", rows, question=False) + '</article>'
-               + page_frame.send_button("Delete", page_frame.SendWithoutName.UNAVAILABLE,
-                                        'type="button" data-discard-image-draft') + '</template>'
+               + _answer_form("", "", "", rows, question=False) + '</article></template>'
                + '<noscript>Enable JavaScript to answer on an image.</noscript>'
                + f'<script>{SCRIPT}</script>')
     return page_frame.rendered(change_page.document(content, "Mockups"), started, read_at, sequence=sequence)
@@ -1001,8 +999,7 @@ STYLE = """<style>[hidden]{display:none!important}
 [data-images] textarea{font:inherit;width:100%;box-sizing:border-box;color:CanvasText;background:Canvas}
 [data-image-form] .review-actions button{margin:0}
 .page-question p,.image-answer-words{white-space:pre-wrap;overflow-wrap:anywhere}
-@media (max-width:480px){[data-image-form] .review-actions button{font-size:15px;padding:6px 8px}
-[data-unsent-image-draft] .image-title{font-size:14px}}
+@media (max-width:480px){[data-image-form] .review-actions button{font-size:15px;padding:6px 8px}}
 [data-image-layout]{display:grid;grid-template-columns:max-content minmax(0,680px);gap:32px;align-items:start}
 [data-image-layout]>div{grid-column:2}
 [data-image-groups]{position:sticky;
@@ -1182,30 +1179,25 @@ function restoreForms(root, previous = []) {
         cleared = true;
       }
     }
-    const draft = state.draft;
     let form = editable.get(image);
+    if (!form && state.draft && !state.draft.retryAction && !state.attempts.size) {
+      const {token} = state.draft;
+      const removed = registered && !registered.has(token) && !suppressed.has(token);
+      if (removed || inactive.has(token)) clearDraft(state);
+    }
+    const draft = state.draft;
     if (draft && !form && (draft.words || draft.retryAction || state.draftError)) {
       const template = document.querySelector('[data-image-draft-template]').content;
-      const removedWithoutRetry = registered && !registered.has(draft.token) && !suppressed.has(draft.token) &&
-        !draft.retryAction && !state.attempts.size;
-      if (inactive.has(draft.token) || confirmed[draft.token]?.length || removedWithoutRetry) {
+      if (inactive.has(draft.token) || confirmed[draft.token]?.length) {
         if (draft.words) {
           const card = template.firstElementChild.cloneNode(true);
-          card.setAttribute('data-unsent-image-draft', '');
           const {feedback} = card.querySelector('form').elements;
           card.querySelector('h2').textContent = 'Unsent feedback for picture ' + image;
           feedback.value = draft.words;
           feedback.readOnly = true;
           feedback.id = 'feedback-' + image;
           feedback.setAttribute('aria-label', card.querySelector('h2').textContent);
-          const discard = template.querySelector('[data-discard-image-draft]').cloneNode(true);
-          discard.id = 'discard-' + image;
-          discard.addEventListener('click', () => {
-            clearDraft(state);
-            card.remove();
-            apply();
-          });
-          card.querySelector('form').replaceWith(feedback, discard);
+          card.querySelector('form').replaceWith(feedback);
           root.append(card);
         }
         continue;
