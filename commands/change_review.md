@@ -112,15 +112,10 @@ check cell is `<how to try it> You see: <what you see>`. Pass `--merged` when a
 commit holds the change. The Merged cell holds the date and time of the add, in the
 user's zone, then the commit: `2026-11-13 16:20 · 31770c75`. It prints the new row's id, such as `C12`.
 
-`add`, `list-ready`, and `live` first save the row with an empty `Item` cell.
-They use one List item whose `reviews` key names the row.
-A join record can show that a link belongs to an older row.
-If the join moved the List links, publication can use a link added after the join.
-If no item qualifies, publication creates an item and removes that key from all other items in the same List write.
-A second edit fills the `Item` cell. If item filing or the edit fails, the command keeps the row and prints a warning.
-If an add fails during the write, repeat the original command with the reported `--request-id`.
-The row stores its request ID after publication.
-A join preserves the request ID.
+Name the List item of each change with `add --item L123` or `| item L123` in its `Change-Review` line.
+One List item carries all changes to its work. Publication creates a separate item only when the work has no item.
+Publication refuses to claim a link from an unverified join.
+Repeat the command after a write failure. Use the reported `--request-id` for an interrupted `add`.
 
 ## backfill-items
 

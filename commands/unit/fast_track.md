@@ -13,6 +13,9 @@ worktree with:
 ```
 
 Use the parent showrunner row's `name` for `--production`.
+Start `--why` with the work item, for example `List 123: Keep the panel open`.
+If the reason names several items, name the work item in each `Change-Review` line with `| item L123`.
+One List item carries all changes to its work. Publication creates a separate item when no work item resolves.
 Read the doc from that row's `doc.path`. Its `Promote:` field names the installation targets.
 Name only the fix's files, including new files.
 The command takes their changes against HEAD and refuses paths outside the repo, empty patches, and conflicts with main.
