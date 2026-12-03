@@ -3967,6 +3967,66 @@ window.fetch=()=>new Promise(resolve=>{
  check(change(1).querySelector('.review-box-meta .list-state')?.textContent==='Done','Works closes the card.');
 """)
 
+    def test_returned_linked_change_answer_matches_the_render_and_poll(self) -> None:
+        item = self.add('Check the returned change answer')
+        _, page, status = self.linked_change_records(item)
+        with patch.object(change_review, '_commit'):
+            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+        item = the_list.load(MORTY.id, item.id)
+        answer, = the_list.unread_answer_ids(item)
+        assert isinstance(answer, the_list.ReturnedAnswerId)
+        self.assertEqual(answer.source_key, 'sdlc/C1')
+
+        markup = without_scripts(list_page.render(status.root, include_counts=False, status=status,
+                                                  query='show=answered').decode())
+        row = re.search(rf'<tbody data-list-item[^>]+data-number="{item.number}"[^>]*>', markup)
+        assert row is not None
+        self.assertNotIn(' hidden', row[0])
+        self.assertIn('data-unread-answer="false"', row[0])
+        self.assertIn('data-unread-change="true"', row[0])
+        self.assertIn('data-reply-chip=""', row[0])
+        stamp = re.search(r'data-change-answer-time="([^"]+)"', row[0])
+        assert stamp is not None
+
+        action = list_page.action_state(MORTY.id, item, status=status)
+        poll = list_page.saved_action_state(MORTY.id, item.id, status=status, include_detail=True)
+        for reply in (action, poll):
+            self.assertEqual(reply['unread_answer'], 'false')
+            self.assertEqual(reply['reply_chip'], '')
+            self.assertEqual(reply.get('change_answer_time'), float(stamp[1]))
+
+    def test_closed_question_keeps_mark_read_for_a_linked_change_answer(self) -> None:
+        prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, f'question/{OWNER.id}/checked.md',
+            'initial', list_exchange.Direction.QUESTION_TO_NATE, 'Which width?', NOW, OWNER.id, list_exchange.Nate.USER,
+            list_exchange.ExchangeAnswer('Use 800 pixels.', NOW, list_exchange.AnswerRead.NOT_TRACKED))
+        with the_list.lock_exchange_source(prompt.source_key) as source:
+            row = the_list.file_exchanges(source, (prompt,), prompt.question, linked=the_list.NextNumber.AVAILABLE,
+                                          owner=OWNER.id, members=staff.snapshot())
+        item = the_list.load(row.keeper, f'L{row.number}')
+        _, page, status = self.linked_change_records(item)
+        with patch.object(change_review, '_commit'):
+            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            closed = the_list.close(row.keeper, item.id, 'The width works.', source=OWNER.name,
+                                    assigned_to=the_list.ListCloseCaller(OWNER, False))
+            answer, = the_list.unread_answer_ids(closed)
+            assert isinstance(answer, the_list.ReturnedAnswerId)
+            self.assertEqual(answer.source_key, 'sdlc/C1')
+
+            entry = list_page.ListRecord(row.keeper, closed)
+            detail = list_page.render_item_detail(status.root, entry, status=status, review_records={}).decode()
+            self.assertIn('value="read">Mark read</button>', detail)
+            fields = self.rendered_list_read(closed, status)
+            self.assertIn('change_read', fields)
+            _, saved = list_page.save_action(status.root, urlencode(fields), status, include_detail=True)
+
+        read = the_list.load(row.keeper, item.id)
+        self.assertEqual(read.state, the_list.ItemState.CLOSED)
+        self.assertFalse(the_list.unread_answer_ids(read))
+        assert saved is not None
+        self.assertEqual(saved.get('change_answer_time'), 0)
+
     def test_mark_read_of_a_linked_change_answer_keeps_a_waiting_item(self) -> None:
         item = self.add('Read the change answer', marks=frozenset({the_list.ItemMark.NEEDS_ME}))
         _, page, status = self.linked_change_records(item)
@@ -4191,12 +4251,13 @@ window.fetch=()=>new Promise(resolve=>{
   show(chip).click();await paint();
   check([1,2,3].filter(index=>!row(index).hidden).join()===numbers.join(),'Only the matching items appear under '+chip+'.');
  }
- for(const [number,label] of [[1,'New'],[2,'Answering'],[3,'Answered']])
-  check(row(number).querySelector('[data-label="State"] .list-state').textContent===label,'Row '+number+' shows '+label+'.');
- check(row(1).querySelector('[data-item-mark]')?.textContent==='Needs me','The question shows the Needs me mark.');
+ for(const [number,label] of [[1,'Question'],[2,'Answering'],[3,'Answered']]){
+  const pills=Array.from(row(number).querySelectorAll('[data-label="State"] .list-state'),pill=>pill.textContent);
+  check(pills.join()===label,'Row '+number+' shows one '+label+' pill.');
+ }
  show('answered').click();await paint();
  const item=row(3);
- check(item.querySelector('[data-new-answer]'),'The answer is unread.');
+ check(item.dataset.unreadAnswer==='true','The answer is unread.');
  const form=(await openRow(item)).querySelector('[data-question-read]'),words=form.elements.words;
  check(words.labels[0]?.textContent==='Your words','The words field has a visible label.');
  const submit=form.querySelector('[value="read"]');
@@ -4212,7 +4273,8 @@ window.fetch=()=>new Promise(resolve=>{
   if(url!==location.pathname || options?.method!=='POST') return originalFetch(url,options);
   check(options.body.get('words')==='I will use that width.','Mark read sends the words beside it.');
   if(++posts===1) return Promise.resolve(Response.json({state:'read'}));
-  return Promise.resolve(Response.json({words_saved:true,item_state:'Closed',unread:'false',detail_closed:true}));
+  return Promise.resolve(Response.json({words_saved:true,item_state:'Closed',unread:'false',detail_closed:true,
+   reply_chip:'closed',reply_pill:'closed'}));
  };
  words.value='I will use that width.';words.dispatchEvent(new Event('input',{bubbles:true}));
  check(!ask.disabled,'Words enable Ask a follow-up.');
@@ -4390,7 +4452,7 @@ window.fetch=()=>new Promise(resolve=>{
  const answers=document.querySelector('[data-filter-row="show"] [data-filter-value="answered"]');
  answers.click();await paint();
  check(!row(1).hidden && row(1).dataset.parked==='true','Answered includes the parked question.');
- check(row(1).querySelector('[data-new-answer]'),'The parked question shows the new answer.');
+ check(row(1).querySelector('.list-state').textContent==='Answered','The parked question shows Answered.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -4706,7 +4768,7 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_keeps_linked_replies_under_answers_across_question_state_changes(self) -> None:
+    def test_browser_reads_linked_replies_under_answered_or_closed(self) -> None:
         members = staff.snapshot()
         next_number = the_list.NextNumber.AVAILABLE
 
@@ -4753,17 +4815,19 @@ window.fetch=()=>new Promise(resolve=>{
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  document.querySelector('[data-list]').dataset.undoSeconds='0';
- document.querySelector('[data-filter-row="show"] [data-filter-value="answered"]').click();
- await paint();
- for(const [number,state] of [[1,'Working'],[2,'Closed']]){
+ const chip=name=>document.querySelector('#filter-show-'+name);
+ check(chip('answered').dataset.filterCount==='1' && chip('closed').dataset.filterCount==='1',
+  'Only the open item counts under Answered.');
+ for(const [number,state,show] of [[1,'Working','answered'],[2,'Closed','closed']]){
+  chip(show).click();await paint();
   const item=row(number);
-  check(!item.hidden && item.dataset.state===state,'Answered shows the '+state+' item.');
-  check(item.querySelector('[data-new-answer]'),'The '+state+' item has an unread reply.');
+  check(!item.hidden && row(3-number).hidden && item.dataset.state===state,'Only the '+state+' item shows.');
+  check(item.dataset.unreadAnswer==='true','The '+state+' item has an unread reply.');
   item.querySelector('.list-toggle').click();
   const read=()=>recordDetails(item).querySelector('[value="read"]');
   await until(read);
   read().click();
-  await until(()=>item.hidden && item.dataset.unreadAnswer==='false');
+  await until(()=>item.dataset.unreadAnswer==='false');
   check(item.dataset.state===state,'Mark read keeps the '+state+' state.');
  }
 """)
@@ -4797,6 +4861,16 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertIs(closed.state, the_list.ItemState.CLOSED)
         self.assertEqual(list_page.waiting_updates(request),
                          {f"{list_page.ListRecord(row.keeper, closed).key}/{replied_at.isoformat()}"})
+        for show_closed in (False, True):
+            with (self.subTest(show_closed=show_closed),
+                  patch.object(settings_page, "studio_shows_closed", return_value=show_closed)):
+                page = without_scripts(self.render_card_fixture(self.root / "reviews", include_counts=False).decode())
+                chips = page.split(' data-filter-row="show">', 1)[1].split('</div>', 1)[0]
+                self.assertRegex(chips, rf'data-filter-value="all"[^>]*data-filter-count="{int(show_closed)}"')
+                self.assertEqual('data-filter-value="closed"' in chips, show_closed)
+                summary = re.search(r'<tbody data-list-item[^>]+data-number="1"[^>]*>', page)
+                assert summary is not None
+                self.assertEqual(" hidden" in summary[0], not show_closed)
         _ = the_list.mark_read(row.keeper, identity, source=the_list.PAGE_SOURCE)
         self.assertFalse(list_page.waiting_updates(request))
 
@@ -10175,11 +10249,11 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                 self.assertIs(list_page.list_chip(state, parked=True), chips.PARKED)
         self.assertIs(list_page.list_chip(the_list.ItemState.CLOSED, parked=False), chips.CLOSED)
         self.assertIs(list_page.list_chip(the_list.ItemState.CLOSED, parked=False, unread_answer=True,
-                                          question=True), chips.ANSWERED)
+                                         question=True), chips.CLOSED)
         for state in (the_list.ItemState.WORKING, the_list.ItemState.DELIVERED):
             with self.subTest(parked_state=state):
                 self.assertIs(list_page.list_chip(state, parked=True, unread_answer=True), chips.NEEDS_ME)
-                self.assertIs(list_page.list_chip(state, parked=True, open_ask=True), chips.NEEDS_ME)
+                self.assertIs(list_page.list_chip(state, parked=True, open_ask=True), chips.QUESTION)
         self.assertIs(list_page.list_chip(the_list.ItemState.WORKING, parked=True,
                                          question=True), chips.PARKED)
         self.assertIs(list_page.list_chip(the_list.ItemState.WORKING, parked=False,
@@ -10228,7 +10302,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             return list_page.list_chip(state, parked=parked, unread_answer=unread_answer, open_ask=open_ask,
                                        question=True, marks=marks)
 
-        self.assertIs(chip(states.WORKING, marks=frozenset({the_list.ItemMark.NEEDS_ME})), chips.QUESTION)
+        self.assertIs(chip(states.WORKING, marks=frozenset({the_list.ItemMark.NEEDS_ME})), chips.ANSWERING)
         self.assertIs(chip(states.WORKING, open_ask=True), chips.QUESTION)
         for state, marks in ((states.NEW, the_list.NO_ITEM_MARKS), (states.WORKING, the_list.NO_ITEM_MARKS),
                              (states.SCHEDULED, the_list.NO_ITEM_MARKS),
@@ -10242,18 +10316,38 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             with self.subTest(answered_state=state):
                 self.assertIs(chip(state), chips.ANSWERED)
         self.assertIs(chip(states.CLOSED), chips.CLOSED)
-        self.assertIs(chip(states.CLOSED, unread_answer=True), chips.ANSWERED)
+        self.assertIs(chip(states.CLOSED, unread_answer=True), chips.CLOSED)
+
+    def test_an_open_ask_puts_a_question_item_that_awaits_a_reply_under_question(self) -> None:
+        root = self.root / 'reviews'
+        status = change_page.DeliveryStatus(root)
+        item = self.add('Check the layout', item_type=the_list.ItemType.QUESTION)
+        _ = list_page.submit(root, urlencode(self.fields(item, 'question', words='Does the layout fit?')), status)
+        _ = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.APPROVAL, target=OWNER.id,
+                             what='Use the layout.', why='The layout needs approval.', config=False,
+                             requester=MORTY.id, source='morty')
+        saved = the_list.load(MORTY.id, item.id)
+        self.assertTrue(the_list.has_open_question(saved))
+
+        markup = without_scripts(list_page.render(root, include_counts=False, status=status,
+                                                  query='show=question').decode())
+        self.assertRegex(markup, r'data-filter-value="question"[^>]*data-filter-count="1"')
+        self.assertRegex(markup, r'data-filter-value="answering"[^>]*data-filter-count="0"')
+        row = re.search(rf'<tbody data-list-item[^>]+data-number="{item.number}"[^>]*>', markup)
+        assert row is not None
+        self.assertNotIn(' hidden', row[0])
+        self.assertIn('data-reply-chip="question"', row[0])
+        self.assertEqual(list_page.action_state(MORTY.id, saved, status=status)['reply_chip'], 'question')
 
     def test_the_show_row_shows_question_chips_where_a_question_can_be(self) -> None:
         # nate, List 1037: with another Type, the Show row still shows a question chip that holds an item.
-        _ = self.add("Which check failed?", marks=frozenset({the_list.ItemMark.NEEDS_ME}), item_type=the_list.ItemType.QUESTION)
+        _ = self.studio_team_question()
         _ = self.add("Run the check")
         root = self.root / "reviews"
 
         def shown(query: str) -> dict[str, str]:
             page = without_scripts(self.render_card_fixture(root, include_counts=False, query=query).decode())
-            self.assertRegex(page, r'<span class="list-state [^"]+">Working</span>'
-                                   + r'<span class="list-state state-needs-me" data-item-mark>Needs me</span>')
+            self.assertIn('<span class="list-state state-needs-me">Question</span>', page)
             controls = page.split(' data-filter-row="show">', 1)[1].split('</div>', 1)[0]
             return {match[2]: match[3] for match in re.finditer(
                 r'<button type="button"( hidden)? id="filter-show-[^"]+" data-filter-value="([^"]+)"'
@@ -10265,10 +10359,22 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertEqual(shown("type=question"), {"all": "1", "question": "1", "answering": "0", "answered": "0",
                                                   "closed": "0", "parked": "0"})
 
+    def test_an_open_question_to_nate_has_one_pill_in_each_open_state_and_mark(self) -> None:
+        saved = self.studio_team_question()
+        members = staff.snapshot()
+        for state in STATE_CHIPS:
+            for mark in (the_list.NO_ITEM_MARKS, *(frozenset({mark}) for mark in the_list.ItemMark)):
+                with self.subTest(state=state, marks=mark):
+                    item = replace(saved, state=state, marks=mark)
+                    chip = list_page.item_reply_chip(item, members, parked=False, unread_answer=False, open_question=False)
+                    self.assertIs(chip, list_page.ListChip.QUESTION)
+                    self.assertEqual(list_page.item_state_badges(item, list_page.reply_pill(item, chip)),
+                                     '<span class="list-state state-needs-me">Question</span>')
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_type_question_shows_only_the_question_chips(self) -> None:
         # nate, List 1037: the Show row follows the Type choice, and the header counts a question as need you.
-        _ = self.add("Which check failed?", marks=frozenset({the_list.ItemMark.NEEDS_ME}), item_type=the_list.ItemType.QUESTION)
+        _ = self.studio_team_question()
         _ = self.add("Run the check")
         markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         probe = r"""<script>
@@ -10279,9 +10385,9 @@ const total=()=>document.querySelector('[data-list-count]').textContent;
 const all='all,new,working,needs-me,question,answered,blocked,paused,delivered,closed,parked';
 if(shown()!==all) failures.push('All types: '+shown());
 if(!total().endsWith(' · 1 need you')) failures.push('The total counts the question: '+total());
-const pill=document.querySelector('[data-list-item][data-number="1"] .list-row .list-state');
-if(pill.textContent!=='Working' || pill.nextElementSibling?.textContent!=='Needs me')
- failures.push('The question row shows the Working state and Needs me mark.');
+const pills=Array.from(document.querySelectorAll('[data-list-item][data-number="1"] .list-row .list-state'),
+ pill=>pill.textContent);
+if(pills.join()!=='Question') failures.push('The question row shows one Question pill.');
 document.querySelector('#filter-type-question').click();
 if(shown()!=='all,question,answering,answered,closed,parked') failures.push('Type Question: '+shown());
 document.querySelector('#filter-type-all').click();
@@ -10292,6 +10398,44 @@ result.textContent=JSON.stringify(failures);
 document.body.append(result);
 </script>"""
         self.browser_actions(markup, "", probe)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_question_pill_controls_the_open_item_counts_sort_and_search(self) -> None:
+        question = self.studio_team_question()
+        _ = the_list.update(MORTY.id, question.id, {"needs_me_sentence": "Name the layout."}, source="morty")
+        ordinary = self.add("Check the cable", marks=frozenset({the_list.ItemMark.NEEDS_ME}))
+        _ = the_list.update(MORTY.id, ordinary.id, {"needs_me_sentence": "Name the cable."}, source="morty")
+        _ = self.add("Compare the colors", the_list.ItemState.NEW)
+        root = self.root / "reviews"
+        for text, expected in (("question", question), ("needs me", ordinary)):
+            markup = self.render_card_fixture(root, include_counts=False, query=urlencode({"q": text})).decode()
+            self.assertEqual(re.findall(r'<tbody data-list-item[^>]*data-number="(\d+)"[^>]*?(?<! hidden)>', markup),
+                             [str(expected.number)])
+
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const show=name=>document.querySelector('#filter-show-'+name);
+ const visible=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>row.dataset.number).join();
+ check(show('question').dataset.filterCount==='1' && show('needs-me').dataset.filterCount==='1',
+  'Question and Needs me each count one item.');
+ show('question').click();await paint();
+ check(visible()==='1','Question shows only the open question.');
+ const question=await openRow(row(1));
+ check(!question.querySelector('[data-needs-me]'),'The question has no Needs me box.');
+ show('needs-me').click();await paint();
+ check(visible()==='2','Needs me shows only the marked work item.');
+ const task=await openRow(row(2));
+ check(task.querySelector('[data-needs-me]')?.textContent==='You: Name the cable.','The work item shows its sentence.');
+ show('all').click();await paint();
+ document.querySelector('[data-sort="5"]').click();
+ check(visible()==='3,1,2','State sort uses New, Question and Working.');
+ const search=document.querySelector('#list-search');
+ for(const [text,number] of [['question','1'],['needs me','2']]){
+  search.value=text;search.dispatchEvent(new Event('input'));
+  await until(()=>visible()===number);
+ }
+""")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_list_chip_question_state_matrix(self) -> None:
@@ -10750,6 +10894,45 @@ document.body.append(result);
  restore?.finish();await flush();
  check(!animation() && !row.hidden,'the row stays after the animation');
 """, add_item=False)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_pending_park_and_remove_leave_question_with_undo_off(self) -> None:
+        item = self.add("Merge the unit", number=1)
+        _ = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OWNER.id, what="Merge to main.",
+                             why="The merge needs nate's go.", config=False, requester=MORTY.id, source="morty")
+        steps = r"""
+ const [action,filter,label]=PREVIEW;
+ const count=name=>document.querySelector('#filter-show-'+name).dataset.filterCount;
+ const stateIs=text=>row.querySelector('.list-state').textContent===text &&
+  JSON.parse(row.dataset.sortValues)[5]===text.toLowerCase();
+ const search=async text=>{
+  const input=document.querySelector('#list-search');
+  const changed=new Promise(resolve=>input.addEventListener('filterchange',resolve,{once:true}));
+  input.value=text;input.dispatchEvent(new Event('input'));
+  await changed;
+ };
+ show('question');
+ check(!row.hidden && count('question')==='1','Question shows the open Go ask.');
+ form.elements.until.value='2026-12-03';
+ submit(action);
+ check(row.hidden && count('question')==='0' && count(filter)==='1','The counts update before the reply.');
+ check(stateIs(label),'The pill and State sort update before the reply.');
+ show('all');
+ await search('question');
+ check(row.hidden,'Search for Question excludes the '+label+' row.');
+ await search(label);
+ check(!row.hidden,'Search finds the '+label+' row before the reply.');
+ await search('');
+ finishPost({reason:'Fixture refuses the action'});await flush();
+ check(!row.hidden && count('question')==='1' && count(filter)==='0','A refusal restores the Question count.');
+ check(stateIs('Question'),'A refusal restores the pill and State sort.');
+ await search('question');
+ check(!row.hidden,'Search finds the restored Question row.');
+"""
+        for preview in (("park", "parked", "Parked"), ("remove", "closed", "Closed")):
+            with self.subTest(action=preview[0]):
+                self.browser_action_sequence(steps.replace("PREVIEW", json.dumps(preview)),
+                                             add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_closed_response_clears_unread_when_the_server_reports_read(self) -> None:

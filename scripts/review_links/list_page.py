@@ -133,29 +133,7 @@ def item_text_html(text: str, *, paragraphs: bool = False, link_urls: bool = Tru
     return re.sub(f"{marker}url[0-9]+{marker}", lambda match: links[match[0]], markup) if links else markup
 
 
-class ListChip(StrEnum):
-    """Item 941: one Show chip for each state, and Parked for the hidden items."""
-
-    ALL = "all"
-    NEW = "new"
-    WORKING = "working"
-    NEEDS_ME = "needs-me"
-    # Item 1037: a question item is in one of three chips until it closes.
-    # Question: the question waits for nate's answer.
-    QUESTION = "question"
-    # Answering: nate asked, and the producer has not answered.
-    ANSWERING = "answering"
-    # Answered: the answer is back for nate to read.
-    ANSWERED = "answered"
-    BLOCKED = "blocked"
-    PAUSED = "paused"
-    DELIVERED = "delivered"
-    CLOSED = "closed"
-    PARKED = "parked"
-
-    @property
-    def label(self) -> str:
-        return self.value.replace("-", " ").capitalize()
+ListChip = the_list.ListChip
 
 
 # A Scheduled task waits for its start.
@@ -184,7 +162,7 @@ QUESTION_TYPE_CHIPS = (ListChip.ALL, ListChip.QUESTION, ListChip.ANSWERING, List
                        ListChip.PARKED)
 # The row pill of an open question item names its chip.
 QUESTION_PILLS = {ListChip.QUESTION: "state-needs-me", ListChip.ANSWERING: "state-working",
-                  ListChip.ANSWERED: "state-answered"}
+                  ListChip.ANSWERED: "state-answered", ListChip.PARKED: "state-closed", ListChip.CLOSED: "state-closed"}
 # Old links can name a Show chip that the model removed.
 RETIRED_SHOWS = {"questions": ListChip.NEEDS_ME, "answers": ListChip.ANSWERED,
                  "producer-answering": ListChip.WORKING, "waiting-answer": ListChip.WORKING,
@@ -199,8 +177,9 @@ LIST_QUERY_FIELDS = (*record_table.LIST_QUERY_FIELDS, "type")
 SEARCH_FIELDS = {"number": r"^#?l?(?=[0-9])", "ownerName": "", "title": "", "state": "",
                  "marks": "", "parkingLabel": "", "requestWords": ""}
 PARKED_SEARCH_LABEL = search_fold.fold("Parked")
-STATE_SEARCH_TEXT = {state: search_fold.fold(state.value)
-                     for state in (*the_list.ItemState, *PRIMARY_MARK_BY_STATE.values())}
+STATE_SEARCH_TEXT: dict[str, str] = {state: search_fold.fold(state.value)
+                                     for state in (*the_list.ItemState, *PRIMARY_MARK_BY_STATE.values())}
+STATE_SEARCH_TEXT.update({chip.label: search_fold.fold(chip.label) for chip in QUESTION_PILLS})
 MARK_SEARCH_TEXT = {mark: search_fold.fold(mark.value) for mark in the_list.ItemMark}
 # An old link can still name the retired Unread only filter as its Show value.
 RETIRED_UNREAD_SHOW = "unread"
@@ -242,13 +221,6 @@ def show_aliases() -> dict[str, dict[str, ListChip]]:
 SHOW_ALIASES = show_aliases()
 
 
-def reply_chip(*, open_question: bool, open_followup: bool, unread_answer: bool, parked: bool) -> ListChip | None:
-    """Find the Show chip for a question from nate or its unread reply."""
-    if unread_answer and (parked or not open_followup):
-        return ListChip.ANSWERED
-    return ListChip.ANSWERING if open_question and not parked else None
-
-
 def primary_mark(state: the_list.ItemState, marks: frozenset[the_list.ItemMark]) -> the_list.ItemMark | None:
     """Find the mark that replaces the saved state in the view."""
     mark = PRIMARY_MARK_BY_STATE.get(state)
@@ -259,39 +231,56 @@ def list_chip(state: the_list.ItemState, *, parked: bool, unread_answer: bool = 
               question: bool = False,
               marks: frozenset[the_list.ItemMark] = the_list.NO_ITEM_MARKS) -> ListChip:
     """Find the one Show chip. Needs me, Question and Answered hold what waits for nate, Parked the hidden items."""
-    if question:
-        return question_chip(state, parked=parked, unread_answer=unread_answer, open_ask=open_ask, marks=marks)
     if state is the_list.ItemState.CLOSED:
         return ListChip.CLOSED
+    reply = the_list.reply_chip(
+        parked=parked, question_state=state if question else the_list.NoQuestionItem.ORDINARY,
+        open_ask=open_ask,
+        unread_answer=question and (unread_answer or the_list.ItemMark.NEW_ANSWER in marks),
+    )
+    if isinstance(reply, ListChip):
+        return reply
     if the_list.ItemMark.NEW_ANSWER in marks and (unread_answer or not parked):
         return ListChip.ANSWERED
-    if unread_answer or open_ask:
+    if unread_answer:
         return ListChip.NEEDS_ME
     if parked:
         return ListChip.PARKED
     return next((CHIP_BY_MARK[mark] for mark in the_list.ordered_marks(marks)), CHIP_BY_STATE[state])
 
 
-def question_chip(state: the_list.ItemState, *, parked: bool, unread_answer: bool, open_ask: bool,
-                  marks: frozenset[the_list.ItemMark]) -> ListChip:
-    """Put a question item in Question, Answering or Answered until it closes (item 1037)."""
-    if state is the_list.ItemState.CLOSED:
-        # A closed question stays in view until nate reads its answer.
-        return ListChip.ANSWERED if unread_answer else ListChip.CLOSED
-    if (unread_answer or the_list.ItemMark.NEW_ANSWER in marks
-            or state in (the_list.ItemState.ANSWERED, the_list.ItemState.DELIVERED)):
-        return ListChip.ANSWERED
-    if parked:
-        return ListChip.PARKED
-    if open_ask or the_list.ItemMark.NEEDS_ME in marks:
-        return ListChip.QUESTION
-    return ListChip.ANSWERING
-
-
 def is_question(item: the_list.ListItem) -> bool:
     """Read a question item: its type is Question, or it is a native question."""
     return (the_list.item_type(item) is the_list.ItemType.QUESTION
             or the_list.question_item(item) is not the_list.NoQuestionItem.ORDINARY)
+
+
+def item_reply_chip(item: the_list.ListItem, members: staff.StaffSnapshot, *, parked: bool,
+                    unread_answer: bool, open_question: bool, unread_change: bool = False) -> the_list.ReplyChip:
+    """Use the saved questions and asks for the row and its detail."""
+    if item.state is the_list.ItemState.CLOSED:
+        return ListChip.CLOSED
+    question = is_question(item)
+    return the_list.reply_chip(
+        open_question=open_question, open_followup=the_list.has_open_followup(item), parked=parked,
+        unread_answer=unread_answer or question and (
+            unread_change or the_list.ItemMark.NEW_ANSWER in item.marks),
+        open_ask=bool(the_list.answerable_asks(item, members)),
+        question_to_nate=the_list.has_open_question_to_nate(item),
+        question_state=item.state if question else the_list.NoQuestionItem.ORDINARY,
+    )
+
+
+def reply_pill(item: the_list.ListItem, chip: the_list.ReplyChip) -> ListChip | None:
+    """Use one pill for a question item or an open ask."""
+    if isinstance(chip, ListChip) and chip in QUESTION_PILLS and (chip is ListChip.QUESTION or is_question(item)
+            or not item.marks and chip in (ListChip.ANSWERED, ListChip.ANSWERING)):
+        return chip
+    return None
+
+
+def shown_state(item: the_list.ListItem, pill: ListChip | None) -> str:
+    return pill.label if pill is not None else (primary_mark(item.state, item.marks) or item.state).value
 
 
 def show_chips(counts: Counter[str], *, item_type: str, show: str, show_closed: bool) -> list[record_table.Chip]:
@@ -797,13 +786,13 @@ def state_badge(state: the_list.ItemState) -> str:
     return f'<span class="list-state {STATE_TONES.get(state, "muted")}">{html.escape(state.value)}</span>'
 
 
-def item_state_badges(item: the_list.ListItem, chip: ListChip | None = None) -> str:
+def item_state_badges(item: the_list.ListItem, pill: ListChip | None = None) -> str:
     """Show the primary state and the other marks of the item."""
+    if pill is not None:
+        return f'<span class="list-state {QUESTION_PILLS[pill]}">{html.escape(pill.label)}</span>'
     primary = primary_mark(item.state, item.marks)
     if primary is not None:
         badge = f'<span class="list-state {MARK_TONES[primary]}">{primary.value}</span>'
-    elif not item.marks and chip is not None and chip in QUESTION_PILLS:
-        badge = f'<span class="list-state {QUESTION_PILLS[chip]}">{html.escape(chip.label)}</span>'
     else:
         badge = state_badge(item.state)
     pills = [badge]
@@ -2277,7 +2266,11 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                       for label, _, text in (line.partition(": ") for line in delivered))
             + '</section>') if delivered else ''
     count = log.markup.count(' data-log-index="')
-    return ('<div class="list-panel list-panel-column"><div>' + needs_me_html(item) + done + report + asks
+    parked = the_list.parking_active(item.parked_until, today) and not the_list.asked_after_park(item)
+    reply = item_reply_chip(item, names.members, parked=parked, unread_answer=bool(unread_answers),
+                            open_question=item.state is not the_list.ItemState.CLOSED and the_list.has_open_question(item))
+    needs_me = "" if reply_pill(item, reply) is not None else needs_me_html(item)
+    return ('<div class="list-panel list-panel-column"><div>' + needs_me + done + report + asks
             + '<div class="list-lead-cards">' + lead + '</div>'
             + '<div class="list-item-fields">' + description + from_question_html(entry, links, today, names) + fields
             + '</div>' + changes_html + linked_items + item_links
@@ -2556,8 +2549,9 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
     item = entry.item
     links = ListLinks.loaded(entry.keeper) if links is None else links
     if item.state is the_list.ItemState.CLOSED:
-        return closed_detail(entry, today, secret, names, unread_answers, progress, linked_items=linked_items,
-                             reviews={} if reviews is LinkedReviewRead.AFTER_RENDER else reviews, links=links)
+        return closed_detail(entry, today, secret, names, progress, linked_items=linked_items,
+                             reviews={} if reviews is LinkedReviewRead.AFTER_RENDER else reviews, links=links,
+                             change_read=change_read)
     waiting = isinstance(visibility, the_list.WaitingForAnswer) and not awaits_check(item)
     sections = review_links(item, reviews, today, change_keys=change_keys) + waiting_note(entry, names, hidden=not waiting)
     failed = visibility.failed if isinstance(visibility, the_list.QuestionAttention) else NO_FAILED_QUESTIONS
@@ -2581,15 +2575,16 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
 
 
 def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_names.StaffNames,
-                  unread_answers: frozenset[the_list.UnreadAnswerId], progress: ListProgress,
-                  *, reviews: ReviewRecords, linked_items: str = "", links: ListLinks | None = None) -> str:
+                  progress: ListProgress, *, reviews: ReviewRecords, linked_items: str = "",
+                  links: ListLinks | None = None, change_read: str = '') -> str:
     item = entry.item
     links = ListLinks.loaded(entry.keeper) if links is None else links
-    can_read = the_list.question_can_mark_read(item, unread_answers)
+    unread_answers = the_list.unread_answer_ids(item)
+    can_read = the_list.question_can_mark_read(item, unread_answers, shown_linked_answer=bool(change_read))
     sections = _report_review_details(item, reviews) + closed_note(item, names, today.tzinfo)
     if can_read:
         sections += panel_questions(item, today, unread_answers, answer_links=AnswerLinks(entry.keeper, links)) + waiting_feedback_form(
-            entry, secret, "", names.members, unread=True, mark=TopPriorityMark.HIDDEN)
+            entry, secret, "", names.members, unread=True, mark=TopPriorityMark.HIDDEN, change_read=change_read)
     return detail_panel(entry, sections, today, names, unread_answers if can_read else frozenset(), progress,
                         linked_items=linked_items, description=description_section(entry, secret), links=links)
 
@@ -2688,7 +2683,7 @@ OPEN_TAG_EDITOR_TEMPLATE = '<template id="list-open-tag-editor"><div data-open-t
 
 def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime, index: int, secret: str,
               reviews: ReviewDisplay, *, owner_cell: str, owner_sort: str, search_text: SearchText, parked: bool,
-              open_question: bool, open_followup: bool, asked_after_park: bool = False, open_ask: bool,
+              open_question: bool, open_followup: bool, open_ask: bool, asked_after_park: bool = False,
               visibility: the_list.WaitingForAnswer | the_list.QuestionAttention,
               unread_answers: frozenset[the_list.UnreadAnswerId],
               schedule: DisplayedSchedule, mark: TopPriorityMark,
@@ -2696,7 +2691,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
               change_keys: frozenset[str] = NO_CHANGE_KEYS, change_unread: datetime | None = None,
               change_read: str = '',
               change_versions: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = (),
-              chip: ListChip) -> str:
+              reply: the_list.ReplyChip, pill: ListChip | None) -> str:
     item = entry.item
     producer = owner_name(names.members, item.producer)
     unread_at = item.unread_at
@@ -2708,21 +2703,18 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     due = the_list.eta_due(eta)
     timed = shows_eta(item, eta, scheduled=scheduled)
     eta_sort = eta_sort_value(eta, today, timed=timed)
-    shown_state = primary_mark(item.state, item.marks) or item.state
     values = (item.number, owner_sort, producer.casefold(), eta_sort, item.title.casefold(),
-              shown_state.value.casefold(), progress.next_step.casefold(),
+              shown_state(item, pill).casefold(), progress.next_step.casefold(),
               max(unread_at.timestamp() if unread else 0, change_unread.timestamp() if change_unread else 0))
     parking = (the_list.ParkUntilDelivered.DELIVERED.value
                if item.parked_until is the_list.ParkUntilDelivered.DELIVERED else str(parked).lower())
     key = entry.key
-    reply = reply_chip(open_question=open_question, open_followup=open_followup,
-                       unread_answer=bool(unread_answers), parked=parked and not asked_after_park)
     attributes = {
         "key": key, "number": str(item.number), "owner": str(item.owner), "producer": item.producer,
         "item-type": type_value(the_list.item_type(item)),
         "state": item.state.value, "marks": json.dumps(the_list.ordered_marks(item.marks)),
         "unread": str(unread).lower(), "parked": parking, "waiting-for-answer": str(waiting).lower(),
-        "open-question": str(open_question).lower(), "reply-chip": reply or "",
+        "open-question": str(open_question).lower(), "reply-chip": reply.value, "reply-pill": pill or "",
         "unread-delivery": str(the_list.unread_delivery(item)).lower(),
         "unread-answer": str(bool(unread_answers)).lower(),
         "title": search_text.title, "owner-name": search_text.owner,
@@ -2767,10 +2759,11 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     if item.tags:
         tags = html.escape(json.dumps([tag.text for tag in item.tags], ensure_ascii=False), quote=True)
         attrs += f' data-tags="{tags}"'
-    state = item_state_badges(item, chip) + waits_html(item, links)
-    if (unread_answers or change_unread is not None) and the_list.ItemMark.NEW_ANSWER not in item.marks:
-        state += question_path.NEW_ANSWER_HTML
-    state += state_note_html(item)
+    state = item_state_badges(item, pill) + waits_html(item, links)
+    if pill is None:
+        if (unread_answers or change_unread is not None) and the_list.ItemMark.NEW_ANSWER not in item.marks:
+            state += question_path.NEW_ANSWER_HTML
+        state += state_note_html(item)
     if stamp := report_state_time(item, today):
         state += '<small data-list-state-time>' + stamp + '</small>'
     if open_question:
@@ -2935,6 +2928,7 @@ class SavedActionState(TypedDict):
     waiting_for_answer: str
     open_question: str
     reply_chip: NotRequired[str]
+    reply_pill: NotRequired[str]
     open_followup: NotRequired[str]
     asked_after_park: NotRequired[str]
     open_ask: str
@@ -3002,16 +2996,20 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     schedule = schedule_display(item)
     scheduled = not isinstance(schedule, the_list.NoSchedule)
     unread = item.unread_at
-    unread_answers = the_list.unread_answer_ids(item)
     reading = status if status is not None else change_page.DeliveryStatus(review_link.review_root())
     open_question = item.state != the_list.ItemState.CLOSED and the_list.has_open_question(item)
     visibility = (the_list.question_visibility(owner, item, reading) if open_question
                   else the_list.QuestionAttention())
     waiting = isinstance(visibility, the_list.WaitingForAnswer)
     members = staff.snapshot()
-    open_ask = bool(the_list.answerable_asks(item, members))
+    entry = ListRecord(owner, item)
+    changes = item_changes(entry, review_page.read_linked_changes(reading.root, set(item.reviews), members, zone=zone))
+    change_answers = changes.unread_answers()
+    unread_answers = list_answer_ids(item, changes.keys)
     asked_after_park = parked and the_list.asked_after_park(item)
-    open_followup = the_list.has_open_followup(item)
+    reply = item_reply_chip(item, members, parked=parked and not asked_after_park,
+                            unread_answer=bool(unread_answers), open_question=open_question,
+                            unread_change=bool(change_answers))
     saved: SavedActionState = {"unread": str(isinstance(unread, datetime)).lower(),
                                "unread_sort": unread.timestamp() if isinstance(unread, datetime) else 0,
                                "item_state": item.state.value,
@@ -3020,14 +3018,14 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
                                "check_html": check_row_html(item, local_today, parked=parked or scheduled),
                                "waiting_for_answer": str(waiting).lower(),
                                "open_question": str(open_question).lower(),
-                               "reply_chip": reply_chip(open_question=open_question, open_followup=open_followup,
-                                                        unread_answer=bool(unread_answers),
-                                                        parked=parked and not asked_after_park) or "",
-                               "open_followup": str(open_followup).lower(),
+                               "reply_chip": reply.value, "reply_pill": reply_pill(item, reply) or "",
+                               "open_followup": str(the_list.has_open_followup(item)).lower(),
                                "asked_after_park": str(asked_after_park).lower(),
-                               "open_ask": str(open_ask).lower(),
+                               "open_ask": str(bool(the_list.answerable_asks(item, members))).lower(),
                                "unread_delivery": str(the_list.unread_delivery(item)).lower(),
-                               "unread_answer": str(bool(unread_answers)).lower()}
+                               "unread_answer": str(bool(unread_answers)).lower(),
+                               "change_answer_time": max((answer.time.timestamp() for answer in change_answers.values()),
+                                                         default=0)}
     if include_top_band:
         saved["top_band_html"] = (
             top_item_band(ListRecord(owner, item), local_today, staff_names.StaffNames(members))
@@ -3082,20 +3080,16 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
             if review_records is not LinkedReviewRead.FROM_DISK:
                 reviews = review_records
     if read_closed:
-        saved["detail_html"] = closed_detail(ListRecord(owner, item), local_today, form_secret(reading.root),
-                                             names, unread_answers, progress, reviews=reviews)
+        saved["detail_html"] = closed_detail(entry, local_today, form_secret(reading.root),
+                                             names, progress, reviews=reviews, change_read=change_read_data(change_answers))
     if has_detail:
         secret = form_secret(reading.root)
-        entry = ListRecord(owner, item)
-        changes = item_changes(entry, review_page.read_linked_changes(reading.root, set(item.reviews), members, zone=zone))
         if linked_review_keys(item):
             saved['review_summary_html'] = review_summary(item, reviews, today, change_keys=changes.keys)
-        change_answers = changes.unread_answers()
-        saved['change_answer_time'] = max((answer.time.timestamp() for answer in change_answers.values()), default=0)
         changes_html = render_item_changes(item, changes, change_card_browser(reading.root) if changes.items else None,
                                            change_answers, members)
         body = details(entry, local_today, secret, reviews, names,
-                       visibility, list_answer_ids(item, changes.keys), parking_label=parked_until,
+                       visibility, unread_answers, parking_label=parked_until,
                        schedule=schedule, mark=top_priority_mark(top_priority, members, item), progress=progress,
                        routing=the_list.ListQuestionRouting(members), changes_html=changes_html, change_keys=changes.keys,
                        change_read=change_read_data(change_answers))
@@ -4073,15 +4067,16 @@ class ListQuery:
         }, read_tag_query(first("tag")), first("q"), keys,
                    item, first("reveal") == "1")
 
-    def eligible(self, entry: ListRecord, text: SearchText, search: str, *, parked: bool) -> bool:
+    def eligible(self, entry: ListRecord, text: SearchText, search: str, *, parked: bool,
+                 pill: ListChip | None = None) -> bool:
         item = entry.item
         if self.keys and entry.key not in self.keys:
             return False
         if search:
-            shown_state = primary_mark(item.state, item.marks) or item.state
+            marks = the_list.ordered_marks(item.marks) if pill is None else ()
             search_values = {"number": str(item.number), "ownerName": text.owner, "title": text.title,
-                             "state": STATE_SEARCH_TEXT[shown_state],
-                             "marks": " ".join(MARK_SEARCH_TEXT[mark] for mark in the_list.ordered_marks(item.marks)),
+                             "state": STATE_SEARCH_TEXT[shown_state(item, pill)],
+                             "marks": " ".join(MARK_SEARCH_TEXT[mark] for mark in marks),
                              "parkingLabel": PARKED_SEARCH_LABEL if parked else "", "requestWords": text.request}
             if not (any(re.sub(pattern, "", search) in search_values[field]
                         for field, pattern in SEARCH_FIELDS.items() if pattern)
@@ -4156,7 +4151,7 @@ def owner_displays(names: staff_names.StaffNames) -> Callable[[the_list.ItemOwne
 
 
 def closed_entries(snapshot: list[ListRecord]) -> list[ListRecord]:
-    """Find the Closed items. A closed question stays open until nate reads its answer."""
+    """Find the Closed items for deferred loading. Load unread question replies at once."""
     return [entry for entry in snapshot if entry.item.state is the_list.ItemState.CLOSED
             and not (isinstance(entry.item.native_question, the_list.NativeQuestionItem)
                      and the_list.unread_answer_ids(entry.item))]
@@ -4199,7 +4194,7 @@ def closed_row(entry: ListRecord, index: int, *, names: staff_names.StaffNames, 
         open_question=False, open_followup=False, open_ask=False,
         visibility=the_list.QuestionAttention(), unread_answers=frozenset(), schedule=the_list.NoSchedule.UNSET,
         mark=TopPriorityMark.HIDDEN, hidden=True,
-        linked_records=linked_records, links=links, chip=ListChip.CLOSED)
+        linked_records=linked_records, links=links, reply=ListChip.CLOSED, pill=reply_pill(entry.item, ListChip.CLOSED))
 
 
 def list_routing(members: staff.StaffSnapshot, settings: conf.ConfigRead) -> the_list.ListQuestionRouting:
@@ -4306,6 +4301,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     seconds = settings.number("page_refresh_seconds")
 
     owner_display = owner_displays(names)
+    show_closed = inline_item is not None or settings_page.studio_shows_closed(root)
 
     for index, (entry, parked, schedule) in enumerate(ordered_items):
         owners.add(entry.item.owner)
@@ -4320,26 +4316,28 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         change_unread = max((answer.time for answer in change_answers.values()), default=None)
         change_keys = linked_changes.keys
         unread_answers = list_answer_ids(entry.item, change_keys)
-        open_ask = bool(the_list.answerable_asks(entry.item, members))
         asked_after_park = parked and the_list.asked_after_park(entry.item)
-        open_followup = the_list.has_open_followup(entry.item)
-        chip = reply_chip(
-            open_question=open_question, open_followup=open_followup, unread_answer=bool(unread_answers),
-            parked=parked and not asked_after_park,
-        ) or list_chip(
-            entry.item.state, parked=parked and not asked_after_park,
-            unread_answer=bool(unread_answers) or change_unread is not None, open_ask=open_ask,
-            question=is_question(entry.item), marks=entry.item.marks,
+        reply = item_reply_chip(
+            entry.item, members, open_question=open_question, unread_answer=bool(unread_answers),
+            unread_change=change_unread is not None, parked=parked and not asked_after_park,
         )
+        chip = reply if isinstance(reply, ListChip) else list_chip(
+            entry.item.state, parked=parked and not asked_after_park,
+            unread_answer=change_unread is not None, marks=entry.item.marks,
+        )
+        pill = reply_pill(entry.item, chip)
         owner_cell, owner_sort, owner_search = owner_display(entry.item.owner)
         search_text = SearchText(owner_search, normalize_search_text(entry.item.title),
                                  normalize_search_text(request_search_words(entry.item)))
         tags = {tag.text for tag in entry.item.tags}
         matches_tags = selected_tags <= tags
-        matches_other_filters = selection.eligible(entry, search_text, search, parked=parked) and record_table.count_filter_row(
-            FILTER_FACETS, {"itemType": type_value(the_list.item_type(entry.item)), "chip": chip,
-                            "owner": entry.item.owner, "producer": entry.item.producer},
-            selection.selected, chip_totals, staff_filters=STAFF_FILTERS, count_eligible=matches_tags)
+        matches_other_filters = (
+            (show_closed or chip is not ListChip.CLOSED)
+            and selection.eligible(entry, search_text, search, parked=parked, pill=pill)
+            and record_table.count_filter_row(
+                FILTER_FACETS, {"itemType": type_value(the_list.item_type(entry.item)), "chip": chip,
+                                "owner": entry.item.owner, "producer": entry.item.producer},
+                selection.selected, chip_totals, staff_filters=STAFF_FILTERS, count_eligible=matches_tags))
         visible = matches_other_filters and matches_tags
         linked = not visible and selection.reveals(entry, open_question)
         shown += visible
@@ -4354,19 +4352,19 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             deferred_links = True
         row = item_rows(entry, names, today, index, secret, row_reviews, owner_cell=owner_cell, owner_sort=owner_sort,
                         search_text=search_text, parked=parked, asked_after_park=asked_after_park,
-                        open_question=open_question, open_followup=open_followup, open_ask=open_ask, visibility=visibility,
+                        open_question=open_question, open_followup=the_list.has_open_followup(entry.item),
+                        open_ask=bool(the_list.answerable_asks(entry.item, members)), visibility=visibility,
                         unread_answers=unread_answers, schedule=schedule, mark=mark,
                         hidden=not (visible or linked), linked_records=linked_records,
                         links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS),
                         change_keys=change_keys, change_unread=change_unread,
-                        change_read=change_read_data(change_answers), change_versions=linked_changes.items, chip=chip)
+                        change_read=change_read_data(change_answers), change_versions=linked_changes.items,
+                        reply=reply, pill=pill)
         if linked:
             linked_row = row
         else:
             rows.append(row)
     # The Closed rows load after the first paint, but All, Closed and the other filters count them now.
-    # Item 1009: with the Settings switch off, the Studio hides closed items and counts none.
-    show_closed = inline_item is not None or settings_page.studio_shows_closed(root)
     for index, entry in enumerate(closed):
         owners.add(entry.item.owner)
         tags = {tag.text for tag in entry.item.tags}
@@ -5667,39 +5665,22 @@ const questionNeedsRead=data=>data.questionItem!==undefined &&
  (data.state==='Answered' || data.unreadAnswer==='true');
 const chipFor=data=>{
  if(data.undoPending==='true' || data.sendHeld!==undefined) return;
- if(data.replyChip) return data.replyChip;
+ if(data.state==='Closed') return 'closed';
  const parked=isParked(data) && data.askedAfterPark!=='true';
  const unreadAnswer=((data.questionItem!==undefined || data.unread==='true') && data.unreadAnswer==='true') ||
   data.unreadChange==='true';
  const marks=itemMarks(data);
- if(isQuestion(data)) return questionChipFor(data,parked,unreadAnswer);
- if(data.state==='Closed') return 'closed';
- if(marks.includes('New answer') && (unreadAnswer || !parked)) return 'answered';
- if(unreadAnswer || data.openAsk==='true') return 'needs-me';
- return parked ? 'parked' : (chipByMark[marks[0]] ?? chipByState[data.state]);
+ if(parked) return data.replyChip || (unreadAnswer
+  ? (marks.includes('New answer') ? 'answered' : 'needs-me') : 'parked');
+ if(data.replyChip) return data.replyChip;
+ if(marks.includes('New answer')) return 'answered';
+ if(unreadAnswer) return 'needs-me';
+ return chipByMark[marks[0]] ?? chipByState[data.state];
 };
-// Item 1037: the same rule as question_chip on the server.
 const questionType=''' + json.dumps(type_value(the_list.ItemType.QUESTION)) + r''';
-const isQuestion=data=>data.itemType===questionType || data.questionItem!==undefined;
-function questionChipFor(data,parked,unreadAnswer){
- if(data.state==='Closed') return unreadAnswer ? 'answered' : 'closed';
- if(unreadAnswer || itemMarks(data).includes('New answer') ||
-    data.state==='Answered' || data.state==='Delivered') return 'answered';
- if(parked) return 'parked';
- return data.openAsk==='true' || itemMarks(data).includes('Needs me') ? 'question' : 'answering';
-}
-const questionPills=''' + json.dumps({chip.value: [chip.label, tone] for chip, tone in QUESTION_PILLS.items()}) + r''';
+const replyPills=''' + json.dumps({chip.value: [chip.label, tone] for chip, tone in QUESTION_PILLS.items()}) + r''';
 const questionChips=new Set(''' + json.dumps([chip.value for chip in QUESTION_CHIPS]) + r''');
 const questionTypeChips=new Set(''' + json.dumps([chip.value for chip in QUESTION_TYPE_CHIPS]) + r''');
-/** Show the chip in the state pill of an open question item. */
-function showQuestionPill(item){
- if(itemMarks(item.dataset).length) return;
- const pill=questionPills[chipFor(item.dataset)];
- if(!pill) return;
- const badge=item.querySelector('.list-row .list-state');
- badge.textContent=pill[0];
- badge.className='list-state '+pill[1];
-}
 /** Show the question chips only where a question item can be, as show_chips does. The selected chip always shows. */
 function showQuestionChips(type){
  const row=filterControl.row(content,'show');
@@ -6241,8 +6222,9 @@ function restoreEvidenceDetails(fresh){
  }
 }
 function matchesWords(data,search){
- const marks=itemMarks(data);
- const state=primaryMark(data.state,marks) ?? data.state;
+ const pill=replyPills[data.replyPill];
+ const marks=pill ? [] : itemMarks(data);
+ const state=pill?.[0] ?? primaryMark(data.state,marks) ?? data.state;
  const text=field=>field==='parkingLabel' ? (isParked(data) ? parkedSearchLabel : '') :
   field==='state' ? stateSearchText[state] :
   field==='marks' ? marks.map(mark=>markSearchText[mark]).join(' ') : data[field] || '';
@@ -6270,7 +6252,7 @@ function syncUnread(item,form,unread,unreadSort){
  const read=form?.querySelector('[value="read"]');
  const answerMark=state.querySelector('[data-new-answer]:not([data-item-mark])');
  // List 1088: New answer sits under the state; the row has no unread dot.
- if(!itemMarks(item.dataset).includes('New answer') &&
+ if(!item.dataset.replyPill && !itemMarks(item.dataset).includes('New answer') &&
     (item.dataset.unreadChange==='true' ||
      (unread || item.dataset.questionItem!==undefined) && item.dataset.unreadAnswer==='true')){
   if(!answerMark) (state.querySelector('[data-list-waits]') ?? state.querySelector('.list-state'))
@@ -6453,7 +6435,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
     row.dataset.detailRevision=revision;
     row.dataset.listCardVersion=snapshot.dataset.listCardVersion;
     for(const name of ['unreadChange','changeAnswerTime','unreadAnswer','unreadDelivery','openQuestion',
-        'waitingForAnswer','openAsk','openFollowup','replyChip','questionUpdate']){
+        'waitingForAnswer','openAsk','openFollowup','replyChip','replyPill','questionUpdate']){
      if(name in snapshot.dataset) row.dataset[name]=snapshot.dataset[name];
      else delete row.dataset[name];
     }
@@ -6490,7 +6472,10 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
   showListTitle(item.dataset.key,result.title,result.title_sort);
  if(result.detail_closed) closedKeys.add(item.dataset.key);
  if(!result.detail_closed && form?.applySavedState) form.applySavedState(result,{hasDetail:true});
- else if(typeof result.item_state==='string') showListState(item,result.item_state,result.item_marks);
+ else if(typeof result.item_state==='string'){
+  applyListReply(item,result);
+  showListState(item,result.item_state,result.item_marks);
+ }
  installSavedListDetail(request,revision,text,{retainLinks:true},view);
  const control=focusID ? document.getElementById(focusID) :
   restoreButton && !changeKey ? detail.querySelector('button[name="action"][value="'+CSS.escape(focusButton.value)+'"]') : null;
@@ -6515,15 +6500,21 @@ async function refreshRefusedListOverlay(item,view,{changeKey,reason,focus}={}){
  }
 }
 
+function applyListReply(item,result){
+ if(typeof result.reply_chip==='string') item.dataset.replyChip=result.reply_chip;
+ if(typeof result.reply_pill==='string') item.dataset.replyPill=result.reply_pill;
+}
+
 function showListState(item,value,marks=item.dataset.marks){
  item.dataset.state=value;
  if(marks!==undefined) item.dataset.marks=marks;
  if(value==='Closed' || value==='Delivered') item.dataset.marks='[]';
  const badge=item.querySelector('.list-row .list-state');
- const savedMarks=itemMarks(item.dataset);
+ const pill=replyPills[item.dataset.replyPill];
+ const savedMarks=pill ? [] : itemMarks(item.dataset);
  const primary=primaryMark(value,savedMarks);
- badge.textContent=primary ?? value;
- badge.className='list-state '+(markTones[primary] ?? (''' + json.dumps(STATE_TONES) + r'''[value] || 'muted'));
+ badge.textContent=pill?.[0] ?? primary ?? value;
+ badge.className='list-state '+(pill?.[1] ?? markTones[primary] ?? (''' + json.dumps(STATE_TONES) + r'''[value] || 'muted'));
  const cell=badge.closest('[data-label="State"]');
  cell?.querySelectorAll('[data-item-mark]').forEach(pill=>pill.remove());
  let previous=badge;
@@ -6537,13 +6528,12 @@ function showListState(item,value,marks=item.dataset.marks){
   previous.after(pill);
   previous=pill;
  }
- showQuestionPill(item);
  const note=item.querySelector('.list-row [data-state-note]');
  if(note) note.hidden=!savedMarks.includes(note.dataset.stateNote);
  const waits=cell?.querySelector('[data-list-waits]');
  if(waits) waits.hidden=!savedMarks.includes('Blocked');
  const sortValues=JSON.parse(item.dataset.sortValues);
- sortValues[5]=(primary ?? value).toLowerCase();
+ sortValues[5]=badge.textContent.toLowerCase();
  item.dataset.sortValues=JSON.stringify(sortValues);
  return badge;
 }
@@ -6884,7 +6874,6 @@ const tableView=createRecordTable({content:()=>content,
  },
  applied:(_items,active,{rows,matches,count})=>{
   closedRowsSelection={active,matches,count};
-  for(const row of rows) if(isQuestion(row.dataset)) showQuestionPill(row);
   showQuestionChips(active.type);
   queueMicrotask(loadClosedRowsWhenShown);
   releaseClosedQuestionUpdate();
@@ -7327,13 +7316,16 @@ function bindFeedbackForm(form,view=tableView){
   const waitingForm=form.hasAttribute('data-waiting-actions');
   const zone=content.dataset.zone;
   const confirmation=()=>({state:item.dataset.state,marks:item.dataset.marks,parked:item.dataset.parked,askedAfterPark:item.dataset.askedAfterPark,
-   unread:item.dataset.unread==='true',unreadDelivery:item.dataset.unreadDelivery,unreadAnswer:item.dataset.unreadAnswer,
+   replyChip:item.dataset.replyChip,replyPill:item.dataset.replyPill,unread:item.dataset.unread==='true',
+   unreadDelivery:item.dataset.unreadDelivery,unreadAnswer:item.dataset.unreadAnswer,
    unreadSort:JSON.parse(item.dataset.sortValues)[7]});
   let confirmed=confirmation();
   const syncConfirmed=(metadataOnly=false)=>{
    item.dataset.state=confirmed.state;
    if(confirmed.marks!==undefined) item.dataset.marks=confirmed.marks;
    item.dataset.parked=confirmed.parked;
+   if(confirmed.replyChip!==undefined) item.dataset.replyChip=confirmed.replyChip;
+   if(confirmed.replyPill!==undefined) item.dataset.replyPill=confirmed.replyPill;
    if(confirmed.askedAfterPark!==undefined) item.dataset.askedAfterPark=confirmed.askedAfterPark;
    item.dataset.unreadDelivery=confirmed.unreadDelivery;
    item.dataset.unreadAnswer=confirmed.unreadAnswer;
@@ -7365,7 +7357,10 @@ function bindFeedbackForm(form,view=tableView){
     confirmed.unread=unread;
     confirmed.unreadSort=unread ? (result.unread_sort ?? confirmed.unreadSort) : 0;
    }
+   if(typeof result.reply_chip==='string') confirmed.replyChip=result.reply_chip;
    syncConfirmed(metadataOnly);
+   applyListReply(item,result);
+   confirmed.replyPill=item.dataset.replyPill;
    const state=showListState(item,confirmed.state,confirmed.marks);
    const stamp=item.querySelector('[data-list-state-time]');
    if(stamp && typeof result.state_time_html==='string') stamp.innerHTML=result.state_time_html;
@@ -7402,7 +7397,6 @@ function bindFeedbackForm(form,view=tableView){
     }else note?.remove();
    }
    if(['true','false'].includes(result.open_question)) item.dataset.openQuestion=result.open_question;
-   if(typeof result.reply_chip==='string') item.dataset.replyChip=result.reply_chip;
    if(['true','false'].includes(result.open_followup)) item.dataset.openFollowup=result.open_followup;
    if(['true','false'].includes(result.asked_after_park)) item.dataset.askedAfterPark=result.asked_after_park;
    if(['true','false'].includes(result.open_ask)) item.dataset.openAsk=result.open_ask;
@@ -7738,6 +7732,8 @@ function bindFeedbackForm(form,view=tableView){
    const unreadBefore=item.dataset.unread,wasVisible=!item.hidden;
    const releasesLink=action==='read' || parks || scheduleWrite || rejectsRepair ||
     action==='remove' || (action==='unpark' && heldSave);
+   const removing=action==='remove' && schedule?.scope!=='this';
+   const parking=parks && action!=='schedule';
    let restoreLink;
    const startSubmission=()=>{
     setCardSubmitting(form,true,recordDetails(item));
@@ -7745,14 +7741,23 @@ function bindFeedbackForm(form,view=tableView){
     else if(changesPriority) priority=beginPrioritySave(item,action);
     else syncPriorityButton(item,form);
     showActionFailure(notice);
-    if(action==='remove' && schedule?.scope!=='this'){
+    if(removing){
      item.dataset.state='Closed';
+     if(!heldSave){
+      item.dataset.replyPill='closed';
+      showListState(item,'Closed');
+     }
      unpark.hidden=true;
      syncUnread(item,form,false,0);
     }
-    if(parks && action!=='schedule'){
+    if(parking){
      item.dataset.parked=parkForDelivery ? deliveryParking : 'true';
      item.dataset.askedAfterPark='false';
+     item.dataset.replyChip='parked';
+     if(!heldSave){
+      item.dataset.replyPill='parked';
+      showListState(item,item.dataset.state);
+     }
     }
     if(clearsUnread) item.dataset.unread='false';
     if(heldSave) item.dataset.undoPending='true';
@@ -8085,6 +8090,7 @@ function bindFeedbackForm(form,view=tableView){
        if(confirmedByReadback) view.applyAction();
       }else{
        syncConfirmed(stale);
+       if(!heldSave && (removing || parking)) showListState(item,confirmed.state,confirmed.marks);
        restore=confirmed.state!=='Closed';
       }
      }else if(clearsUnread) item.dataset.unread=unreadBefore;

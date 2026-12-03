@@ -2733,7 +2733,7 @@ const change=async path=>{
                 server.shutdown()
                 thread.join()
 
-    def test_browser_go_closes_the_ask_and_the_item_leaves_needs_me(self) -> None:
+    def test_browser_go_closes_the_ask_and_the_item_leaves_question(self) -> None:
         added = self.add("Merge the needsme unit", marks=frozenset({the_list.ItemMark.NEEDS_ME}), number=1)
         item = the_list.mark_read(MORTY.id, added.id, source="nate")
         _ = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OWNER.id, what="Merge needsme to main.",
@@ -2755,11 +2755,15 @@ const settle=async (done,message)=>{
  try{
   await new Promise(resolve=>{
    frame.onload=resolve;
-   frame.src='LIST_PATH#'+new URLSearchParams({show:'needs-me',item:'KEY'});
+   frame.src='LIST_PATH#'+new URLSearchParams({show:'question',item:'KEY'});
   });
   const doc=frame.contentDocument,win=frame.contentWindow;
   const row=doc.querySelector('[data-number="1"]');
-  await settle(()=>!row.hidden && win.recordIsOpen(row),'The item shows open in Needs me.');
+  await settle(()=>!row.hidden && win.recordIsOpen(row),'The item shows open in Question.');
+  check(doc.getElementById('filter-show-question').dataset.filterCount==='1' &&
+   doc.getElementById('filter-show-needs-me').dataset.filterCount==='0','Question alone counts the open Go.');
+  check(Array.from(row.querySelectorAll('.list-state'),pill=>pill.textContent).join()==='Question',
+   'The open Go has one Question pill.');
   await settle(()=>win.recordDetails(row)?.querySelector('.list-item-fields'),'The item detail loads.');
   const box=win.recordDetails(row).querySelector('[data-ask]');
   const button=box?.querySelector('[data-go-form] button');
@@ -2775,7 +2779,7 @@ const settle=async (done,message)=>{
   words.value='Check the merge result.';
   words.dispatchEvent(new win.Event('input',{bubbles:true}));
   button.click();
-  await settle(()=>!box.isConnected && row.hidden,'A Go closes the box and the item leaves Needs me.');
+  await settle(()=>!box.isConnected && row.hidden,'Go closes the box and the item leaves Question.');
   // List 1059: the Go box becomes the line that says where the Go went.
   check(win.recordDetails(row).querySelector('.list-go-sent')?.textContent===
    'Go sent to sdlc. This log shows when sdlc starts and when it is done.',
@@ -2792,7 +2796,7 @@ const settle=async (done,message)=>{
   retry().click();
   await settle(()=>!retry(),'Retry finishes the saved Go delivery.');
   check(draft.value==='Keep the newer words.','Retry keeps the newer words.');
-  check(doc.getElementById('filter-show-needs-me').dataset.filterCount==='0','The Needs me count is 0 after the Go.');
+  check(doc.getElementById('filter-show-question').dataset.filterCount==='0','The Question count is 0 after Go.');
   check(row.dataset.state==='Working' && row.querySelector('.list-state').textContent==='Working',
    'The Go on the last ask sets the waiting row to Working in place.');
  }catch(error){errors.push(String(error));}

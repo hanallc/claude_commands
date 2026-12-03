@@ -2075,7 +2075,7 @@ A repeated row shows the rule and the next start, or **No next run**.
 For a pending run, Next step shows the instruction and ETA shows the start.
 The ETA cell shows a time only for a Working item or a scheduled run; other rows show —, and — sorts last.
 A row shows the state pill and a pill for each mark.
-A row with Needs me shows **You:** and the item's sentence below its state.
+A work item with the Needs me mark shows **You:** and its sentence below the state pills.
 The sentence is the record field `needs_me_sentence`: one line that says the one thing nate does.
 The open item shows the same **You:** sentence as its first section, in a box with the Needs me color (`list_page.needs_me_html`).
 A Blocked row shows **Waits for item N** below its state, in the Blocked color; more items show as **items N and M**.
@@ -2160,20 +2160,26 @@ If the add fails, the open item editor restores the query and its suggestions if
 The editor shows a save error only for the latest edit.
 
 Each item shows under one Show chip.
-New, Working, Delivered and Closed follow the saved state. Needs me, Blocked and Paused follow the marks.
+New, Working, Delivered and Closed follow the saved state. Blocked and Paused follow the marks.
 A Paused mark on a Working item keeps it out of the Working count, including when a producer owes a follow-up.
 Answered includes items with New answer and Answered Question items.
 New also holds Scheduled items, because no one works on them before their start time.
 The scheduler sets Working at the start time.
-A question item has the type Question or is a native question (item 1037).
-It shows under one of three question chips until it closes, and not under the state chips:
-1. Question holds items with the Needs me mark or an open Go request.
+A question item has the type Question or comes from a saved question exchange (item 1037).
+The question and reply chips use the saved exchanges, asks, and answers (List 2235).
+
+1. Question holds items with an open question from an agent to nate or an open Go or approval ask.
 2. Answering holds items that wait for the producer's answer.
-3. Answered holds a question item in the Answered or Delivered state, or with an unread answer, open or closed.
-A question item with an open follow-up shows under Answering, because the producer has the next move.
+3. Answered holds unread replies on open items and question items in the Answered or Delivered state.
+
+An open Go or approval ask takes priority over a question that waits for the producer's reply.
+On the Review page, a row that waits for a reply shows Answering. The State sort and search use that label.
+A closed item stays under Closed when a reply arrives. Open the item there to read the reply.
 A parked question item shows under Parked, unless it has an unread answer.
-An open question without a mark shows a pill for its question chip.
-A work item with New answer appears under Answered. An open Go request or an unread change answer can put it under Needs me.
+The row shows one pill for the question item or open ask. State sort and search use that pill.
+The Needs me mark does not select a question chip. The open question or ask replaces the Needs me box.
+Needs me holds the remaining marked work items and unread change answers.
+An ordinary item with New answer appears under Answered.
 Mark read clears New answer and applies the chip for the saved state and remaining marks.
 Parked holds items with an active park, no unread answer, and no open Go request.
 A parked item with New answer shows under Answered until Mark read returns it to Parked.
@@ -2924,9 +2930,9 @@ Closed items show no check text in the page or CLI.
 
 An ask names one change that waits for nate's go or approval (List item 232).
 A producer opens it with `the_list.py ask` ([The List: `the_list.py`](showrunner-automation.md#the-list-the_listpy)).
-An open ask whose target has a staff row puts the item in Needs me, also during an active park.
+An open ask whose target has a staff row puts the item in Question, also during an active park.
 An open ask whose target has no staff row shows no box and does not hold the item.
-`the_list.answerable_asks` is the one rule for both: the page boxes, Needs me, Mark read and the Go use it.
+`the_list.answerable_asks` supplies the asks for Question, the page boxes, Mark read and Go.
 Mark read on an item with an open ask that shows a box clears the unread state and keeps the state.
 It sends a message to the producer when the words box contains text.
 The open row shows one box for each open ask, above the item fields.
