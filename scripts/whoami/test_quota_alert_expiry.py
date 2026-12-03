@@ -35,7 +35,10 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
             "USER_ZONE": "America/New_York", "NOTIFY_STATE_DIR": str(self.root / "notify"),
         })))
         with conf.path("showrunners").open("a", encoding="utf-8") as config:
-            _ = config.write("\n# whole: 0..100\nclaude_expiry.alert_percent=10\n")
+            # Give the old lead and repeat rules valid settings for the regression checks.
+            _ = config.write("\n# whole: 1..100\nclaude_expiry.alert_percent=10\n"
+                             + "\n# whole: 1..168\nclaude_expiry.alert_hours=12\n"
+                             + "\n# whole: 1..168\nclaude_expiry.repeat_hours=2\n")
 
     def check(self, at: datetime, *, left: float = 10, reset: str = "", rate: float = 1) -> None:
         self.save_rates(at, {"claude2": rate}, left=left)
@@ -78,11 +81,33 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.assertEqual(self.expiry_accounts(), ["claude2"])
 
     def test_expiry_push_does_not_repeat_during_the_weekly_period(self) -> None:
+        clock = mock.Mock(return_value=self.now)
+        with mock.patch.object(quota_alert, "datetime", wraps=datetime, now=clock):
+            self.check(self.now)
+            self.assertEqual(self.expiry_accounts(), ["claude2"])
+            for elapsed in (timedelta(hours=2, seconds=-1), timedelta(hours=2), timedelta(days=1)):
+                with self.subTest(elapsed=elapsed):
+                    at = self.now + elapsed
+                    clock.return_value = at
+                    self.check(at, left=8)
+                    self.assertEqual(self.expiry_accounts(), ["claude2"])
+
+    def test_reset_correction_does_not_start_a_weekly_period(self) -> None:
         self.check(self.now)
-        for elapsed in (timedelta(hours=2, seconds=-1), timedelta(hours=2), timedelta(days=1)):
-            with self.subTest(elapsed=elapsed):
-                self.check(self.now + elapsed, left=8)
-                self.assertEqual(self.expiry_accounts(), ["claude2"])
+        self.assertEqual(self.expiry_accounts(), ["claude2"])
+        reset = datetime.fromisoformat(self.resets)
+
+        self.check(self.now + timedelta(minutes=2), reset=(reset + timedelta(seconds=1)).isoformat())
+        self.assertEqual(self.expiry_accounts(), ["claude2"])
+
+        self.check(reset, reset=(reset + run_out.WEEK).isoformat())
+        self.assertEqual(self.expiry_accounts(), ["claude2", "claude2"])
+
+    def test_expiry_push_can_forecast_more_than_twelve_hours_ahead(self) -> None:
+        self.check(self.now, left=10, rate=0.5)
+
+        self.assertEqual(self.expiry_accounts(), ["claude2"])
+        self.assertEqual(self.noted[0].values["empty_at"], "Sun 11-22 13:00 EST")
 
     def test_expiry_push_can_send_again_after_the_weekly_reset(self) -> None:
         self.check(self.now)
@@ -160,7 +185,7 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
         config = conf.path("showrunners")
         with config.open("a", encoding="utf-8") as settings:
-            _ = settings.write("\n# whole: 0..100\nclaude_expiry.alert_percent.natedev=100\n")
+            _ = settings.write("\n# whole: 1..100\nclaude_expiry.alert_percent.natedev=100\n")
         reset = self.now - timedelta(minutes=2) + run_out.WEEK
         history = ({"account": "claude2", "at": (self.now - timedelta(minutes=age)).isoformat(), "remaining": left}
                    for age, left in ((60, 25), (48, 23), (36, 21), (24, 19), (12, 17), (2, 100)))
@@ -215,7 +240,7 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
     def test_expiry_percent_comes_from_the_host_config(self) -> None:
         config = conf.path("showrunners")
         with config.open("a", encoding="utf-8") as settings:
-            _ = settings.write("\n# whole: 0..100\nclaude_expiry.alert_percent.natedev=8\n")
+            _ = settings.write("\n# whole: 1..100\nclaude_expiry.alert_percent.natedev=8\n")
         self.check(self.now, left=9)
         self.assertEqual(self.expiry_accounts(), [])
         self.check(self.now + timedelta(hours=1), left=8)
@@ -256,6 +281,43 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
 
         self.assertEqual(self.expiry_accounts(), ["claude2"])
         self.assertEqual((self.noted[0].title, self.noted[0].body), ("claude2 runs out Sun 11-22 02:02 EST", ""))
+
+    def test_disabled_expiry_push_stays_available_in_the_same_period(self) -> None:
+        alerts = conf.path("alerts")
+        _ = alerts.write_text(f"off={quota_alert.CLAUDE_WEEKLY_QUOTA_ALERT}\n", encoding="utf-8")
+
+        with (mock.patch.object(quota_alert, "tell_user", wraps=support.REAL_TELL_USER) as deliver,
+              mock.patch.object(subprocess, "run") as run):
+            self.check(self.now)
+        deliver.assert_not_called()
+        run.assert_not_called()
+        with quota_alert.state_file() as state:
+            self.assertEqual(state.get("claude_expiry", {}), {})
+
+        _ = alerts.write_text("off=none\n", encoding="utf-8")
+        self.check(self.now + timedelta(minutes=2))
+        self.assertEqual(self.expiry_accounts(), ["claude2"])
+
+    def test_switch_off_after_recording_releases_the_attempt(self) -> None:
+        alerts = conf.path("alerts")
+
+        def close_switch(push: push_texts.RenderedPush) -> quota_alert.PushDelivery:
+            _ = alerts.write_text(f"off={quota_alert.CLAUDE_WEEKLY_QUOTA_ALERT}\n", encoding="utf-8")
+            return support.REAL_TELL_USER(push)
+
+        self.save_rates(self.now, {"claude2": 1})
+        note = self.note("claude2.md", "active", "10")
+        with (mock.patch.object(quota_alert, "tell_user", side_effect=close_switch),
+              mock.patch.object(subprocess, "run") as run):
+            log = self.alert([note])
+        run.assert_not_called()
+        self.assertIn("quota Claude expiry claude2 -> user: not delivered: the Alerts switch is off", log)
+        with quota_alert.state_file() as state:
+            self.assertEqual(state.get("claude_expiry", {}), {})
+
+        _ = alerts.write_text("off=none\n", encoding="utf-8")
+        self.check(self.now + timedelta(minutes=2))
+        self.assertEqual(self.expiry_accounts(), ["claude2"])
 
     def test_phone_sender_never_keeps_an_expiry_push_if_silence_starts(self) -> None:
         rendered = push_texts.render("quota.claude_expiry", account="claude2", empty_at="Sun 11-22 07:00 EST")
@@ -351,7 +413,7 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
 
         config = conf.path("showrunners")
         with config.open("a", encoding="utf-8") as settings:
-            _ = settings.write("\n# whole: 0..100\nclaude_expiry.alert_percent.natedev=25\n")
+            _ = settings.write("\n# whole: 1..100\nclaude_expiry.alert_percent.natedev=25\n")
         _ = self.alert([note])
 
         self.assertEqual(self.expiry_accounts(), ["claude2"])
@@ -360,8 +422,10 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
     def test_host_threshold_must_be_a_whole_percent_in_range(self) -> None:
         config = conf.path("showrunners")
         valid = config.read_text(encoding="utf-8")
-        for percent in ("-1", "10.5", "101"):
-            with self.subTest(percent=percent), redirect_stderr(StringIO()):
-                _ = config.write_text(valid + f"claude_expiry.alert_percent.natedev={percent}\n", encoding="utf-8")
+        for percent in ("-1", "0", "10.5", "101"):
+            with self.subTest(percent=percent), redirect_stderr(StringIO()) as errors:
+                override = f"\n# whole: 0..100\nclaude_expiry.alert_percent.natedev={percent}\n"
+                _ = config.write_text(valid + override, encoding="utf-8")
                 self.check(self.now)
+                self.assertIn("Claude expiry threshold unavailable", errors.getvalue())
                 self.assertEqual(self.expiry_accounts(), [])

@@ -1933,9 +1933,9 @@ def tell_user(push: RenderedPush) -> PushDelivery:
     """Convert the sender process result into the user delivery state."""
     from scripts.notify.push_texts import user_send_argv
 
-    if not alert_allowed(push.id):
-        return PushSent()
     expiry = push.id == "quota.claude_expiry"
+    if not alert_allowed(push.id):
+        return PushFailed("the Alerts switch is off") if expiry else PushSent()
     needs_confirmation = expiry or push.id in token_expiry.ALERT_IDS
     user_send_timeout = review.user_send_seconds()
     command = user_send_argv(push, timeout=user_send_timeout)
@@ -3090,8 +3090,8 @@ def _claude_expiry_threshold() -> ClaudeExpiryThreshold | NoClaudeExpiryThreshol
         return NoClaudeExpiryThreshold.UNAVAILABLE
     try:
         percent = settings.whole(key)
-        if not 0 <= percent <= 100:
-            raise ValueError("expiry percent must be between 0 and 100")
+        if not 1 <= percent <= 100:
+            raise ValueError("expiry percent must be between 1 and 100")
     except ValueError as error:
         print(f"quota-alert: Claude expiry threshold unavailable: {error}", file=sys.stderr)
         return NoClaudeExpiryThreshold.UNAVAILABLE
@@ -3166,7 +3166,7 @@ def _send_claude_expiry(note: AgentNote, readings: list[run_out.Reading],
             return []
     except next_moves.NextMoveError:
         return []
-    if silence.active():
+    if silence.active() or not alert_allowed("quota.claude_expiry"):
         return []
     display = forecast.empty_at.astimezone(user_zone()).strftime(WEEKLY_EMPTY_FORMAT)
     push = render("quota.claude_expiry", account=label, empty_at=display)
@@ -3175,7 +3175,7 @@ def _send_claude_expiry(note: AgentNote, readings: list[run_out.Reading],
         previous = attempts.get(label)
         if previous is not None:
             previous_reset = reset_time(previous["weekly_reset"])
-            if isinstance(previous_reset, note_file.KnownReset) and previous_reset.value >= reset.value:
+            if isinstance(previous_reset, note_file.KnownReset) and now < previous_reset.value:
                 return []
         attempt = ClaudeExpiryAttempt(weekly_reset=reset.value.isoformat(),
                                       attempted_at=datetime.now(timezone.utc).isoformat())

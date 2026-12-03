@@ -88,13 +88,13 @@ The phone push title names the account and the estimated time in the user's zone
 Its action is `Type /agents move <role> <account>`, and it has no body.
 
 `config/showrunners.conf` sets `claude_expiry.alert_percent=10`.
-The threshold and its host overrides require whole numbers from 0 to 100.
-The quota check skips expiry pushes during silence and saves no attempt.
-The first quota check after silence uses the current forecast.
+The threshold and its host overrides require whole numbers from 1 to 100.
+The quota check skips expiry pushes during silence or when the Alerts switch is off.
+The check saves no attempt for those skips.
 Before sending, the check saves the attempt and its weekly reset under `claude_expiry`.
 A confirmed send failure removes the attempt so the next check can retry.
-An unconfirmed result keeps the attempt until the weekly reset.
-Changes to the forecast or scheduled coverage keep the attempt for that weekly window.
+An unconfirmed result keeps the attempt until its saved reset time.
+Changes to the forecast, scheduled coverage, or reported reset time leave the saved attempt in place until that time.
 The expiry template needs a current approval and uses the approved text without live review.
 
 ## Preventive login reminders
