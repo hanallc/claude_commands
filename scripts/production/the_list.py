@@ -4611,7 +4611,7 @@ def _file_locked_exchange_row(source: LockedExchangeSource, store: record_store.
                               members: staff.StaffSnapshot, *, question_filing: QuestionFiling,
                               unresolved_reply_ids: frozenset[str],
                               submission_question: NativeQuestionItem | NoQuestionItem = NoQuestionItem.ORDINARY,
-                              withdrawal: update_registration.ListQuestionWithdrawal | update_registration.NoListQuestionWithdrawal
+                              withdrawal: QuestionCloseOnFiling
                               ) -> ListItem:
     """Save the exchange and close under the already held keeper lock."""
     key, reservation = source.key, source.reservation
@@ -4630,10 +4630,10 @@ def _file_locked_exchange_row(source: LockedExchangeSource, store: record_store.
     disputed_pending = tuple(exchange for exchange in pending if exchange.exchange_id in conflicts)
     staged = (*candidate, *disputed_pending)
     safe_history = tuple(exchange for exchange in history if exchange.exchange_id not in conflicts)
-    if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
+    if isinstance(withdrawal, (update_registration.ListQuestionWithdrawal, LegacyWithdrawnQuestionClose)):
         if item is None:
             raise ListError("The List withdrawal has no matching row.")
-        closed = _apply_question_withdrawal(store.owner, item, candidate, withdrawal)
+        closed = _apply_withdrawn_question_close(store.owner, item, candidate, withdrawal)
     else:
         closed = item
     if candidate != safe_history and staged != pending:
@@ -4651,6 +4651,8 @@ def _file_locked_exchange_row(source: LockedExchangeSource, store: record_store.
     if frozenset(receipted) != confirmed:
         receipt = "".join(_exchange_receipt_line(destination, exchange) + "\n" for exchange in receipted)
         write_text_atomic(reservation.with_suffix(".saved"), receipt, new_file_mode=0o600)
+    else:
+        sync_folder(reservation.parent)
     if disputed_pending:
         if disputed_pending != pending:
             write_text_atomic(pending_path, list_exchange.encode(disputed_pending), new_file_mode=0o600)
@@ -6850,6 +6852,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
     # A type is a label, not work: a Closed item takes a new type and stays Closed (morty, 12-01).
     type_only = (set(changes) == {"item_type"} and mark_edit == NO_MARK_EDIT and not schedule_edits and not add_evidence
                  and isinstance(page_edit, NoPageRequest))
+    sets_work_type = isinstance(kind := changes.get("item_type"), ItemType) and kind is not ItemType.QUESTION
 
     def edit(item: ListItem, moment: datetime) -> ListItem:
         if mark_edit.set_marks and changes.get("state", item.state) not in MARKABLE_STATES:
@@ -6877,6 +6880,8 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
                     or changes.get("next_step", item.next_step) != item.next_step):
                 raise ListError(FIXED_DELIVERY)
         changed = replace(item, **changes)
+        if sets_work_type:
+            _require_filed_close_before_conversion(keeper, item, question_source)
         if schedule_edits:
             if state is not ItemState.SCHEDULED:
                 raise ListError("use --state Scheduled with schedule fields")
@@ -6929,7 +6934,9 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
         if add_evidence:
             fields["evidence"] = changed.evidence
         return FieldChange("Updated", fields)
-    return _record_decision(_change(keeper, identity, edit, event, source, assigned_to=scope, page_action=page_edit))
+    with (_lock_question_for_conversion(keeper, identity) if sets_work_type
+          else nullcontext(NoQuestionItem.ORDINARY)) as question_source:
+        return _record_decision(_change(keeper, identity, edit, event, source, assigned_to=scope, page_action=page_edit))
 
 
 def move_open_producer(keeper: staff.StaffId, identity: str, previous: staff.StaffId,
@@ -7404,6 +7411,39 @@ def work_item_title(title: str, kind: WorkItemKind) -> str:
     return f"{kind.value}: {words}" if kind in WORK_ITEM_TITLE_KINDS else words
 
 
+@contextmanager
+def _lock_question_for_conversion(keeper: staff.StaffId, identity: str) -> Generator[LockedExchangeSource | NoQuestionItem]:
+    item = load(keeper, identity)
+    origin = item.native_question
+    if item.question_kind is not QuestionItemKind.TO_NATE or not isinstance(origin, NativeQuestionItem):
+        yield NoQuestionItem.ORDINARY
+        return
+    _, owner, _ = origin.source_key.split("/", 2)
+    path = update_registration.outstanding_path_for_owner(staff_id(owner, "question owner"))
+    with update_registration.outstanding_lock(path), lock_exchange_source(origin.source_key) as source:
+        yield source
+
+
+def _require_filed_close_before_conversion(keeper: staff.StaffId, item: ListItem,
+                                           source: LockedExchangeSource | NoQuestionItem) -> None:
+    origin = item.native_question
+    if item.question_kind is not QuestionItemKind.TO_NATE or not isinstance(origin, NativeQuestionItem):
+        return
+    if not isinstance(source, LockedExchangeSource) or source.key != origin.source_key:
+        raise ListError("The source question changed. Try the edit again.")
+    _, owner, filename = source.key.split("/", 2)
+    record = update_registration.read_filed_staff_question(staff_id(owner, "question owner"), filename, staff.snapshot())
+    if not isinstance(record, update_registration.QuestionRecord):
+        return
+    withdrawal = update_registration.list_question_withdrawal(record)
+    if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
+        destination = investigation.ListDestination(keeper, item.number)
+        if (not same_destination(withdrawal.destination, destination)
+                or not _confirmed_withdrawn_question_close(item, source.key, destination, withdrawal.words)):
+            raise ListError("Finish the saved question close before you change the question type.")
+        sync_folder(source.reservation.parent)
+
+
 def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, source: str) -> ListItem:
     """Make an open question item a Working item of the kind; it keeps its number, words and log."""
     def edit(item: ListItem, _: datetime) -> ListItem:
@@ -7411,15 +7451,17 @@ def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, 
             raise ListError("Only a question item can become a work item.")
         if item.state is ItemState.CLOSED:
             raise ListError("This question is closed.")
+        _require_filed_close_before_conversion(keeper, item, question_source)
         tag = WORK_ITEM_TAGS.get(kind)
         tags = item.tags if tag is None or tag in item.tags else (*item.tags, tag)
         return replace(item, title=work_item_title(item.title, kind), state=ItemState.WORKING,
                        native_question=NoQuestionItem.ORDINARY, keyless_question_kind=NoQuestionItem.ORDINARY, tags=tags)
 
     # The edit logs the tag change after this entry.
-    return _change(keeper, identity, edit,
-                   lambda item: FieldChange("Updated", {"title": item.title, "state": item.state}), source,
-                   unread=False, question_move=QuestionMove.MAKE_WORK_ITEM).item
+    with _lock_question_for_conversion(keeper, identity) as question_source:
+        return _change(keeper, identity, edit,
+                       lambda item: FieldChange("Updated", {"title": item.title, "state": item.state}), source,
+                       unread=False, question_move=QuestionMove.MAKE_WORK_ITEM).item
 
 
 def park(keeper: staff.StaffId, identity: str, until: Parking, *, source: str,
@@ -7525,9 +7567,24 @@ def _closed_item(item: ListItem, moment: datetime, words: str, source: str, sche
                    schedule=schedule)
 
 
-def _apply_question_withdrawal(keeper: staff.StaffId, item: ListItem,
-                               exchanges: tuple[list_exchange.FiledExchange, ...],
-                               withdrawal: update_registration.ListQuestionWithdrawal) -> ListItem:
+@dataclass(frozen=True)
+class LegacyWithdrawnQuestionClose:
+    """Close a Working List row whose source already records a withdrawal."""
+
+    destination: investigation.ListDestination
+    source: str
+    words: str
+    closed_at: datetime
+
+
+type QuestionCloseOnFiling = (update_registration.ListQuestionWithdrawal | LegacyWithdrawnQuestionClose
+                              | update_registration.NoListQuestionWithdrawal)
+
+
+def _apply_withdrawn_question_close(keeper: staff.StaffId, item: ListItem,
+                                    exchanges: tuple[list_exchange.FiledExchange, ...],
+                                    withdrawal: update_registration.ListQuestionWithdrawal | LegacyWithdrawnQuestionClose
+                                    ) -> ListItem:
     prompt = _native_prompt(exchanges)
     if (not same_destination(withdrawal.destination, investigation.ListDestination(keeper, item.number))
             or item.native_question != NativeQuestionItem(QuestionItemKind.TO_NATE, prompt.source_key)
@@ -7548,6 +7605,24 @@ def _apply_question_withdrawal(keeper: staff.StaffId, item: ListItem,
                    unread_since=item.unread_since if unread_answer_ids(item) else NoTimestamp.UNSET)
 
 
+def _confirmed_withdrawn_question_close(item: ListItem, key: str, destination: investigation.ListDestination,
+                                        words: str) -> bool:
+    filed = question_item_exchanges(item)
+    return (item.state is ItemState.CLOSED and item.closing_words == words and bool(filed)
+            and (prompt := _native_prompt(filed)).source_key == key
+            and prompt.answer is list_exchange.QuestionWithoutAnswer.CLOSED
+            and prompt in confirmed_exchanges(key, destination, (prompt,)))
+
+
+class CloseWithoutRunSkip(Enum):
+    ORDINARY = "close without permission to skip an unanswered question's run"
+
+
+@dataclass(frozen=True)
+class SkipScheduledQuestionRun:
+    source_key: str
+
+
 class _StaffQuestionExchangeReading(Protocol):
     @property
     def exchanges(self) -> tuple[list_exchange.Exchange, ...]: ...
@@ -7563,7 +7638,7 @@ class _StaffQuestionExchangeReader(Protocol):
 def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words: str, source: str,
                           caller: ListCloseCaller, schedule_scope: ScheduleScope,
                           expected_schedule: ScheduleExpectation | UseCurrentSchedule,
-                          save_close: Callable[[str], ListItem]) -> ListItem:
+                          save_close: Callable[[CloseWithoutRunSkip | SkipScheduledQuestionRun], ListItem]) -> ListItem:
     verifier = cast(Callable[[update_registration.QuestionRecord, ZoneInfo, staff.StaffSnapshot,
                              tuple[list_exchange.FiledExchange, ...]], _StaffQuestionExchangeReader],
                     import_module("scripts.review_links.answer_sources").ExchangeVerifier)
@@ -7615,19 +7690,26 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             else:
                 _require_question_move(item, QuestionMove.ASKER_CLOSE, ItemState.CLOSED)
             schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
+            legacy_withdrawn = (answer is list_exchange.QuestionWithoutAnswer.CLOSED
+                                and withdrawal is update_registration.NoListQuestionWithdrawal.ABSENT and not saved_close)
+            skip_run = isinstance(schedule, ScheduledSeries) and (unanswered or legacy_withdrawn)
+            filing_close: QuestionCloseOnFiling
             if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
                 if words != withdrawal.words:
                     raise ListError("The source question is already withdrawn with different closing words.")
-                _ = _apply_question_withdrawal(keeper, item, (list_exchange.FiledExchange.from_exchange(initial),), withdrawal)
-            elif unanswered and not isinstance(schedule, ScheduledSeries):
+                filing_close = withdrawal
+            elif unanswered and not skip_run:
                 moment = now()
                 _ = _closed_item(item, moment, words, source, schedule)
-                withdrawal = update_registration.ListQuestionWithdrawal(destination, caller.member.id, source, words, moment)
-                record = update_registration.save_list_question_withdrawal(record, withdrawal)
+                filing_close = update_registration.ListQuestionWithdrawal(destination, caller.member.id, source, words, moment)
+                record = update_registration.save_list_question_withdrawal(record, filing_close)
                 accepted = verifier(record, user_zone(), members, history).resolve(key, ())
-            elif answer is list_exchange.QuestionWithoutAnswer.CLOSED and not saved_close:
-                raise ListError("The source question was already withdrawn.")
-            skip_run = unanswered and isinstance(schedule, ScheduledSeries)
+            elif legacy_withdrawn:
+                if item.state is not ItemState.WORKING:
+                    raise ListError("The source question was already withdrawn.")
+                filing_close = LegacyWithdrawnQuestionClose(destination, source, words, now())
+            else:
+                filing_close = withdrawal
             if skip_run:
                 changed = item
             else:
@@ -7636,19 +7718,15 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
                 filed = tuple(list_exchange.FiledExchange.from_exchange(exchange) for exchange in accepted.exchanges)
                 _ = _file_locked_exchange_row(locked, store, destination, item, filed, item.title, owner, members,
                                               question_filing=QuestionFiling.LIVE,
-                                              unresolved_reply_ids=accepted.conflicting_ids, withdrawal=withdrawal)
+                                              unresolved_reply_ids=accepted.conflicting_ids, withdrawal=filing_close)
                 changed = load(keeper, identity)
         if skip_run:
-            return save_close(key)
+            return save_close(SkipScheduledQuestionRun(key))
         if isinstance(answer, list_exchange.ExchangeAnswer):
-            return save_close("")
-        filed = question_item_exchanges(changed)
-        if (changed.state is not ItemState.CLOSED or changed.closing_words != words or not filed
-                or (prompt := _native_prompt(filed)).answer is not list_exchange.QuestionWithoutAnswer.CLOSED
-                or prompt not in confirmed_exchanges(key, destination, (prompt,))):
+            return save_close(CloseWithoutRunSkip.ORDINARY)
+        if not _confirmed_withdrawn_question_close(changed, key, destination, words):
             raise ListError("Cannot confirm the source question withdrawal. Repeat the close with the same words.")
-        if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
-            _start_followers(keeper, changed)
+        _start_followers(keeper, changed)
         return changed
 
 
@@ -7660,8 +7738,13 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
     _validate_closing_words(words)
     studio_remove = isinstance(notice, PageItemNotice) and notice.action == "remove"
 
-    def save_close(unanswered_key: str = "") -> ListItem:
+    def save_close(action: CloseWithoutRunSkip | SkipScheduledQuestionRun = CloseWithoutRunSkip.ORDINARY) -> ListItem:
         def edit(item: ListItem, moment: datetime) -> ListItem:
+            skips_run = isinstance(action, SkipScheduledQuestionRun)
+            if isinstance(action, SkipScheduledQuestionRun):
+                if (item.question_kind is not QuestionItemKind.TO_NATE
+                        or item.native_question != NativeQuestionItem(QuestionItemKind.TO_NATE, action.source_key)):
+                    raise ListError("The source question changed. Try the close again.")
             if isinstance(item.question_kind, QuestionItemKind):
                 if studio_remove:
                     raise ListError("You cannot close a question from the Studio.")
@@ -7672,9 +7755,9 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
                     raise ListError(_QUESTION_CLOSE_REFUSAL)
                 prompt = _native_prompt(native)
                 _require_question_closer(item, prompt, assigned_to, words,
-                                         new_unanswered=item.state is ItemState.NEW and unanswered_key == prompt.source_key)
+                                         new_unanswered=item.state is ItemState.NEW and skips_run)
                 _require_question_move(item, QuestionMove.ASKER_CLOSE, ItemState.CLOSED)
-                if prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN and not unanswered_key:
+                if prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN and not skips_run:
                     raise ListError("The source question changed. Try the close again.")
                 if (isinstance(prompt.answer, list_exchange.ExchangeAnswer) and item.state is ItemState.CLOSED
                         and isinstance(item.closed, datetime) and isinstance(prompt.answer.time, datetime)
@@ -7687,7 +7770,7 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
                         raise ListError("the current session must be a producer")
                     raise ListError(f"{identity} is assigned to another producer. A producer can change only its own items.")
             schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
-            if unanswered_key and not isinstance(schedule, ScheduledSeries):
+            if skips_run and not isinstance(schedule, ScheduledSeries):
                 raise ListError("The source question changed. Try the close again.")
             return _closed_item(item, moment, words, source, schedule)
 

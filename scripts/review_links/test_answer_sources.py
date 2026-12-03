@@ -1561,17 +1561,40 @@ class AnswerSourceTests(unittest.TestCase):
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, KEEPER, "Close it.", wrong_caller, ""),
             (kinds.FROM_NATE, states.WORKING, ASKER, OWNER, OWNER, "Close it.",
              "A question from nate cannot be closed this way.", ""),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", "receipt sync"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", "Studio conversion"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", "producer type edit"),
+            (kinds.TO_NATE, states.WORKING, ASKER, OWNER, ASKER, "Keep the old decision.", "", "legacy withdrawal"),
         )
         for index, (kind, state, asker, producer, closer, words, refusal, failure) in enumerate(cases):
             with self.subTest(kind=kind, state=state, asker=asker.name, closer=closer.name, failure=failure):
                 title = f"Choose plan {index}"
+                source_path = record_store.default_question_folder(OWNER.id) / f"close-{index}.md"
                 if state is states.NEW:
                     key = self.native(f"close-{index}", {"since": FILED, "text": title, "question": "Which plan?"},
                                       asker=asker.id)
-                    self.assertEqual(self.migrate(apply=True)[0], 0)
+                    if failure == "producer type edit":
+                        answer_sources.file_saved_question(update_registration.read_question_record(source_path), MEMBERS)
+                    else:
+                        self.assertEqual(self.migrate(apply=True)[0], 0)
                     item, = (item for item in the_list.records(KEEPER.id) if item.native_question ==
                              the_list.NativeQuestionItem(kind, key))
                     row = investigation.ListDestination(KEEPER.id, item.number)
+                    item = the_list.update(row.keeper, item.id, {"producer": producer.id}, source=KEEPER.name)
+                elif failure == "legacy withdrawal":
+                    key = self.native(f"close-{index}", {"since": FILED, "text": title, "question": "Which runner?",
+                        "followups": [{"followup": "What is the delta?", "reply": "Two minutes.", "replied_at": READ.isoformat()}]},
+                        asker=asker.id, status="closed")
+                    prompt, followup = self.partly_filed_staff_question(key)
+                    item, = (item for item in the_list.records(KEEPER.id) if item.native_question ==
+                             the_list.NativeQuestionItem(kind, key))
+                    row = investigation.ListDestination(KEEPER.id, item.number)
+                    store = list_draft.list_records(row.keeper, the_list.ListError)
+                    with store.locked():
+                        fields, body = store.read(item.id)
+                        fields["filed_exchanges"] = list_exchange.encode(tuple(
+                            list_exchange.FiledExchange.from_exchange(exchange) for exchange in (prompt, followup)))
+                        store.write(item.id, fields, body)
                     item = the_list.update(row.keeper, item.id, {"producer": producer.id}, source=KEEPER.name)
                 else:
                     if kind is kinds.FROM_NATE:
@@ -1594,12 +1617,11 @@ class AnswerSourceTests(unittest.TestCase):
                 if state is states.NEW:
                     self.assertIn(the_list.ItemMark.NEEDS_ME, item.marks)
 
-                source_path = record_store.default_question_folder(OWNER.id) / f"close-{index}.md"
                 answer_log = encode((ReviewLog(FIRST_REPLY, "nate", "answer: Use plan A."),))
 
                 def fail_exchange_write(path: Path, content: str, *, new_file_mode: int | None = None) -> None:
-                    if path.suffix == failure or (failure in ("answer filing", "ordinary recovery", "refused retry")
-                                                  and path.suffix == ".pending"):
+                    if path.suffix == failure or (path.suffix == ".pending" and failure in (
+                            "answer filing", "ordinary recovery", "refused retry", "Studio conversion", "producer type edit")):
                         raise OSError("The exchange write failed.")
                     atomic_file.write_text_atomic(path, content, new_file_mode=new_file_mode)
 
@@ -1662,7 +1684,34 @@ class AnswerSourceTests(unittest.TestCase):
                             self.assertEqual(initial.answer, list_exchange.ExchangeAnswer(
                                 "Use plan A.", FIRST_REPLY, list_exchange.AnswerRead.NOT_TRACKED))
                         continue
-                    if failure:
+                    if failure == "legacy withdrawal":
+                        with patch.object(staff, "caller_identity", return_value=producer.id):
+                            self.assertEqual(the_list.main([*argv[:-1], producer.name]), 1)
+                        self.assertEqual(errors.getvalue(), "the_list: Only the asker can close this question.\n")
+                        self.assertEqual(the_list.load(row.keeper, item.id), item)
+                    elif failure == "receipt sync":
+                        with the_list.lock_exchange_source(key) as locked:
+                            receipt = locked.reservation.with_suffix(".saved")
+                            pending = locked.reservation.with_suffix(".pending")
+                        original_receipt = receipt.read_bytes()
+                        sync_folder = atomic_file.sync_folder
+
+                        def fail_receipt_sync(folder: Path) -> None:
+                            if folder == receipt.parent and receipt.read_bytes() != original_receipt:
+                                raise OSError("The receipt directory sync failed.")
+                            sync_folder(folder)
+
+                        with (patch.object(atomic_file, "sync_folder", fail_receipt_sync),
+                              patch.object(the_list, "sync_folder", fail_receipt_sync)):
+                            self.assertEqual(the_list.main(argv), 1)
+                            pending_close = pending.read_bytes()
+                            saved_close = the_list.load(row.keeper, item.id)
+                            self.assertEqual((saved_close.state, saved_close.closing_words), (states.CLOSED, words))
+                            self.assertEqual(the_list.main(argv), 1)
+                            self.assertEqual(pending.read_bytes(), pending_close)
+                            self.assertEqual(the_list.load(row.keeper, item.id), saved_close)
+                        self.assertEqual(errors.getvalue().count("The receipt directory sync failed."), 2)
+                    elif failure:
                         with self.subTest(step="first close"), patch.object(the_list, "write_text_atomic", fail_exchange_write):
                             self.assertEqual(the_list.main(argv), 1)
                         saved_close = the_list.load(row.keeper, item.id)
@@ -1675,7 +1724,16 @@ class AnswerSourceTests(unittest.TestCase):
                             self.assertEqual(saved_close, item)
                         if failure == "ordinary recovery":
                             answer_sources.file_saved_question(update_registration.read_question_record(source_path), MEMBERS)
-                    self.assertEqual(the_list.main(argv), 0)
+                        if failure == "Studio conversion":
+                            with self.assertRaisesRegex(the_list.ListError, "Finish the saved question close"):
+                                _ = the_list.make_work_item(row.keeper, item.id, the_list.WorkItemKind.ENHANCEMENT,
+                                                            source=the_list.PAGE_SOURCE)
+                            self.assertEqual(the_list.load(row.keeper, item.id), saved_close)
+                        if failure == "producer type edit":
+                            self.assertEqual(the_list.main(["update", "--id", item.id, "--item-type", "Enhancement"]), 1)
+                            self.assertIn("Finish the saved question close", errors.getvalue())
+                            self.assertEqual(the_list.load(row.keeper, item.id), saved_close)
+                    self.assertEqual(the_list.main(argv), 0, errors.getvalue())
                     closed = the_list.load(row.keeper, item.id)
                     self.assertIs(closed.state, states.CLOSED)
                     self.assertEqual(closed.closing_words, words)
@@ -1684,7 +1742,7 @@ class AnswerSourceTests(unittest.TestCase):
                     self.assertEqual(close_entries, [(closer.name, words)])
                     self.assertEqual(the_list.main(argv), 0)
                     self.assertEqual(the_list.load(row.keeper, item.id), closed)
-                if state is states.NEW:
+                if state is states.NEW or failure == "legacy withdrawal":
                     scope = update_registration.ProducerQuestions(OWNER)
                     table = io.StringIO()
                     with redirect_stdout(table):
@@ -1692,7 +1750,11 @@ class AnswerSourceTests(unittest.TestCase):
                     self.assertNotIn(title, table.getvalue())
                     with self.assertRaisesRegex(update_registration.RegistrationFailure, "0 open items match"):
                         _ = update_registration.answer(scope, title, only_open=True)
-                    prompt, = the_list.question_item_exchanges(closed)
+                    if state is states.NEW:
+                        prompt, = the_list.question_item_exchanges(closed)
+                    else:
+                        prompt = next(exchange for exchange in the_list.question_item_exchanges(closed)
+                                      if exchange.direction is list_exchange.Direction.QUESTION_TO_NATE)
                     self.assertIs(prompt.answer, list_exchange.QuestionWithoutAnswer.CLOSED)
                     self.assertEqual(the_list.confirmed_exchanges(key, row, (prompt,)), {prompt})
 
