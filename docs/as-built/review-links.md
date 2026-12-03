@@ -3307,13 +3307,15 @@ A question to Nate starts in **New** with the **Needs me** mark and appears unde
 **Answer question** opens the answer window in the item.
 After Nate answers, the item shows **Working** until it closes.
 The asker or the item's producer can use `the_list close` on a **New** question to Nate.
-The producer can close a **New** question while the source has no initial answer.
+The asker or the item's producer can also close a **New** row when its exchange and source are closed without an answer.
 Only the asker can close a **Working** question to Nate.
 Clear the **Needs me** mark before you close a **Working** question.
 The command checks permission under the source and List locks.
-One write to the source withdraws the question and saves the closing words, List destination, and caller.
+For an open source, one write withdraws the question and saves the closing words, List destination, caller, and `--source`.
 If that write fails, the List row stays open and Nate can still answer.
+If the source is already closed, a producer close saves the same details before filing.
 After the source write, ordinary filing or a retry saves the closed exchange and the closing words together.
+The **Closed** log entry credits `--source` for the closing words.
 Repeat the close with the same words if filing fails.
 The command returns success after it verifies the saved words and the receipt for the closed exchange.
 After a producer close saves, the asker receives one notice with the item, the closer, and the saved closing words.

@@ -1882,6 +1882,12 @@ def _log_line(value: str, name: str) -> None:
         raise ListError(f"{name} must have one nonempty line")
 
 
+def _validate_log_source(source: str) -> None:
+    _log_line(source, "source")
+    if " — " in source:
+        raise ListError("A log source cannot contain its separator.")
+
+
 _SOURCE_CLOCK = re.compile(r"(?:^|(?<=[\s,]))(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:[.,]\d+)?)?"
                            + r"(?: [A-Z]{2,6}|Z| ?[+-]\d{2}(?::?\d{2})?)?$")
 
@@ -2240,9 +2246,8 @@ def _validate(item: ListItem) -> None:
             _log_line(change.what, "log text")
         if isinstance(change.what, PageActivity):
             _validate_page_source(change.source)
-        _log_line(change.source, "source")
-        if " — " in change.source or change.time.utcoffset() is None:
-            raise ListError("a log source cannot contain its separator; its time must have a time zone")
+        _validate_log_source(change.source)
+        _validate_time(change.time)
 
 
 def _dependencies(value: object) -> tuple[ItemDependency, ...]:
@@ -7594,10 +7599,9 @@ def _closed_item(item: ListItem, moment: datetime, words: str, source: str, sche
 
 @dataclass(frozen=True)
 class LegacyWithdrawnQuestionClose:
-    """Close a Working List row whose source already records a withdrawal."""
+    """Close a List row whose source closed without a List withdrawal."""
 
     destination: investigation.ListDestination
-    caller: staff.StaffId
     source: str
     words: str
     closed_at: datetime
@@ -7736,9 +7740,15 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             unanswered = answer is list_exchange.QuestionWithoutAnswer.OPEN
             withdrawn_to_list = (answer is list_exchange.QuestionWithoutAnswer.CLOSED
                                  and isinstance(withdrawal, update_registration.ListQuestionWithdrawal))
-            new_unanswered = (item.state is ItemState.NEW and cached.answer is list_exchange.QuestionWithoutAnswer.OPEN
-                              and (unanswered or withdrawn_to_list))
             saved_close = item.state is ItemState.CLOSED and item.closing_words == words
+            legacy_withdrawn = (answer is list_exchange.QuestionWithoutAnswer.CLOSED
+                                and withdrawal is update_registration.NoListQuestionWithdrawal.ABSENT and not saved_close)
+            new_with_closed_source = (item.state is ItemState.NEW and (legacy_withdrawn or withdrawn_to_list)
+                                      and cached.answer is list_exchange.QuestionWithoutAnswer.CLOSED
+                                      and initial.answer is list_exchange.QuestionWithoutAnswer.CLOSED)
+            new_unanswered = (new_with_closed_source or (
+                item.state is ItemState.NEW and cached.answer is list_exchange.QuestionWithoutAnswer.OPEN
+                and (unanswered or withdrawn_to_list)))
             retry_from_new = (saved_close and withdrawn_to_list and initial.exchange_id == "initial"
                               and isinstance(withdrawal, update_registration.ListQuestionWithdrawal)
                               and same_destination(withdrawal.destination, destination) and withdrawal.words == words
@@ -7753,24 +7763,24 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             else:
                 _require_question_move(item, QuestionMove.CLOSE, ItemState.CLOSED)
             schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
-            legacy_withdrawn = (answer is list_exchange.QuestionWithoutAnswer.CLOSED
-                                and withdrawal is update_registration.NoListQuestionWithdrawal.ABSENT and not saved_close)
             skip_run = isinstance(schedule, ScheduledSeries) and (unanswered or legacy_withdrawn)
+            producer_closes_withdrawn_source = new_with_closed_source and caller.member.id != initial.asker
             filing_close: QuestionCloseOnFiling
             if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
                 if words != withdrawal.words:
                     raise ListError("The source question is already withdrawn with different closing words.")
                 filing_close = withdrawal
-            elif unanswered and not skip_run:
+            elif (unanswered or producer_closes_withdrawn_source) and not skip_run:
                 moment = now()
                 _ = _closed_item(item, moment, words, source, schedule)
                 filing_close = update_registration.ListQuestionWithdrawal(destination, caller.member.id, source, words, moment)
                 record = update_registration.save_list_question_withdrawal(record, filing_close)
-                accepted = verifier(record, user_zone(), members, history).resolve(key, ())
+                if unanswered:
+                    accepted = verifier(record, user_zone(), members, history).resolve(key, ())
             elif legacy_withdrawn:
-                if item.state is not ItemState.WORKING:
+                if not new_with_closed_source and item.state is not ItemState.WORKING:
                     raise ListError("The source question was already withdrawn.")
-                filing_close = LegacyWithdrawnQuestionClose(destination, caller.member.id, source, words, now())
+                filing_close = LegacyWithdrawnQuestionClose(destination, source, words, now())
             else:
                 filing_close = withdrawal
             if skip_run:
@@ -7792,7 +7802,7 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             raise ListError("Cannot confirm the source question withdrawal. Repeat the close with the same words.")
         _start_followers(keeper, changed)
         reservation = locked.reservation
-    if isinstance(filing_close, (update_registration.ListQuestionWithdrawal, LegacyWithdrawnQuestionClose)):
+    if isinstance(filing_close, update_registration.ListQuestionWithdrawal):
         _notify_question_asker(changed, reservation, filing_close, record.asker, members)
     return changed
 
@@ -7803,6 +7813,7 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
           schedule_scope: ScheduleScope = ScheduleScope.UNSPECIFIED,
           expected_schedule: ScheduleExpectation | UseCurrentSchedule = UseCurrentSchedule.AT_WRITE) -> ListItem:
     _validate_closing_words(words)
+    _validate_log_source(source)
     studio_remove = isinstance(notice, PageItemNotice) and notice.action == "remove"
 
     def save_close(action: CloseWithoutRunSkip | SkipScheduledQuestionRun = CloseWithoutRunSkip.ORDINARY) -> ListItem:
@@ -9598,7 +9609,7 @@ def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: boo
 
 
 def _question_close_notice_due(item: ListItem,
-                               close: update_registration.ListQuestionWithdrawal | LegacyWithdrawnQuestionClose,
+                               close: update_registration.ListQuestionWithdrawal,
                                asker: staff.StaffId) -> bool:
     return asker != close.caller and item.closed == close.closed_at
 
@@ -9614,7 +9625,7 @@ def _saved_question_close_notice(receipt: Path, once_key: str) -> bool:
 
 
 def _notify_question_asker(item: ListItem, reservation: Path,
-                           close: update_registration.ListQuestionWithdrawal | LegacyWithdrawnQuestionClose,
+                           close: update_registration.ListQuestionWithdrawal,
                            asker: staff.StaffId | list_exchange.Nate, members: staff.StaffSnapshot) -> None:
     if isinstance(asker, list_exchange.Nate) or not _question_close_notice_due(item, close, asker):
         return
@@ -10253,7 +10264,7 @@ def main(argv: list[str] | None = None) -> int:
             words = cast(str, args.words)
             console_text.require(words, "list field", refusal=ListError)
             close_access = ListCloseCaller(caller, all_items=assigned_to is AllItems.INCLUDED)
-            _ = close(keeper, cast(str, args.id), words, source=source if caller.kind == "producer" else caller.name,
+            _ = close(keeper, cast(str, args.id), words, source=source,
                       assigned_to=close_access, schedule_scope=schedule_scope)
         elif name == "reopen":
             _ = reopen(keeper, cast(str, args.id), source=source, assigned_to=assigned_to)

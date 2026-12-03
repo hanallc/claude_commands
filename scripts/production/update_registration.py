@@ -2643,16 +2643,26 @@ def list_question_withdrawal(record: QuestionRecord) -> ListQuestionWithdrawal |
 
 def save_list_question_withdrawal(record: QuestionRecord, withdrawal: ListQuestionWithdrawal) -> QuestionRecord:
     """Publish the withdrawal before filing. The caller holds the owner's lock."""
-    path = outstanding_path_for_owner(record.owner)
-    with _question_number_lock(record.owner), record_store.keep_file_on_error(path.with_suffix(".history.jsonl")):
-        current = current_open_question(record, "withdraw")
-        item = current.item
+    with _question_number_lock(record.owner):
+        if record.status == "closed":
+            current = _current_question(record, "withdraw")
+            if current.status != "closed" or "list_withdrawal" in current.item:
+                raise RegistrationFailure("withdraw", "The source question changed. Try the close again.")
+        else:
+            current = current_open_question(record, "withdraw")
+        item = current.item.copy()
         item["list_withdrawal"] = ListQuestionWithdrawalFields(
             destination=withdrawal.destination.encode(), caller=withdrawal.caller, source=withdrawal.source,
             words=withdrawal.words, closed_at=withdrawal.closed_at.isoformat())
-        saved = replace(current, status="closed")
-        _ = _publish_question(saved, record_history=lambda: record_question_history(
-            path, [item], withdrawal.closed_at, withdrawn=True))
+        saved = replace(current, item=item, status="closed")
+        if current.status == "closed":
+            text = current.path.read_text(encoding="utf-8", newline="")
+            _write_question_text(saved, _registration_text(current, item, text), closed=[])
+        else:
+            path = outstanding_path_for_owner(current.owner)
+            with record_store.keep_file_on_error(path.with_suffix(".history.jsonl")):
+                _ = _publish_question(saved, record_history=lambda: record_question_history(
+                    path, [item], withdrawal.closed_at, withdrawn=True))
         return saved
 
 
