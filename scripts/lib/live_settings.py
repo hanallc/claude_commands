@@ -424,16 +424,26 @@ def write_mac(stem: str, key: str, value: str, *, order: int) -> str | MacWriteS
     return f"mac: live now: {key}={value}"
 
 
-def start_readers(stem: str) -> list[str]:
-    """Run each notes part that reads this file now, in its own session; do not wait for it."""
+def start_readers(*stems: str) -> list[str]:
+    """Start each reader for the changed files in its own session."""
     pairs = (pair.partition(":") for pair in conf.read_or_repository("live_settings").words("readers"))
-    job = Path(__file__).resolve().parents[1] / "maintenance/agent_notes_job.py"
+    readers = dict.fromkeys(reader for stem, separator, reader in pairs if stem in stems and separator and reader)
+    scripts = Path(__file__).resolve().parents[1]
     lines: list[str] = []
-    for part in (part for file, _, part in pairs if file == stem):
-        _ = subprocess.Popen([str(Path(__file__).resolve().parent / "py"), str(job), "--now", part],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             start_new_session=True)
-        lines.append(f"started now: the {part} pass")
+    for reader in readers:
+        if reader == "aws-page":
+            command = [str(scripts / "aws_target/aws_page.py"), "publish", "--quiet"]
+            name = "the AWS page"
+        else:
+            command = [str(scripts / "maintenance/agent_notes_job.py"), "--now", reader]
+            name = f"the {reader} pass"
+        try:
+            _ = subprocess.Popen([str(scripts / "lib/py"), *command], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as error:
+            lines.append(f"could not start {name}: {error}")
+        else:
+            lines.append(f"started now: {name}")
     return lines
 
 

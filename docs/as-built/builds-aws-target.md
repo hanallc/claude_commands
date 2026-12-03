@@ -1449,7 +1449,11 @@ Yesterday shows the AWS bill so far when its bill has not settled, split by usag
 Yesterday names the highest daily limit of that day from the git history of `aws_target.conf` (List 1042).
 Month to date is the sum of the day cards of the month; the monthly limit counts the amounts inside and outside the daily limit.
 `spend.read_spend` and `spend.month_spend` give these numbers; the buildlog report reads the same functions, so both show the same values. Read the spend on the console AWS page; the `/aws_spend` command was removed on 2026-11-16.
-The day is the UTC day. The hourly buildlog run publishes the page, so the spend is current to the last hour.
+The day is the UTC day.
+The hourly buildlog run collects AWS readings and publishes the page.
+`/tune` and main synchronization also start the AWS page reader when they change its configuration.
+The reader republishes from the saved readings.
+The reader uses `aws_page.conf`, `aws_target.conf`, `build_steps.conf`, `cloud_gate.conf`, `console.conf`, and `hana_aws.conf`.
 After each push to main, `.claude/config/post_push.sh` publishes it again
 when the push changes the page code and the pushing checkout is at the pushed commit, as the promotion step's ~/.claude is.
 The Prices and quotas card follows the Spend card.

@@ -692,13 +692,26 @@ class TuneTests(PublicationTestCase):
 
     def test_the_readers_of_a_changed_file_start_at_once_in_their_own_session(self) -> None:
         repo = self.repository
-        _ = (repo.config.parent / "live_settings.conf").write_text("readers=example:quota other:notes\n")
-        with mock.patch.dict(os.environ, repo.env, clear=True), mock.patch.object(subprocess, "Popen") as started:
-            self.assertEqual(live_settings.start_readers("example"), ["started now: the quota pass"])
-            self.assertEqual(live_settings.start_readers("missing"), [])
-        self.assertEqual(started.call_count, 1)
-        self.assertEqual(started.call_args.args[0][-2:], ["--now", "quota"])
-        self.assertTrue(started.call_args.kwargs["start_new_session"])
+        _ = (repo.config.parent / "live_settings.conf").write_text(
+            "readers=example:quota other:notes accounts:quota cloud_gate:aws-page aws_target:aws-page\n")
+        scripts = Path(live_settings.__file__).resolve().parents[1]
+        notes = (str(scripts / "maintenance/agent_notes_job.py"), "--now", "quota")
+        aws = (str(scripts / "aws_target/aws_page.py"), "publish", "--quiet")
+        for stems, commands, lines in (
+            (("example",), (notes,), ["started now: the quota pass"]),
+            (("missing",), (), []),
+            (("accounts",), (notes,), ["started now: the quota pass"]),
+            (("cloud_gate",), (aws,), ["started now: the AWS page"]),
+            (("cloud_gate", "aws_target", "accounts"), (notes, aws),
+             ["started now: the quota pass", "started now: the AWS page"]),
+        ):
+            with (self.subTest(stems=stems), mock.patch.dict(os.environ, repo.env, clear=True),
+                  mock.patch.object(subprocess, "Popen") as started):
+                self.assertEqual(live_settings.start_readers(*stems), lines)
+                self.assertEqual(started.call_count, len(commands))
+                for call, command in zip(started.call_args_list, commands, strict=True):
+                    self.assertEqual(call.args[0], [str(scripts / "lib/py"), *command])
+                    self.assertTrue(call.kwargs["start_new_session"])
 
     def test_a_change_starts_the_readers_of_its_file(self) -> None:
         with mock.patch.dict(os.environ, self.repository.env, clear=True), \

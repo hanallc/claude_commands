@@ -102,6 +102,13 @@ the main push lock that the merge holds, and pulls main on the Mac. When no
 merge runs, the notes timer adds it. Main never moves under a running merge
 because of a Save.
 
+`readers` in `config/live_settings.conf` lists the jobs to start for each config file.
+Each entry pairs a file stem with a reader name, as in `accounts:quota`.
+`/tune` starts each reader after it writes the value on natedev.
+Main synchronization starts the readers after it applies the changed config files in the live checkout.
+Both start each reader in its own session.
+The `aws-page` reader publishes the AWS page from saved readings and live settings.
+
 ## Checks
 
 `scripts/lib/test_config_form.py` checks the rules above on `git ls-files config/` and on the code under `scripts/`.

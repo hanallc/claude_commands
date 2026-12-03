@@ -83,6 +83,15 @@ class MainSyncTests(unittest.TestCase):
         self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), tip)
         self.assertTrue((self.checkout / "session-state.json").exists())
 
+        with unittest.mock.patch.dict(os.environ, {"CONF_DIR": str(self.checkout / "config")}):
+            (self.writer / "config").mkdir()
+            for name, stems in (("config/cloud_gate.conf", ["cloud_gate"]), ("plain-file", [])):
+                with self.subTest(name=name), unittest.mock.patch.object(live_settings, "start_readers") as start:
+                    tip = self.commit(name)
+                    self.assertEqual(main_sync.sync(self.checkout).state, main_sync.ADVANCED)
+                    self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), tip)
+                    self.assertEqual(start.call_args_list, [unittest.mock.call(stem) for stem in stems])
+
         _ = (self.writer / "a").write_text("updated a")
         _ = git(self.writer, "add", "a")
         _ = git(self.writer, "rm", "b")

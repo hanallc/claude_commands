@@ -1,7 +1,7 @@
 """Check the published AWS table and quota case instructions."""
 
 from collections.abc import Mapping
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -259,6 +259,24 @@ class AwsPageLaunchStateTests(PageCostFixture):
         self.assertEqual((settings.whole('spend_pace_days'), settings.whole('run_cost_days'),
                           settings.number('billed_hours_gap_max_ratio')), (3, 5, 0.2))
         self.assertEqual(conf.read('cloud_gate').words('spot_candidate_regions'), ('us-east-1',))
+
+    def test_quiet_publish_reads_the_changed_gpu_types(self) -> None:
+        from scripts.build_targets import target_config
+
+        folder = self.root / 'page'
+        _ = conf.path('aws_page').write_text(f'output_folder={folder}\n')
+        leaf = folder / aws_page.PAGE_NAME
+        size = 'g6.4xlarge'
+        output = StringIO()
+        with (redirect_stdout(output),
+              mock.patch.object(target_config, 'ssh_target_state_directory', return_value=self.state),
+              mock.patch.object(AwsCli, 'call', side_effect=AssertionError('The page must use saved readings'))):
+            self.assertEqual(aws_page.main(['publish', '--quiet']), 0)
+            self.assertNotIn(size, leaf.read_text())
+            ledger_test_support.text_setting(conf.path('cloud_gate'), 'hana_gpu_instance_types', size)
+            self.assertEqual(aws_page.main(['publish', '--quiet']), 0)
+            self.assertIn(size, leaf.read_text())
+        self.assertEqual(output.getvalue(), '')
 
 
 class AwsPageSpendCardTests(unittest.TestCase):
