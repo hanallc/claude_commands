@@ -36,7 +36,7 @@ WORDS: Mapping[str | type[object], str | WaitWords] = {
     "table": "Build limits by repository and machine",
     "repository": "Repository",
     "local": "natedev",
-    "mac": "Mac",
+    "mac": "mac",
     "aws": "AWS",
     "not_available": "Not available",
     "count": "{used} of {limit}",
