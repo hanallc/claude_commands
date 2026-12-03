@@ -96,6 +96,14 @@ class LogReadProbe:
         return self.content.read(size)
 
 
+def write_fixture_closure(arguments: Sequence[str], *, stdout: BinaryIO,
+                          **_options: object) -> subprocess.CompletedProcess[bytes]:
+    if list(arguments[:2]) != ['nix-store', '--export']:
+        raise AssertionError(f'Unexpected export command: {arguments}')
+    _ = stdout.write(b'fixture closure.export')
+    return subprocess.CompletedProcess(arguments, 0)
+
+
 @final
 class GpuTrialTests(unittest.TestCase):
     root: Path = Path()
@@ -447,12 +455,13 @@ elif name == 'cargo':
                 return 'b' * 40
             return 'fixture rust tools'
 
-        def build(_folder: Path, _source: Path, _env: Mapping[str, str], guest_toolchain: str, *, hana_nextest: bool) -> str:
+        def build(_folder: Path, _source: Path, _env: Mapping[str, str], guest_toolchain: str, *,
+                  hana_nextest: bool) -> trial.BuiltGpuSystem:
             self.assertTrue(hana_nextest)
             self.assertEqual(guest_toolchain, toolchain)
             for name in ('closure.export', 'runtime.env', 'gpu-trial.nix'):
                 _ = (folder / name).write_text('fixture file\n')
-            return '/nix/store/fixture-system'
+            return trial.BuiltGpuSystem('/nix/store/fixture-system', trial.digest(folder / 'closure.export'))
 
         with (mock.patch.object(trial, 'checked', side_effect=checked),
               mock.patch.object(trial, 'scan_toolchain_wrappers'),
@@ -461,6 +470,7 @@ elif name == 'cargo':
             trial.prepare_worker(folder)
         manifest = trial.read_json(folder / 'manifest.json')
         self.assertEqual((manifest['toolchain'], manifest['nextest']), (toolchain, 'cargo-nextest 0.9.143'))
+        self.assertEqual(trial.mapping(manifest['sha256'])['closure.export'], trial.digest(folder / 'closure.export'))
 
     def test_nextest_cli_keeps_real_preparation_hold_progress_on_stderr(self) -> None:
         install_gpu_route_fixture(self.root / 'targets', {'gpu_instance_types': ['g6.2xlarge']})
@@ -794,6 +804,78 @@ elif name == 'cargo':
         self.assertTrue(all(not path.exists() for path in inputs))
         self.assertEqual((folder / 'kept-directory/artifact').read_bytes(), b'fixture data')
         self.assertEqual(trial.read_json(folder / 'inputs-removed.json'), {'at': 2})
+
+    def test_closure_cache_reuses_the_export_and_prunes_only_unlinked_entries(self) -> None:
+        root = trial.trial_root()
+        first, second, third, fourth = (root / name for name in ('first', 'second', 'third', 'fourth'))
+        for folder in (first, second, third, fourth):
+            folder.mkdir(parents=True)
+        roots = ('/nix/store/fixture-b', '/nix/store/fixture-a')
+        changed = ('/nix/store/fixture-c',)
+        latest = ('/nix/store/fixture-d',)
+        with mock.patch.object(subprocess, 'run', side_effect=write_fixture_closure) as export:
+            checksum = trial.cache_closure_export(first, 'nix-store', roots, {})
+            self.assertEqual(trial.cache_closure_export(second, 'nix-store', (*reversed(roots), roots[0]), {}), checksum)
+            self.assertEqual(export.call_count, 1)
+            assert export.call_args is not None
+            self.assertEqual(export.call_args.args, (['nix-store', '--export', *sorted(roots)],))
+            _ = trial.cache_closure_export(third, 'nix-store', changed, {})
+            self.assertEqual(export.call_count, 2)
+            cache = root / trial.CLOSURE_CACHE
+            entry = cache / trial.closure_root_key(roots)
+            shared = entry / 'closure.export'
+            self.assertEqual((entry / 'sha256').read_text(), checksum + '\n')
+            self.assertEqual(shared.stat().st_nlink, 3)
+            for folder in (first, second):
+                path = folder / 'closure.export'
+                self.assertTrue(path.samefile(shared))
+                path.unlink()
+            _ = trial.cache_closure_export(fourth, 'nix-store', latest, {})
+            self.assertEqual(export.call_count, 3)
+        self.assertFalse(entry.exists())
+        self.assertTrue((third / 'closure.export').samefile(cache / trial.closure_root_key(changed) / 'closure.export'))
+
+    def test_interrupted_closure_export_never_publishes_a_partial_entry(self) -> None:
+        folder = trial.trial_root() / 'trial'
+        folder.mkdir(parents=True)
+        roots = ('/nix/store/fixture',)
+
+        def interrupted(_arguments: Sequence[str], *, stdout: BinaryIO, **_options: object) -> None:
+            _ = stdout.write(b'partial')
+            raise KeyboardInterrupt
+
+        cache = trial.trial_root() / trial.CLOSURE_CACHE
+        with mock.patch.object(subprocess, 'run', side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                _ = trial.cache_closure_export(folder, 'nix-store', roots, {})
+        self.assertFalse((folder / 'closure.export').exists())
+        self.assertEqual([path.name for path in cache.iterdir()], ['controller.lock'])
+        with mock.patch.object(subprocess, 'run', side_effect=write_fixture_closure) as export:
+            checksum = trial.cache_closure_export(folder, 'nix-store', roots, {})
+        export.assert_called_once()
+        self.assertEqual(trial.digest(folder / 'closure.export'), checksum)
+        self.assertEqual((folder / 'closure.export').read_bytes(), b'fixture closure.export')
+
+    def test_run_input_cleanup_refuses_a_link_to_a_different_inode(self) -> None:
+        folder = trial.trial_root() / 'trial'
+        folder.mkdir(parents=True)
+        roots = ('/nix/store/fixture',)
+        with mock.patch.object(subprocess, 'run', side_effect=write_fixture_closure):
+            checksum = trial.cache_closure_export(folder, 'nix-store', roots, {})
+        trial.write_json(folder / 'closure.json', {'roots': list(roots)})
+        trial.write_json(folder / 'manifest.json', {'trial': folder.name, 'schema': 2, 'toolchain_source': 'nix',
+                         'state': 'prepared', 'sha256': {'closure.export': checksum}})
+        closure = folder / 'closure.export'
+        foreign = self.root / 'foreign'
+        _ = shutil.copyfile(closure, foreign)
+        closure.unlink()
+        os.link(foreign, closure)
+        identity = trial.validate_prepared(folder).identity
+        with (redirect_stderr(StringIO()), self.assertRaisesRegex(ValueError, 'link to the cached closure')):
+            trial.remove_run_inputs(folder, 1, identity)
+        self.assertTrue(closure.samefile(foreign))
+        self.assertFalse((folder / 'inputs-removal-authorized.json').exists())
+        self.assertFalse((folder / 'inputs-removed.json').exists())
 
     def test_measurement_removes_large_workspaces_on_every_exit(self) -> None:
         source = self.root / 'measurement-source'
@@ -2846,6 +2928,19 @@ sys.exit(status)
                 self.assertIsInstance(settled.state, ledger.GateTerminated)
 
     def test_online_completion_keeps_results_and_removes_large_inputs(self) -> None:
+        closure = self.folder / 'closure.export'
+        closure.unlink()
+        other = self.folder.with_name('another-trial')
+        other.mkdir()
+        roots = ('/nix/store/fixture',)
+        with mock.patch.object(subprocess, 'run', side_effect=write_fixture_closure):
+            checksum = trial.cache_closure_export(self.folder, 'nix-store', roots, {})
+            self.assertEqual(trial.cache_closure_export(other, 'nix-store', roots, {}), checksum)
+        trial.write_json(self.folder / 'closure.json', {'roots': list(roots)})
+        hashes = trial.mapping(self.fake.manifest['sha256'])
+        hashes['closure.json'] = trial.digest(self.folder / 'closure.json')
+        self.assertEqual(hashes['closure.export'], checksum)
+        trial.write_json(self.folder / 'manifest.json', self.fake.manifest)
         self.execute()
         self.assertEqual(trial.read_json(self.folder / 'online-result.json')['status'], 'complete')
         for name in trial.RUN_INPUT_NAMES:
@@ -2855,6 +2950,9 @@ sys.exit(status)
             self.assertTrue((self.folder / 'boxes' / size / 'outcome.json').is_file())
         self.assertIn('GPU size trial', trial.compare(self.folder))
         self.assertEqual(trial.validate_prepared(self.folder).identity.trial_id, 'stable-fixture-trial')
+        cached = self.folder.parent / trial.CLOSURE_CACHE / trial.closure_root_key(roots) / 'closure.export'
+        self.assertTrue((other / 'closure.export').samefile(cached))
+        self.assertEqual(cached.stat().st_nlink, 2)
 
     def test_invalid_online_folders_never_execute_or_remove_inputs(self) -> None:
         nested = trial.trial_root() / 'group/trial'
