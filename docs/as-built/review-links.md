@@ -2133,16 +2133,20 @@ Each item must have every selected tag.
 Type part of a tag in the pop-up box to show only the tags that contain it. Enter selects the first one.
 Select All in the pop-up, or the X on the Tag pill, to clear the tag selection.
 
-The Tags cell of each row also holds the tag field. The open item has no Tags section.
-The field binds at its first focus, and a click in the field does not open or close the row.
+When the item view is closed, the tag field stays in the Tags cell.
+On an open item, the tag editor shows below the title. The pencil stays beside the last word.
+Focus the editor to see existing tags. Type to filter the suggestions and mark the matching letters.
+Use the arrow keys to move the highlight. Press Enter or select a suggestion to add the tag.
+Selecting a tag clears the query.
+The suggestions offer Create for a new tag and scroll when they exceed the available space.
+Select the × on a pill, or press Backspace in the empty field, to remove a tag at once.
+The editor keeps focus after each edit. The suggestions move under the cursor when a pill leaves.
+
+A click in either tag field does not open or close the item.
 The editor reuses signed List action data when the item has it.
 Otherwise, it requests signed data for the keeper and item when the field gets focus.
-Type a tag in the field and press Enter, or select a suggestion.
-The suggestions show matching tags first and offer Create for a new tag.
-The field keeps focus after a save.
 The field shows the tag validation error for invalid text.
 Tags cannot contain Unicode control characters (`Cc`) or lone surrogates (`Cs`).
-Point at a tag and select its ×, or press Backspace in the empty field, to remove a tag.
 The editor offers Undo only for a removal that the server confirms.
 If another session already removed the tag, the editor shows the current tags.
 Select Undo before the notice fades to add the tag again.
@@ -2150,6 +2154,7 @@ The same signed List action path uses `the_list.add_tag` and `the_list.remove_ta
 The List sends tag edits for one item in order and shows the pending count.
 Backspace uses the tag order after the pending edits.
 If a save fails, the List reads the item's current tags.
+If the add fails, the open item editor restores the query and its suggestions if the user has made no newer edit.
 The editor shows a save error only for the latest edit.
 
 Each item shows under one Show chip.
