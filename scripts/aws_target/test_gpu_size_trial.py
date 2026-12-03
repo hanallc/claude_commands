@@ -2098,6 +2098,8 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
 
     def test_hana_resume_uses_the_uploaded_bucket_region_for_signing_and_transfer(self) -> None:
         _ = self.prepare_assigned_trial()
+        rate = Decimal('.02')
+        override_fixture_settings(conf.path('cloud_gate'), f'# range: 0..\ngpu_size_trial.transfer_usd_per_gb={rate}')
         bucket_region = self.worker.gates.api.region
         _, remote, _ = conf.read('cloud_gate').words('spot_candidate_regions')
         self.fake.quotas = {remote: 8}
@@ -2116,7 +2118,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         sizes = ledger.mapping(online['bundle_sizes'])
         size_bytes = sum(ledger.nonnegative_integer(sizes, name) for name in ('closure.export', 'payload.tar'))
         self.assertEqual(booking.gpu_bundle_transfer,
-                         ledger.GpuBundleTransfer(size_bytes, Decimal(size_bytes) * Decimal('0.00000000002')))
+                         ledger.GpuBundleTransfer(size_bytes, size_bytes * rate / 10**9))
         self.assertEqual(online.get('bucket_region'), bucket_region)
         launch, = self.fake.launches
         user_data = ledger.text(launch, 'UserData')
