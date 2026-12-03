@@ -648,6 +648,10 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
     directory = images_root(root)
     unavailable: set[str] = set()
     current = records(root, unavailable=unavailable)
+    registration_snapshot = ""
+    if not unavailable:
+        registered_tokens = " ".join(request_token(token, record["id"]) for record in current)
+        registration_snapshot = f' data-registered-image-tokens="{registered_tokens}"'
     deleted: set[str]
     try:
         deleted = set(image_store.deleted_answer_ids(directory))
@@ -693,6 +697,7 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                + f'<div><div data-images data-refresh-seconds="{refresh_seconds}"'
                + f' data-handled-answers="{" ".join(handled)}"'
                + f' {card_motion.attributes()} data-request-timeout-seconds="{request_timeout}"'
+               + registration_snapshot
                + f' data-discard-drafts="{" ".join(sorted(discard_drafts))}"'
                + f' data-confirmed-drafts="{html.escape(json.dumps(confirmed), quote=True)}"'
                + f' data-waiting-images="{" ".join(waiting)}">'
@@ -1162,6 +1167,8 @@ function readEdit(form, state, edited = false) {
 function restoreForms(root) {
   const editable = new Map(), attempts = new Set();
   const discarded = new Set((root.dataset.discardDrafts || '').split(' '));
+  const registration = root.dataset.registeredImageTokens;
+  const registered = registration === undefined ? null : new Set(registration.split(' '));
   const confirmed = JSON.parse(root.dataset.confirmedDrafts || '{}');
   for (const form of forms(root)) {
     const image = imageId(form), key = attemptKey(form), state = pictureState(image);
@@ -1182,7 +1189,8 @@ function restoreForms(root) {
   for (const [image, state] of pictureStates) {
     if (state.draft) {
       const {words, token, retryAction, retryRound} = state.draft;
-      if (discarded.has(token) || confirmed[token]?.some(([action, round, sent]) =>
+      if (discarded.has(token) || (registered && !registered.has(token)) ||
+        confirmed[token]?.some(([action, round, sent]) =>
         retryAction === action && (retryRound ?? null) === round && words.trim() === sent)) {
         state.draft = null;
         state.draftError = '';

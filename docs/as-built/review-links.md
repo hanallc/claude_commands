@@ -1631,6 +1631,8 @@ A progress record stores the initiator, cause, target, start time, and member or
 Each member result keeps the requested account. An unknown account shows as moving in the Now line.
 A move stops all its members before it starts any of them.
 The writer marks each member **stopped** when its stop ends, and **moved** when it is live on the target (List 1078).
+A member stays **moved** if the move proved it live and a later check reports unknown liveness.
+Proof of an early exit still records a failure.
 The bar shows moved, stopped and stopping members.
 The count line shows "1 starts" or "N start" while stopped members wait to start.
 One Now line names the members that stop; a second names the stopped members that start on the target.
@@ -2149,7 +2151,8 @@ If a save fails, the List reads the item's current tags.
 The editor shows a save error only for the latest edit.
 
 Each item shows under one Show chip.
-New, Working, Delivered and Closed follow the state. Needs me, Blocked and Paused follow the marks.
+New, Working, Delivered and Closed follow the saved state. Needs me, Blocked and Paused follow the marks.
+A Paused mark on a Working item keeps it out of the Working count, including when a producer owes a follow-up.
 Answered includes items with New answer and Answered Question items.
 New also holds Scheduled items, because no one works on them before their start time.
 The scheduler sets Working at the start time.
@@ -2363,7 +2366,9 @@ A segment wraps within a word only if the segment exceeds the available width.
 The Owner menu includes record owners without a current staff row.
 The Producer menu beside it lists each producer that a record names.
 An address with a producer that no record names shows all producers.
-The State column shows the saved state of each item.
+The State column shows the saved state of each item. A Paused mark replaces the Working pill.
+The expanded item and the item on the Delivered page use the same pill.
+State sorting and search use the displayed state for paused work.
 Closing an item clears its unread mark.
 An older address with `show=done` or `state=Closed` opens Closed.
 An older address with `show=unread` or `unread=1` opens All and ignores the retired Unread only filter.
@@ -3646,6 +3651,7 @@ The new server acknowledges a request for an earlier generation when the request
 Mockups and Review check the script version before the snapshot sequence so a rollback can reload the page.
 A reload restores drafts to their live picture forms.
 The tab discards drafts when the snapshot shows that a picture is removed or its answer is complete.
+A complete registration read identifies removed pictures without saved answer records.
 The tab shows saved answers for removed pictures when delivery still needs a retry or uses a pause hold.
 If draft storage fails, the page keeps the drafts in memory and blocks automatic reloads.
 While one request is active for a picture, its submit buttons are disabled.

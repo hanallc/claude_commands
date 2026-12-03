@@ -1383,6 +1383,7 @@ window.fetch = async (url, options) => {
         page = images.render(self.status).decode().replace(
             f'<article data-removed-image="{identity}">', editor + f'<article data-removed-image="{identity}">', 1)
         token = images.request_token(console_token, identity)
+        page = page.replace('data-registered-image-tokens="', f'data-registered-image-tokens="{token} ', 1)
         page = page.replace(f'data-discard-drafts="{token}"', 'data-discard-drafts=""')
         fresh = json.dumps(page).replace("<", r"\u003c")
         drafts = [[identity, {"words": "Keep the title.", "token": token, "round": round_id,
@@ -3302,7 +3303,7 @@ class ImagesServerTests(ImagesFixture):
         url = f"http://127.0.0.1:{self.port}{images.PAGE_PATH}"
         browser = Chrome(self.temporary)
         self.addCleanup(browser.close)
-        for outcome in ("removed", "confirmed", "held"):
+        for outcome in ("removed", "removed without an answer record", "confirmed", "held"):
             with self.subTest(outcome=outcome):
                 identity = self.register()["id"]
                 browser.navigate(url)
@@ -3316,6 +3317,8 @@ class ImagesServerTests(ImagesFixture):
                 self.assertNotIn("exceptionDetails", result, result)
                 if outcome == "removed":
                     images.delete(self.root, identity)
+                elif outcome == "removed without an answer record":
+                    shutil.rmtree(images.images_root(self.root) / identity)
                 else:
                     body = urlencode({"image": identity, "token": token, "action": "approved", "feedback": "Looks good."})
                     if outcome == "held":
