@@ -189,9 +189,9 @@ class MirrorScriptTests(unittest.TestCase):
             tool.chmod(0o755)
         run = subprocess.run
 
-        def on_fake_mac(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+        def on_fake_mac(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[bytes]:
             # The ssh call runs its script here; the process tools answer from the table.
-            return run(["/bin/sh", "-c", arguments[-1]], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            return run(["/bin/sh", "-c", arguments[-1]], stdin=subprocess.DEVNULL, capture_output=True,
                        check=False, timeout=10, env={**os.environ, "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}"})
 
         with mock.patch.object(subprocess, "run", side_effect=on_fake_mac):

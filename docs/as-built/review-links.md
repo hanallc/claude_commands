@@ -4298,7 +4298,10 @@ The console news record supplies the sparkle marks for the page and its new rows
 The navigation hides its mark while Delivered is open.
 Delivered records the displayed keys after the focused page shows the rows.
 The navigation reads the current version record for the Delivered mark.
-The item number opens Studio at the item in the console shell.
+Click the Studio chevron, item number or row to open or hide the List item.
+The chevron points down when the item is open and right when it is closed.
+Close item and Park hide the item after the save.
+The row can open the item again.
 Clear and Clear all use the Settings Undo time and the version record's clear endpoint.
 The server checks the clear form before it accepts a hold.
 After a restart, the server releases that hold if the revision still matches.

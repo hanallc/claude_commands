@@ -14,6 +14,7 @@ import socket
 import os
 import runpy
 import select
+import shlex
 import signal
 import subprocess
 import sys
@@ -3272,12 +3273,15 @@ fi
 
         def shell(arguments: list[str], **options: object) -> subprocess.CompletedProcess[str]:
             self.assertEqual((arguments[0], arguments[-2]), ("ssh", "claim-mac"))
-            if "dispatch_mac_id=" not in arguments[-1]:
-                return self.run_private_shell(arguments[-1], self.root)
-            _, script, limit, _ = arguments[-1].rsplit(" ", 3)
-            self.assertNotIn("kill ", bytes.fromhex(script).decode())
-            self.assertEqual(float(limit), options["timeout"])
-            return self.run_private_shell(arguments[-1], self.root)
+            command = arguments[-1]
+            if "dispatch_mac_id=" in command:
+                _, _, _, fence, _, script, limit, machine = shlex.split(command)
+                self.assertTrue(Path(bytes.fromhex(fence).decode()).is_relative_to(
+                    Path(".local/state/mac-test/dispatch-fences")))
+                self.assertEqual(machine, self.machine_id)
+                self.assertNotIn("kill ", bytes.fromhex(script).decode())
+                self.assertEqual(float(limit), options["timeout"])
+            return self.run_private_shell(command, self.root)
 
         with mock.patch.object(copies, "remote_registry", return_value=self.root / "mirror-registry"), \
              mock.patch.dict(os.environ, {"PATH": f"{self.root}:{os.environ['PATH']}"}), \
@@ -3317,8 +3321,8 @@ fi
                                               self.root, mac_scope=claim.scope), "busy")
 
         ended = offload.LeftoversEnded()
-        answer = f"dispatch_mac_id={self.machine_id}\nleftovers=0\nrc=0\n"
-        answer += f"dispatch_start_settled={claim_state.pending_start_key(identity)}\n"
+        answer = (f"dispatch_mac_id={self.machine_id}\n"
+                  + f"dispatch_start_settled={claim_state.pending_start_key(identity)}\nleftovers=0\nrc=0\n")
         with (mock.patch.object(offload, "mac_cleanup_lease"),
               mock.patch.object(offload, "read_leftovers", side_effect=(
                   offload.LeftoverObservation(offload.LeftoverCheckFailed("fixture unreachable"), ""),
@@ -3470,8 +3474,8 @@ fi
 
         self.assertEqual(reply(), {"repositories": ["hana"], "mirrors": [],
                                    "holders": {"hana": {"session": "holder-session", "what": "alpha tests"}}})
-        observed = (f"dispatch_mac_id={self.machine_id}\nleftovers=0\nrc=0\n"
-                    + f"dispatch_start_settled={claim_state.pending_start_key(identity)}\n")
+        observed = (f"dispatch_mac_id={self.machine_id}\n"
+                    + f"dispatch_start_settled={claim_state.pending_start_key(identity)}\nleftovers=0\nrc=0\n")
         with (mock.patch.object(offload, "mac_cleanup_lease"),
               mock.patch.object(eligibility, "read_connection_settings"),
               mock.patch.object(offload, "read_leftovers",
@@ -3833,7 +3837,7 @@ fi
         with self.subTest(activity_bytes=True):
             _ = self.write_claim(idle_since="2026-10-13T12:00:00+00:00")
             with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
-                    ["ssh"], 0, stdout="active=3\nwork=3\nrc=0\n", stderr="")):
+                    ["ssh"], 0, stdout=b"active=3\nwork=3\nrc=0\n", stderr=b"")):
                 _ = self.watch_once()
             current = self.read_claim()
             transfers = cast(list[dict[str, object]], current["transfers"])
@@ -4595,7 +4599,7 @@ fi
         config = mac_test.read_config()
         for answer, expected in (("active=0\nwork=0\nrc=0\n", mac_test.MacIdle()), ("active=3\nwork=3\nrc=0\n", mac_test.MacActive(3, 3))):
             with self.subTest(answer=answer), mock.patch.object(
-                subprocess, "run", return_value=subprocess.CompletedProcess([], 0, answer, ""),
+                subprocess, "run", return_value=subprocess.CompletedProcess([], 0, answer.encode(), b""),
             ) as run:
                 self.assertEqual(mac_test.check_mac_activity(config, "claim-host"), expected)
                 run.assert_called_once()
@@ -4605,13 +4609,13 @@ fi
         for answer in ("active=0\n", "rc=0\n", "active=-1\nrc=0\n", "active=x\nrc=0\n", "active=0\nrc=1\n",
                        "active=3\nwork=x\nrc=0\n", "active=0\nwork=1\nrc=0\n", "active=3\nwork=-1\nrc=0\n"):
             with self.subTest(answer=answer), mock.patch.object(
-                subprocess, "run", return_value=subprocess.CompletedProcess([], 0, answer, ""),
+                subprocess, "run", return_value=subprocess.CompletedProcess([], 0, answer.encode(), b""),
             ):
                 self.assertIsInstance(mac_test.check_mac_activity(config, "claim-host"), mac_test.ActivityCheckFailed)
         for error in (OSError("ssh cannot start"), subprocess.TimeoutExpired("ssh", 10)):
             with self.subTest(error=error), mock.patch.object(subprocess, "run", side_effect=error):
                 self.assertIsInstance(mac_test.check_mac_activity(config, "claim-host"), mac_test.ActivityCheckFailed)
-        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 255, "active=0\nrc=0\n", "unreachable")):
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 255, b"active=0\nrc=0\n", b"unreachable")):
             self.assertIsInstance(mac_test.check_mac_activity(config, "claim-host"), mac_test.ActivityCheckFailed)
 
     def test_idle_alert_config_uses_shipped_values_and_rejects_invalid_overrides(self) -> None:
