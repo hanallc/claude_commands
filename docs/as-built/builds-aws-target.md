@@ -30,7 +30,7 @@ The sender runs after the ledger lock releases.
 The gate placement child saves the notice and returns the refusal.
 The parent publishes the spending answer before it starts a background sender.
 Placement and reload can finish while the sender runs.
-The account refresh retries pending notices.
+The account refresh retries pending spending notices before it makes a paid read.
 After the sender releases the delivery lock, it checks for notices that arrived during delivery.
 It makes this check even if a delivery confirmation fails to save.
 The Hana placement preview and start check share one budget notice per day.
@@ -42,7 +42,8 @@ The Hana notice reads "The daily Hana limit for <day> applies."
 The guard retries a failed notice after its saved retry deadline if the accounting period is still open.
 The guard rounds the saved retry deadline up to a whole second for older readers.
 The guard attempts the first send even after the accounting period ends.
-An ended period cannot replace an active alert.
+The alert writer checks the period end under the lock before it replaces the record.
+An active monthly alert takes priority over a daily alert on row 21.
 The guard marks a failed notice as expired when its accounting period ends.
 The ledger records an expired notice as `"delivery": "delivered"` with `"expired": true`.
 Older readers treat the record as delivered.

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, time as day_time, timedelta
@@ -29,7 +29,7 @@ from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAIL
                                              OutsideDailyLimit, daily_limit_scope)
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive
-from scripts.lib import conf, machines, user_zone
+from scripts.lib import atomic_file, conf, machines, user_zone
 from scripts.alerts import active, switch
 from scripts.aws_target import hana_result, remote
 from scripts.message import send_result, session_send
@@ -2049,9 +2049,12 @@ def send_read_limit_notice(settings: SpendingSettings, now: int, reads: int,
     return _send_cost_notice(settings, f'aws-paid-calls-limit:{day}', message)
 
 
+CostNoticeReceipt = Literal['sent', 'skipped']
+
+
 def send_read_failure_notice(settings: SpendingSettings, failed_at: int, error: str,
                              last_good: ChargeRead | MeasurementUnavailable, *,
-                             on_sent: Callable[[str], None] | None = None) -> bool:
+                             on_sent: Callable[[str, CostNoticeReceipt], None] | None = None) -> bool:
     """Send the notice of the failed read that starts a failure streak; a good read ends the streak (List 947).
 
     A switched-off alert counts as sent."""
@@ -2069,7 +2072,7 @@ def send_read_failure_notice(settings: SpendingSettings, failed_at: int, error: 
 
 
 def _send_cost_notice(settings: SpendingSettings, key: str, message: str, *,
-                      on_sent: Callable[[str], None] | None = None) -> bool:
+                      on_sent: Callable[[str, CostNoticeReceipt], None] | None = None) -> bool:
     """Send one Cost Explorer notice for this key."""
     try:
         result = subprocess.run(session_send.send_argv(
@@ -2081,11 +2084,12 @@ def _send_cost_notice(settings: SpendingSettings, key: str, message: str, *,
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     if isinstance(outcome, send_result.UnconfirmedSendOutcome):
         return False
-    if outcome.header.outcome in ('sent', 'kept', 'skipped'):
-        if on_sent is not None and outcome.header.outcome == 'sent':
-            on_sent(settings.cost_explorer_change_recipient)
+    receipt = outcome.header.outcome
+    if receipt in ('sent', 'kept', 'skipped'):
+        if on_sent is not None and receipt in ('sent', 'skipped'):
+            on_sent(settings.cost_explorer_change_recipient, receipt)
         return True
-    if outcome.header.outcome == 'queued':
+    if receipt == 'queued':
         from scripts.message.send import once_accepted
 
         return once_accepted(key)
@@ -2902,6 +2906,10 @@ def limit_period_end(event: LimitEvent, zone: ZoneInfo) -> int:
     return int(datetime(year + month // 12, month % 12 + 1, 1, tzinfo=zone).timestamp())
 
 
+class _SpendingAlertReplacementRefused(Exception):
+    """The alert period ended or an active monthly alert has priority."""
+
+
 def record_limit_alert(event: LimitEvent, notice: str) -> None:
     """Show the spending limit as active on the Alerts page until its period ends."""
     try:
@@ -2915,11 +2923,28 @@ def record_limit_alert(event: LimitEvent, notice: str) -> None:
         until = limit_period_end(event, zone)
         if time.time() >= until:
             return
-        active.record(_limit_alert_number(event), active.ActiveAlert(
+        number = _limit_alert_number(event)
+        record = active.ActiveAlert(
             happened=f"AWS spend reached the {event.period} limit: ${event.estimate_usd:.2f} of ${event.limit_usd:.2f}.",
             since=event.at, action=action, notice=notice,
             sent_to=event.recipient, clears=f"The {event.period} period ends, or nate raises the limit.",
-            until=until))
+            until=until)
+
+        def check_replacement() -> None:
+            if event.period == "daily":
+                current = active.active().get(number)
+                if current is not None and current.happened.startswith("AWS spend reached the monthly limit:"):
+                    raise _SpendingAlertReplacementRefused
+            if time.time() >= until:
+                raise _SpendingAlertReplacementRefused
+
+        path = active.folder() / f"{number}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with exclusive(path.with_suffix(".lock")):
+            atomic_file.write_text_atomic(path, json.dumps(asdict(record), indent=1) + "\n", new_file_mode=0o644,
+                                          before_replace=check_replacement)
+    except _SpendingAlertReplacementRefused:
+        return
     except (OSError, ValueError, conf.Unusable) as error:
         print(f"ledger: cannot record the Alerts page state: {error}", file=sys.stderr)
 
@@ -3773,18 +3798,14 @@ class CostLedger:
         Only the hourly account refresh calls this. A failed read is saved with its fee, and the caller gets the error,
         so a refused key still stops every later call. The saved bills stay the last good bill.
         """
-        started = time.monotonic()
-        configuration = conf.read(settings_path)
-        settings = read_settings(configuration)
+        self.deliver_limit_notices(settings_path, now)
+        settings = read_settings(conf.read(settings_path))
         day = charge_period_day(now)
         start, end = period_bounds(day, ZoneInfo('UTC'))
         lookback_day = (day - timedelta(days=settings.cost_explorer_lookback_days - 1)).isoformat()
         start -= (settings.cost_explorer_watch_days - 1) * 86400
-        with ExitStack() as notices, self._account_refresh_lock():
+        with self._account_refresh_lock():
             with self._locked() as state:
-                if any(event.delivery is DeliveryState.PENDING for event in state.events):
-                    _ = notices.callback(lambda: self.deliver_limit_notices(
-                        settings_path, now + (time.monotonic() - started)))
                 # Reconcile saved days before checking when the next read is due.
                 last_good, complete = self._recover_saved_bills(state, settings)
                 due = not (complete and isinstance(last_good, ChargeRead)
@@ -3914,9 +3935,10 @@ class CostLedger:
             if previous is not None and previous.since == notice.at:
                 sent_to = previous.sent_to
 
-        def mark_sent(recipient: str) -> None:
+        def mark_sent(recipient: str, receipt: CostNoticeReceipt) -> None:
             nonlocal sent_to
-            sent_to = recipient
+            if receipt == 'sent' or not sent_to:
+                sent_to = recipient
 
         try:
             if isinstance(notice, ChargeReadNoticeDelivered):

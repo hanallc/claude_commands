@@ -2314,6 +2314,7 @@ class LedgerTests(CostFixture):
                 self.assertEqual(recorded, sent_to)
                 if retry:
                     self.assertEqual(self.book.read_snapshot().charge_read_notice, ledger.ChargeReadNoticePending(at))
+                    self.text_setting('cost_explorer_change_recipient', 'changed-recipient')
                     skipped = subprocess.CompletedProcess[str]([], 0, 'SKIPPED: the earlier copy has durable acceptance', '')
                     fresh = ledger.CostLedger(self.state)
                     with (mock.patch.object(switch, 'allowed', return_value=True),
@@ -2325,6 +2326,34 @@ class LedgerTests(CostFixture):
                     self.assertEqual(fresh.read_snapshot().charge_read_notice, ledger.ChargeReadNoticeDelivered(at, recipient))
                 self.book.probe_charges(self.settings, lambda: at + 2, lambda _start, _end, _at, _fee: ())
             at += 60
+
+    def test_skipped_cost_read_alert_recovers_the_recipient_without_an_active_record(self) -> None:
+        at = self.start + 60
+        recipient = conf.read(self.settings).text('cost_explorer_change_recipient')
+        failure = mock.Mock(side_effect=ledger.ChargeReadError('The read failed', Decimal(0)))
+
+        def interrupt_confirmation(path: Path, content: str) -> None:
+            if path == self.book.path and '"sent_to"' in content:
+                raise SystemExit(124)
+            write_text_atomic(path, content)
+
+        sent = subprocess.CompletedProcess[str]([], 0, 'SENT: fixture', '')
+        with (mock.patch.object(switch, 'allowed', return_value=True),
+              mock.patch.object(subprocess, 'run', return_value=sent),
+              mock.patch.object(ledger, 'write_text_atomic', side_effect=interrupt_confirmation),
+              mock.patch.object(active, 'record'), self.assertRaises(SystemExit)):
+            self.book.probe_charges(self.settings, lambda: at, failure)
+        self.assertEqual(self.book.read_snapshot().charge_read_notice, ledger.ChargeReadNoticePending(at))
+        self.assertNotIn(68, active.active(at))
+
+        skipped = subprocess.CompletedProcess[str]([], 0, 'SKIPPED: the earlier copy has durable acceptance', '')
+        with (mock.patch.object(switch, 'allowed', return_value=True),
+              mock.patch.object(subprocess, 'run', return_value=skipped) as retry,
+              self.assertRaises(ledger.ChargeReadError)):
+            self.book.probe_charges(self.settings, lambda: at + 1, failure)
+        retry.assert_called_once()
+        self.assertEqual(self.book.read_snapshot().charge_read_notice, ledger.ChargeReadNoticeDelivered(at, recipient))
+        self.assertEqual(active.active(at + 1)[68].sent_to, recipient)
 
     def test_notice_error_preserves_the_aws_error_and_credential_hold(self) -> None:
         at = self.start + 60
@@ -3079,6 +3108,31 @@ class LedgerTests(CostFixture):
         event, = self.book.read_snapshot().events
         self.assertIs(event.delivery, ledger.DeliveryState.DELIVERED)
 
+    def test_account_refresh_sends_spending_notices_before_the_paid_read(self) -> None:
+        at = self.start + 60
+        daily = ledger.LimitEvent('daily:2026-01-15', at, 'daily', Decimal(20), Decimal(10), 'builds', 10)
+        hana = replace(daily, event_id='daily Hana:2026-01-15', period='daily Hana')
+        self.assertTrue(self.book.save_limit_events((daily, hana)))
+        order: list[str] = []
+
+        def send_spending_notice(event: ledger.LimitEvent) -> bool:
+            order.append(event.event_id)
+            return True
+
+        def fetch(_start: int, _end: int) -> Sequence[ledger.ChargeRead]:
+            order.append('paid read')
+            raise ledger.ChargeReadError('The read failed', Decimal(0))
+
+        def send_failure_notice(*_args: object, **_kwargs: object) -> bool:
+            order.append('read failure notice')
+            return True
+
+        with (mock.patch.object(ledger, 'send_limit_event', side_effect=send_spending_notice),
+              mock.patch.object(ledger, 'send_read_failure_notice', side_effect=send_failure_notice),
+              self.assertRaises(ledger.ChargeReadError)):
+            _ = self.book.refresh_charges(self.settings, at, fetch)
+        self.assertEqual(order, [daily.event_id, hana.event_id, 'paid read', 'read failure notice'])
+
     def test_repeated_bill_reconciliation_never_reduces_or_duplicates_charges(self) -> None:
         self.running(self.start)
         now = self.start + 3600
@@ -3696,6 +3750,32 @@ class LedgerTests(CostFixture):
         self.assertEqual(sent, [f"aws-limit:{monthly.event_id}", f"aws-limit:{daily.event_id}"])
         self.assertEqual([event.delivery for event in self.book.read_snapshot().events],
                          [ledger.DeliveryState.DELIVERED, ledger.DeliveryState.DELIVERED])
+
+    def test_daily_alert_rechecks_expiry_and_monthly_priority_before_replacement(self) -> None:
+        midnight = self.start + 86400
+        monthly = ledger.LimitEvent('monthly:2026-01', midnight - 1, 'monthly', Decimal(30), Decimal(20), 'builds', 10)
+        daily = replace(monthly, event_id='daily:2026-01-15', period='daily')
+        now = midnight - 1
+        fchmod = os.fchmod
+
+        def cross_midnight(descriptor: int, mode: int) -> None:
+            nonlocal now
+            fchmod(descriptor, mode)
+            now = midnight
+
+        with mock.patch.object(time, 'time', side_effect=lambda: now):
+            with self.subTest('midnight while writing'):
+                with mock.patch.object(os, 'fchmod', side_effect=cross_midnight):
+                    ledger.record_limit_alert(daily, 'Daily notice')
+                self.assertEqual(now, midnight)
+                self.assertFalse((active.folder() / '21.json').exists())
+
+            with self.subTest('live monthly alert'):
+                now = midnight - 1
+                ledger.record_limit_alert(monthly, 'Monthly notice')
+                saved = active.active(now)[21]
+                ledger.record_limit_alert(daily, 'Daily notice')
+                self.assertEqual(active.active(now)[21], saved)
 
     def test_hana_limit_notice_uses_its_alert_switch(self) -> None:
         event = ledger.LimitEvent("daily Hana:2026-01-15", self.start, "daily Hana",
