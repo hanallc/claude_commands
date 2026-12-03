@@ -308,7 +308,7 @@ LogEntry = TypedDict("LogEntry", {"time": str, "machine": str, "from": str, "to"
                                   "via": NotRequired[Literal["postmaster", "relay", "queue"]],
                                   "postmaster": NotRequired[postmaster.PostmasterStatus],
                                   "seconds": NotRequired[float], "human": NotRequired[bool], "receiver": NotRequired[str],
-                                  "sender_native_id": NotRequired[str]})
+                                  "sender_native_id": NotRequired[str], "review_ask": NotRequired[str]})
 
 
 class RelayTextDifference(TypedDict):
@@ -772,6 +772,7 @@ class Message:
         default_factory=NoDirectRelayClaim, compare=False, repr=False)
     message_kind: review_hold.SessionMessageKind = review_hold.SessionMessageKind.ORDINARY
     acceptance: SendAcceptance = field(default=OrdinarySendAcceptance(), compare=False, repr=False)
+    review_ask: str = ""
 
     def __post_init__(self) -> None:
         if not self.shown_sender:
@@ -1258,6 +1259,7 @@ class Options(NamedTuple):
     producer_release: review_hold.ReservedMessageBatch | LegacyReviewDelivery | review_hold.NoReservedMessageBatch = review_hold.NoReservedMessageBatch.EMPTY
     message_kind: review_hold.SessionMessageKind = review_hold.SessionMessageKind.ORDINARY
     acceptance: SendAcceptance = OrdinarySendAcceptance()
+    review_ask: str = ""
 
     @property
     def to(self) -> str:
@@ -1938,6 +1940,8 @@ def log(message: Message, result: Result, at: datetime, route: Route = NO_CLAUDE
                        else "", "text": message.text, "outcome": result.outcome, "detail": result.detail}
     entry["sender_native_id"] = sender_native_id(message.stamp)
     entry["human"] = message.human
+    if message.review_ask:
+        entry["review_ask"] = message.review_ask
     if isinstance(route, ClaudeRoute):
         entry["via"] = route.via
         entry["postmaster"] = route.postmaster
@@ -5970,6 +5974,7 @@ def parse(argv: list[str]) -> Options:
     _ = parser.add_argument("--human", action="store_true", help="the message was written by a person, including a verbatim human relay")
     _ = parser.add_argument("--no-accounting", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--review-delivery", action="store_true", help=argparse.SUPPRESS)
+    _ = parser.add_argument("--review-ask", help=argparse.SUPPRESS)
     _ = parser.add_argument("--report-recipient", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--forwarded-shown-sender", help=argparse.SUPPRESS)
     _ = parser.add_argument("--forwarded-sender-stamp", help=argparse.SUPPRESS)
@@ -6151,7 +6156,7 @@ def parse(argv: list[str]) -> Options:
                       recipient_identity=LogicalRecipientIdentity(recipient_key) if recipient_key else TransportRecipientIdentity(),
                       review_delivery=get["review_delivery"] is True, urgent=get["urgent"] is True,
                       skip_closed=get["skip_closed"] is True, user_asked=get["user_asked"] is True,
-                      once_per_key=get["once_per_key"] is True,
+                      once_per_key=get["once_per_key"] is True, review_ask=optional_str(get["review_ask"]) or "",
                       message_kind=cast(review_hold.SessionMessageKind, get["message_kind"]))
     if options.skip_closed and (not to.startswith("codex:") or not isinstance(selection, RosterLookup)):
         parser.error("--skip-closed needs a codex: thread address")
@@ -7221,7 +7226,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                       review_batch=batch_delivery,
                       urgent=(options.urgent and (claude_route or claude_worker)
                               or isinstance(producer_release, review_hold.ReservedMessageBatch) and bool(producer_release.urgent_id)),
-                      once_per_key=options.once_per_key, message_kind=options.message_kind, acceptance=options.acceptance)
+                      once_per_key=options.once_per_key, message_kind=options.message_kind,
+                      acceptance=options.acceptance, review_ask=options.review_ask)
     if claude_route and fixed:
         assert isinstance(mailbox, StaffClaudeRecipient)
         plan = _claude_delivery_plan(message, mailbox, registry, running)
