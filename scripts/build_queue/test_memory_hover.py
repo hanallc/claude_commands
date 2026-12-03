@@ -191,10 +191,12 @@ def write_running_card_fixture(folder: Path) -> None:
         fixture.setUp()
         _, remote = fixture.unitless_gpu_and_scaler_pages()
         guest = fixture.guest_gate_page()
+        preparation = fixture.gpu_preparation_page()
     finally:
         fixture.doCleanups()
     _ = (folder / "running_card.json").write_text(memory_feed.page_json(remote))
     _ = (folder / "running_card_guest.json").write_text(memory_feed.page_json(guest))
+    _ = (folder / "running_card_preparation.json").write_text(memory_feed.page_json(preparation))
 
 
 class EvaluatorReply(TypedDict, total=False):
@@ -1065,7 +1067,12 @@ const run = {...guest, key:'layout-run', guest_run:undefined, machine:'hana-gpu'
   title:{unit:'',step:'research · test affected and selected modules'}, started_at:reading.read_at - 2340,
   run_folder:{kind:'RunFolderNotReported'}, targets:[], runs_on:'', because:''};
 const ram = {...reading.ram, build_covered_bytes:0, queued_builds_bytes:0, room_bytes:8 * GIB};
-render({...reading, ram, walk:[run, guest], waiters:[], held_places:[]});
+const waiters = Array.from({length:36}, (_, index) => ({
+  key:'layout-wait-' + index, name:'fixture: build', since:reading.read_at - 30, need:2,
+  move:{row_id:'layout-wait-' + index},
+}));
+queueHighlight = waiters[0].move.row_id;
+render({...reading, ram, walk:[run, guest], waiters, held_places:[]});
 document.body.style.paddingBottom = '100vh';
 const row = document.querySelector('tr[data-tip="row:layout-run"]');
 const neighbor = document.querySelector('tr[data-tip="row:' + guest.key + '"]');
@@ -1082,8 +1089,11 @@ const lines = new Set([...range.getClientRects()].map(box => box.top));
 const heading = document.querySelector('.queue-title');
 const bar = heading.parentElement.querySelector('.roomb');
 const titleStatus = bounds(tip.querySelector('dd.title'));
+const highlighted = document.querySelector('.wrow.queue-highlight');
+const band = document.querySelector('.queue-emphasis');
 document.querySelector('#result').textContent = JSON.stringify({
   rowOverlap:overlaps(card, bounds(row)) || overlaps(card, bounds(neighbor)),
+  highlightOffset:Math.round(bounds(band).top - bounds(highlighted).top),
   titleLines:lines.size, titleStatusOverlap:overlaps(range.getBoundingClientRect(), titleStatus),
   headingOverlap:[...heading.children].some(text => overlaps(bounds(text), bounds(bar))),
   titleWidth:bounds(title).width, textWidth:range.getBoundingClientRect().width,
@@ -1101,7 +1111,8 @@ document.querySelector('#result').textContent = JSON.stringify({
         output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
         measured = cast(dict[str, object], json.loads(output))
         self.assertNotIn("error", measured, measured)
-        for check, expected in (("rowOverlap", False), ("titleLines", 1), ("titleStatusOverlap", False),
+        for check, expected in (("rowOverlap", False), ("highlightOffset", 0),
+                                ("titleLines", 1), ("titleStatusOverlap", False),
                                 ("headingOverlap", False)):
             with self.subTest(check=check):
                 self.assertEqual(measured[check], expected, measured)

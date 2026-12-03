@@ -74,7 +74,7 @@ from scripts.buildlog import repository, store
 from scripts.lib import test_phase
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER, MAC_LINUX_START_UNCONFIRMED
-from scripts.lib.build_steps import gate_job_from_process
+from scripts.lib.build_steps import StepNames, gate_job_from_process, read_step_names
 
 from scripts.build_queue.scope_activity import (
     IdleService, LiveBuildRun, NoLiveBuildRun, NotServiceSlice, RunningServiceJob, WaitingServiceJob, UnmatchedServiceJob,
@@ -5129,6 +5129,7 @@ class AdmissionServer:
         local_owners = {(row["pid"], row["start_time"]): index for row, index in
                         zip(reading.explanation.decided_from.reservations, local_indices, strict=True)}
         preparations: dict[int, records.RunningStep] = {}
+        preparation_names = None
         # The build runs whose current step runs on another machine (List 718).
         remote_runs: set[tuple[int, str]] = set()
         now = self.clock.now()
@@ -5174,8 +5175,17 @@ class AdmissionServer:
                     and (index := local_owners.get((holder.pid, holder.start_time))) is not None):
                 if current:
                     local_step = reading.view.running[index]
-                    preparations[index] = replace(local_step, project=project, job=job, route=request.route,
-                                                  assignment_target=assignment.destination.target)
+                    title = local_step.what
+                    if project and isinstance(job, StepJob):
+                        if preparation_names is None:
+                            try:
+                                preparation_names = read_step_names()
+                            except conf.Unusable:
+                                preparation_names = StepNames({})
+                        title = f"{project} · {preparation_names.shown(job.step)}"
+                    # Kill uses the local job from the reservation.
+                    preparations[index] = replace(local_step, project=project, route=request.route,
+                                                  assignment_target=assignment.destination.target, what=title)
                 continue
             permission = saved.permission
             consumed = (current and self.current_assignments.get(assignment.episode) == key

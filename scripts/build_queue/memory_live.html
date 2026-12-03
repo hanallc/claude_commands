@@ -283,6 +283,7 @@ __PAGE_FRAME_STYLE__
 .machine-icon.dim { opacity: 0.5; }
 /* nate, 12-01 (List 1080): a waiting row's dim icons have the same box as the running icon. */
 .machine-icon:is(.run, .dim) { background: color-mix(in srgb, var(--ink) 7%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 16%, transparent); }
+.machine-icon.run { box-shadow: 0 0 0 1px var(--ink-3); }
 .walk-table th.machine svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; vertical-align: -3px; }
 .scale { margin-right: var(--bar-details); margin-left: calc(var(--amt) + var(--gap)); font-size: 0.75rem; color: var(--ink-2); margin-top: 6px; }
 .ticks { position: relative; height: 16px; }
@@ -426,7 +427,7 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .row-memory { min-width: 0; }
 .cloud-status .cap { color: var(--cap); }
 .amounts { position: relative; height: 16px; margin-top: 2px; color: var(--ink-2); font-size: 0.7rem; line-height: 14px; font-variant-numeric: tabular-nums; }
-.walk-chart .row-memory .amounts { font-size: 0.8125rem; }
+.walk-chart .row-memory:not(.cloud-status) .amounts { font-size: 0.8125rem; }
 .cloud-status .amounts { height: auto; min-height: 16px; overflow-wrap: anywhere; }
 .bar-amount { position: absolute; white-space: nowrap; cursor: help; }
 .walk-table tr.wait-first > * { border-top: 1px solid var(--line); }
@@ -523,7 +524,7 @@ body:has(.queue-lift) #tip { visibility: hidden; }
   background: transparent; color: inherit; font: inherit; font-weight: 600; cursor: pointer; }
 .kill-buttons [type=submit] { background: #b83126; border-color: #b83126; color: white; }
 .row-add { display: grid; place-items: center; width: 22px; height: 22px;
-  padding: 0; border: 1px solid var(--line); border-radius: 5px; background: var(--card); color: var(--ink-2); cursor: pointer; }
+  padding: 0; border: 1px solid var(--ink-3); border-radius: 5px; background: var(--card); color: var(--ink-2); cursor: pointer; }
 .row-add:is(:hover, :focus-visible) { color: var(--accent); border-color: currentColor; }
 .row-add svg { width: 14px; height: 14px; }
 .walk-table .row-action { padding-inline: 12px 0; }
@@ -2510,7 +2511,7 @@ function durationMinutes(minutes) {
   return part ? `${whole} ${part}` : whole;
 }
 // Put the tooltip above the pointer, or below it near the top, and keep it inside the window.
-function placeTipAt(tip, x, y, fit, anchor, clearOf) {
+function placeTipAt(tip, x, y, fit, anchor, rows) {
   const {clientWidth, clientHeight} = document.documentElement;
   const inset = 8;
   const maxHeight = Math.max(0, clientHeight - 2 * inset);
@@ -2537,13 +2538,12 @@ function placeTipAt(tip, x, y, fit, anchor, clearOf) {
     left = bounds.right + inset <= rightEdge ? bounds.right + inset : bounds.left - inset - w;
     top = bounds.top - 4;
   }
-  if (clearOf) {
+  if (rows) {
     // Keep the tooltip clear of the rows when it fits beside them.
-    const bounds = clearOf.getBoundingClientRect();
-    if (bounds.top - h - inset >= inset) top = bounds.top - h - inset;
-    else if (bounds.bottom + h + 2 * inset <= clientHeight) top = bounds.bottom + inset;
-    else if (bounds.right + inset <= rightEdge) left = bounds.right + inset;
-    else if (bounds.left - w - inset >= inset) left = bounds.left - w - inset;
+    if (rows.top - h - inset >= inset) top = rows.top - h - inset;
+    else if (rows.bottom + h + 2 * inset <= clientHeight) top = rows.bottom + inset;
+    else if (rows.right + inset <= rightEdge) left = rows.right + inset;
+    else if (rows.left - w - inset >= inset) left = rows.left - w - inset;
   }
   tip.style.left = `${Math.max(inset, Math.min(left, rightEdge))}px`;
   tip.style.top = `${Math.max(inset, Math.min(top, clientHeight - h - inset))}px`;
@@ -2739,13 +2739,21 @@ function fitProgramCharts(box) {
   programChartWidth = width;
   box.innerHTML = currentBuildsTooltip(tips.key());
 }
+function runningRowBounds(key) {
+  if (!/^(call:)?row:/.test(key)) return null;
+  const rows = [...$("walk").querySelectorAll('.wrow[data-run], .walk-table tr[data-tip^="row:"]')]
+    .map(row => row.getBoundingClientRect());
+  if (!rows.length) return null;
+  return {top:Math.min(...rows.map(row => row.top)), bottom:Math.max(...rows.map(row => row.bottom)),
+    left:Math.min(...rows.map(row => row.left)), right:Math.max(...rows.map(row => row.right))};
+}
 const tips = hoverTips(tip, key => {
   if (key === "pill" && document.getElementById("builds-swap-dialog").open) return "";
   const host = document.querySelector("dialog[open]") ?? document.body;
   if (tip.parentElement !== host) host.append(tip);
   tip.toggleAttribute("data-running", key.startsWith("row:"));
   return currentBuildsTooltip(key);
-}, fitProgramCharts, undefined, key => /^(call:)?row:/.test(key) ? $("walk") : null);
+}, fitProgramCharts, undefined, runningRowBounds);
 const showTip = tips.show, hideTip = tips.hide;
 document.getElementById("pill").addEventListener("click", hideTip);
 function placeTip(x, y) { placeTipAt(tip, x, y); }
@@ -4486,6 +4494,10 @@ function fitWalkDetails() {
     row.style.minHeight = `${heights[index]}px`;
     metadata.style.height = `${heights[index]}px`;
   });
+}
+
+function fitQueueEmphasis() {
+  const walk = $("walk");
   walk.querySelectorAll(".queue-emphasis").forEach(node => node.remove());
   const fields = [...walk.querySelectorAll(".wrow.queue-lift, .wrow.queue-highlight")].map(row => {
     const field = document.createElement("div");
@@ -4742,6 +4754,7 @@ function fitWaitNotes() {
 function fitLabels(before = beginCapUpdate()) {
   fitWalkDetails();
   if (latest) placeMemoryBars(latest);
+  fitQueueEmphasis();
   fitWaitNotes();
   const line = $("walk").querySelector(".walk-bud");
   if (line) cutCapLine(line, line.getBoundingClientRect());

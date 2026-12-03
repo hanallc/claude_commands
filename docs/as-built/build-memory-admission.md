@@ -394,6 +394,7 @@ The queue keeps the route, job and target on each remote step.
 Without a recorded job, the queue uses the Verify verb or the request kind, in that order.
 While an SSH claim holder does local preparation, Running shows one row with the repository and remote job.
 The Machine cell shows the local machine icon and an arrow to the assigned target.
+The Kill action uses the local build reservation.
 After the local reservation ends, Running shows the remote assignment and hides the same run’s held slot.
 The slot still counts toward the memory totals. Launch permission alone gives no proof that the remote worker started.
 The feed uses the recorded session when the run has no unit. The step name can stand alone when the owner is unknown.
@@ -3002,7 +3003,8 @@ The running row tooltip has no `Uses`, `+ Build reserved` or `= In queue cap` li
 The stage line of a row tooltip ends with the share done, such as `Building 830 of 843 units · 98.5%`. There is no separate `Done` line.
 `Step` shows the feed's `title.step`, which uses the build step names from `config/build_steps.conf`.
 The hover shows the starting session under `Caller` and the running row's detail under `Detail`.
-A remote job with a repository name uses that name and the job in its title when it has no unit.
+An assigned remote step with a repository, a recorded job, and no unit shows the repository and job in its title.
+Guest gate, scaler, and Mac placements use their own title rules.
 The first line of the name, the progress bar, and the first line of each column share one center line.
 The showrunner and memory amounts stay below that line. Memory values use a 13 px font.
 The first column shows `building` or `testing` from the recorded progress counter.

@@ -1387,6 +1387,7 @@ try {
           const output = resolve(callerFolder);
           const remote = JSON.parse(await readFile(join(folder, 'running_card.json'), 'utf8'));
           const savedGuest = JSON.parse(await readFile(join(folder, 'running_card_guest.json'), 'utf8'));
+          const savedPreparation = JSON.parse(await readFile(join(folder, 'running_card_preparation.json'), 'utf8'));
           const guest = savedGuest.walk.find(row => row.guest_run);
           const gpu = remote.walk.find(row => row.machine === 'hana-gpu');
           const scaler = remote.walk.find(row => row.machine === 'claude-aws');
@@ -1396,6 +1397,18 @@ try {
             machine:'natedev', used:1, reserved:9, counted:10, vcpus:32, started_at:remote.read_at,
             progress:{kind:'NoProgress'}};
           const card = `document.querySelector('#walk').closest('.card')`;
+          const contrast = `(a, b) => {
+            const luminance = color => {
+              const channels = color.match(/^rgba?\\(([^)]+)\\)/)[1].split(',').slice(0, 3).map(Number);
+              const linear = channels.map(value => {
+                const s = value / 255;
+                return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+              });
+              return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+            };
+            const first = luminance(a), second = luminance(b);
+            return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
+          }`;
           async function save(name, selector) {
             const clip = await evaluate(`(() => {
               const boxes = [${selector}].map(element => element.getBoundingClientRect());
@@ -1416,6 +1429,24 @@ try {
           const testing = await evaluate(`['.wrow .amounts', '.walk-table .place'].map(selector =>
             [...document.querySelectorAll(selector)].some(element => element.textContent.trim() === 'testing'))`);
           assert.deepEqual(testing, [true, true]);
+          const metrics = await evaluate(`(() => {
+            const ratio = ${contrast};
+            const color = getComputedStyle(${card}).backgroundColor;
+            const outlines = [
+              getComputedStyle(document.querySelector('.row-add')).borderTopColor,
+              getComputedStyle(document.querySelector('.walk-table .machine-icon.run')).boxShadow,
+            ];
+            const canvas = document.createElement('canvas').getContext('2d');
+            const capHeights = ['used-amount', 'reserved-amount'].map(name => {
+              const style = getComputedStyle(document.querySelector('.wrow .' + name));
+              canvas.font = [style.fontWeight, style.fontSize, style.fontFamily].join(' ');
+              const size = canvas.measureText('H');
+              return size.actualBoundingBoxAscent + size.actualBoundingBoxDescent;
+            });
+            return {outlines:outlines.map(outline => ratio(outline, color)), capHeights};
+          })()`);
+          for (const ratio of metrics.outlines) assert.ok(ratio >= 3, `Control outline contrast is ${ratio}:1.`);
+          assert.deepEqual(metrics.capHeights, [9, 9], 'Both memory readouts must have a 9 px cap height.');
           await save('running-card', card);
 
           const row = `document.querySelector('tr[data-tip="row:' + CSS.escape(${JSON.stringify(gpu.key)}) + '"]')`;
@@ -1428,21 +1459,32 @@ try {
           await call('Input.dispatchMouseEvent', {type:'mouseMoved', ...point});
           const actual = await evaluate(`(() => {
             const tip = document.querySelector('#tip');
-            const box = tip.getBoundingClientRect(), walk = document.querySelector('#walk').getBoundingClientRect();
+            const box = tip.getBoundingClientRect(), rows = runningRowBounds('row:' + ${JSON.stringify(gpu.key)});
+            const machine = tip.querySelector('.machine[data-machine="hana-gpu"]:not(.machine-icon)');
+            const machineContrast = (${contrast})(getComputedStyle(machine).color, getComputedStyle(tip.firstElementChild).backgroundColor);
             return {title:tip.querySelector('dt.title')?.textContent, visible:tip.classList.contains('on'),
-              clear:box.bottom <= walk.top || box.top >= walk.bottom || box.right <= walk.left || box.left >= walk.right};
+              clear:box.bottom <= rows.top || box.top >= rows.bottom || box.right <= rows.left || box.left >= rows.right,
+              machineContrast};
           })()`);
-          assert.deepEqual(actual, {title:'hana · test',visible:true,clear:true});
+          const {machineContrast, ...tooltip} = actual;
+          assert.deepEqual(tooltip, {title:'hana · test',visible:true,clear:true});
+          assert.ok(machineContrast >= 4.5, `Tooltip machine name contrast is ${machineContrast}:1.`);
           await save('gpu-tooltip', `${card}, document.querySelector('#tip')`);
 
-          const preparation = {...local, name:'builds: build', row_owner:'builds', row_step:'build', caller:'builds',
-            title:{unit:'',step:'build'}, unit:'', showrunner:'', verify:undefined, reserved:0, counted:1};
-          servedReading = {...reading, walk:[preparation], ram:{...reading.ram,
+          const preparation = savedPreparation.walk.find(row => row.preparation_target === 'hana-gpu');
+          assert.ok(preparation);
+          servedReading = {...reading, walk:[{...preparation, started_at:remote.read_at - 90, reserved:0, counted:1}],
+            ram:{...reading.ram,
             room_bytes:57 * gib, build_covered_bytes:0, queued_builds_bytes:gib}, cap:58};
           await navigate('memory_live.html');
           await evaluate(`document.querySelector('.legend-box').open = false; document.fonts.ready.then(() => fitLabels())`);
+          const labels = await evaluate(`(() => {
+            const row = document.querySelector('.walk-table tr[data-tip^="row:"]');
+            return [row.querySelector('.step').textContent, row.querySelector('td.machine > span:last-child').textContent];
+          })()`);
+          assert.deepEqual(labels, ['hana · test', '→ hana-gpu']);
           await save('preparation', card);
-          console.log(JSON.stringify({pass:true,output,width:1440,height:1400,scale:1}));
+          console.log(JSON.stringify({pass:true,output,width:1440,height:1400,scale:1,...metrics,machineContrast}));
           break browserProof;
         }
         if (killEveryRow) {
@@ -1696,7 +1738,7 @@ try {
                   badge.getBoundingClientRect().right <= cell.getBoundingClientRect().right];
               });
           })()`);
-          assert.deepEqual(compactBadges, [['mac-linux',true],['claude-aws',true],['aws',true]],
+          assert.deepEqual(compactBadges, [['mac-linux',true],['claude-aws',true]],
             'Each SVG badge must fit in its compact Machine cell.');
           if (guestMemoryProof) {
             const path = join(folder, 'after-dark.png');

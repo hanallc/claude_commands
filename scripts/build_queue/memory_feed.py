@@ -4106,8 +4106,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             owner = step_page_owner(step, labels, ci_runners, members, machine, ci_label=ci_label,
                                     reservation_caller=reservation_caller)
             preparation_target = step.assignment_target
-            shown = replace(step, step=job_step(job, step.step), unit=owner.labels.unit,
-                            what=assignment_job_name(step, job, names) or step.what)
+            shown = replace(step, step=job_step(job, step.step), unit=owner.labels.unit)
             named = local_step_name(shown, owner, names, labels, ci_label, job)
             if isinstance(named, NoNamedStep):
                 continue

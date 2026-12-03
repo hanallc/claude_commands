@@ -1949,7 +1949,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         base = reservation_reading(project="hana")
         local, = base.view.running
         entry, = base.explanation.running
-        step = replace(local, step="build", session_name="builds", job=StepJob("test"),
+        step = replace(local, step="build", session_name="builds", what="hana · test",
             route=target_config.PinnedTarget("hana-gpu"), assignment_target="hana-gpu",
             started_at=base.explanation.now - 90)
         reading = replace(base, view=replace(base.view, running=(step,)),
@@ -1968,6 +1968,8 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertIn('<span class="cell-text">hana · test</span>', table)
         self.assertIn('→ <span class="machine" data-machine="hana-gpu">hana-gpu</span>', table)
         self.assertIn('class="machine machine-icon run" data-machine="natedev"', table)
+        row, = page["walk"]
+        self.assertTrue(row.get("kill_ref"))
         self.assertEqual(len(re.findall(r'<tr[^>]* data-tip="row:[^"]+"', table)), 1)
 
     def test_remote_gpu_row_replaces_its_released_preparation_hold(self) -> None:
