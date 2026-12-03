@@ -26,6 +26,7 @@
 // Use --rowask to capture the rows and the New item dialog.
 // Use <output-folder> --tip-design for the six dark tooltip captures.
 // Use <output-folder> --running-tip to capture the running step tooltip and its row.
+// Use <output-folder> --running-card-shots to capture the Running card, GPU tooltip, and preparation row.
 // Use --handler-tip after the output folder to capture the handler tooltip.
 // Use <output-folder> --aws-cost-shots to capture the approved AWS costs example.
 // Add a folder with live memory.json, report.json, and memory_live.html for the Day images.
@@ -93,6 +94,7 @@ const parentSpaceProof = previousPage === '--parent-space';
 const queueRowsProof = previousPage === '--queue-rows';
 const guestTipProof = previousPage === '--guest-tip';
 const runningTipProof = previousPage === '--running-tip';
+const runningCardShots = previousPage === '--running-card-shots';
 const guestMemoryProof = previousPage === '--guest-memory';
 const standingProof = previousPage === '--standing-orders';
 const handlerTipProof = previousPage === '--handler-tip';
@@ -107,7 +109,7 @@ const killEveryRow = previousPage === '--kill-every-row';
 const killProof = killShot || killVerifyShot || killControlProof || killBothShot || killCellProof || killStripProof
   || killEveryRow;
 const focusedProof = stepCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueConflictProof
-  || queueRowsProof || guestTipProof || guestMemoryProof || runningTipProof || standingProof || handlerTipProof
+  || queueRowsProof || guestTipProof || guestMemoryProof || runningTipProof || runningCardShots || standingProof || handlerTipProof
   || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof || capMotionProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
@@ -719,22 +721,24 @@ async function checkCapMotion(openReading, evaluate, call, desktopWidth) {
   return checks;
 }
 
-const folder = callerFolder ? resolve(callerFolder) : await mkdtemp(join(tmpdir(), 'memory-page-proof-'));
+const folder = callerFolder && !runningCardShots ? resolve(callerFolder) : await mkdtemp(join(tmpdir(), 'memory-page-proof-'));
 try {
   await mkdir(folder, {recursive:true});
   // PAGE_PROOF_FIXTURE names a folder with the fixture files built before; the proof copies them.
-  const sharedFixture = liveAwsCostSource ? undefined : process.env.PAGE_PROOF_FIXTURE;
+  const sharedFixture = liveAwsCostSource || runningCardShots ? undefined : process.env.PAGE_PROOF_FIXTURE;
   if (sharedFixture) {
     for (const name of ['memory_live.html', 'fixtures.json', 'legend_ram.json', 'aws_cost_fixture.json', 'program_memory.json'])
       await copyFile(join(sharedFixture, name), join(folder, name));
   }
   const fixtureBuild = sharedFixture ? '' : 'from scripts.build_queue.test_memory_hover import write_page_proof_fixture; write_page_proof_fixture(Path(sys.argv[1])); ';
+  const runningFixtures = runningCardShots
+    ? 'from scripts.build_queue.test_memory_hover import write_running_card_fixture; write_running_card_fixture(Path(sys.argv[1])); ' : '';
   // Every mode keeps Chrome's sockets in the short folder under roots.system, focused modes included.
   const readSocketSettings = 'from scripts.lib import conf; from scripts.lib.socket_test_support import PROOF_CHROME_PREFIX, PROOF_CHROME_TEMP, proof_chrome_socket_address; root = Path(conf.read_or_repository("build_folders").text("roots.system")).expanduser(); proof_chrome_socket_address(root); print(json.dumps([str(root), PROOF_CHROME_PREFIX, PROOF_CHROME_TEMP]))';
   const [systemTemporaryRoot, chromePrefix, chromeTemp] = liveAwsCostSource
     ? [tmpdir(), 'memory-proof-chrome-', 'tmp']
     : JSON.parse(execFileSync(process.env.PYTHON || 'python3', ['-c',
-      'from pathlib import Path; import json,sys; ' + fixtureBuild + readSocketSettings, folder],
+      'from pathlib import Path; import json,sys; ' + fixtureBuild + runningFixtures + readSocketSettings, folder],
       {cwd:repo, env:{...process.env, HERDR_BIN:'/nonexistent/herdr'}, encoding:'utf8'}));
   const page = await readFile(join(liveAwsCostSource ?? folder, 'memory_live.html'));
   const beforePath = queueRowsProof || standingProof || outsideQueueProof ? comparison : focusedProof ? null : previousPage;
@@ -1378,6 +1382,69 @@ try {
           await checkRunningTip(navigate, evaluate, call, desktopWidth);
           break browserProof;
         }
+        if (runningCardShots) {
+          const gib = 1024 ** 3;
+          const output = resolve(callerFolder);
+          const remote = JSON.parse(await readFile(join(folder, 'running_card.json'), 'utf8'));
+          const savedGuest = JSON.parse(await readFile(join(folder, 'running_card_guest.json'), 'utf8'));
+          const guest = savedGuest.walk.find(row => row.guest_run);
+          const gpu = remote.walk.find(row => row.machine === 'hana-gpu');
+          const scaler = remote.walk.find(row => row.machine === 'claude-aws');
+          const measured = base.walk.find(row => row.queued && !row.ci && typeof row.used === 'number');
+          assert.ok(guest && gpu && scaler && measured);
+          const local = {...measured, name:'fixture: nextest', unit:'', showrunner:'', title:{unit:'',step:'nextest'},
+            machine:'natedev', used:1, reserved:9, counted:10, vcpus:32, started_at:remote.read_at,
+            progress:{kind:'NoProgress'}};
+          const card = `document.querySelector('#walk').closest('.card')`;
+          async function save(name, selector) {
+            const clip = await evaluate(`(() => {
+              const boxes = [${selector}].map(element => element.getBoundingClientRect());
+              const x = Math.floor(Math.min(...boxes.map(box => box.left)) + scrollX);
+              const y = Math.floor(Math.min(...boxes.map(box => box.top)) + scrollY);
+              return {x,y,width:Math.ceil(Math.max(...boxes.map(box => box.right)) + scrollX) - x,
+                height:Math.ceil(Math.max(...boxes.map(box => box.bottom)) + scrollY) - y,scale:1};
+            })()`);
+            const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip});
+            await writeFile(join(output,name + '.png'), Buffer.from(shot.data, 'base64'));
+          }
+          await mkdir(output, {recursive:true});
+          await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1400,deviceScaleFactor:1,mobile:false});
+          const reading = {...remote, waiters:[], held_places:[]};
+          servedReading = {...reading, walk:[scaler, gpu, {...guest, started_at:remote.read_at - 30}, local]};
+          await navigate('memory_live.html');
+          await evaluate(`document.querySelector('.legend-box').open = false; document.fonts.ready.then(() => fitLabels())`);
+          const testing = await evaluate(`['.wrow .amounts', '.walk-table .place'].map(selector =>
+            [...document.querySelectorAll(selector)].some(element => element.textContent.trim() === 'testing'))`);
+          assert.deepEqual(testing, [true, true]);
+          await save('running-card', card);
+
+          const row = `document.querySelector('tr[data-tip="row:' + CSS.escape(${JSON.stringify(gpu.key)}) + '"]')`;
+          const point = await evaluate(`(() => {
+            const run = ${row};
+            run.scrollIntoView({block:'center'});
+            const box = run.querySelector('.duration').getBoundingClientRect();
+            return {x:(box.left + box.right)/2,y:(box.top + box.bottom)/2};
+          })()`);
+          await call('Input.dispatchMouseEvent', {type:'mouseMoved', ...point});
+          const actual = await evaluate(`(() => {
+            const tip = document.querySelector('#tip');
+            const box = tip.getBoundingClientRect(), walk = document.querySelector('#walk').getBoundingClientRect();
+            return {title:tip.querySelector('dt.title')?.textContent, visible:tip.classList.contains('on'),
+              clear:box.bottom <= walk.top || box.top >= walk.bottom || box.right <= walk.left || box.left >= walk.right};
+          })()`);
+          assert.deepEqual(actual, {title:'hana · test',visible:true,clear:true});
+          await save('gpu-tooltip', `${card}, document.querySelector('#tip')`);
+
+          const preparation = {...local, name:'builds: build', row_owner:'builds', row_step:'build', caller:'builds',
+            title:{unit:'',step:'build'}, unit:'', showrunner:'', verify:undefined, reserved:0, counted:1};
+          servedReading = {...reading, walk:[preparation], ram:{...reading.ram,
+            room_bytes:57 * gib, build_covered_bytes:0, queued_builds_bytes:gib}, cap:58};
+          await navigate('memory_live.html');
+          await evaluate(`document.querySelector('.legend-box').open = false; document.fonts.ready.then(() => fitLabels())`);
+          await save('preparation', card);
+          console.log(JSON.stringify({pass:true,output,width:1440,height:1400,scale:1}));
+          break browserProof;
+        }
         if (killEveryRow) {
           const reading = readings.verify_calls;
           const local = reading.walk.find(row => row.queued && row.verify);
@@ -1559,7 +1626,7 @@ try {
             .map(({label,value}) => [label,value])`), [tooltipMemory[0][0], ['In queue cap','no']]);
           assert.deepEqual(await evaluate(`[...document.querySelectorAll('tr.wait td.machine .machine-icon.dim')]
             .map(icon => [icon.dataset.machine, ...[...icon.querySelectorAll('use')].map(use => use.getAttribute('href'))])`),
-          [['aws','#machine-cloud','#machine-linux']]);
+          [['aws','#machine-cloud']]);
           const clip = guestMemoryProof ? await evaluate(`(() => {
             const bounds = document.querySelector('#walk').closest('.card').getBoundingClientRect();
             return {x:bounds.left+scrollX,y:bounds.top+scrollY,width:bounds.width,height:bounds.height,scale:1};
@@ -2499,7 +2566,7 @@ try {
             'natedev':['#machine-linux', null],
             'mac':['#machine-apple', null],
             'mac-linux':['#machine-apple', '#machine-linux'],
-            'aws':['#machine-cloud', '#machine-linux'],
+            'aws':['#machine-cloud', null],
             'claude-aws':['#machine-cloud', '#machine-linux'],
             'hana-aws':['#machine-cloud', '🌸'],
             'hana-gpu':['#machine-cloud', '⚡'],
@@ -6470,5 +6537,5 @@ try {
     server.closeAllConnections();
   }
 } finally {
-  if (!callerFolder) await rm(folder,{recursive:true,force:true});
+  if (!callerFolder || runningCardShots) await rm(folder,{recursive:true,force:true});
 }

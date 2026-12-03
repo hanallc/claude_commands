@@ -4210,11 +4210,13 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             if key in remote_groups:
                 continue
             job = NotGateStep() if guest_gate and not isinstance(step.job, StepJob) else local_job(step)
+            remote_job_title = ""
             if guest_gate:
                 guest_labels = replace(identity, unit=step.unit or identity.unit)
                 owner = replace(owner, labels=guest_labels, unit=staff_unit(guest_labels))
                 shown_step = replace(shown_step, step=job_step(job, step.step), unit=guest_labels.unit)
             elif scaler is None and not step.mac_placement and (job_name := assignment_job_name(step, job, names)):
+                remote_job_title = job_name
                 shown_step = replace(shown_step, what=job_name)
             named = local_step_name(shown_step, owner, names, labels, "",
                                     job if guest_gate or step.gate_targets is not None else NotGateStep())
@@ -4234,7 +4236,10 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             elif (not guest_gate and isinstance(step.remote_use, remote_use.RemoteUse)
                   and isinstance(step.remote_use.vcpus, int)):
                 row_vcpus = step.remote_use.vcpus
-            remote_row: RunRow = {**queue_row_labels(named.title, named.name, unit=owner.unit, caller=owner.caller),
+            row_labels = queue_row_labels(named.title, named.name, unit=owner.unit, caller=owner.caller)
+            if remote_job_title and not row_labels["title"]["unit"]:
+                row_labels["title"]["step"] = named.title
+            remote_row: RunRow = {**row_labels,
                 "name_parts": named.parts if staff_names.parts_text(named.parts) == named.name else staff_names.text_parts(named.name),
                 **owner.fields(),
                 "state": ("running" if guest_gate or scaler is not None
