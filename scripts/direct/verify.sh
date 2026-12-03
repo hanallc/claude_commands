@@ -265,6 +265,25 @@ parse_routing_arguments() {
     GPU_RUN_FLAGS=()
     ARGS=()
     while [[ $# -gt 0 ]]; do
+        if ! verify_option_takes_value "$1"; then
+            case "$1" in
+                --no-cache)
+                    NO_CACHE=1
+                    ;;
+                --attached)
+                    # The detach step reads this flag before this parser runs.
+                    if [[ "$CMD" != build ]]; then
+                        echo 'verify.sh: --attached is a build flag: verify.sh build <package> --attached.' >&2
+                        exit 2
+                    fi
+                    ;;
+                *)
+                    ARGS+=("$1")
+                    ;;
+            esac
+            shift
+            continue
+        fi
         case "$1" in
             --target)
                 if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == -* || -n "$PINNED_TARGET" ]]; then
@@ -272,7 +291,6 @@ parse_routing_arguments() {
                     exit 2
                 fi
                 PINNED_TARGET=$2
-                shift 2
                 ;;
             --box-type|--region|--outside-daily-limit)
                 if [[ $# -lt 2 || "${2:-}" =~ ^[[:space:]]*$ || "${2:-}" == --* ]]; then
@@ -280,19 +298,6 @@ parse_routing_arguments() {
                     exit 2
                 fi
                 GPU_RUN_FLAGS+=("$1" "$2")
-                shift 2
-                ;;
-            --no-cache)
-                NO_CACHE=1
-                shift
-                ;;
-            --attached)
-                # The detach step reads this flag before this parser runs.
-                if [[ "$CMD" != build ]]; then
-                    echo 'verify.sh: --attached is a build flag: verify.sh build <package> --attached.' >&2
-                    exit 2
-                fi
-                shift
                 ;;
             --mac)
                 if [[ $# -lt 2 || "${2:-}" =~ ^[[:space:]]*$ || "${2:-}" == --* ]]; then
@@ -300,7 +305,6 @@ parse_routing_arguments() {
                     exit 2
                 fi
                 MAC_ONLY=1 MAC_REASON=$2
-                shift 2
                 ;;
             --env)
                 name=${2:-}
@@ -309,7 +313,6 @@ parse_routing_arguments() {
                     exit 2
                 fi
                 MAC_ENV_NAMES+=("$name")
-                shift 2
                 ;;
             --fetch)
                 if [[ "$MAC_FETCH_GIVEN" == 1 ]]; then
@@ -321,7 +324,6 @@ parse_routing_arguments() {
                     exit 2
                 fi
                 MAC_FETCH_GIVEN=1 MAC_FETCH=${2%/}
-                shift 2
                 ;;
             --local)
                 if [[ $# -lt 2 || "${2:-}" =~ ^[[:space:]]*$ || "${2:-}" == --* ]]; then
@@ -336,13 +338,14 @@ parse_routing_arguments() {
                 fi
                 LOCAL_ONLY=1
                 LOCAL_REASON=$2
-                shift 2
                 ;;
             *)
                 ARGS+=("$1")
                 shift
+                continue
                 ;;
         esac
+        shift 2
     done
     if [[ "$MAC_ONLY" == 1 && "$LOCAL_ONLY" == 1 ]]; then
         echo 'verify.sh: --mac and --local cannot be used together.' >&2
