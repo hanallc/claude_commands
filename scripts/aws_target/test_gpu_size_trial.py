@@ -1421,6 +1421,8 @@ class FakeGpuAws:
         self.on_launch: Callable[[str], None] = lambda _attempt: None
         self.on_progress_list: Callable[[str], None] = lambda _key: None
         self.on_progress_download: Callable[[str], None] = lambda _key: None
+        self.on_instance_read: Callable[[str, str], None] = lambda _region, _instance: None
+        self.state_reason: dict[str, str] = {}
         self.events: list[str] = []
         self.discoveries: list[int] = []
         self.objects: dict[str, bytes] = {}
@@ -1599,8 +1601,10 @@ class FakeGpuAws:
                 reply = {'Reservations': []}
             else:
                 ids = arguments[arguments.index('--instance-ids') + 1:arguments.index('--output')]
-                reply = {'Reservations': [{'Instances': [{'InstanceId': instance, 'State': {'Name': self.instances[instance]}}
-                                                         for instance in ids]}]}
+                for instance in ids:
+                    self.on_instance_read(region, instance)
+                reply = {'Reservations': [{'Instances': [{'InstanceId': instance,
+                    'State': {'Name': self.instances[instance]}, 'StateReason': self.state_reason} for instance in ids]}]}
         else:
             raise AssertionError('Unexpected AWS command: ' + str(arguments))
         return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
@@ -2624,6 +2628,103 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertEqual(code, 0, errors)
         self.assertEqual(trial.mapping(cast(object, json.loads(output)))['exit_code'], 0)
         self.assertEqual(self.fake.events.count('get-object:finished.json'), 3)
+
+    def test_reclaimed_nextest_ends_without_a_retry_and_closes_the_booking(self) -> None:
+        sizes = ('g6.2xlarge', 'g4dn.2xlarge')
+        self.fake.live_prices = {(self.fake.region, sizes[0]): Decimal('.44'),
+                                 (self.fake.region, sizes[1]): Decimal('.60')}
+        self.fake.lose_nextest_result = True
+        self.fake.state_reason = {'Code': 'Server.SpotInstanceTermination', 'Message': 'Spot capacity was reclaimed'}
+        started = int(self.fake.now)
+
+        def reclaim(seconds: float) -> None:
+            self.fake.instances['i-fixture-1'] = 'terminated'
+            self.fake.pause(seconds)
+
+        with (mock.patch.object(self.worker.gates, 'pause', side_effect=reclaim) as pause,
+              mock.patch.object(self.worker.gates, 'start_reconcile') as reconcile):
+            code, output, errors = self.nextest_cli(sizes, ('--test', 'shader_variants'))
+
+        self.assertEqual((code, output), (trial.NEXTEST_INFRASTRUCTURE_EXIT, ''))
+        self.assertIn('Spot reclaimed: Spot capacity was reclaimed', errors)
+        pause.assert_called_once_with(10)
+        reconcile.assert_called_once_with()
+        self.assertEqual(len(self.fake.launch_requests), 1)
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertEqual(booking.state, ledger.GateTerminated(started + 70, 'i-fixture-1'))
+        self.assertFalse(ledger.gate_is_open(booking))
+
+    def test_nextest_starts_reconciliation_when_a_box_is_still_shutting_down(self) -> None:
+        size = 'g6.2xlarge'
+        self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
+        self.fake.lose_nextest_result = True
+        self.fake.unconfirmed = True
+        self.fake.state_reason = {'Code': 'Client.UserInitiatedShutdown', 'Message': 'Shutdown requested'}
+
+        def shut_down(_region: str, instance: str) -> None:
+            self.fake.instances[instance] = 'shutting-down'
+
+        self.fake.on_instance_read = shut_down
+        with (mock.patch.object(self.worker.gates, 'start_reconcile',
+                  side_effect=lambda: cloud_gate.GateWorker.start_reconcile(self.worker.gates)),
+              mock.patch.object(cloud_gate, 'start_reconcile_service') as reconcile):
+            code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
+
+        self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT)
+        self.assertIn('The GPU box ended: Shutdown requested', errors)
+        reconcile.assert_called_once()
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertIsInstance(booking.cleanup, ledger.GateCleanupPending)
+        self.assertTrue(ledger.gate_is_open(booking))
+
+    def test_nextest_keeps_a_result_published_before_the_box_ended(self) -> None:
+        size = 'g6.2xlarge'
+        self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
+        self.fake.lose_nextest_result = True
+
+        def finish(region: str, instance: str) -> None:
+            self.assertEqual((region, instance), (self.fake.region, 'i-fixture-1'))
+            self.assertEqual(self.fake.events[-2], 'list-objects-v2:finished.json')
+            self.fake.on_instance_read = lambda _region, _instance: None
+            self.fake.lose_nextest_result = False
+            attempt = ledger.text(self.fake.launches[-1], 'ClientToken')
+            self.fake.results(attempt, size)
+            self.fake.instances[instance] = 'shutting-down'
+
+        self.fake.on_instance_read = finish
+        with mock.patch.object(self.worker.gates, 'pause', wraps=self.fake.pause) as pause:
+            code, output, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
+
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(trial.mapping(cast(object, json.loads(output)))['exit_code'], 0)
+        pause.assert_not_called()
+
+    def test_nextest_keeps_polling_after_a_running_state_or_failed_state_read(self) -> None:
+        size = 'g6.2xlarge'
+        self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
+        self.fake.lose_nextest_result = True
+        state_reads: list[tuple[str, str]] = []
+
+        def read_state(region: str, instance: str) -> None:
+            state_reads.append((region, instance))
+            if len(state_reads) == 2:
+                raise AwsUnavailable('fixture instance state unavailable')
+
+        def publish_after_two_polls(seconds: float) -> None:
+            self.fake.pause(seconds)
+            if len(state_reads) == 2:
+                self.fake.lose_nextest_result = False
+                attempt = ledger.text(self.fake.launches[-1], 'ClientToken')
+                self.fake.results(attempt, size)
+
+        self.fake.on_instance_read = read_state
+        with mock.patch.object(self.worker.gates, 'pause', side_effect=publish_after_two_polls) as pause:
+            code, output, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
+
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(trial.mapping(cast(object, json.loads(output)))['exit_code'], 0)
+        self.assertEqual(pause.call_args_list, [mock.call(10), mock.call(10)])
+        self.assertEqual(state_reads, [(self.fake.region, 'i-fixture-1')] * 4)
 
     def test_nextest_terminates_a_silent_box_at_the_boot_deadline(self) -> None:
         size = 'g6.2xlarge'

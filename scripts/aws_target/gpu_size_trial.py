@@ -1831,6 +1831,10 @@ class GpuProgressRecord:
         return f'at {minutes} min after launch' + (f' ({self.line})' if self.line else '')
 
 
+class GpuBoxEnded(ValueError):
+    """EC2 reports that the box is ending or ended before the worker received a result."""
+
+
 @final
 class GpuTrialWorker:
     """Run sequential boxes with durable bookings and shared gate cleanup."""
@@ -2173,11 +2177,32 @@ class GpuTrialWorker:
             return MalformedGpuProgress(str(error))
         return GpuProgressRecord(step, at, line)
 
+    def read_nextest_result(self, api: AwsCli, instance_id: str, bucket: str, key: str, path: Path) -> bool:
+        finished = self.download_result(bucket, key, path)
+        try:
+            reply = api.call('describe-instances', '--instance-ids', instance_id)
+            instance, = (row for group in ledger.rows(reply, 'Reservations') for row in ledger.rows(group, 'Instances'))
+            state = ledger.text(ledger.mapping(instance.get('State')), 'Name')
+        except (AwsUnavailable, ValueError):
+            return finished
+        if finished or instance.get('InstanceId') != instance_id or state not in ('shutting-down', 'terminated'):
+            return finished
+        if self.download_result(bucket, key, path):
+            return True
+        reason = instance.get('StateReason')
+        fields = cast(dict[str, object], reason) if isinstance(reason, dict) else {}
+        reason_code, message = fields.get('Code'), fields.get('Message')
+        code = reason_code if isinstance(reason_code, str) else ''
+        detail = message.strip() if isinstance(message, str) else ''
+        label = 'Spot reclaimed' if code in cloud_gate.SPOT_INTERRUPTION_CODES else 'The GPU box ended'
+        raise GpuBoxEnded(f'{label}: {detail or code or state}')
+
     def collect_nextest(self, box: Path, request: dict[str, object], online: dict[str, object],
-                        poll_seconds: int) -> None:
+                        poll_seconds: int, *, instance: str) -> None:
         attempt = ledger.text(request, 'attempt')
         prefix = GPU_TRIAL_ARTIFACT_PREFIX + attempt
         bucket = ledger.text(online, 'bucket')
+        api = self.gates.regional_api(ledger.text(online, 'region'))
         started = ledger.instant(request, 'started')
         stop_at = ledger.instant(request, 'stop_at')
         boot_minutes = cloud_gate.settings().whole('gpu_size_trial.boot_report_minutes')
@@ -2186,7 +2211,7 @@ class GpuTrialWorker:
         while True:
             poll_time = self.gates.clock()
             progress = self.read_nextest_progress(bucket, prefix + '/progress.json', box / 'progress.json')
-            if self.download_result(bucket, prefix + '/finished.json', box / 'finished.json'):
+            if self.read_nextest_result(api, instance, bucket, prefix + '/finished.json', box / 'finished.json'):
                 return
             if poll_time >= stop_at:
                 break
@@ -2514,7 +2539,7 @@ class GpuTrialWorker:
                     self.gates.book.resolve_gate(attempt, ledger.GateRunning(instance), instance_type=size)
                     self.gates.record_launch(request, size, str(subnet['zone']), 'launched')
                     if isinstance(mode, HanaGpuRequest):
-                        self.collect_nextest(box, request, online, poll_seconds)
+                        self.collect_nextest(box, request, online, poll_seconds, instance=instance)
                     else:
                         self.collect(folder, box, request, online, poll_seconds)
             except BaseException as error:
@@ -2524,6 +2549,8 @@ class GpuTrialWorker:
                 cleanup_error = 'GPU box termination remains unconfirmed; the next box cannot launch'
                 try:
                     cleanup_confirmed = self.cleanup(folder)
+                    if isinstance(first_error, GpuBoxEnded):
+                        self.gates.start_reconcile()
                 except Exception as cleanup_failure:
                     if first_error is not None:
                         raise ValueError(f'{first_error}. {cleanup_failure}. {cleanup_error}') from first_error

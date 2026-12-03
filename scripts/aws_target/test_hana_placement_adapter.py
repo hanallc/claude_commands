@@ -8,6 +8,21 @@ from scripts.build_queue import execution_identity, placement
 
 
 class HanaPlacementAdapterTests(unittest.TestCase):
+    def test_reclaimed_gpu_releases_the_claim_after_cleanup(self) -> None:
+        fixture = test_hana_placement.HanaGpuPlacementTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        reason = 'Spot reclaimed: Spot capacity was reclaimed'
+
+        status, _, errors, report = fixture.run_fake_gpu(reason)
+
+        self.assertEqual(status, 125)
+        self.assertIn(reason, errors)
+        self.assertEqual(report.outcome, placement.AttemptDeclined(reason))
+        self.assertEqual(report.path, placement.DispatchPathSettled())
+        self.assertEqual(placement.retry_decision(fixture.assignment.destination, reason, 0, 60),
+                         placement.DoNotRetry(reason))
+
     def test_gpu_completion_reports_machine_end_only_after_confirmation(self) -> None:
         fixture = test_hana_placement.HanaGpuPlacementTests()
         self.addCleanup(fixture.doCleanups)
