@@ -266,7 +266,11 @@ It normalizes the account label and preserves the result and output.
 Each attempt has its own move ID and cause.
 Delegated callers and sessions proved live on the target write nothing.
 
-`move_sessions` uses the same stop and resume functions. All stops and prompt cancellation requests finish before any resumes. A retained request compares its wall-clock cutoff with the prompt's immutable observation-start time. An observation that spans stop/resume can be retired; the next watcher pass observes the resumed prompt afresh. A prompt first observed after the stop survives the older request, and failed retirement is retried by stall-watch. Each member resumes in its own pane on the target account; failures are independent. A resumed session retries failed native identity reads within the start deadline before it submits the resume message. A selected caller hands off the same batch before any signal. Linux uses a user systemd service; macOS uses a detached process. An optional warning lasts for the requested duration. The detached batch clears `CLAUDE_CODE_SESSION_ID` so it does not hand off again. Final results are one line per member under the shutdown state folder's `logs` directory.
+`move_sessions` uses the same stop and resume functions. All stops and prompt cancellation requests finish before any resumes. A retained request compares its wall-clock cutoff with the prompt's immutable observation-start time. Stall-watch can retire an observation that spans a stop and resume. The next pass reads the resumed prompt again. A prompt first observed after the stop stays. Stall-watch retries a failed retirement. Each member resumes in its own pane on the target account. Each member has a separate result. A selected caller hands off the same batch before any signal. Linux uses a user systemd service. macOS uses a detached process. An optional warning lasts for the requested duration. The detached batch clears `CLAUDE_CODE_SESSION_ID` to prevent another handoff. The shutdown state folder's `logs` directory stores one final line per member.
+
+For a Claude move, the start window ends when the registry proves the process is live. The `opening_prompt_seconds` window covers the native identity check and resume prompt submission. If Herdr confirms that it sent no prompt, the move sends the message through `send.py` to the session ID. Normal delivery uses the session's messaging socket when it can. If `send.py` confirms that the socket did not receive the message, it can save it for `send.py pending`. The move also saves the message in that queue when a known routing failure prevents delivery. A queued message, a failed send, or an unconfirmed prompt logs an anomaly.
+
+Confirmation starts a fresh registry window within the caller's deadline. An incomplete read triggers a final read at the deadline if earlier retries do not resolve it. The process check has until that deadline plus `registry_delay_seconds`. If the move already proved the target process live, an unknown confirmation logs an anomaly and preserves the moved result. For Claude and Codex, an unknown stay check or an expired stay deadline also preserves the moved result. Proof of an early exit still records a failure.
 
 A resume in the same pane skips the source close check.
 A resume in a different pane checks that the source contains no other work before it closes the source.
@@ -286,6 +290,9 @@ The batch writes its output to its move log.
 The supervisor needs a restart request; an exited child alone does not cause a restart.
 A saved launch keeps its conversation marks but cannot replace an explicit destination account.
 The batch includes the existing stay observation before it records a confirmed or failed move outcome.
+A failed unit stay observation names the unit by its full staff name.
+The batch marks progress ended in its final write.
+The Accounts page can save a recovered Claude result after that mark or proof that the writer process is gone.
 
 Each move and unit attachment acquires the native session lock first.
 If the session has a staff row, the operation also acquires that row lock.
@@ -1040,7 +1047,7 @@ If the composer is empty at the deadline and the transcript has no matching turn
 The terminal, process, or composer can still change between the last check and the terminal's receipt of input.
 The launch deadline limits the pane queries and both transport calls.
 The prompt transport uses the remaining time after its process starts.
-If Herdr declines to send a resume prompt, the anomaly tells the operator to check the retained pane and send the prompt by hand.
+Outside account moves, a resume prompt refusal can tell the operator to check the retained pane and send the prompt by hand.
 For a Claude launch with an opening prompt, restart uses the greater of `start_seconds` and `opening_prompt_seconds`.
 `config/shutdown.conf` sets these limits to 20 seconds and 90 seconds.
 The operation deadline can reduce either limit.

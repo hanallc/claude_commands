@@ -8,6 +8,7 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from decimal import Decimal
 import fcntl
+from fnmatch import fnmatchcase
 from functools import lru_cache
 from hashlib import sha256
 from io import StringIO
@@ -71,6 +72,10 @@ with (root / 'commands.jsonl').open('a') as output:
 def reply(value):
     print(json.dumps(value))
 override = root / (operation + '.json')
+if '--bucket' in args:
+    bucket_override = root / (operation + '-' + args[args.index('--bucket') + 1] + '.json')
+    if bucket_override.exists():
+        override = bucket_override
 if override.exists():
     reply(json.loads(override.read_text()))
     sys.exit(0)
@@ -3078,8 +3083,7 @@ sys.exit(7)
             self.assertEqual(deployed(), list(stacks))
 
             commands.clear()
-            home_change = source.replace('"ec2:DescribeInstanceTypeOfferings",',
-                                         '"ec2:DescribeInstanceTypeOfferings", "ec2:DescribeInstanceTypes",', 1)
+            home_change = source.replace('                "ec2:DescribeInstanceTypes",\n', '', 1)
             self.assertNotEqual(home_change, source)
             write_text_atomic(template, home_change)
             self.assertTrue(subject.gate_up(approve_resources=True))
@@ -4377,10 +4381,17 @@ sys.exit(7)
         gates = conf.read(self.root / 'cloud_gate.conf')
         regions = gates.words('spot_candidate_regions')
         partition, account = 'aws', '1' * 12
+        settings = aws_config.read_deployment_settings(self.settings)
+        networks = [deploy.RegionalNetwork(region, 'vpc-' + 'f' * 17, [], 'ami-' + 'f' * 17)
+                    for region in regions[1:]]
+        parameters = deploy.gate_parameters(settings, gates, partition, account, 'd' * 32, networks, [])
         values: dict[str, object] = {
             'GateVpcs': [f'arn:{partition}:ec2:{region}:{account}:vpc/vpc-{"f" * 17}' for region in regions],
             'GateRegionImages': [f'arn:{partition}:ec2:{region}::image/ami-{"f" * 17}' for region in regions[1:]],
-            'GateInstanceTypes': gates.words('instance_types.default'), 'GateGpuInstanceTypes': gates.words('gpu_instance_types')}
+            'GateInstanceTypes': gates.words('instance_types.default'), 'GateGpuInstanceTypes': gates.words('gpu_instance_types'),
+            'GateGpuBucketArns': parameters['GateGpuBucketArns'].split(','),
+            'GateGpuInputArns': parameters['GateGpuInputArns'].split(','),
+            'GateGpuCreationArn': parameters['GateGpuCreationArn']}
         names = {'AWS::Partition': partition, 'AWS::AccountId': account, 'AWS::Region': regions[0]}
         def render(value: object) -> object:
             if isinstance(value, str):
@@ -4933,6 +4944,13 @@ sys.exit(7)
         self.assertNotIn('GateScalerPolicy', regional)
         self.assertNotIn('GateGpuTrialScalerPolicy', regional)
         gpu_statements = ledger.rows(ledger.mapping(properties[1]['PolicyDocument']), 'Statement')
+        vcpu_grants: list[tuple[object, object]] = []
+        for row in gpu_statements:
+            action = row['Action']
+            actions = (action,) if isinstance(action, str) else gpu_size_trial.string_list(action)
+            if 'ec2:DescribeInstanceTypes' in actions:
+                vcpu_grants.append((row['Effect'], row['Resource']))
+        self.assertEqual(vcpu_grants, [('Allow', '*')])
         gpu_instance = gpu_statements[0]
         self.assertEqual(ledger.mapping(ledger.mapping(gpu_instance['Condition'])['Null'])['aws:RequestTag/GpuSizeTrial'], 'false')
         self.assertIn('ec2:InstanceProfile', ledger.mapping(ledger.mapping(gpu_instance['Condition'])['ArnEquals']))
@@ -4942,16 +4960,53 @@ sys.exit(7)
         self.assertIn('s3:ListBucket', cast(list[str], bucket_scope['Action']))
         self.assertCountEqual(cast(list[str], object_scope['Action']),
                               ('s3:GetObject', 's3:PutObject', 's3:AbortMultipartUpload'))
+        text_setting(self.root / 'cloud_gate.conf', 'spot_candidate_regions', 'us-east-1 eu-central-1 ap-south-1')
+        gates = conf.read(self.root / 'cloud_gate.conf')
+        settings = aws_config.read_deployment_settings(self.settings)
+        deployment = 'd' * 32
+        prefix = f'arn:aws:s3:::cloud-claude-gate-{deployment}-'
+        parameters = deploy.gate_parameters(settings, gates, 'aws', '123456789012', deployment, [], [])
+        refs: dict[str, object] = {'GateGpuBucketArns': parameters['GateGpuBucketArns'].split(','),
+                                  'GateGpuInputArns': parameters['GateGpuInputArns'].split(','),
+                                  'GateGpuCreationArn': parameters['GateGpuCreationArn']}
         for statement, suffix in ((bucket_scope, ''), (object_scope, '/requests/gpu-size-trial/*')):
             self.assertEqual(ledger.mapping(ledger.mapping(statement['Condition'])['StringEquals'])['s3:ResourceAccount'],
                              {'Ref': 'AWS::AccountId'})
-            arns = ledger.rows(statement, 'Resource')
-            self.assertCountEqual([ledger.text(row, 'Fn::Sub') for row in arns],
-                                 ['arn:${AWS::Partition}:s3:::cloud-claude-gate-${DeploymentId}-' + area + '-*' + suffix
-                                  for area in ('us', 'eu')])
+            arns = plan_run.resolve_template(statement['Resource'], refs, {})
+            self.assertCountEqual(cast(list[str], arns),
+                                  [prefix + region + suffix for region in ('us-east-1', 'eu-central-1')])
+        object_arns = cast(list[str], plan_run.resolve_template(object_scope['Resource'], refs, {}))
+        for region, key, allowed in (
+            ('eu-central-1', 'requests/gpu-size-trial/closure/key', True),
+            ('eu-central-1', 'nested/requests/gpu-size-trial/closure/key', False),
+            ('ap-south-1', 'requests/gpu-size-trial/closure/key', False),
+        ):
+            with self.subTest(region=region, key=key):
+                self.assertEqual(any(fnmatchcase(prefix + region + '/' + key, arn) for arn in object_arns), allowed)
         create, = (statement for statement in gpu_statements
-                   if 's3:CreateBucket' in cast(list[str], statement['Action']))
+                   if statement['Effect'] == 'Allow' and 's3:CreateBucket' in cast(list[str], statement['Action']))
         self.assertEqual(create['Resource'], bucket_scope['Resource'])
+        deny_name, = (statement for statement in gpu_statements if 'NotResource' in statement)
+        deny_location, = (statement for statement in gpu_statements
+                          if statement['Effect'] == 'Deny' and 'Resource' in statement)
+        self.assertEqual((deny_name['Effect'], deny_name['Action']), ('Deny', 's3:CreateBucket'))
+        self.assertEqual(deny_location['Action'], 's3:CreateBucket')
+        self.assertEqual(deny_location['Resource'], deny_name['NotResource'])
+        self.assertEqual(ledger.mapping(deny_location['Condition']),
+                         {'StringNotEquals': {'aws:RequestedRegion': 'us-east-1'}, 'Null': {'s3:LocationConstraint': 'true'}})
+        self.assertEqual(ledger.mapping(ledger.mapping(create['Condition'])['StringEqualsIfExists']),
+                         {'s3:LocationConstraint': '${aws:RequestedRegion}'})
+        bucket_arns = cast(list[str], plan_run.resolve_template(create['Resource'], refs, {}))
+        enforced_arn = plan_run.resolve_template(deny_name['NotResource'], refs, {})
+        assert isinstance(enforced_arn, str)
+        for name_region, endpoint, allowed in (('eu-central-1', 'eu-central-1', True),
+                                                ('us-east-1', 'us-east-1', True),
+                                                ('eu-central-1', 'us-east-1', False),
+                                                ('ap-south-1', 'ap-south-1', False)):
+            with self.subTest(name_region=name_region, endpoint=endpoint):
+                requested = prefix + name_region
+                self.assertEqual(requested in bucket_arns
+                    and requested == enforced_arn.replace('${aws:RequestedRegion}', endpoint), allowed)
 
     def test_gate_deployment_rejects_a_change_to_a_rust_resource(self) -> None:
         subject, commands = self.gate_fixture('Instance')
@@ -5476,29 +5531,37 @@ else: raise AssertionError(args)
         region = 'eu-central-1'
         bucket = prefix + '-' + region
         unrelated = [prefix, 'cloud-claude-gate-another-us-west-2']
-        for file, contents in (
-            ('list-buckets', {'Buckets': [{'Name': name} for name in [bucket, *unrelated]]}),
-            ('get-bucket-tagging', {'TagSet': [{'Key': 'GateDeployment', 'Value': deployment},
-                                             {'Key': 'Workload', 'Value': 'cloud-claude-gate'}]}),
-            ('list-multipart-uploads', {'Uploads': [{'Key': 'requests/gpu-size-trial/incomplete', 'UploadId': 'one'}]}),
-            ('list-objects-v2', {'Contents': [{'Key': 'requests/gpu-size-trial/closure/export'}]}),
-        ):
-            write_text_atomic(self.root / (file + '.json'), json.dumps(contents))
-        write_text_atomic(self.root / 'abort-multipart-upload.json', '{}')
-
-        success, output = self.down_output()
-
-        self.assertTrue(success, output)
-        self.assertIn(f'removed: regional GPU bucket {bucket}', output)
         operations = ('abort-multipart-upload', 'delete-objects', 'delete-bucket')
-        for operation in operations:
-            command, = self.commands(operation)
-            args = cast(list[str], command['args'])
-            self.assertEqual(args[args.index('--bucket') + 1], bucket)
-            self.assertEqual(args[args.index('--expected-bucket-owner') + 1], identity['account_id'])
-            self.assertEqual(args[args.index('--region') + 1], region)
-        self.assertEqual([row['Name'] for row in ledger.rows(remote.read_record(self.root / 'list-buckets.json'), 'Buckets')],
-                         unrelated)
+        for refused in ([], [prefix + '-eu-south-1', prefix + '-us-west-2']):
+            with self.subTest(refused=refused):
+                before = {operation: len(self.commands(operation)) for operation in operations}
+                for file, contents in (
+                    ('list-buckets', {'Buckets': [{'Name': name} for name in [*refused, bucket, *unrelated]]}),
+                    ('get-bucket-tagging', {'TagSet': [{'Key': 'GateDeployment', 'Value': deployment},
+                                                      {'Key': 'Workload', 'Value': 'cloud-claude-gate'}]}),
+                    ('list-multipart-uploads', {'Uploads': [
+                        {'Key': 'requests/gpu-size-trial/incomplete', 'UploadId': 'one'}]}),
+                    ('list-objects-v2', {'Contents': [{'Key': 'requests/gpu-size-trial/closure/export'}]}),
+                    ('abort-multipart-upload', {}),
+                ):
+                    write_text_atomic(self.root / (file + '.json'), json.dumps(contents))
+                for name in refused:
+                    write_text_atomic(self.root / f'get-bucket-tagging-{name}.json', '{"TagSet":[]}')
+
+                success, output = self.down_output()
+
+                self.assertEqual(success, not refused, output)
+                self.assertIn(f'removed: regional GPU bucket {bucket}', output)
+                for name in refused:
+                    self.assertIn(f'{name}: The bucket has incorrect ownership tags', output)
+                for operation in operations:
+                    command, = self.commands(operation)[before[operation]:]
+                    args = cast(list[str], command['args'])
+                    self.assertEqual(args[args.index('--bucket') + 1], bucket)
+                    self.assertEqual(args[args.index('--expected-bucket-owner') + 1], identity['account_id'])
+                    self.assertEqual(args[args.index('--region') + 1], region)
+                remaining = ledger.rows(remote.read_record(self.root / 'list-buckets.json'), 'Buckets')
+                self.assertEqual([row['Name'] for row in remaining], [*refused, *unrelated])
 
     def test_down_removes_resources_and_preserves_spend_and_other_profiles(self) -> None:
         devices = self.removal_fixture()

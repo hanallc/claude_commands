@@ -644,6 +644,17 @@ class MemoryHoverTests(unittest.TestCase):
         self.assertEqual(rows[0]["label"], "handler · nextest")
         self.assertNotIn("Showrunner", [field["label"] for field in rows])
 
+    def test_running_machine_shows_the_feed_value(self) -> None:
+        reading = {"total": 64, "read_at": 200, "walk": [
+            {"name": "gpu", "kind": "cloud", "machine": "hana-gpu", "machine_name": "g6.2xlarge"},
+            {"name": "cpu", "kind": "cloud", "machine": "aws-hana", "machine_name": "—"},
+            {"name": "fixture", "kind": "cloud", "machine": "aws", "machine_name": "Feed value"},
+            {"name": "mac", "kind": "mac-build", "machine": "mac", "machine_name": "Mac"}]}
+        rendered = self.page_expression("(renderWalk(data), $('walk').innerHTML)", reading, walk=True)
+        table = ElementTree.fromstring(f"<root>{rendered}</root>")
+        cells = table.findall(".//td[@class='machine-label']/span")
+        self.assertEqual([cell.text for cell in cells], ["g6.2xlarge", "—", "Feed value", "Mac"])
+
     def test_older_same_name_rows_omit_a_filtered_showrunner(self) -> None:
         cases: tuple[tuple[str, dict[str, object]], ...] = (
             ("native Mac", {"kind": "mac-build", "machine": "mac"}),
@@ -2326,7 +2337,7 @@ document.querySelector('#result').textContent = JSON.stringify(
             with self.subTest(state=state):
                 reading = {"total": 64, "read_at": 200, "walk": [{
                     "name": "phases: test affected", "title": {"unit": "phases", "step": "test affected"},
-                    "caller": "phases", "machine": "mac-linux", "started_at": 100,
+                    "caller": "phases", "machine": "mac-linux", "machine_name": "Mac", "started_at": 100,
                     "used": {"kind": "RunUseUnavailable", "reason": "remote memory is unavailable"},
                     "progress": {"kind": "NoProgress"}, **guest}]}
                 table, tip = cast(tuple[str, str], self.page_expression(

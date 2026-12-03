@@ -273,7 +273,7 @@ __PAGE_FRAME_STYLE__
    mac-linux is the Linux guest on the Mac, so it takes the mac color. claude-aws, hana-aws and hana-gpu are AWS boxes, so they take the aws color. */
 .machine[data-machine="natedev" i] { color: var(--machine-natedev); }
 .machine:is([data-machine="mac" i], [data-machine="mac-linux" i]) { color: var(--machine-mac); }
-.machine:is([data-machine="aws" i], [data-machine="claude-aws" i], [data-machine="hana-aws" i], [data-machine="hana-gpu" i]) { color: var(--machine-aws); }
+.machine:is([data-machine="aws" i], [data-machine="claude-aws" i], [data-machine="hana-aws" i], [data-machine="aws-hana" i], [data-machine="hana-gpu" i]) { color: var(--machine-aws); }
 #tip .machine:not(.machine-icon) { color: inherit; }
 /* The icon fits the 20 px text line. */
 .machine-icon { position: relative; display: inline-flex; align-items: center; justify-content: center; width: var(--machine-icon-width); height: 24px;
@@ -940,11 +940,16 @@ function machineName(name) {
 const MACHINE_ICONS = new Map([["natedev", {symbol: "linux"}], ["mac", {symbol: "apple"}],
   ["mac-linux", {symbol: "apple", badgeSymbol: "linux"}], ["aws", {symbol: "cloud"}],
   ["claude-aws", {symbol: "cloud", badgeSymbol: "linux"}],
-  ["hana-aws", {symbol: "cloud", badge: "🌸"}], ["hana-gpu", {symbol: "cloud", badge: "⚡"}]]);
+  ["hana-aws", {symbol: "cloud", badge: "🌸"}],
+  ["hana-gpu", {symbol: "cloud", badge: "⚡"}]]);
+function machineIconStyle(name) {
+  const target = name?.toLowerCase();
+  return MACHINE_ICONS.get(target === "aws-hana" ? "hana-aws" : target);
+}
 // A known machine shows as its icon in its machine color, with its name as the accessible name.
 // An unknown machine shows its name. The state is "run", "dim" or "".
 function machineIcon(name, state = "") {
-  const icon = MACHINE_ICONS.get(name.toLowerCase());
+  const icon = machineIconStyle(name);
   if (!icon) return machineName(name);
   const mark = `<svg aria-hidden="true"><use href="#machine-${icon.symbol}"></use></svg>`;
   const badge = icon.badgeSymbol
@@ -4120,9 +4125,8 @@ function runningCostsAreLive() {
 }
 function runningMachine(row) {
   const target = row.machine ?? "";
-  const name = row.machine_name || ({mac:"Mac", "mac-linux":"Mac", aws:"AWS", "claude-aws":"AWS"}[target] || target || "natedev");
   const state = row.guest_unconfirmed === true ? "not confirmed" : row.guest_unconfirmed;
-  return {target, name, state, destination:row.preparation_target ?? ""};
+  return {target, name:row.machine_name, state, destination:row.preparation_target ?? ""};
 }
 function runningRowsFor(d, live, now, preview) {
   const origins = live ? new Map() : new Map(runningRows.origins);

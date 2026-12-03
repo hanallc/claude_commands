@@ -39,10 +39,11 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 from scripts.accounts import outage_alerts
-from scripts.aws_target import aws_cli, config as aws_config, gate_dispatch, hana_result, ledger
+from scripts.aws_target import aws_cli, config as aws_config, gate_dispatch, gpu_size_trial, hana_box, hana_result, ledger
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.aws_target.hana_generation import HanaHostGeneration
 from scripts.aws_target.ledger_test_support import account_fixture_path, install_cost_settings, numeric_settings, text_setting
+from scripts.build_hold.owning_session import NoOwningSession
 from scripts.buildlog import aws_costs, charts, cost_actions, costs, index, machine_facts, memory, parse, store
 from scripts.buildlog.mac_idle_test_support import write_idle_alert, write_idle_config, write_live_mac_state
 from scripts.build_queue import admission_client, admission_protocol as wire, cloud_progress, memory_feed, person_actions, step_estimator, progress_profile, queue_lines, queue_view, queue_snapshot, target_availability
@@ -71,7 +72,8 @@ from scripts.lib.process_group import run_process_group, send_process_group, sto
 from scripts.lib.socket_test_support import browser_socket_environment
 from scripts.review_links import console_theme, page_frame, review_link, test_page_frame, test_serve
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, HAND_MADE, GateJobNotRecorded, StepJob
-from scripts.lib.build_steps import OTHER_COMMAND, RECORDED_STEP_NAMES, RECORDED_VERBS, StepNames, command_job, read_step_names
+from scripts.lib.proc_text import read_proc_text
+from scripts.lib.build_steps import OTHER_COMMAND, RECORDED_STEP_NAMES, RECORDED_VERBS, StepNames, command_job, live_process_arguments, read_step_names
 from scripts.message import sessions, unit_labels
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
@@ -2066,7 +2068,10 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertIn("Memory  no memory reading", text)
         self.assertIn('<div class="amounts">no memory reading</div>', table)
 
-    def test_running_prices_require_a_link_to_the_aws_launch(self) -> None:
+    def scaler_type_fixture(self, command: tuple[str, ...] = ("gate.py",)
+                            ) -> tuple[admission_records.QueueRead, gate_dispatch.GateDispatchRecord]:
+        _ = write_config_fixture(self.root / "cloud_gate.conf",
+            "instance_types.default=c7a.4xlarge m7a.8xlarge\ninstance_types.allowed_for_testing=c7a.8xlarge\n")
         base = reservation_reading()
         now = base.explanation.now
         folder = "/fixture/claude_commands"
@@ -2086,7 +2091,7 @@ process.stdout.write($("leftover-rows").innerHTML);
 
         source = execution_identity.SourceKeyKnown("gate-source")
         owner = placement.SubmittingOwner("natedev", run.pid, run.start_time)
-        session = placement.NoOwningSession()
+        session = NoOwningSession()
         assignment = placement.PlacementAssignment("episode", "attempt", destination, source, owner, session, now - 30)
         claim = placement.assigned_claim_reference(assignment)
         holder = placement.ClaimHolderIdentity("natedev", 999, "98765")
@@ -2095,18 +2100,58 @@ process.stdout.write($("leftover-rows").innerHTML);
         request = wire.PlacementRequest(assignment.episode, owner, assignment.since,
             admission_records.ProgramProfile(step.step, folder, folder,
                 admission_records.HistoryPeakSizing(0, admission_records.FirstProgramPeak(0), now)),
-            placement.PlacementConstraints(source, (), folder, "", session, ()),
+            placement.PlacementConstraints(source, command, folder, "", session, ()),
             identity=wire.Identity(step.session_id, step.session_name, step.step, folder),
             run=wire.RunIdentity(run.pid, run.start_time))
         state = admission_service.ServiceState({}, {}, {}, admission_records.ReadyToStart(),
             placement_requests={assignment.episode: request}, assignments={"current": saved},
             current_assignments={assignment.episode: "current"})
 
-        admission = memory_feed.root() / "admission"
+        admission = store.root() / "admission"
         admission.mkdir(parents=True, exist_ok=True)
-        (admission / "state.json").write_text(wire.encode_record(state))
+        _ = (admission / "state.json").write_text(wire.encode_record(state))
         directory = self.root / "aws"
         directory.mkdir()
+        path = admission / f"aws-gate-{claim.claim_id}.json"
+        binding = gate_dispatch.GateDispatchBinding(claim, path, directory,
+            self.root / "build_targets.conf", self.root / "aws_target.conf")
+        return reading, gate_dispatch.GateDispatchRecord(binding, holder)
+
+    def test_unpinned_gate_shows_a_type_only_when_the_deployment_allows_one(self) -> None:
+        reading, _ = self.scaler_type_fixture()
+        directory = target_config.ssh_target_state_directory("aws")
+        directory.mkdir(parents=True)
+        for eligible, expected in ((["c7a.4xlarge", "m7a.8xlarge"], "—"), (["m7a.8xlarge"], "m7a.8xlarge")):
+            with self.subTest(eligible=eligible):
+                _ = (directory / "gate-deployment.json").write_text(json.dumps({"instance_types": eligible,
+                    "regions": [{"region": "eu-south-2", "subnets": [{"id": "subnet-a", "zone": "eu-south-2b"}]}]}))
+                page = self.read_aws_rows_without_processes(reading)
+                self.assertEqual([row.get("machine_name") for row in page["walk"] if row.get("scaler_run")],
+                                 [expected, "—"])
+
+    def test_unpinned_gate_uses_the_recorded_choice_before_launch(self) -> None:
+        reading, dispatch = self.scaler_type_fixture()
+        box = self.root / "ranked-gate"
+        box.mkdir()
+        _ = dispatch.binding.journal.write_text(wire.encode_record(replace(dispatch, folders=(box,))))
+        _ = (box / "launch.json").write_text(json.dumps(
+            {"variant": 0, "variants": [{"instance_type": "m7a.8xlarge"}, {"instance_type": "c7a.4xlarge"}]}))
+        ranked, unlinked = (row for row in self.read_aws_rows_without_processes(reading)["walk"] if row.get("scaler_run"))
+        self.assertEqual(ranked.get("machine_name"), "m7a.8xlarge")
+        self.assertNotIn("launch", ranked)
+        self.assertEqual(unlinked.get("machine_name"), "—")
+
+    def test_pinned_gate_shows_its_requested_type_before_ranking(self) -> None:
+        reading, _ = self.scaler_type_fixture(("gate.py", "--box-type", "c7a.8xlarge"))
+        linked, unlinked = (row for row in self.read_aws_rows_without_processes(reading)["walk"] if row.get("scaler_run"))
+        self.assertEqual(linked.get("machine_name"), "c7a.8xlarge")
+        self.assertNotIn("launch", linked)
+        self.assertEqual(unlinked.get("machine_name"), "—")
+
+    def test_running_prices_require_a_link_to_the_aws_launch(self) -> None:
+        reading, dispatch = self.scaler_type_fixture()
+        now = reading.explanation.now
+        directory = dispatch.binding.directory
         launch = self.root / "launched-gate"
         launch.mkdir()
         retry = self.root / "replacement-gate"
@@ -2116,12 +2161,10 @@ process.stdout.write($("leftover-rows").innerHTML);
             launches.append({"attempt": attempt.name, "time": at, "result": "launched", "region": "eu-south-2",
                              "availability_zone": "eu-south-2b", "instance_type": "c7a.4xlarge"})
         history = ledger.CostLedger(directory).launch_history_path
-        history.write_text("".join(json.dumps(row) + "\n" for row in launches))
-        path = admission / f"aws-gate-{claim.claim_id}.json"
-        binding = gate_dispatch.GateDispatchBinding(claim, path, directory,
-            self.root / "build_targets.conf", self.root / "aws_target.conf")
+        _ = history.write_text("".join(json.dumps(row) + "\n" for row in launches))
+        path = dispatch.binding.journal
         account = self.root / "aws_target.conf"
-        write_config_fixture(account, "price_max_age_seconds=3600\ncredentials_profile=fixture\n")
+        _ = write_config_fixture(account, "price_max_age_seconds=3600\ncredentials_profile=fixture\n")
         other_prices = (
             ledger.RegionalSpotPrice("eu-south-2", "eu-south-2a", "c7a.4xlarge", Decimal("0.15"), int(now)),
             ledger.RegionalSpotPrice("eu-south-2", "eu-south-2b", "c7a.8xlarge", Decimal("0.35"), int(now)),
@@ -2144,7 +2187,7 @@ process.stdout.write($("leftover-rows").innerHTML);
                     ledger.write_spot_prices(directory, (*other_prices, matching_price) if priced else other_prices)
                     # Each case has a new snapshot at the same fixture time.
                     memory_feed.RunningAwsPrices.zone_prices.cache_clear()
-                    path.write_text(wire.encode_record(gate_dispatch.GateDispatchRecord(binding, holder, folders=folders)))
+                    _ = path.write_text(wire.encode_record(replace(dispatch, folders=folders)))
                     record: dict[str, object] = {"instance": instance, "region": "eu-south-2",
                         "zone": "eu-south-2b", "arguments": {"InstanceType": "c7a.4xlarge"}}
                     if elapsed is not None:
@@ -2163,7 +2206,8 @@ process.stdout.write($("leftover-rows").innerHTML);
                         self.assertNotIn("elapsed_seconds", observed)
                     self.assertEqual(linked.get("spot_price"), {"usd_per_hour": "0.1343",
                         "source": ledger.SAVED_SPOT_PRICE, "zone": "eu-south-2b"} if priced else None)
-                    self.assertEqual((unlinked_row.get("machine_name"), unlinked_row.get("spot_price")), ("AWS", None))
+                    self.assertEqual((unlinked_row.get("machine_name"), unlinked_row.get("spot_price")),
+                                     ("—", None))
                     self.assertEqual([(row.get("machine_name"), row.get("spot_price")) for row in local],
                                      [("natedev", None)])
                     self.assertNotIn("launch", unlinked_row)
@@ -2196,31 +2240,33 @@ process.stdout.write($("leftover-rows").innerHTML);
             self.assertEqual(read.call_count, 2)
         self.assertEqual(conf.file_stamp(book.path), stamp)
 
-    def test_running_gpu_cost_uses_the_selected_trial_box(self) -> None:
+    def running_ssh_fixture(self, target: str, host: str, name: str
+                            ) -> tuple[admission_records.QueueRead, placement.ProviderClaimReference,
+                                       placement.ClaimHolderIdentity]:
         _ = write_config_fixture(self.root / "build_queue.conf", "aws_launch_clock_tolerance_seconds=2\n")
         base = captured_reading()
         now = base.explanation.now
         folder = "/fixture/hana"
-        target = "hana-gpu"
         run = LiveBuildRun(8123, "12345", now - 3600)
-        destination = placement.PlacementDestination("ssh", target, target, RepositoryScope("hana"), slot=1)
-        step = admission_records.RunningStep("gpu-session", "fixture", "nextest", folder, 0,
+        destination = placement.PlacementDestination("ssh", target, host, RepositoryScope("hana"), slot=1)
+        step = admission_records.RunningStep("hana-session", "fixture", name, folder, 0,
             admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
             pid=admission_records.PidNotRecorded(), started_at=run.started_at,
-            assignment_host=target, assignment_target=target, owner_run=run)
+            assignment_host=host, assignment_target=target, owner_run=run)
         entry = admission_records.ExplainedRunningStep(step, admission_records.AdmissionTimeNotRecorded(),
-            0, 0, 0, owner="gpu")
+            0, 0, 0, owner="hana")
         reading = replace(base, view=replace(base.view, running=(step,)),
                           explanation=replace(base.explanation, running=(entry,)))
 
-        source = execution_identity.SourceKeyKnown("gpu-source")
+        source = execution_identity.SourceKeyKnown("hana-source")
         owner = placement.SubmittingOwner("natedev", run.pid, run.start_time)
-        session = placement.NoOwningSession()
-        assignment = placement.PlacementAssignment("gpu-episode", "gpu-attempt", destination, source, owner,
+        session = NoOwningSession()
+        assignment = placement.PlacementAssignment("hana-episode", "hana-attempt", destination, source, owner,
                                                    session, run.started_at)
         claim = placement.assigned_claim_reference(assignment)
+        holder = placement.ClaimHolderIdentity("natedev", 8124, "23456")
         saved = admission_records.SavedPlacementAssignment(assignment,
-            permission=placement.PermissionConsumed(step.started_at), provider=claim)
+            permission=placement.PermissionConsumed(step.started_at), provider=claim, holder=holder)
         request = wire.PlacementRequest(assignment.episode, owner, assignment.since,
             admission_records.ProgramProfile(step.step, folder, folder,
                 admission_records.HistoryPeakSizing(0, admission_records.FirstProgramPeak(0), now)),
@@ -2230,21 +2276,127 @@ process.stdout.write($("leftover-rows").innerHTML);
         state = admission_service.ServiceState({}, {}, {}, admission_records.ReadyToStart(),
             placement_requests={assignment.episode: request}, assignments={"current": saved},
             current_assignments={assignment.episode: "current"})
-        admission = memory_feed.root() / "admission"
+        admission = store.root() / "admission"
         admission.mkdir(parents=True, exist_ok=True)
         _ = (admission / "state.json").write_text(wire.encode_record(state))
+        return reading, claim, holder
 
+    def test_gpu_runner_uses_the_last_box_type_flag(self) -> None:
+        reading, _, holder = self.running_ssh_fixture("hana-gpu", "hana-gpu", "nextest")
+        proc = self.root / "proc"
+        write_process(proc, holder.pid, start=holder.start_time)
+        argv = ("build_targets.py", "run-hana-gpu", "--assignment-file", "assignment", "--repo-root", "/fixture/hana",
+                "--package", "", "--result-file", "result", "--box-type", "g4dn.2xlarge", "--box-type=g6.2xlarge",
+                "--", "cargo", "nextest")
+        _ = (proc / str(holder.pid) / "cmdline").write_text("\0".join(argv) + "\0")
+        row, = (row for row in self.read_aws_rows_without_processes(reading)["walk"] if row.get("machine") == "hana-gpu")
+        self.assertEqual(row.get("machine_name"), "g6.2xlarge")
+        self.assertNotIn("launch", row)
+
+    def test_gpu_launch_type_does_not_require_the_box_request(self) -> None:
+        reading, claim, _ = self.running_ssh_fixture("hana-gpu", "hana-gpu", "nextest")
+        now = int(reading.explanation.now)
+        trial = self.root / ".local/state/gpu-size-trial" / claim.claim_id
+        size, attempt, region, instance = "g4dn.2xlarge", "a" * 64, "eu-south-2", "i-gpu"
+        box = trial / "boxes" / size / attempt
+        box.mkdir(parents=True)
+        online = trial / "online.json"
+        _ = online.write_text(json.dumps({"trial": claim.claim_id, "types": [size], "selected_attempt": attempt}))
+        launch = box / "launch.json"
+        _ = launch.write_text(json.dumps({"region": region, "instance_type": "g6.2xlarge", "instance": instance}))
+        book = ledger.CostLedger(target_config.ssh_target_state_directory("aws"))
+        with book.transaction() as evidence:
+            evidence.gate_reservations.append(ledger.GateReservation(attempt, now - 60, now + 60, Decimal("0.5"),
+                Decimal(0), state=ledger.GateRunning(instance), instance_type=size,
+                trial=ledger.GateTrialBudget(claim.claim_id, Decimal(1)), region=region))
+        for source in ("online", "booking", "different instance"):
+            with self.subTest(source=source):
+                if source == "booking":
+                    online.unlink()
+                elif source == "different instance":
+                    _ = launch.write_text(json.dumps({"region": region, "instance_type": "g6.2xlarge", "instance": "i-other"}))
+                page = self.read_aws_rows_without_processes(reading)
+                row, = (row for row in page["walk"] if row.get("machine") == "hana-gpu")
+                self.assertEqual(row.get("machine_name"), size if source == "different instance" else "g6.2xlarge")
+                self.assertEqual("launch" in row, source != "different instance")
+
+    def test_gpu_selection_skips_the_holder_and_trial_request(self) -> None:
+        reading, claim, holder = self.running_ssh_fixture("hana-gpu", "hana-gpu", "nextest")
+        trial = self.root / ".local/state/gpu-size-trial" / claim.claim_id
+        size, attempt = "g6.2xlarge", "a" * 64
+        box = trial / "boxes" / size / attempt
+        box.mkdir(parents=True)
+        _ = (trial / "online.json").write_text(json.dumps(
+            {"trial": claim.claim_id, "types": [size], "selected_attempt": attempt}))
+        read_json = gpu_size_trial.read_json
+
+        def read_selection(path: Path) -> dict[str, object]:
+            self.assertNotEqual(path, trial / "request.json")
+            return read_json(path)
+
+        def read_other_processes(path: Path) -> str:
+            self.assertNotEqual(path, self.root / "proc" / str(holder.pid) / "cmdline")
+            return read_proc_text(path)
+
+        with (mock.patch.object(gpu_size_trial, "read_json", side_effect=read_selection),
+              mock.patch.object(memory_feed, "read_proc_text", side_effect=read_other_processes),
+              mock.patch.object(memory_feed, "live_process_arguments", wraps=live_process_arguments) as arguments):
+            for launched in (False, True):
+                with self.subTest(launched=launched):
+                    if launched:
+                        _ = (box / "launch.json").write_text(json.dumps(
+                            {"region": "eu-south-2", "instance_type": size, "instance": "i-gpu"}))
+                    page = self.read_aws_rows_without_processes(reading)
+                    row, = (row for row in page["walk"] if row.get("machine") == "hana-gpu")
+                    self.assertEqual(row.get("machine_name"), size)
+        self.assertNotIn(mock.call(self.root / "proc" / str(holder.pid), holder.start_time), arguments.call_args_list)
+
+    def test_hana_cpu_alias_uses_the_setup_type_of_its_assigned_instance(self) -> None:
+        reading, claim, _ = self.running_ssh_fixture("hana-aws", "aws-hana", "check")
+        directory = target_config.ssh_target_state_directory("aws") / "hana"
+        directory.mkdir(parents=True)
+        setup = directory / "setup.json"
+        _ = setup.write_text(json.dumps({"deployment": "hana-deployment", "instance": "i-hana", "instance_type": "c7a.4xlarge"}))
+        identity = hana_box.DeploymentIdentity("hana-deployment", "i-hana", "sir-hana", "eu-south-2")
+        active = hana_box.HanaLifecycleEvidence(identity, hana_box.Lifecycle.READY, hana_box.VerifiedBoot("boot", "start"),
+            hana_box.NoOperation(), hana_box.NoDeliveredPermit(), (hana_box.WorkClaim(claim.claim_id, "token", 100, True),), 100)
+        changed = replace(active, deployment=replace(identity, instance="i-replaced"))
+        with mock.patch.object(hana_box.HanaController, "read_saved_lifecycle", side_effect=(active, changed)):
+            for expected in ("c7a.4xlarge", "—"):
+                page = self.read_aws_rows_without_processes(reading)
+                row, = (row for row in page["walk"] if row.get("machine") == "aws-hana")
+                self.assertEqual(row.get("machine_name"), expected)
+                payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+                _tips, table = self.render_assignment_table(payload)
+                self.assertIn(f'<span class="machine" data-machine="aws-hana">{expected}</span>', table)
+                self.assertNotIn(">aws-hana</span>", table)
+
+    def test_running_gpu_cost_uses_the_selected_trial_box(self) -> None:
+        reading, claim, _ = self.running_ssh_fixture("hana-gpu", "hana-gpu", "nextest")
+        now = reading.explanation.now
+        target = "hana-gpu"
         trial = self.root / ".local/state/gpu-size-trial" / claim.claim_id
         size = "g4dn.2xlarge"
         attempt = "a" * 64
         first_box = trial / "boxes" / size
         box = first_box / attempt
         box.mkdir(parents=True)
-        _ = (trial / "online.json").write_text(json.dumps({
-            "trial": claim.claim_id, "types": [size], "selected_attempt": attempt}))
+        requested = trial / "request.json"
+        online = trial / "online.json"
+        for source in ("trial request", "online selection"):
+            with self.subTest(source=source):
+                if source == "trial request":
+                    _ = requested.write_text(json.dumps({"hana_nextest": {"instance_types": [size]}}))
+                else:
+                    requested.unlink()
+                    _ = online.write_text(json.dumps({"trial": claim.claim_id, "types": [size], "selected_attempt": attempt}))
+                page = self.read_aws_rows_without_processes(reading)
+                row, = (row for row in page["walk"] if row.get("machine") == target)
+                self.assertEqual(row.get("machine_name"), size)
+                self.assertNotIn("launch", row)
+        _ = (box / "request.json").write_text(json.dumps({"instance_type": size, "attempt": attempt}))
         _ = (first_box / "request.json").write_text(json.dumps({"instance_type": size, "attempt": "refused"}))
         _ = (first_box / "launch.json").write_text(json.dumps({"region": "us-east-2", "zone": "us-east-2a"}))
-        _ = (box / "request.json").write_text(json.dumps({"instance_type": size, "attempt": attempt}))
 
         region, zone, instance = "eu-south-2", "eu-south-2b", "i-current-gpu"
         book = ledger.CostLedger(target_config.ssh_target_state_directory("aws"))
@@ -2259,7 +2411,8 @@ process.stdout.write($("leftover-rows").innerHTML);
         read_snapshot = ledger.CostLedger.read_snapshot
         with mock.patch.object(ledger.CostLedger, "read_snapshot", autospec=True, side_effect=read_snapshot) as read_book:
             for case, launch, seconds, cost, reads, snapshot_age in (
-                ("instance in journal", {**priced, "instance": instance}, 1800, "$0.20", 0, 0),
+                ("instance in journal", {**priced, "instance": instance, "instance_type": "g6.2xlarge"},
+                 1800, "$0.20", 0, 0),
                 ("instance in ledger", priced, 1800, "$0.20", 1, 0),
                 ("older journal", {}, None, "—", 1, 0),
                 ("clock tolerance limit", {**priced, "launched_at": now + 2}, 0, "$0.00", 1, 0),
@@ -2275,7 +2428,8 @@ process.stdout.write($("leftover-rows").innerHTML);
                     page = self.read_aws_rows_without_processes(reading, snapshot_age=snapshot_age)
                     self.assertEqual(read_book.call_count, reads)
                     row, = (row for row in page["walk"] if row.get("machine") == target)
-                    self.assertEqual(row.get("machine_name"), size)
+                    displayed_size = launch.get("instance_type", size)
+                    self.assertEqual(row.get("machine_name"), displayed_size)
                     if seconds is None:
                         self.assertEqual(row.get("launch"), {"launch_id": launch_id})
                     else:
@@ -2286,7 +2440,7 @@ process.stdout.write($("leftover-rows").innerHTML);
                         self.assertNotIn("spot_price", row)
                     payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
                     _tips, table = self.render_assignment_table(payload)
-                    self.assertIn(f'<span class="machine" data-machine="{target}">{size}</span>', table)
+                    self.assertIn(f'<span class="machine" data-machine="{target}">{displayed_size}</span>', table)
                     self.assertRegex(table, rf'class="run-cost[^"<]*"[^>]*>{re.escape(cost)}</td>')
 
             with book.transaction() as evidence:
@@ -2296,7 +2450,7 @@ process.stdout.write($("leftover-rows").innerHTML);
             page = self.read_aws_rows_without_processes(reading)
             self.assertEqual(read_book.call_count, 2)
             row, = (row for row in page["walk"] if row.get("machine") == target)
-            self.assertEqual(row.get("machine_name"), target)
+            self.assertEqual(row.get("machine_name"), "—")
             self.assertNotIn("launch", row)
 
     def read_aws_rows_without_processes(self, reading: admission_records.QueueRead,
@@ -2307,12 +2461,12 @@ process.stdout.write($("leftover-rows").innerHTML);
               mock.patch.object(time, "time", return_value=reading.explanation.now + snapshot_age)):
             return memory_feed.reading()
 
-    def test_legacy_aws_row_uses_its_linked_launch_journal(self) -> None:
-        _ = write_config_fixture(self.root / "cloud_gate.conf", "log_push_s=5\n")
+    def legacy_gate_fixture(self) -> tuple[wire.CloudQueueRead, ledger.GateWorkerOwner, Path]:
+        _ = write_config_fixture(self.root / "cloud_gate.conf",
+                                 "log_push_s=5\ninstance_types.default=c7a.8xlarge c7a.4xlarge\n")
         _ = write_config_fixture(self.root / "aws_target.conf", "price_max_age_seconds=3600\n")
         reading = cloud_reading(captured_reading())
         cloud = reading.cloud[0]
-        now = reading.explanation.now
         folder = self.root / "legacy-box"
         folder.mkdir()
         sidecar = str(folder / "reservation.cgroup")
@@ -2322,15 +2476,39 @@ process.stdout.write($("leftover-rows").innerHTML);
             cloud.identity.step, cloud.identity.folder, "", sidecar, admission_records.NoTestWidth(),
             admission_records.NoCallRecord(), "legacy", waiter, place=cloud.place)
         state = admission_service.ServiceState({"legacy": reservation}, {}, {}, admission_records.ReadyToStart())
-        admission = memory_feed.root() / "admission"
+        admission = store.root() / "admission"
         admission.mkdir(parents=True, exist_ok=True)
         _ = (admission / "state.json").write_text(wire.encode_record(state))
-
         worker = ledger.GateWorkerOwner(8123, "23456", str(folder))
         proc = self.root / "proc"
         write_process(proc, worker.pid, start=worker.start)
         _ = (proc / str(worker.pid) / "cmdline").write_text(
             "\0".join(("cloud_gate.py", "--worker", str(folder), "--sidecar", sidecar)) + "\0")
+        return reading, worker, folder
+
+    def test_legacy_gate_reads_the_pending_worker_choice_for_its_sidecar(self) -> None:
+        reading, worker, folder = self.legacy_gate_fixture()
+        now = int(reading.explanation.now)
+        book = ledger.CostLedger(target_config.ssh_target_state_directory("aws"))
+        with book.transaction() as evidence:
+            evidence.gate_reservations.append(ledger.GateReservation("legacy", now - 60, now + 60,
+                Decimal("0.5"), Decimal(0), instance_type="c7a.8xlarge", owner=worker))
+        _ = (folder / "launch.json").write_text(json.dumps({"arguments": {"InstanceType": "c7a.4xlarge"}}))
+        for match, expected in (("sidecar and lifetime", "c7a.4xlarge"), ("other sidecar", "—"), ("reused pid", "—")):
+            with self.subTest(match=match):
+                if match != "sidecar and lifetime":
+                    proc = self.root / "proc"
+                    write_process(proc, worker.pid, start="34567" if match == "reused pid" else worker.start)
+                    sidecar = folder / ("other.cgroup" if match == "other sidecar" else "reservation.cgroup")
+                    _ = (proc / str(worker.pid) / "cmdline").write_text(
+                        "\0".join(("cloud_gate.py", "--worker", str(folder), "--sidecar", str(sidecar))) + "\0")
+                row, = (row for row in self.read_aws_rows_without_processes(reading)["walk"] if row.get("machine") == "aws")
+                self.assertEqual(row.get("machine_name"), expected)
+                self.assertNotIn("launch", row)
+
+    def test_legacy_aws_row_uses_its_linked_launch_journal(self) -> None:
+        reading, worker, folder = self.legacy_gate_fixture()
+        now = reading.explanation.now
         size, region, zone, instance = "c7a.4xlarge", "eu-south-2", "eu-south-2b", "i-legacy"
         book = ledger.CostLedger(target_config.ssh_target_state_directory("aws"))
         with book.transaction() as evidence:

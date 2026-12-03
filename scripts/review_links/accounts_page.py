@@ -1431,14 +1431,12 @@ def _move_result(moved: int, total: int, failed: int, already: int, starting_sum
 def _retryable_members(history: Sequence[moves.MoveProgress], reading: accounts.StatusReading) -> set[tuple[str, str]]:
     local: list[moves.MoveProgress] = []
     remote: dict[str, list[moves.MoveProgress]] = {}
+    routes = moves.recorded_move_routes({move.machine for move in history})
     for move in history:
-        try:
-            route = accounts.recorded_move_route(move.machine)
-        except accounts.AccountsError:
-            continue
-        if route is None:
+        route = routes.get(move.machine)
+        if isinstance(route, moves.LocalMoveRoute):
             local.append(move)
-        else:
+        elif route is not None:
             remote.setdefault(route.alias, []).append(move)
     live = reading.live_claude_accounts.union((observed["session"], account.label)
         for account in reading.rows for observed in account.sessions if observed["state"] in ("busy", "idle"))
@@ -1448,20 +1446,23 @@ def _retryable_members(history: Sequence[moves.MoveProgress], reading: accounts.
     return retryable
 
 
-def move_failure_text(kind: moves.MoveFailureKind, member_name: str = "") -> str:
+def move_failure_text(kind: moves.MoveFailureKind, member_name: str = "", *,
+                      source: Literal["retry request", "move row"] = "retry request") -> str:
+    """Give the text for a move row or a failed retry request."""
+    retry = source == "retry request"
     match kind:
         case moves.MoveFailureKind.MOVE_IN_PROGRESS:
-            return "Another move is in progress. Try again when it ends."
+            return "Another move is in progress." + (" Try again when it ends." if retry else "")
         case moves.MoveFailureKind.NO_SAVED_SESSION:
             return f"{member_name} has no saved session."
         case moves.MoveFailureKind.ROW_HELD:
-            return "Another task held its row. Try again when it ends."
+            return "Another task held its row." + (" Try again when it ends." if retry else "")
         case moves.MoveFailureKind.MOVE_ENDED:
-            return "The move ended before it reached this row. Try again."
+            return "The move ended before it reached this row." + (" Try again." if retry else "")
         case moves.MoveFailureKind.USER_STOP:
             return moves.USER_STOP_REASON
         case moves.MoveFailureKind.OTHER:
-            return "The retry did not start. Try again."
+            return "The retry did not start. Try again." if retry else ""
 
 
 def _move_failure(move: moves.MoveProgress, member: moves.MoveMember,
@@ -1475,8 +1476,9 @@ def _move_failure(move: moves.MoveProgress, member: moves.MoveMember,
     if (move.batch_id, member.reference) in retryable:
         retry = (f' <button type="button" data-retry-move="{html.escape(move.batch_id, quote=True)}"'
                  + f' data-move-member="{html.escape(member.reference, quote=True)}">Move {name} again</button>')
-    text = html.escape(move_failure_text(failure.failure_kind, member.name))
-    return f'<p class="mv-line mv-fault"><span class="error">{message}</span> {text}{stopped}{retry}</p>'
+    detail = move_failure_text(failure.failure_kind, member.name, source="move row")
+    text = f" {html.escape(detail)}" if detail else ""
+    return f'<p class="mv-line mv-fault"><span class="error">{message}</span>{text}{stopped}{retry}</p>'
 
 
 MOVE_MEMBER_PREVIEW = 9
@@ -1957,7 +1959,7 @@ color:var(--filter-selected-ink);font:inherit;font-weight:600;cursor:pointer}
 .mv-more:hover{text-decoration:underline}
 .mv-more[aria-expanded=false]>span:last-child,.mv-more[aria-expanded=true]>span:first-child,
 .mv-units:not(:has(.mv-more[aria-expanded=true])) [data-more-move-members]{display:none}
-#accounts-moves-dialog{--column-gap:1.125rem;--table-font-size:.86rem;width:min(943px,calc(100vw - 32px))}
+#accounts-moves-dialog{--column-gap:1.125rem;--table-font-size:.86rem;width:max-content;max-width:calc(100vw - 32px)}
 #accounts-faults-dialog{width:min(1040px,calc(100vw - 32px))}
 .mv-clear-all{display:flex;justify-content:flex-end;margin:0 0 8px}
 .mv-clear{padding:5px 12px;border-radius:8px;background:var(--card);color:var(--ink);border:1px solid var(--line);
@@ -1968,7 +1970,8 @@ font:13px/18px system-ui,sans-serif;cursor:pointer}
 #accounts-faults-dialog td:first-child{white-space:normal;min-width:24ch}
 #accounts-faults-dialog a{color:var(--accent)}
 .fault-note{margin:12px 0 0;font-size:.93rem}
-[data-moves-history] .mv-line{white-space:normal;min-width:16ch}
+[data-moves-history] td:nth-child(3),[data-moves-history] .mv-line{white-space:normal;overflow-wrap:anywhere;min-width:16ch}
+[data-moves-history] td:nth-child(4){width:100%}
 .card{--column-gap:1.125rem;--table-font-size:.86rem;width:fit-content;max-width:100%;padding-right:var(--column-gap)}
 .lg-card,.github-unlock-card{box-sizing:border-box;width:895px;max-width:100%}
 .lg-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}

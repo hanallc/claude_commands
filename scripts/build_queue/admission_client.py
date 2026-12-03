@@ -93,7 +93,8 @@ class PlacementConstraintBuilder(Protocol):
                  kind: placement.CommandKind,
                  command: tuple[str, ...], session: placement.SubmittingSession,
                  source_key: execution_identity.SourceIdentity, routing: target_config.Routing,
-                 selection: step_selection.TargetSelection, *, writes_tree: bool) -> placement.PlacementConstraints: ...
+                 selection: step_selection.TargetSelection, *, writes_tree: bool,
+                 gpu_test_targets: tuple[str, ...] = ()) -> placement.PlacementConstraints: ...
 
 
 def placement_constraint_builder() -> PlacementConstraintBuilder:
@@ -2272,6 +2273,7 @@ class ClientArguments(argparse.Namespace):
     kind: str = ""
     source_key: str = ""
     target: str = ""
+    gpu_test_targets: str = ""
     region: str = ""
     run: str = ""
     parent_episode: str = ""
@@ -2408,7 +2410,9 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             cast(placement.CommandKind, kind), tuple(step_argv), session,
             execution_identity.SourceKeyKnown(args.source_key) if args.source_key else execution_identity.SourceKeyUnavailable("source key is unavailable"),
             routing, selection,
-            writes_tree=args.writes_tree)
+            writes_tree=args.writes_tree, gpu_test_targets=tuple(args.gpu_test_targets.split()))
+        if args.gpu_test_targets and not constraints.candidates:
+            raise ValueError("No configured candidate matches gpu_test_targets")
         constraints = replace(constraints, cargo_folder=cargo_folder)
         if args.target == "hana-gpu" and args.region:
             from scripts.aws_target.gate_pin import gate_pin
@@ -2551,6 +2555,7 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("episode", "repo-root", "package", "kind", "source-key", "target", "session-id", "run", "sidecar", "parent-episode"):
         _ = placement_parser.add_argument("--" + name, default="")
     _ = placement_parser.add_argument("--region", default="")
+    _ = placement_parser.add_argument("--gpu-test-targets", default="")
     _ = placement_parser.add_argument("--cargo-folder", type=Path)
     _ = placement_parser.add_argument("--pid", type=int, default=os.getppid())
     _ = placement_parser.add_argument("--since", type=float, required=True)

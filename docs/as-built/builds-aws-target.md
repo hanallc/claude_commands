@@ -1148,6 +1148,7 @@ Run `deploy.py down --workload gates --approve-destroy` to remove the regional G
 After it removes the scaler and the stacks, teardown finds the regional buckets by deployment name.
 It verifies the account owner, deployment tag, and workload tag.
 It aborts incomplete uploads, empties each bucket, and deletes it.
+It names each refused bucket and returns an error after it checks all regional buckets.
 
 The guest reads the NixOS metadata cache or the cloud-init metadata cache without network requests.
 It omits `instance_running_at` when the cache is absent or invalid.
@@ -1850,7 +1851,8 @@ The CPU gate statement remains unchanged.
 After deployment, `deploy.py up --workload gates --approve-resources` checks GPU access with the trial scaler profile.
 Run `deploy.py up --workload gates --approve-resources` once to install the regional GPU bucket grant.
 This grant permits creation and setup of the deployment's EU and US GPU input buckets.
-It permits object operations under `requests/gpu-size-trial/` in those buckets.
+The grant lists bucket names from `spot_candidate_regions` and binds creation to each bucket's region.
+It permits object operations only under the root `requests/gpu-size-trial/` prefix in each listed bucket.
 The command creates the home bucket as part of the home stack.
 The first GPU run in a supported region creates that region's input bucket.
 Setup compares the profile's caller ARN with the stack's scaler user ARN. A mismatch fails setup.
@@ -1898,19 +1900,54 @@ The bucket name is `cloud-claude-gate-<DeploymentId>-<region>`.
 The worker applies the home bucket's encryption, public access block, TLS policy, lifecycle, and tags.
 The lifecycle expires objects after `artifact_days` and aborts incomplete multipart uploads after one day.
 The worker finds existing regional buckets by name.
+It uses the home bucket if a regional bucket has a missing or incorrect cost tag.
 It uses the home bucket in the home region and if the scaler lacks the grant or the name exceeds 63 characters.
 Regions outside the EU and US use the home bucket.
 On a regional closure cache miss, the worker seeds the home bucket if necessary and uses an S3 multipart copy.
 The worker checks the size and SHA-256 before it signs the regional download.
 Later runs reuse the verified closure in that region.
 The worker signs input links for the bucket's region and sends results to the home bucket.
-The run that copies the closure records the transfer estimate once.
+The spend guard reserves the estimated transfer cost before the worker starts the closure copy.
+The reservation counts against the current spending periods while the worker holds the upload lock.
+Before a spending decision, the ledger settles reservations if the upload lock has no holder.
+It releases a reservation if the worker sent no parts.
+The ledger records the completed copy against the trial, even if EC2 refuses the launch.
+Another trial can verify the copied object and complete the original ledger record.
+The ledger releases the reservation if S3 refuses to start the upload.
+The ledger records each part on the UTC day of its transfer.
+If the part reply is lost, the ledger uses the request time to estimate when the bytes transferred.
+The estimate matches copy charges to billed transfer by UTC day and route.
+It preserves the remaining transfer charges from the latest bill.
 Later runs with regional inputs have no download transfer estimate.
 Runs that use the home bucket from another region retain the bundle download estimate.
+The worker checks the cost tag on a saved regional bucket before a new launch.
+If the check fails, the worker verifies the inputs in the Ohio bucket before signing the download links.
+If the local inputs are already gone, the worker stops and asks for a new trial.
+Cleanup keeps the prepared inputs while a retry can select another region.
+For a fixed destination, cleanup can remove local inputs after the worker confirms their bucket, keys, and checksums.
 The prepared system enables NVIDIA Vulkan and starts the trial runner.
 The runner uploads each run's report and memory rows separately.
 The wrapper records `ru_maxrss` for the largest single process of each test.
 The report excludes GPU memory.
+
+`gpu_size_trial.py archive --repo PATH --commit SHA --instance-types TYPES` builds a Hana workspace test archive on a Standard Spot box.
+The command accepts only Standard Spot types with a `hana_cpu_spot_max_usd_per_hour` cap.
+The guest runs `cargo nextest archive --workspace --archive-file` in the prepared tree with the locked, offline Cargo environment.
+The guest measures build minutes from Cargo start to exit on its monotonic clock.
+The guest reads the archive size after Cargo exits and publishes both measurements before upload.
+It uploads the archive through a presigned PUT under the run's request prefix in the bucket that stores the inputs.
+For archives over 5 GB, the worker prepares URLs for a multipart upload in that bucket.
+The guest rejects redirects and checks the stored size through a presigned HEAD before it reports success.
+The bucket applies `GateArtifactDays` to the archive and aborts incomplete multipart uploads after one day.
+The result reports bytes, GB, build minutes, the S3 key, and the bucket region.
+A build failure returns Cargo's exit status and the last lines of output.
+An upload failure returns a failure status with the build measurements, the intended S3 key, and the upload error.
+The worker uses the published measurements if the box ends during upload.
+The worker downloads each result to a temporary file and renames it after the download completes.
+On restart, the worker removes a local archive result that it cannot parse.
+The worker then checks S3 for the final result and uses the build report if the final result is missing.
+The reservation uses the root volume size for S3 writes, retention, and transfer across regions.
+The worker replaces this allowance with an estimate based on the verified size after upload.
 
 The ledger stores the mode, trial budget, and root size with each reservation.
 The USD6 check includes completed costs and full open reservations under the accounting lock.
@@ -1922,10 +1959,12 @@ After an online run ends, the worker saves its result or error before removing t
 It removes the temporary upload payload after upload, including an upload failure.
 Metadata, results, and logs remain for comparison.
 A restart uses the saved input bucket, hashes, and uploaded inputs when upload completed.
+For Hana trials and comparisons without an upload marker, the worker keeps local inputs until the regional upload is confirmed.
+If cleanup removes local inputs before upload completes, prepare a new trial.
 The worker and stop cleanup retain local comparison inputs if a saved trial fails before its first upload attempt.
 They also retain the inputs while an earlier GPU booking prevents the comparison from starting.
 The worker records the attempt after local checks and immediately before it calls S3 to upload data or start a multipart copy.
-A failed upload requires a new preparation.
+A comparison with a failed upload and an upload marker requires a new preparation.
 
 Cleanup reports the last known states for each region with unconfirmed terminations.
 Cleanup stops querying AWS when less than `result_poll_s` remains before its deadline.
@@ -2268,13 +2307,20 @@ Running shows the local preparation step on natedev while it has a reservation.
 After preparation releases the reservation, Running shows the repository, job and GPU machine.
 The held slot of the same run adds no row.
 The queue claim ID names the GPU trial folder under `~/.local/state/gpu-size-trial`.
-The box's `request.json` records its `instance_type` for the Machine cell.
+Before launch, the Machine cell uses the type from `online.json`, a single type in the trial's `request.json`, or the runner's `--box-type`.
+After launch, the feed uses the actual type from the selected box's `launch.json`.
+For older launch records, the feed uses the type from the online selection or the matching running booking.
 The box's `launch.json` supplies `launched_at` in epoch seconds and `spot_price` with `usd_per_hour` and `zone`.
 The feed uses those local records for the Cost cell.
 The feed uses the instance ID in `launch.json` when present.
 For older journals, the feed finds the instance ID in the running booking.
 The feed caches successful ledger reads by file version.
 After a failed read, the feed tries again on the next reading.
+
+A CPU gate row shows the box type pin or the only eligible configured type before selection.
+The gate's `launch.json` supplies the selected type before launch and the launched type after launch.
+The kept Hana CPU row uses the type in `hana/setup.json` for the assigned instance.
+The Machine cell shows `—` when the type is unknown.
 
 - `check`, `build` and `doc` run `cargo check`, `cargo build` and `cargo doc` on a standard Spot box.
 - `example` runs `cargo clippy` for the requested examples on a standard Spot box.
@@ -2283,6 +2329,10 @@ After a failed read, the feed tries again on the next reading.
 - `final` runs `cargo check` on a standard Spot box. If that step passes, it runs `cargo nextest run` on a GPU Spot box.
 
 The standard guest uses the Standard Spot quota. It omits the NVIDIA drivers and the hardware Vulkan check.
+The worker counts pending and running Standard Spot instances by their default vCPUs.
+The worker uses known vCPU counts for current families and supported burstable sizes. It requests other counts from EC2.
+The GPU trial scaler policy grants `ec2:DescribeInstanceTypes` after the next `deploy.py up`.
+If a lookup fails, the worker skips the region. A failure at the final quota check makes the worker try the next eligible offer.
 The GPU guest uses the G and VT Spot quota.
 
 `build` prints no binary path because the box ends with the step.
@@ -2298,6 +2348,7 @@ The guest adds `--locked` and `--offline`. It sets `RUSTDOCFLAGS=-D warnings` fo
 The box refuses repair flags and path overrides such as `--manifest-path`, `--config` and `--target-dir`.
 
 - `--box-type <type>` selects a granted type for the step. Standard types come from `hana_cpu_spot_max_usd_per_hour`. GPU types come from `hana_gpu_instance_types`.
+- `final` refuses `--box-type` before either step starts because the steps require different types.
 - `--region <region>` limits the search to one region in `gate-deployment.json`.
 - `--outside-daily-limit "<nate's words>"` excludes the booking from `daily_limit_usd`. The month and trial caps still count the booking.
 
