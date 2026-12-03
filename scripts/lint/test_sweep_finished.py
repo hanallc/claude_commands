@@ -11,8 +11,8 @@ import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Mapping
-from contextlib import AbstractContextManager, redirect_stdout
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager, ExitStack, redirect_stdout
 from functools import partial
 from pathlib import Path
 from typing import cast, override
@@ -61,8 +61,15 @@ class FinishedFolderTests(unittest.TestCase):
         self.build = build_folders.build_root()
         self.assessed = []
 
-    def assess(self, _guard: object, path: Path, _plan: object, reason: str,
-               _uses: Mapping[str, sweep.TargetUse] | None = None) -> None:
+    def assess(self, guard: removal_guard.RemovalGuard, path: Path,
+               plan: removal_guard.RemovalList | removal_guard.ListMode, reason: str,
+               uses: Mapping[str, sweep.TargetUse] | None = None, *,
+               check_use: Callable[
+                   [Path, removal_guard.RemovalGuard, Mapping[str, sweep.TargetUse] | None], str,
+               ] = finished_output.form_folder_use,
+               on_failure: Callable[[Path, finished_output.SweepFailure], None]
+               = finished_output.ignore_sweep_failure) -> None:
+        del guard, plan, uses, check_use, on_failure
         self.assessed.append((path, reason))
 
     def sweep(self, guard: object = None) -> str:
@@ -214,8 +221,9 @@ class FinishedWorktreeTests(unittest.TestCase):
         listed = sweep.finished_worktree_rows
 
         def list_then_move_home(
-                plan: removal_guard.RemovalList | removal_guard.ListMode) -> list[sweep.FinishedWorktree]:
-            rows = listed(plan)
+                plan: removal_guard.RemovalList | removal_guard.ListMode, *,
+                scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS) -> list[sweep.FinishedWorktree]:
+            rows = listed(plan, scope=scope)
             staff = Path(os.environ["STAFF_FILE"])
             _ = staff.write_text(staff.read_text().replace(str(units / "home"), str(units / "landed")))
             return rows
@@ -224,6 +232,26 @@ class FinishedWorktreeTests(unittest.TestCase):
             printed = self.sweep("remove")
         self.assertIn(f"kept {str(units / 'landed')!r}: it is no longer a finished worktree", printed)
         self.assertTrue((units / "landed/.git").exists())
+
+
+    def test_repository_sweep_keeps_a_home_recorded_through_a_symlink_in_remove_mode(self) -> None:
+        unit = self.workspace / "proof/unit"
+        self.git(unit / "synced", "commit", "-q", "--allow-empty", "-m", "Land the second worktree")
+        self.git(unit / "synced", "push", "-q", "origin", "HEAD:main")
+        alias = self.base / "unit-alias"
+        alias.symlink_to(unit, target_is_directory=True)
+        staff_file = Path(os.environ["STAFF_FILE"])
+        _ = staff_file.write_text(staff_file.read_text().replace(str(unit / "home"), str(alias / "landed")))
+        _ = write_config_fixture(self.config, "".join((
+            f"roots.workspace={self.workspace}\nmain_checkout.proof={self.source}\n", "removal.mode=remove\n")))
+        scan = finished_worktrees.ProcessDirectoriesRead((self.base,))
+        with (mock.patch.object(finished_worktrees, "linux_process_directories", return_value=scan),
+              mock.patch.object(finished_worktrees, "mac_process_directories", return_value=scan),
+              mock.patch.object(sweep, "send_sweep_keep"), redirect_stdout(io.StringIO()) as printed):
+            self.assertEqual(sweep.main(["--unused-folders", "--repo", str(self.source)]),
+                             0, printed.getvalue())
+        self.assertTrue((unit / "landed/.git").exists(), printed.getvalue())
+        self.assertFalse((unit / "synced").exists(), printed.getvalue())
 
 
 class FinishedNumberedCopyTests(unittest.TestCase):
@@ -288,6 +316,41 @@ class FinishedNumberedCopyTests(unittest.TestCase):
             self.assertFalse(any(line.startswith("removal list: ") for line in printed.splitlines()))
         remove.assert_not_called()
         self.assertTrue(path.is_dir())
+        self.assertNotIn('"copy release"', self.records())
+
+    def test_report_notices_a_repeated_fixed_folder_refusal_without_removal(self) -> None:
+        path = self.idle_copy(1)
+        protected = path / "fixed"
+        protected.mkdir()
+        with (mock.patch.object(build_folders, "hold_child_leases",
+                                side_effect=build_folders.FixedBuildFolderRemovalRefused(protected)),
+              mock.patch.object(build_copies, "remove_numbered_copy") as remove,
+              mock.patch.object(sweep, "send_sweep_keep") as send):
+            for count in (0, 1):
+                status, printed = self.run_sweep("report")
+                self.assertEqual(status, 0, printed)
+                self.assertEqual(send.call_count, count)
+            remove.assert_not_called()
+        self.assertTrue(protected.is_dir())
+
+
+    def test_report_notices_a_repeated_protected_mount_without_removal(self) -> None:
+        path = self.idle_copy(1)
+        before = (path / "source.txt").read_bytes(), build_folders.lease_path(path).read_bytes()
+        with (mock.patch.object(build_folders, "may_remove_folder_tree", return_value=False) as guard,
+              mock.patch.object(build_copies, "remove_numbered_copy") as remove,
+              mock.patch.object(sweep, "send_sweep_keep") as send):
+            for expected in (0, 1):
+                status, printed = self.run_sweep("report")
+                self.assertEqual(status, 0, printed)
+                self.assertEqual(send.call_count, expected)
+            self.assertEqual(guard.call_count, 2)
+        remove.assert_not_called()
+        assert send.call_args is not None
+        self.assertEqual(send.call_args.args[0], path)
+        self.assertEqual(send.call_args.args[2], f"{path}: the folder or a mount is protected")
+        self.assertEqual((path / "source.txt").read_bytes(), before[0])
+        self.assertEqual(build_folders.lease_path(path).read_bytes(), before[1])
         self.assertNotIn('"copy release"', self.records())
 
     def test_remove_mode_removes_an_idle_numbered_copy_and_records_it(self) -> None:
@@ -367,14 +430,81 @@ class FinishedNumberedCopyTests(unittest.TestCase):
     def test_remove_mode_records_a_copy_when_git_registration_file_is_missing(self) -> None:
         self.assert_registration_cleanup_failure_records_copy(FileNotFoundError("Git entry file is missing"))
 
+    def test_remove_mode_records_a_copy_when_git_registration_cleanup_denies_access(self) -> None:
+        self.assert_registration_cleanup_failure_records_copy(PermissionError("Git entry access denied"))
+
+    def test_remove_mode_notices_a_protected_git_entry_after_checkout_removal(self) -> None:
+        path = self.idle_copy(1)
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopySource)
+        may_remove = build_folders.may_remove_folder_tree
+
+        def protect_git_entry(*candidates: Path) -> bool:
+            return candidates != (record.git_directory,) and may_remove(*candidates)
+
+        with (mock.patch.object(build_folders, "may_remove_folder_tree", side_effect=protect_git_entry),
+              mock.patch.object(sweep, "send_sweep_keep") as send):
+            for expected in (0, 1):
+                status, printed = self.run_sweep("remove")
+                self.assertEqual(status, 1, printed)
+                self.assertFalse(path.exists())
+                self.assertTrue(record.git_directory.is_dir())
+                self.assertIsInstance(build_folders.numbered_copy_record(path),
+                                      build_folders.NumberedCopyRemovalPending)
+                self.assertEqual(send.call_count, expected)
+        assert send.call_args is not None
+        self.assertEqual(send.call_args.args[0], path)
+        self.assertEqual(send.call_args.args[2], f"{record.git_directory}: the Git worktree entry changed or is protected")
+        self.assertEqual(self.records().count('"copy release"'), 1)
+
     def test_remove_mode_keeps_a_copy_when_folder_removal_fails(self) -> None:
         path = self.idle_copy(1)
         failure = OSError("cannot remove the checkout")
-        with mock.patch.object(build_folders, "remove_build_folder", side_effect=failure):
+        with mock.patch.object(build_folders, "_remove_build_folder", side_effect=failure):
             status, printed = self.run_sweep("remove")
         self.assertEqual(status, 1, printed)
         self.assertIn(f"kept {str(path)!r}: {failure}\n", printed)
         self.assertTrue(path.is_dir())
+        self.assertNotIn('"copy release"', self.records())
+
+    def test_remove_mode_notices_a_repeated_guard_refusal_after_the_claim(self) -> None:
+        path = self.idle_copy(1)
+        with (mock.patch.object(build_folders, "_remove_build_folder",
+                                return_value=build_folders.FolderRemovalResult.PROTECTED),
+              mock.patch.object(sweep, "send_sweep_keep") as send):
+            for expected in (0, 1):
+                status, printed = self.run_sweep("remove")
+                self.assertEqual(status, 1, printed)
+                self.assertEqual(send.call_count, expected)
+        assert send.call_args is not None
+        self.assertEqual(send.call_args.args[0], path)
+        self.assertEqual(send.call_args.args[2], f"{path}: the guarded removal kept the copy")
+        self.assertTrue(path.is_dir())
+        self.assertNotIn('"copy release"', self.records())
+
+    def test_remove_mode_sends_no_notice_when_a_lease_arrives_after_the_claim(self) -> None:
+        path = self.idle_copy(1)
+        expired_folder = build_folders.expired_folder
+        with mock.patch.object(sweep, "send_sweep_keep") as send:
+            for _ in range(2):
+                with ExitStack() as leases:
+                    reads = 0
+
+                    def take_late_lease(candidate: Path, *, cutoff: float) -> bool:
+                        nonlocal reads
+                        expired = expired_folder(candidate, cutoff=cutoff)
+                        reads += 1
+                        if reads == 2:
+                            lease = leases.enter_context(build_folders.folder_removal_lease(candidate))
+                            self.assertIsInstance(lease, build_folders.HeldFolderRemovalLease)
+                        return expired
+
+                    with mock.patch.object(build_folders, "expired_folder", side_effect=take_late_lease):
+                        status, printed = self.run_sweep("remove")
+                    self.assertEqual(status, 1, printed)
+                    self.assertEqual(reads, 2)
+                self.assertTrue(path.is_dir())
+        send.assert_not_called()
         self.assertNotIn('"copy release"', self.records())
 
     def test_remove_mode_finishes_a_saved_removal_with_a_recent_use_stamp(self) -> None:
@@ -517,7 +647,6 @@ class FinishedFolderProofTests(unittest.TestCase):
         records = "".join(path.read_text() for path in sandbox.host_path(sandbox.home / "buildlog").rglob("*.jsonl"))
         self.assertIn('"finished worktree"', records)
         self.assertIn(str(PRIVATE / "gone"), records)
-
 
 
 WORKTREE_PROOF = """

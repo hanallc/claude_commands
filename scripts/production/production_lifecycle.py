@@ -912,12 +912,9 @@ def open_production(production: Production, lines: list[str]) -> None:
     if remote.returncode:
         raise LifecycleStop("push", "failed", remote.stderr.strip())
     if not remote.stdout.startswith(tip):
-        if publication.is_main_branch(production.merge_branch) and isinstance(enrolled, production_doc.LegacyProduction):
-            _ = checked(production.checkout, "push", "push", "-u", "origin", "main")
-        else:
-            push_integration_tip(production, tip, "push")
-            branch = production.merge_branch.removeprefix("refs/heads/")
-            _ = checked(production.checkout, "push", "branch", "--set-upstream-to", f"origin/{branch}", branch)
+        push_production_tip(production, tip, "push")
+        branch = production.merge_branch.removeprefix("refs/heads/")
+        _ = checked(production.checkout, "push", "branch", "--set-upstream-to", f"origin/{branch}", branch)
         report("push", "ok", f"{production.merge_branch} at {tip}")
     else:
         report("push", "ok", f"already at {tip}")
@@ -969,9 +966,12 @@ def ci_steps(production: Production, tip: str, no_ci: bool,
     report("mac-run", "ok", "Mac run is recorded with the CI point")
 
 
-def push_integration_tip(production: Production, tip: str, step: str) -> None:
+def push_production_tip(production: Production, tip: str, step: str) -> None:
+    def run_push(checkout: Path, operation: str, remote: str, refspec: str) -> str:
+        return checked(checkout, step, operation, remote, refspec)
+
     try:
-        publication.push_integration(production.checkout, tip, production.merge_branch)
+        publication.push_checkpoint(production, tip, run_push=run_push)
     except Stop as error:
         raise LifecycleStop(step, error.state, error.detail) from error
 
@@ -1466,11 +1466,7 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
         current = checked(production.checkout, "wrap", "rev-parse", "HEAD")
         if current != tip:
             raise LifecycleStop("wrap", "held", f"integration tip changed from {tip} to {current}")
-        if (publication.is_main_branch(production.merge_branch)
-                and isinstance(production.enrolled_main, production_doc.LegacyProduction)):
-            _ = checked(production.checkout, "push", "push", "origin", "main")
-        else:
-            push_integration_tip(production, tip, "push")
+        push_production_tip(production, tip, "push")
         report("push", "ok", f"{production.merge_branch} pushed")
         _ = checked(production.checkout, "main", "fetch", "origin", "main")
         commit_count = checked(production.checkout, "main", "rev-list", "--count", f"origin/main..{tip}")
@@ -1559,11 +1555,7 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
     if remote_tip.returncode:
         raise LifecycleStop("wrap", "failed", remote_tip.stderr.strip())
     if not remote_tip.stdout.startswith(current_tip):
-        if (publication.is_main_branch(production.merge_branch)
-                and isinstance(production.enrolled_main, production_doc.LegacyProduction)):
-            _ = checked(production.checkout, "wrap", "push", "origin", "main")
-        else:
-            push_integration_tip(production, current_tip, "wrap")
+        push_production_tip(production, current_tip, "wrap")
         report("wrap", "ok", "production doc pushed")
     else:
         report("wrap", "ok", "production doc already pushed")
