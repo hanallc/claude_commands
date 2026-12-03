@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Generate a Rust project from the local rust-template checkout.
 #
-# Always generates from the local working tree at ~/rust/rust-template
-# (cargo generate --path), so unpushed template edits take effect immediately.
+# Fast-forward the local template checkout to origin/main before generation.
 #
 # Two modes:
 #   standalone (default)        -> ~/rust/<name>, own git repo, standalone CI
@@ -97,10 +96,43 @@ complete_generation() {
   cleanup_generation
 }
 
+update_template() {
+  local status merge_error upstream=refs/remotes/origin/main
+  if [[ ! -e "$TEMPLATE_DIR/.git" ]] ||
+    ! status=$(git -C "$TEMPLATE_DIR" status --porcelain --untracked-files=normal 2>/dev/null); then
+    echo "Error: $TEMPLATE_DIR: cannot read the Git checkout" >&2
+    return 1
+  fi
+  if [[ -n "$status" ]]; then
+    echo "Error: $TEMPLATE_DIR: the checkout has local changes" >&2
+    return 1
+  fi
+  if ! git -C "$TEMPLATE_DIR" fetch --quiet --no-tags origin "+refs/heads/main:$upstream" >/dev/null 2>&1; then
+    echo "Error: $TEMPLATE_DIR: cannot fetch origin/main" >&2
+    return 1
+  fi
+  if ! git -C "$TEMPLATE_DIR" merge-base --is-ancestor HEAD "$upstream" >/dev/null 2>&1; then
+    echo "Error: $TEMPLATE_DIR: cannot fast-forward to origin/main" >&2
+    return 1
+  fi
+  if ! merge_error=$(LC_ALL=C git -C "$TEMPLATE_DIR" merge --ff-only --no-overwrite-ignore --quiet "$upstream" 2>&1); then
+    local file_conflict='The following untracked working tree files would be overwritten by merge'
+    local directory_conflict='Updating the following directories would lose untracked files in them'
+    local conflict_pattern=$'(^|\n)error: '"($file_conflict|$directory_conflict)"$':\n\t([^\n]+)'
+    if [[ "$merge_error" =~ $conflict_pattern ]]; then
+      printf 'Error: %s: the update would replace a local path: %s\n' "$TEMPLATE_DIR" "${BASH_REMATCH[3]}" >&2
+    else
+      echo "Error: $TEMPLATE_DIR: cannot fast-forward to origin/main" >&2
+    fi
+    return 1
+  fi
+}
+
 generate_project() {
   local parent
   parent="$(dirname "$DEST")"
   GENERATION_STATE="$parent/.$NAME.rust-generate"
+  GENERATION_TOKEN=""
   mkdir -p "$parent"
   if [[ -f "$GENERATION_STATE" ]]; then
     if [[ "$(sed -n '1p' "$GENERATION_STATE")" != "$GENERATION_OPTIONS" ]]; then
@@ -116,22 +148,29 @@ generate_project() {
   elif [[ -e "$DEST" ]]; then
     echo "Error: $DEST already exists" >&2
     exit 1
-  else
-    GENERATION_TOKEN="$("$PY" -c 'import uuid; print(uuid.uuid4().hex)')"
-    publish_file "$GENERATION_STATE" printf '%s\n%s\n' "$GENERATION_OPTIONS" "$GENERATION_TOKEN"
   fi
   if [[ -e "$DEST" ]] && { [[ ! -f "$DEST/.rust-generate-owner" ]] || [[ "$(cat "$DEST/.rust-generate-owner")" != "$GENERATION_TOKEN" ]]; }; then
     echo "Error: $DEST already exists" >&2
     exit 1
   fi
   if [[ ! -d "$DEST" ]]; then
+    update_template
+    [[ -f "$TEMPLATE_DIR/cargo-generate.toml" ]] || {
+      echo "Error: template not found at $TEMPLATE_DIR" >&2; exit 1
+    }
+    if [[ -z "$GENERATION_TOKEN" ]]; then
+      GENERATION_TOKEN="$("$PY" -c 'import uuid; print(uuid.uuid4().hex)')"
+      publish_file "$GENERATION_STATE" printf '%s\n%s\n' "$GENERATION_OPTIONS" "$GENERATION_TOKEN"
+    fi
+    if [[ -n "$WORKSPACE_ROOT" ]]; then
+      echo "=== Generating workspace member from template ==="
+    else
+      echo "=== Generating project from template ==="
+    fi
     if ! command -v cargo-generate &>/dev/null; then
       echo "=== Installing cargo-generate ==="
       cargo install cargo-generate
     fi
-    [[ -f "$TEMPLATE_DIR/cargo-generate.toml" ]] || {
-      echo "Error: template not found at $TEMPLATE_DIR" >&2; exit 1
-    }
     # Remove the stage on every exit. Keep it next to the destination
     # so publication uses one rename.
     (
@@ -170,7 +209,6 @@ if [[ -n "$WORKSPACE_ROOT" ]]; then
   REPO_URL=$(grep -E '^\s*repository\s*=' "$ROOT/Cargo.toml" | head -1 | sed -E 's/.*=[[:space:]]*"([^"]+)".*/\1/')
   HOMEPAGE="${REPO_URL%/}/tree/main/crates/$NAME"
 
-  echo "=== Generating workspace member from template ==="
   generate_project --vcs none \
     --define "workspace_member=true" \
     --define "published=$PUBLISHED" \
@@ -241,7 +279,6 @@ fi
 # =========================================================================
 DEST="$HOME/rust/$NAME"
 
-echo "=== Generating project from template ==="
 generate_project --define "workspace_member=false"
 
 cd "$DEST"
@@ -267,7 +304,8 @@ fi
 
 if ! command -v cargo-mend &>/dev/null; then
   echo "=== Installing cargo-mend ==="
-  cargo install cargo-mend
+  rustup component add rustc-dev llvm-tools-preview
+  RUSTC_BOOTSTRAP=1 cargo install cargo-mend --version 0.23.0 --locked
 fi
 
 echo "=== Formatting Cargo.toml ==="

@@ -8,28 +8,41 @@ from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
 
 
 class RustGenerationRerunTests(ScriptRepositoryTestCase):
+    template_origin: Path = Path()
+    template: Path = Path()
+
     @override
     def setUp(self) -> None:
         super().setUp()
-        _ = self.write(self.home / "rust/rust-template/cargo-generate.toml", "[template]\n")
+        self.template_origin = self.root / "template-origin"
+        self.template = self.home / "rust/rust-template"
+        _ = self.git("init", "--quiet", "-b", "main", str(self.template_origin))
+        _ = self.write(self.template_origin / "cargo-generate.toml", "[template]\n")
+        _ = self.write(self.template_origin / "src/main.rs", "fn main() {}\n")
+        _ = self.git("-C", str(self.template_origin), "add", ".")
+        _ = self.git("-C", str(self.template_origin), "commit", "--quiet", "-m", "Create the template")
+        _ = self.git("clone", "--quiet", str(self.template_origin), str(self.template))
         _ = self.write(self.home / ".claude/templates/settings_local.json", "{}\n")
         self.environment["TEST_REMOTE"] = str(self.remote)
         self.environment["TEST_CARGO_CALLS"] = str(self.root / "cargo-calls")
         self.environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "lib/python_startup")
         for command in ("cargo-generate", "cargo-mend", "taplo"):
             _ = self.stub(command, "pass\n")
-        _ = self.stub("cargo", '''import os, sys
+        _ = self.stub("cargo", '''import os, shlex, sys
 from pathlib import Path
 from scripts.lib.rerun_test_support import initialize_repository
 args = sys.argv[1:]
 with Path(os.environ["TEST_CARGO_CALLS"]).open("a") as handle:
-    handle.write(" ".join(args) + "\\n")
+    handle.write(shlex.join(args) + "\\n")
+    if args[:2] == ["install", "cargo-mend"]:
+        handle.write("RUSTC_BOOTSTRAP=" + os.environ.get("RUSTC_BOOTSTRAP", "") + "\\n")
 if args[0] == "generate":
     name = args[args.index("--name") + 1]
     dest = Path(args[args.index("--destination") + 1]) / name
+    template = Path(args[args.index("--path") + 1])
     dest.mkdir()
     (dest / "src").mkdir()
-    (dest / "src/main.rs").write_text("fn main() {}\\n")
+    (dest / "src/main.rs").write_bytes((template / "src/main.rs").read_bytes())
     (dest / "Cargo.toml").write_text('[package]\\nname = "' + name + '"\\nversion = "0.1.0"\\n')
     if "--vcs" not in args:
         initialize_repository(dest, Path(os.environ["TEST_REMOTE"]), os.environ)
@@ -44,7 +57,7 @@ elif args[0] == "add":
         manifest.write_text(text + '[dependencies]\\nbevy = "0"\\n')
 elif args[0] == "generate-lockfile":
     Path("Cargo.lock").write_text("# stub lock\\n")
-elif args[0] not in ("clippy", "+nightly"):
+elif args[0] not in ("clippy", "+nightly", "install"):
     sys.exit("unexpected cargo command")
 ''')
 
@@ -64,6 +77,112 @@ elif args[0] not in ("clippy", "+nightly"):
         finished = self.script("new_rust_project/rust_generate.sh", *arguments)
         self.assertEqual(finished.returncode, 0, finished.stderr)
         self.assertEqual(manifest.read_text().count('member = { path = "crates/member" }'), 1)
+
+    def test_a_standalone_project_installs_the_pinned_cargo_mend_when_missing(self) -> None:
+        bash_env = self.write(self.root / "missing-cargo-mend.sh", '''command() {
+    if [[ "${1:-}" == -v && "${2:-}" == cargo-mend ]]; then
+        return 1
+    fi
+    builtin command "$@"
+}
+''')
+        self.environment["BASH_ENV"] = str(bash_env)
+        _ = self.environment.pop("RUSTC_BOOTSTRAP", None)
+        _ = self.stub("rustup", '''import os, shlex, sys
+from pathlib import Path
+with Path(os.environ["TEST_CARGO_CALLS"]).open("a") as handle:
+    handle.write(shlex.join(["rustup", *sys.argv[1:]]) + "\\n")
+''')
+        result = self.script("new_rust_project/rust_generate.sh", "sample", "--no-bevy")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        cargo_calls = (self.root / "cargo-calls").read_text().splitlines()
+        installs = [call for call in cargo_calls if call.startswith("install ")]
+        self.assertEqual(installs, ["install cargo-mend --version 0.23.0 --locked"])
+        install_index = cargo_calls.index(installs[0])
+        self.assertEqual(cargo_calls[install_index - 1], "rustup component add rustc-dev llvm-tools-preview")
+        self.assertEqual(cargo_calls[install_index + 1], "RUSTC_BOOTSTRAP=1")
+
+    def test_generation_uses_the_fast_forwarded_template(self) -> None:
+        _ = self.write(self.template / ".git/info/exclude", "/target/\n")
+        ignored = self.write(self.template / "target/local.txt", "local content\n")
+        updated_source = 'fn main() { println!("updated"); }\n'
+        _ = self.write(self.template_origin / "src/main.rs", updated_source)
+        _ = self.git("-C", str(self.template_origin), "commit", "--quiet", "-am", "Update the template")
+        result = self.script("new_rust_project/rust_generate.sh", "sample", "--no-bevy")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        local_head = self.git("-C", str(self.template), "rev-parse", "HEAD").stdout
+        origin_head = self.git("-C", str(self.template_origin), "rev-parse", "HEAD").stdout
+        self.assertEqual(local_head, origin_head)
+        self.assertEqual((self.home / "rust/sample/src/main.rs").read_text(), updated_source)
+        self.assertEqual(ignored.read_text(), "local content\n")
+
+    def test_generation_allows_a_file_to_replace_a_tracked_template_directory(self) -> None:
+        _ = self.write(self.template_origin / "docs/guide.md", "Template guide\n")
+        _ = self.git("-C", str(self.template_origin), "add", "docs")
+        _ = self.git("-C", str(self.template_origin), "commit", "--quiet", "-m", "Add the template guide")
+        _ = self.git("-C", str(self.template), "pull", "--quiet", "--ff-only", "origin", "main")
+
+        _ = self.git("-C", str(self.template_origin), "rm", "--quiet", "docs/guide.md")
+        _ = self.write(self.template_origin / "docs", "Template notes\n")
+        _ = self.git("-C", str(self.template_origin), "add", "docs")
+        _ = self.git("-C", str(self.template_origin), "commit", "--quiet", "-m", "Replace the guide directory")
+
+        _ = self.write(self.template / ".git/info/exclude", "/docs/local.txt\n")
+        ignored = self.write(self.template / "docs/local.txt", "Local notes\n")
+        self.assert_template_update_refused("the update would replace a local path: docs")
+        self.assertEqual(ignored.read_text(), "Local notes\n")
+        ignored.unlink()
+
+        result = self.script("new_rust_project/rust_generate.sh", "sample", "--no-bevy")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        local_head = self.git("-C", str(self.template), "rev-parse", "HEAD").stdout
+        origin_head = self.git("-C", str(self.template_origin), "rev-parse", "HEAD").stdout
+        self.assertEqual(local_head, origin_head)
+        self.assertEqual((self.template / "docs").read_text(), "Template notes\n")
+        self.assertTrue((self.home / "rust/sample/src/main.rs").is_file())
+
+    def test_generation_refuses_a_template_with_untracked_files(self) -> None:
+        untracked = self.write(self.template / "local.txt", "local content\n")
+        self.assert_template_update_refused("the checkout has local changes")
+        self.assertEqual(untracked.read_text(), "local content\n")
+
+    def test_generation_refuses_to_replace_an_ignored_template_file(self) -> None:
+        path = "rust-toolchain.toml"
+        _ = self.write(self.template / ".git/info/exclude", f"/{path}\n")
+        ignored = self.write(self.template / path, '[toolchain]\nchannel = "stable"\n')
+        _ = self.write(self.template_origin / path, '[toolchain]\nchannel = "1.100.1"\n')
+        _ = self.git("-C", str(self.template_origin), "add", path)
+        _ = self.git("-C", str(self.template_origin), "commit", "--quiet", "-m", "Pin the template toolchain")
+        self.assert_template_update_refused(f"the update would replace a local path: {path}")
+        self.assertEqual(ignored.read_text(), '[toolchain]\nchannel = "stable"\n')
+
+    def test_generation_refuses_a_diverged_template(self) -> None:
+        _ = self.git("-C", str(self.template), "commit", "--quiet", "--allow-empty", "-m", "Add a local commit")
+        _ = self.git("-C", str(self.template_origin), "commit", "--quiet", "--allow-empty", "-m", "Add a remote commit")
+        local_head = self.git("-C", str(self.template), "rev-parse", "HEAD").stdout
+        self.assert_template_update_refused("cannot fast-forward to origin/main")
+        self.assertEqual(self.git("-C", str(self.template), "rev-parse", "HEAD").stdout, local_head)
+
+    def test_generation_refuses_a_template_ahead_of_origin(self) -> None:
+        _ = self.git("-C", str(self.template), "commit", "--quiet", "--allow-empty", "-m", "Add a local commit")
+        self.assert_template_update_refused("cannot fast-forward to origin/main")
+
+    def test_generation_refuses_when_template_fetch_fails(self) -> None:
+        _ = self.git("-C", str(self.template), "remote", "set-url", "origin", str(self.root / "missing-origin"))
+        self.assert_template_update_refused("cannot fetch origin/main")
+
+    def test_generation_refuses_a_template_without_a_git_checkout(self) -> None:
+        _ = (self.template / ".git").rename(self.root / "template-git")
+        self.assert_template_update_refused("cannot read the Git checkout")
+
+    def assert_template_update_refused(self, cause: str) -> None:
+        result = self.script("new_rust_project/rust_generate.sh", "sample", "--no-bevy")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stderr.splitlines(), [f"Error: {self.template}: {cause}"])
+        self.assertEqual(result.stdout, "")
+        self.assertFalse((self.home / "rust/.sample.rust-generate").exists())
+        self.assertFalse((self.root / "cargo-calls").exists())
+        self.assertFalse((self.home / "rust/sample").exists())
 
     def test_an_interrupted_settings_publish_leaves_no_partial_destination_and_reruns(self) -> None:
         settings = '{"permissions": {"allow": ["Read"]}}\n'

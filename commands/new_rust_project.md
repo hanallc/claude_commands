@@ -4,7 +4,9 @@ description: Create a Rust crate from the template.
 
 # New Rust Project
 
-Scaffold a new Rust crate from the local `rust-template` checkout (`~/rust/rust-template`, via `cargo generate --path`) — either as a standalone repo under `~/rust/`, or as a member of the Cargo workspace you're currently in. The command infers which from the invocation directory and confirms before proceeding.
+Create a standalone Rust crate under `~/rust/` or add a crate to the current Cargo workspace. The command checks the current directory and asks before it adds a workspace member.
+
+The script fetches `origin/main` and fast-forwards `~/rust/rust-template` before it runs `cargo generate --path`. It stops if the checkout has local changes, the fetch fails, or the checkout cannot fast-forward.
 
 **Arguments**: `$ARGUMENTS` — project name and optional flags
 
