@@ -4509,11 +4509,29 @@ sys.exit(status)
         self.assertEqual(trial.read_json(self.folder / 'boxes' / first / 'outcome.json')['status'], 'not offered')
 
     def test_price_above_max_is_reported_without_launch(self) -> None:
-        first, second = self.fake.types
-        self.fake.expensive.add(first)
-        self.execute()
-        self.assertEqual([row['InstanceType'] for row in self.fake.launches], [second])
-        self.assertEqual(trial.read_json(self.folder / 'boxes' / first / 'outcome.json')['status'], 'price above max')
+        for expensive in (self.fake.types[:1], self.fake.types):
+            with self.subTest(expensive=expensive):
+                folder = self.folder.with_name('expensive-' + str(len(expensive)))
+                _ = shutil.copytree(self.folder, folder)
+                manifest_path = folder / 'manifest.json'
+                manifest = trial.read_json(manifest_path)
+                manifest['trial'] = folder.name
+                trial.write_json(manifest_path, manifest)
+                self.fake.expensive.update(expensive)
+                launch_start = len(self.fake.launches)
+                upload_start = len(self.fake.put_keys)
+                with redirect_stdout(StringIO()):
+                    self.worker.execute(folder, self.deployment)
+                self.assertEqual([row['InstanceType'] for row in self.fake.launches[launch_start:]],
+                                 list(self.fake.types[len(expensive):]))
+                for size in expensive:
+                    self.assertEqual(trial.read_json(folder / 'boxes' / size / 'outcome.json')['status'],
+                                     'price above max')
+                if expensive == self.fake.types:
+                    self.assertEqual(self.fake.put_keys[upload_start:], [])
+                    events_before_resume = len(self.fake.events)
+                    self.worker.execute(folder, self.deployment)
+                    self.assertEqual(self.fake.events[events_before_resume:], [])
 
     def test_results_and_resolution_precede_next_launch(self) -> None:
         override_fixture_settings(conf.path('cloud_gate'), 'gpu_size_trial_gp3_usd_per_gib_month_by_region='
@@ -5089,19 +5107,39 @@ sys.exit(status)
                          ['run-instances', 'run-instances:' + second])
 
     def test_restart_reuses_trial_and_does_not_repeat_the_first_launch(self) -> None:
-        self.fake.fail_result = True
-        with self.assertRaises(AwsUnavailable):
+        with self.subTest(resume_from='first box ended'):
+            self.fake.fail_result = True
+            with self.assertRaises(AwsUnavailable):
+                self.execute()
+            first = self.book.read_snapshot().gate_reservations[0]
+            self.assertIsInstance(first.state, ledger.GateTerminated)
+            uploads = self.fake.events.count('put-object')
             self.execute()
-        first = self.book.read_snapshot().gate_reservations[0]
-        self.assertIsInstance(first.state, ledger.GateTerminated)
-        uploads = self.fake.events.count('put-object')
-        self.execute()
-        self.assertEqual([row['InstanceType'] for row in self.fake.launches], list(self.fake.types))
-        self.assertEqual(self.fake.events.count('put-object'), uploads)
-        rows = self.book.read_snapshot().gate_reservations
-        self.assertEqual({row.trial.trial_id for row in rows if isinstance(row.trial, ledger.GateTrialBudget)},
-                         {'stable-fixture-trial'})
-        self.assertEqual(rows[0].attempt, first.attempt)
+            self.assertEqual([row['InstanceType'] for row in self.fake.launches], list(self.fake.types))
+            self.assertEqual(self.fake.events.count('put-object'), uploads)
+            rows = self.book.read_snapshot().gate_reservations
+            self.assertEqual({row.trial.trial_id for row in rows if isinstance(row.trial, ledger.GateTrialBudget)},
+                             {'stable-fixture-trial'})
+            self.assertEqual(rows[0].attempt, first.attempt)
+
+        with self.subTest(resume_from='all boxes ended and the old payload expired'):
+            receipt = self.folder / 'online-result.json'
+            receipt.unlink()
+            manifest_path = self.folder / 'manifest.json'
+            manifest = trial.read_json(manifest_path)
+            del trial.mapping(manifest['sha256'])['closure.json']
+            trial.write_json(manifest_path, manifest)
+            online_path = self.folder / 'online.json'
+            online = trial.read_json(online_path)
+            del online['closure_json_sha256']
+            trial.write_json(online_path, online)
+            del self.fake.objects[trial.gpu_trial_input_key(online, 'payload.tar')]
+            events_before_resume = len(self.fake.events)
+
+            self.execute()
+
+            self.assertEqual(trial.read_json(receipt), {'trial': self.folder.name, 'status': 'complete'})
+            self.assertEqual(self.fake.events[events_before_resume:], [])
 
     def test_restart_cleans_the_booked_instance_without_local_launch_files(self) -> None:
         self.fake.fail_result = True

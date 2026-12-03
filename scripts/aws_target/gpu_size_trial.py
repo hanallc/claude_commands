@@ -1452,6 +1452,10 @@ def validate_prepared(folder: Path, *, allow_removed_before_upload: bool = False
     cleanup_started = has_cleanup_authorization(folder, identity) or completed
     uploaded = (cleanup_started and (folder / 'online.json').exists()
                 and read_json(folder / 'online.json').get('uploaded') is True)
+    online_result = folder / 'online-result.json'
+    comparison_complete = (isinstance(mode, GpuSizeComparison) and cleanup_started and not uploaded
+                           and online_result.is_file()
+                           and read_json(online_result) == {'trial': identity.trial_id, 'status': 'complete'})
     for name, checksum in mapping(manifest['sha256']).items():
         if Path(name).name != name:
             raise ValueError('The manifest contains an invalid artifact name')
@@ -1459,7 +1463,7 @@ def validate_prepared(folder: Path, *, allow_removed_before_upload: bool = False
             actual = digest(folder / name)
         except FileNotFoundError as error:
             if cleanup_started and name in RUN_INPUT_NAMES:
-                if not uploaded and not allow_removed_before_upload:
+                if not (uploaded or comparison_complete or allow_removed_before_upload):
                     raise ValueError('The trial inputs were removed before upload; prepare another trial') from error
                 continue
             report_kept_run_inputs(folder, str(error))
@@ -3326,28 +3330,11 @@ class GpuTrialWorker:
         if not regional:
             raise ValueError('The saved GPU trial region has no gate deployment')
         regional_subnets = ledger.rows(regional, 'subnets')
-        if isinstance(mode, GpuSizeComparison) and 'offerings' not in online:
-            online['offerings'] = {size: [subnet['zone'] for subnet in self.offered_zones(regional, size)]
-                                   for size in cast(list[str], online['types'])}
-            cloud_gate.save(path, online)
-        home = GpuTrialBucket(ledger.text(deployment, 'bucket'), self.gates.api.region)
         region = ledger.text(regional, 'region')
-        gpu = isinstance(mode, GpuSizeComparison) or mode.quota_class is ledger.SpotQuotaClass.G_AND_VT
-        if 'bucket' not in online:
-            if online.get('uploaded'):
-                online['bucket'] = home.name
-            else:
-                bucket = self.prepare_input_bucket(home, ledger.text(online, 'deployment_id'), region) if gpu else home
-                online.update(bucket=bucket.name, bucket_region=bucket.region,
-                              result_bucket=home.name, result_bucket_region=home.region)
-        _ = online.setdefault('bucket_region', home.region)
-        save_online_trial(path, online)
-        self.gates.charges()
-        self.artifacts(folder, online)
         trial_id = ledger.text(online, 'trial')
         sizes = string_list(online['types'])
+        inputs_ready = False
         for index, size in enumerate(sizes):
-            price = mapping(online['prices'])[size]
             attempt = online_gpu_attempt_id(online, size)
             box = gpu_box(folder, trial_id, size, attempt)
             box.mkdir(parents=True, exist_ok=True)
@@ -3372,7 +3359,7 @@ class GpuTrialWorker:
                     raise ValueError('The previous GPU box termination remains unconfirmed')
                 self.finish_nextest(folder, box, size, attempt, manifest)
                 return
-            maximum = conf.decimal(str(price))
+            maximum = conf.decimal(str(mapping(online['prices'])[size]))
             offer: PricedSubnet | str = 'price unavailable'
             if isinstance(mode, HanaGpuRequest):
                 if size not in allowed_types:
@@ -3381,6 +3368,10 @@ class GpuTrialWorker:
                 if not subnet:
                     raise ValueError('The selected Hana GPU zone has no gate subnet')
             else:
+                if 'offerings' not in online:
+                    online['offerings'] = {candidate: [row['zone'] for row in self.offered_zones(regional, candidate)]
+                                           for candidate in sizes}
+                    save_online_trial(path, online)
                 zones = string_list(mapping(online['offerings'])[size])
                 subnets = [row for row in regional_subnets if row['zone'] in zones]
                 offer = self.price_zone(regional, size, maximum, subnets) if subnets else 'not offered'
@@ -3389,6 +3380,21 @@ class GpuTrialWorker:
                     cloud_gate.save(box / 'outcome.json', {'status': offer})
                     continue
                 subnet = offer.subnet
+            if not inputs_ready:
+                home = GpuTrialBucket(ledger.text(deployment, 'bucket'), self.gates.api.region)
+                gpu = isinstance(mode, GpuSizeComparison) or mode.quota_class is ledger.SpotQuotaClass.G_AND_VT
+                if 'bucket' not in online:
+                    if online.get('uploaded'):
+                        online['bucket'] = home.name
+                    else:
+                        bucket = self.prepare_input_bucket(home, ledger.text(online, 'deployment_id'), region) if gpu else home
+                        online.update(bucket=bucket.name, bucket_region=bucket.region,
+                                      result_bucket=home.name, result_bucket_region=home.region)
+                _ = online.setdefault('bucket_region', home.region)
+                save_online_trial(path, online)
+                self.gates.charges()
+                self.artifacts(folder, online)
+                inputs_ready = True
             self.gates.charges()
             lifetime = int(str(online['lifetime_minutes'])) * 60
             gate_settings = cloud_gate.settings()

@@ -1916,6 +1916,7 @@ The ledger stores the mode, trial budget, and root size with each reservation.
 The USD6 check includes completed costs and full open reservations under the accounting lock.
 The daily and monthly limits still apply.
 A restart retains the trial ID, limit, region, and type order.
+A restart can complete a comparison from saved outcomes after the uploaded payload expires.
 A saved budget stop ends the trial.
 After an online run ends, the worker saves its result or error before removing the archive, closure export, source tar, and Cargo cache.
 It removes the temporary upload payload after upload, including an upload failure.
