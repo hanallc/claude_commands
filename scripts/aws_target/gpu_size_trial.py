@@ -664,14 +664,17 @@ def cleanup_trial_id(folder: Path) -> str:
     return trial_id
 
 
-def keep_comparison_inputs(folder: Path, mode: HanaGpuRequest | GpuSizeComparison) -> bool:
+def keep_run_inputs(folder: Path, mode: HanaGpuRequest | GpuSizeComparison) -> bool:
+    online_path = folder / 'online.json'
+    online = read_json(online_path) if online_path.exists() else {}
+    if online.get('input_bucket_pending') is True:
+        return True
     if not isinstance(mode, GpuSizeComparison):
         return False
     error = folder / 'run-error.json'
     if not error.is_file() or read_json(error).get('reason') != EARLIER_GPU_BOOKING_OPEN:
         return False
-    online = folder / 'online.json'
-    return not online.exists() or read_json(online).get('uploaded') is not True
+    return online.get('uploaded') is not True
 
 
 def manifest_file_version(status: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -2468,8 +2471,18 @@ class GpuTrialWorker:
                     head = {}
             if head.get('BucketRegion', region) != region:
                 raise ValueError(f'The GPU input bucket {name} is in a different region')
-            reply = api.call('get-bucket-tagging', *location, service='s3api')
+            reply: dict[str, object]
+            try:
+                reply = api.call('get-bucket-tagging', *location, service='s3api')
+            except cloud_gate.AwsServiceFailure as error:
+                if error.code != 'NoSuchTagSet':
+                    raise
+                reply = {'TagSet': []}
             current = {ledger.text(tag, 'Key'): tag.get('Value') for tag in ledger.rows(reply, 'TagSet')}
+            if current.get(policy.cost_explorer_tag_key) != policy.cost_explorer_tag_value:
+                print(f'The GPU input bucket {name} has a missing or incorrect cost tag. Use the home bucket.',
+                      file=sys.stderr)
+                return home
             if current.get('GateDeployment') != deployment_id or current.get('Workload') != 'cloud-claude-gate':
                 raise ValueError(f'The GPU input bucket {name} has incorrect ownership tags')
             if current.get('Name') != 'cloud-claude-gate':
@@ -2964,7 +2977,7 @@ class GpuTrialWorker:
                 raise
             finally:
                 require_cleanup_trial(folder, trial_id)
-                if not self.open_trial_bookings(trial_id) and not keep_comparison_inputs(folder, mode):
+                if not self.open_trial_bookings(trial_id) and not keep_run_inputs(folder, mode):
                     remove_run_inputs(folder, self.gates.clock(), prepared.identity)
 
     def run_trial(self, folder: Path, deployment: dict[str, object], manifest: dict[str, object], *,
@@ -3093,13 +3106,7 @@ class GpuTrialWorker:
                 attempt = gpu_attempt_id(ledger.text(online, 'trial'), candidate.instance_type,
                                          candidate.region, candidate.zone)
                 if candidate.region != refusal.region and mode.quota_class is ledger.SpotQuotaClass.G_AND_VT:
-                    home = gpu_result_bucket(online)
-                    bucket = self.prepare_input_bucket(home, ledger.text(online, 'deployment_id'), candidate.region)
-                    if bucket != gpu_input_bucket(online):
-                        _ = online.pop('uploaded', None)
-                        _ = online.pop('shared_inputs_valid_through', None)
-                        online.update(bucket=bucket.name, bucket_region=bucket.region,
-                                      result_bucket=home.name, result_bucket_region=home.region)
+                    online['input_bucket_pending'] = True
                 online.update(region=candidate.region, types=[candidate.instance_type], selected_zone=candidate.zone,
                               selected_attempt=attempt)
                 save_online_trial(path, online)
@@ -3121,17 +3128,26 @@ class GpuTrialWorker:
         home = GpuTrialBucket(ledger.text(deployment, 'bucket'), self.gates.api.region)
         region = ledger.text(regional, 'region')
         gpu = isinstance(mode, GpuSizeComparison) or mode.quota_class is ledger.SpotQuotaClass.G_AND_VT
-        if 'bucket' not in online:
-            if online.get('uploaded'):
-                online['bucket'] = home.name
-            else:
-                bucket = self.prepare_input_bucket(home, ledger.text(online, 'deployment_id'), region) if gpu else home
-                online.update(bucket=bucket.name, bucket_region=bucket.region,
-                              result_bucket=home.name, result_bucket_region=home.region)
+        new_regional_input = (gpu and 'bucket' not in online and not online.get('uploaded')
+                              and region != home.region and is_gpu_bucket_region(region))
+        if online.get('input_bucket_pending') or new_regional_input:
+            online['input_bucket_pending'] = True
+            save_online_trial(path, online)
+            if 'bucket' in online:
+                home = gpu_result_bucket(online)
+            bucket = self.prepare_input_bucket(home, ledger.text(online, 'deployment_id'), region)
+            if 'bucket' in online and bucket != gpu_input_bucket(online):
+                _ = online.pop('uploaded', None)
+                _ = online.pop('shared_inputs_valid_through', None)
+            online.update(bucket=bucket.name, bucket_region=bucket.region,
+                          result_bucket=home.name, result_bucket_region=home.region)
+        _ = online.setdefault('bucket', home.name)
         _ = online.setdefault('bucket_region', home.region)
         save_online_trial(path, online)
         self.gates.charges()
         self.artifacts(folder, online)
+        if online.pop('input_bucket_pending', False):
+            save_online_trial(path, online)
         trial_id = ledger.text(online, 'trial')
         sizes = string_list(online['types'])
         for index, size in enumerate(sizes):
@@ -3412,7 +3428,7 @@ def online_main(arguments: Sequence[str]) -> int:
                     report_kept_run_inputs(folder, reason)
                     raise ValueError(reason)
                 mode = nextest_request(prepared.fields)
-                if not keep_comparison_inputs(folder, mode):
+                if not keep_run_inputs(folder, mode):
                     remove_run_inputs(folder, worker.gates.clock(), prepared.identity)
                 if isinstance(mode, HanaGpuRequest):
                     cloud_gate.save(cleanup_receipt(folder), {'trial': folder.name})

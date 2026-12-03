@@ -1636,6 +1636,7 @@ class FakeGpuAws:
         self.discoveries: list[int] = []
         self.objects: dict[str, bytes] = {}
         self.allow_regional_buckets = False
+        self.bucket_policy_errors: set[str] = set()
         self.regional_buckets: dict[str, str] = {}
         self.regional_objects: dict[str, dict[str, bytes]] = {}
         self.bucket_setup: dict[str, dict[str, object]] = {}
@@ -1749,6 +1750,9 @@ class FakeGpuAws:
             reply = ledger.mapping(self.bucket_setup[bucket]['put-bucket-tagging'])
         elif operation in ('put-bucket-tagging', 'put-public-access-block', 'put-bucket-encryption',
                            'put-bucket-lifecycle-configuration', 'put-bucket-policy'):
+            if operation == 'put-bucket-policy' and region in self.bucket_policy_errors:
+                return subprocess.CompletedProcess(arguments, 1, '',
+                    'An error occurred (SlowDown) when calling the PutBucketPolicy operation: fixture')
             request = arguments[arguments.index('--expected-bucket-owner') + 3]
             self.bucket_setup[bucket][operation] = cast(object, json.loads(request))
             reply = {}
@@ -2952,6 +2956,29 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertNotIn('put-object', retry_events)
         self.assertNotIn('describe-spot-instance-requests', self.fake.events)
 
+        with self.subTest(case='The retry bucket fails setup'):
+            _ = self.prepare_assigned_trial()
+            self.fake.allow_regional_buckets = True
+            self.fake.bucket_policy_errors.add(second)
+            with self.assertRaisesRegex(AwsUnavailable, 'put-bucket-policy: SlowDown'):
+                self.execute()
+
+            cleanup = ['--cleanup', str(self.folder), '--directory', str(self.state), '--settings', str(self.settings)]
+            with mock.patch.object(trial, 'AwsCli', return_value=self.worker.gates.api):
+                self.assertEqual(trial.online_main(cleanup), 0)
+            online = trial.read_json(self.folder / 'online.json')
+            self.assertEqual((online['bucket'], online['region']), ('fixture-bucket', second))
+            self.assertEqual((self.folder / 'closure.export').read_bytes(), b'fixture closure.export')
+            self.assertTrue((self.folder / 'cargo-home').is_dir())
+            self.assertFalse((self.folder / 'inputs-removed.json').exists())
+
+            self.fake.bucket_policy_errors.remove(second)
+            self.execute()
+            receipt = trial.read_json(self.folder / 'online-result.json')
+            self.assertEqual(receipt['status'], 'complete')
+            self.assertEqual(self.fake.launch_requests[-1][0], second)
+            self.assertTrue((self.folder / 'inputs-removed.json').is_file())
+
     def add_nextest_zone(self, zone: str) -> None:
         regional = next(row for row in ledger.rows(self.deployment, 'regions') if row['region'] == self.fake.region)
         subnet = 'subnet-' + zone
@@ -3346,6 +3373,25 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         home_tls, = ledger.rows(ledger.mapping(policy['PolicyDocument']), 'Statement')
         regional_tls, = ledger.rows(ledger.mapping(setup['put-bucket-policy']), 'Statement')
         self.assertEqual(regional_tls, {**home_tls, 'Resource': [f'arn:aws:s3:::{name}', f'arn:aws:s3:::{name}/*']})
+        cost_key = account.text('cost_explorer_tag_key')
+        for tag_value in (None, 'wrong cost tag'):
+            with self.subTest(cost_tag=tag_value):
+                without_cost_tag = {key: value for key, value in tags.items() if key != cost_key}
+                if tag_value is not None:
+                    without_cost_tag[cost_key] = tag_value
+                setup['put-bucket-tagging'] = {
+                    'TagSet': [{'Key': key, 'Value': value} for key, value in without_cost_tag.items()]}
+                put_start = len(self.fake.put_locations)
+                event_start = len(self.fake.events)
+                code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(remote))
+                self.assertEqual(code, 0, errors)
+                self.assertEqual([line for line in errors.splitlines() if 'cost tag' in line],
+                                 [f'The GPU input bucket {name} has a missing or incorrect cost tag. Use the home bucket.'])
+                self.assertFalse(any(bucket == name for _, bucket, _ in self.fake.put_locations[put_start:]))
+                self.assertNotIn('complete-multipart-upload', self.fake.events[event_start:])
+                download = next(line for line in ledger.text(self.fake.launches[-1], 'UserData').splitlines()
+                                if line.startswith('download closure.export '))
+                self.assertEqual(urlsplit(shlex.split(download)[-1]).hostname, f'fixture-bucket.s3.{home}.amazonaws.com')
 
     def test_hana_region_pin_takes_no_other_region(self) -> None:
         size = 'g6.2xlarge'
