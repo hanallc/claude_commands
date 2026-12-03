@@ -487,10 +487,12 @@ class TheListTests(unittest.TestCase):
         )
         for label, description, expected in editable:
             with self.subTest(editable=label):
-                item = self.add()
-                self.assertEqual(self.command("update", "--id", item.id, "--description", description, "--source", "morty"),
+                item = self.add(changes={"producer": OTHER.id})
+                self.assertEqual(self.command("update", "--id", item.id, "--description", description, "--source", "check"),
                                  (0, "", ""))
-                self.assertEqual(the_list.load(MORTY.id, item.id).description, expected)
+                entry = the_list.ItemChange(START, the_list.FieldChange("Updated", {"description": expected}), "check")
+                self.assertEqual(the_list.load(MORTY.id, item.id),
+                                 replace(item, description=expected, log=(*item.log, entry)))
                 request = "c" * 32
                 token = list_page.signed_token(list_page.form_secret(self.root), MORTY.id, item.id, request)
                 body = urlencode({"keeper": MORTY.id, "id": item.id, "request": request + "." + "d" * 32,
@@ -2878,7 +2880,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertEqual(self.command("update", "--id", str(item.number), "--latest-status", "The plan is ready.",
                                           "--next-step", "Review the plan.", "--eta", "No time yet",
                                           "--title", "Publish the plan", "--done-when", "The plan is public.",
-                                          "--description", "Publish the complete plan."),
+                                          "--description", " Publish the complete plan. "),
                              (0, "", ""))
             self.assertEqual(self.command("update", "--id", item.id, "--eta", "Delivered", "--source", "morty"), (0, "", ""))
         saved = the_list.load(MORTY.id, item.id)
@@ -2892,16 +2894,6 @@ the_list.fire_scheduled(timedelta(minutes=2))
             "latest_status": "The plan is ready.", "next_step": "Review the plan.", "eta": the_list.EtaStatus.NO_TIME_YET,
             "title": "Publish the plan", "done_when": "The plan is public.",
             "description": "Publish the complete plan."}))
-        for caller, supplied_source, source in ((OTHER, "morty", "dwight"), (MORTY, "check", "check")):
-            with self.subTest(description_caller=caller.name):
-                item = self.add(changes={"producer": OTHER.id})
-                description = "Publish the plan.\n\nInclude the dates."
-                with patch.dict(os.environ, {"CODEX_THREAD_ID": caller.current_session}):
-                    self.assertEqual(self.command("update", "--id", item.id, "--description", f" {description} ",
-                                                  "--source", supplied_source), (0, "", ""))
-                entry = the_list.ItemChange(START, the_list.FieldChange("Updated", {"description": description}), source)
-                self.assertEqual(the_list.load(MORTY.id, item.id),
-                                 replace(item, description=description, log=(*item.log, entry)))
         self.assertEqual(self.notices, [])
 
     def test_unit_and_showrunner_update_their_own_items_without_a_message(self) -> None:

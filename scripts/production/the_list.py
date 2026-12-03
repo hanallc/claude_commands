@@ -6753,7 +6753,7 @@ PRODUCER_SCHEDULE_UPDATE_OPTIONS = (*_PRODUCER_UPDATE_OPTIONS, *("--" + field fo
 
 def _check_producer_update_fields(fields: Iterable[str]) -> None:
     refused_fields = set(fields).difference(_PRODUCER_UPDATE_FIELDS, _PRODUCER_SCHEDULE_FIELDS,
-                                           _PRODUCER_MARK_OPTIONS, {"description"})
+                                           _PRODUCER_MARK_OPTIONS)
     refused = sorted("--" + field.replace("_", "-") for field in refused_fields)
     if refused:
         raise ListError(f"producers can update only {', '.join(_PRODUCER_UPDATE_OPTIONS)}. "
