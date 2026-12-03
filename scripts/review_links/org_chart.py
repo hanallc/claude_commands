@@ -219,7 +219,7 @@ def _row_html(row: QueueItem, context: QueueContext) -> str:
         number_html, producer, kind = f'<span class="org-num">#{number}</span>', '<span class="org-by"></span>', ''
     end = ''
     if row["state"] == "Working" and item is not None:
-        eta = "—" if the_list.ItemMark.PAUSED in item.marks else list_page.eta_cell_text(item.eta, context.today)
+        eta = list_page.item_eta_text(item, context.today)
         end = f'<span class="org-eta">{html.escape(eta)}</span>'
     elif row["state"] == "New" and entry is not None:
         end = ''.join(f'<button type="button" data-org-action="{action}">{label}</button>' for action, label in (
@@ -291,11 +291,11 @@ def fragment(root: Path, open_id: str) -> str:
     return body
 
 
-def _start_words(item: the_list.ListItem, dated: bool) -> str:
+def _start_words(keeper: staff.StaffId, item: the_list.ListItem, dated: bool) -> str:
     if dated:
         return f"Studio: nate started item {item.number} from your queue."
     return (f"Studio: nate started item {item.number} from your queue. No ETA yet."
-            + f" Give it an ETA: the_list.py update {item.id} --eta <time>.")
+            + f" Give it an ETA: `{the_list.start_eta_command(keeper, item.id)}`.")
 
 
 def save(root: Path, body: str) -> review_actions.ListFeedbackDelivery | change_page.NoMessageDelivery:
@@ -323,7 +323,7 @@ def save(root: Path, body: str) -> review_actions.ListFeedbackDelivery | change_
     if isinstance(started.owner, the_list.UnassignedOwner):
         return change_page.NoMessageDelivery()
     feedback = the_list.save_feedback(keeper, identity, the_list.PageFeedback(
-        address.request, _start_words(started, not undated), recipient=started.owner,
+        address.request, _start_words(keeper, started, not undated), recipient=started.owner,
         origin=the_list.PageNoticeOrigin.STUDIO))
     if feedback.state != "pending":
         return change_page.NoMessageDelivery()

@@ -2599,6 +2599,7 @@ The last row of the table links another item (List 1089).
 Type a number or words, choose a match, choose Related or After, and select **Link**.
 The **Link** button has a border, and its right edge lines up with the Unlink buttons.
 The ETA column fits `No ETA yet` on one line. A Paused item shows a dash.
+The row, the top-priority band, and the Org chart show `No ETA yet` for a Working item with a missing ETA.
 The matches come from the page rows, without the item and its links.
 `the_list.save_link_item` saves the link. It refuses the item itself, an item already linked and a missing item.
 The **Order** choice makes a link **Related** or **After** (List 941).
@@ -2837,7 +2838,7 @@ The same write saves the pending notice and its recipient for actions that send 
 Action messages add box text under `Nate's words:`. An empty box leaves the message text the same.
 For Tell, the recipient is the producer named when the page renders the form.
 For Close and ordinary Park or Unpark, the recipient of the existing notice is the record keeper.
-Park, Unpark, and Make top priority send words from the box to the producer.
+Park, Unpark, Unpause, and Make top priority send words from the box to the producer.
 During a send, Make top priority saves only the priority and is available only if the send keeps the item open.
 For a Mark read notice, the recipient is the item's producer when the notice saves.
 Under the lock, each action checks the request ID against the saved actions.
@@ -3232,7 +3233,7 @@ Each action posts the signed List action body with one of the actions `queue-bot
 `queue-move` puts the item before the item named in the words, or at the end when the words are empty.
 **Start now** gives an item without a date the ETA **No ETA yet**.
 Start now sends the owner the words `Studio: nate started item N from your queue.`
-When the item has no time, the words also ask the owner to set an ETA with `the_list.py update`.
+When the item has no time, the message gives the owner a `the_list.py start` command to set its ETA.
 A failed save shows its reason in the queue head and reads the queue again.
 
 #### Question and answer inventory

@@ -5603,6 +5603,23 @@ document.body.append(result);
         self.assertIn('<span class="list-eta-text">', cell(row(page, working.number), "ETA"))
         self.assertNotIn('>—</span>', cell(row(page, working.number), "ETA"))
         self.assertIn('<span class="list-eta-text">—</span>', cell(row(page, 2), "ETA"))
+        for eta, paused, expected in (
+            (the_list.EtaStatus.NOT_ASKED, False, "No ETA yet"),
+            (the_list.EtaStatus.PENDING, False, "No ETA yet"),
+            (the_list.EtaStatus.DELIVERED, False, "No ETA yet"),
+            (NOW + timedelta(days=1), True, "—"),
+        ):
+            with self.subTest(eta=eta, paused=paused):
+                marks = frozenset({the_list.ItemMark.PAUSED}) if paused else the_list.NO_ITEM_MARKS
+                item = the_list.update(MORTY.id, working.id, {"eta": eta, "marks": marks}, source="morty")
+                markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+                self.assertIn(f'<span class="list-eta-text">{expected}</span>', cell(row(markup, item.number), "ETA"))
+                band = list_page.top_item_band(list_page.ListRecord(MORTY.id, item), NOW,
+                                               staff_names.StaffNames(staff.snapshot()))
+                self.assertIn(f'<small>ETA {expected}</small>', band)
+                if paused:
+                    self.assertIn('>Paused</span>', band)
+                    self.assertNotIn('>Working</span>', band)
         note = '<small class="list-state-note state-blocked" data-state-note="Blocked">Waits for items 1 and 2</small>'
         self.assertIn(note, cell(row(page, 3), "State"))
         self.assertNotIn('data-state-note', cell(row(page, 2), "State"))
@@ -6864,6 +6881,31 @@ window.fetch=(url,options)=>{
         [notice] = the_list.feedback_requests(saved).values()
         self.assertEqual(notice.state, "sent")
         self.assertEqual((saved.eta, saved.marks), (the_list.EtaStatus.NO_ETA_YET, set()))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_unpause_sends_the_box_words_to_the_producer(self) -> None:
+        item = self.add("Resume the work", number=1, marks=frozenset({the_list.ItemMark.PAUSED}))
+        _ = staff.set_producer_top_item(item.producer, staff.TopItem(item.number))
+        with (patch.object(change_page, "send_with_retries", return_value=[]) as send,
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const item=row(1), detail=await openRow(item);
+ const form=detail.querySelector('[data-feedback-form]');
+ form.elements.words.value='Check the new layout.';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('[value="unpause"]').click();
+ await until(()=>item.dataset.marks==='[]' && item.querySelector('.list-eta-text').textContent==='No ETA yet');
+ const band=document.querySelector('[data-top-band^="staff:"] .list-top-meta');
+ check(band.querySelector('.list-state').textContent==='Working','The top band shows the current state.');
+ check(band.querySelector('small').textContent==='ETA No ETA yet','The top band shows the current ETA.');
+""")
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[1], (item.producer,))
+        self.assertIn("Nate's words:\nCheck the new layout.", cast(str, send.call_args.args[2]))
+        saved = the_list.load(MORTY.id, item.id)
+        [notice] = the_list.feedback_requests(saved).values()
+        self.assertEqual((notice.form_words, notice.state), ("Check the new layout.", "sent"))
 
     def test_mark_read_notice_goes_to_its_saved_producer_after_a_producer_move(self) -> None:
         root = self.root / "reviews"

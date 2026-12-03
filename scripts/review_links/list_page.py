@@ -469,7 +469,8 @@ def displayed_work(item: the_list.ListItem, schedule: DisplayedSchedule) -> tupl
         return schedule.selected.run.start, schedule.selected.run.words
     if isinstance(schedule, ExhaustedSeries):
         return the_list.EtaStatus.NO_ETA_YET, schedule.series.first.words
-    return item.eta, item.next_step
+    eta = the_list.working_eta(item.eta) if item.state is the_list.ItemState.WORKING else item.eta
+    return eta, item.next_step
 
 
 def check_row_html(item: the_list.ListItem, today: datetime, *, parked: bool) -> str:
@@ -846,13 +847,19 @@ def needs_me_html(item: the_list.ListItem) -> str:
             + html.escape(item.needs_me_sentence) + '</p></section>')
 
 
+def item_eta_text(item: the_list.ListItem, today: datetime) -> str:
+    """Show the item's ETA in the top-priority band or Org chart."""
+    eta, _ = displayed_work(item, the_list.NoSchedule.UNSET)
+    return "—" if the_list.ItemMark.PAUSED in item.marks else eta_cell_text(eta, today)
+
+
 def shows_eta(item: the_list.ListItem, eta: the_list.Eta, *, scheduled: bool) -> bool:
     """Show the ETA for active or scheduled work."""
     if the_list.ItemMark.PAUSED in item.marks:
         return False
     working = item.state is the_list.ItemState.WORKING
     if isinstance(eta, the_list.EtaStatus):
-        return working and eta is the_list.EtaStatus.NO_ETA_YET
+        return working
     return working or scheduled
 
 
@@ -1937,7 +1944,7 @@ def linked_eta_html(item: the_list.ListItem, today: datetime) -> str:
     """Show the date that the linked item is due, with the full time as its title; a range shows its end."""
     if the_list.ItemMark.PAUSED in item.marks:
         return NO_ETA
-    eta = item.eta
+    eta, _ = displayed_work(item, the_list.NoSchedule.UNSET)
     if isinstance(eta, the_list.EtaRange):
         eta = eta.latest
     if isinstance(eta, datetime):
@@ -3478,7 +3485,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     action, words, until = fields["action"][0], fields["words"][0], fields["until"][0]
     if action == "remove":
         words = words if words.strip() else ""
-    elif action in ("read", "park", "unpark", "unschedule", "start-now", "top"):
+    elif action in ("read", "park", "unpark", "unpause", "unschedule", "start-now", "top"):
         words = new_item_dialog.optional_feedback(words)
     elif action != the_list.ReportVerdict.NOT_FIXED:
         words = words.strip()
@@ -3540,8 +3547,9 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         changed_item = the_list.save_start_delay(keeper, identity, the_list.PageRequest(request, action, words))
         delivery = change_page.NoMessageDelivery()
     elif action == "unpause":
-        changed_item = the_list.unpause_item(keeper, identity, request)
-        delivery = _notice_delivery(keeper, changed_item, request, status or change_page.DeliveryStatus(root))
+        changed_item = the_list.unpause_item(keeper, identity, request, words)
+        notice = _notice_delivery(keeper, changed_item, request, status or change_page.DeliveryStatus(root))
+        delivery = _with_action_words(keeper, changed_item, request, notice, words)
     elif (kind := work_item_kind(action)) is not None:
         changed_item = the_list.make_work_item(keeper, identity, kind, source=the_list.PAGE_SOURCE)
         delivery = change_page.NoMessageDelivery()
@@ -3682,7 +3690,9 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
 def _with_action_words(keeper: staff.StaffId, item: the_list.ListItem, request: str,
                        action: ListActionNotice, words: str) -> ListActionSubmission:
     if words and isinstance(notice := the_list.action_words_notice(item, request), the_list.PageFeedback) and notice.can_deliver():
-        return ListActionWithWords(action, ListFeedbackDelivery(keeper, item.id, notice.request))
+        delivery = (action if isinstance(action, ListFeedbackDelivery) and action.request == notice.request
+                    else ListFeedbackDelivery(keeper, item.id, notice.request))
+        return ListActionWithWords(action, delivery)
     return action
 
 
@@ -3768,7 +3778,8 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         pending_recipients: set[staff.StaffId] = set()
         failures = change_page.send_with_retries(change_page.SENDER, recipients, message,
                                                  tries, settings.number("delivery_pause_seconds"), key=key,
-                                                 confirm=repair or separate_words or feedback.studio_save_notice,
+                                                 confirm=repair or separate_words or feedback.studio_save_notice
+                                                 or feedback.action == "unpause",
                                                  pending_recipients=pending_recipients if feedback.carries_action_words else None)
         if any(isinstance(failure, change_page.UnconfirmedDelivery) for failure in failures):
             if isinstance(delivery, review_actions.StudioNoticeDelivery) and feedback.state == "alerted":
@@ -4205,7 +4216,7 @@ def css_string(value: str) -> str:
 
 def top_item_band(entry: ListRecord, today: datetime, names: staff_names.StaffNames) -> str:
     item = entry.item
-    eta = "—" if the_list.ItemMark.PAUSED in item.marks else eta_cell_text(item.eta, today)
+    eta = item_eta_text(item, today)
     return top_band(f"staff:{item.producer}", '<div class="list-top-what">'
                     + titled_item_link(entry)
                     + '<div class="list-top-next">' + field_html("next_step", item.next_step, today, names)
@@ -7720,6 +7731,7 @@ function bindFeedbackForm(form,view=tableView){
     sortValues[5]=result.next_step_sort;
    }
    item.dataset.sortValues=JSON.stringify(sortValues);
+   if(Array.isArray(result.eta_sort) && !prioritySaves.has(item.dataset.producer) && priorityBandNumber(priorityBand(item.dataset.producer))===item.dataset.number) showPriorityBand(item.dataset.producer,previewPriorityBand(item));
    if(typeof result.parked_until==='string'){
     let note=item.querySelector('[data-parked-note]');
     const text=result.parked_until ? 'Parked until '+result.parked_until : '';
@@ -8001,7 +8013,7 @@ function bindFeedbackForm(form,view=tableView){
    if(action==='read' && attempt.changeRead) data.set('change_read',attempt.changeRead);
    else data.delete('change_read');
    if(parks || scheduleWrite) data.set('until',parks ? parkingTime : '');
-   if(action==='schedule' || action==='unpause' || clearsPriority) data.set('words','');
+   if(action==='schedule' || clearsPriority) data.set('words','');
    if(schedule?.scope){data.set('scope',schedule.scope);data.set('run',schedule.number);}
    if(scheduleWrite || schedule?.scope) data.set('schedule_revision',schedule.revision);
    if(action==='schedule'){
@@ -8021,7 +8033,7 @@ function bindFeedbackForm(form,view=tableView){
    }
    if(action==='park' || (action==='schedule' && schedule.startChanged)) scheduleEditor?.retainDate();
    retainDraft();
-   const carriesActionWords=['read','park','unpark','unschedule','top'].includes(data.get('action')) && data.get('words').trim();
+   const carriesActionWords=['read','park','unpark','unpause','unschedule','top'].includes(data.get('action')) && data.get('words').trim();
    const priorityWithWords=action==='top' && Boolean(carriesActionWords);
    if(priorityWithWords) rememberPriorityWords(data);
    const stampAtSubmit=draftStamp;

@@ -142,7 +142,8 @@ class OrgChartTests(ListPageFixture):
         [feedback] = the_list.feedback_requests(started).values()
         self.assertEqual(feedback.recipient, ALPHA.id)
         self.assertEqual(feedback.words, f"Studio: nate started item {started.number} from your queue. No ETA yet."
-                         + f" Give it an ETA: the_list.py update {started.id} --eta <time>.")
+                         + " Give it an ETA: `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py "
+                         + f'start {started.id} --keeper {MORTY.id} --eta "<Mon D HH:MM ZONE>"`.')
         dated = self.item("Start me too", ALPHA)
         _ = self.post(dated, "queue-start")
         [words] = (row.words for row in the_list.feedback_requests(the_list.load(MORTY.id, dated.id)).values())
@@ -151,6 +152,12 @@ class OrgChartTests(ListPageFixture):
         paused = org_chart.fragment(self.root / "reviews", ALPHA.id).split(f'data-org-row="{dated.id}"', 1)[1]
         self.assertIn('<span class="list-state state-paused">Paused</span>', paused)
         self.assertIn('<span class="org-eta">—</span>', paused)
+        for eta in (the_list.EtaStatus.NOT_ASKED, the_list.EtaStatus.PENDING, the_list.EtaStatus.DELIVERED):
+            with self.subTest(eta=eta):
+                _ = the_list.update(MORTY.id, started.id, {"eta": eta}, source="morty")
+                markup = org_chart.fragment(self.root / "reviews", ALPHA.id)
+                row = markup.split(f'data-org-row="{started.id}"', 1)[1].split('</li>', 1)[0]
+                self.assertIn('<span class="org-eta">No ETA yet</span>', row)
 
     def test_fragment_renders_the_open_queue_in_parts(self) -> None:
         working = self.item("Bug: Fix the page", ALPHA, the_list.ItemState.WORKING)
