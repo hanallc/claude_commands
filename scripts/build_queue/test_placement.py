@@ -163,7 +163,8 @@ class HanaGpuPlacementTests(unittest.TestCase):
                         fixture.server.publish_host_evidence(evidence)
                         reply, = fixture.connect(next_step).replies()
                     assert isinstance(reply, wire.PlacementWait), reply
-                    self.assertEqual(reply.eligibility[0].eligibility, placement.TemporaryExclusion("busy"))
+                    self.assertEqual(reply.eligibility[0].eligibility,
+                                     placement.TemporaryExclusion("Hana GPU region us-east-1 is busy"))
                     if cleanup_claims or cached_without_claim:
                         fixture.clock.advance(1)
                         _ = publish_candidate(fixture, next_step)
