@@ -928,6 +928,11 @@ def stop_row(row: staff.StaffRow, client: herdr.Herdr, *, deadline: float = math
         return False
 
 
+def _claude_launch_environment(account: accounts.NamedAccount | staff.SessionHome) -> dict[str, str]:
+    """Render the Claude environment for a selected account or saved session home."""
+    return named_account_environment(account.dir if isinstance(account, accounts.NamedAccount) else account.path)
+
+
 def _saved_launch(entry: pane_record.PaneLaunch, identity: str, name: str, *,
                   record: staff.StaffSnapshot | pane_launch.StaffSnapshotRead = pane_launch.StaffSnapshotRead.CURRENT,
                   configuration: models_registry.LaunchModelConfiguration | None = None
@@ -948,7 +953,7 @@ def _saved_launch(entry: pane_record.PaneLaunch, identity: str, name: str, *,
     if isinstance(home, staff.HomeUnknown):
         print(f"anomaly: {identity}: session home is unknown; select the normal account", file=sys.stderr)
         return kind, environment, arguments
-    environment.update({"CODEX_HOME": str(home.path)} if kind == "codex" else named_account_environment(home.path))
+    environment.update({"CODEX_HOME": str(home.path)} if kind == "codex" else _claude_launch_environment(home))
     return kind, environment, arguments
 
 
@@ -1325,7 +1330,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         if isinstance(implicit, pane_launch.ImplicitClaudeHome):
             environment = configuration_environment
         elif isinstance(selected, accounts.NamedAccount):
-            environment = named_account_environment(selected.dir)
+            environment = _claude_launch_environment(selected)
             environment.update(configuration_environment)
         else:
             environment = {"CODEX_HOME": str(selected.home)}
