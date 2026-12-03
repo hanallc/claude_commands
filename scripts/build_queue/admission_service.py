@@ -5433,9 +5433,7 @@ class AdmissionServer:
             reservations.append(row)
         return records.LocalAdmissionOccupancy(tuple(reservations), self._verify_run_owners())
 
-    def _project_replies(self, full_order: list[tuple[Path, records.RankedWaiter]], *,
-                         local_reading: records.QueueRead | None = None,
-                         moved_line: records.QueueMoveLine | None = None) -> PublishedReplies | NoPass:
+    def _project_replies(self, full_order: list[tuple[Path, records.RankedWaiter]]) -> PublishedReplies | NoPass:
         if (not isinstance(self.configuration, gate.UsableAdmissionConfiguration)
                 or not isinstance(self.last_inputs, records.QueueInputs)
                 or not isinstance(self.last_policy, records.AdmissionPolicy)
@@ -5443,10 +5441,9 @@ class AdmissionServer:
             return NoPass()
         hidden = self._hidden_speculative_waits()
         ordered = self._published_queue_order(self._visible_queue_order(full_order), hidden)
-        if local_reading is None:
-            local_reading = gate.queue_read_from_pass(self.last_inputs, self.last_policy, self.last_result)
-        reading = replace(local_reading, diagnostics=self.last_diagnostics)
-        if (moved_line is None and isinstance(self.trace_policy, memory_trace.MemoryTracePolicy)
+        reading = replace(gate.queue_read_from_pass(self.last_inputs, self.last_policy, self.last_result),
+                          diagnostics=self.last_diagnostics)
+        if (isinstance(self.trace_policy, memory_trace.MemoryTracePolicy)
                 and isinstance(self.system_reader, OperatingSystemReader)):
             self.system_reader.record_trace_reserves(reading.explanation)
         local = {path: replace(step, verify=row.get("verify", step.verify))
@@ -5497,20 +5494,13 @@ class AdmissionServer:
                 took_place=took_place, what=row.get("what", "")))
         reading = replace(reading, ordered=ordered, view=replace(reading.view, waiting=tuple(visible)))
         reading = self._placement_reading(reading)
-        move_line = moved_line if moved_line is not None else self._current_move_line(
-            reading.ordered, self._movable_wait_ids() - hidden)
+        move_line = self._current_move_line(reading.ordered, self._movable_wait_ids() - hidden)
         reading = replace(reading, view=replace(reading.view, move_line=move_line))
         remaining_cloud = (waiting for waiting in self.last_cloud_waiters
                            if self.waiters.get(waiting.request.episode) is waiting)
         reading = replace(self._cloud_reading(reading, self.configuration, remaining_cloud),
                           held_places=numbered_kept(self.held_places, move_line))
         occupancy = self._local_occupancy(self.last_inputs)
-        if moved_line is not None and isinstance(self.published, PublishedReplies):
-            previous = self.published.view.reading
-            # New grants can still have a place in the move line until the next pass.
-            reading = replace(reading, view=replace(reading.view, running=previous.view.running),
-                explanation=replace(reading.explanation, running=previous.explanation.running,
-                                    totals=previous.explanation.totals))
         explain = wire.ExplainReply(reading.explanation, self.last_diagnostics)
         view = wire.ViewReply(replace(reading, explanation=replace(reading.explanation, local_occupancy=occupancy)))
         view_bytes = wire.encode_reply(view).encode()
@@ -9609,8 +9599,7 @@ done
         self.pass_stale = True
         self._schedule_pass()
         self.persist()
-        if line != reply.line:
-            self._publish_moved_queue(full_order, reply.line)
+        self._publish_moved_queue(line, reply.line)
         return [reply]
 
     @staticmethod
@@ -9620,39 +9609,26 @@ done
         print(f"memory admission: queue move {request.request_id!r} refused for {request.row_id!r}: "
               + f"{reason} ({revisions})", file=sys.stderr)
 
-    def _publish_moved_queue(self, full_order: list[tuple[Path, records.RankedWaiter]],
-                             line: records.QueueMoveLine) -> None:
-        if (not isinstance(self.published, PublishedReplies)
-                or not isinstance(self.configuration, gate.UsableAdmissionConfiguration)
-                or not isinstance(self.last_inputs, records.QueueInputs)
-                or not isinstance(self.last_policy, records.AdmissionPolicy)):
+    def _publish_moved_queue(self, previous: records.QueueMoveLine, line: records.QueueMoveLine) -> None:
+        published = self.published
+        if previous == line or not isinstance(published, PublishedReplies):
             return
-        by_id = {row_id: (path, row) for path, row in full_order if (row_id := row.get("move_id"))}
-        full_order = [by_id[row_id] for row_id in self.move_revision.full_order if row_id in by_id]
-        waiting_owners = {records.waiter_owner(waiting.row) for waiting in self.waiters.values()}
-        inputs = gate.inputs_after_reservations_end(self.last_inputs, self._live_reservation_ids())
-        ordered = [(path, row) for path, row in full_order
-                   if (owner := records.waiter_owner(row)) in waiting_owners and owner in inputs.waiter_orders]
-        occupied = self._local_occupancy(inputs)
-        captured = {row.get("reservation_id") for row in inputs.reservations}
-        grants: list[tuple[records.Reservation, records.StepMemory]] = [
-            (row, records.PromisedMemory(row["need"])) for row in occupied.reservations
-            if row.get("reservation_id") not in captured]
-        if grants:
-            readings = gate.QueueSnapshotReadings({}, {}, inputs.host, inputs.pressure, self.spacing, [],
-                                                   policy=self.last_policy)
-            added = gate.build_queue_inputs([], grants, readings, inputs.now)
-            inputs = replace(inputs, running=(*inputs.running, *added.running),
-                             reservations=(*inputs.reservations, *added.reservations))
-        inputs = replace(inputs, ordered=ordered, spacing=self.spacing, slots=tuple(self.slots.values()),
-                         now=self.clock.now(), occupied_cargo_folders=self._occupied_local_cargo_folders(),
-                         verify_run_owners=occupied.verify_run_owners, blockers_for=frozenset())
-        result = gate.admission_pass(inputs, inputs.now, self.last_policy)
-        reading = gate.queue_read_from_pass(inputs, self.last_policy, result)
-        published = self._project_replies(full_order, local_reading=reading, moved_line=line)
-        assert isinstance(published, PublishedReplies)
-        self._send_local_waits(published, inputs, result, self.configuration.config)
-        self._publish_replies(replace(published, placement_waits={}))
+        reading = published.view.reading
+        if reading.view.move_line != previous:
+            published.placement_waits.clear()
+            return
+        by_id = {row[1].get("move_id", ""): (row, step)
+                 for row, step in zip(reading.ordered, reading.view.waiting, strict=True)}
+        pairs = [by_id[member.row_id] for member in line.members]
+        ordered = [row for row, _ in pairs]
+        waiting = tuple(step for _, step in pairs)
+        reading = replace(reading, ordered=ordered, view=replace(reading.view, waiting=waiting, move_line=line))
+        reading = replace(reading, held_places=numbered_kept(reading.held_places, line))
+        wait_positions = {records.waiter_owner(row): position for position, (_, row) in enumerate(ordered, 1)
+                          if records.waiter_owner(row) in published.wait_positions}
+        view = wire.ViewReply(reading)
+        self._publish_replies(replace(published, view=view, wait_positions=wait_positions, placement_waits={},
+                                      view_bytes=wire.encode_reply(view).encode(), mine_bytes=b""))
 
     def _move_destination(self, request: wire.QueueMoveRequest | wire.QueueUndoRequest, revision: QueueMoveRevision
                           ) -> tuple[wire.QueueMoved, QueueAnchor] | wire.QueueMoveConflict:

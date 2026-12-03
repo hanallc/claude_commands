@@ -4651,22 +4651,38 @@ class ProcessRunEvidenceTests(unittest.TestCase):
 
 
 class ReplyPublicationTests(unittest.TestCase):
-    def test_a_move_publishes_wait_reasons_in_the_new_order(self) -> None:
-        from scripts.build_queue.test_queue_order import move_line
-
+    def test_a_move_publishes_order_at_once_and_updates_reasons_on_the_next_pass(self) -> None:
         with AdmissionFixture() as fixture:
+            fixture.configure(waiting_pass_seconds=30, min_pass_gap_seconds=1)
             _ = fixture.occupy_host()
             fixture.free(0)
             first = fixture.request(since=fixture.clock.now() - 1)
             second = fixture.request()
             for request in (first, second):
                 self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
-            line = move_line(fixture)
+            server = fixture.server
+            before = queue_snapshot.read_view_snapshot(fixture.state_dir).reading.view
+            line = before.move_line
+            assert isinstance(line, records.QueueMoveLine)
+            old_wait = server.waiters[second.episode].last_reply
+            self.assertGreater(server.next_pass, fixture.clock.monotonic() + 1)
             moved, = fixture.server.handle_request(wire.QueueMoveRequest(
                 "swap-blocker", line.members[1].row_id, line.revision, wire.QueueHeadDrop()))
             assert isinstance(moved, wire.QueueMoved)
-            view, = fixture.server.handle_request(wire.ViewRequest())
+            self.assertEqual(server.next_pass, fixture.clock.monotonic())
+            view, = server.handle_request(wire.ViewRequest())
             assert isinstance(view, wire.ViewReply)
+            self.assertEqual(view.reading.view.move_line, moved.line)
+            self.assertEqual(queue_snapshot.read_view_snapshot(fixture.state_dir).reading, view.reading)
+            self.assertEqual(view.reading.view.waiting, tuple(reversed(before.waiting)))
+            self.assertEqual(server.waiters[second.episode].last_reply, old_wait)
+
+            fixture.clock.advance(1)
+            server.run_once()
+            view, = server.handle_request(wire.ViewRequest())
+            assert isinstance(view, wire.ViewReply)
+            self.assertEqual(view.reading.view.move_line, moved.line)
+            self.assertEqual(queue_snapshot.read_view_snapshot(fixture.state_dir).reading, view.reading)
             head, follower = view.reading.view.waiting
             self.assertEqual((head.pid, follower.pid), (second.owner.pid, first.owner.pid))
             assert isinstance(head.reason, records.HeadAdmissionStatus), head.reason
