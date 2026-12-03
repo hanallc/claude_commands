@@ -109,7 +109,7 @@ class ConfigFixtureTests(unittest.TestCase):
             _ = (committed / "copies.conf").write_text(
                 "# range: 1..\ngit_timeout_seconds=600\n# whole: 1..\nfixture_count=4\n")
             _ = (committed / "build_admission.conf").write_text(
-                "# range: 0..\nmin_pass_gap_seconds=0.25\n# range: 5e-324..\nsource_alert_retry_seconds=1\n")
+                "# range: 0..\nmin_pass_gap_seconds=0.25\n# range: 0.1..\nsource_alert_retry_seconds=1\n")
             private = root / "private"
             def template(name: str) -> Path:
                 return committed / name
@@ -378,7 +378,7 @@ class CommitConfigFixtureTests(unittest.TestCase):
             folder = root / "conf"
             folder.mkdir()
             path = folder / "build_admission.conf"
-            _ = path.write_text("value=1\n# range: 5e-324..\nsource_alert_retry_seconds=1\n", encoding="utf-8")
+            _ = path.write_text("value=1\n# range: 0.1..\nsource_alert_retry_seconds=1\n", encoding="utf-8")
             with mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other),
                                               "GIT_INDEX_FILE": str(other / ".git/index")}):
                 commit_config_fixture(path)
@@ -395,7 +395,7 @@ class CommitConfigFixtureTests(unittest.TestCase):
             inside = other / "conf"
             inside.mkdir()
             path = inside / "build_admission.conf"
-            _ = path.write_text("value=1\n# range: 5e-324..\nsource_alert_retry_seconds=1\n", encoding="utf-8")
+            _ = path.write_text("value=1\n# range: 0.1..\nsource_alert_retry_seconds=1\n", encoding="utf-8")
             with self.assertRaisesRegex(ConfigFixtureRefused, "inside the git repository"):
                 commit_config_fixture(path)
             self.assertEqual(git(other, "rev-parse", "HEAD"), head)
@@ -412,9 +412,9 @@ class CommitConfigFixtureTests(unittest.TestCase):
     def test_a_second_commit_in_the_same_folder_is_allowed(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "build_admission.conf"
-            _ = path.write_text("value=1\n# range: 5e-324..\nsource_alert_retry_seconds=1\n", encoding="utf-8")
+            _ = path.write_text("value=1\n# range: 0.1..\nsource_alert_retry_seconds=1\n", encoding="utf-8")
             commit_config_fixture(path)
-            _ = path.write_text("value=2\n# range: 5e-324..\nsource_alert_retry_seconds=1\n", encoding="utf-8")
+            _ = path.write_text("value=2\n# range: 0.1..\nsource_alert_retry_seconds=1\n", encoding="utf-8")
             commit_config_fixture(path)
             self.assertEqual(len(git(Path(directory), "log", "--format=%s").splitlines()), 2)
 

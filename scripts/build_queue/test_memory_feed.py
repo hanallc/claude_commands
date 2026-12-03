@@ -2912,7 +2912,7 @@ process.stdout.write(JSON.stringify({
 
     def test_decoded_ci_rows_use_the_configured_label_when_the_recorded_label_is_unknown(self) -> None:
         _ = (self.root / "build_admission.conf").write_text(
-            "ci_label=Fixture CI · {runner} · {job}\n# range: 5e-324..\nsource_alert_retry_seconds=1\n")
+            "ci_label=Fixture CI · {runner} · {job}\n# range: 0.1..\nsource_alert_retry_seconds=1\n")
         base = with_wait_reason(reservation_reading(), admission_records.ReadyForAdmission())
         inputs = base.explanation.decided_from
         runner = "hana-linux-2"
@@ -2934,7 +2934,7 @@ process.stdout.write(JSON.stringify({
 
     def test_a_waiting_ci_step_shows_its_job_start_and_age(self) -> None:
         _ = (self.root / "build_admission.conf").write_text(
-            "ci_label=Fixture CI · {runner} · {job}\n# range: 5e-324..\nsource_alert_retry_seconds=1\n")
+            "ci_label=Fixture CI · {runner} · {job}\n# range: 0.1..\nsource_alert_retry_seconds=1\n")
         base = with_wait_reason(reservation_reading(), admission_records.ReadyForAdmission())
         started = base.explanation.now - 70 * 60
         waiting = replace(base.view.waiting[0], ci_runner="hana-linux-2", session_name="unregistered session",
@@ -2952,7 +2952,7 @@ process.stdout.write(JSON.stringify({
     def test_ci_feed_rejects_incomplete_label_templates(self) -> None:
         for template, valid in (("CI {runner} {job}", "CI hana-linux-2 compile"),
                                 ("CI {runner} ({job})", "CI hana-linux-2 (compile)")):
-            _ = (self.root / "build_admission.conf").write_text(f"ci_label={template}\n# range: 5e-324..\nsource_alert_retry_seconds=1\n")
+            _ = (self.root / "build_admission.conf").write_text(f"ci_label={template}\n# range: 0.1..\nsource_alert_retry_seconds=1\n")
             for job, expected in (("compile", valid), ("—", "hana CI"), ("", "hana CI"), ("  ", "hana CI")):
                 with self.subTest(template=template, job=job):
                     self.assertEqual(memory_feed.ci_step_label("hana-linux-2", job), expected)
@@ -3169,7 +3169,7 @@ process.stdout.write(JSON.stringify({
 
     def test_ci_runner_records_name_the_owner_in_running_and_waiting(self) -> None:
         _ = (self.root / "build_admission.conf").write_text(
-            "ci_label=Fixture CI · {runner} · {job}\n# range: 5e-324..\nsource_alert_retry_seconds=1\n")
+            "ci_label=Fixture CI · {runner} · {job}\n# range: 0.1..\nsource_alert_retry_seconds=1\n")
         base = with_wait_reason(reservation_reading(), admission_records.ReadyForAdmission())
         memory = admission_records.UnownedSliceMemory(admission_records.GIB // 8,
             cgroup=str(self.root / "ci"), owner="hana-ci.slice", pid=701, job_state=IdleService())
@@ -4594,7 +4594,7 @@ const refresh = createPageRefresh(tick);
 
     def test_queue_names_are_typed_on_every_machine(self) -> None:
         _ = (self.root / "build_admission.conf").write_text(
-            "ci_label=hana CI · {runner} · {job}\n# range: 5e-324..\nsource_alert_retry_seconds=1\n")
+            "ci_label=hana CI · {runner} · {job}\n# range: 0.1..\nsource_alert_retry_seconds=1\n")
         page = self.owner_machine_page(unit_labels.UnitLabels("unknown"), ci=True)
         for row in (*page["walk"], *page["waiters"]):
             with self.subTest(row=row["name"], machine=row.get("machine")):
@@ -5913,7 +5913,7 @@ const refresh = createPageRefresh(tick);
 
     def test_mac_ci_uses_the_configured_label_without_a_staff_owner(self) -> None:
         _ = (self.root / "build_admission.conf").write_text(
-            "ci_label=hana CI · {runner} · {job}\n# range: 5e-324..\nsource_alert_retry_seconds=1\n")
+            "ci_label=hana CI · {runner} · {job}\n# range: 0.1..\nsource_alert_retry_seconds=1\n")
         page = self.owner_machine_page(unit_labels.UnitLabels("unknown"), ci=True)
         mac, = [row for row in page["walk"] if row.get("kind") == "mac-build"]
         self.assertEqual(mac["name"], "hana CI: nextest")

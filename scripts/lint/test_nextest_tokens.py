@@ -138,7 +138,7 @@ class PoolCase(unittest.TestCase):
     def configure_nested_tokens(self, count: int, *, test_floor: int = 2) -> None:
         _ = (self.root / "config/build_admission.conf").write_text(
             f"[memory]\n# whole: 1..\ntest_token_floor={test_floor}\n# whole: 0..\nnested_tokens={count}\n"
-            + "# range: 5e-324..\nsource_alert_retry_seconds=1\n",
+            + "# range: 0.1..\nsource_alert_retry_seconds=1\n",
             encoding="utf-8",
         )
 
