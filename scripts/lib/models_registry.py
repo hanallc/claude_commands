@@ -806,7 +806,7 @@ def store_producer(name: str, family: str, model: str, effort: str, *,
         if saved.publication == RegistryPublication.RETRY_REQUIRED:
             raise OSError(saved.detail)
         if saved.publication == RegistryPublication.UNCONFIRMED:
-            raise OSError(f"the rows are live; main does not have them yet: {saved.detail}")
+            raise OSError(f"publication unconfirmed: {saved.detail}")
         if parse_registry(saved.text).get("producers", {}).get(name) != requested:
             raise OSError(f"Expected {requested} in the local registry.")
         if saved.publication == RegistryPublication.DEFERRED:

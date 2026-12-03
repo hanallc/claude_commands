@@ -169,6 +169,45 @@ def claude_catalog_environment(directory: Path, targets: Mapping[str, str]) -> d
 
 
 class RegistryPublicationTests(ScriptRepositoryTestCase):
+    def test_set_model_reports_lock_and_post_push_recovery_errors(self) -> None:
+        from scripts.agents import set_model
+        from scripts.production import staff
+
+        old, wanted = "claude:fable:high", "claude:fable:medium"
+        registry = write_registry(self.repo / "config/models.conf", {"producers": {"brain": old}})
+        settings = Path(__file__).resolve().parents[2] / "config/set_model.conf"
+        _ = self.write(registry.parent / settings.name, settings.read_text())
+        self.seed()
+        environment = {**self.environment, "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "1",
+                       "MODELS_CONFIG_TIER_ONLY": "1", "XDG_STATE_HOME": str(self.root / "state"),
+                       "CONF_DIR": str(registry.parent), "TMPDIR": str(self.root)}
+        lock = self.repo / ".git/models-config.publish.lock"
+        with (patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", registry),
+              staff.supplied_snapshot(staff.StaffSnapshot(()))):
+            with self.subTest(failure="lock open"):
+                lock.mkdir()
+                try:
+                    with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                        self.assertEqual(set_model.run("brain", "fable", "medium"), 1)
+                    self.assertEqual(output.getvalue(), "")
+                    self.assertIn("models-config.publish.lock", errors.getvalue())
+                    self.assertIn(f"brain: local registry holds {old}.", errors.getvalue().splitlines())
+                    self.assertIn("Run the command again.", errors.getvalue().splitlines())
+                finally:
+                    lock.rmdir()
+            with self.subTest(failure="local recovery after push"):
+                with (patch.object(waiting_rows, "apply_move", side_effect=OSError("fixture local recovery failed")),
+                      redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                    self.assertEqual(set_model.run("brain", "fable", "medium"), 1)
+                self.assertEqual(output.getvalue(), "")
+                shared = self.git("--git-dir", str(self.remote), "show", "main:config/models.conf").stdout
+                self.assertEqual(models_registry.parse_registry(shared)["producers"]["brain"], wanted)
+                self.assertIn("fixture local recovery failed", errors.getvalue())
+                self.assertIn(f"brain: local registry holds {wanted}.", errors.getvalue().splitlines())
+                self.assertIn("Run the command again.", errors.getvalue().splitlines())
+                self.assertNotIn("main does not have them yet", errors.getvalue())
+                self.assertNotIn("is shared", errors.getvalue())
+
     def test_failed_clone_removes_a_profile_already_on_the_remote(self) -> None:
         from scripts.agents import producer_creation
         from scripts.production import staff

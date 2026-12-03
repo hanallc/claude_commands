@@ -556,6 +556,44 @@ class SetModelTests(unittest.TestCase):
         self.assertEqual((code, out), (1, ""))
         self.assertIn("role default: local save failed: fixture save failure", err)
 
+    def test_final_registry_read_failure_reports_unreadable_row_and_retry(self) -> None:
+        save = models_registry.save_registry
+        read = models_registry.registry_text
+        saved = False
+
+        def save_profile(path: Path, edit: models_registry.RegistryTextEdit | registry_rows.RowChange,
+                         description: str) -> models_registry.SavedRegistry:
+            nonlocal saved
+            result = save(path, edit, description)
+            saved = True
+            return result
+
+        def read_profile(path: Path | None = None) -> str:
+            if saved:
+                raise OSError("fixture final registry read failed")
+            return read(path)
+
+        with (patch.object(models_registry, "save_registry", side_effect=save_profile),
+              patch.object(models_registry, "registry_text", side_effect=read_profile)):
+            code, out, err = self.invoke("brain", "opus", "high")
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(err.splitlines(), [
+            "registry: fixture final registry read failed",
+            "brain: local registry is unreadable.",
+            "Run the command again.",
+        ])
+        self.assertEqual(models_registry.parse_registry(self.registry.read_text())["producers"]["brain"], "claude:opus:high")
+
+    def test_registry_write_failure_reports_row_and_retry_once(self) -> None:
+        with patch.object(models_registry, "write_text_atomic", side_effect=OSError("fixture profile write failed")):
+            code, out, err = self.invoke("brain", "opus", "high")
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(err.splitlines(), [
+            "brain: fixture profile write failed",
+            "brain: local registry holds claude:fable:high.",
+            "Run the command again.",
+        ])
+
     def test_role_defaults_reach_their_launch_readers(self) -> None:
         for role, model, section, key, kind, slug in (
             ("directors", "fable", "production", "director", "claude", "fable"),
@@ -707,7 +745,8 @@ class SetModelTests(unittest.TestCase):
             code, out, err = self.invoke("producers", "sol", panes=panes)
         self.assertEqual((code, out), (1, "morty: unconfirmed\n"))
         for name in ("brain", "morty", "new"):
-            self.assertIn(f"{name}: the rows are live; main does not have them yet: fixture SSH failure", err)
+            self.assertIn(f"{name}: publication unconfirmed: fixture SSH failure", err.splitlines())
+        self.assertNotIn("main does not have them yet", err)
         self.assertIn("role default: publication unconfirmed: fixture SSH failure", err)
         self.assertEqual(models_registry.producer_defaults().value(), "codex:sol:high")
         self.assertEqual(models_registry.parse_registry(self.registry.read_text())["producers"]["new"], "codex:sol:high")

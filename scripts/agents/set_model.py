@@ -9,8 +9,10 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import Literal, cast
 
@@ -519,109 +521,135 @@ def _update_sessions(rows: list[staff.StaffRow], target: models_registry.LaunchS
                                         SessionState.NO_PANE), limit={"kind": "while link alive"})}
 
 
-def _registry_failure(path: Path, label: str, address: tuple[str, str] | Literal["no assignment"],
-                      *details: str) -> Literal[False]:
-    for detail in details:
-        print(f"{label}: {detail}", file=sys.stderr)
-    if address != "no assignment":
+@dataclass(frozen=True)
+class RegistrySave:
+    label: str
+    apply: Callable[[], object]
+
+
+@dataclass(frozen=True)
+class ModelUpdateResults:
+    rows: list[staff.StaffRow]
+    sessions: dict[staff.StaffId, SessionResult]
+    refused: bool = False
+    expected_profile: str = ""
+
+
+class DefaultPublicationFailed(OSError):
+    """The default save did not confirm publication."""
+
+
+def _registry_failure(path: Path, requested: dict[tuple[str, str], str], errors: list[tuple[str, str]], *,
+                      observed: dict[tuple[str, str], str] | Literal["unreadable"] = "unreadable",
+                      expected: str = "") -> Literal[False]:
+    for label, error in errors:
+        # Keep the error detail from the shared writer used by other commands.
+        error = error.replace(" is shared, but local reconciliation failed:", ": local reconciliation failed:")
+        error = error.replace(" is edited but not shared; publish failed", ": publish failed")
+        print(f"{label}: {error}", file=sys.stderr)
+    if observed == "unreadable":
         try:
-            text = models_registry.registry_text(path)
+            observed = registry_rows.values(models_registry.registry_text(path))
         except (OSError, UnicodeError):
             pass
-        else:
-            actual = registry_rows.values(text).get(address, "no value")
-            print(f"{label}: local registry holds {actual}.", file=sys.stderr)
+    for address, label in requested.items():
+        if observed == "unreadable":
+            print(f"{label}: local registry is unreadable.", file=sys.stderr)
+            continue
+        actual = observed.get(address, "no value")
+        mismatch = f" Expected {expected}." if expected and actual != expected else ""
+        print(f"{label}: local registry holds {actual}.{mismatch}", file=sys.stderr)
     print("Run the command again.", file=sys.stderr)
     return False
 
 
-def _save(path: Path, edit: models_registry.RegistryTextEdit | registry_rows.RowChange, description: str) -> bool:
+def _save_default(path: Path, edit: models_registry.RegistryTextEdit | registry_rows.RowChange, description: str) -> None:
     if isinstance(edit, models_registry.RegistryTextEdit) and registry_rows.values(edit.before) == registry_rows.values(edit.after):
-        return True
-    address = (edit.section, edit.key) if isinstance(edit, registry_rows.RowChange) else "no assignment"
-    try:
-        saved = models_registry.save_registry(path, edit, description)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        return _registry_failure(path, "role default", address, f"local save failed: {error}", "publication skipped")
-    failed = saved.publication in (models_registry.RegistryPublication.UNCONFIRMED,
-                                  models_registry.RegistryPublication.RETRY_REQUIRED)
+        return
+    saved = models_registry.save_registry(path, edit, description)
     detail = f": {saved.detail}" if saved.detail else ""
     publication = f"publication {saved.publication}{detail}"
-    if failed and address != "no assignment":
-        return _registry_failure(path, "role default", address, publication)
-    if address != "no assignment" and saved.publication == models_registry.RegistryPublication.LOCAL_ONLY and not saved.changed:
-        return True
+    if saved.publication in (models_registry.RegistryPublication.UNCONFIRMED, models_registry.RegistryPublication.RETRY_REQUIRED):
+        raise DefaultPublicationFailed(publication)
+    if isinstance(edit, registry_rows.RowChange) and saved.publication == models_registry.RegistryPublication.LOCAL_ONLY and not saved.changed:
+        return
     local = "saved locally" if saved.changed else "local rows are current"
     print(f"role default: {local}", file=sys.stderr)
     print(f"role default: {publication}", file=sys.stderr)
-    return not failed
 
 
-def _store_producer(name: str, profile: models_registry.ProducerProfile,
-                    configuration: models_registry.RegistryEditBase, profiles: dict[str, str]) -> bool:
-    try:
-        if name in profiles:
-            family = models_registry.parse_producer_profile(profiles[name]).family
-            if family != profile.family:
-                raise staff.StaffRefused(f"{name}: producer uses {family}. Use agents transfer to change its harness.")
-        _ = models_registry.store_producer(name, *profile, edit_base=configuration)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        return _registry_failure(configuration.path, name, ("producers", name), str(error))
-    return True
+def _save_producer(name: str, profile: models_registry.ProducerProfile, profiles: dict[str, str],
+                   configuration: models_registry.RegistryEditBase, selection: Role | NamedProducer,
+                   refused: set[str]) -> None:
+    if name in profiles:
+        family = models_registry.parse_producer_profile(profiles[name]).family
+        if family != profile.family:
+            message = f"{name}: producer uses {family}. Use agents transfer to change its harness."
+            if isinstance(selection, NamedProducer):
+                raise staff.StaffRefused(message)
+            print(message, file=sys.stderr)
+            refused.add(name)
+            return
+    _ = models_registry.store_producer(name, *profile, edit_base=configuration)
 
 
-def _run_producers(path: Path, selection: Role | NamedProducer, rows: list[staff.StaffRow],
-                   model: str, target: models_registry.LaunchSettings, checks: ScreenChecks,
-                   description: str) -> int:
+def _producer_saves(configuration: models_registry.RegistryEditBase, selection: Role | NamedProducer,
+                    rows: list[staff.StaffRow], model: str, target: models_registry.LaunchSettings,
+                    checks: ScreenChecks, description: str, requested: dict[tuple[str, str], str]
+                    ) -> Iterator[RegistrySave | ModelUpdateResults]:
+    path = configuration.path
     profile = models_registry.ProducerProfile(target.kind, model, target.effort)
+    live_names = {row.name for row in rows}
+    if isinstance(selection, Role):
+        requested.update({("producers", name): name for name in sorted(
+            models_registry.parse_registry(configuration.text).get("producers", {}).keys() | live_names)})
     fresh = models_registry.fresh_registry_text(path)
     configuration = models_registry.RegistryEditBase(path, fresh, tuple(registry_rows.records(fresh)))
     profiles = models_registry.parse_registry(fresh).get("producers", {})
-    names = sorted(profiles.keys() | {row.name for row in rows})
+    names = sorted(profiles.keys() | live_names)
     if isinstance(selection, NamedProducer):
         if selection.name not in names:
             valid = ", ".join((*ROLE_KINDS, *staff.WORKER_ROLES))
             raise ValueError(f"Unknown role {selection.name}. Valid roles: {valid}")
         names = [selection.name]
         rows = [row for row in rows if row.name == selection.name]
-    registry_ok = True
+    else:
+        requested.clear()
+        requested[("producer_defaults", "model")] = "role default"
+        requested.update({("producers", name): name for name in names})
     refused: set[str] = set()
     for name in names:
         if name in profiles:
-            try:
-                registry_ok = _store_producer(name, profile, configuration, profiles) and registry_ok
-            except staff.StaffRefused as error:
-                if isinstance(selection, NamedProducer):
-                    raise
-                print(error, file=sys.stderr)
-                refused.add(name)
+            yield RegistrySave(name, partial(_save_producer, name, profile, profiles, configuration, selection, refused))
     rows = [row for row in rows if row.name not in refused]
     results = _update_sessions(rows, target, checks)
     confirmed = {row.name for row in rows if results[row.id].state == SessionState.CONFIRMED}
     for name in names:
         if name not in profiles and name in confirmed:
-            registry_ok = _store_producer(name, profile, configuration, profiles) and registry_ok
-
-    requested = [(("producers", name), name) for name in names
-                 if (name in profiles and name not in refused) or name in confirmed]
-    value = profile.value()
+            yield RegistrySave(name, partial(models_registry.store_producer, name, *profile, edit_base=configuration))
+    for name in names:
+        if name in refused or (name not in profiles and name not in confirmed):
+            del requested[("producers", name)]
     if isinstance(selection, Role):
-        change = _change("producer_defaults", "model", value)
-        registry_ok = _save(path, change, description) and registry_ok
-        requested.append(((change.section, change.key), "role default"))
+        change = _change("producer_defaults", "model", profile.value())
+        yield RegistrySave("role default", partial(_save_default, path, change, description))
+    yield ModelUpdateResults(rows, results, bool(refused), profile.value())
 
-    try:
-        local = registry_rows.values(models_registry.registry_text(path))
-    except (OSError, UnicodeError):
-        if registry_ok:
-            raise
-        return _report_results(rows, results, False)
-    for address, label in requested:
-        current = local.get(address, "no value")
-        if current != value:
-            print(f"{label}: local registry holds {current}. Expected {value}. Run the command again.", file=sys.stderr)
-            registry_ok = False
-    return _report_results(rows, results, registry_ok and not refused)
+
+def _model_updates(role: Role | NamedProducer, rows: list[staff.StaffRow], model: str, effort: str,
+                   checks: ScreenChecks, description: str, requested: dict[tuple[str, str], str]
+                   ) -> Iterator[RegistrySave | ModelUpdateResults]:
+    configuration = models_registry.edit_base({**os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""})
+    target = models_registry.requested_model(model, effort, configuration)
+    if isinstance(role, NamedProducer) or role.kind == "producer":
+        yield from _producer_saves(configuration, role, rows, model, target, checks, description, requested)
+        return
+    changes = default_changes(role, model, target)
+    requested.update({(change.section, change.key): f"{change.section}.{change.key}" for change in changes})
+    before = configuration.text
+    edit = models_registry.RegistryTextEdit(before, registry_rows.replay(before, changes, False))
+    yield RegistrySave("role default", partial(_save_default, configuration.path, edit, description))
+    yield ModelUpdateResults(rows, _update_sessions(rows, target, checks))
 
 
 def run(role_name: str, model: str, effort: str) -> int:
@@ -630,17 +658,48 @@ def run(role_name: str, model: str, effort: str) -> int:
     effort = effort or settings.text("default_effort")
     if not TOKEN.fullmatch(model) or not TOKEN.fullmatch(effort):
         raise ValueError("model and effort must be single names")
-    configuration = models_registry.edit_base({**os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""})
-    path, before = configuration.path, configuration.text
-    target = models_registry.requested_model(model, effort, configuration)
     rows = role_rows(staff.initial_snapshot(), Role("producer") if isinstance(role, NamedProducer) else role)
-    description = f"set {role_name} to {model} {effort}"
-    checks = _checks(settings)
-    if isinstance(role, NamedProducer) or role.kind == "producer":
-        return _run_producers(path, role, rows, model, target, checks, description)
-    after = registry_rows.replay(before, default_changes(role, model, target), False)
-    registry_ok = _save(path, models_registry.RegistryTextEdit(before, after), description)
-    return _report_results(rows, _update_sessions(rows, target, checks), registry_ok)
+    path = models_registry.registry_path()
+    requested: dict[tuple[str, str], str] = {}
+    if isinstance(role, NamedProducer):
+        requested[("producers", role.name)] = role.name
+    elif role.kind == "producer":
+        requested[("producer_defaults", "model")] = "role default"
+        requested.update({("producers", row.name): row.name for row in rows})
+    updates = _model_updates(role, rows, model, effort, _checks(settings), f"set {role_name} to {model} {effort}", requested)
+    errors: list[tuple[str, str]] = []
+    result = ModelUpdateResults([], {})
+    observed: dict[tuple[str, str], str] | Literal["unreadable"] = "unreadable"
+    mismatch = False
+    while True:
+        # Run each save outside the iterator so a failed save leaves the next save available.
+        step: RegistrySave | ModelUpdateResults | None = None
+        try:
+            step = next(updates)
+            if isinstance(step, RegistrySave):
+                _ = step.apply()
+                continue
+            result = step
+            if result.expected_profile and not errors:
+                observed = registry_rows.values(models_registry.registry_text(path))
+                mismatch = any(observed.get(address) != result.expected_profile for address in requested)
+            break
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            if isinstance(step, RegistrySave):
+                detail = str(error)
+                if step.label == "role default" and not isinstance(error, DefaultPublicationFailed):
+                    detail = f"local save failed: {detail}"
+                errors.append((step.label, detail))
+                continue
+            if isinstance(error, ValueError) and not isinstance(error, (UnicodeError, json.JSONDecodeError, conf.Unusable)):
+                raise
+            errors.append(("registry", str(error)))
+            break
+    registry_ok = not result.refused
+    if errors or mismatch:
+        registry_ok = _registry_failure(path, requested, errors, observed=observed,
+                                        expected=result.expected_profile if mismatch else "")
+    return _report_results(result.rows, result.sessions, registry_ok)
 
 
 def _report_results(rows: list[staff.StaffRow], results: dict[staff.StaffId, SessionResult], registry_ok: bool) -> int:
