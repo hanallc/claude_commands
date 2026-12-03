@@ -1598,6 +1598,10 @@ def _move_bar(total: int, label: str, *, moved: int, starting: int, stopping: in
     return f'<div class="mv-bar" role="img" aria-label="{label}">{bar}</div>'
 
 
+def _move_wait_text(waiting: moves.MemberWaiting) -> str:
+    return f"Waits for {html.escape(waiting.holder)} to end."
+
+
 def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_seconds: float | Literal["configured"],
                   retryable: Collection[tuple[str, str]]) -> str:
     moved = [row.state for row in move.members if isinstance(row.state, moves.MemberMoved)]
@@ -1644,7 +1648,7 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
     for row in move.members:
         if isinstance(row.state, moves.MemberWaiting):
             lines.append(f'<p class="mv-line"><span class="next-muted">Now:</span> '
-                         + f'Waits for {html.escape(row.state.holder)} to end.</p>')
+                         + f'{_move_wait_text(row.state)}</p>')
     if stopping:
         verb = "stops" if len(stopping) == 1 else "stop"
         names = html.escape(_joined([row.member.name for row, _ in stopping]))
@@ -1677,12 +1681,17 @@ def _move_history(history: Sequence[moves.MoveProgress], now: datetime, zone: tz
         ended = [state.ended for state in (*moved, *already)] + [state.ended for _, state in failed]
         active = move.active
         if active:
-            running = [row.state for row in move.members if isinstance(row.state, moves.MemberMoving)]
-            starting = sum(state.stopped for state in running)
-            label = f"{len(moved)} of {len(move.members)} moved"
-            starting_summary = f", {starting} {'starts' if starting == 1 else 'start'}" if starting else ""
-            bar = _move_bar(len(move.members), label + starting_summary, moved=len(moved), starting=starting,
-                            stopping=len(running) - starting, failed=len(failed))
+            waiting = next((row.state for row in move.members if isinstance(row.state, moves.MemberWaiting)), None)
+            if waiting is not None:
+                label = _move_wait_text(waiting)
+                bar = ""
+            else:
+                running = [row.state for row in move.members if isinstance(row.state, moves.MemberMoving)]
+                starting = sum(state.stopped for state in running)
+                label = f"{len(moved)} of {len(move.members)} moved"
+                starting_summary = f", {starting} {'starts' if starting == 1 else 'start'}" if starting else ""
+                bar = _move_bar(len(move.members), label + starting_summary, moved=len(moved), starting=starting,
+                                stopping=len(running) - starting, failed=len(failed))
             result = (f'<div class="mv-dialog-result"><div class="mv-row-progress">{bar}<strong>{label}</strong></div>'
                       + f'<button type="button" class="mv-action" data-show-move-progress="{batch}">Show</button></div>')
         else:

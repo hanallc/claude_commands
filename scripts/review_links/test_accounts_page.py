@@ -883,6 +883,10 @@ window.fetch=(path,options)=>path===location.pathname
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
     def test_running_move_can_be_closed_and_reopened_from_the_live_dialog(self) -> None:
         move = replace(move_progress_fixture(), stop_allowed=True)
+        request = moves.MoveMemberProgress(moves.MoveMember("units", "units"),
+                                           moves.MemberWaiting(AT, "the quota check", "claude1"),
+                                           moves.MoveMemberKind.REQUEST)
+        waiting = replace(move, batch_id="e" * 32, members=(request,))
         reading = sort_reading()
         reading = replace(reading, rows=tuple(replace(row, login="") for row in reading.rows),
                           checked_at=AT + timedelta(minutes=2))
@@ -893,7 +897,7 @@ window.fetch=(path,options)=>path===location.pathname
         pages: list[bytes] = []
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(()))):
-            for progress in (move, running, finished):
+            for progress in (move, running, finished, waiting):
                 with patch.object(moves, "read_move_progress", return_value=(progress,)):
                     pages.append(accounts_page.AccountsRender(accounts_page.page(), .1, reading.checked_at.timestamp())
                                  .with_recent_times((.1,)))
@@ -955,6 +959,13 @@ window.fetch=(path,options)=>{
   check(!show() && !result?.querySelector('.mv-bar') && result?.querySelector('[data-clear-move]'),
    'Show the normal result and Clear when the move ends.');
   check(result?.cells[3].textContent?.includes('3 of 4 moved'),'Show the completed move count.');
+  await refresh(3);
+  const waitText='Waits for the quota check to end.';
+  check(row()?.cells[3].textContent?.includes(waitText),'Show the wait in the running row.');
+  check(row() && !bar() && !row().cells[3].textContent.includes('0 of 1 moved'),'Omit the count while the move waits.');
+  check(show()?.textContent==='Show','Keep Show available while the move waits.');
+  show()?.click();
+  check(!dialog.open && card()?.hidden===false && card().textContent.includes(waitText),'Show opens the waiting card.');
   check(posts===0,'Close and Show send no move command.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});

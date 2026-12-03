@@ -1269,15 +1269,6 @@ The default is five minutes.
 If a peer read fails, the timer keeps the last saved observation and reports one line.
 The page reads the local workstation first and the peer second.
 
-### Moves card and dialog
-
-The card and dialog read the same move progress records during each refresh.
-The Moves icon shows an accent dot and the title `Moves: N running` while moves run.
-The dialog shows a compact progress bar and **Show** in each running row's result cell.
-**Close** hides the card in the open page. **Show** opens the card for that move again.
-The page keeps the card closed across refreshes.
-When the move ends, the dialog replaces progress with the result and enables **Clear**.
-The card expires after `accounts_moves_shown_after_end_minutes`, which defaults to 10 minutes.
 The page ignores files for other names.
 The page treats an observation as stale after three intervals.
 The page accepts a check time up to 60 seconds after its own time.
@@ -1298,6 +1289,17 @@ A locked machine always appears.
 A missing, unreadable, or stale observation shows no row.
 If no machine has a row to show, the page hides the table.
 For a locked row, run `github-warmup` in a terminal on the named machine.
+
+## Moves card and dialog
+
+The card and dialog read the same move progress records during each refresh.
+The Moves icon shows an accent dot and the title `Moves: N running` while moves run.
+Each running row's result cell shows **Show** and a compact progress bar.
+While a move waits for the quota check, the card and row show the same wait message.
+**Close** hides the card in the open page. **Show** opens the card for that move again.
+The page keeps the card closed across refreshes.
+When the move ends, the dialog replaces progress with the result and enables **Clear**.
+The card expires after `accounts_moves_shown_after_end_minutes`, which defaults to 10 minutes.
 
 ## Token end dates
 
