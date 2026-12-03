@@ -686,24 +686,26 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
             return ["--assignment-file", str(assignment_file)]
 
     def end_fixture_placements(self, *, keep: str = "") -> None:
-        """End each unused grant of this test process, except the grant of episode keep.
+        """Cancel earlier waits and unused grants for this test process.
 
-        Every in-process command has this process as its coordinator, and this process stays alive.
-        The service keeps one grant per Mac scope current (List 519), so an unused grant that never
-        ends makes the next grant for its scope wait for ever (List 737). A coordinator exit ends it.
-        A grant can also come after its command ended, for example after a busy attempt. So a
-        command that asks for a new grant ends the earlier grants first, and while it waits.
+        In-process commands use the test process as their coordinator. It stays alive between commands.
+        A wait after a busy refusal can get a grant when a new probe reads the Mac as free.
+        Cancel that wait so it cannot reserve the Mac after its command ends.
         """
         admission = caller_admission(self, self.root, self.environment)
         with self.protect_wait("unused fixture placements to end"), admission.loop_turn():
-            unused = [saved for key in admission.server.current_assignments.values()
-                      if (saved := admission.server.assignments.get(key)) is not None
-                      and saved.assignment.owner.pid == os.getpid() and saved.assignment.episode != keep
-                      and isinstance(saved.state, placement.CurrentAssignment)
-                      and isinstance(saved.permission, placement.PermissionAvailable)]
-            for saved in unused:
-                _ = admission.server.handle_request(wire.CancelPlacement(
-                    uuid.uuid4().hex, saved.assignment.episode, saved.assignment.owner, "the command ended"))
+            server = admission.server
+            waiting = cast(Callable[[wire.PlacementRequest], bool], getattr(server, "_placement_waiting"))
+            for episode, request in tuple(server.placement_requests.items()):
+                if episode == keep or request.owner.pid != os.getpid():
+                    continue
+                key = server.current_assignments.get(episode, "")
+                saved = server.assignments.get(key)
+                unused = (saved is not None and isinstance(saved.state, placement.CurrentAssignment)
+                          and isinstance(saved.permission, placement.PermissionAvailable))
+                if unused or waiting(request):
+                    _ = server.handle_request(wire.CancelPlacement(
+                        uuid.uuid4().hex, episode, request.owner, "the command ended"))
 
     def write_executable(self, path: Path, source: str) -> None:
         write_python_tool(path, source)

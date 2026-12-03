@@ -3309,6 +3309,8 @@ select.select([], [], [], 2)
                         if isinstance(saved.permission, placement.PermissionConsumed)]
             self.assertTrue(assigned)
             for saved in assigned:
+                if isinstance(saved.state, placement.ClosedAssignment):
+                    continue
                 submitted = admission.server.placement_requests[saved.assignment.episode]
                 key = admission.server.host_evidence_key(submitted, saved.assignment.destination)
                 admission.server.publish_host_evidence(admission.server.host_probe(key))
