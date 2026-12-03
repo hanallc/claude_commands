@@ -6889,6 +6889,10 @@ class ReadingAlertTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(session_send, "SEND_SCRIPT", sender))
 
     @staticmethod
+    def sender_fixture() -> AdmissionFixture:
+        return AdmissionFixture(alert_transport=service.session_alert_transport)
+
+    @staticmethod
     def finish_delivery(fixture: AdmissionFixture) -> None:
         delivery = fixture.server.reading_alert_delivery
         if isinstance(delivery, service.ReadingAlertDelivery):
@@ -6897,7 +6901,7 @@ class ReadingAlertTests(unittest.TestCase):
                 raise AssertionError("the stub sender did not finish")
 
     def test_reading_alert_sends_during_source_refusal_delivery(self) -> None:
-        with AdmissionFixture(alert_transport=service.session_alert_transport) as fixture:
+        with self.sender_fixture() as fixture:
             fixture.configure(reading_alert_seconds=1)
             pressure = fixture.root / "pressure"
             pressure.unlink()
@@ -6929,7 +6933,7 @@ class ReadingAlertTests(unittest.TestCase):
                     self.finish_delivery(fixture)
 
     def test_one_message_per_unreadable_stretch_and_another_after_recovery(self) -> None:
-        with AdmissionFixture() as fixture:
+        with self.sender_fixture() as fixture:
             fixture.clock.epoch = time.time()
             fixture.configure(reading_alert_seconds=10)
             request = fixture.request()
@@ -6974,7 +6978,7 @@ class ReadingAlertTests(unittest.TestCase):
 
     def test_close_waits_for_the_alert_sender_to_exit(self) -> None:
         guard = test_hang_guard.TEST_HANG_GUARD_SECS
-        with AdmissionFixture() as fixture, socket.socket(socket.AF_UNIX) as listener:
+        with self.sender_fixture() as fixture, socket.socket(socket.AF_UNIX) as listener:
             fixture.configure(reading_alert_seconds=1)
             (fixture.root / "pressure").unlink()
             _ = fixture.server.handle_request(fixture.request())
@@ -7018,7 +7022,7 @@ class ReadingAlertTests(unittest.TestCase):
 
     def test_close_does_not_wait_for_the_alert_ledger_lock(self) -> None:
         for status in (0, 2):
-            with self.subTest(status=status), AdmissionFixture() as fixture:
+            with self.subTest(status=status), self.sender_fixture() as fixture:
                 fixture.configure(reading_alert_seconds=1)
                 (fixture.root / "pressure").unlink()
                 _ = fixture.server.handle_request(fixture.request())
@@ -7060,7 +7064,7 @@ class ReadingAlertTests(unittest.TestCase):
                         self.finish_delivery(fixture)
 
     def test_alert_worker_that_gets_its_lock_after_close_starts_no_child(self) -> None:
-        with AdmissionFixture() as fixture:
+        with self.sender_fixture() as fixture:
             fixture.configure(reading_alert_seconds=1)
             (fixture.root / "pressure").unlink()
             _ = fixture.server.handle_request(fixture.request())
@@ -7093,7 +7097,7 @@ class ReadingAlertTests(unittest.TestCase):
                     self.finish_delivery(fixture)
 
     def test_failed_delivery_releases_the_claim_for_retry(self) -> None:
-        with AdmissionFixture() as fixture:
+        with self.sender_fixture() as fixture:
             fixture.configure(reading_alert_seconds=1)
             request = fixture.request()
             (fixture.root / "pressure").unlink()
@@ -7120,7 +7124,7 @@ class ReadingAlertTests(unittest.TestCase):
                 self.assertEqual(len(attempts), 2)
 
     def test_admission_pass_does_not_wait_for_the_sender(self) -> None:
-        with AdmissionFixture() as fixture:
+        with self.sender_fixture() as fixture:
             fixture.configure(reading_alert_seconds=1)
             request = fixture.request()
             (fixture.root / "pressure").unlink()
@@ -7155,7 +7159,7 @@ class ReadingAlertTests(unittest.TestCase):
 
     def test_no_timer_for_an_empty_queue_a_token_wait_or_a_slot_continuation(self) -> None:
         for state in ("empty", "token", "slot"):
-            with self.subTest(state=state), AdmissionFixture() as fixture:
+            with self.subTest(state=state), self.sender_fixture() as fixture:
                 fixture.configure(reading_alert_seconds=1)
                 run = fixture.run_owner()
                 request = fixture.request(run=run)
