@@ -541,7 +541,7 @@ class DefaultPublicationFailed(OSError):
 
 def _registry_failure(path: Path, requested: dict[tuple[str, str], str], errors: list[tuple[str, str]], *,
                       observed: dict[tuple[str, str], str] | Literal["unreadable"] = "unreadable",
-                      expected: str = "") -> Literal[False]:
+                      expected: str = "", include_stored_producers: bool = False) -> Literal[False]:
     for label, error in errors:
         # Keep the error detail from the shared writer used by other commands.
         error = error.replace(" is shared, but local reconciliation failed:", ": local reconciliation failed:")
@@ -552,6 +552,8 @@ def _registry_failure(path: Path, requested: dict[tuple[str, str], str], errors:
             observed = registry_rows.values(models_registry.registry_text(path))
         except (OSError, UnicodeError):
             pass
+    if include_stored_producers and observed != "unreadable":
+        requested.update({(section, name): name for section, name in sorted(observed) if section == "producers"})
     for address, label in requested.items():
         if observed == "unreadable":
             print(f"{label}: local registry is unreadable.", file=sys.stderr)
@@ -578,18 +580,17 @@ def _save_default(path: Path, edit: models_registry.RegistryTextEdit | registry_
     print(f"role default: {publication}", file=sys.stderr)
 
 
-def _save_producer(name: str, profile: models_registry.ProducerProfile, profiles: dict[str, str],
+def _save_producer(name: str, profile: models_registry.ProducerProfile, stored_profile: str,
                    configuration: models_registry.RegistryEditBase, selection: Role | NamedProducer,
                    refused: set[str]) -> None:
-    if name in profiles:
-        family = models_registry.parse_producer_profile(profiles[name]).family
-        if family != profile.family:
-            message = f"{name}: producer uses {family}. Use agents transfer to change its harness."
-            if isinstance(selection, NamedProducer):
-                raise staff.StaffRefused(message)
-            print(message, file=sys.stderr)
-            refused.add(name)
-            return
+    family = models_registry.parse_producer_profile(stored_profile).family
+    if family != profile.family:
+        message = f"{name}: producer uses {family}. Use agents transfer to change its harness."
+        if isinstance(selection, NamedProducer):
+            raise staff.StaffRefused(message)
+        print(message, file=sys.stderr)
+        refused.add(name)
+        return
     _ = models_registry.store_producer(name, *profile, edit_base=configuration)
 
 
@@ -620,7 +621,7 @@ def _producer_saves(configuration: models_registry.RegistryEditBase, selection: 
     refused: set[str] = set()
     for name in names:
         if name in profiles:
-            yield RegistrySave(name, partial(_save_producer, name, profile, profiles, configuration, selection, refused))
+            yield RegistrySave(name, partial(_save_producer, name, profile, profiles[name], configuration, selection, refused))
     rows = [row for row in rows if row.name not in refused]
     results = _update_sessions(rows, target, checks)
     confirmed = {row.name for row in rows if results[row.id].state == SessionState.CONFIRMED}
@@ -636,10 +637,10 @@ def _producer_saves(configuration: models_registry.RegistryEditBase, selection: 
     yield ModelUpdateResults(rows, results, bool(refused), profile.value())
 
 
-def _model_updates(role: Role | NamedProducer, rows: list[staff.StaffRow], model: str, effort: str,
+def _model_updates(configuration: models_registry.RegistryEditBase, role: Role | NamedProducer,
+                   rows: list[staff.StaffRow], model: str, effort: str,
                    checks: ScreenChecks, description: str, requested: dict[tuple[str, str], str]
                    ) -> Iterator[RegistrySave | ModelUpdateResults]:
-    configuration = models_registry.edit_base({**os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""})
     target = models_registry.requested_model(model, effort, configuration)
     if isinstance(role, NamedProducer) or role.kind == "producer":
         yield from _producer_saves(configuration, role, rows, model, target, checks, description, requested)
@@ -666,7 +667,15 @@ def run(role_name: str, model: str, effort: str) -> int:
     elif role.kind == "producer":
         requested[("producer_defaults", "model")] = "role default"
         requested.update({("producers", row.name): row.name for row in rows})
-    updates = _model_updates(role, rows, model, effort, _checks(settings), f"set {role_name} to {model} {effort}", requested)
+    checks = _checks(settings)
+    try:
+        configuration = models_registry.edit_base({**os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""})
+    except (OSError, UnicodeError, json.JSONDecodeError, conf.Unusable, subprocess.SubprocessError) as error:
+        _ = _registry_failure(path, requested, [("registry", str(error))],
+                              include_stored_producers=isinstance(role, Role) and role.kind == "producer")
+        return 1
+    updates = _model_updates(configuration, role, rows, model, effort, checks,
+                             f"set {role_name} to {model} {effort}", requested)
     errors: list[tuple[str, str]] = []
     result = ModelUpdateResults([], {})
     observed: dict[tuple[str, str], str] | Literal["unreadable"] = "unreadable"

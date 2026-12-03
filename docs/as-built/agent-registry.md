@@ -381,8 +381,9 @@ The producer commands select profiles from a fresh registry read and use `models
 Each save assigns the requested model and effort to the local producer row.
 Publication applies the same assignment after each fetch.
 After a lost push reply, the recovery record saves the requested row with the accepted commit.
-One handler reports registry lock, read, write, and restore errors.
+One handler reports registry discovery, lock, read, write, and restore errors.
 The handler reports each requested local row once and asks for a retry.
+If the initial read fails, `producers` uses the recovery read to find stored producer rows.
 It marks rows as unreadable when it cannot read the local registry.
 When publication is deferred, the command checks for the requested row in the shared registry or in the pending local edits.
 If neither holds the requested row, the command reports a failure and asks for a retry.

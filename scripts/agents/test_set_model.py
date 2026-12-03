@@ -6,6 +6,7 @@ import io
 import json
 import math
 import os
+import subprocess
 import tempfile
 import time
 import unittest
@@ -19,7 +20,7 @@ from unittest.mock import patch
 
 from scripts.agents import pane_record, remote, restart, set_model, shutdown, worker_lifecycle
 from scripts.herdr import herdr
-from scripts.lib import atomic_file, models_registry, registry_rows
+from scripts.lib import atomic_file, main_publish, models_registry, registry_rows
 from scripts.message import codex_daemon
 from scripts.production import session_staff, staff, unit_lookup
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -555,6 +556,34 @@ class SetModelTests(unittest.TestCase):
             code, out, err = self.invoke("producers", "opus")
         self.assertEqual((code, out), (1, ""))
         self.assertIn("role default: local save failed: fixture save failure", err)
+
+    def test_invalid_git_path_reports_local_row_and_retry(self) -> None:
+        checkout = self.root / "checkout\nname"
+        found = subprocess.CompletedProcess(["git", "rev-parse"], 0, f"{checkout}\n{checkout / '.git'}\n", "")
+        with (patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "1"}),
+              patch.object(models_registry, "DEFAULT_PATH", self.registry),
+              patch.object(main_publish, "git", return_value=found)):
+            code, out, err = self.invoke("brain", "opus", "high")
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(err.splitlines(), [
+            "registry: Git returned invalid paths for the model registry.",
+            "brain: local registry holds claude:fable:high.",
+            "Run the command again.",
+        ])
+        self.assertEqual(self.registry.read_text(), REGISTRY)
+
+    def test_producers_reports_stored_rows_when_the_initial_read_fails(self) -> None:
+        with patch.object(models_registry, "registry_text", side_effect=[OSError("fixture initial read failed"), REGISTRY]):
+            code, out, err = self.invoke("producers", "opus", "high")
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(err.splitlines(), [
+            "registry: fixture initial read failed",
+            "role default: local registry holds claude:fable:high.",
+            "brain: local registry holds claude:fable:high.",
+            "morty: local registry holds claude:opus:medium.",
+            "Run the command again.",
+        ])
+        self.assertEqual(self.registry.read_text(), REGISTRY)
 
     def test_final_registry_read_failure_reports_unreadable_row_and_retry(self) -> None:
         save = models_registry.save_registry

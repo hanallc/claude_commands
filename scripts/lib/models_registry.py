@@ -434,10 +434,12 @@ def _publish_repository(path: Path) -> SharedRegistry | UnpublishedRegistry:
         from scripts.lib import main_publish
         found = main_publish.git(path.parent, "rev-parse", "--show-toplevel", "--absolute-git-dir")
         if not found.returncode:
-            top_level, git_directory = found.stdout.splitlines()
-            repo = Path(top_level)
+            paths = found.stdout.removesuffix("\n").split("\n")
+            if len(paths) != 2 or any("\0" in value or not Path(value).is_absolute() for value in paths):
+                raise OSError("Git returned invalid paths for the model registry.")
+            repo, git_directory = map(Path, paths)
             if path == repo.resolve() / REGISTRY_PATH:
-                return SharedRegistry(repo, Path(git_directory))
+                return SharedRegistry(repo, git_directory)
     return UnpublishedRegistry()
 
 
