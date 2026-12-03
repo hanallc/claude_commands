@@ -916,6 +916,8 @@ This includes the Open read and the Review snapshot.
 When the allocator cannot read a named local document needed to find record folders, it refuses the allocation.
 Proposal filing reports the reason before it saves a record or reserves its ID.
 Review checks that the selected Question still matches the saved record before it replaces a pending follow-up.
+The follow-up and the owner message retain each pasted image line.
+Review shows a preview for each image in the follow-up, the log, and the Waiting reason.
 The `answer-question` command rereads the selected Question file before draft review and under the owner lock.
 The command checks the record owner and the saved ID and refuses an unreadable target.
 Ordinary reminders serve the owner's session; Review excludes them from items and counts.

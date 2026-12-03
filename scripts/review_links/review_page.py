@@ -347,7 +347,7 @@ class ReviewSnapshot:
         entry = next((entry for entry in self.entries if entry['key'] == key), None)
         if entry is None:
             entry = card_entry(item, self.members, self.names, self.zone)
-        return render_card(self, entry, body.decode(), waiting_why=item.waiting_why)
+        return render_card(self, entry, body.decode(), waiting_why=shown_waiting_why(item))
 
     def filed_item_url(self, root: Path, key: str, *, include_done: bool = False, allow_shown_id: bool = False) -> str:
         """Find the Studio item that replaced a standalone Review card."""
@@ -395,7 +395,7 @@ class ReviewSnapshot:
         if view is ReviewBodyView.TABLE:
             return body
         entry = card_entry(item, self.members, self.names, self.zone)
-        return render_card(self, entry, body.decode(), waiting_why=item.waiting_why)
+        return render_card(self, entry, body.decode(), waiting_why=shown_waiting_why(item))
 
     def render_body(self, item: ReviewItem, assets: Mapping[str, str], *,
                     view: ReviewBodyView = ReviewBodyView.TABLE,
@@ -564,6 +564,21 @@ def submission_screenshot(key: str, title: str) -> str:
             f'<img src="{url}" loading="lazy" alt="{caption}"></a><figcaption>{caption}</figcaption></figure></section>')
 
 
+def shown_waiting_why(item: ReviewItem) -> str:
+    """Use the question's line breaks when it supplies the saved reason."""
+    reason = item.waiting_why
+    if pasted_image.LINE_PREFIX not in reason:
+        return reason
+    source = item.source
+    words = ''
+    if isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
+        if (pending := source.record.item.get('followup')) is not None:
+            words = pending['text']
+    elif isinstance(source, review_items.ChangeSource) and isinstance(source.slots.question, change_page.OpenQuestion):
+        words = source.slots.question.text
+    return words.strip() if reason == ' '.join(words.split()) else reason
+
+
 def card_entry(item: ReviewItem, members: staff.StaffSnapshot, names: staff_names.StaffNames,
                zone: ZoneInfo) -> ReviewIndexEntry:
     owner = owner_name(item, members)
@@ -582,7 +597,7 @@ def card_entry(item: ReviewItem, members: staff.StaffSnapshot, names: staff_name
     if (item.state == ReviewState.WAITING and item.waiting_why and (
             isinstance(item.source, review_items.ChangeSource)
             or isinstance(review_items.submission_origin(item), new_item_dialog.ReviewSubmission))):
-        entry['waitingWhy'] = item.waiting_why
+        entry['waitingWhy'] = shown_waiting_why(item)
     if isinstance(item.source, review_items.ForYouSource):
         entry['actionStatus'] = item.source.row.status
     validate_text(entry['title'])
@@ -2917,8 +2932,11 @@ function updateHandoffAges(root=document){
 }
 const reviewUrgency=entry=>({user:'Important',blocks:'Blocks work',soon:'Due soon',later:'Later'})[entry.urgency] || '';
 const newAnswerMarkup=''' + json.dumps(question_path.NEW_ANSWER_HTML) + r''';
-const reviewWaiting=entry=>entry.state==='Waiting' && entry.waitingWhy
- ? '<span class="review-waiting-why">'+escapeText(entry.waitingWhy)+'</span>' : '';
+function reviewWaiting(entry){
+ if(entry.state!=='Waiting' || !entry.waitingWhy) return '';
+ const render=window.pasteImageWords?.render ?? escapeText;
+ return '<span class="review-waiting-why">'+render(entry.waitingWhy,escapeText)+'</span>';
+}
 function reviewCardSummary(entry,titleLimit,icon){
  const node=document.createElement('tbody'),panel=detailId(entry.key);
  Object.assign(node.dataset,{listItem:'',key:entry.key,cardId:entry.id,number:entry.id.toLowerCase(),title:entry.title.toLowerCase(),

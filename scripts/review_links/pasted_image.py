@@ -129,6 +129,19 @@ function splitWords(words) {
  }
  return {lines, visible: visible.join('\n')};
 }
+function savedPreview(name, remove) {
+ const preview = images.preview(PATH + '?name=' + encodeURIComponent(name), {remove});
+ preview.dataset.pasteImageName = name;
+ return preview;
+}
+function renderWords(words, renderText) {
+ const {lines, visible} = splitWords(words);
+ if (!lines.length) return renderText(visible);
+ const previews = document.createElement('span');
+ previews.className = 'paste-image-previews';
+ previews.append(...lines.map(line => savedPreview(savedName(line))));
+ return renderText(visible) + previews.outerHTML;
+}
 function hasUnfinishedCode(words) {
  if (!words.includes('```')) return false;
  for (const block of codeBlocks(words)) {
@@ -182,7 +195,9 @@ function draftStorage(scope) {
  }
  return {restore, save, write, remove};
 }
-window.pasteImageWords = {read: readWords, write: writeWords, hasImages: box => attachments.has(box), draftStorage};
+window.pasteImageWords = {
+ read: readWords, write: writeWords, render: renderWords, hasImages: box => attachments.has(box), draftStorage
+};
 document.addEventListener('formdata', event => {
  for (const box of event.target.elements) {
   if (box.matches(FIELD) && !box.matches(':disabled') && attachments.has(box) && event.formData.has(box.name))
@@ -237,12 +252,7 @@ function preview(box) {
  const found = partsOf(box), key = [box.readOnly, ...names].join(',');
  if (found.key === key) return;
  found.key = key;
- found.previews.replaceChildren(...names.map(name => {
-  const url = PATH + '?name=' + encodeURIComponent(name);
-  const preview = images.preview(url, {remove: box.readOnly ? null : () => deleteImage(box, name)});
-  preview.dataset.pasteImageName = name;
-  return preview;
- }));
+ found.previews.replaceChildren(...names.map(name => savedPreview(name, box.readOnly ? null : () => deleteImage(box, name))));
  found.previews.hidden = !names.length;
 }
 function deleteImage(box, name) {
