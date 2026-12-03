@@ -2245,8 +2245,8 @@ The held slot of the same run adds no row.
 The queue claim ID names the GPU trial folder under `~/.local/state/gpu-size-trial`.
 The adapter checks the exact claim for release when the GPU step ends or raises an exception.
 It releases the claim if the record is unchanged or if it confirms cleanup for that claim.
-The dispatch remains pending if the adapter cannot read or release the claim.
-The adapter propagates an unexpected exception after it checks the claim.
+The dispatch remains pending if an error occurs when the adapter reads, checks, or releases the claim.
+The adapter propagates the original unexpected exception even if the release check fails.
 Before launch, the Machine cell uses the type from `online.json`, a single type in the trial's `request.json`, or the runner's `--box-type`.
 After launch, the feed uses the actual type from the selected box's `launch.json`.
 For older launch records, the feed uses the type from the online selection or the matching running booking.

@@ -959,10 +959,12 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
                     service_started = current != record
                     cleanup_confirmed = (current == dict(record, cleanup_pending=True)
                                          and gpu_size_trial.assigned_gpu_cleanup_confirmed(claim_id))
-                    if current == record or cleanup_confirmed:
+                    release_allowed = current == record or cleanup_confirmed
+                    if release_allowed:
                         path.unlink()
-                        settled = True
-            except (OSError, claim_state.StateReadError):
+                settled = release_allowed
+            except Exception:
+                # A release error must preserve the step result or the original exception.
                 pass
     dispatch = (placement.DispatchPathSettled() if settled else
                 placement.DispatchPathPending('The Hana GPU claim release remains pending'))
