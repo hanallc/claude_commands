@@ -13419,7 +13419,7 @@ class VerifyRunSlotTests(unittest.TestCase):
             self.assertNotIn(peer.episode, fixture.server.reservations)
             self.assertEqual(len(fixture.server.verify_run_slots), 1)
 
-    def test_a_run_behind_the_natedev_head_can_take_the_mac(self) -> None:
+    def test_a_run_behind_a_natedev_run_limit_wait_can_take_the_mac(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
 
         with PlacementFixture() as fixture:
@@ -13430,6 +13430,7 @@ class VerifyRunSlotTests(unittest.TestCase):
             head = self.verify_step(fixture)
             reply, = fixture.connect(head).replies()
             assert isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.Wait)
+            self.assertEqual(reply.position, 1)
             reason = reply.wait.reason
             self.assertEqual(reason.cause if isinstance(reason, records.HeadAdmissionStatus) else reason,
                              records.RunLimitWait(1, 1, "fixture", fixture.server.host))
@@ -13443,7 +13444,8 @@ class VerifyRunSlotTests(unittest.TestCase):
             self.assertIsInstance(reply, wire.Assignment)
             assert isinstance(reply, wire.Assignment)
             self.assertEqual(reply.assignment.destination, mac.destination)
-            self.assertIn(head.episode, fixture.server.waiters)
+            self.assertEqual(fixture.queue_pids()[0], head.owner.pid)
+            self.assertNotIn(peer.episode, fixture.server.reservations)
 
     def test_a_disk_exclusion_keeps_the_current_natedev_run_limit(self) -> None:
         from scripts.build_queue import memory_feed

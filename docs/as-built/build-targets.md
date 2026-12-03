@@ -103,8 +103,8 @@ Every command checks holds through `target_state`. The sole holder may run its o
 | `check-local [--caller <name>]` | A nonblocking hold check. Without a caller, records a refused launch session for its release notice. |
 | `interrupt-local --call-id <id> [--signal INT\|TERM]` | Signals a running `wait-local` for that call, checked by pid and process-start identity. |
 
-An active Mac mirror busy backoff shows `mac: busy (mirror-busy backoff for <repository>) until <HH:MM>` when the Mac is otherwise free.
-Other Mac states show the same backoff text after the state.
+An active Mac mirror busy backoff shows `mac: busy for <repository> until <HH:MM>` when the Mac is otherwise free.
+Other Mac states show `busy for <repository> until <HH:MM>` after the state.
 If several records apply, status shows the latest end time.
 
 `eligible` uses the same five fields for plain, `--kind` and `--target` answers.

@@ -428,7 +428,7 @@ done
             mac_idle.watch_once(self.paths, 1240)
             notify.assert_not_called()
         line = mac_idle.view_alert_line(1240, zone)
-        self.assertEqual(line, "MAC IDLE WATCH: busy (mirror-busy backoff for fixture/hana) until 00:25.")
+        self.assertEqual(line, "MAC IDLE WATCH: busy for fixture/hana until 00:25.")
         self.assertFalse((self.paths.state / "idle.json").exists())
         self.assertIsNone(mac_idle.view_alert_line(1500, zone))
         self.assertEqual(mac_idle.mac_work(self.paths, 1500), mac_idle.FreeMac())
@@ -445,7 +445,7 @@ done
         backoff = eligibility.mirror_busy_path("fixture/hana")
         _ = backoff.write_text("1500")
         zone = ZoneInfo("UTC")
-        alert = "busy (mirror-busy backoff for fixture/hana) until 00:25"
+        alert = "busy for fixture/hana until 00:25"
 
         mac_idle.watch_once(self.paths, 1240)
         saved = mac_idle.read_record(self.paths.state / "alert.json")

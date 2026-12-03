@@ -138,7 +138,7 @@ def clock_text(at: float, zone: ZoneInfo, *, include_zone: bool = False) -> str:
 
 
 def mirror_busy_text(repository: str, until: float, zone: ZoneInfo) -> str:
-    return f"busy (mirror-busy backoff for {display_field(repository)}) until {clock_text(until, zone)}"
+    return f"busy for {display_field(repository)} until {clock_text(until, zone)}"
 
 
 class BlockText(Enum):

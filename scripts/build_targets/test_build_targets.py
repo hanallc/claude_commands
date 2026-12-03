@@ -623,7 +623,7 @@ class StatusTests(IsolatedBuildTargetTest):
             _ = path.write_text(str((NOW + timedelta(minutes=10)).timestamp()))
             _ = eligibility.mirror_busy_path("expired").write_text(str(NOW.timestamp()))
             self.assertEqual(self.capture_status(),
-                             (0, "mac: busy (mirror-busy backoff for fixture/hana) until 14:10\n", ""))
+                             (0, "mac: busy for fixture/hana until 14:10\n", ""))
 
     def test_free_status_lists_each_kept_claim_without_changing_them(self) -> None:
         config = self.write_config("targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n")
