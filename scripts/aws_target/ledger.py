@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
                                              OutsideDailyLimit, daily_limit_scope)
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
-from scripts.lib.file_lock import LockResult, exclusive
+from scripts.lib.file_lock import LockAvailability, LockResult, exclusive, probe_existing_exclusive
 from scripts.lib import atomic_file, conf, machines, user_zone
 from scripts.alerts import active, switch
 from scripts.aws_target import hana_result, remote
@@ -885,6 +885,21 @@ class DeliveryState(str, Enum):
     PENDING = "pending"
     DELIVERED = "delivered"
     EXPIRED = "expired"
+
+
+class _LimitNoticeDelivery(Enum):
+    NO_ATTEMPT = 'no attempt'
+    ATTEMPTED = 'attempted'
+    BUSY = 'busy'
+
+
+def _notice_clock(now: float, clock: Callable[[], float]) -> Callable[[], float]:
+    started = clock()
+
+    def delivery_time() -> float:
+        return now + (clock() - started)
+
+    return delivery_time
 
 
 @dataclass(frozen=True)
@@ -3793,21 +3808,24 @@ class CostLedger:
 
     def refresh_charges(self, settings_path: Path, now: int,
                         fetch: Callable[[int, int], Sequence[ChargeRead]]) -> ChargeRead | MeasurementUnavailable:
-        """Refresh recent account bills through the shared schedule and recovery lock.
+        """Refresh account bills at a time supplied by the caller."""
+        return self.refresh_account_charges(settings_path, now, clock=lambda: now,
+                                            fetch=lambda start, end, _at: fetch(start, end))
 
-        Only the hourly account refresh calls this. A failed read is saved with its fee, and the caller gets the error,
-        so a refused key still stops every later call. The saved bills stay the last good bill.
-        """
-        self.deliver_limit_notices(settings_path, now)
+    def refresh_account_charges(self, settings_path: Path, notice_at: int, *, clock: Callable[[], float],
+                                fetch: Callable[[int, int, int], Sequence[ChargeRead]]) -> ChargeRead | MeasurementUnavailable:
+        """Refresh account bills when the notice sender leaves the tick free."""
+        delivery = self._deliver_pending(settings_path, _notice_clock(notice_at, time.monotonic), send_limit_event)
+        if delivery is not _LimitNoticeDelivery.NO_ATTEMPT:
+            return self.saved_charges(settings_path)
         settings = read_settings(conf.read(settings_path))
-        day = charge_period_day(now)
-        start, end = period_bounds(day, ZoneInfo('UTC'))
-        lookback_day = (day - timedelta(days=settings.cost_explorer_lookback_days - 1)).isoformat()
-        start -= (settings.cost_explorer_watch_days - 1) * 86400
         with self._account_refresh_lock():
             with self._locked() as state:
                 # Reconcile saved days before checking when the next read is due.
                 last_good, complete = self._recover_saved_bills(state, settings)
+                if probe_existing_exclusive(self.directory / 'cost-notice.lock') is LockAvailability.HELD:
+                    return last_good
+                now = int(clock())
                 due = not (complete and isinstance(last_good, ChargeRead)
                            and now < last_good.at + settings.cost_explorer_interval_seconds)
                 can_read = due and self._count_read(state, settings, now)
@@ -3818,8 +3836,12 @@ class CostLedger:
             if not can_read:
                 self._retry_read_limit_notices(settings, now, last_good, pending_limits)
                 return last_good
+            day = charge_period_day(now)
+            start, end = period_bounds(day, ZoneInfo('UTC'))
+            lookback_day = (day - timedelta(days=settings.cost_explorer_lookback_days - 1)).isoformat()
+            start -= (settings.cost_explorer_watch_days - 1) * 86400
             with self._read_cost_explorer(settings, now, last_good, pending_limits,
-                                         lambda: fetch(start, end)) as (state, readings):
+                                         lambda: fetch(start, end, now)) as (state, readings):
                 estimate_state = replace(state)
                 saved_recent = [self._save_account_charge(estimate_state, settings, now, reading)
                                 for reading in readings if reading.day >= lookback_day]
@@ -4135,15 +4157,7 @@ class CostLedger:
     def deliver_limit_notices(self, settings_path: Path, now: float,
                               notify: Callable[[LimitEvent], bool] | None = None) -> None:
         """Send the pending limit notices after the ledger lock is released."""
-        clock_started = time.monotonic()
-
-        def delivery_time() -> float:
-            return now + (time.monotonic() - clock_started)
-
-        try:
-            self._deliver_pending(settings_path, delivery_time, notify or send_limit_event)
-        except (OSError, ValueError, ArithmeticError) as error:
-            print(f"AWS limit notice remains pending: {error}", file=sys.stderr)
+        _ = self._deliver_pending(settings_path, _notice_clock(now, time.monotonic), notify or send_limit_event)
 
     def start_limit_notice_delivery(self, settings_path: Path, now: float,
                                     notify: Callable[[LimitEvent], bool] | None = None, *,
@@ -4156,8 +4170,14 @@ class CostLedger:
             print(f"AWS limit notice remains pending: {error}", file=sys.stderr)
 
     def _deliver_pending(self, settings_path: Path, clock: Callable[[], float],
-                         notify: Callable[[LimitEvent], bool]) -> None:
+                         notify: Callable[[LimitEvent], bool]) -> _LimitNoticeDelivery:
         attempted: set[str] = set()
+        result = _LimitNoticeDelivery.NO_ATTEMPT
+
+        def attempt_send(event: LimitEvent) -> bool:
+            nonlocal result
+            result = _LimitNoticeDelivery.ATTEMPTED
+            return notify(event)
 
         def pending_ids() -> list[str]:
             if not self.path.exists():
@@ -4165,19 +4185,23 @@ class CostLedger:
             return [event.event_id for event in self.read_snapshot().events
                     if event.delivery is DeliveryState.PENDING and event.event_id not in attempted]
 
-        pending = pending_ids()
-        while pending:
-            with exclusive(self.directory / "cost-notice.lock", wait=False) as lock:
-                if lock is LockResult.BUSY:
-                    return
-                for event_id in pending:
-                    attempted.add(event_id)
-                    try:
-                        self._deliver_notice(event_id, settings_path, clock, notify)
-                    except (OSError, ValueError, ArithmeticError) as error:
-                        print(f"AWS limit notice {event_id} remains pending: {error}", file=sys.stderr)
-            # A caller that saved a notice during delivery may have found the lock busy.
+        try:
             pending = pending_ids()
+            while pending:
+                with exclusive(self.directory / "cost-notice.lock", wait=False) as lock:
+                    if lock is LockResult.BUSY:
+                        return _LimitNoticeDelivery.BUSY
+                    for event_id in pending:
+                        attempted.add(event_id)
+                        try:
+                            self._deliver_notice(event_id, settings_path, clock, attempt_send)
+                        except (OSError, ValueError, ArithmeticError) as error:
+                            print(f"AWS limit notice {event_id} remains pending: {error}", file=sys.stderr)
+                # A caller that saved a notice during delivery may have found the lock busy.
+                pending = pending_ids()
+        except (OSError, ValueError, ArithmeticError) as error:
+            print(f"AWS limit notice remains pending: {error}", file=sys.stderr)
+        return result
 
     def _deliver_notice(self, event_id: str, settings_path: Path, clock: Callable[[], float],
                         notify: Callable[[LimitEvent], bool]) -> None:
@@ -4245,11 +4269,8 @@ class CostLedger:
     def guard(self, settings_path: Path, purpose: SpendingPurpose, now: float,
               notify: Callable[[LimitEvent], bool] = send_limit_event, *,
               clock: Callable[[], float] = time.monotonic, background: bool = False) -> SpendingDecision:
-        clock_started = clock()
+        delivery_time = _notice_clock(now, clock)
         decision_at = int(now)
-
-        def delivery_time() -> float:
-            return now + (clock() - clock_started)
 
         evidence = GuardEvidence(purpose, (), CostEvidenceUnavailable("ledger evidence is unavailable"))
         try:
@@ -4269,10 +4290,7 @@ class CostLedger:
         if background:
             self.start_limit_notice_delivery(settings_path, delivery_time(), notify, daemon=False)
             return decision
-        try:
-            self._deliver_pending(settings_path, delivery_time, notify)
-        except (OSError, ValueError, ArithmeticError) as error:
-            print(f"AWS limit notice remains pending: {error}", file=sys.stderr)
+        _ = self._deliver_pending(settings_path, delivery_time, notify)
         return decision
 
 

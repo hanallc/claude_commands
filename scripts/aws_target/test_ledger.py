@@ -3108,7 +3108,22 @@ class LedgerTests(CostFixture):
         event, = self.book.read_snapshot().events
         self.assertIs(event.delivery, ledger.DeliveryState.DELIVERED)
 
-    def test_account_refresh_sends_spending_notices_before_the_paid_read(self) -> None:
+    def test_account_refresh_defers_the_paid_read_when_the_notice_lock_is_busy(self) -> None:
+        at = self.start + 60
+        daily = ledger.LimitEvent('daily:2026-01-15', at, 'daily', Decimal(20), Decimal(10), 'builds', 10)
+        self.assertTrue(self.book.save_limit_events((daily,)))
+        fetch = mock.Mock(return_value=())
+
+        with (self.state / 'cost-notice.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _ = self.book.refresh_charges(self.settings, at, fetch)
+
+        fetch.assert_not_called()
+        state = self.book.read_snapshot()
+        self.assertEqual(state.cost_explorer_reads, [])
+        self.assertEqual(state.events, [daily])
+
+    def test_account_refresh_reads_on_the_tick_after_spending_notices(self) -> None:
         at = self.start + 60
         daily = ledger.LimitEvent('daily:2026-01-15', at, 'daily', Decimal(20), Decimal(10), 'builds', 10)
         hana = replace(daily, event_id='daily Hana:2026-01-15', period='daily Hana')
@@ -3117,7 +3132,7 @@ class LedgerTests(CostFixture):
 
         def send_spending_notice(event: ledger.LimitEvent) -> bool:
             order.append(event.event_id)
-            return True
+            return event.event_id == daily.event_id
 
         def fetch(_start: int, _end: int) -> Sequence[ledger.ChargeRead]:
             order.append('paid read')
@@ -3128,10 +3143,32 @@ class LedgerTests(CostFixture):
             return True
 
         with (mock.patch.object(ledger, 'send_limit_event', side_effect=send_spending_notice),
-              mock.patch.object(ledger, 'send_read_failure_notice', side_effect=send_failure_notice),
-              self.assertRaises(ledger.ChargeReadError)):
+              mock.patch.object(ledger, 'send_read_failure_notice', side_effect=send_failure_notice)):
             _ = self.book.refresh_charges(self.settings, at, fetch)
+            self.assertEqual(order, [daily.event_id, hana.event_id])
+            self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [])
+            with self.assertRaises(ledger.ChargeReadError):
+                _ = self.book.refresh_charges(self.settings, at + 1, fetch)
         self.assertEqual(order, [daily.event_id, hana.event_id, 'paid read', 'read failure notice'])
+        self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [at + 1])
+
+    def test_account_refresh_counts_the_read_on_the_utc_day_at_request_time(self) -> None:
+        self.costs({'cost_explorer_lookback_days': '1', 'cost_explorer_watch_days': '1'})
+        midnight = self.start + 86400
+
+        def clock() -> float:
+            with (self.state / 'cost-refresh.lock').open('a') as lock, self.assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return midnight
+
+        def fetch(start: int, end: int, at: int) -> tuple[ledger.ChargeRead, ...]:
+            self.assertEqual((start, end, at), (self.start, midnight, midnight))
+            self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [midnight])
+            return charge_readings(start, end, Decimal(1), Decimal(0))
+
+        _ = self.book.refresh_account_charges(self.settings, midnight - 1, clock=clock, fetch=fetch)
+        reading, = self.book.read_bills()
+        self.assertEqual(reading.at, midnight)
 
     def test_repeated_bill_reconciliation_never_reduces_or_duplicates_charges(self) -> None:
         self.running(self.start)

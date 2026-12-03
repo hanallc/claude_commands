@@ -30,7 +30,8 @@ The sender runs after the ledger lock releases.
 The gate placement child saves the notice and returns the refusal.
 The parent publishes the spending answer before it starts a background sender.
 Placement and reload can finish while the sender runs.
-The account refresh retries pending spending notices before it makes a paid read.
+The account refresh retries pending spending notices.
+A tick skips the paid read if it attempts a spending notice or finds the delivery lock busy.
 After the sender releases the delivery lock, it checks for notices that arrived during delivery.
 It makes this check even if a delivery confirmation fails to save.
 The Hana placement preview and start check share one budget notice per day.
