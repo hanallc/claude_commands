@@ -178,6 +178,7 @@ CHIP_BY_MARK = {
     the_list.ItemMark.BLOCKED: ListChip.BLOCKED,
     the_list.ItemMark.PAUSED: ListChip.PAUSED,
 }
+PRIMARY_MARK_BY_STATE = {the_list.ItemState.WORKING: the_list.ItemMark.PAUSED}
 # The Show row shows these chips for a question item only when they hold an item.
 QUESTION_CHIPS = (ListChip.QUESTION, ListChip.ANSWERING)
 # With Type Question, the Show row has only the chips that a question item can have.
@@ -200,7 +201,8 @@ LIST_QUERY_FIELDS = (*record_table.LIST_QUERY_FIELDS, "type")
 SEARCH_FIELDS = {"number": r"^#?l?(?=[0-9])", "ownerName": "", "title": "", "state": "",
                  "marks": "", "parkingLabel": "", "requestWords": ""}
 PARKED_SEARCH_LABEL = search_fold.fold("Parked")
-STATE_SEARCH_TEXT = {state: search_fold.fold(state.value) for state in the_list.ItemState}
+STATE_SEARCH_TEXT = {state: search_fold.fold(state.value)
+                     for state in (*the_list.ItemState, *PRIMARY_MARK_BY_STATE.values())}
 MARK_SEARCH_TEXT = {mark: search_fold.fold(mark.value) for mark in the_list.ItemMark}
 # An old link can still name the retired Unread only filter as its Show value.
 RETIRED_UNREAD_SHOW = "unread"
@@ -242,6 +244,12 @@ def show_aliases() -> dict[str, dict[str, ListChip]]:
 SHOW_ALIASES = show_aliases()
 
 
+def primary_mark(state: the_list.ItemState, marks: frozenset[the_list.ItemMark]) -> the_list.ItemMark | None:
+    """Find the mark that replaces the saved state in the view."""
+    mark = PRIMARY_MARK_BY_STATE.get(state)
+    return mark if mark in marks else None
+
+
 def list_chip(state: the_list.ItemState, *, parked: bool, unread_answer: bool = False, open_ask: bool = False,
               question: bool = False, open_followup: bool = False,
               marks: frozenset[the_list.ItemMark] = the_list.NO_ITEM_MARKS) -> ListChip:
@@ -252,8 +260,9 @@ def list_chip(state: the_list.ItemState, *, parked: bool, unread_answer: bool = 
     if state is the_list.ItemState.CLOSED:
         return ListChip.CLOSED
     if open_followup and not parked:
-        # The producer has the next move: an answer to nate's follow-up.
-        return ListChip.WORKING
+        # The producer has the next move on a follow-up.
+        mark = primary_mark(state, marks)
+        return CHIP_BY_MARK[mark] if mark is not None else ListChip.WORKING
     if the_list.ItemMark.NEW_ANSWER in marks and (unread_answer or not parked):
         return ListChip.ANSWERED
     if unread_answer or open_ask:
@@ -798,9 +807,19 @@ def state_badge(state: the_list.ItemState) -> str:
     return f'<span class="list-state {STATE_TONES.get(state, "muted")}">{html.escape(state.value)}</span>'
 
 
-def mark_badges(item: the_list.ListItem) -> str:
-    pills: list[str] = []
+def item_state_badges(item: the_list.ListItem, chip: ListChip | None = None) -> str:
+    """Show the primary state and the other marks of the item."""
+    primary = primary_mark(item.state, item.marks)
+    if primary is not None:
+        badge = f'<span class="list-state {MARK_TONES[primary]}">{primary.value}</span>'
+    elif not item.marks and chip is not None and chip in QUESTION_PILLS:
+        badge = f'<span class="list-state {QUESTION_PILLS[chip]}">{html.escape(chip.label)}</span>'
+    else:
+        badge = state_badge(item.state)
+    pills = [badge]
     for mark in the_list.ordered_marks(item.marks):
+        if mark is primary:
+            continue
         answer = ' data-new-answer' if mark is the_list.ItemMark.NEW_ANSWER else ''
         pills.append(f'<span class="list-state {MARK_TONES[mark]}" data-item-mark{answer}>{mark.value}</span>')
     return "".join(pills)
@@ -1784,14 +1803,7 @@ def delay_note_html(item: the_list.ListItem) -> str:
 
 
 def state_with_waits_html(item: the_list.ListItem, links: ListLinks) -> str:
-    return state_badge(item.state) + mark_badges(item) + waits_html(item, links)
-
-
-def row_state_badge(state: the_list.ItemState, chip: ListChip) -> str:
-    """Name the chip of an open question item in its pill, and the state of every other item."""
-    if chip not in QUESTION_PILLS:
-        return state_badge(state)
-    return f'<span class="list-state {QUESTION_PILLS[chip]}">{html.escape(chip.label)}</span>'
+    return item_state_badges(item) + waits_html(item, links)
 
 
 @dataclass(frozen=True)
@@ -1837,7 +1849,7 @@ def sequence_html(entry: ListRecord, sequence: ItemSequence) -> str:
                 + f'<a data-list-linked-card aria-haspopup="dialog" href="{item_card_href(ListRecord(entry.keeper, found))}">'
                 + f'#{number}</a>{you}</span><span class="sequence-title" title="{html.escape(found.title, quote=True)}">'
                 + f'{html.escape(found.title)}</span>'
-                + f'<span class="sequence-state">{state_badge(found.state)}{mark_badges(found)}{waits}</span></li>')
+                + f'<span class="sequence-state">{item_state_badges(found)}{waits}</span></li>')
 
     steps: list[str] = []
     for step in sequence.steps:
@@ -2768,7 +2780,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     due = the_list.eta_due(eta)
     timed = shows_eta(item, eta, scheduled=scheduled)
     eta_sort = eta_sort_value(eta, today, timed=timed)
-    values = (item.number, owner_sort, producer.casefold(), item.title.casefold(), item.state.value.casefold(),
+    shown_state = primary_mark(item.state, item.marks) or item.state
+    values = (item.number, owner_sort, producer.casefold(), item.title.casefold(), shown_state.value.casefold(),
               progress.next_step.casefold(), eta_sort,
               max(unread_at.timestamp() if unread else 0, change_unread.timestamp() if change_unread else 0))
     parking = (the_list.ParkUntilDelivered.DELIVERED.value
@@ -2829,8 +2842,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     if item.tags:
         tags = html.escape(json.dumps([tag.text for tag in item.tags], ensure_ascii=False), quote=True)
         attrs += f' data-tags="{tags}"'
-    state = (state_badge(item.state) if item.marks else row_state_badge(item.state, chip))
-    state += mark_badges(item) + waits_html(item, links)
+    state = item_state_badges(item, chip) + waits_html(item, links)
     if (unread_answers or change_unread is not None) and the_list.ItemMark.NEW_ANSWER not in item.marks:
         state += question_path.NEW_ANSWER_HTML
     state += state_note_html(item)
@@ -4136,8 +4148,9 @@ class ListQuery:
         if self.keys and entry.key not in self.keys:
             return False
         if search:
+            shown_state = primary_mark(item.state, item.marks) or item.state
             search_values = {"number": str(item.number), "ownerName": text.owner, "title": text.title,
-                             "state": STATE_SEARCH_TEXT[item.state],
+                             "state": STATE_SEARCH_TEXT[shown_state],
                              "marks": " ".join(MARK_SEARCH_TEXT[mark] for mark in the_list.ordered_marks(item.marks)),
                              "parkingLabel": PARKED_SEARCH_LABEL if parked else "", "requestWords": text.request}
             if not (any(re.sub(pattern, "", search) in search_values[field]
@@ -4176,7 +4189,7 @@ def top_item_band(entry: ListRecord, today: datetime, names: staff_names.StaffNa
                     + titled_item_link(entry)
                     + '<div class="list-top-next">' + field_html("next_step", item.next_step, today, names)
                     + '</div></div>'
-                    + '<div class="list-top-meta">' + state_badge(item.state) + mark_badges(item)
+                    + '<div class="list-top-meta">' + item_state_badges(item)
                     + '<small>ETA ' + html.escape(eta_cell_text(item.eta, today)) + '</small></div>')
 
 
@@ -5715,6 +5728,11 @@ const isParked=data=>data.parked==='true' || data.parked===deliveryParking;
 const itemMarks=data=>JSON.parse(data.marks || '[]');
 const chipByMark=''' + json.dumps(CHIP_BY_MARK) + r''';
 const markTones=''' + json.dumps(MARK_TONES) + r''';
+const primaryMarkByState=''' + json.dumps(PRIMARY_MARK_BY_STATE) + r''';
+function primaryMark(state,marks){
+ const mark=primaryMarkByState[state];
+ return marks.includes(mark) ? mark : undefined;
+}
 const questionNeedsRead=data=>data.questionItem!==undefined &&
  (data.state==='Answered' || data.unreadAnswer==='true');
 const chipFor=data=>{
@@ -5725,7 +5743,7 @@ const chipFor=data=>{
  const marks=itemMarks(data);
  if(isQuestion(data)) return questionChipFor(data,parked,unreadAnswer);
  if(data.state==='Closed') return 'closed';
- if(data.openFollowup==='true' && !parked) return 'working';
+ if(data.openFollowup==='true' && !parked) return chipByMark[primaryMark(data.state,marks)] ?? 'working';
  if(marks.includes('New answer') && (unreadAnswer || !parked)) return 'answered';
  if(unreadAnswer || data.openAsk==='true') return 'needs-me';
  return parked ? 'parked' : (chipByMark[marks[0]] ?? chipByState[data.state]);
@@ -5744,7 +5762,7 @@ function questionChipFor(data,parked,unreadAnswer){
 const questionPills=''' + json.dumps({chip.value: [chip.label, tone] for chip, tone in QUESTION_PILLS.items()}) + r''';
 const questionChips=new Set(''' + json.dumps([chip.value for chip in QUESTION_CHIPS]) + r''');
 const questionTypeChips=new Set(''' + json.dumps([chip.value for chip in QUESTION_TYPE_CHIPS]) + r''');
-/** Name the chip of an open question item in its pill, as row_state_badge does. */
+/** Show the chip in the state pill of an open question item. */
 function showQuestionPill(item){
  if(itemMarks(item.dataset).length) return;
  const pill=questionPills[chipFor(item.dataset)];
@@ -6294,9 +6312,11 @@ function restoreEvidenceDetails(fresh){
  }
 }
 function matchesWords(data,search){
+ const marks=itemMarks(data);
+ const state=primaryMark(data.state,marks) ?? data.state;
  const text=field=>field==='parkingLabel' ? (isParked(data) ? parkedSearchLabel : '') :
-  field==='state' ? stateSearchText[data.state] :
-  field==='marks' ? itemMarks(data).map(mark=>markSearchText[mark]).join(' ') : data[field] || '';
+  field==='state' ? stateSearchText[state] :
+  field==='marks' ? marks.map(mark=>markSearchText[mark]).join(' ') : data[field] || '';
  return searchFields.some(([field,pattern])=>pattern && text(field).includes(search.replace(pattern,''))) ||
   fuzzyMatches(search,searchFields.map(([field])=>text(field)));
 }
@@ -6572,13 +6592,15 @@ function showListState(item,value,marks=item.dataset.marks){
  if(marks!==undefined) item.dataset.marks=marks;
  if(value==='Closed' || value==='Delivered') item.dataset.marks='[]';
  const badge=item.querySelector('.list-row .list-state');
- badge.textContent=value;
- badge.className='list-state '+(''' + json.dumps(STATE_TONES) + r'''[value] || 'muted');
  const savedMarks=itemMarks(item.dataset);
+ const primary=primaryMark(value,savedMarks);
+ badge.textContent=primary ?? value;
+ badge.className='list-state '+(markTones[primary] ?? (''' + json.dumps(STATE_TONES) + r'''[value] || 'muted'));
  const cell=badge.closest('[data-label="State"]');
  cell?.querySelectorAll('[data-item-mark]').forEach(pill=>pill.remove());
  let previous=badge;
  for(const mark of savedMarks){
+  if(mark===primary) continue;
   const pill=document.createElement('span');
   pill.className='list-state '+markTones[mark];
   pill.textContent=mark;
@@ -6593,7 +6615,7 @@ function showListState(item,value,marks=item.dataset.marks){
  const waits=cell?.querySelector('[data-list-waits]');
  if(waits) waits.hidden=!savedMarks.includes('Blocked');
  const sortValues=JSON.parse(item.dataset.sortValues);
- sortValues[4]=value.toLowerCase();
+ sortValues[4]=(primary ?? value).toLowerCase();
  item.dataset.sortValues=JSON.stringify(sortValues);
  return badge;
 }
