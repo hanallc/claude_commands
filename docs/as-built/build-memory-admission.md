@@ -3175,9 +3175,10 @@ The admission service admits each running step on its own machine. No per-row pr
 The formatters read the captured cause and room without a second room calculation.
 The caller and Builds page show the blocking step's recorded wait phrase.
 They show the blocker's memory need at each position when it waits for memory.
-A queue move updates the published order and place numbers at once.
+A confirmed move publishes the new order and place numbers at once when the published view matches the queue revision before the move.
+Otherwise, the next admission pass publishes the order and place numbers.
 The move makes an admission pass due at once.
-The pass updates the wait reasons when the minimum pass gap permits it.
+The next pass updates the wait reasons.
 A follower shows the Cargo folder wait when its blocker receives a grant and both steps share the folder.
 The caller uses the previous display for older replies that have no blocker phrase.
 No adaptive controller, fixed admission limit, order window, CI growth promise, or test-phase estimate worker remains.
@@ -3493,6 +3494,5 @@ It sends moves to the service in the order the person made them.
 A drag can start while an earlier move is still sending.
 The move answer carries `answered_at`, the time the page server got the answer.
 The page applies each sent move to every new reading until a reading has `read_at` after its `answered_at`.
-The service view includes the confirmed order and place numbers at once.
 A reading without the moved row ends that move. A refusal or a failed send ends it and shows the reason.
 The confirmation uses the table numbers, including the places of waits without handles.
