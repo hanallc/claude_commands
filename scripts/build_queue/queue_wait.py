@@ -11,8 +11,8 @@ import subprocess
 
 from scripts.lib.build_steps import (INTERPRETER, LONG_VALUE_OPTIONS, RECORDED_VERBS,
                                      VERIFY_VERBS, StepJob, StepNames, VerifyCommand, command_job,
-                                     command_script, is_recorded_step, queue_identifier, script_file, verify_command)
-from scripts.lib.shell_test_support import shell_function, shell_functions
+                                     command_script, is_recorded_step, queue_identifier, script_file,
+                                     shell_function, shell_functions, verify_command)
 from scripts.build_queue.admission_jobs import (GATE_JOB_NOT_RECORDED, VERIFY_VERBS as VERIFY_CALL_VERBS,
                                                 GateJobNotRecorded, NotVerifyCall, VerifyCall, VerifyStep)
 from scripts.build_queue.snapshot_codec import RAW_ID, public_queue_text as public_queue_text, row_text, select_queue_name
