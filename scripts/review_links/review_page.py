@@ -599,10 +599,13 @@ def card_entry(item: ReviewItem, members: staff.StaffSnapshot, names: staff_name
         hiddenUntil=item.times.later.timestamp()*1000 if isinstance(item.times.later, datetime) else 0,
         sourceName=source, urgency=item.urgency.level, ownerHtml=names.html(item.owner, owner),
         sourceHtml=names.html(item.source_unit, source))
-    if item.unread_answer:
+    unread_answer = item.unread_answer
+    if unread_answer:
         entry['unreadAnswer'] = True
-    if list_page.reply_chip(open_question=has_open_review_question(item), unread_answer=False,
-                            parked=False) is list_page.ListChip.ANSWERING:
+    open_followup = has_open_review_question(item)
+    reply = list_page.reply_chip(open_question=open_followup, open_followup=open_followup,
+                                unread_answer=unread_answer, parked=False)
+    if reply is list_page.ListChip.ANSWERING:
         entry['answering'] = True
     if isinstance(item.source, review_items.ChangeSource) and item.source.handed_at is not None:
         requested = item.source.handed_at.astimezone(zone)
