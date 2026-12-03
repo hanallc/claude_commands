@@ -916,6 +916,8 @@ This includes the Open read and the Review snapshot.
 When the allocator cannot read a named local document needed to find record folders, it refuses the allocation.
 Proposal filing reports the reason before it saves a record or reserves its ID.
 Review checks that the selected Question still matches the saved record before it replaces a pending follow-up.
+The follow-up and the owner message retain each pasted image line.
+Review shows a preview for each image in the follow-up, the log, and the Waiting reason.
 The `answer-question` command rereads the selected Question file before draft review and under the owner lock.
 The command checks the record owner and the saved ID and refuses an unreadable target.
 Ordinary reminders serve the owner's session; Review excludes them from items and counts.
@@ -1092,6 +1094,7 @@ The server starts a screenshot when the dialog opens with **Include a screenshot
 The browser copies the live document before it opens New item.
 The copy keeps open rows, open windows, loaded text, form values, canvas pixels, scroll positions, and the focus ring.
 The copy omits page scripts and the New item window.
+The copy keeps the status text shown when the browser takes the snapshot.
 The server renders the copy in Firefox at the same viewport size and theme.
 The console address supplies the base for relative asset paths.
 The server restores scroll positions and focus after layout.
@@ -2132,16 +2135,20 @@ Each item must have every selected tag.
 Type part of a tag in the pop-up box to show only the tags that contain it. Enter selects the first one.
 Select All in the pop-up, or the X on the Tag pill, to clear the tag selection.
 
-The Tags cell of each row also holds the tag field. The open item has no Tags section.
-The field binds at its first focus, and a click in the field does not open or close the row.
+When the item view is closed, the tag field stays in the Tags cell.
+On an open item, the tag editor shows below the title. The pencil stays beside the last word.
+Focus the editor to see existing tags. Type to filter the suggestions and mark the matching letters.
+Use the arrow keys to move the highlight. Press Enter or select a suggestion to add the tag.
+Selecting a tag clears the query.
+The suggestions offer Create for a new tag and scroll when they exceed the available space.
+Select the × on a pill, or press Backspace in the empty field, to remove a tag at once.
+The editor keeps focus after each edit. The suggestions move under the cursor when a pill leaves.
+
+A click in either tag field does not open or close the item.
 The editor reuses signed List action data when the item has it.
 Otherwise, it requests signed data for the keeper and item when the field gets focus.
-Type a tag in the field and press Enter, or select a suggestion.
-The suggestions show matching tags first and offer Create for a new tag.
-The field keeps focus after a save.
 The field shows the tag validation error for invalid text.
 Tags cannot contain Unicode control characters (`Cc`) or lone surrogates (`Cs`).
-Point at a tag and select its ×, or press Backspace in the empty field, to remove a tag.
 The editor offers Undo only for a removal that the server confirms.
 If another session already removed the tag, the editor shows the current tags.
 Select Undo before the notice fades to add the tag again.
@@ -2149,10 +2156,12 @@ The same signed List action path uses `the_list.add_tag` and `the_list.remove_ta
 The List sends tag edits for one item in order and shows the pending count.
 Backspace uses the tag order after the pending edits.
 If a save fails, the List reads the item's current tags.
+If the add fails, the open item editor restores the query and its suggestions if the user has made no newer edit.
 The editor shows a save error only for the latest edit.
 
 Each item shows under one Show chip.
-New, Working, Delivered and Closed follow the state. Needs me, Blocked and Paused follow the marks.
+New, Working, Delivered and Closed follow the saved state. Needs me, Blocked and Paused follow the marks.
+A Paused mark on a Working item keeps it out of the Working count, including when a producer owes a follow-up.
 Answered includes items with New answer and Answered Question items.
 New also holds Scheduled items, because no one works on them before their start time.
 The scheduler sets Working at the start time.
@@ -2366,7 +2375,9 @@ A segment wraps within a word only if the segment exceeds the available width.
 The Owner menu includes record owners without a current staff row.
 The Producer menu beside it lists each producer that a record names.
 An address with a producer that no record names shows all producers.
-The State column shows the saved state of each item.
+The State column shows the saved state of each item. A Paused mark replaces the Working pill.
+The expanded item and the item on the Delivered page use the same pill.
+State sorting and search use the displayed state for paused work.
 Closing an item clears its unread mark.
 An older address with `show=done` or `state=Closed` opens Closed.
 An older address with `show=unread` or `unread=1` opens All and ignores the retired Unread only filter.
@@ -3617,20 +3628,28 @@ The question message also includes the title and the look-for points.
 For a removed picture it gives the picture id.
 The message includes the List id for a linked picture.
 
-A private answer record outside the picture folder saves the words, delivery key and confirmed recipients.
-A retry uses the saved delivery key and sends only to recipients that have no confirmation.
-The live picture gets `feedback_at` after all recipients confirm the send.
-The page then hides the card unless a new question answer needs review.
+A private answer record outside the picture folder saves the words, delivery key, confirmed receivers, and pause holds.
+A retry uses the saved delivery key and sends only to receivers that still need a send.
+The live picture gets `feedback_at` after each receiver gets the words or the message service holds them during a pause.
+The page hides the picture unless a new question answer needs review.
+An answer that entered a pause hold shows one delivery line per receiver.
+For a confirmed send, the line says **got it**.
+For a pause hold, the line says **held while paused; gets your words after resume**.
+For a receiver who still needs a send, the line says **not sent yet**.
+The message service delivers the held words after resume.
+Mockups uses the saved handoff result on each read.
 Delete saves the picture reference, title, and look-for points before it removes the picture folder.
 The server deletes the folder under `images/.review-link-images.lock`.
 An open card can still send an answer after deletion.
 The page shows only the fading Undo message, which names the recipients.
 If a save or delivery fails, the server answers 503 and names the step or recipient.
-On reload, each pending answer for a removed picture shows its saved title and look-for points.
-It also shows the saved words, **Not sent yet**, and a **Retry** button.
+On reload, one card for the removed picture shows its saved title, look-for points, and pending answers.
+If a delete occurs during the read, the Removed card takes the place of the live card.
+Each pending answer shows its saved words and receiver status.
+A failed send has a **Retry** button.
 Older records without a saved title show the picture id.
 The page also shows Retry if the picture folder remains after its record is removed.
-The retry card leaves the page when delivery is confirmed.
+The retry control leaves the page when delivery or a pause hold accounts for each receiver.
 The browser keeps editable drafts separate from saved answer attempts.
 Each edit saves the draft in the tab.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.
@@ -3644,8 +3663,14 @@ The tab sends each request ID with the generation of the server that served its 
 A server restart loses the receipts.
 The new server acknowledges a request for an earlier generation when the request never reached it, so the snapshot shows its result.
 Mockups and Review check the script version before the snapshot sequence so a rollback can reload the page.
-A reload restores the drafts, including drafts for removed pictures.
-The card list keeps its column when no picture card is left, so a draft card for a removed picture keeps the full width.
+A refresh or reload restores drafts to their live picture forms.
+An earlier answer leaves the words for the current round in the editor.
+If a card fails to render, the tab keeps its draft for the next good refresh.
+The tab discards drafts when the snapshot shows that a picture is removed or its answer is complete.
+A complete registration read identifies removed pictures without saved answer records.
+The tab clears these drafts from memory and session storage without sending a request.
+The tab shows saved answers for removed pictures when delivery still needs a retry or uses a pause hold.
+The card list keeps its width when it has no pictures.
 If draft storage fails, the page keeps the drafts in memory and blocks automatic reloads.
 While one request is active for a picture, its submit buttons are disabled.
 The buttons remain disabled until response handling and card removal finish.
@@ -4230,16 +4255,28 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
 ### Pasted images in words boxes
 
 List 707. nate can paste an image into a words box. The image goes with the words to the assignee.
-- The boxes: the Studio item words box and its schedule words box, the Review item words box, the Mockups Feedback box and the Builds Kill box. A box has the `data-paste-image` attribute.
-- Title, filter and search fields take no image. The New item window keeps its own image upload.
-- `pasted_image.py` holds the one shared script. `serve.owned_document` adds it to each owned console page.
-- A paste posts the image to `/console/pasted-image`. The server requires the same origin, checks the type and size against the New item limits, and checks the data with ImageMagick.
+- Studio item words, Studio schedule words, Review item words, Questions answers, Mockups feedback, and Builds Kill all accept pasted images.
+- The New item window also accepts pasted images. Title, filter and search fields accept text.
+- `pasted_image.py` shares the paste handler, file checks, file reader, previews and remove controls. The New item window uses these tools with its existing attachment upload.
+- A paste in a `data-paste-image` box posts the image to `/console/pasted-image`. The server requires the same origin and checks the image with ImageMagick.
+- The upload checks the file type and size against the New item limits.
 - ImageMagick sets a limit of 8192 pixels for width and height and 32 MP for area.
   It allows 28 bytes per pixel at the area limit for each of the memory and map limits. It disables the disk cache.
 - The server saves the image once as `<first 20 digest characters>.<type>` in `pasted/` under the Review attachment root.
-- The box gets one `Image: <path>` line at the cursor, and a preview row shows under the box. Each send path carries the line with the words, so the assignee reads the path.
+- Review, Studio, Questions, Mockups, Builds and the New item window show an image preview below the words. The words omit the image path.
+- An `Image: <path>` line in a fenced code block stays in the box and in the saved code.
+- An image line starts with `Image: `. Review separates the saved log label before it reads the words.
+- The draft keeps the image with the words. When the page restores the draft, the preview appears below the box.
+- The draft puts attachments before an unfinished code block. The words stay in their original order.
+- Builds restores the Kill draft for the same run after a reload. The confirmation stays closed until the user opens it.
+- Builds clears the draft when the user cancels, submits, or opens the confirmation for a different run.
+- When a box clears or restores its words, later replies from earlier image uploads do not change it.
+- A send from a `data-paste-image` box includes the `Image: <path>` line with the words. The recipient can open the saved image.
+- A New item send files the images as attachments. The owner's message links to the saved item in Review or Studio.
+- Review, Questions and Studio show the preview in saved questions, answers, feedback and logs. Studio also shows the preview in saved schedule instructions.
+- Mockups shows the preview in saved questions, answers and feedback. These displays omit the image path.
 - A GET of `/console/pasted-image?name=<file>` serves the image for the preview.
-- Each preview has an × button. It deletes the image line from the box and the preview goes.
+- Each editable preview has an × button. It removes the preview and its image line from the words to send.
 - A preview is an image link with `data-image-zoom`. A click opens the shared image zoom, and the browser menu opens it in a new tab.
 - An image whose line nate deletes before the send stays in `pasted/`.
 

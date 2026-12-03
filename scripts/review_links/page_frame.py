@@ -705,7 +705,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
   if(aroundStatusDraw) aroundStatusDraw(draw); else draw();
   }catch(error){failed(error,own);}
  }
- async function refresh(supersede=false){
+ async function refresh(supersede=false,onError){
   if(hidden()){draw();return;}
   if(hiddenAncestor()){draw();return;}
   if(active && !supersede) return;
@@ -722,7 +722,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
    draw();
    const value=await load(supersede,current,pauseForTyping);
    if(current() && value) await present(value,began,own);
-  }catch(error){failed(error,own);}
+  }catch(error){failed(error,own);if(current()) onError?.(error);}
   finally{if(current()){active=false;clearTimeout(delay);reading=false;draw();}}
  }
  function abandon(){

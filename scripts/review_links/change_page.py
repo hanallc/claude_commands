@@ -2503,11 +2503,11 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str) -> None: .
 
 @overload
 def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: str,
-                  purpose: Literal["console words", "alert"] = "console words") -> Literal["skipped", "pending"] | None: ...
+                  purpose: Literal["console words", "alert"] = "console words") -> StaffSendResult: ...
 
 
 def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: str = "",
-                  purpose: Literal["console words", "alert"] = "console words") -> Literal["skipped", "pending"] | None:
+                  purpose: Literal["console words", "alert"] = "console words") -> StaffSendResult:
     """Resolve the current conversation immediately before each send."""
     member = staff.snapshot().by_id(identity)
     if member is None:
@@ -2534,6 +2534,11 @@ class UnprovedDelivery:
     reason: str
 
 
+class WordsHeldWhilePaused(UnprovedDelivery):
+    """The pause hold accepted the words."""
+
+
+type StaffSendResult = Literal["skipped", "pending"] | WordsHeldWhilePaused | None
 ConsoleWordsOutcome = send_result.ConfirmedSendOutcome | send_result.UnconfirmedSendOutcome | UnprovedDelivery
 
 
@@ -2544,10 +2549,15 @@ def console_words_outcome(recipient: str, sender: str, message: str, key: str, r
         recipient, sender, message, *options, *review_send_options(key, recipient_key, urgent=True))
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
         header = outcome.header
-        if header.outcome == "kept" or (header.outcome == "skipped" and " is already held for " in header.detail):
+        detail = header.detail.partition(": ")[2] if header.detail.startswith("on ") else header.detail
+        if header.outcome == "kept":
+            member, _, path = detail.partition("; held in ")
+            if member.endswith(" is paused") and path:
+                return WordsHeldWhilePaused("The message is still held."), error
             return UnprovedDelivery("The message is still held."), error
         if header.outcome == "skipped":
-            detail = header.detail.partition(": ")[2] if header.detail.startswith("on ") else header.detail
+            if " is already held for " in detail:
+                return UnprovedDelivery("The message is still held."), error
             if not detail.startswith("postmaster confirmed delivery of entry "):
                 # A repeat-window skip can also match a queued copy.
                 return UnprovedDelivery("A prior send has no session delivery confirmation."), error
@@ -2564,7 +2574,7 @@ class FinalSendFailure(RuntimeError):
 
 def send_message(recipient: str, sender: str, message: str, *, key: str = "",
                  recipient_key: str = "", purpose: Literal["console words", "alert"] = "console words"
-                 ) -> Literal["skipped", "pending"] | None:
+                 ) -> StaffSendResult:
     if not key:
         unrouted_alert.send_message(recipient, sender, message)
         return None
@@ -2573,6 +2583,8 @@ def send_message(recipient: str, sender: str, message: str, *, key: str = "",
         outcome, error = console_words_outcome(recipient, sender, message, key, recipient_key)
     else:
         outcome, error = unrouted_alert.message_outcome(recipient, sender, message, *review_send_options(key, recipient_key))
+    if isinstance(outcome, WordsHeldWhilePaused):
+        return outcome
     # No result header can follow a delivery, and another sender of the key can still deliver it.
     if (isinstance(outcome, (UnprovedDelivery, send_result.UnconfirmedSendOutcome))
             or outcome.header.outcome == "retry"):
@@ -3078,6 +3090,7 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
                       pause: float, *, key: str,
                       skipped: set[staff.StaffId] | None = None,
                       pending_recipients: set[staff.StaffId] | None = None,
+                      paused_recipients: set[staff.StaffId] | None = None,
                       errors: tuple[type[Exception], ...] = SEND_ERRORS,
                       confirm: bool = False) -> list[DeliveryFailure]:
     """Retry only failed sends. The sender keeps queued and unconfirmed sends."""
@@ -3090,7 +3103,9 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
         for target in remaining:
             try:
                 result = send_to_staff(target, sender, message() if callable(message) else message, key=key)
-                if result == "pending":
+                if isinstance(result, WordsHeldWhilePaused) and paused_recipients is not None:
+                    paused_recipients.add(target)
+                elif result == "pending" or isinstance(result, WordsHeldWhilePaused):
                     if confirm:
                         failures.append(UnconfirmedDelivery(target, "The sender has not confirmed delivery."))
                     elif pending_recipients is not None:
@@ -3345,7 +3360,9 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
             outcome = send_to_staff(recipient, SENDER, outbound.text, key=key)
         except Exception as error:
             return DeliveryFailure(recipient, outbound.redact(str(error)))
-        return QuestionSendState.UNKNOWN if outcome == "pending" else QuestionSendState.SENT
+        if outcome == "pending" or isinstance(outcome, WordsHeldWhilePaused):
+            return QuestionSendState.UNKNOWN
+        return QuestionSendState.SENT
 
     try:
         recipients: tuple[staff.StaffId | MissingRecipient, ...] = delivery.recipients or (MissingRecipient(),)

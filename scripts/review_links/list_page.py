@@ -106,7 +106,11 @@ def item_url_html(url: str, label: str, css: str = "item-url") -> str:
 
 
 def item_text_html(text: str, *, paragraphs: bool = False, link_urls: bool = True) -> str:
-    """Escape the text and render HTTP and HTTPS links."""
+    """Show the text with its links and pasted image previews."""
+    return pasted_image.render_words(text, lambda words: _item_prose_html(words, paragraphs=paragraphs, link_urls=link_urls))
+
+
+def _item_prose_html(text: str, *, paragraphs: bool, link_urls: bool) -> str:
     render: Callable[[str], str] = html.escape
     if paragraphs:
         render = change_browser.question_paragraphs if "`" in text else change_browser.paragraph_text_html
@@ -178,6 +182,7 @@ CHIP_BY_MARK = {
     the_list.ItemMark.BLOCKED: ListChip.BLOCKED,
     the_list.ItemMark.PAUSED: ListChip.PAUSED,
 }
+PRIMARY_MARK_BY_STATE = {the_list.ItemState.WORKING: the_list.ItemMark.PAUSED}
 # The Show row shows these chips for a question item only when they hold an item.
 QUESTION_CHIPS = (ListChip.QUESTION, ListChip.ANSWERING)
 # With Type Question, the Show row has only the chips that a question item can have.
@@ -200,7 +205,8 @@ LIST_QUERY_FIELDS = (*record_table.LIST_QUERY_FIELDS, "type")
 SEARCH_FIELDS = {"number": r"^#?l?(?=[0-9])", "ownerName": "", "title": "", "state": "",
                  "marks": "", "parkingLabel": "", "requestWords": ""}
 PARKED_SEARCH_LABEL = search_fold.fold("Parked")
-STATE_SEARCH_TEXT = {state: search_fold.fold(state.value) for state in the_list.ItemState}
+STATE_SEARCH_TEXT = {state: search_fold.fold(state.value)
+                     for state in (*the_list.ItemState, *PRIMARY_MARK_BY_STATE.values())}
 MARK_SEARCH_TEXT = {mark: search_fold.fold(mark.value) for mark in the_list.ItemMark}
 # An old link can still name the retired Unread only filter as its Show value.
 RETIRED_UNREAD_SHOW = "unread"
@@ -242,6 +248,12 @@ def show_aliases() -> dict[str, dict[str, ListChip]]:
 SHOW_ALIASES = show_aliases()
 
 
+def primary_mark(state: the_list.ItemState, marks: frozenset[the_list.ItemMark]) -> the_list.ItemMark | None:
+    """Find the mark that replaces the saved state in the view."""
+    mark = PRIMARY_MARK_BY_STATE.get(state)
+    return mark if mark in marks else None
+
+
 def list_chip(state: the_list.ItemState, *, parked: bool, unread_answer: bool = False, open_ask: bool = False,
               question: bool = False, open_followup: bool = False,
               marks: frozenset[the_list.ItemMark] = the_list.NO_ITEM_MARKS) -> ListChip:
@@ -252,8 +264,9 @@ def list_chip(state: the_list.ItemState, *, parked: bool, unread_answer: bool = 
     if state is the_list.ItemState.CLOSED:
         return ListChip.CLOSED
     if open_followup and not parked:
-        # The producer has the next move: an answer to nate's follow-up.
-        return ListChip.WORKING
+        # The producer has the next move on a follow-up.
+        mark = primary_mark(state, marks)
+        return CHIP_BY_MARK[mark] if mark is not None else ListChip.WORKING
     if the_list.ItemMark.NEW_ANSWER in marks and (unread_answer or not parked):
         return ListChip.ANSWERED
     if unread_answer or open_ask:
@@ -536,7 +549,14 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
     if isinstance(value, the_list.CheckCondition):
         return item_text_html(value.text)
     if field in ("next_step", "latest_status", "done_when", "closing_words", "description"):
-        return item_text_html(cast(str, value) or "Not recorded", paragraphs=True)
+        text = cast(str, value) or "Not recorded"
+        repair_label = "Not fixed: "
+        if field == "latest_status" and text.startswith(repair_label) and pasted_image.LINE_PREFIX in text:
+            def render_status(words: str) -> str:
+                label = repair_label.rstrip() + "\n\n" if page_frame.CODE_BLOCK.match(words) else repair_label
+                return _item_prose_html(label + words, paragraphs=True, link_urls=True)
+            return pasted_image.render_words(text.removeprefix(repair_label), render_status)
+        return item_text_html(text, paragraphs=True)
     if field == "unit":
         reference = cast(str, value)
         member = names.members.by_id(staff.StaffId(reference))
@@ -681,7 +701,9 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
         if isinstance(ask.status, the_list.GoResult):
             body += ": " + item_text_html(ask.status.result)
     elif isinstance(content, str):
-        body = item_text_html(content) + by
+        label = "Later: "
+        body = (label + item_text_html(content.removeprefix(label)) if content.startswith(label)
+                else item_text_html(content)) + by
     else:
         return ""
     return log_row(str(index), change.time, body, today, question=question)
@@ -791,9 +813,19 @@ def state_badge(state: the_list.ItemState) -> str:
     return f'<span class="list-state {STATE_TONES.get(state, "muted")}">{html.escape(state.value)}</span>'
 
 
-def mark_badges(item: the_list.ListItem) -> str:
-    pills: list[str] = []
+def item_state_badges(item: the_list.ListItem, chip: ListChip | None = None) -> str:
+    """Show the primary state and the other marks of the item."""
+    primary = primary_mark(item.state, item.marks)
+    if primary is not None:
+        badge = f'<span class="list-state {MARK_TONES[primary]}">{primary.value}</span>'
+    elif not item.marks and chip is not None and chip in QUESTION_PILLS:
+        badge = f'<span class="list-state {QUESTION_PILLS[chip]}">{html.escape(chip.label)}</span>'
+    else:
+        badge = state_badge(item.state)
+    pills = [badge]
     for mark in the_list.ordered_marks(item.marks):
+        if mark is primary:
+            continue
         answer = ' data-new-answer' if mark is the_list.ItemMark.NEW_ANSWER else ''
         pills.append(f'<span class="list-state {MARK_TONES[mark]}" data-item-mark{answer}>{mark.value}</span>')
     return "".join(pills)
@@ -1777,14 +1809,7 @@ def delay_note_html(item: the_list.ListItem) -> str:
 
 
 def state_with_waits_html(item: the_list.ListItem, links: ListLinks) -> str:
-    return state_badge(item.state) + mark_badges(item) + waits_html(item, links)
-
-
-def row_state_badge(state: the_list.ItemState, chip: ListChip) -> str:
-    """Name the chip of an open question item in its pill, and the state of every other item."""
-    if chip not in QUESTION_PILLS:
-        return state_badge(state)
-    return f'<span class="list-state {QUESTION_PILLS[chip]}">{html.escape(chip.label)}</span>'
+    return item_state_badges(item) + waits_html(item, links)
 
 
 @dataclass(frozen=True)
@@ -1830,7 +1855,7 @@ def sequence_html(entry: ListRecord, sequence: ItemSequence) -> str:
                 + f'<a data-list-linked-card aria-haspopup="dialog" href="{item_card_href(ListRecord(entry.keeper, found))}">'
                 + f'#{number}</a>{you}</span><span class="sequence-title" title="{html.escape(found.title, quote=True)}">'
                 + f'{html.escape(found.title)}</span>'
-                + f'<span class="sequence-state">{state_badge(found.state)}{mark_badges(found)}{waits}</span></li>')
+                + f'<span class="sequence-state">{item_state_badges(found)}{waits}</span></li>')
 
     steps: list[str] = []
     for step in sequence.steps:
@@ -2729,6 +2754,18 @@ TITLE_EDITOR_TEMPLATE = (
     '<p data-title-error role="status" hidden></p></div></template>'
 )
 
+VALUE_PICKER_TEMPLATE = (
+    '<template id="list-value-picker"><div class="list-value-picker">'
+    '<span data-value-pills></span>'
+    '<input type="text" role="combobox" aria-autocomplete="list" aria-expanded="false" autocomplete="off">'
+    '<div data-value-choices role="listbox" popover="manual"></div></div>'
+    '<span data-value-pill><span></span><button type="button">×</button></span></template>'
+)
+
+OPEN_TAG_EDITOR_TEMPLATE = (
+    '<template id="list-open-tag-editor"><div data-open-tag-editor>'
+    '<p data-tag-pending role="status" hidden></p><p data-tag-error role="status" hidden></p></div></template>'
+)
 
 def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime, index: int, secret: str,
               reviews: ReviewDisplay, *, owner_cell: str, owner_sort: str, search_text: SearchText, parked: bool,
@@ -2751,7 +2788,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     due = the_list.eta_due(eta)
     timed = shows_eta(item, eta, scheduled=scheduled)
     eta_sort = eta_sort_value(eta, today, timed=timed)
-    values = (item.number, owner_sort, producer.casefold(), item.title.casefold(), item.state.value.casefold(),
+    shown_state = primary_mark(item.state, item.marks) or item.state
+    values = (item.number, owner_sort, producer.casefold(), item.title.casefold(), shown_state.value.casefold(),
               progress.next_step.casefold(), eta_sort,
               max(unread_at.timestamp() if unread else 0, change_unread.timestamp() if change_unread else 0))
     parking = (the_list.ParkUntilDelivered.DELIVERED.value
@@ -2810,8 +2848,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     if item.tags:
         tags = html.escape(json.dumps([tag.text for tag in item.tags], ensure_ascii=False), quote=True)
         attrs += f' data-tags="{tags}"'
-    state = (state_badge(item.state) if item.marks else row_state_badge(item.state, chip))
-    state += mark_badges(item) + waits_html(item, links)
+    state = item_state_badges(item, chip) + waits_html(item, links)
     if (unread_answers or change_unread is not None) and the_list.ItemMark.NEW_ANSWER not in item.marks:
         state += question_path.NEW_ANSWER_HTML
     state += state_note_html(item)
@@ -4117,8 +4154,9 @@ class ListQuery:
         if self.keys and entry.key not in self.keys:
             return False
         if search:
+            shown_state = primary_mark(item.state, item.marks) or item.state
             search_values = {"number": str(item.number), "ownerName": text.owner, "title": text.title,
-                             "state": STATE_SEARCH_TEXT[item.state],
+                             "state": STATE_SEARCH_TEXT[shown_state],
                              "marks": " ".join(MARK_SEARCH_TEXT[mark] for mark in the_list.ordered_marks(item.marks)),
                              "parkingLabel": PARKED_SEARCH_LABEL if parked else "", "requestWords": text.request}
             if not (any(re.sub(pattern, "", search) in search_values[field]
@@ -4157,7 +4195,7 @@ def top_item_band(entry: ListRecord, today: datetime, names: staff_names.StaffNa
                     + titled_item_link(entry)
                     + '<div class="list-top-next">' + field_html("next_step", item.next_step, today, names)
                     + '</div></div>'
-                    + '<div class="list-top-meta">' + state_badge(item.state) + mark_badges(item)
+                    + '<div class="list-top-meta">' + item_state_badges(item)
                     + '<small>ETA ' + html.escape(eta_cell_text(item.eta, today)) + '</small></div>')
 
 
@@ -4530,7 +4568,8 @@ main{max-width:none;margin:0;padding:0}
 </style>"""
 
 
-DIALOGS = (tag_templates() + '<div id="list-tag-notices" aria-live="polite"></div>'
+DIALOGS = (tag_templates() + VALUE_PICKER_TEMPLATE + OPEN_TAG_EDITOR_TEMPLATE
+           + '<div id="list-tag-notices" aria-live="polite"></div>'
            + page_frame.CONSOLE_DIALOG_ASSETS
            + '<dialog data-list-review-dialog aria-labelledby="list-review-title">'
            + '<header class="list-review-heading"><h2 id="list-review-title"></h2>'
@@ -4677,6 +4716,7 @@ border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(
 overflow-wrap:anywhere;pointer-events:auto}
 .list-tag-notice button{border:none;background:none;color:var(--accent);font:inherit;cursor:pointer;padding:2px}
 [data-title-controls]{display:contents}
+[data-title-tail]{display:inline-block;max-width:100%;overflow-wrap:anywhere}
 [data-title-line] [data-edit-title]{display:none}
 [data-list-item]:not([data-state="Closed"]) .list-row.open [data-edit-title]{display:inline-flex;
 vertical-align:middle;align-items:center;justify-content:center;min-width:24px;min-height:24px;
@@ -4688,6 +4728,29 @@ margin:0 0 0 4px;padding:2px;border:0;border-radius:4px;background:none;color:va
 margin-left:calc(-1 * var(--title-reach,0px));position:relative;padding:6px 8px;font:inherit;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:8px}
 [data-title-editor] button{margin:0}
 [data-title-error]{margin:4px 0;color:var(--error);font-size:13px}
+.list-row.open:has([data-open-tag-editor]) .list-tag-cell{display:none}
+[data-open-tag-editor]{margin-top:5px}
+.list-value-picker{display:flex;flex-wrap:wrap;align-items:center;gap:5px;min-width:0;max-width:100%}
+[data-value-pills]{display:contents}
+[data-value-pill]{display:inline-flex;align-items:center;gap:4px;max-width:100%;min-height:20px;
+ padding:0 4px 0 6px;border:1px solid var(--accent);border-radius:999px;background:var(--card);
+ color:var(--ink);font-size:12px;line-height:18px;overflow-wrap:anywhere}
+[data-value-pill] button{display:grid;place-items:center;width:15px;height:16px;min-height:0;padding:0;margin:0;
+ border:0;border-radius:50%;background:none;color:var(--ink-2);font:inherit;cursor:pointer}
+[data-value-pill] button:hover{background:var(--hover);color:var(--ink)}
+.list-value-picker input{box-sizing:border-box;width:8ch;max-width:100%;height:22px;padding:0 3px;
+ border:0;background:none;color:var(--ink);font:inherit;font-size:13px}
+.list-value-picker input:focus{outline:none}
+.list-value-picker input:focus::placeholder,.list-value-picker:has([data-value-pill]) input::placeholder{color:transparent}
+.list-value-picker:has([data-value-pill]) input:placeholder-shown{width:1ch}
+[data-value-choices]{position:fixed;inset:auto;margin:0;box-sizing:border-box;width:212px;
+ max-width:calc(100vw - 16px);max-height:min(218px,var(--value-menu-height));overflow:auto;overscroll-behavior:contain;
+ padding:4px;border:1px solid var(--ink-3);border-radius:8px;background:var(--card);color:var(--ink);
+ box-shadow:0 3px 12px #0004;font-size:13px}
+[data-value-choices] [role=option]{min-height:26px;box-sizing:border-box;padding:3px 7px;border-radius:5px;
+ line-height:20px;overflow-wrap:anywhere;cursor:pointer}
+[data-value-choices] [aria-selected=true]{background:var(--hover);outline:1px solid var(--ink-3);outline-offset:-1px}
+[data-value-choices] mark{background:none;color:inherit;font-weight:700;text-decoration:underline}
 .list-field-description h3{display:flex;align-items:center;gap:4px}
 [data-edit-description]{display:inline-flex;align-items:center;justify-content:center;min-width:24px;min-height:24px;
 margin:0;padding:2px;border:0;border-radius:4px;background:none;color:var(--ink-3);cursor:pointer}
@@ -5332,6 +5395,165 @@ function bindTagField(field,{currentTags,choose,removeLast,writeText,create=fals
   }
  });
 }
+const valuePickerTemplate=document.querySelector('#list-value-picker').content;
+const valueTextWidth=document.createElement('canvas').getContext('2d');
+function matchPickerValue(label,query){
+ const letters=[...label],folded=letters.map(letter=>letter.toLowerCase());
+ const typed=[...query].map(letter=>letter.toLowerCase());
+ const start=folded.findIndex((_,index)=>typed.every((letter,offset)=>letter===folded[index+offset]));
+ if(start>=0) return {rank:start===0 ? 0 : 1,marks:new Set(typed.map((_,index)=>start+index))};
+ const marks=new Set();
+ let index=0;
+ for(const letter of typed){
+  index=folded.indexOf(letter,index);
+  if(index<0) return null;
+  marks.add(index++);
+ }
+ return {rank:2,marks};
+}
+function placeValueChoices(menu){
+ const input=menu.previousElementSibling,style=getComputedStyle(input),rect=input.getBoundingClientRect();
+ const viewport=document.documentElement;
+ valueTextWidth.font=style.font;
+ const prefix=input.value.slice(0,input.selectionEnd);
+ const caret=rect.left+parseFloat(style.paddingInlineStart)+valueTextWidth.measureText(prefix).width-input.scrollLeft;
+ const top=rect.bottom+4,bottom=rect.top-4;
+ const below=viewport.clientHeight-top-8,above=bottom-8;
+ const flip=below<36 && above>below;
+ menu.style.setProperty('--value-menu-height',Math.max(0,flip ? above : below)+'px');
+ const box=menu.getBoundingClientRect();
+ menu.style.left=Math.max(8,Math.min(caret,rect.right,viewport.clientWidth-box.width-8))+'px';
+ menu.style.top=(flip ? bottom-box.height : top)+'px';
+}
+function repositionValueChoices(event){
+ const menu=document.querySelector('[data-value-choices]:popover-open');
+ if(menu && menu!==event.target) placeValueChoices(menu);
+}
+document.addEventListener('scroll',repositionValueChoices,true);
+addEventListener('resize',repositionValueChoices);
+document.addEventListener('keydown',event=>{
+ if(event.key!=='Escape' || event.isComposing || !event.target.matches('.list-value-picker input')) return;
+ const menu=event.target.nextElementSibling;
+ if(!menu.matches(':popover-open')) return;
+ event.preventDefault();event.stopPropagation();
+ menu.hidePopover();
+ event.target.setAttribute('aria-expanded','false');
+ event.target.removeAttribute('aria-activedescendant');
+},true);
+
+function bindValuePicker(field,{label,id,mode,values,selected,change,create,writeText}){
+ const pills=field.querySelector('[data-value-pills]'),input=pills.nextElementSibling,menu=input.nextElementSibling;
+ input.id=id;menu.id=id+'-choices';
+ input.setAttribute('aria-label',label);
+ input.setAttribute('aria-controls',menu.id);
+ menu.setAttribute('aria-label',label);
+ const shown=()=>menu.matches(':popover-open');
+ let options=[],active=0;
+ const hide=()=>{
+  menu.hidePopover();
+  input.setAttribute('aria-expanded','false');
+  input.removeAttribute('aria-activedescendant');
+ };
+ const highlight=(index,scroll=false)=>{
+  const current=menu.children[index];
+  if(!current) return;
+  menu.children[active]?.setAttribute('aria-selected','false');
+  current.setAttribute('aria-selected','true');
+  input.setAttribute('aria-activedescendant',current.id);
+  active=index;
+  if(scroll) current.scrollIntoView({block:'nearest'});
+ };
+ const suggest=()=>{
+  const query=input.value.trim();
+  const chosen=new Set(selected().map(choice=>choice.value));
+  options=values().filter(choice=>!chosen.has(choice.value))
+   .map(choice=>({choice,match:matchPickerValue(choice.label,query)}))
+   .filter(option=>option.match)
+   .sort((one,two)=>one.match.rank-two.match.rank || one.choice.label.localeCompare(two.choice.label));
+  const addition=create?.(input.value);
+  if(addition) options.push({choice:addition,match:{marks:new Set()}});
+  const nodes=options.map(({choice,match},index)=>{
+   const option=document.createElement('div');
+   option.role='option';option.id=menu.id+'-'+index;
+   option.dataset.valueOption=choice.value;
+   option.setAttribute('aria-selected','false');
+   [...choice.label].forEach((letter,offset)=>{
+    if(!match.marks.has(offset)){option.append(letter);return;}
+    const mark=document.createElement('mark');mark.textContent=letter;option.append(mark);
+   });
+   return option;
+  });
+  menu.replaceChildren(...nodes);
+  if(!nodes.length){hide();return;}
+  if(!shown()) menu.showPopover();
+  input.setAttribute('aria-expanded','true');
+  menu.scrollTop=0;
+  highlight(0);
+  placeValueChoices(menu);
+ };
+ const select=choice=>{
+  const next=mode==='one' ? [choice] : [...selected(),choice];
+  const query=input.value;
+  input.value='';writeText('');
+  change(next,query);
+  input.focus({preventScroll:true});hide();
+ };
+ const remove=value=>{
+  input.focus({preventScroll:true});
+  change(selected().filter(choice=>choice.value!==value));suggest();
+ };
+ field.addEventListener('mousedown',event=>{
+  if(event.target.closest('[data-value-pill] button,[role=option]')) event.preventDefault();
+ });
+ field.addEventListener('click',event=>{
+  const option=event.target.closest('[data-value-option]');
+  if(option) select(options[[...menu.children].indexOf(option)].choice);
+  const button=event.target.closest('[data-value-pill] button');
+  if(button) remove(button.parentElement.dataset.valuePill);
+ });
+ input.addEventListener('input',()=>{writeText(input.value);suggest();});
+ input.addEventListener('focus',suggest);
+ input.addEventListener('blur',hide);
+ input.addEventListener('click',()=>{if(!shown()) suggest();else placeValueChoices(menu);});
+ input.addEventListener('keyup',event=>{
+  if(shown() && ['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) placeValueChoices(menu);
+ });
+ input.addEventListener('keydown',event=>{
+  if(event.isComposing) return;
+  if(event.key==='ArrowDown' || event.key==='ArrowUp'){
+   event.preventDefault();
+   if(!shown()) suggest();
+   else highlight(Math.max(0,Math.min(options.length-1,active+(event.key==='ArrowDown' ? 1 : -1))),true);
+  }
+  if(event.key==='Backspace' && !input.value && !event.repeat){
+   const last=selected().at(-1);
+   if(last){event.preventDefault();remove(last.value);}
+  }
+  if(event.key==='Enter'){
+   event.preventDefault();
+   if(!shown() && input.value) suggest();
+   if(shown()) select(options[active].choice);
+   else if(create && input.value) select({value:input.value});
+  }
+ });
+ return (text=input.value)=>{
+  const textChanged=input.value!==text;
+  if(textChanged) input.value=text;
+  const choices=selected();
+  const previous=[...pills.children];
+  if(choices.length!==previous.length || choices.some(({value,label},index)=>
+     previous[index].dataset.valuePill!==value || previous[index].firstElementChild.textContent!==label)){
+   pills.replaceChildren(...choices.map(({value,label})=>{
+    const pill=valuePickerTemplate.querySelector('[data-value-pill]').cloneNode(true);
+    pill.dataset.valuePill=value;pill.firstElementChild.textContent=label;
+    pill.lastElementChild.setAttribute('aria-label','Remove '+label);
+    return pill;
+   }));
+  }
+  if(textChanged && document.activeElement===input) suggest();
+  else if(shown()) placeValueChoices(menu);
+ };
+}
 function bindListTags(){
  const chips=content.querySelector('#list-tag [data-tag-filter-chips]');
  const choose=tag=>setListTagSelection([...new Set([...selectedTags,tag])]);
@@ -5451,8 +5673,8 @@ function tagRequest(key,keeper,id){
  }
  return tagRequests.get(key);
 }
-function pendingTags(key){
- const tags=new Set(listTags(rowIn(content,key)));
+function pendingTags(key,item=rowIn(content,key)){
+ const tags=new Set(listTags(item));
  for(const edit of tagSaves.get(key)?.edits ?? []){
   const tag=normalizeListTag(edit.words);
   if(edit.action==='remove-tag') tags.delete(tag);
@@ -5469,6 +5691,69 @@ function showTagEditorStatus(key,editor=listTagEditor(rowIn(content,key))){
  status.hidden=!error;
  pending.textContent=count===1 ? 'Saving tag…' : count ? count+' tag edits pending.' : '';
  pending.hidden=!count;
+}
+function tagRows(key){
+ const overlay=activeListCard?.item;
+ return [rowIn(content,key),overlay?.dataset.key===key ? overlay : null].filter(Boolean);
+}
+function syncTagEditors(key){
+ for(const item of tagRows(key)){
+  showTagEditorStatus(key,listTagEditor(item));
+  const editor=item.querySelector('[data-open-tag-editor]');
+  if(editor){
+   showTagEditorStatus(key,editor);
+   editor.drawTags(tagDrafts.get(key)?.text ?? '');
+  }
+ }
+}
+function mountOpenTagEditor(item){
+ if(!item) return;
+ const cell=item.querySelector('[data-label="Item"]');
+ const current=cell.querySelector('[data-open-tag-editor]');
+ if(item.dataset.state==='Closed'){current?.remove();return;}
+ if(current?.drawTags) return;
+ current?.remove();
+ const editor=document.querySelector('#list-open-tag-editor').content.firstElementChild.cloneNode(true);
+ const field=valuePickerTemplate.firstElementChild.cloneNode(true),input=field.querySelector('input');
+ const key=item.dataset.key,id=item.querySelector('.list-toggle').id+'-tags';
+ const option=tag=>({value:tag,label:tag});
+ const selected=()=>pendingTags(key,item).map(tag=>({value:tag,label:tag.startsWith('#') ? tag : '#'+tag}));
+ input.placeholder='+ tag';
+ input.value=tagDrafts.get(key)?.text ?? '';
+ const status=editor.querySelector('[data-tag-error]'),pending=editor.querySelector('[data-tag-pending]');
+ status.id=id+'-error';pending.id=id+'-pending';
+ input.setAttribute('aria-describedby',status.id+' '+pending.id);
+ editor.prepend(field);cell.append(editor);
+ editor.addEventListener('click',event=>event.stopPropagation());
+ editor.drawTags=bindValuePicker(field,{
+  label:'Edit item tags',id,mode:'many',values:()=>[...tagCatalog].map(option),selected,
+  create:text=>{
+   const tag=normalizeListTag(text);
+   if(tag && tag!=='none' && !text.includes(',') && !tagControlOrSurrogate.test(text) &&
+      !tagCatalog.has(tag) && !pendingTags(key,item).includes(tag))
+    return {value:text,label:'Create "'+tag+'"'};
+  },
+  change:(next,query)=>{
+   const before=selected();
+   const added=next.find(choice=>!before.some(old=>old.value===choice.value));
+   if(added) void queueTagSave(key,'add-tag',added.value,{query});
+   else{
+    const removed=before.find(choice=>!next.some(value=>value.value===choice.value));
+    if(removed) void queueTagSave(key,'remove-tag',removed.value);
+   }
+  },
+  writeText:text=>{
+   tagDrafts.set(key,{text});
+   tagErrors.delete(key);
+   showTagEditorStatus(key,editor);
+  },
+ });
+ input.addEventListener('focus',()=>{
+  const [keeper,identity]=key.split('/');
+  void Promise.resolve(tagRequest(key,keeper,identity)).catch(()=>{});
+ },{once:true});
+ showTagEditorStatus(key,editor);
+ editor.drawTags();
 }
 // List 1088: the Tags cell of each row holds the tag field; it binds at its first focus.
 function mountTagEditor(item){
@@ -5559,19 +5844,19 @@ function freshListRequest(prefix){
  const nonce=Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
  return prefix.replace(/\.[a-f0-9]{32}$/,'')+'.'+nonce;
 }
-function queueTagSave(key,action,tag,{undo=false}={}){
- const edit={action,words:tag};
+function queueTagSave(key,action,tag,{undo=false,query=''}={}){
+ const edit={action,words:tag,query};
  const draft=tagDrafts.get(key);
  const queue=tagSaves.get(key) ?? {tail:Promise.resolve(),edits:[]};
  tagSaves.set(key,queue);
  queue.edits.push(edit);
  tagErrors.delete(key);
  startListSave();
- showTagEditorStatus(key);
+ syncTagEditors(key);
  queue.tail=queue.tail.then(()=>saveListTag(key,edit,draft,undo)).finally(()=>{
   queue.edits.shift();
   if(!queue.edits.length) tagSaves.delete(key);
-  showTagEditorStatus(key);
+  syncTagEditors(key);
   saving--;
   refreshAfterListSave(true);
  });
@@ -5586,7 +5871,7 @@ async function readTagResult(response){
 }
 async function saveListTag(key,edit,draft,undo){
  const [keeper,id]=key.split('/');
- const {action,words}=edit;
+ const {action,words,query}=edit;
  const fields=tagRequest(key,keeper,id);
  let request='',result,saved=false;
  try{
@@ -5611,6 +5896,8 @@ async function saveListTag(key,edit,draft,undo){
    }
   }
   if(tagSaves.get(key).edits.at(-1)===edit) tagErrors.set(key,message);
+  if(query && tagDrafts.get(key)===draft && !result?.tags.includes(normalizeListTag(words)))
+   tagDrafts.set(key,{text:query});
  }
  const tags=result?.tags;
  const item=rowIn(content,key),editor=listTagEditor(item);
@@ -5618,8 +5905,8 @@ async function saveListTag(key,edit,draft,undo){
   tagDrafts.delete(key);
   if(editor) editor.querySelector('[data-tag-input]').value='';
  }
- if(item && tags) tableView.preserveRecordRowTop(()=>{
-  updateListTags(item,tags,listOwnsFocus());
+ if(tags) tableView.preserveRecordRowTop(()=>{
+  for(const row of tagRows(key)) updateListTags(row,tags,listOwnsFocus());
   tableView.apply();
  });
  if(action==='remove-tag'){
@@ -5685,6 +5972,11 @@ const isParked=data=>data.parked==='true' || data.parked===deliveryParking;
 const itemMarks=data=>JSON.parse(data.marks || '[]');
 const chipByMark=''' + json.dumps(CHIP_BY_MARK) + r''';
 const markTones=''' + json.dumps(MARK_TONES) + r''';
+const primaryMarkByState=''' + json.dumps(PRIMARY_MARK_BY_STATE) + r''';
+function primaryMark(state,marks){
+ const mark=primaryMarkByState[state];
+ return marks.includes(mark) ? mark : undefined;
+}
 const questionNeedsRead=data=>data.questionItem!==undefined &&
  (data.state==='Answered' || data.unreadAnswer==='true');
 const chipFor=data=>{
@@ -5695,7 +5987,7 @@ const chipFor=data=>{
  const marks=itemMarks(data);
  if(isQuestion(data)) return questionChipFor(data,parked,unreadAnswer);
  if(data.state==='Closed') return 'closed';
- if(data.openFollowup==='true' && !parked) return 'working';
+ if(data.openFollowup==='true' && !parked) return chipByMark[primaryMark(data.state,marks)] ?? 'working';
  if(marks.includes('New answer') && (unreadAnswer || !parked)) return 'answered';
  if(unreadAnswer || data.openAsk==='true') return 'needs-me';
  return parked ? 'parked' : (chipByMark[marks[0]] ?? chipByState[data.state]);
@@ -5714,7 +6006,7 @@ function questionChipFor(data,parked,unreadAnswer){
 const questionPills=''' + json.dumps({chip.value: [chip.label, tone] for chip, tone in QUESTION_PILLS.items()}) + r''';
 const questionChips=new Set(''' + json.dumps([chip.value for chip in QUESTION_CHIPS]) + r''');
 const questionTypeChips=new Set(''' + json.dumps([chip.value for chip in QUESTION_TYPE_CHIPS]) + r''');
-/** Name the chip of an open question item in its pill, as row_state_badge does. */
+/** Show the chip in the state pill of an open question item. */
 function showQuestionPill(item){
  if(itemMarks(item.dataset).length) return;
  const pill=questionPills[chipFor(item.dataset)];
@@ -6083,6 +6375,14 @@ function scheduleParkExpiry({readAt},requestStarted){
  schedule();
 }
 const drafts=inlineHost?.listDrafts ?? new Map();
+const listImageDrafts=window.pasteImageWords?.draftStorage('studio');
+for(const [key,draft] of listImageDrafts?.restore() ?? []){
+ if(!drafts.has(key)) drafts.set(key,{...draft,unconfirmed:new Set(draft.unconfirmed)});
+}
+function setListDraft(key,draft){
+ drafts.set(key,draft);
+ listImageDrafts?.save(key,{...draft,unconfirmed:[...(draft.unconfirmed ?? [])]},draft.words,draft.schedule?.words);
+}
 const repairRequests=(()=>{
  const records=new Map(),active=new Set();
  const namespace=location.origin+'/console/list-not-fixed-v1/';
@@ -6094,7 +6394,7 @@ const repairRequests=(()=>{
   if(typeof record?.payload?.body!=='string' || typeof record.payload.request!=='string' ||
      !/^[a-f0-9]{24}$/.test(record.hold) || typeof record.draft?.words!=='string') throw new Error(storageError);
   records.set(key,record);
-  if(!drafts.has(key)) drafts.set(key,record.draft);
+  if(!drafts.has(key)) setListDraft(key,record.draft);
  }
  try{
   for(const name of Object.keys(sessionStorage)){
@@ -6129,12 +6429,12 @@ const repairRequests=(()=>{
  function complete(key,id,delivered){
   const record=stored(key);
   if(record?.payload.request!==id) return false;
-  try{sessionStorage.removeItem(namespace+key);}catch{throw new Error(storageError);}
-  records.delete(key);
   const draft=drafts.get(key);
   const clearDraft=delivered && draft?.stamp===record.payload.stamp && draft.words===record.payload.words;
   if(clearDraft)
-   drafts.set(key,{...draft,words:''});
+   setListDraft(key,{...draft,words:''});
+  try{sessionStorage.removeItem(namespace+key);}catch{throw new Error(storageError);}
+  records.delete(key);
   return clearDraft;
  }
  const receiptState=(result,id)=>result?.not_fixed_receipt?.request===id ? result.not_fixed_receipt.state : '';
@@ -6264,9 +6564,11 @@ function restoreEvidenceDetails(fresh){
  }
 }
 function matchesWords(data,search){
+ const marks=itemMarks(data);
+ const state=primaryMark(data.state,marks) ?? data.state;
  const text=field=>field==='parkingLabel' ? (isParked(data) ? parkedSearchLabel : '') :
-  field==='state' ? stateSearchText[data.state] :
-  field==='marks' ? itemMarks(data).map(mark=>markSearchText[mark]).join(' ') : data[field] || '';
+  field==='state' ? stateSearchText[state] :
+  field==='marks' ? marks.map(mark=>markSearchText[mark]).join(' ') : data[field] || '';
  return searchFields.some(([field,pattern])=>pattern && text(field).includes(search.replace(pattern,''))) ||
   fuzzyMatches(search,searchFields.map(([field])=>text(field)));
 }
@@ -6317,6 +6619,14 @@ function syncUnread(item,form,unread,unreadSort){
  }
  syncSuggestedAction(item,form);
 }
+function showListDraftCopy(view,item,words,editable){
+ view.showDraftCopy(words,editable);
+ const field=recordDetails(item)?.querySelector('textarea[data-review-draft]:not([data-paste-image])');
+ if(field){
+  field.dataset.pasteImage='';
+  writePastedWords(field,field.value);
+ }
+}
 function installListDetail(item,view=tableView){
   const detail=recordDetails(item);
   if(!detail.childNodes.length || detail.querySelector('[data-list-loading]')){
@@ -6329,7 +6639,7 @@ function installListDetail(item,view=tableView){
   if(form && !form.retainDraft) bindFeedbackForm(form,view);
   for(const card of detail.querySelectorAll('[data-studio-question-card]')) if(!card.dataset.loaded) void loadStudioQuestion(item,card,view);
   for(const card of detail.querySelectorAll('[data-studio-change]')) bindLinkedChange(card,view);
-  view.showDraftCopy(drafts.get(item.dataset.key)?.words,form?.elements.words?.type==='textarea');
+  showListDraftCopy(view,item,drafts.get(item.dataset.key)?.words,form?.elements.words?.type==='textarea');
 }
 
 const linkedChangeLoads=new WeakMap();
@@ -6542,13 +6852,15 @@ function showListState(item,value,marks=item.dataset.marks){
  if(marks!==undefined) item.dataset.marks=marks;
  if(value==='Closed' || value==='Delivered') item.dataset.marks='[]';
  const badge=item.querySelector('.list-row .list-state');
- badge.textContent=value;
- badge.className='list-state '+(''' + json.dumps(STATE_TONES) + r'''[value] || 'muted');
  const savedMarks=itemMarks(item.dataset);
+ const primary=primaryMark(value,savedMarks);
+ badge.textContent=primary ?? value;
+ badge.className='list-state '+(markTones[primary] ?? (''' + json.dumps(STATE_TONES) + r'''[value] || 'muted'));
  const cell=badge.closest('[data-label="State"]');
  cell?.querySelectorAll('[data-item-mark]').forEach(pill=>pill.remove());
  let previous=badge;
  for(const mark of savedMarks){
+  if(mark===primary) continue;
   const pill=document.createElement('span');
   pill.className='list-state '+markTones[mark];
   pill.textContent=mark;
@@ -6563,7 +6875,7 @@ function showListState(item,value,marks=item.dataset.marks){
  const waits=cell?.querySelector('[data-list-waits]');
  if(waits) waits.hidden=!savedMarks.includes('Blocked');
  const sortValues=JSON.parse(item.dataset.sortValues);
- sortValues[4]=value.toLowerCase();
+ sortValues[4]=(primary ?? value).toLowerCase();
  item.dataset.sortValues=JSON.stringify(sortValues);
  return badge;
 }
@@ -6873,7 +7185,10 @@ const tableView=createRecordTable({content:()=>content,
  keepItemOnMissingLink:true,
  rememberItem:item=>{
   resetTitleEditor(item.querySelector('[data-title-editor]'));
-  if(!recordIsOpen(item)) unmountTitleControls(item);
+  if(!recordIsOpen(item)){
+   unmountTitleControls(item);
+   item.querySelector('[data-open-tag-editor]')?.remove();
+  }
   recordDetails(item).querySelector('[data-feedback-form]')?.retainDraft?.();
  },
  itemRevision:item=>item.dataset.detailRevision,
@@ -6901,6 +7216,7 @@ const tableView=createRecordTable({content:()=>content,
   showListTagSelection(active,[...rows,...closedPending],matches);
   showFilterPills();
   mountTitleControls(tableView.openItem);
+  mountOpenTagEditor(tableView.openItem);
   placeUndoNotices();
  },
  eligibleChip:(data,search,{filters})=>{
@@ -7202,10 +7518,10 @@ function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
  const label=panel.querySelector('[data-repeat-field]');
  const {start='',rule='',repeatStart,repeatText,repeatZone,repeatOffset,revision}=panel.dataset;
  const number=Number(panel.dataset.run || 0);
- const savedWords=words.value;
+ const savedWords=readPastedWords(words);
  const currentDraft=draft?.revision===revision && draft.number===number ? draft : undefined;
  until.value=currentDraft?.until ?? start;
- words.value=currentDraft?.words ?? savedWords;
+ writePastedWords(words,currentDraft?.words ?? savedWords);
  let pickerUntil=until.value,editedUntil=currentDraft?.until;
  const draftUntil=()=>until.value===pickerUntil ? editedUntil : until.value;
  const startChanged=()=>!start || (draftUntil()!==undefined && start!==until.value);
@@ -7254,7 +7570,7 @@ function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
  }
  function update(){
   const at=scheduleDate(until.value);
-  select.hidden=label.hidden=!words.value.trim() || !at;
+  select.hidden=label.hidden=!readPastedWords(words).trim() || !at;
   custom.hidden=select.hidden || choice!=='custom';
   const repeat=repeatChange(at);
   status.textContent=select.hidden ? '' : repeatStartError(repeat,startChanged());
@@ -7272,7 +7588,7 @@ function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
  words.addEventListener('input',()=>{
   update();edit();
   const summary=menu.querySelector('[data-later-summary]');
-  summary.textContent=summary.textContent.replace(/^(Starts|Parks until) /,words.value.trim() ? 'Starts ' : 'Parks until ');
+  summary.textContent=summary.textContent.replace(/^(Starts|Parks until) /,readPastedWords(words).trim() ? 'Starts ' : 'Parks until ');
  });
  until.addEventListener('input',event=>{
   if(event.detail?.edited!==false && until.value!==pickerUntil) editedUntil=until.value;
@@ -7299,14 +7615,15 @@ function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
    const date=draftUntil();
    const changes={};
    if(date!==undefined && date!==start) changes.until=date;
-   if(words.value!==savedWords) changes.words=words.value;
+   const draftWords=readPastedWords(words);
+   if(draftWords!==savedWords) changes.words=draftWords;
    if(repeatEdited) changes.repeat={choice,rule:customRule};
    if(Object.keys(changes).length) return {revision,number,...changes};
   },
   retainDate:()=>{pickerUntil=editedUntil=until.value;},
   data:(action)=>{
    const repeat=action==='schedule' ? repeatChange(scheduleDate(until.value)) : undefined;
-   return {number,revision,scope:'',repeat,words:words.value.trim(),startChanged:startChanged()};
+   return {number,revision,scope:'',repeat,words:readPastedWords(words).trim(),startChanged:startChanged()};
   },
   applySeriesRepeat:data=>{
    if(data.scope==='this'){
@@ -7318,7 +7635,7 @@ function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
   },
   scheduled:!!(start || rule),
   repeating:!!rule,
-  words:()=>words.value.trim(),
+  words:()=>readPastedWords(words).trim(),
   scope:(action,data)=>chooseScheduleScope(menu.hidden ? form : menu,
    {number,canEditFollowing:panel.hasAttribute('data-following'),removing:action==='remove',
     parking:action==='park' || action==='park-until-delivered',
@@ -7445,6 +7762,7 @@ function bindFeedbackForm(form,view=tableView){
    }
   };
   const words=form.elements.words,until=form.elements.until;
+  const noWords=()=>!words.value.trim() && !window.pasteImageWords?.hasImages(words);
   const tell=form.querySelector('[value="tell"]'),ask=form.querySelector('[value="question"]');
   const notFixed=form.querySelector('[value="not works"]');
   const repairReceiver=sendReceiver(notFixed);
@@ -7473,7 +7791,7 @@ function bindFeedbackForm(form,view=tableView){
     notFixed.disabled=!canReject || Boolean(form.dataset.sending) || repairRequests.sending(key);
    }
    if(!tell){
-    if(ask) ask.disabled=Boolean(form.dataset.sending) || !words.value.trim();
+    if(ask) ask.disabled=Boolean(form.dataset.sending) || noWords();
     return;
    }
    const retry=matching('tell');
@@ -7487,7 +7805,7 @@ function bindFeedbackForm(form,view=tableView){
    tell.dataset.sendReceiver=name;
    words.placeholder=wordsLabel;
    words.setAttribute('aria-label',wordsLabel);
-   tell.disabled=closed || Boolean(form.dataset.sending) || !words.value.trim();
+   tell.disabled=closed || Boolean(form.dataset.sending) || noWords();
    if(ask){
     ask.textContent=split ? 'Ask '+askReceiver : 'Ask question';
     if(askReceiver==null) ask.removeAttribute('data-send-receiver');
@@ -7506,7 +7824,7 @@ function bindFeedbackForm(form,view=tableView){
    ...signed,
    request:signed.request+'.'+Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join(''),
   });
-  const draft=drafts.get(key);if(draft) words.value=draft.words;
+  const draft=drafts.get(key);if(draft) writePastedWords(words,draft.words);
   let draftStamp=draft?.stamp ?? 0;
   const unconfirmed=draft?.unconfirmed ?? new Set();
   const parkSettings=()=>JSON.parse(content.dataset.parking);
@@ -7517,7 +7835,7 @@ function bindFeedbackForm(form,view=tableView){
   const onParkClose=view===tableView ? undefined : refreshAfterOverlayPark;
   const scheduleEditor=form.querySelector('[data-schedule-template]')
    ? bindScheduleFields(form,until,zone,draft?.schedule,edit,onParkClose) : null;
-  const matching=(action,scheduleKey)=>[...unconfirmed].findLast(attempt=>attempt.words===words.value &&
+  const matching=(action,scheduleKey)=>[...unconfirmed].findLast(attempt=>attempt.words===readPastedWords(words) &&
    (attempt.action==='park-until-delivered' || attempt.until===until.value) &&
    (scheduleKey===undefined || attempt.scheduleKey===scheduleKey) &&
    (action===undefined || attempt.action===action));
@@ -7546,7 +7864,7 @@ function bindFeedbackForm(form,view=tableView){
   const retainDraft=()=>{
    const latest=drafts.get(key);
    if(retiredDraft || latest?.stamp>draftStamp) return;
-   drafts.set(key,{words:waitingForm ? latest?.words ?? '' : words.value,
+   setListDraft(key,{words:waitingForm ? latest?.words ?? '' : readPastedWords(words),
     stamp:draftStamp,unconfirmed,schedule:waitingForm ? latest?.schedule : scheduleEditor?.draft()});
    identity(matching() ?? fresh);
   };
@@ -7563,8 +7881,8 @@ function bindFeedbackForm(form,view=tableView){
    catch(error){showActionFailure(notice,error.message);}
   };
   form.clearSentWords=(stamp,sent)=>{
-   if(draftStamp!==stamp || words.value!==sent) return;
-   words.value='';syncTell();
+   if(draftStamp!==stamp || readPastedWords(words)!==sent) return;
+   writePastedWords(words,'');syncTell();
   };
   const clearSentDraftFields=(stamp,sent)=>{
    form.clearSentWords(stamp,sent);
@@ -7579,7 +7897,7 @@ function bindFeedbackForm(form,view=tableView){
   const clearSavedDraft=(stamp,sent)=>{
    const latest=drafts.get(key);
    if(latest?.stamp!==stamp || latest.words!==sent) return;
-   drafts.set(key,{...latest,words:''});
+   setListDraft(key,{...latest,words:''});
    clearSentDraftFields(stamp,sent);
    persistDraft();
   };
@@ -7620,7 +7938,7 @@ function bindFeedbackForm(form,view=tableView){
    const saveAttempt=questionRead ? newSaveAttempt() : '';
    if(questionRead && view===tableView && studioQuestionUpdateIsPending(current)) return;
    if(action==='question' && view===tableView && studioQuestionUpdateIsPending(current)){
-    if(!words.value.trim()) return;
+    if(noWords()) return;
     showStudioQuestionUpdate(current);
     const nextForm=recordDetails(current).querySelector('[data-question-read]');
     if(nextForm!==form) nextForm?.submitFollowupAfterUpdate();
@@ -7639,12 +7957,12 @@ function bindFeedbackForm(form,view=tableView){
     (parks || scheduleWrite || action==='works' || action==='remove' || action==='read' || rejectsRepair);
    const usesWords=action==='tell' || action==='question' || rejectsRepair;
    const saveAction=changesParking || action==='read' || action==='remove' || action==='works';
-   const readReceiver=questionRead && words.value.trim() ? form.dataset.readReceiver : null;
+   const readReceiver=questionRead && !noWords() ? form.dataset.readReceiver : null;
    const receiver=readReceiver ?? sendReceiver(submitter ?? tell);
    const heldSave=saveAction && content.dataset.undoEnabled==='true';
    const asksQuestion=action==='question';
    if(rejectsRepair && repairRequests.sending(key)) return;
-   const submittedWords=rejectsRepair ? normalizeRepairWords(words.value) : words.value.trim();
+   const submittedWords=rejectsRepair ? normalizeRepairWords(readPastedWords(words)) : readPastedWords(words).trim();
    if((action==='tell' || asksQuestion) && !submittedWords) return;
    if(parkForDelivery && scheduleEditor?.words()){
     scheduleEditor.showError('Clear the instruction to park until delivery.');return;
@@ -7673,7 +7991,7 @@ function bindFeedbackForm(form,view=tableView){
     }
    }
    if(changesParking) closeDateTimePicker(form.querySelector('[data-later-menu]'),false);
-   const attempt=retry ?? {...fresh,action,words:words.value,until:until.value,parkingTime,scheduleKey};
+   const attempt=retry ?? {...fresh,action,words:readPastedWords(words),until:until.value,parkingTime,scheduleKey};
    identity(attempt);
    const data=new URLSearchParams(new FormData(form));data.set('action',parkForDelivery ? 'park' : action);
    if(action==='read' && attempt.changeRead) data.set('change_read',attempt.changeRead);
@@ -7710,9 +8028,9 @@ function bindFeedbackForm(form,view=tableView){
     unconfirmed.delete(attempt);
     const latest=drafts.get(key);
     if(draftStamp!==stampAtSubmit || latest?.stamp!==stampAtSubmit) return;
-    const clearWords=remove && latest.words===attempt.words && words.value===attempt.words;
-    if(clearWords) words.value='';
-    drafts.set(key,{...latest,words:clearWords ? '' : latest.words,
+    const clearWords=remove && latest.words===attempt.words && readPastedWords(words)===attempt.words;
+    if(clearWords) writePastedWords(words,'');
+    setListDraft(key,{...latest,words:clearWords ? '' : latest.words,
      schedule:clearSchedule ? undefined : latest.schedule});
     retiredDraft=true;
     if(clearWords) persistDraft();
@@ -8146,7 +8464,7 @@ function bindFeedbackForm(form,view=tableView){
      if(nextForm && !stale){
       bindFeedbackForm(nextForm,view);
       if(currentRequest())
-       view.showDraftCopy(drafts.get(key)?.words,nextForm.elements.words?.type==='textarea');
+       showListDraftCopy(view,item,drafts.get(key)?.words,nextForm.elements.words?.type==='textarea');
      }
     });
     if(!stale && focusUnpark && listOwnsFocus() &&
@@ -8398,7 +8716,7 @@ document.addEventListener('submit',async event=>{
  const data=new URLSearchParams(new FormData(form));
  const feedback=recordDetails(item)?.querySelector('[data-feedback-form] textarea[name=words]');
  data.set('page',location.href);
- data.set('words',feedback?.value ?? drafts.get(key)?.words ?? '');
+ data.set('words',feedback ? readPastedWords(feedback) : drafts.get(key)?.words ?? '');
  const wordsPath={path:form.action,go:true};
  button.disabled=true;
  startListSave();
@@ -9075,6 +9393,7 @@ async function showListCard(link,key){
   listOverlay.append(table);
   card.item=item;
   card.view=listOverlayView(item,source);
+  mountOpenTagEditor(item);
   installListDetail(item,card.view);
   const question=fallback?.querySelector('[data-review-form]');
   if(fallback?.dataset.loaded==='ready' && question) bindStudioQuestion(item,fallback,question,card.view);
@@ -9106,6 +9425,15 @@ function studioReviewCard(link,row){
  return new URL(reviewPagePath+'?'+new URLSearchParams({body:key,view:'card',from:studioCardSource}),location.href).href;
 }
 const titleSaves=new Set();
+function setTitleText(title,text){
+ const pencil=title.closest('[data-title-line]')?.querySelector('[data-edit-title]');
+ if(!pencil){title.textContent=text;return;}
+ const lastWord=text.match(/\S+\s*$/)?.index ?? 0;
+ const tail=document.createElement('span');
+ tail.dataset.titleTail='';
+ tail.append(text.slice(lastWord),pencil);
+ title.replaceChildren(text.slice(0,lastWord),tail);
+}
 function mountTitleControls(item){
  if(!item?.dataset.titleRequest) return;
  const cell=item.querySelector('[data-label="Item"]');
@@ -9119,10 +9447,14 @@ function mountTitleControls(item){
  const title=cell.querySelector('strong');
  title.before(controls);
  controls.querySelector('[data-title-line]').prepend(title);
+ setTitleText(title,title.textContent);
 }
 function unmountTitleControls(item){
  const controls=item.querySelector('[data-title-controls]');
- if(controls) controls.replaceWith(controls.querySelector('strong'));
+ if(!controls) return;
+ const title=controls.querySelector('strong');
+ title.textContent=title.textContent;
+ controls.replaceWith(title);
 }
 function resetTitleEditor(form,focus=false){
  if(!form || form.hidden) return;
@@ -9165,7 +9497,7 @@ function showListTitle(key,title,titleSort){
  keepRowBelowHeader(()=>{
   for(const item of [row,overlay?.dataset.key===key ? overlay : null]){
    if(!item) continue;
-   item.querySelector('[data-label="Item"] strong').textContent=title;
+   setTitleText(item.querySelector('[data-label="Item"] strong'),title);
    item.dataset.title=normalizeWords(title);
    const sort=JSON.parse(item.dataset.sortValues);
    sort[3]=titleSort;item.dataset.sortValues=JSON.stringify(sort);

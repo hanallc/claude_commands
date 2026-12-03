@@ -51,7 +51,7 @@ from scripts.production import list_exchange
 from scripts.production.staff_test_support import fixture_member
 from scripts.production import change_review, change_routing, footer_counts, investigation, investigation_items, next_item, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, page_frame, record_table, review_items, review_page
-from scripts.review_links import image_store, page_version, question_path, question_record, reply_proofs, review_link
+from scripts.review_links import image_store, page_version, pasted_image, question_path, question_record, reply_proofs, review_link
 from scripts.review_links import decision_items, list_page, send_hold, test_change_page
 from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_save_bug, review_submissions
 from scripts.review_links.browser_test_support import (
@@ -2391,15 +2391,28 @@ function installCardTransport(view){
         change, words = 'page-owner/C1', 'Adjust the spacing.'
         _ = review_page.submit(self.root, self.body(change, 'feedback', words), self.status)
 
+        image_name = 'a' * 20 + '.png'
+        image_path = '/srv/attachments/pasted/' + image_name
+        image_change, image_words = 'page-owner/C2', 'Check the image.'
+        _ = review_page.submit(self.root, self.body(image_change, 'feedback', f'Image: {image_path}\n{image_words}'),
+                               self.status)
+        code_line = 'Image: /srv/attachments/pasted/' + 'b' * 20 + '.png'
+        log_image = '/srv/attachments/pasted/' + 'c' * 20 + '.png'
+        labels = ('feedback: ', 'Marked read: ', 'followup: ', 'Superseded followup: ', 'Approve: ', 'Decline: ',
+                  'approved, assigned to linus: ', 'Later until 2026-12-03T15:00-05:00: ', 'works: ', 'not works: ')
+        for label in labels:
+            change_review.record_review_log(self.fixture.review_list, 'C2',
+                f'{label}```text\n{code_line}\n```\nImage: {log_image}', self.fixture.production)
         page = browser_markup(self.root)
-        cases = json.dumps([(equal, [long_title]), (distinct, [title, ask]), (change, [words])])
+        cases = json.dumps([(equal, [long_title], ''), (distinct, [title, ask], ''), (change, [words], ''),
+                            (image_change, [image_words], image_path)])
         probe = r'''<script>
 (async()=>{
  const failures=[];
  try{
   frameElement.style.width='1280px';frameElement.style.height='820px';
   document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();
-  for(const [key,phrases] of CASES){
+  for(const [key,phrases,path] of CASES){
    const row=document.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
    if(!row) throw new Error('The row is missing: '+key);
    row.querySelector('.list-toggle').click();
@@ -2412,13 +2425,30 @@ function installCardTransport(view){
    if(!fixtureBodies[key].includes('data-review-summary') || detail.querySelector('[data-review-summary]'))
     failures.push(key+': the response summary stays outside the card.');
    const shown=detail.innerText;
+   if(path){
+    const url='/console/pasted-image?name='+path.split('/').pop();
+    if(shown.includes(path) || !detail.querySelector('a[data-image-zoom][href="'+url+'"] img'))
+     failures.push(key+': the feedback shows an image preview without the raw path.');
+   }
    for(const phrase of phrases){
     if(shown.split(phrase).length!==2) failures.push(key+': the card shows '+phrase+' once.');
+   }
+   if(path){
+    for(const label of LOG_LABELS){
+     const entry=[...detail.querySelectorAll('[data-log-index]')].find(row=>
+      row.querySelector('span')?.textContent.startsWith(label+'```text'));
+     const previews=[...entry?.querySelectorAll('a[data-image-zoom]') ?? []].map(link=>link.getAttribute('href'));
+     if(!entry?.textContent.includes(CODE_LINE) || entry.textContent.includes(LOG_PATH) ||
+        JSON.stringify(previews)!==JSON.stringify([LOG_URL]))
+      failures.push(label+'the Review log keeps the fenced line and shows only the attachment: '+JSON.stringify(previews));
+    }
    }
   }
  }catch(error){failures.push(String(error));}
  await fixtureFetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();</script>'''.replace('CASES', cases)
+})();</script>'''.replace('CASES', cases).replace('LOG_LABELS', json.dumps(labels)).replace(
+            'CODE_LINE', json.dumps(code_line)).replace('LOG_PATH', json.dumps(log_image)).replace(
+            'LOG_URL', json.dumps('/console/pasted-image?name=' + 'c'*20 + '.png'))
         markup = page.replace('</body>', probe+'</body>').encode()
         self.assertEqual(self.firefox_probe_results(markup), [[]])
 
@@ -9126,10 +9156,20 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         question = self.question()
         ready = self.investigation()
         keys = (question,'page-owner/C1',f'investigation/{ready.owner}/{ready.id}',*decisions)
-        for key in keys:
+        image_name = 'a' * 20 + '.png'
+        image_path = '/srv/attachments/pasted/' + image_name
+        with_image = self.question('Does the legend overlap the chart?')
+        prompt = 'Check the second case.'
+        cases = [*((key, prompt) for key in keys), (with_image, f'{prompt}\nImage: {image_path}')]
+        for key, words in cases:
             with self.subTest(key=key):
                 item = next(item for item in review_items.read(self.root) if item.key == key)
-                delivery, result = review_page.submit(self.root,self.body(key,'question','Check the second case.'),self.status)
+                if key == with_image:
+                    snapshot = review_page.build_snapshot(self.root)
+                    request_body = self.card_body(snapshot, key, 'question', words)
+                    delivery, result = review_page.submit(self.root, request_body, self.status, snapshot=snapshot)
+                else:
+                    delivery, result = review_page.submit(self.root, self.body(key, 'question', words), self.status)
                 expected_answer = 'question saved' if item.type == review_items.ReviewType.CHANGE else 'question sent'
                 self.assertEqual(result, expected_answer)
                 self.assertIsInstance(delivery,change_page.MessageDelivery)
@@ -9139,6 +9179,12 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 change_page.deliver(delivery,self.status)
                 pending = next(item for item in review_items.read(self.root) if item.key == key)
                 self.assertEqual(pending.state, review_items.ReviewState.WAITING)
+                if key == with_image:
+                    assert isinstance(pending.source, review_items.QuestionSource)
+                    saved = pending.source.record.item.get('followup')
+                    assert saved is not None
+                    self.assertEqual(saved['text'], words)
+                    self.assertIn(f'\n{words}\nAnswer with this command:', delivery.message)
                 if item.type == review_items.ReviewType.CHANGE:
                     self.assertEqual(pending.actions, ())
                     self.assertNotIn('value="question"', review_page.build_snapshot(self.root).body(key).decode())
@@ -9158,6 +9204,10 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 self.assertEqual(returned.state, review_items.ReviewState.OPEN)
                 self.assertEqual(sum('The second case passes.' in entry.words for entry in returned.log),1)
                 self.assertEqual(sum('Check the second case.' in entry.words for entry in returned.log),1)
+                if key == with_image:
+                    card = review_page.build_snapshot(self.root).body(key).decode()
+                    self.assertNotIn(image_path, card)
+                    self.assertEqual(card.count(f'src="/console/pasted-image?name={image_name}"'), 2)
                 if item.type == review_items.ReviewType.CHANGE:
                     self.assertTrue(returned.for_you(now), 'The answered change is visible in Open.')
                     # Mark read returns the item to Later.
@@ -13460,8 +13510,16 @@ window.fetch=async()=>({headers:new Headers(),ok:true,text:async()=>MARKUP});
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_review_draws_the_same_body_as_the_single_card(self) -> None:
         key = 'page-owner/C1'
+        waiting_key = 'page-owner/C2'
+        image_name = 'a' * 20 + '.png'
+        image_path = '/srv/attachments/pasted/' + image_name
+        waiting_words = 'Does the legend fit <here>?'
+        delivery, _ = review_page.submit(self.root, self.body(waiting_key, 'question',
+                                         f'{waiting_words}\nImage: {image_path}'), self.status)
+        self.deliver_review_message(delivery, self.status)
         snapshot = review_page.build_snapshot(self.root)
         single = snapshot.body(key, view=review_page.ReviewBodyView.CARD).decode()
+        waiting = snapshot.body(waiting_key, view=review_page.ReviewBodyView.CARD).decode()
         probe = r"""<script>
 (async()=>{
  const failures=[];
@@ -13479,11 +13537,29 @@ window.fetch=async()=>({headers:new Headers(),ok:true,text:async()=>MARKUP});
     failures.push('Review and the single card draw different '+selector+'.');
   }
   if(!form.elements.revision.value) failures.push('The Review action has no revision.');
+  const card=document.createElement('iframe');
+  const loaded=new Promise(resolve=>card.addEventListener('load',resolve,{once:true}));
+  card.srcdoc=WAITING_CARD;
+  document.body.append(card);
+  await loaded;
+  document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();
+  const waitingRow=()=>document.querySelector('[data-key="page-owner/C2"]');
+  if(!await waitForReview(waitingRow)) throw new Error('The Waiting row is missing.');
+  const summary=waitingRow();
+  for(const [name, reason] of [['Review row',summary?.querySelector('.review-waiting-why')],
+    ['Review card',card.contentDocument.querySelector('.review-waiting-why')]]){
+   if(reason?.textContent.trim()!==WAITING_WORDS ||
+      reason.querySelector('a[data-image-zoom] img')?.getAttribute('src')!==IMAGE_URL)
+    failures.push(name+' must show the Waiting reason and an image preview: '+reason?.textContent);
+  }
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();</script>""".replace("SINGLE", json.dumps(single).replace('</', '<\\/'))
+})();</script>""".replace("SINGLE", json.dumps(single).replace('</', '<\\/')).replace(
+            'WAITING_CARD', json.dumps(waiting).replace('</', '<\\/')).replace(
+            'WAITING_WORDS', json.dumps(waiting_words)).replace(
+            'IMAGE_URL', json.dumps('/console/pasted-image?name=' + image_name))
         markup = browser_pages(snapshot, ('open',))['open'].replace('</body>', probe + '</body>')
-        self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
+        self.assertEqual(self.firefox_probe_results(pasted_image.with_assets(markup.encode())), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_review_uses_the_shared_status_with_the_real_loader(self) -> None:

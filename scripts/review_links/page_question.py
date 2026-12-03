@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from typing import Protocol
 
 from scripts.production.delivery_state import QuestionAttempt, QuestionSendState
-from scripts.review_links import change_page, question_record
+from scripts.review_links import change_page, pasted_image, question_record
 
 
 @dataclass(frozen=True)
@@ -112,7 +112,7 @@ def open_question_html(question: question_record.Question, *, asked_time_html: s
     waiting = "" if failed else " — waiting for an answer"
     return (f'<section class="page-question" data-question="{html.escape(question.question_id, quote=True)}">'
             + f'<h3>Question {html.escape(question.question_id)}{waiting}</h3>'
-            + asked_time_html + f'<p>{html.escape(question.words)}</p>'
+            + asked_time_html + pasted_image.words_html(question.words)
             + change_page.question_failure_html(failed) + '</section>')
 
 
@@ -120,6 +120,6 @@ def answered_question_html(question: question_record.Question, answer: question_
                            asked_time_html: str = "", answer_time_html: str = "", answer_mark_html: str = "") -> str:
     return (f'<section class="page-question" data-question="{html.escape(question.question_id, quote=True)}">'
             + f'<h3>Question {html.escape(question.question_id)}</h3>'
-            + asked_time_html + f'<p>{html.escape(question.words)}</p>'
+            + asked_time_html + pasted_image.words_html(question.words)
             + '<h3>Answer' + answer_mark_html + '</h3>'
-            + answer_time_html + f'<p>{html.escape(answer.text)}</p></section>')
+            + answer_time_html + pasted_image.words_html(answer.text) + '</section>')
