@@ -1615,7 +1615,8 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
         command = [cargo, 'nextest', 'run', *locked, *offline,
                    '--target-dir', str(target), *empty_policy, '--color', 'never',
                    '--message-format', 'libtest-json', '--message-format-version', '0.1', *arguments]
-    environment['CARGO_BUILD_JOBS'] = str(len(os.sched_getaffinity(0)))
+    # Let Cargo set the job count from the CPUs available to its process.
+    _ = environment.pop('CARGO_BUILD_JOBS', None)
     progress_seconds = int(str(links['progress_seconds']))
     step = 'build start'
     tail_bytes = 4096
