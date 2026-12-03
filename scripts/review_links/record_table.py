@@ -1496,7 +1496,10 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   if(revealKey!==linkedItem) revealKey='';
   else if(openItem?.dataset.key===revealKey && !openItem.hidden){
    revealKey='';
-   scrollRecordRow(openItem.querySelector('.list-row'));
+   const row=openItem.querySelector('.list-row');
+   const inset=typeof stuckPageActionsBottom==='function' ? stuckPageActionsBottom() : 0;
+   const bounds=row.getBoundingClientRect();
+   if(bounds.top<inset || bounds.bottom>innerHeight) scrollRecordRow(row);
   }
  }
  if(inlineView && (rowMotion.size || trackedRecordRow)){
