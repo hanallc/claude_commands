@@ -2260,14 +2260,17 @@ def is_hana_gpu_destination(destination: placement.PlacementDestination) -> bool
 
 
 def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: int,
-                      evidence: placement.HostEvidence | placement.EvidenceNeeded) -> placement.HostEligibility:
-    """Count grants before claim creation and keep slots for claims with pending cleanup."""
+                      evidence: placement.HostEvidence | placement.EvidenceNeeded, *,
+                      earlier_claim_ids: Iterable[str] = ()) -> placement.HostEligibility:
+    """Count grants and claims after excluding earlier steps of the requesting run."""
     claims = dict(grants)
     if isinstance(evidence, placement.FreshHostEvidence):
         for claim in (*evidence.claims, *evidence.cleanup_claims):
             _ = claims.setdefault(claim.reference.claim_id, UNPINNED)
     if isinstance(evidence, placement.HanaGpuHostEvidence):
         claims.update(evidence.claim_regions)
+    for claim_id in claims.keys() & earlier_claim_ids:
+        del claims[claim_id]
     if len(claims) >= slots:
         return placement.TemporaryExclusion("busy")
     if not isinstance(region, Pinned):
@@ -7830,10 +7833,19 @@ done
                     continue
                 hana_gpu = is_hana_gpu_destination(destination)
                 if hana_gpu:
+                    earlier_claim_ids: frozenset[str] = frozenset()
+                    if isinstance(request.run, wire.RunIdentity):
+                        earlier_claim_ids = frozenset(placement.assigned_claim_reference(saved.assignment).claim_id
+                            for saved in self.assignments.values()
+                            if saved.assignment.episode != request.episode
+                            and is_hana_gpu_destination(saved.assignment.destination)
+                            and (earlier := self.placement_requests.get(saved.assignment.episode)) is not None
+                            and earlier.run == request.run)
                     gpu_key = self.placement_host_keys.get((request.episode, destination))
                     capacity = hana_gpu_capacity(request.constraints.hana_gpu_region, gpu_grants, policy.gpu_tests.slots,
                         self.host_evidence(gpu_key) if gpu_key is not None else
-                        placement.EvidenceNeeded(placement.TARGET_READING_UNAVAILABLE))
+                        placement.EvidenceNeeded(placement.TARGET_READING_UNAVAILABLE),
+                        earlier_claim_ids=earlier_claim_ids)
                     if not isinstance(capacity, placement.AllowedHost):
                         self.placement_eligibility[request.episode] = tuple(
                             replace(item, eligibility=capacity) if item.destination == destination else item
