@@ -96,7 +96,7 @@ Every command checks holds through `target_state`. The sole holder may run its o
 
 | Command | Role |
 | --- | --- |
-| `status [--probe]` | One line per target through `format_state`, in the user's zone: `natedev: free`, `mac: held by <holder> since <HH:MM> until <HH:MM> — <why>`, `release expected <HH:MM>` for an eta, `mac: running <what> since <HH:MM>` (with `, idle since <HH:MM>` while the claim watcher has seen the Mac idle, from the claim's `idle_since`), one `running ...` part per job joined by `; `; each kept claim adds ` · kept for cleanup: <owner> <what> since <HH:MM>` (`since <Mon DD, YYYY, HH:MM TZ>` from `user_zone.shown_time(..., zone, labeled=True)` for a start before today, `kept_since_text`) to a held, free or running line, after the hold reason on a held line, where the owner is the holder session name when known, else the repository (`kept_claim_text`), and there is no timer and no automatic removal; a guest claim (claim id prefix `mac-linux-`) shows on the `mac-linux` line, which reads `mac-linux: running mac-linux <step> since <HH:MM>` while the guest claim is live; a held or running part whose holder session resolves adds ` (showrunner <name>, unit <name>)` after `since <HH:MM>`, `<name>: unreachable — <reason>`, `<name>: state unreadable — <error>`. `--probe` adds a read-only `ssh true` per `ssh` target (`offload.probe_reachability`). `/build:status` runs it. |
+| `status [--probe]` | Shows one line per target in the user's zone. See the status details below. `/build:status` runs it. |
 | `eligible --repo-root <p> --package <n> [--local <why>] [--kind <kind>] [--target <name>]` | Each target row has five tab-separated fields: name, eligibility, reason, settings path and platform. Eligibility is `eligible` or `excluded`. An eligible target has reason `-`. An SSH target has its settings path and platform (`macos` or `linux`). A local target has `-` for settings and platform. Errors print `build targets: <error>` and exit 2. |
 | `register-local --call-id <id> --pid <pid>` | A nonblocking hold check for routing. Stores no call record. |
 | `wait-local --call-id <id> [--pid <pid>] [--leave-hook <command>] [--caller <name>]` | Waits while a hold is in force. Release events wake it at once; polling checks every 15 s as a fallback. Prints the holder once and the 2 h notice once. An unmatched run adds `<speaker>: build has no run pointer (<run>); waits on <holder> hold for <purpose>.` Without a session, it adds `<speaker>: build has no session; waits on <holder> hold for <purpose>.` It prints this line once and sends the same line to the holder once. `hold_sender_timeout_seconds` limits the send to 30 seconds by default. A failed send prints `<speaker>: could not tell <holder>: <reason>` and the wait continues. A timeout reason names the limit in seconds. Invalid sender bytes use replacement characters. SIGINT and SIGTERM exit 130 and 143. From the second poll, a successful leave hook exits 75 for the free Mac. Records wait seconds and its PID for interruption, with no hold-cycle call record. |
@@ -110,10 +110,24 @@ Each loop uses its row's platform directly.
 Without a matching row, `target_platform` returns no answer and status 1.
 `eligible` supplies platform data; there is no separate platform command.
 
+- `status` shows `free`, `held by <holder> since <time>`, or `running <what> since <time>`.
+  A held line adds `until <time>` or `release expected <time>` when the record has a release time.
+  A running line adds `idle since <time>` when the watcher records idle time.
+  Status also reports `unreachable` or `state unreadable` with the reason.
+- A kept claim adds ` · kept for cleanup: <owner> <what> since <time>` to the target line.
+  Status uses the holder session name or the repository name.
+  For a claim from an earlier day, status includes the date and zone.
+- A guest claim shows on the `mac-linux` line.
+  A consumed guest slot shows `mac-linux: busy · <row> since <time>` from the saved queue state.
+  This line also applies when the claim file is missing.
+  The start time is when the queue records that the gate consumed its launch permission.
 - `command_status` collects holder sessions and calls `roster.unit_labels_for` once.
   `format_state` and `running_job_text` add the showrunner and unit through `unit_label_suffix`.
-  Missing relationships use `—`; an unknown session or failed lookup leaves the suffix absent.
-  The recorded session identifies the holder; job text and timestamps do not.
+  Missing relationships use `—`.
+  An unknown session or failed lookup leaves the suffix absent.
+  The recorded session identifies the holder.
+- `--probe` adds a read-only `ssh true` check for each SSH target.
+  It uses `offload.probe_reachability`.
 
 - `BUILD_TARGETS_POLL_S` and `BUILD_TARGETS_ESCALATE_S` replace the 15 s re-check interval and the 2 h escalation; `BUILD_TARGETS_NOW` replaces the clock. All three are test overrides.
 

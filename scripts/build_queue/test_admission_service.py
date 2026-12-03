@@ -2016,6 +2016,68 @@ class PlacementStatusTests(unittest.TestCase):
 
 
 class GuestPlacementProbeTests(unittest.TestCase):
+    def test_unsettled_guest_alerts_once_and_limits_reconcile_starts(self) -> None:
+        from scripts.alerts import switch
+        from scripts.build_queue.placement_test_support import (
+            ManualEvidenceWorker, PlacementFixture, assignment_for, consume_guest_permission, guest_gate,
+            mac_linux_and_natedev_request, publish_candidate, write_guest_launch,
+        )
+        from scripts.build_targets import mac_linux, target_config
+        from scripts.lib import conf
+
+        with (PlacementFixture(private_child_starts=True) as fixture,
+              mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker),
+              mock.patch.object(mac_linux, "reconcile_unproven", side_effect=(False, True, True)) as reconcile,
+              mock.patch.object(switch, "allowed", return_value=True),
+              mock.patch.object(fixture.server.settlement_alert_send, "send", return_value=True) as alert):
+            request = mac_linux_and_natedev_request(fixture)
+            request = replace(request, identity=replace(request.identity, what="devtools: test named"))
+            limit = target_config.unreachable_wait_seconds(conf.read("build_targets"))
+            _ = publish_candidate(fixture, request)
+            assignment = assignment_for(fixture, request)
+            holder = guest_gate(fixture, assignment)
+            grant, = consume_guest_permission(fixture, assignment, holder, proof_required=True)
+            assert isinstance(grant, wire.FirstAuthorization), grant
+            write_guest_launch(fixture, grant.claim, holder)
+
+            _ = fixture.run_pass()
+            key = fixture.server.host_evidence_key(request, assignment.destination)
+            worker = fixture.server.host_readers[key].worker
+            assert isinstance(worker, ManualEvidenceWorker)
+            self.assertEqual(worker.probe_next(), key)
+            fixture.end_owner(holder)
+            _ = fixture.run_pass()
+            self.assertEqual(worker.probe_next(), key)
+            fixture.clock.advance(1)
+            _ = fixture.run_pass()
+            self.assertEqual(worker.probe_next(), key)
+            with self.subTest("reconcile interval"):
+                self.assertEqual(reconcile.call_count, 2)
+            alert.assert_not_called()
+
+            fixture.clock.advance(limit)
+            _ = fixture.run_pass()
+            self.assertEqual(worker.probe_next(), key)
+            _ = fixture.run_pass()
+            view, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(view, wire.ViewReply)
+            guest, = (step for step in view.reading.view.running if step.assignment_target == "mac-linux")
+            with self.subTest("page evidence"):
+                self.assertIsInstance(guest.execution, execution_identity.ExecutionEvidenceUnavailable)
+                assert isinstance(guest.execution, execution_identity.ExecutionEvidenceUnavailable)
+                self.assertEqual(guest.execution.reason, "cleanup unconfirmed")
+            _ = fixture.server.alerts.submit(lambda: None).result(timeout=5)
+            with self.subTest("one alert"):
+                attempt = execution_identity.attempt_key(assignment.episode, assignment.attempt)
+                alert.assert_called_once_with("builds",
+                    f"Mac Linux cleanup unconfirmed for devtools: test named (attempt {assignment.attempt}). "
+                    + f"The guest slot is still held after {limit} seconds.", once_key=f"guest-cleanup-{attempt}")
+                fixture.clock.advance(limit)
+                _ = fixture.run_pass()
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=5)
+                alert.assert_called_once()
+            self.assertEqual(reconcile.call_count, 3)
+
     def test_an_abandoned_guest_keeps_its_slot_until_cleanup_has_proof(self) -> None:
         from scripts.build_queue.placement_test_support import (
             ManualEvidenceWorker, PlacementFixture, assignment_for, consume_guest_permission, guest_gate,

@@ -347,15 +347,20 @@ At or after the deadline, it shows `not confirmed`.
 The Builds page shows both attempts in Running with the recorded job, unit, and caller.
 The page shows the guest attempt name and `cleanup unconfirmed` above Running when the terminal report needs cleanup or both local owners end.
 This also applies when the start report is missing.
+The page also shows `cleanup unconfirmed` when a guest slot needs end proof for `unreachable_wait_seconds`.
+The queue sends one Placement recovery alert to builds for that attempt.
+The queue starts guest reconciliation at most once per `unreachable_wait_seconds` for each attempt.
 The queue releases the slot after it settles the attempt with end proof.
 The existing outage rule can also close the attempt after a full outage and a confirmed coordinator exit.
 Before launch permission, the gate saves the physical Mac's hardware UUID and the managed QEMU PID and start time.
 It saves these values when the managed process serves the recorded guest.
 The arm request checks the Mac UUID and checks the process before and after SSH.
-If a different machine ID answers, retirement proof requires the saved Mac UUID and QEMU process identity.
-Recovery checks the recorded Mac route and hardware UUID.
-Launchd must own the only current QEMU process, and the saved process must have ended.
-If either identity is missing or invalid, the slot stays held and the warning names the missing evidence.
+If a different machine ID answers, recovery checks the recorded Mac route.
+Recovery also checks the hardware UUID when the record has one.
+Launchd must own the only current QEMU process.
+If the record identifies the saved QEMU process, that process must have ended.
+For a legacy row without a saved QEMU identity, the current process must start after the last `awaiting arm` row.
+An unreadable QEMU start or an invalid saved identity leaves the slot held.
 Recovery records each warning reason once per attempt across service starts.
 The guest on the current process's loopback port must report a different machine ID.
 The manager and process must stay the same during this check.

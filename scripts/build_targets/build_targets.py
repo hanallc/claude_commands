@@ -24,6 +24,7 @@ from contextlib import ExitStack, nullcontext, redirect_stdout
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from importlib import import_module
 from pathlib import Path
 from types import FrameType
 from typing import Literal, Protocol, TypedDict, cast, final, get_args
@@ -332,6 +333,35 @@ def probe_target(target: SshTarget) -> TargetState:
     return target_state(target)
 
 
+class GuestSlotStatusReader(Protocol):
+    def saved_guest_slots(self, directory: Path) -> tuple[tuple[float, str], ...]: ...
+
+
+def guest_slot_status(state: TargetState,
+                      labels: Mapping[RunningJob | Held | KeptClaim, roster.UnitLabels]) -> str:
+    """Show the guest slot from the queue state, even when its claim file is gone."""
+    from scripts.build_targets.targets import Free, StateUnreadable, Unreachable
+    from scripts.buildlog import store
+
+    reader = cast(GuestSlotStatusReader, cast(object, import_module("scripts.build_queue.admission_service")))
+    try:
+        slots = reader.saved_guest_slots(store.root() / "admission")
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError) as error:
+        if isinstance(state, Free):
+            return format_state("mac-linux", StateUnreadable(str(error)))
+        return ""
+    if not slots:
+        return ""
+    line = "mac-linux: busy"
+    for started_at, name in sorted(slots):
+        line += f" · {display_field(name)} since {local_time(datetime.fromtimestamp(started_at, timezone.utc))}"
+    if isinstance(state, (Unreachable, StateUnreadable)):
+        return f"{line} · {format_state('mac-linux', state).removeprefix('mac-linux: ')}"
+    return line + kept_claims_suffix(state.kept_claims, labels)
+
+
 def command_status(probe: bool = False) -> int:
 
 
@@ -368,7 +398,8 @@ def command_status(probe: bool = False) -> int:
     if alert is not None:
         print(f"\033[1;31m{alert}\033[0m" if sys.stdout.isatty() else alert)
     for name, state in states:
-        print(format_state(name, state, labels))
+        guest = guest_slot_status(state, labels) if name == "mac-linux" else ""
+        print(guest or format_state(name, state, labels))
     return 0
 
 

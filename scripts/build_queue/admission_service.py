@@ -261,6 +261,7 @@ def mac_linux_provider() -> GuestSettlementProvider:
 
 
 def guest_settlement(episode: str, attempt: int, *, holds_slot: Callable[[], bool],
+                     reconcile_skipped: Callable[[], None] = lambda: None,
                      legacy_holder_ended: bool = False) -> placement.DispatchPathState:
     try:
         provider = mac_linux_provider()
@@ -268,9 +269,9 @@ def guest_settlement(episode: str, attempt: int, *, holds_slot: Callable[[], boo
     except AttributeError:
         return placement.DispatchPathPending("Mac Linux settlement is unavailable")
     if isinstance(result, placement.Pending):
-        reconcile = cast(Callable[[str, int], None] | None, getattr(provider, "reconcile_unproven", None))
-        if reconcile is not None and holds_slot():
-            reconcile(episode, attempt)
+        reconcile = cast(Callable[[str, int], bool | None] | None, getattr(provider, "reconcile_unproven", None))
+        if reconcile is not None and holds_slot() and reconcile(episode, attempt) is False:
+            reconcile_skipped()
     return placement.DispatchPathSettled() if isinstance(result, placement.Settled) else placement.DispatchPathPending(result.reason)
 
 
@@ -1971,6 +1972,7 @@ class HostEvidenceWorker:
         self.guest_outages: dict[GuestProbeRoute, GuestProbeOutage] = {}
         self.dispatch_probes: dict[str, DispatchEvidenceProbe] = {}
         self.dispatch_observations: dict[str, DispatchEvidence] = {}
+        self.guest_reconcile_due: dict[str, float] = {}
         self.due: dict[placement.HostEvidenceKey, float] = {key: 0.0}
         self.subscriptions: dict[placement.HostEvidenceKey, object] = {key: object()}
         self.refresh_generation: int = 0
@@ -2077,6 +2079,24 @@ class HostEvidenceWorker:
         with self.lock:
             _ = self.dispatch_probes.pop(attempt_key, None)
             _ = self.dispatch_observations.pop(attempt_key, None)
+            _ = self.guest_reconcile_due.pop(attempt_key, None)
+
+    def claim_guest_reconcile_turn(self, attempt: str, holds_slot: Callable[[], bool]) -> bool:
+        """Allow one recovery submission per guest wait interval."""
+        now = self.clock.monotonic()
+        with self.lock:
+            if not holds_slot() or now < self.guest_reconcile_due.get(attempt, float("-inf")):
+                return False
+        limit = _guest_wait_limit()
+        with self.lock:
+            if not holds_slot():
+                return False
+            self.guest_reconcile_due[attempt] = now + (limit if isinstance(limit, int) else self.interval)
+            return True
+
+    def guest_reconcile_skipped(self, attempt: str) -> None:
+        with self.lock:
+            _ = self.guest_reconcile_due.pop(attempt, None)
 
     def request(self, key: placement.HostEvidenceKey) -> None:
         with self.lock:
@@ -2622,6 +2642,16 @@ class GuestWaitLimitUnavailable:
     """The configuration has no usable Mac Linux wait limit."""
 
 
+@dataclass
+class GuestCleanupWatch:
+    """Track how long an attempt has needed end proof."""
+
+    since: float
+    overdue: bool = False
+    next_alert_at: float = 0
+    alert: Future[bool] | None = None
+
+
 def _guest_wait_limit() -> int | GuestWaitLimitUnavailable:
     try:
         with conf.report_key_changes():
@@ -2651,6 +2681,22 @@ def _holds_consumed_guest_slot(saved: records.SavedPlacementAssignment) -> bool:
     return (isinstance(saved.state, placement.CurrentAssignment)
             and is_mac_linux_guest(saved.assignment.destination)
             and isinstance(saved.permission, placement.PermissionConsumed))
+
+
+def _guest_slot_name(assignment: placement.PlacementAssignment, request: wire.PlacementRequest | None) -> str:
+    """Name the attempt from the matching queue request."""
+    if request is None or (assignment.owner, assignment.since) != (request.owner, request.since):
+        return f"attempt {assignment.attempt}"
+    job = request.identity.job
+    step = job.step if isinstance(job, StepJob) else request.identity.step or request.profile.step
+    if request.identity.what:
+        return request.identity.what
+    try:
+        step = read_step_names().shown(step)
+    except conf.Unusable:
+        pass
+    project = gate.step_project(request.profile.repo)
+    return f"{project}: {step}" if project else step
 
 
 def _holds_scaler_slot(saved: records.SavedPlacementAssignment) -> bool:
@@ -3015,6 +3061,7 @@ class AdmissionServer:
         self.mac_linux_state: MacLinuxStateReady | MacLinuxStateUnavailable = MacLinuxStateUnavailable(
             "The Mac Linux state root setup has not run.")
         self.manual_guest_settlement: set[str] = set()
+        self.guest_cleanup_watches: dict[str, GuestCleanupWatch] = {}
         self.mac_linux_read_deadlines: dict[tuple[str, placement.PlacementDestination], float] = {}
         self.aws_answer_deadlines: dict[tuple[str, placement.PlacementDestination], float] = {}
         self.execution_evidence: dict[str, execution_identity.ExecutionEvidence] = {}
@@ -5180,10 +5227,25 @@ class AdmissionServer:
         for key, saved in self.assignments.items():
             assignment = saved.assignment
             report = saved.terminal_report
+            watch = self.guest_cleanup_watches.get(key)
+            overdue = watch is not None and watch.overdue
             if (assignment.destination.provider == "local"
-                    or isinstance(report, placement.TerminalAttemptReport) and isinstance(report.outcome, placement.AttemptLost)):
+                    or not overdue and isinstance(report, placement.TerminalAttemptReport)
+                    and isinstance(report.outcome, placement.AttemptLost)):
                 continue
             request = self.placement_requests.get(assignment.episode)
+            indexed = self.current_assignments.get(assignment.episode) == key
+            if (overdue and isinstance(saved.permission, placement.PermissionConsumed)
+                    and (not indexed or request is None
+                         or (request.owner, request.since) != (assignment.owner, assignment.since))):
+                remote.append(records.RunningStep("", "", "gate", "", 0,
+                    records.RemoteMemoryUnavailable("remote memory is unavailable"), pid=records.PidNotRecorded(),
+                    started_at=saved.permission.consumed_at, assignment_host=assignment.destination.host,
+                    assignment_target="mac-linux",
+                    execution=execution_identity.ExecutionEvidenceUnavailable(GUEST_CLEANUP_UNCONFIRMED, now),
+                    mac_placement=f"{assignment.episode}/{assignment.attempt}",
+                    what=_guest_slot_name(assignment, request)))
+                continue
             if request is None:
                 continue
             evidence = (execution_identity.ObservedExecution(saved.guest_start)
@@ -5232,8 +5294,7 @@ class AdmissionServer:
                                                   assignment_target=assignment.destination.target, what=title)
                 continue
             permission = saved.permission
-            consumed = (current and self.current_assignments.get(assignment.episode) == key
-                        and isinstance(permission, placement.PermissionConsumed))
+            consumed = current and indexed and isinstance(permission, placement.PermissionConsumed)
             consumed_at = permission.consumed_at if isinstance(permission, placement.PermissionConsumed) else 0
             local = request.local
             # The guest gate and the AWS gate publish their module counter beside the placement sidecar.
@@ -5259,7 +5320,7 @@ class AdmissionServer:
                 vcpus = (records.read_guest_cpu_count(sidecar, attempt) if sidecar is not None
                          else records.GuestCpuCountUnavailable())
                 confirmed = records.ConfirmedGuest(attempt, memory, vcpus if isinstance(vcpus, int) else reported_vcpus)
-            cleanup_unconfirmed = consumed and guest and self._guest_cleanup_unconfirmed(saved)
+            cleanup_unconfirmed = consumed and guest and (overdue or self._guest_cleanup_unconfirmed(saved))
             if cleanup_unconfirmed:
                 evidence = execution_identity.ExecutionEvidenceUnavailable(GUEST_CLEANUP_UNCONFIRMED, now)
             pid: int | records.PidNotRecorded = records.PidNotRecorded()
@@ -5305,6 +5366,41 @@ class AdmissionServer:
         owner = saved.assignment.owner
         return (owner.host == self.host and self._confirmed_local_holder_ended(saved.holder)
                 and not owner_may_be_live(self.proc.owner_start(owner.pid), owner.start_time))
+
+    def _check_guest_cleanup(self, key: str, saved: records.SavedPlacementAssignment) -> None:
+        report = saved.terminal_report
+        pending_since = (report.received_at if isinstance(report, placement.TerminalAttemptReport)
+                         and isinstance(report.path, placement.DispatchPathPending) else None)
+        owner = saved.assignment.owner
+        owner_ended_without_holder = (isinstance(saved.holder, placement.ClaimHolderUnconfirmed)
+                                      and owner.host == self.host
+                                      and not owner_may_be_live(self.proc.owner_start(owner.pid), owner.start_time))
+        if (pending_since is None and key not in self.manual_guest_settlement
+                and not owner_ended_without_holder and not self._confirmed_local_holder_ended(saved.holder)):
+            _ = self.guest_cleanup_watches.pop(key, None)
+            return
+        now = self.clock.monotonic()
+        watch = self.guest_cleanup_watches.get(key)
+        if watch is None:
+            since = now if pending_since is None else now - max(0, self.clock.now() - pending_since)
+            watch = GuestCleanupWatch(since)
+            self.guest_cleanup_watches[key] = watch
+        limit = _guest_wait_limit()
+        if not isinstance(limit, int) or now < watch.since + limit:
+            return
+        watch.overdue = True
+        if now < watch.next_alert_at or not switch.allowed(PLACEMENT_ALERT):
+            return
+        if watch.alert is not None and (not watch.alert.done()
+                or watch.alert.exception() is None and watch.alert.result()):
+            return
+        assignment = saved.assignment
+        name = _guest_slot_name(assignment, self.placement_requests.get(assignment.episode))
+        message = (f"Mac Linux cleanup unconfirmed for {name} (attempt {assignment.attempt}). "
+                   f"The guest slot is still held after {limit} seconds.")
+        watch.next_alert_at = now + limit
+        watch.alert = self.alerts.submit(partial(self.settlement_alert_send.send, "builds", message,
+                                                once_key=f"guest-cleanup-{key}"))
 
     def _local_occupancy(self, inputs: records.QueueInputs) -> records.LocalAdmissionOccupancy:
         captured = {row.get("reservation_id"): row for row in inputs.reservations}
@@ -8279,6 +8375,7 @@ done
             del self.current_assignments[assignment.episode]
         self.assignments[key] = replace(saved, state=placement.ClosedAssignment(reason), retry=retry)
         self.manual_guest_settlement.discard(key)
+        _ = self.guest_cleanup_watches.pop(key, None)
         _ = self.settlement_host_keys.pop(key, None)
         destination = assignment.destination
         worker = self.host_targets.get((destination.provider, destination.target))
@@ -8540,6 +8637,13 @@ done
             return (not self.closed and attempt_key not in self.manual_guest_settlement
                     and active is not None and _holds_consumed_guest_slot(active))
 
+        def claim_reconcile_turn() -> bool:
+            return probe is not None and probe[0].claim_guest_reconcile_turn(attempt_key, holds_slot)
+
+        def reconcile_skipped() -> None:
+            if probe is not None:
+                probe[0].guest_reconcile_skipped(attempt_key)
+
         def read_dispatch() -> placement.DispatchPathState:
             holder = saved.holder
             legacy_holder_ended = not saved.guest_proof_required and isinstance(holder, placement.ClaimHolderIdentity) and all(
@@ -8547,7 +8651,8 @@ done
                 and not owner_may_be_live(self.proc.owner_start(identity.pid), identity.start_time)
                 for identity in (holder, assignment.owner))
             result = guest_settlement(episode, placement.scaler_attempt_number(assignment.attempt),
-                holds_slot=holds_slot,
+                holds_slot=claim_reconcile_turn,
+                reconcile_skipped=reconcile_skipped,
                 legacy_holder_ended=legacy_holder_ended)
             if (settlement_requested and isinstance(result, placement.DispatchPathSettled)
                     and not _guest_start_observed(saved)
@@ -8567,8 +8672,11 @@ done
                 or (settled_at := self._guest_settlement_ready_at(saved, settlement.observed_at)) is None):
             if probe is not None and not self._awaits_mac_report(saved) and self._close_guest_outage(saved, probe[0]):
                 return
+            if settlement is None:
+                self._check_guest_cleanup(attempt_key, saved)
             self.assignments[attempt_key] = self._expire_guest_replacement(saved)
             return
+        _ = self.guest_cleanup_watches.pop(attempt_key, None)
         if self._awaits_mac_report(saved, settlement=settlement):
             return
         expired = self._expire_guest_replacement(saved, checked_at=settled_at)
@@ -10419,6 +10527,15 @@ ADMISSION_CALLERS = {
 
 def read_state(directory: Path) -> ServiceState:
     return parse_service_state((directory / "state.json").read_text())
+
+
+def saved_guest_slots(directory: Path) -> tuple[tuple[float, str], ...]:
+    """Read the consume time and name of each slot that still holds the guest."""
+    saved = read_state(directory)
+    return tuple(
+        (permission.consumed_at, _guest_slot_name(row.assignment, saved.placement_requests.get(row.assignment.episode)))
+        for row in saved.assignments.values() if _holds_consumed_guest_slot(row)
+        and isinstance(permission := row.permission, placement.PermissionConsumed))
 
 
 def _valid_current_assignments(state: ServiceState) -> dict[str, str]:
