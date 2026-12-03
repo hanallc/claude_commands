@@ -27,8 +27,10 @@ SCALER_CALLS: dict[str, frozenset[tuple[str, str]]] = {
                                 ('ec2', 'terminate-instances'), ('s3api', 'get-object'),
                                 ('s3api', 'list-objects-v2'), ('s3api', 'put-object')}),
     'gpu_size_trial.py': frozenset({('configure', 'export-credentials'), ('ec2', 'describe-instance-type-offerings'),
+                                    ('ec2', 'describe-instance-types'),
                                     ('ec2', 'describe-instances'), ('ec2', 'describe-spot-price-history'),
-                                    ('ec2', 'run-instances'), ('s3api', 'head-object'), ('s3api', 'list-objects-v2'),
+                                    ('ec2', 'run-instances'), ('s3api', 'abort-multipart-upload'),
+                                    ('s3api', 'create-multipart-upload'), ('s3api', 'head-object'), ('s3api', 'list-objects-v2'),
                                     ('s3api', 'put-object'), ('service-quotas', 'get-service-quota')}),
     'hana_provider.py': frozenset({('configure', 'export-credentials')}),
     'hana_transport.py': frozenset({('configure', 'export-credentials'), ('s3api', 'put-object')}),
@@ -38,7 +40,11 @@ SCALER_CALLS: dict[str, frozenset[tuple[str, str]]] = {
 # Operations that make no AWS request, so no policy needs them.
 LOCAL_OPERATIONS = frozenset({('configure', 'export-credentials')})
 SERVICE_PREFIXES = {'s3api': 's3', 'service-quotas': 'servicequotas'}
-IAM_ACTIONS = {('s3api', 'head-object'): 's3:GetObject', ('s3api', 'list-objects-v2'): 's3:ListBucket'}
+IAM_ACTIONS = {
+    ('s3api', 'create-multipart-upload'): 's3:PutObject',
+    ('s3api', 'head-object'): 's3:GetObject',
+    ('s3api', 'list-objects-v2'): 's3:ListBucket',
+}
 
 
 def aws_calls(path: Path) -> frozenset[tuple[str, str]]:

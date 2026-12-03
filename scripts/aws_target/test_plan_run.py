@@ -753,6 +753,7 @@ packages=git python3
 credential_file={self.credentials_path}
 hana_gpu_instance_types={GATE_HANA_GPU_TYPE}
 hana_gpu_spot_max_usd_per_hour={json.dumps({GATE_HANA_GPU_TYPE: '0.5'})}
+hana_cpu_spot_max_usd_per_hour={{"c7a.4xlarge":0.25}}
 gpu_size_trial_spot_max_usd_per_hour={json.dumps({GATE_TRIAL_GPU_TYPE: '0.25'})}
 gpu_size_trial_limit_usd=2
 # whole: 1..
