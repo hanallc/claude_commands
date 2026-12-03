@@ -3317,7 +3317,9 @@ After the source write, ordinary filing or a retry saves the closed exchange and
 Repeat the close with the same words if filing fails.
 The command returns success after it verifies the saved words and the receipt for the closed exchange.
 On a retry with a matching receipt, the command syncs the receipt directory before it clears the pending exchange.
+The item's producer can retry a saved close only when the source withdrawal and the List log show a close from **New**.
 Studio and producer edits preserve the question type until filing confirms the saved close.
+For a **Closed** question to Nate with a closed initial exchange, a type edit verifies the receipt and syncs its directory.
 The asker can close a **Working** question with an earlier withdrawal. Filing saves the asker's words with the closed exchange.
 A filing that brings a closed original question with no open exchange closes a **Working** question to Nate.
 A question Nate sends from **New item** starts in **Working**.
