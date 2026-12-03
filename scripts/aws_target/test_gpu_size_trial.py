@@ -8,6 +8,7 @@ from io import BytesIO, StringIO
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from email.utils import format_datetime
+import hashlib
 import tarfile
 import json
 import os
@@ -795,6 +796,36 @@ elif name == 'cargo':
         self.assertTrue(all(not path.exists() for path in inputs))
         self.assertEqual((folder / 'kept-directory/artifact').read_bytes(), b'fixture data')
         self.assertEqual(trial.read_json(folder / 'inputs-removed.json'), {'at': 2})
+
+    def test_cargo_home_archive_ignores_times_and_owners(self) -> None:
+        cargo_home = self.root / 'cargo-home'
+        cargo_home.mkdir()
+        dependency = cargo_home / 'dependency'
+        _ = dependency.write_text('fixture crate')
+        first = self.root / 'first.tar'
+        trial.archive_cargo_home(cargo_home, first)
+
+        os.utime(dependency, (1600000000, 1600000000))
+        os.utime(cargo_home, (1600000001, 1600000001))
+        gettarinfo = tarfile.TarFile.gettarinfo
+
+        def another_owner(archive: tarfile.TarFile, name: str | os.PathLike[str],
+                          arcname: str | None = None) -> tarfile.TarInfo:
+            entry = gettarinfo(archive, name, arcname)
+            entry.uid += 1000
+            entry.gid += 1000
+            entry.uname = 'fixture-user'
+            entry.gname = 'fixture-group'
+            return entry
+
+        second = self.root / 'second.tar'
+        with mock.patch.object(tarfile.TarFile, 'gettarinfo', new=another_owner):
+            trial.archive_cargo_home(cargo_home, second)
+
+        self.assertEqual(trial.digest(first), trial.digest(second))
+        with tarfile.open(second) as archive:
+            entry = archive.getmember('cargo-home/dependency')
+            self.assertEqual((entry.uid, entry.gid, entry.uname, entry.gname, entry.mtime), (0, 0, '', '', 0))
 
     def test_measurement_removes_large_workspaces_on_every_exit(self) -> None:
         source = self.root / 'measurement-source'
@@ -1708,7 +1739,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             self.assertEqual(request.instance_types, types)
             for name in trial.mapping(self.fake.manifest['sha256']):
                 _ = shutil.copyfile(self.folder / name, folder / name)
-            (folder / 'cargo-home').mkdir()
+            _ = shutil.copytree(self.folder / 'cargo-home', folder / 'cargo-home')
             trial.write_json(folder / 'manifest.json', self.fake.manifest)
 
         def service(folder: Path, _directory: Path, _settings: Path, _execute: Callable[[Sequence[str]], int]) -> int:
@@ -2526,7 +2557,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                     self.assertIn('No Hana GPU Spot offer has capacity', errors)
                     for size, zone in refused_offers:
                         self.assertIn(f'{size} {zone} (InsufficientInstanceCapacity)', errors)
-                self.assertEqual(self.fake.events.count('put-object') - uploads, 3)
+                self.assertEqual(self.fake.events.count('put-object') - uploads, 5)
 
     def test_hana_resumes_after_a_saved_capacity_refusal(self) -> None:
         region, size = self.fake.region, 'g6.2xlarge'
@@ -2613,21 +2644,27 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                     refused, launched = bookings
                     self.assertIsInstance(refused.state, ledger.GateAbsent)
                 self.assertIsInstance(launched.state, ledger.GateTerminated)
-                self.assertEqual(self.fake.events.count('put-object') - uploads, 3)
+                self.assertEqual(self.fake.events.count('put-object') - uploads, 5)
 
-    def test_hana_uploads_only_a_missing_closure_and_signs_its_hash_key(self) -> None:
+    def test_hana_reuses_shared_inputs_and_signs_their_hash_keys(self) -> None:
         size = 'g6.2xlarge'
         self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
         closure = self.folder / 'closure.export'
         sha256 = trial.digest(closure)
         closure_key = trial.GPU_TRIAL_REQUEST_PREFIX + 'closure/' + sha256 + '.export'
+        source = self.folder / 'source.tar'
+        source_key = trial.GPU_TRIAL_REQUEST_PREFIX + 'source/' + trial.digest(source) + '.tar'
+        dependency = self.folder / 'cargo-home/dependency'
         cases = (
-            ('closure absent', None, True),
-            ('closure present, far expiry', timedelta(days=5), False),
-            ('closure present, expiry inside the trial lifetime', timedelta(minutes=30), True),
+            ('closure absent', None, True, 'crate', True),
+            ('closure present, far expiry', timedelta(days=5), False, 'crate', False),
+            ('closure present, expiry inside the trial lifetime', timedelta(minutes=30), True, 'crate', False),
+            ('changed Cargo archive', timedelta(days=5), False, 'different crate', True),
         )
-        for name, time_until_expiry, upload_closure in cases:
+        cargo_keys: dict[str, str] = {}
+        for name, time_until_expiry, upload_closure, contents, upload_cargo in cases:
             with self.subTest(case=name):
+                _ = dependency.write_text(contents)
                 expiry = None
                 if time_until_expiry is not None:
                     expiry = datetime.fromtimestamp(self.fake.now, UTC) + time_until_expiry
@@ -2641,7 +2678,30 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
 
                 self.assertEqual(code, 0, errors)
                 prefix = trial.GPU_TRIAL_REQUEST_PREFIX + ledger.text(self.fake.manifest, 'trial') + '/'
+                manifest = trial.mapping(cast(object, json.loads(self.fake.objects[prefix + 'manifest.json'])))
+                cargo_sha256 = ledger.text(trial.mapping(manifest['sha256']), 'cargo-home.tar')
+                cargo_key = trial.GPU_TRIAL_REQUEST_PREFIX + 'cargo-home/' + cargo_sha256 + '.tar'
+                self.assertEqual(cargo_sha256, hashlib.sha256(self.fake.objects[cargo_key]).hexdigest())
+                with tarfile.open(fileobj=BytesIO(self.fake.objects[cargo_key])) as archive:
+                    crate = archive.extractfile('cargo-home/dependency')
+                    assert crate is not None
+                    self.assertEqual(crate.read(), contents.encode())
+                with tarfile.open(fileobj=BytesIO(self.fake.objects[prefix + 'payload.tar'])) as payload:
+                    self.assertCountEqual(payload.getnames(), ('runtime.env', 'gpu-trial.nix', 'closure.json',
+                                                                'request.json', 'guest.py', 'manifest.json'))
+                    bundled_manifest = payload.extractfile('manifest.json')
+                    assert bundled_manifest is not None
+                    self.assertEqual(bundled_manifest.read(), self.fake.objects[prefix + 'manifest.json'])
                 expected = [prefix + 'payload.tar', prefix + 'manifest.json']
+                if time_until_expiry is None:
+                    expected.append(source_key)
+                    self.assertEqual(self.fake.objects[source_key], source.read_bytes())
+                if upload_cargo:
+                    self.assertNotIn(cargo_key, cargo_keys.values())
+                    cargo_keys[contents] = cargo_key
+                    expected.append(cargo_key)
+                else:
+                    self.assertEqual(cargo_key, cargo_keys[contents])
                 if upload_closure:
                     expected.append(closure_key)
                     self.assertEqual(self.fake.objects[closure_key], closure.read_bytes())
@@ -2654,9 +2714,30 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 launch, = self.fake.launches[launch_start:]
                 user_data = ledger.text(launch, 'UserData')
                 self.assertTrue(user_data.startswith('#!/bin/sh\n'), f'UserData starts with {user_data[:4]!r}')
-                download = next(line for line in user_data.splitlines() if '-o "$root/closure.export"' in line)
-                url = next(word for word in shlex.split(download) if word.startswith('https://'))
-                self.assertEqual(urlsplit(url).path, '/' + closure_key)
+                for artifact, key in (('closure.export', closure_key), ('source.tar', source_key),
+                                      ('cargo-home.tar', cargo_key)):
+                    download = next(line for line in user_data.splitlines() if f'-o "$root/{artifact}"' in line)
+                    url = next(word for word in shlex.split(download) if word.startswith('https://'))
+                    self.assertEqual(urlsplit(url).path, '/' + key)
+
+    def test_saved_legacy_upload_keeps_its_trial_payload_link(self) -> None:
+        prefix = trial.GPU_TRIAL_REQUEST_PREFIX + self.folder.name + '/'
+        online: dict[str, object] = {'uploaded': True, 'trial': self.folder.name, 'bucket': 'fixture-bucket',
+                                     'payload_sha256': 'a' * 64}
+        request: dict[str, object] = {'attempt': 'fixture-attempt', 'instance_type': self.fake.types[0],
+                                     'started': int(self.fake.now), 'expires': int(self.fake.now) + 3600}
+        for shared_closure in (False, True):
+            with self.subTest(shared_closure=shared_closure):
+                online['closure_by_sha256'] = shared_closure
+                self.worker.artifacts(self.folder, online)
+                links = self.worker.signed_links(self.folder, online, request)
+                self.assertEqual(urlsplit(links['payload']).path, '/' + prefix + 'payload.tar')
+                self.assertEqual(set(links) & {'source', 'cargo_home'}, set())
+                expected_closure = (trial.GPU_TRIAL_REQUEST_PREFIX + 'closure/'
+                                    + trial.digest(self.folder / 'closure.export') + '.export'
+                                    if shared_closure else prefix + 'closure.export')
+                self.assertEqual(urlsplit(links['closure']).path, '/' + expected_closure)
+        self.assertEqual(self.fake.put_keys, [])
 
     def test_hana_region_pin_and_daily_limit_words_reach_the_booking(self) -> None:
         size = 'g6.2xlarge'
@@ -3033,6 +3114,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         override_fixture_settings(conf.path('cloud_gate'),
             f'expiry_schedule_minutes={schedule}\nexpiry_timeout_s={timeout}\ngpu_size_trial.progress_seconds={progress_seconds}')
         self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
+        _ = (self.folder / 'cargo-home/dependency').write_text('fixture crate')
         code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
         self.assertEqual(code, 0, errors)
         launch, = self.fake.launches
@@ -3041,6 +3123,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         tag_expiry = next(int(str(tag['Value'])) for tag in ledger.rows(tag_spec, 'Tags') if tag['Key'] == 'ExpiresAt')
         self.assertLessEqual(tag_expiry + schedule * 60 + timeout, booking.expires)
         bootstrap = ledger.text(launch, 'UserData')
+        self.assertLessEqual(len(bootstrap.encode()), 16384)
         root = self.root / 'guest-root'
         tools = self.root / 'guest-commands'
         tools.mkdir()
@@ -3057,8 +3140,19 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                     if line.startswith('--on-calendar=@'))
         self.assertEqual(stop, tag_expiry)
 
-        fake = r"""import json, os, sys
+        downloads = self.root / 'downloads'
+        downloads.mkdir()
+        for key, content in self.fake.objects.items():
+            if key.startswith(trial.GPU_TRIAL_REQUEST_PREFIX):
+                path = downloads / key
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _ = path.write_bytes(content)
+        checksum_command = shutil.which('sha256sum')
+        tar_command = shutil.which('tar')
+        assert checksum_command is not None and tar_command is not None
+        fake = r"""import json, os, subprocess, sys
 from pathlib import Path
+from urllib.parse import urlsplit
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]
 event = name
@@ -3080,9 +3174,12 @@ if name == 'curl':
         if failure == 'payload' and destination.name == 'payload.tar':
             status = 22
         else:
-            destination.write_bytes(b'fixture download')
+            url = next(arg for arg in args if arg.startswith('https://'))
+            body = Path(os.environ['FIXTURE_DOWNLOADS'], urlsplit(url).path.lstrip('/')).read_bytes()
+            destination.write_bytes(body + b'corrupt' if failure == destination.name else body)
 elif name == 'sha256sum':
-    event = 'check ' + Path(sys.stdin.read().split(maxsplit=1)[1].strip()).name
+    checksum = sys.stdin.read()
+    event = 'check ' + Path(checksum.split(maxsplit=1)[1].strip()).name
     if failure == 'checksum':
         print(os.environ['FIXTURE_CHECKSUM_FAILURE'])
         print()
@@ -3090,8 +3187,12 @@ elif name == 'sha256sum':
     elif failure == 'checksum-bytes':
         sys.stdout.buffer.write(b'Checksum \xfffailed\t at fixture\n\n')
         status = 23
+    else:
+        status = subprocess.run([os.environ['FIXTURE_SHA256SUM'], *args], input=checksum, text=True).returncode
+elif name == 'tar':
+    status = subprocess.run([os.environ['FIXTURE_TAR'], *args]).returncode
 elif name == 'nix-store':
-    assert args == ['--import'] and sys.stdin.buffer.read() == b'fixture download'
+    assert args == ['--import'] and sys.stdin.buffer.read() == b'fixture closure.export'
 elif name == 'reboot' and failure == 'reboot':
     status = 77
 with Path(os.environ['FIXTURE_BOOT_LOG']).open('a') as log:
@@ -3104,7 +3205,9 @@ sys.exit(status)
             command.chmod(0o700)
         commands = self.root / 'boot-commands'
         curl_calls = self.root / 'curl-calls'
-        environment = {**os.environ, 'FIXTURE_BOOT_LOG': str(commands), 'FIXTURE_CURL_CALLS': str(curl_calls)}
+        environment = {**os.environ, 'FIXTURE_BOOT_LOG': str(commands), 'FIXTURE_CURL_CALLS': str(curl_calls),
+                       'FIXTURE_DOWNLOADS': str(downloads), 'FIXTURE_SHA256SUM': checksum_command,
+                       'FIXTURE_TAR': tar_command}
         bootstrap = bootstrap.replace('/nix/store/fixture-system/bin/switch-to-configuration',
                                       shlex.quote(str(tools / 'switch-to-configuration')))
         result = subprocess.run(['sh'], input=bootstrap, capture_output=True, text=True, timeout=5,
@@ -3113,9 +3216,12 @@ sys.exit(status)
         self.assertEqual(result.returncode, 0, result.stderr + (boot_log.read_text() if boot_log.is_file() else ''))
         self.assertEqual(commands.read_text().splitlines(), [
             'systemd-run', 'progress boot', 'download payload.tar', 'check payload.tar', 'tar',
+            'download source.tar', 'check source.tar', 'download cargo-home.tar', 'check cargo-home.tar', 'tar',
             'download closure.export', 'check closure.export', 'progress import', 'nix-store',
             'progress reboot', 'switch-to-configuration', 'reboot',
         ])
+        self.assertEqual((root / 'source.tar').read_bytes(), (self.folder / 'source.tar').read_bytes())
+        self.assertEqual((root / 'cargo-home/dependency').read_text(), 'fixture crate')
         links = trial.read_json(root / 'links.json')
         attempt = ledger.text(launch, 'ClientToken')
         self.assertEqual(urlsplit(ledger.text(links, 'progress')).path,
@@ -3143,6 +3249,17 @@ sys.exit(status)
                     self.assertEqual(events[-1], 'progress start failed')
                 progress = trial.read_json(failed_root / 'progress.json')
                 self.assertEqual((progress['step'], progress['line']), (step, line))
+
+        for artifact in ('payload.tar', 'source.tar', 'cargo-home.tar', 'closure.export'):
+            with self.subTest(corrupt=artifact):
+                failed_root = self.root / f'corrupt-{artifact}'
+                failed_commands = self.root / f'boot-commands-{artifact}'
+                result = subprocess.run(['sh'], input=bootstrap.replace(str(root), str(failed_root)),
+                    capture_output=True, text=True, timeout=5, env={**environment,
+                        'FIXTURE_BOOT_LOG': str(failed_commands), 'FIXTURE_BOOT_FAILURE': artifact})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(failed_commands.read_text().splitlines()[-2:],
+                                 ['check ' + artifact, 'progress start failed'])
 
         for call in curl_calls.read_text().splitlines():
             args = cast(list[str], json.loads(call))

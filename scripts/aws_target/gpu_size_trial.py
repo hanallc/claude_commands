@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+from tempfile import TemporaryDirectory
 import time
 import tomllib
 from typing import cast, final
@@ -89,6 +90,9 @@ PREPARED_NAMES = frozenset(('hana-tests.tar.zst', 'closure.export', 'source.tar'
 RUN_INPUT_NAMES = ('hana-tests.tar.zst', 'closure.export', 'source.tar', 'payload.tar', 'cargo-home')
 GPU_TRIAL_ARTIFACT_PREFIX = 'artifacts/gpu-size-trial/'
 GPU_TRIAL_REQUEST_PREFIX = 'requests/gpu-size-trial/'
+GPU_SHARED_INPUTS = {'closure.export': ('closure', '.export'),
+                     'source.tar': ('source', '.tar'),
+                     'cargo-home.tar': ('cargo-home', '.tar')}
 GPU_SPOT_FILTERS = ('Name=instance-lifecycle,Values=spot', 'Name=instance-state-name,Values=pending,running',
                     'Name=instance-type,Values=g*.*,vt*.*')
 
@@ -1644,6 +1648,23 @@ def gpu_user_data(links: dict[str, str], system: str, toolchain: str, expires: i
     if not re.fullmatch(r'/nix/store/[A-Za-z0-9+._?-]+', system) or not re.fullmatch(r'/nix/store/[A-Za-z0-9+._?-]+', toolchain):
         raise ValueError('The prepared system or toolchain path is invalid')
     retries = shlex.join(BOX_CURL_RETRY)
+    download_timeout = max(1, stop_at - int(links['started']))
+
+    def download(link: str, filename: str, label: str) -> str:
+        checksum = shlex.quote(links[link + '_sha256'] + '  /var/lib/gpu-size-trial/' + filename)
+        return (f'curl --fail --silent {retries} --max-time {download_timeout} {shlex.quote(links[link])} '
+                + f'-o "$root/{filename}" 2>/dev/null ||\n'
+                + f'    {{ echo "Download GPU {label} failed"; exit 1; }}\n'
+                + f'echo {checksum} | sha256sum -c -\n')
+
+    inputs = download('payload', 'payload.tar', 'payload') + 'tar -xf "$root/payload.tar" -C "$root"\n'
+    if 'source' in links:
+        inputs += (download('source', 'source.tar', 'source') + download('cargo_home', 'cargo-home.tar', 'Cargo home')
+                   + 'tar -xf "$root/cargo-home.tar" -C "$root"\n')
+    inputs += download('closure', 'closure.export', 'closure')
+    guest_links = {key: value for key, value in links.items() if key not in (
+        'payload', 'payload_sha256', 'closure', 'closure_sha256', 'source', 'source_sha256',
+        'cargo_home', 'cargo_home_sha256')}
     script = f'''#!/bin/sh
 set -eu
 export PATH=/run/current-system/sw/bin:$PATH
@@ -1675,20 +1696,13 @@ report_start_failure() {{
 trap 'report_start_failure "$?"' EXIT
 boot=$(date +%s)
 progress boot
-curl --fail --silent {retries} --max-time {max(1, stop_at - int(links['started']))} {shlex.quote(links['payload'])} -o "$root/payload.tar" 2>/dev/null ||
-    {{ echo "Download GPU payload failed"; exit 1; }}
-echo {shlex.quote(links['payload_sha256'] + '  /var/lib/gpu-size-trial/payload.tar')} | sha256sum -c -
-tar -xf "$root/payload.tar" -C "$root"
-curl --fail --silent {retries} --max-time {max(1, stop_at - int(links['started']))} {shlex.quote(links['closure'])} -o "$root/closure.export" 2>/dev/null ||
-    {{ echo "Download GPU closure failed"; exit 1; }}
-echo {shlex.quote(links['closure_sha256'] + '  /var/lib/gpu-size-trial/closure.export')} | sha256sum -c -
-progress import
+{inputs}progress import
 import_start=$(date +%s)
 nix-store --import < "$root/closure.export"
 import_end=$(date +%s)
 progress reboot
 cat > "$root/links.json" <<'GPU_LINKS'
-{json.dumps(links)}
+{json.dumps(guest_links)}
 GPU_LINKS
 printf '{{"boot":%s,"import_start":%s,"import_end":%s,"reboot":%s}}\\n' "$boot" "$import_start" "$import_end" "$(date +%s)" > "$root/setup.json"
 cat > "$root/run" <<'GPU_RUN'
@@ -1782,17 +1796,32 @@ def gpu_object_exists(api: AwsCli, bucket: str, key: str) -> bool:
     return any(row.get('Key') == key for row in ledger.rows({'Contents': reply.get('Contents', [])}, 'Contents'))
 
 
-def gpu_closure_key(sha256: str) -> str:
-    return GPU_TRIAL_REQUEST_PREFIX + 'closure/' + sha256 + '.export'
+def gpu_shared_input_key(name: str, sha256: str) -> str:
+    if not re.fullmatch(r'[0-9a-f]{64}', sha256):
+        raise ValueError(f'The SHA-256 for {name} is invalid')
+    prefix, extension = GPU_SHARED_INPUTS[name]
+    return GPU_TRIAL_REQUEST_PREFIX + prefix + '/' + sha256 + extension
+
+
+def archive_cargo_home(cargo_home: Path, destination: Path) -> None:
+    def fixed_metadata(entry: tarfile.TarInfo) -> tarfile.TarInfo:
+        entry.mtime = 0
+        entry.uid = entry.gid = 0
+        entry.uname = entry.gname = ''
+        return entry
+
+    with tarfile.open(destination, mode='x') as archive:
+        # TarFile.add visits child names in sorted order.
+        archive.add(cargo_home, arcname='cargo-home', filter=fixed_metadata)
 
 
 @dataclass(frozen=True)
-class ReusableGpuClosure:
+class ReusableGpuInput:
     availability: str
 
 
 @dataclass(frozen=True)
-class GpuClosureNeedsUpload:
+class GpuInputNeedsUpload:
     pass
 
 
@@ -2120,26 +2149,38 @@ class GpuTrialWorker:
         else:
             _ = self.gates.api.call('cp', str(path), 's3://' + bucket + '/' + key, '--only-show-errors', service='s3', timeout_s=timeout_s)
 
-    def closure_reuse(self, bucket: str, key: str, *, lifetime_minutes: int
-                      ) -> ReusableGpuClosure | GpuClosureNeedsUpload:
+    def shared_input_reuse(self, bucket: str, key: str, *, lifetime_minutes: int
+                           ) -> ReusableGpuInput | GpuInputNeedsUpload:
         try:
             metadata = self.gates.api.call('head-object', '--bucket', bucket, '--key', key, service='s3api')
         except AwsUnavailable as error:
             code = error.code if isinstance(error, cloud_gate.AwsServiceFailure) else aws_error_code(error, allow_status=True)
             if code in ('403', '404'):
-                return GpuClosureNeedsUpload()
+                return GpuInputNeedsUpload()
             raise
         if 'Expiration' not in metadata:
-            return ReusableGpuClosure('is in S3 with no expiration')
+            return ReusableGpuInput('is in S3 with no expiration')
         expiry_date = re.search(r'\bexpiry-date="([^"]+)"', ledger.text(metadata, 'Expiration'))
         if expiry_date is None:
-            raise ValueError('The S3 closure expiration has no expiry date')
+            raise ValueError('The S3 object expiration has no expiry date')
         expiration = parsedate_to_datetime(expiry_date[1])
         if expiration.tzinfo is None:
-            raise ValueError('The S3 closure expiration has no time zone')
+            raise ValueError('The S3 object expiration has no time zone')
         if expiration.timestamp() <= self.gates.clock() + lifetime_minutes * 60:
-            return GpuClosureNeedsUpload()
-        return ReusableGpuClosure(f'is in S3 until {expiration.astimezone(UTC):%Y-%m-%d %H:%M UTC}')
+            return GpuInputNeedsUpload()
+        return ReusableGpuInput(f'is in S3 until {expiration.astimezone(UTC):%Y-%m-%d %H:%M UTC}')
+
+    def upload_shared_input(self, bucket: str, path: Path, checksum: str, lifetime_minutes: int) -> None:
+        key = gpu_shared_input_key(path.name, checksum)
+        locks = self.gates.book.directory / 'gpu-size-trial' / 'uploads'
+        # Wait for an upload of the same content before checking S3.
+        with control_lock(locks / key.removeprefix(GPU_TRIAL_REQUEST_PREFIX)):
+            reuse = self.shared_input_reuse(bucket, key, lifetime_minutes=lifetime_minutes)
+            if isinstance(reuse, ReusableGpuInput):
+                print(f'GPU trial {path.stem} {checksum[:12]} {reuse.availability} (upload skipped)',
+                      file=sys.stderr, flush=True)
+            else:
+                self.upload(bucket, key, path, lifetime_minutes * 60)
 
     def artifacts(self, folder: Path, online: dict[str, object]) -> None:
         folder = host_trial_folder(folder)
@@ -2147,39 +2188,42 @@ class GpuTrialWorker:
             return
         payload = folder / 'payload.tar'
         _ = (folder / 'guest.py').write_text(guest_program())
-        payload_names = ['source.tar', 'cargo-home', 'runtime.env', 'gpu-trial.nix', 'closure.json', 'request.json',
-                         'manifest.json', 'guest.py']
-        upload_names = ['payload.tar', 'closure.export', 'manifest.json']
+        payload_names = ['runtime.env', 'gpu-trial.nix', 'closure.json', 'request.json', 'guest.py']
+        upload_names = ['payload.tar', *GPU_SHARED_INPUTS, 'manifest.json']
         manifest = read_json(folder / 'manifest.json')
         if isinstance(nextest_request(manifest), GpuSizeComparison):
             payload_names += ['inventory.json', 'gpu_trial_wrapper.py']
-            upload_names.insert(2, 'hana-tests.tar.zst')
+            upload_names.insert(-1, 'hana-tests.tar.zst')
         descriptor = os.open(payload, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(descriptor, 'wb') as stream:
             created = os.fstat(stream.fileno())
             try:
-                with tarfile.open(fileobj=stream, mode='w') as archive:
-                    for name in payload_names:
-                        archive.add(folder / name, arcname=name)
-                stream.flush()
-                prefix = GPU_TRIAL_REQUEST_PREFIX + str(online['trial'])
-                bucket = ledger.text(online, 'bucket')
-                closure_hash = ledger.text(mapping(manifest['sha256']), 'closure.export')
-                lifetime_minutes = ledger.instant(online, 'lifetime_minutes')
-                for name in upload_names:
-                    key = prefix + '/' + name
-                    if name == 'closure.export':
-                        key = gpu_closure_key(closure_hash)
-                        reuse = self.closure_reuse(bucket, key, lifetime_minutes=lifetime_minutes)
-                        if isinstance(reuse, ReusableGpuClosure):
-                            print(f'GPU trial closure {closure_hash[:12]} {reuse.availability} (upload skipped)',
-                                  file=sys.stderr, flush=True)
-                            continue
-                    self.upload(bucket, key, folder / name, lifetime_minutes * 60)
-                online['uploaded'] = True
-                online['closure_by_sha256'] = True
-                online['payload_sha256'] = digest(payload)
-                save_online_trial(folder / 'online.json', online)
+                with TemporaryDirectory(prefix='upload-', dir=folder) as directory:
+                    staging = Path(directory)
+                    cargo = staging / 'cargo-home.tar'
+                    archive_cargo_home(folder / 'cargo-home', cargo)
+                    cargo_hash = digest(cargo)
+                    hashes = mapping(manifest['sha256'])
+                    hashes['cargo-home.tar'] = cargo_hash
+                    # Keep the prepared manifest identity for local input cleanup.
+                    write_json(staging / 'manifest.json', manifest)
+                    with tarfile.open(fileobj=stream, mode='w') as archive:
+                        for name in payload_names:
+                            archive.add(folder / name, arcname=name)
+                        archive.add(staging / 'manifest.json', arcname='manifest.json')
+                    stream.flush()
+                    prefix = GPU_TRIAL_REQUEST_PREFIX + str(online['trial'])
+                    bucket = ledger.text(online, 'bucket')
+                    lifetime_minutes = ledger.instant(online, 'lifetime_minutes')
+                    for name in upload_names:
+                        path = (staging if name in ('cargo-home.tar', 'manifest.json') else folder) / name
+                        if name in GPU_SHARED_INPUTS:
+                            self.upload_shared_input(bucket, path, ledger.text(hashes, name), lifetime_minutes)
+                        else:
+                            self.upload(bucket, prefix + '/' + name, path, lifetime_minutes * 60)
+                    online.update(uploaded=True, closure_by_sha256=True, cargo_home_sha256=cargo_hash,
+                                  payload_sha256=digest(payload))
+                    save_online_trial(folder / 'online.json', online)
             finally:
                 _ = host_trial_folder(folder)
                 try:
@@ -2206,13 +2250,20 @@ class GpuTrialWorker:
         hashes = mapping(manifest['sha256'])
         closure_hash = ledger.text(hashes, 'closure.export')
         # Older trials uploaded the closure under the trial prefix.
-        closure_key = gpu_closure_key(closure_hash) if online.get('closure_by_sha256') else prefix + '/closure.export'
+        closure_key = (gpu_shared_input_key('closure.export', closure_hash) if online.get('closure_by_sha256')
+                       else prefix + '/closure.export')
         links = {'payload': url('GET', prefix + '/payload.tar'), 'closure': url('GET', closure_key),
                  'finished': url('PUT', result_prefix + '/finished.json'),
                  'progress': url('PUT', result_prefix + '/progress.json'),
                  'progress_seconds': str(cloud_gate.settings().whole('gpu_size_trial.progress_seconds')),
                  'payload_sha256': str(online['payload_sha256']), 'closure_sha256': closure_hash,
                  'instance_type': str(request['instance_type']), 'started': str(request['started'])}
+        if 'cargo_home_sha256' in online:
+            source_hash = ledger.text(hashes, 'source.tar')
+            cargo_hash = ledger.text(online, 'cargo_home_sha256')
+            links.update(source=url('GET', gpu_shared_input_key('source.tar', source_hash)), source_sha256=source_hash,
+                         cargo_home=url('GET', gpu_shared_input_key('cargo-home.tar', cargo_hash)),
+                         cargo_home_sha256=cargo_hash)
         if isinstance(nextest_request(manifest), HanaGpuRequest):
             links['attempt'] = str(request['attempt'])
         else:
