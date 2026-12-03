@@ -1769,7 +1769,8 @@ class FakeGpuAws:
             instance = 'i-fixture-' + str(len(self.launches))
             self.instances[instance] = 'running'
             self.results(attempt, size)
-            launched = {'InstanceId': instance}
+            launched: dict[str, object] = {'InstanceId': instance, 'InstanceType': size,
+                                          'Placement': {'AvailabilityZone': zone}}
             if self.launch_time is not None:
                 launched['LaunchTime'] = self.launch_time
             reply = {'Instances': [launched]}
@@ -1964,29 +1965,57 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         zone = region + 'b'
         self.add_nextest_zone(zone)
         price = '0.247500'
-        self.fake.zone_prices[region, size] = {region + 'a': Decimal('0.30'), zone: Decimal(price)}
+        other_price = '0.30'
+        latest_price = '0.260000'
         accepted: dict[str, float] = {}
+        save = cloud_gate.save
 
         def record_accept_time(attempt: str) -> None:
             accepted[attempt] = self.fake.clock() + self.fake.launch_seconds
 
+        def save_launch(path: Path, fields: dict[str, object]) -> None:
+            if case == 'report write fails' and path.name == 'launch.json' and 'launched_at' in fields:
+                raise OSError('The fixture could not write the launch report')
+            save(path, fields)
+
+        def update_price(_key: str) -> None:
+            if case == 'latest price':
+                self.fake.zone_prices[region, size][zone] = Decimal(latest_price)
+
         self.fake.on_launch = record_accept_time
-        for case in ('AWS launch time', 'accept time'):
+        self.fake.on_put = update_price
+        cases = (
+            ('AWS launch time', zone, price),
+            ('accept time', zone, price),
+            ('latest price', zone, latest_price),
+            ('ranking price for the launched zone', region + 'a', other_price),
+            ('unreadable launch time and no price for the launched zone', region + 'c', ''),
+            ('report write fails', zone, ''),
+        )
+        for case, launched_zone, launched_price in cases:
             with self.subTest(case=case):
+                self.fake.zone_prices[region, size] = {region + 'a': Decimal(other_price), zone: Decimal(price)}
+                self.fake.subnet_zones['subnet-' + zone] = launched_zone
                 launched_at = self.fake.clock() + 2.5
                 self.fake.launch_time = (datetime.fromtimestamp(launched_at, UTC).isoformat()
                                          if case == 'AWS launch time' else None)
+                if case == 'unreadable launch time and no price for the launched zone':
+                    self.fake.launch_time = 'invalid AWS timestamp'
                 start = len(self.fake.events)
-                code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(region))
+                with mock.patch.object(cloud_gate, 'save', new=save_launch):
+                    code, output, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(region))
                 self.assertEqual(code, 0, errors)
                 attempt = self.fake.launch_requests[-1][3]
                 trial_id = ledger.text(self.fake.manifest, 'trial')
                 box = trial.gpu_box(trial.trial_root() / trial_id, trial_id, size, attempt)
-                self.assertEqual(trial.read_json(box / 'launch.json'), {
-                    'region': region, 'zone': zone,
-                    'launched_at': launched_at if case == 'AWS launch time' else accepted[attempt],
-                    'spot_price': {'usd_per_hour': price, 'zone': zone},
-                })
+                result = trial.mapping(cast(object, json.loads(output)))
+                self.assertEqual((result['attempt'], result['exit_code']), (attempt, 0))
+                expected: dict[str, object] = {'region': region, 'zone': launched_zone}
+                if case != 'report write fails':
+                    expected['launched_at'] = launched_at if case == 'AWS launch time' else accepted[attempt]
+                if launched_price:
+                    expected['spot_price'] = {'usd_per_hour': launched_price, 'zone': launched_zone}
+                self.assertEqual(trial.read_json(box / 'launch.json'), expected)
                 self.assertEqual(self.fake.events[start:].count('describe-spot-price-history'), 2)
 
     def test_hana_nextest_uses_only_types_from_the_saved_gate_deployment(self) -> None:

@@ -8,7 +8,7 @@ except FileNotFoundError:
 import argparse
 import inspect
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager, ExitStack, redirect_stdout
+from contextlib import contextmanager, ExitStack, redirect_stdout, suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -30,7 +30,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 import time
 import tomllib
-from typing import cast, final
+from typing import cast, final, Literal
 from uuid import uuid4
 
 from scripts.aws_target import cloud_gate, ledger, run_cost, s3_presign
@@ -1922,15 +1922,24 @@ class EligibleHanaGpuOffer:
     instance_type: str
     zone: str
     estimated_total_usd: Decimal
+    spot_price: Decimal | Literal['unrecorded']
 
     @classmethod
     def from_fields(cls, fields: dict[str, object]) -> EligibleHanaGpuOffer:
+        price: Decimal | Literal['unrecorded'] = 'unrecorded'
+        saved_price = fields.get('spot_price')
+        if isinstance(saved_price, str):
+            with suppress(ValueError):
+                price = money(saved_price)
         return cls(ledger.text(fields, 'region'), ledger.text(fields, 'instance_type'), ledger.text(fields, 'zone'),
-                   conf.decimal(ledger.text(fields, 'estimated_total_usd')))
+                   conf.decimal(ledger.text(fields, 'estimated_total_usd')), price)
 
     def fields(self) -> dict[str, object]:
-        return {'region': self.region, 'instance_type': self.instance_type, 'zone': self.zone,
-                'estimated_total_usd': str(self.estimated_total_usd)}
+        fields: dict[str, object] = {'region': self.region, 'instance_type': self.instance_type, 'zone': self.zone,
+                                    'estimated_total_usd': str(self.estimated_total_usd)}
+        if isinstance(self.spot_price, Decimal):
+            fields['spot_price'] = str(self.spot_price)
+        return fields
 
 
 @dataclass(frozen=True)
@@ -1990,11 +1999,31 @@ def gpu_launch_timestamp(aws_time: object, accepted_at: float) -> float:
     if isinstance(aws_time, str):
         try:
             launched = datetime.fromisoformat(aws_time)
-        except ValueError:
+            if launched.tzinfo is not None:
+                return launched.timestamp()
+        except (ValueError, OverflowError, OSError):
             return accepted_at
-        if launched.tzinfo is not None:
-            return launched.timestamp()
     return accepted_at
+
+
+def gpu_launch_report(launched: dict[str, object], accepted_at: float, region: str, zone: str, size: str,
+                      offer: PricedSubnet, ranked_offers: Sequence[EligibleHanaGpuOffer]) -> dict[str, object]:
+    placement = launched.get('Placement')
+    reply_zone = cast(dict[str, object], placement).get('AvailabilityZone') if isinstance(placement, dict) else None
+    launched_zone = reply_zone if isinstance(reply_zone, str) and reply_zone else zone
+    reply_size = launched.get('InstanceType')
+    launched_size = reply_size if isinstance(reply_size, str) and reply_size else size
+    report: dict[str, object] = {'region': region, 'zone': launched_zone,
+                                 'launched_at': gpu_launch_timestamp(launched.get('LaunchTime'), accepted_at)}
+    if launched_zone == offer.subnet.get('zone') and launched_size == size:
+        report['spot_price'] = {'usd_per_hour': str(offer.price), 'zone': launched_zone}
+    else:
+        for ranked in ranked_offers:
+            if ((ranked.region, ranked.zone, ranked.instance_type) == (region, launched_zone, launched_size)
+                    and isinstance(ranked.spot_price, Decimal)):
+                report['spot_price'] = {'usd_per_hour': str(ranked.spot_price), 'zone': launched_zone}
+                break
+    return report
 
 
 def online_gpu_attempt_id(online: dict[str, object], size: str) -> str:
@@ -2195,7 +2224,8 @@ class GpuTrialWorker:
                     continue
                 for offer in priced:
                     total = offer.price * booked_hours
-                    offers.append(EligibleHanaGpuOffer(region, size, ledger.text(offer.subnet, 'zone'), total))
+                    offers.append(EligibleHanaGpuOffer(region, size, ledger.text(offer.subnet, 'zone'), total,
+                                                       offer.price))
         if offers:
             return tuple(sorted(offers, key=lambda offer: offer.estimated_total_usd))
         return NoEligibleHanaGpuOffer()
@@ -2722,7 +2752,8 @@ class GpuTrialWorker:
                 ranked_offers = tuple(EligibleHanaGpuOffer.from_fields(row) for row in ledger.rows(online, 'ranked_offers'))
         while True:
             try:
-                self.run_boxes(folder, deployment, manifest, mode, online, allowed_types, regional_claim=regional_claim)
+                self.run_boxes(folder, deployment, manifest, mode, online, allowed_types,
+                               ranked_offers=ranked_offers, regional_claim=regional_claim)
                 return
             except cloud_gate.AwsServiceFailure as error:
                 if (not isinstance(mode, HanaGpuRequest) or not error.first_attempt
@@ -2765,7 +2796,8 @@ class GpuTrialWorker:
 
     def run_boxes(self, folder: Path, deployment: dict[str, object], manifest: dict[str, object],
                   mode: HanaGpuRequest | GpuSizeComparison, online: dict[str, object],
-                  allowed_types: tuple[str, ...], *, regional_claim: bool) -> None:
+                  allowed_types: tuple[str, ...], *, ranked_offers: Sequence[EligibleHanaGpuOffer],
+                  regional_claim: bool) -> None:
         path = folder / 'online.json'
         empty: dict[str, object] = {}
         regional = next((row for row in ledger.rows(deployment, 'regions') if row['region'] == online['region']), empty)
@@ -2950,9 +2982,10 @@ class GpuTrialWorker:
                     instance = ledger.text(launched, 'InstanceId')
                     self.gates.book.resolve_gate(attempt, ledger.GateRunning(instance), instance_type=size)
                     self.gates.record_launch(request, size, zone, 'launched')
-                    cloud_gate.save(launch_path, {**location,
-                        'launched_at': gpu_launch_timestamp(launched.get('LaunchTime'), accepted_at),
-                        'spot_price': {'usd_per_hour': str(offer.price), 'zone': zone}})
+                    # The journal already has the location for cleanup.
+                    with suppress(OSError):
+                        cloud_gate.save(launch_path,
+                            gpu_launch_report(launched, accepted_at, region, zone, size, offer, ranked_offers))
                     if isinstance(mode, HanaGpuRequest):
                         self.collect_nextest(box, request, online, poll_seconds, instance=instance)
                     else:
