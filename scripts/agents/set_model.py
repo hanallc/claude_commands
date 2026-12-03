@@ -201,8 +201,8 @@ def current_claude_model(footer: tuple[str, ...]) -> ScreenModel:
     return ScreenModel()
 
 
-def _claude_prompt_overlap(before: tuple[str, ...], after: tuple[str, ...]) -> int | None:
-    # Match the longest suffix of earlier prompts in the current history.
+def _history_overlap(before: tuple[str, ...], after: tuple[str, ...]) -> int | None:
+    # Match the longest suffix of earlier history at the start of the current history.
     for count in range(len(before), 0, -1):
         if before[-count:] == after[:count]:
             return count
@@ -233,8 +233,13 @@ def _wait_for_claude_model(client: herdr.Herdr, pane: str, terminal: str, identi
         after = client.command_screen(pane, terminal, target=identity)
         prompts = [(index, prompt[1]) for index, line in enumerate(after.history)
                    if (prompt := prompt_pattern.fullmatch(line))]
-        first = _claude_prompt_overlap(earlier_prompts, tuple(text for _, text in prompts))
+        first = _history_overlap(earlier_prompts, tuple(text for _, text in prompts))
         if first is None or first == len(prompts):
+            retained = _history_overlap(before, after.history)
+            if retained is None:
+                continue
+            first = sum(index < retained for index, _ in prompts)
+        if first == len(prompts):
             continue
         index, prompt_text = prompts[first]
         end = prompts[first + 1][0] if first + 1 < len(prompts) else len(after.history)

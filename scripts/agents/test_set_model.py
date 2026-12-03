@@ -472,6 +472,22 @@ class SetModelTests(unittest.TestCase):
                           0, "100 percent\n")
         self.assertEqual(FakeHerdr.calls, [("brain", "native-brain", "/effort high")])
 
+    def test_claude_finds_new_receipt_when_the_earlier_prompt_scrolls_away(self) -> None:
+        for earlier_prompt in ("Summarize the tests", "/effort high"):
+            with self.subTest(earlier_prompt=earlier_prompt):
+                FakeHerdr.calls.clear()
+                history = "\n".join((f"❯ {earlier_prompt}", *(f"Output line {n}" for n in range(59))))
+                fixture = FakePane("claude", history, status="Opus 5.5 medium", model="Opus 5.5",
+                                   agent_status=herdr.AgentStatus.WORKING)
+                pane = self.row("brain", fixture)
+
+                def keep_recent_output(_seconds: float) -> None:
+                    fixture.history = "\n".join(fixture.history.splitlines()[-60:])
+
+                self.assert_panes(self.invoke("producers", "opus", panes=(pane,), on_wait=keep_recent_output),
+                                  0, "100 percent\n")
+                self.assertEqual(FakeHerdr.calls, [("brain", "native-brain", "/effort high")])
+
     def test_claude_rejects_a_receipt_for_a_later_prompt(self) -> None:
         fixture = FakePane("claude", "Earlier output", status="Opus 5.5 medium", model="Opus 5.5",
                            agent_status=herdr.AgentStatus.WORKING, refuses=True)
