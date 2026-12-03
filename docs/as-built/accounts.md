@@ -524,8 +524,15 @@ Another `seven_day_` type gives an all-model weekly refusal.
 The text "reached your <Name> limit" names that family.
 Without a family in the text, the newest real assistant entry before the refusal names it: `message.model`, then `requestedModel`.
 Without either, the refusal applies to all models.
-The refused session's own family is used when the watcher places that session without a group.
-When a refused group member's own family differs from the group's family, the watcher places the group with an unknown family.
+The watcher uses an ungrouped session's own family for placement.
+A member refusal can move its group when it blocks all models or the group's configured launch family.
+An unknown launch family accepts every refusal as a reason to move.
+If a refusal blocks only a different family, the member stays on the group account.
+The watcher sends the staff parent one notice per refusal entry and records delivery in its state.
+The notice names the refused family, the reset, the group's launch family, and the account.
+The group selection and `roles.jsonl` keep the refusal's window.
+A Fable weekly refusal records `weekly_fable`.
+Readers still accept older `weekly` records.
 
 `refusals.json` keeps one all-model record and one record for each model family for each account.
 A family record has the key `tool:login:family` and a `family` field.

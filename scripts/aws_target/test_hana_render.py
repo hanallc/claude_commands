@@ -30,16 +30,18 @@ IMAGE_SOURCE_HASH = ROOT / 'scripts/aws_target/hana_image.sha256'
 
 # The guest does not ship these imports for host operations, tests, and type annotations.
 UNSHIPPED_IMPORTS = {
+    'aws_target/gate_pin.py': {'aws_target/config.py', 'aws_target/run_cost.py'},
     'build_queue/admission_client.py': {'accounts/__init__.py', 'accounts/outage_alerts.py',
         'message/send_budget.py', 'message/send_result.py', 'message/session_send.py', 'notify/push_texts.py'},
-    'build_queue/first_step.py': {'aws_target/gate_pin.py', 'build_hold/build_hold.py'},
+    'build_queue/first_step.py': {'build_hold/build_hold.py'},
     'build_queue/queue_wait.py': {'hooks/checkpoint_gate.py', 'lib/shell_test_support.py'},
     'build_queue/snapshot_codec.py': {'message/unit_labels.py'},
     'build_queue/step_estimator.py': {'lint/tmp_sweep.py'},
     'buildlog/record.py': {'aws_target/config.py', 'direct/step_record.py'},
     'buildlog/step_context.py': {'lib/cargo_target_config.py'},
     'copies/copies.py': {'lint/tmp_sweep.py', 'agents/remote.py', 'accounts/__init__.py', 'accounts/accounts.py',
-        'herdr/herdr.py', 'production/gate_modules.py', 'production/nightly_run.py'},
+        'herdr/herdr.py', 'production/gate_modules.py', 'production/nightly_run.py',
+        'mac_test/mac_transport.py'},
     'direct/local_release_wait.py': {'build_targets/build_targets.py', 'build_targets/targets.py', 'build_hold/build_hold.py'},
     'lib/build_folders.py': {'lib/descendants.py'},
     'lib/conf.py': {'lib/models_registry.py'},

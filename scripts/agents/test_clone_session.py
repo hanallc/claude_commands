@@ -15,6 +15,7 @@ from scripts.herdr import herdr, pane_launch
 from scripts.lib import conf, copy_record, models_registry, scratch, session_folder
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import roster, send, sessions
+from scripts.message.review_hold import SessionMessageKind
 from scripts.production import broadcast, staff
 from scripts.production.staff_test_support import StaffTestCase, create_staff_launch_claude_account
 from scripts.review_links import review_submissions
@@ -305,8 +306,8 @@ class CloneCommandTests(StaffTestCase):
             self.assertEqual(broadcast.main(["--here", "--from", "nate", "--producers", "Review update."]), 0)
         message = "Review update.\n\nSent directly to producers on this machine; do not pass it on."
         self.assertCountEqual(deliver.call_args_list, [
-            call(f"session:{producer.current_session}", "nate", message, "--here"),
-            call(f"session:{clone.current_session}", "nate", message, "--here"),
+            call(f"session:{producer.current_session}", "nate", message, SessionMessageKind.ORDINARY, "--here"),
+            call(f"session:{clone.current_session}", "nate", message, SessionMessageKind.ORDINARY, "--here"),
         ])
 
     def test_new_item_offers_a_producer_clone(self) -> None:

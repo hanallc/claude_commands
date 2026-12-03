@@ -5,7 +5,6 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from io import BytesIO, StringIO
-import base64
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from email.utils import format_datetime
@@ -28,6 +27,7 @@ from uuid import UUID
 
 from scripts.aws_target import cloud_gate, gpu_size_trial as trial, ledger
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, largest_gate_vcpus
+from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
 from scripts.aws_target.gate_box import BOX_CURL_RETRY
 from scripts.aws_target.gate_pin import REGION_PIN, UNPINNED, Pinned, PinValue
@@ -115,13 +115,11 @@ class GpuTrialTests(unittest.TestCase):
         config = conf.path('cloud_gate')
         override_fixture_settings(config,
             'gpu_size_trial_limit_usd=4\ngpu_size_trial_lifetime_minutes=25\n'
-            + 'gpu_size_trial_box_extra_usd=0.07\n'
             + 'gpu_size_trial_spot_max_usd_per_hour={"g6.2xlarge":0.73}')
         after = trial.settings()
         source = conf.read('cloud_gate')
         self.assertEqual(after.lifetime_minutes, source.whole('gpu_size_trial_lifetime_minutes'))
         self.assertEqual(after.limit_usd, conf.decimal(source.text('gpu_size_trial_limit_usd')))
-        self.assertEqual(after.box_extra_usd, conf.decimal(source.text('gpu_size_trial_box_extra_usd')))
         self.assertEqual(list(after.spot_max_usd_per_hour), list(trial.mapping(cast(object, json.loads(source.text('gpu_size_trial_spot_max_usd_per_hour'))))))
         self.assertNotEqual(before, after)
 
@@ -1625,7 +1623,6 @@ hana_gpu_instance_types=g4dn.2xlarge g6.2xlarge
 hana_gpu_spot_max_usd_per_hour={"g4dn.2xlarge":0.75,"g6.2xlarge":0.98}
 hana_gpu_lifetime_minutes=90
 gpu_size_trial_limit_usd=6
-gpu_size_trial_box_extra_usd=0.055
 # whole: 1..60
 gpu_size_trial_result_poll_s=10
 # whole: 10..600
@@ -2000,6 +1997,132 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertTrue(ledger.gate_is_open(booking))
         self.assertTrue(cloud_gate.cleanup_due(booking, int(self.fake.now)))
 
+    def prepare_regional_trials(self) -> tuple[str, str]:
+        override_fixture_settings(conf.path('cloud_gate'), '# whole: 1..\nhana_gpu_runs_per_region=1')
+        self.folder = self.folder.rename(self.folder.with_name('a' * 32))
+        claim = self.prepare_assigned_trial()
+        earlier = 'b' * 32
+        held_region, free_region = self.fake.region, 'us-east-2'
+        size = 'g6.2xlarge'
+        self.fake.quotas = {held_region: 8, free_region: 8}
+        self.fake.live_prices = {(held_region, size): Decimal('.18'), (free_region, size): Decimal('.22')}
+        paths = claim_state.state_paths('hana-gpu')
+        paths.claims.mkdir(parents=True)
+        owner = process_start.process_start(os.getpid())
+        assert isinstance(owner, process_start.Started), owner
+        for trial_id, region in ((claim, ''), (earlier, held_region)):
+            trial.write_json(paths.claims / f'{trial_id}.json', {'claim_id': trial_id, 'episode': trial_id, 'attempt': trial_id,
+                'pid': os.getpid(), 'proc_start': owner.start, 'submitting_session': '', 'what': 'Hana GPU nextest',
+                'worktree': str(self.root), 'since': datetime.now(UTC).isoformat(), 'remote_host': 'hana-gpu',
+                'gpu_region': region})
+        return claim, earlier
+
+    def test_dead_prebooking_claim_releases_only_after_the_worker_ends(self) -> None:
+        claim, booked = self.prepare_regional_trials()
+        paths = claim_state.state_paths('hana-gpu')
+        path = paths.claims / f'{claim}.json'
+        trial.write_json(path, {**trial.read_json(path), 'gpu_region': self.fake.region, 'cleanup_pending': True})
+        controller = self.state / 'gpu-size-trial'
+
+        def held_ids() -> set[str]:
+            with claim_state.locked(paths.lock):
+                return {held.record['claim_id'] for held in trial.live_gpu_claims(paths)}
+
+        with mock.patch.object(target_config, 'ssh_target_state_directory', return_value=self.state):
+            now = int(self.fake.clock())
+            booking = ledger.GateReservation('live-box', now, now + 600, Decimal('.18'), Decimal(0),
+                region=self.fake.region, instance_type='g6.2xlarge', mode='gpu-size-trial',
+                trial=ledger.GateTrialBudget(booked, Decimal(6)))
+            with trial.regional_gpu_controller(controller, booked):
+                booked_path = paths.claims / f'{booked}.json'
+                trial.write_json(booked_path, {**trial.read_json(booked_path), 'cleanup_pending': True})
+                self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateReserved)
+                self.book.resolve_gate(booking.attempt, ledger.GateRunning('i-running'))
+            with trial.regional_gpu_controller(controller, claim):
+                self.assertEqual(held_ids(), {claim, booked})
+            self.assertEqual(held_ids(), {claim, booked})
+            with mock.patch.object(trial, 'gpu_claim_owner_ended', return_value=True):
+                with trial.regional_gpu_controller(controller, claim):
+                    self.assertEqual(held_ids(), {claim, booked})
+                self.assertFalse(trial.cleanup_receipt(self.folder).exists())
+                self.assertEqual(held_ids(), {booked})
+        self.assertFalse(path.exists())
+
+    def test_regional_worker_requests_reconciliation_for_an_open_legacy_booking(self) -> None:
+        claim, legacy = self.prepare_regional_trials()
+        (claim_state.state_paths('hana-gpu').claims / f'{legacy}.json').unlink()
+        size = 'g6.2xlarge'
+        self.fake.quotas = {self.fake.region: 8, 'us-east-2': 8}
+        self.fake.live_prices = {(self.fake.region, size): Decimal('.18'), ('us-east-2', size): Decimal('.22')}
+        now = int(self.fake.clock())
+        booking = ledger.GateReservation('legacy-box', now, now + 600, Decimal('.18'), Decimal(0),
+            region=self.fake.region, instance_type=size, mode='gpu-size-trial',
+            trial=ledger.GateTrialBudget(legacy, Decimal(6)))
+        with control_lock(self.state / 'gpu-size-trial'):
+            self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateReserved)
+            self.book.resolve_gate(booking.attempt, ledger.GateRunning('i-legacy'))
+        def start_reconcile() -> None:
+            cloud_gate.GateWorker.start_reconcile(self.worker.gates)
+
+        with (mock.patch.object(self.worker.gates, 'start_reconcile', new=start_reconcile),
+              mock.patch.object(cloud_gate, 'start_reconcile_service') as start,
+              redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, trial.EARLIER_GPU_BOOKING_OPEN)):
+            self.worker.execute(self.folder, self.deployment, assigned=True)
+        start.assert_called_once()
+        self.assertEqual(self.fake.launch_requests, [])
+        retained, = self.book.read_snapshot().gate_reservations
+        self.assertEqual(retained.state, ledger.GateRunning('i-legacy'))
+        self.assertEqual(retained.cleanup, ledger.GateCleanupPending(
+            ledger.GateCleanupTargets(booking.region, ('i-legacy',))))
+        self.assertFalse(trial.assigned_gpu_cleanup_pending(claim))
+
+    def test_regional_worker_can_use_quota_freed_before_the_claim_lock(self) -> None:
+        _, earlier = self.prepare_regional_trials()
+        cheap, expensive = self.fake.region, 'us-east-2'
+        size = 'g6.2xlarge'
+        self.fake.quotas = {cheap: 8, expensive: 8}
+        self.fake.live_prices = {(cheap, size): Decimal('.18'), (expensive, size): Decimal('.22')}
+        self.fake.used_types[cheap] = (size,)
+        paths = claim_state.state_paths('hana-gpu')
+        select = self.worker.select_and_claim_gpu_offer
+
+        def release_then_select(claim: str, request: trial.HanaGpuRequest,
+                               offers: Sequence[trial.EligibleHanaGpuOffer]
+                               ) -> trial.EligibleHanaGpuOffer | trial.NoEligibleHanaGpuOffer:
+            with claim_state.locked(paths.lock):
+                (paths.claims / f'{earlier}.json').unlink()
+                self.fake.used_types[cheap] = ()
+            return select(claim, request, offers)
+
+        with (mock.patch.object(self.worker, 'select_and_claim_gpu_offer', new=release_then_select),
+              redirect_stdout(StringIO())):
+            self.worker.execute(self.folder, self.deployment, assigned=True)
+        self.assertEqual([row[:3] for row in self.fake.launch_requests], [(cheap, size, cheap + 'a')])
+
+    def test_assigned_worker_skips_a_held_region_and_cleans_only_its_own_booking(self) -> None:
+        claim, earlier = self.prepare_regional_trials()
+        held_region, free_region = self.fake.region, 'us-east-2'
+        size = 'g6.2xlarge'
+        paths = claim_state.state_paths('hana-gpu')
+        now = int(self.fake.clock())
+        reservation = ledger.GateReservation('earlier-attempt', now, now + 600, Decimal('.18'), Decimal(0),
+            region=held_region, instance_type=size, mode='gpu-size-trial', trial=ledger.GateTrialBudget(earlier, Decimal(6)))
+        self.assertIsInstance(self.book.reserve_gate(self.settings, reservation), ledger.GateReserved)
+        self.book.resolve_gate(reservation.attempt, ledger.GateRunning('i-earlier'))
+        args = ['--directory', str(self.state), '--settings', str(self.settings), '--assigned']
+        with (trial.regional_gpu_controller(self.state / 'gpu-size-trial', earlier),
+              mock.patch.object(cloud_gate, 'GateWorker', return_value=self.worker.gates),
+              mock.patch.object(trial, 'gate_deployment', return_value=self.deployment),
+              redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors):
+            self.assertEqual(trial.online_main(['--worker', str(self.folder), *args]), 0, errors.getvalue())
+            self.assertEqual(trial.online_main(['--cleanup', str(self.folder), *args]), 0, errors.getvalue())
+        self.assertEqual(trial.read_json(paths.claims / f'{claim}.json')['gpu_region'], free_region)
+        self.assertEqual(trial.read_json(paths.claims / f'{earlier}.json')['gpu_region'], held_region)
+        self.assertEqual([row[:3] for row in self.fake.launch_requests], [(free_region, size, free_region + 'a')])
+        first, second = self.book.read_snapshot().gate_reservations
+        self.assertEqual(first.state, ledger.GateRunning('i-earlier'))
+        self.assertIsInstance(second.state, ledger.GateTerminated)
+
     def test_assigned_nextest_refuses_an_unconfirmed_cleanup_without_a_result(self) -> None:
         self.fake.lose_nextest_result = True
         with (redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors,
@@ -2087,30 +2210,20 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.fake.used_types[first] = ('g6.xlarge',)
         self.fake.live_prices = {(first, size): Decimal('.2'), (second, size): Decimal('.4')}
         upload = self.worker.artifacts
-        for changes, refusal in (('price', 'above the cap'), ('usage', 'available Spot quota'),
-                                 ('cost', 'LIST, root disk, and IPv4 cost $0.05484')):
+        for changes, refusal in (('price', 'above the cap'), ('usage', 'available Spot quota')):
             with self.subTest(changes=changes):
-                if changes == 'cost':
-                    override_fixture_settings(conf.path('cloud_gate'), 'gpu_size_trial_box_extra_usd=0.05')
-
                 def change_offer(folder: Path, online: dict[str, object]) -> None:
                     self.assertEqual(online['region'], second)
                     upload(folder, online)
                     if changes == 'price':
                         self.fake.live_prices[second, size] = Decimal('1.1')
-                    elif changes == 'usage':
-                        self.fake.used_types[second] = ('g6.xlarge',)
                     else:
-                        override_fixture_settings(conf.path('cloud_gate'),
-                            'gpu_size_trial_gp3_usd_per_gib_month_by_region=' + json.dumps({second: 0.10}))
+                        self.fake.used_types[second] = ('g6.xlarge',)
 
-                price_reads = self.fake.events.count('describe-spot-price-history')
                 with mock.patch.object(self.worker, 'artifacts', side_effect=change_offer):
                     code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
                 self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT)
                 self.assertIn(refusal, errors)
-                if changes == 'cost':
-                    self.assertEqual(self.fake.events.count('describe-spot-price-history') - price_reads, 2)
                 self.fake.live_prices[second, size] = Decimal('.4')
                 _ = self.fake.used_types.pop(second, None)
         self.assertEqual(self.fake.launches, [])
@@ -2144,56 +2257,37 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertEqual(tag_expiry, started + 90 * 60)
         self.assertEqual(booking.expires, tag_expiry + 60 * 60 + 3 * 60 + 60 + 120 + 60)
 
-    def test_hana_refuses_when_list_disk_and_ipv4_exceed_the_extra_allowance(self) -> None:
+    def test_hana_ranks_by_spot_and_books_the_selected_regions_extra_cost(self) -> None:
         size = 'g6.2xlarge'
-        override_fixture_settings(conf.path('cloud_gate'), 'gpu_size_trial_box_extra_usd=0.045\n')
-        self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
-
-        code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
-
-        self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT, errors)
-        self.assertIn('LIST, root disk, and IPv4 cost', errors)
-        self.assertEqual(self.fake.launches, [])
-        self.assertFalse(self.book.read_snapshot().gate_reservations)
-
-    def test_hana_cost_check_uses_the_selected_regions_gp3_rate(self) -> None:
-        size = 'g6.2xlarge'
-        _first, second, _third = conf.read('cloud_gate').words('spot_candidate_regions')
-        override_fixture_settings(conf.path('cloud_gate'),
-            'gpu_size_trial_box_extra_usd=0.05\n'
-            + 'gpu_size_trial_gp3_usd_per_gib_month_by_region=' + json.dumps({second: 0.10}) + '\n')
-        self.fake.quotas = {second: 8}
-        self.fake.live_prices = {(second, size): Decimal('.20')}
-
-        code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
-
-        self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT, errors)
-        self.assertIn('LIST, root disk, and IPv4 cost $0.05484 exceeds the $0.05 allowance', errors)
-        self.assertEqual(self.fake.launches, [])
-        self.assertFalse(self.book.read_snapshot().gate_reservations)
-
-    def test_hana_selects_ohio_when_frankfurt_costs_more_in_total(self) -> None:
-        size = 'g6.2xlarge'
-        ohio, frankfurt = 'us-east-2', 'eu-central-1'
-        self.deployment['regions'] = [
-            dict(row, region=region, subnets=[{'id': 'subnet-fixture', 'zone': region + 'a'}])
-            for row, region in zip(ledger.rows(self.deployment, 'regions'), (ohio, frankfurt))
-        ]
-        self.fake.quotas = {ohio: 8, frankfurt: 8}
-        for gp3_rate, frankfurt_spot, allowance in ((0.0952, '.20', '0.05'), (0.088, '.439', '0.055')):
-            with self.subTest(gp3_rate=gp3_rate, frankfurt_spot=frankfurt_spot):
+        ohio = 'us-east-2'
+        deployed = ledger.rows(self.deployment, 'regions')
+        for region, gp3_rate, spot, compute, extra in (
+            ('eu-south-2', 0.088, '.20', '0.523333', '0.050475'),
+            ('eu-central-1', 0.086, '.4395', '1.150025', '0.049748'),
+        ):
+            with self.subTest(region=region):
+                self.deployment['regions'] = [
+                    dict(row, region=candidate, subnets=[{'id': 'subnet-fixture', 'zone': candidate + 'a'}])
+                    for row, candidate in zip(deployed, (ohio, region))
+                ]
+                self.fake.quotas = {ohio: 8, region: 8}
                 override_fixture_settings(conf.path('cloud_gate'),
-                    'spot_candidate_regions=eu-central-1 us-east-2\n'
-                    + f'gpu_size_trial_box_extra_usd={allowance}\n'
-                    + 'gpu_size_trial_gp3_usd_per_gib_month_by_region=' + json.dumps({frankfurt: gp3_rate}) + '\n')
-                self.fake.live_prices = {(ohio, size): Decimal('.44'), (frankfurt, size): Decimal(frankfurt_spot)}
+                    f'spot_candidate_regions={ohio} {region}\n'
+                    + 'gpu_size_trial_gp3_usd_per_gib_month_by_region=' + json.dumps({region: gp3_rate}) + '\n')
+                self.fake.live_prices = {(ohio, size): Decimal('.44'), (region, size): Decimal(spot)}
 
                 code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
 
                 self.assertEqual(code, 0, errors)
                 booking = self.book.read_snapshot().gate_reservations[-1]
-                self.assertEqual(booking.region, ohio)
+                self.assertEqual(booking.region, region)
                 self.assertIsInstance(booking.state, ledger.GateTerminated)
+                self.assertEqual(self.fake.launch_requests[-1][:3], (region, size, region + 'a'))
+                self.assertEqual(f'{booking.allowance_usd:.6f}', extra)
+                path = trial.trial_root() / ledger.text(self.fake.manifest, 'trial') / 'online.json'
+                ranked = ledger.rows(trial.read_json(path), 'ranked_offers')
+                self.assertEqual([(ledger.text(row, 'region'), f'{Decimal(ledger.text(row, "estimated_total_usd")):.6f}')
+                                  for row in ranked], [(region, compute), (ohio, '1.151333')])
 
     def test_hana_offer_selector_names_selection_and_no_eligible_offer(self) -> None:
         size = 'g6.2xlarge'
@@ -2201,25 +2295,21 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.fake.live_prices = {(self.fake.region, size): spot_price}
         prices = {size: Decimal('.98')}
 
-        def select(offers: dict[str, Decimal], excluded_regions: Sequence[str] = (), *, allowance: str = '.055'
+        def select(offers: dict[str, Decimal], excluded_regions: Sequence[str] = ()
                    ) -> trial.EligibleHanaGpuOffer | trial.NoEligibleHanaGpuOffer:
-            ranked = self.worker.select_nextest_offer(self.deployment, offers, lifetime_minutes=90, root_gib=100,
-                extra_allowance=Decimal(allowance),
+            ranked = self.worker.select_nextest_offer(self.deployment, offers, lifetime_minutes=90,
                 request=trial.HanaGpuRequest(('--test', 'shader_variants'), (size,)))
             if isinstance(ranked, trial.NoEligibleHanaGpuOffer):
                 return ranked
             return trial.next_hana_gpu_offer(ranked, excluded_regions=excluded_regions)
 
-        for allowance in ('.055', '.05'):
-            with self.subTest(allowance=allowance):
-                selected = select(prices, allowance=allowance)
-                self.assertIsInstance(selected, trial.EligibleHanaGpuOffer)
-                assert isinstance(selected, trial.EligibleHanaGpuOffer)
-                self.assertEqual(selected.region, self.fake.region)
-                self.assertEqual(selected.instance_type, size)
-                self.assertEqual(selected.zone, self.fake.region + 'a')
-                spot_cost = spot_price * 157 / 60
-                self.assertEqual(f'{selected.estimated_total_usd - spot_cost:.5f}', '0.04757')
+        selected = select(prices)
+        self.assertIsInstance(selected, trial.EligibleHanaGpuOffer)
+        assert isinstance(selected, trial.EligibleHanaGpuOffer)
+        self.assertEqual(selected.region, self.fake.region)
+        self.assertEqual(selected.instance_type, size)
+        self.assertEqual(selected.zone, self.fake.region + 'a')
+        self.assertEqual(f'{selected.estimated_total_usd:.6f}', '1.151333')
         self.assertIsInstance(select(prices, [self.fake.region]), trial.NoEligibleHanaGpuOffer)
         self.assertIsInstance(select({}), trial.NoEligibleHanaGpuOffer)
 
@@ -2340,11 +2430,12 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 raise InterruptedError('The fixture stops after saving the refusal')
 
         cases = (
-            ('saved offers', True, False, 0),
-            ('older trial with a refusal', False, False, 1),
-            ('older trial with a running box and a result', False, True, 0),
+            ('saved offers', True, False, 0, False),
+            ('older trial with a refusal', False, False, 1, False),
+            ('older trial with a running box and a result', False, True, 0, False),
+            ('saved offers with a legacy allowance', True, False, 0, True),
         )
-        for name, saved_offers, running_box, offer_reads in cases:
+        for name, saved_offers, running_box, offer_reads, legacy_allowance in cases:
             with self.subTest(case=name):
                 self.fake.objects.clear()
                 self.fake.quota_timeouts.clear()
@@ -2372,6 +2463,11 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                             self.worker.run_trial(folder, deployment, manifest)
                     first, = self.fake.launch_requests[request_start:]
                     self.assertEqual(first[:3], (region, size, zone_a))
+                    if legacy_allowance:
+                        path = folder / 'online.json'
+                        online = trial.read_json(path)
+                        online['box_extra_usd'] = '0.01'
+                        trial.write_json(path, online)
                     if not saved_offers:
                         path = folder / 'online.json'
                         online = trial.read_json(path)
@@ -2443,8 +2539,9 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                     self.assertIn(expiry.strftime('%Y-%m-%d %H:%M UTC'), skip_line)
                 self.assertCountEqual(self.fake.put_keys[put_start:], expected)
                 launch, = self.fake.launches[launch_start:]
-                bootstrap = base64.b64decode(ledger.text(launch, 'UserData')).decode()
-                download = next(line for line in bootstrap.splitlines() if '-o "$root/closure.export"' in line)
+                user_data = ledger.text(launch, 'UserData')
+                self.assertTrue(user_data.startswith('#!/bin/sh\n'), f'UserData starts with {user_data[:4]!r}')
+                download = next(line for line in user_data.splitlines() if '-o "$root/closure.export"' in line)
                 url = next(word for word in shlex.split(download) if word.startswith('https://'))
                 self.assertEqual(urlsplit(url).path, '/' + closure_key)
 
@@ -2733,7 +2830,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         tag_spec = ledger.rows(launch, 'TagSpecifications')[0]
         tag_expiry = next(int(str(tag['Value'])) for tag in ledger.rows(tag_spec, 'Tags') if tag['Key'] == 'ExpiresAt')
         self.assertLessEqual(tag_expiry + schedule * 60 + timeout, booking.expires)
-        bootstrap = base64.b64decode(str(launch['UserData'])).decode()
+        bootstrap = ledger.text(launch, 'UserData')
         root = self.root / 'guest-root'
         tools = self.root / 'guest-commands'
         tools.mkdir()
@@ -3250,6 +3347,8 @@ sys.exit(status)
         self.assertEqual(trial.read_json(self.folder / 'boxes' / first / 'outcome.json')['status'], 'price above max')
 
     def test_results_and_resolution_precede_next_launch(self) -> None:
+        override_fixture_settings(conf.path('cloud_gate'), 'gpu_size_trial_gp3_usd_per_gib_month_by_region='
+                                  + json.dumps({self.fake.region: 0.12}))
         self.execute()
         self.assertEqual([row['InstanceType'] for row in self.fake.launches], list(self.fake.types))
         events = self.fake.events
@@ -3259,10 +3358,11 @@ sys.exit(status)
         rows = self.book.read_snapshot().gate_reservations
         self.assertTrue(all(isinstance(row.state, ledger.GateTerminated) for row in rows))
         self.assertTrue(all(row.mode == 'gpu-size-trial' for row in rows))
+        self.assertEqual([f'{row.allowance_usd:.9f}' for row in rows], ['0.027081667'] * len(self.fake.types))
         for size in (first, second):
             self.assertTrue((self.folder / 'machines' / size / '2/samples/test.json').exists())
         for launch in self.fake.launches:
-            bootstrap = base64.b64decode(str(launch['UserData'])).decode()
+            bootstrap = ledger.text(launch, 'UserData')
             self.assertIn('switch-to-configuration', bootstrap)
             self.assertIn('reboot', bootstrap)
             self.assertNotIn('fixture-secret', bootstrap)
@@ -3308,7 +3408,12 @@ sys.exit(status)
                 self.execute()
         limits = trial.settings()
         first = self.fake.types[0]
-        next_cost = limits.spot_max_usd_per_hour[first] * limits.lifetime_minutes / 60 + limits.box_extra_usd
+        settings = cloud_gate.settings()
+        booked_seconds = limits.lifetime_minutes * 60
+        extra = trial.gpu_box_extra_cost(settings, conf.read(self.settings), self.fake.region,
+            root_gib=settings.whole('gpu_size_trial_root_gib'), booked_seconds=booked_seconds,
+            poll_window_seconds=booked_seconds, poll_seconds=settings.whole('gpu_size_trial_result_poll_s'), keys_per_check=3)
+        next_cost = limits.spot_max_usd_per_hour[first] * limits.lifetime_minutes / 60 + extra
         remaining = limits.limit_usd - next_cost / 2
         reservation = ledger.GateReservation('older-attempt', int(self.fake.now), int(self.fake.now) + 3600,
             remaining, Decimal(0), mode='gpu-size-trial', region=self.fake.region,
@@ -3868,7 +3973,7 @@ CMD=test
                 self.assertEqual(booking.expires, deadline + 67 * 60)
                 tags = ledger.rows(ledger.rows(launch, 'TagSpecifications')[0], 'Tags')
                 self.assertIn({'Key': 'ExpiresAt', 'Value': str(deadline)}, tags)
-                bootstrap = base64.b64decode(str(launch['UserData'])).decode()
+                bootstrap = ledger.text(launch, 'UserData')
                 self.assertIn(f'--on-calendar=@{deadline} ', bootstrap)
                 self.assertEqual(set(self.fake.instances.values()), {'terminated'})
 

@@ -911,6 +911,27 @@ def _notify_no_room(text: str, now: datetime) -> bool:
         for recipient in quota_alert.recipients(config)], now.isoformat())
 
 
+def _notify_other_family_refusal(state: WatchState, session_id: str, entry_id: str, text: str, now: datetime) -> bool:
+    from scripts.whoami import quota_alert
+
+    key = f"group-family:{session_id}:{entry_id}"
+    if key in state["notices"]:
+        return False
+    try:
+        record = staff.local_snapshot()
+    except staff.StaffUnreadable:
+        return False
+    member = record.by_member_reference(session_id)
+    parent = record.parent_of(member) if member is not None else None
+    if parent is None:
+        return False
+    if not quota_alert.deliver_notice([quota_alert.Job(key, f"staff:{parent.id}", text, "refusal")], now.isoformat()):
+        return False
+    state["notices"][key] = "sent"
+    _save_state(state)
+    return True
+
+
 def _blocked_head_line(rule: AutoMoveRule, reason: BlockedHeadReason) -> str:
     return blocked_next_move_line(rule.group, rule.to, rule.entry_id, reason)
 
@@ -1074,6 +1095,8 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
         member.session_id: member.group for members in all_members.values() for member in members}
     owners = [session for session in owners if not isinstance(detected[session["session_id"]], ProofRefusal)
               or session["session_id"] not in owner_groups]
+    group_families = {group: accounts.group_family(group) for group in set(owner_groups.values())
+                      if group != "ungrouped"}
     if owners and not dry_run:
         refresh_usage()
         now = max(now, datetime.now(timezone.utc))
@@ -1121,9 +1144,11 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
         previous = state["sessions"].get(session["session_id"])
         if previous and previous["entry_id"] == refusal.entry_id and previous["state"] in ("requested", "cancelled", "continued", "group selected"):
             continue
+        scope = refusal.family
         login = accounts.claude_login(Path(session.get("config_dir", str(accounts.main_config_dir()))))
         if previous and previous["entry_id"] == refusal.entry_id and "refusal" in previous:
             first = _first_refusal(previous["refusal"])
+            scope = first.family
             window = first.window
             preflight_reset = first.reset
         else:
@@ -1134,6 +1159,8 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
                 value = reading.weekly if window.name == "weekly" else reading.five_hour
                 if isinstance(value, refusals.ReadingWindow):
                     preflight_reset = value.reset
+        if not refusals.applies_to_family(scope, group_families[group_name]):
+            continue
         if isinstance(refusal.reset, refusals.KnownReset):
             preflight_reset = refusal.reset
         if previous and previous["entry_id"] == refusal.entry_id and previous["state"] == "waited":
@@ -1150,7 +1177,8 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
         previous = state["sessions"].get(session_id)
         if previous and previous["entry_id"] == refusal.entry_id and previous["state"] in ("requested", "cancelled", "continued", "group selected"):
             continue
-        if (owner_groups.get(session["session_id"], "ungrouped") in unconfigured
+        group_name = owner_groups.get(session_id, "ungrouped")
+        if (group_name in unconfigured
                 and not (previous and previous["entry_id"] == refusal.entry_id and previous["state"] == "waited")):
             continue
         login = accounts.claude_login(Path(session.get("config_dir", str(accounts.main_config_dir()))))
@@ -1191,10 +1219,20 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
             if waited is not None and datetime.fromisoformat(waited["reset"]) <= now:
                 lines.append(_continue_wait(state, session_id, session["name"], previous, dry_run=dry_run))
                 continue
+        if (group_name != "ungrouped" and isinstance(target := accounts.group_label(selected_groups, group_name), str)
+                and not refusals.applies_to_family(account_refusal.family, family := group_families[group_name])):
+            from scripts.whoami import quota_alert
+
+            assert isinstance(account_refusal.family, refusals.ModelFamily) and isinstance(family, refusals.ModelFamily)
+            text = (f"{session['name']} refused on {account_refusal.family.name.title()} until {quota_alert.reset_display(reset)}"
+                    + f"; {group_name} launch on {family.name.title()} and stay on {target}.")
+            if dry_run or _notify_other_family_refusal(state, session_id, refusal.entry_id, text, now):
+                lines.append(text)
+            continue
         if isinstance(refusal, TranscriptRefusal):
             refusing_logins.add(login.casefold())
         subject = session_id + ": " + session["name"]
-        pending_head = owner_groups.get(session["session_id"], "ungrouped") in pending_groups
+        pending_head = group_name in pending_groups
         if (isinstance(wait_reset, refusals.KnownReset) and (pending_head
                 or isinstance(window, refusals.KnownWindow) and window.name == "five_hour"
                 and timedelta(0) < wait_reset.at - now < reset_wait)):
@@ -1203,13 +1241,12 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
                 move_id = uuid4().hex
                 moves.append_move(moves.WaitedMove(kind="waited", at=now.isoformat(), tool="claude",
                     subject=subject, move_id=move_id,
-                    window=refusals.move_window(window),
+                    window=refusals.window_name(window),
                     reset=wait_reset.at.isoformat()))
                 _set_transition(state, session_id, refusal.entry_id, "waited", move_id)
             continue
         if pending_head:
             continue
-        group_name = owner_groups.get(session["session_id"], "ungrouped")
         key = ("proof group" if proof_group else "proof:" + session_id if isinstance(refusal, ProofRefusal)
                else login.casefold()) if group_name == "ungrouped" else "group:" + group_name
         groups.setdefault(key, []).append((session, refusal, account_refusal))
@@ -1249,13 +1286,8 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
                                    reading_age_minutes=stale_minutes,
                                    family=families.pop() if len(families) == 1 else refusals.UNKNOWN_FAMILY)
         else:
-            family = accounts.group_family(group_name)
-            # A member whose own session runs another family makes the group's family unknown.
-            if any(isinstance(refusal.session_family, refusals.ModelFamily) and refusal.session_family != family
-                   for _, refusal, _ in group):
-                family = refusals.UNKNOWN_FAMILY
             placed = accounts.placement(group_name, now, exclude=frozenset(excluded), reading_age_minutes=stale_minutes,
-                                        family=family)
+                                        family=group_families[group_name])
             if isinstance(placed.reason, accounts.GroupNoRoom):
                 chosen = placed.reason.outcome
             else:
@@ -1303,7 +1335,7 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
             window_name = refusals.window_name(first_refusal.window)
             reset_text = first_refusal.reset.at.astimezone(agent_accounts.user_zone()).isoformat() if isinstance(first_refusal.reset, refusals.KnownReset) else "unknown reset"
             why = f"{source} refused: {window_name} limit until {reset_text}"
-            move_origin = accounts.RefusalOrigin(refusals.move_window(first_refusal.window), first_refusal.reset)
+            move_origin = accounts.RefusalOrigin(window_name, first_refusal.reset)
             refusal_ids = sorted((session["session_id"], refusal.entry_id) for session, refusal, _ in group)
             transition = accounts.GroupTransition(uuid5(NAMESPACE_URL, json.dumps(refusal_ids)).hex,
                                                   move_origin, accounts.RecordedTransitionReason(why))
