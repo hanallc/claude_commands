@@ -24,7 +24,7 @@ from scripts.alerts import active, switch
 from scripts.aws_target import aws_target, aws_trial, config, key_refusal, ledger, measurement, run_cost, spend
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
 from scripts.aws_target.ledger_test_support import (
-    AwsSettingsFixture, CostFixture, charge_readings, git_only, instant, override_fixture_settings,
+    AwsSettingsFixture, CostFixture, account_reply, charge_readings, git_only, instant, override_fixture_settings,
 )
 from scripts.buildlog import store
 from scripts.lib import conf, process_stop, user_zone
@@ -2126,6 +2126,48 @@ class LedgerTests(CostFixture):
         _ = self.book.refresh_charges(self.settings, tomorrow, good)
         good.assert_called_once()
         self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [tomorrow])
+
+    def test_cost_explorer_reserves_each_page_and_discards_an_incomplete_bill(self) -> None:
+        self.costs({'cost_explorer_lookback_days': '1', 'cost_explorer_watch_days': '1',
+                    'cost_explorer_read_usd': '0.01'})
+        at = self.start + 86460
+        for cap, tokens in ((3, ['', 'second', 'third']), (2, ['', 'second'])):
+            with self.subTest(cap=cap):
+                self.costs({'paid_calls.cost_explorer.daily_limit': str(cap)})
+                previous = self.book.read_bills()
+                sent: list[str] = []
+
+                def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+                    token = arguments[arguments.index('--next-page-token') + 1] if '--next-page-token' in arguments else ''
+                    sent.append(token)
+                    self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [at] * len(sent))
+                    reply = account_reply(arguments, '1')
+                    if token != 'third':
+                        reply['NextPageToken'] = 'second' if not token else 'third'
+                    return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
+
+                account = aws_target.AccountRefresh(self.settings, self.state)
+                api = aws_target.AwsCli('fixture', 'us-east-2', 5, execute)
+                with (mock.patch.object(ledger, 'send_read_limit_notice', return_value=True) as limit,
+                      mock.patch.object(ledger, 'send_read_failure_notice', return_value=True)):
+                    if cap == 3:
+                        result = account.refresh_charges(api, at)
+                        assert isinstance(result, ledger.ChargeRead)
+                        self.assertEqual((result.actual_usd, result.query_usd), (Decimal(3), Decimal('0.03')))
+                        probe = mock.Mock()
+                        with self.assertRaises(ledger.CostExplorerDailyLimit):
+                            self.book.probe_charges(self.settings, lambda: at + 1, probe)
+                        probe.assert_not_called()
+                    else:
+                        with self.assertRaisesRegex(ledger.ChargeReadError, 'daily read limit'):
+                            _ = account.refresh_charges(api, at)
+                        self.assertEqual(self.book.read_bills(), previous)
+                        failure, = self.book.read_snapshot().charge_read_failures
+                        self.assertEqual(failure.query_usd, Decimal('0.02'))
+                limit.assert_called_once()
+                self.assertEqual(sent, tokens)
+                self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [at] * len(tokens))
+                at += 86400
 
     def test_the_read_limit_notice_names_the_count_the_limit_and_the_last_good_read(self) -> None:
         settings = config.read_settings(self.settings)

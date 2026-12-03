@@ -4,8 +4,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from contextlib import redirect_stderr
 from datetime import date
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import StringIO
+import json
 import os
 from pathlib import Path
 import select
@@ -19,8 +21,9 @@ from unittest import mock
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
-from scripts.aws_target import aws_cli, paid_calls, retained
+from scripts.aws_target import aws_cli, aws_target, ledger, paid_calls, retained
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, aws_error_code, aws_service_operation, execute_command
+from scripts.aws_target.ledger_test_support import install_cost_settings, override_fixture_settings
 
 DAY = 1768521600  # 2026-01-16 00:00 UTC
 
@@ -318,6 +321,61 @@ class PaidCallsTest(unittest.TestCase):
         self.assertIn(b'<Key>second</Key>', payload)
         self.assertEqual(bucket, b'/fixture')
         self.assertEqual(sum(path.stat().st_size for path in folder.glob('*.count')), 3)
+
+    def test_cost_explorer_reserves_the_retry_before_the_cli_sends_it(self) -> None:
+        if not shutil.which('aws'):
+            self.skipTest('AWS CLI is unavailable')
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        settings = folder / 'aws_target.conf'
+        install_cost_settings(settings)
+        override_fixture_settings(settings, 'cost_explorer_read_usd=0.01')
+        book = ledger.CostLedger(folder / 'state')
+        requests: list[tuple[bytes, list[int]]] = []
+
+        class CostExplorer(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                request = self.rfile.read(int(self.headers['Content-Length']))
+                requests.append((request, book.read_snapshot().cost_explorer_reads))
+                if len(requests) == 1:
+                    status = 500
+                    result: dict[str, object] = {'__type': 'InternalError', 'Message': 'Try again.'}
+                else:
+                    status = 200
+                    result = {'ResultsByTime': [
+                        {'TimePeriod': {'Start': '2026-01-15', 'End': '2026-01-16'}, 'Groups': [], 'Estimated': False},
+                    ]}
+                body = json.dumps(result).encode()
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/x-amz-json-1.1')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                _ = self.wfile.write(body)
+
+            @override
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = self.enterContext(HTTPServer(('127.0.0.1', 0), CostExplorer))
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.shutdown)
+        credentials = folder / 'credentials'
+        _ = credentials.write_text('[fixture]\naws_access_key_id=fixture\naws_secret_access_key=fixture\n')
+        at = DAY + 60
+        with mock.patch.dict(os.environ, {
+            'PATH': os.environ['PATH'], 'HOME': str(folder), 'XDG_STATE_HOME': str(folder / 'xdg'),
+            'AWS_CONFIG_FILE': os.devnull, 'AWS_SHARED_CREDENTIALS_FILE': str(credentials),
+            'AWS_EC2_METADATA_DISABLED': 'true', 'AWS_MAX_ATTEMPTS': '4', 'AWS_PAGER': '',
+            'AWS_ENDPOINT_URL': f'http://127.0.0.1:{server.server_port}',
+        }, clear=True):
+            api = AwsCli('fixture', 'us-east-2', 10)
+            book.probe_charges(settings, lambda: at,
+                lambda start, end, now, fee: aws_target.fetch_account_charges(api, start, end, now, fee))
+        (first, first_count), (retry, retry_count) = requests
+        self.assertEqual(first, retry)
+        self.assertEqual((first_count, retry_count), ([at], [at, at]))
+        self.assertEqual(book.read_snapshot().cost_explorer_probe_fees, [ledger.CostExplorerProbeFee(at, Decimal('0.02'))])
 
     def test_the_service_and_operation_follow_the_global_options(self) -> None:
         self.assertEqual(aws_service_operation(['aws', '--profile', 'p', '--region', 'r', 's3api', 'get-object', '--bucket', 'b']),

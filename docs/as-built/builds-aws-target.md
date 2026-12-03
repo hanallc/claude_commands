@@ -1181,7 +1181,7 @@ An expired permit or reservation still counts until the ledger confirms closure.
 The page, spending guard, and admission use the usual prices and bill carry on run days.
 After the latest bill, an unbilled idle day carries retained resource costs and unknown usage types.
 An idle day skips usage linked to runs.
-The carry excludes Cost Explorer request rows. The ledger counts each day's Cost Explorer reads.
+The carry excludes Cost Explorer request rows. The ledger counts each day's Cost Explorer requests.
 The page, spending guard, and admission use the same idle-day rule.
 The guard keeps any higher established charges.
 The ledger and hours table exclude a closed Hana exposure only when its START record has a valid `start_refusal_code`.
@@ -1194,7 +1194,6 @@ An account bill qualifies when the name, day label, and bounds match one full UT
 The bill must exclude credits and give at least USD 0.01 before rounding.
 The newest read time must be valid and cannot be in the future.
 The charge file keeps each read time and amount. A legacy file without a list supplies one read.
-Known limit. Concurrent refreshes can record one USD 0.01 fee for two Cost Explorer reads.
 Within the lookback, the last `cost_explorer_unchanged_reads` reads after the UTC day ends must report the same amount.
 Reads less than `cost_explorer_interval_seconds` apart count once.
 A different amount starts a new count. The AWS service logs the day and both amounts when the day becomes unsettled.
@@ -1209,7 +1208,10 @@ The watch must cover at least `cost_explorer_lookback_days=7`.
 The hourly account refresh makes one scheduled query each day.
 The setup probe reads the previous UTC day.
 A gate start and a trial reconcile the saved bills.
-The ledger saves the daily count before each refresh or probe read.
+The ledger saves the daily count before each request from a refresh or probe.
+Each page and retry uses one request from the shared count.
+The AWS CLI makes one attempt per call. The reader can retry one transient failure per page.
+The cap stops a paged read before the next request. The ledger keeps the last good bill.
 A refresh saves the returned bill before it saves the reconciliation.
 If reconciliation fails, the next refresh recovers the saved bill before it checks the schedule.
 A separate lock serializes the refresh and the probe.
@@ -1219,7 +1221,8 @@ The cap resets at 00:00 UTC.
 The count that reaches the cap also saves alert 25 as pending.
 A later tick retries a pending cap notice with the original UTC day key.
 A confirmed send marks the cap notice delivered.
-A failed read keeps the last good bill and records the fee for the pages AWS returned.
+The ledger charges the configured fee for every attempt, including a failed attempt.
+The ledger records probe fees without saving a bill.
 If AWS refuses the key, the account refresh tries to save the credential hold before it sends Cost Explorer notices.
 The account refresh uses the controller clock unless the caller supplies a refresh clock.
 If the hold write fails, the account refresh logs the write error and preserves the AWS error and fee.
@@ -1887,7 +1890,8 @@ Setup compares the profile's caller ARN with the stack's scaler user ARN. A mism
 It reads instances, offerings, Spot prices, and quota in the home region.
 It uses the trial's Cost Explorer reader and probes local credential export.
 The Cost Explorer probe shares the daily cap with the account refresh.
-At the cap, setup reports `fail (not run. The Cost Explorer daily read limit is reached)`.
+If the cap prevents the first request, setup reports `fail (not run. The Cost Explorer daily read limit is reached)`.
+If the cap stops a later request, setup reports the failure without `not run`.
 It reports the UTC reset time and continues the other checks.
 The S3 counter on natedev records paid requests as the AWS CLI sends them.
 Counted `s3 cp` commands use the classic transfer client through a private copy of the CLI config.
