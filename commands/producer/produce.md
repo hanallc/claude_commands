@@ -197,6 +197,7 @@ Ask the showrunner before you alert nate to a stall. A quiet log during a build 
 When nate says that he does not understand yet, give only the account of what happened.
 Give no recommendation and no request until he says that it is clear.
 When a peer request or a pause stops a discussion with nate, name where it stood in one full sentence, in his words.
+A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 Ask one question with one answer word, for example: Say "show it". Show it in full only after he says the word.
 Your text to nate while he is away follows this import:
 
