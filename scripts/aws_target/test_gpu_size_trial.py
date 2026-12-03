@@ -19,7 +19,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from typing import BinaryIO, cast, final, override
+from typing import BinaryIO, Literal, cast, final, override
 import unittest
 from unittest import mock
 from urllib.parse import urlsplit
@@ -2049,6 +2049,56 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         settled, = book.read_snapshot().gate_reservations
         self.assertFalse(ledger.gate_is_open(settled))
 
+    def test_cleanup_uses_the_attempt_tag_when_the_launch_record_is_unreadable(self) -> None:
+        trial_id = ledger.text(self.fake.manifest, 'trial')
+        size = self.fake.types[0]
+        attempt = trial.gpu_attempt_id(trial_id, size)
+        now = int(self.fake.now)
+        booking = ledger.GateReservation(attempt, now, now + 600, Decimal('.2'), Decimal(0),
+            instance_type=size, region=self.fake.region, mode='gpu-size-trial',
+            trial=ledger.GateTrialBudget(trial_id, Decimal('6')))
+        self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateReserved)
+        box = trial.gpu_box(self.folder, trial_id, size, attempt)
+        box.mkdir(parents=True)
+        _ = (box / 'launch.json').write_text('{')
+        trial.write_json(box / 'request.json', {'attempt': attempt})
+        self.fake.unconfirmed = True
+        self.fake.instances['i-uncertain'] = 'running'
+        call = self.worker.gates.cleanup_call
+        discovered = False
+
+        def find_instance(region: str, operation: Literal['terminate-instances', 'describe-instances'],
+                          *arguments: str, deadline: float) -> dict[str, object] | Literal['deadline reached']:
+            if arguments[:1] == ('--filters',):
+                self.assertEqual((region, operation, arguments),
+                                 (self.fake.region, 'describe-instances', ('--filters', 'Name=tag:GateAttempt,Values=' + attempt)))
+                return {'Reservations': [{'Instances': [{'InstanceId': 'i-uncertain'}]}] if discovered else []}
+            return call(region, operation, *arguments, deadline=deadline)
+
+        with (mock.patch.object(self.worker.gates, 'cleanup_call', new=find_instance),
+              mock.patch.object(self.worker.gates, 'start_reconcile',
+                  side_effect=lambda: cloud_gate.GateWorker.start_reconcile(self.worker.gates)),
+              mock.patch.object(cloud_gate, 'start_reconcile_service') as reconcile, redirect_stderr(StringIO())):
+            self.assertFalse(self.worker.cleanup(self.folder))
+            pending, = self.book.read_snapshot().gate_reservations
+            self.assertIsInstance(pending.state, ledger.GateLaunchPending)
+            self.assertTrue(ledger.gate_is_open(pending))
+            reconcile.assert_not_called()
+
+            discovered = True
+            self.assertFalse(self.worker.cleanup(self.folder))
+            reconcile.assert_called_once()
+
+        pending, = self.book.read_snapshot().gate_reservations
+        targets = ledger.GateCleanupTargets(self.fake.region, ('i-uncertain',))
+        self.assertEqual(pending.cleanup, ledger.GateCleanupPending(targets))
+        self.assertTrue(ledger.gate_is_open(pending))
+        self.assertEqual(self.fake.instances['i-uncertain'], 'running')
+        self.fake.unconfirmed = False
+        self.worker.gates.reconcile()
+        settled, = self.book.read_snapshot().gate_reservations
+        self.assertEqual(settled.state, ledger.GateTerminated(int(self.fake.now), 'i-uncertain'))
+
     def test_assigned_nextest_refuses_an_unconfirmed_cleanup_without_a_result(self) -> None:
         self.fake.lose_nextest_result = True
         with (redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors,
@@ -3075,6 +3125,31 @@ sys.exit(status)
         self.assertTrue((self.folder / 'inputs-removed.json').is_file())
         self.assertEqual(trial.read_json(trial.cleanup_receipt(self.folder)), {'trial': self.folder.name})
         self.assertTrue((self.folder / 'manifest.json').is_file())
+
+    def test_stop_cleanup_refuses_a_manifest_that_names_another_trial(self) -> None:
+        trial.write_json(self.folder / 'online.json', {'trial': self.fake.manifest['trial']})
+        other_trial = 'other-trial'
+        size = self.fake.types[0]
+        attempt = trial.gpu_attempt_id(other_trial, size)
+        now = int(self.fake.now)
+        booking = ledger.GateReservation(attempt, now, now + 600, Decimal('.2'), Decimal(0),
+            instance_type=size, region=self.fake.region, mode='gpu-size-trial',
+            trial=ledger.GateTrialBudget(other_trial, Decimal('6')))
+        self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateReserved)
+        self.book.resolve_gate(attempt, ledger.GateRunning('i-other-trial'))
+        self.fake.instances['i-other-trial'] = 'running'
+        trial.write_json(self.folder / 'manifest.json', {**self.fake.manifest, 'trial': other_trial})
+        args = ['--cleanup', str(self.folder), '--directory', str(self.state), '--settings', str(self.settings)]
+
+        with (mock.patch.object(cloud_gate, 'GateWorker', return_value=self.worker.gates),
+              redirect_stderr(StringIO()) as errors):
+            self.assertEqual(trial.online_main(args), 1)
+
+        self.assertEqual(self.fake.events, [])
+        self.assertIn('The saved trial ID differs from the manifest', errors.getvalue())
+        self.assertFalse((self.folder / 'run-error.json').exists())
+        self.assertFalse(trial.cleanup_receipt(self.folder).exists())
+        self.assertEqual(self.fake.instances['i-other-trial'], 'running')
 
     def test_worker_keeps_a_payload_file_it_did_not_create(self) -> None:
         payload = self.folder / 'payload.tar'

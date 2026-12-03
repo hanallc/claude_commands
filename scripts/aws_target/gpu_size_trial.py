@@ -58,6 +58,7 @@ NEXTEST_INFRASTRUCTURE_EXIT = 125
 NEXTEST_LOG_TAIL_CHUNK_BYTES = 64 * 1024
 GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS = 20
 PENDING_END_NOTICE = 'end of the machine requested, not yet confirmed'
+SPOT_RECLAIMED_PREFIX = 'Spot reclaimed: '
 EARLIER_GPU_BOOKING_OPEN = 'An earlier GPU trial booking remains open. Complete cleanup for that run, then retry.'
 # Use the upper limits for expiry_schedule_minutes and expiry_timeout_s in cloud_gate.conf.
 MAX_GATE_EXPIRY_INTERVAL_MINUTES = 60
@@ -2083,8 +2084,10 @@ class GpuTrialWorker:
                 and reservation.trial.trial_id == trial_id and ledger.gate_is_open(reservation)]
 
     def cleanup(self, folder: Path) -> bool:
-        trial_id = str(read_json(folder / 'manifest.json')['trial'])
+        trial_id = ledger.text(read_json(folder / 'manifest.json'), 'trial')
+        require_cleanup_trial(folder, trial_id)
         attempts: list[cloud_gate.GateCleanupAttempt] = []
+        unreadable_launch = False
         for reservation in self.open_trial_bookings(trial_id):
             # Use the ledger when it identifies the box and region.
             if (isinstance(reservation.cleanup, ledger.GateCleanupPending)
@@ -2092,11 +2095,23 @@ class GpuTrialWorker:
                 attempts.append(cloud_gate.GateCleanupAttempt(reservation, {}, False))
                 continue
             box = gpu_box(folder, trial_id, reservation.instance_type, reservation.attempt)
-            path = box / 'launch.json'
-            recorded = path.is_file()
-            attempts.append(cloud_gate.GateCleanupAttempt(reservation, read_json(path) if recorded else {},
-                                                          not recorded and (box / 'request.json').is_file()))
-        return cloud_gate.cleanup_attempts(attempts, self.gates)
+            launch_record_checked = False
+            try:
+                launch = read_json(box / 'launch.json')
+            except FileNotFoundError:
+                launch = {}
+                launch_record_checked = (box / 'request.json').is_file()
+            except (OSError, ValueError, RecursionError):
+                if not isinstance(reservation.state, ledger.GateLaunchPending):
+                    raise
+                # The attempt tag can identify a box after an uncertain launch.
+                launch = {}
+                unreadable_launch = True
+            attempts.append(cloud_gate.GateCleanupAttempt(reservation, launch, launch_record_checked))
+        confirmed = cloud_gate.cleanup_attempts(attempts, self.gates)
+        if unreadable_launch and not confirmed:
+            self.gates.start_reconcile()
+        return confirmed
 
     def recover_comparison_box(self, folder: Path, box: Path, trial_id: str, booking: ledger.GateReservation) -> bool:
         outcome_path = box / 'outcome.json'
@@ -2199,8 +2214,8 @@ class GpuTrialWorker:
         reason_code, message = fields.get('Code'), fields.get('Message')
         code = reason_code if isinstance(reason_code, str) else ''
         detail = message.strip() if isinstance(message, str) else ''
-        label = 'Spot reclaimed' if code in cloud_gate.SPOT_INTERRUPTION_CODES else 'The GPU box ended'
-        raise GpuBoxEnded(f'{label}: {detail or code or state}')
+        prefix = SPOT_RECLAIMED_PREFIX if code in cloud_gate.SPOT_INTERRUPTION_CODES else 'The GPU box ended: '
+        raise GpuBoxEnded(prefix + (detail or code or state))
 
     def collect_nextest(self, box: Path, request: dict[str, object], online: dict[str, object],
                         poll_seconds: int, *, instance: str) -> None:
@@ -2615,6 +2630,9 @@ def online_main(arguments: Sequence[str]) -> int:
         if cleanup is not None:
             with control_lock(directory / 'gpu-size-trial'), held_trial(folder):
                 trial_id = ledger.text(read_json(folder / 'manifest.json'), 'trial')
+                if assigned and trial_id != folder.name:
+                    raise ValueError('The Hana GPU service does not match its assigned trial')
+                require_cleanup_trial(folder, trial_id)
                 try:
                     confirmed = worker.cleanup(folder)
                 finally:
