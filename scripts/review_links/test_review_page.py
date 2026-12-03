@@ -7167,12 +7167,11 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         validating_keys = ['page-owner/C1']
         waiting_investigation = f'investigation/{waiting.owner}/{waiting.id}'
         done_key = f'investigation/{finished.owner}/{finished.id}'
-        open_keys = ['page-owner/C2', 'page-owner/C3', waiting_change, question,
-                     f'investigation/{ready.owner}/{ready.id}', *proposals]
+        open_keys = ['page-owner/C2', 'page-owner/C3', question, f'investigation/{ready.owner}/{ready.id}', *proposals]
         expected = {'open':open_keys, 'Done':[],
                     'validationKey':validating_keys[0], 'doneKey':done_key,
                     'waitingInvestigation':waiting_investigation, 'waitingChange':waiting_change,
-                    'all':open_keys+validating_keys+[waiting_investigation]}
+                    'all':open_keys+validating_keys+[waiting_investigation, waiting_change]}
         pages = browser_pages(review_page.build_snapshot(self.root), [show for show, _ in review_page.SHOWS],
                               track_refresh=True)
         setup = r"""<script>
@@ -7216,7 +7215,7 @@ window.fetch=async(url,options)=>{
   check(noMountedKey(EXPECTED.waitingInvestigation),'F064: Open does not mount the Waiting investigation');
   check(noMountedState('Done'),'F064: the initial Open view mounts no Done rows');
   check(noMountedKey(EXPECTED.validationKey),'Open must not mount the active check.');
-  check(count('open')?.textContent==='7' && count('Done')?.textContent==='0' && count('all')?.textContent==='9',
+  check(count('open')?.textContent==='6' && count('Done')?.textContent==='0' && count('all')?.textContent==='9',
     'F001: All counts the active checks outside Open.');
   check(getComputedStyle(chip('all')).opacity==='1','A nonzero All chip has full opacity.');
   const search=document.querySelector('#list-search');
@@ -7305,7 +7304,7 @@ window.fetch=async(url,options)=>{
   check(selected('Done') && new URLSearchParams(location.hash.slice(1)).get('show')==='Done',
     'A Show chip changes the pressed state and address.');
   check(exactKeys('Done'),'Done selects only completed actions.');
-  check(['all','open','Done'].map(value=>count(value)?.textContent).join('|')==='9|7|0',
+  check(['all','open','Done'].map(value=>count(value)?.textContent).join('|')==='9|6|0',
     'Show counts exclude the completed investigation.');
   await showReview();
   check(selected('Done') && new URL(window.refreshRequests.at(-1),location.href).searchParams.has('version'),
@@ -7324,7 +7323,7 @@ window.fetch=async(url,options)=>{
     'Open retains the two decision rows after a Show load');
   }
   chip('all')?.click();await flush();await flush();
-  check(['all','open','Done'].map(value=>count(value)?.textContent).join('|')==='9|7|0' &&
+  check(['all','open','Done'].map(value=>count(value)?.textContent).join('|')==='9|6|0' &&
     [...document.querySelectorAll('[data-filter-row="show"] [data-filter-value] b')].every(number=>!number.hidden),
     'All supplies the count for every Show chip');
   const rows=[...document.querySelectorAll('[data-review] [data-filter-row]')];

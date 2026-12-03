@@ -120,6 +120,7 @@ class ReviewIndexEntry(TypedDict):
     actionStatus: NotRequired[str]
     unreadAnswer: NotRequired[bool]
     answering: NotRequired[bool]
+    answerFollowup: NotRequired[bool]
 
 
 def record_revision(item: ReviewItem, assets: Mapping[str, str],
@@ -192,7 +193,8 @@ def index_json(entries: list[ReviewIndexEntry]) -> str:
              entry['title'], INDEX_STATES.index(entry['state']), entry['filed'], entry['updated'],
              entry['hiddenUntil'], '' if entry['urgency']=='normal' else entry['urgency'],
              *([entry.get('handoff'), entry.get('waitingWhy'), entry['type'] == ReviewType.RESPONSE,
-                entry.get('actionStatus'), entry.get('unreadAnswer', False), True] if entry.get('answering')
+                entry.get('actionStatus'), entry.get('unreadAnswer', False), True,
+                *([True] if entry.get('answerFollowup') else [])] if entry.get('answering')
                else [entry.get('handoff'), entry.get('waitingWhy'), entry['type'] == ReviewType.RESPONSE,
                 entry.get('actionStatus'), True] if entry.get('unreadAnswer')
                else [None, None, False, entry['actionStatus']] if 'actionStatus' in entry
@@ -607,6 +609,11 @@ def card_entry(item: ReviewItem, members: staff.StaffSnapshot, names: staff_name
                                 unread_answer=unread_answer, parked=False)
     if reply is list_page.ListChip.ANSWERING:
         entry['answering'] = True
+        source = item.source
+        if isinstance(source, review_items.QuestionSource):
+            fields = source.record.item
+            if 'review_submission' in fields and fields.get('followups'):
+                entry['answerFollowup'] = True
     if isinstance(item.source, review_items.ChangeSource) and item.source.handed_at is not None:
         requested = item.source.handed_at.astimezone(zone)
         entry['handoff'] = (requested.isoformat(), requested.strftime('%b %d %H:%M %Z'))
@@ -3632,7 +3639,7 @@ function indexEntry(payload,row,at){
   ownerName:owner[1],sourceName:source[1],title:row[5],state:states[row[6]],filed:row[7],updated:row[8],
    hiddenUntil:row[9],ownerHtml:owner[2],sourceHtml:source[2],urgency:row[10] || 'normal',handoff:row[11],
    waitingWhy:row[12],actionStatus:row[14],unreadAnswer:row[15]===true,answering:row[16]===true,
-   order:at+row[6]*payload.r.length};
+   answerFollowup:row[17]===true,order:at+row[6]*payload.r.length};
 }
 function readIndex(payload){
  return new Map(payload.r.flatMap((row,at)=>['done','withdrawn'].includes(row[14]) ? [] :
@@ -3721,7 +3728,7 @@ function reviewQueue(entry,now){
 }
 function rowShows(entry,type){
  if(entry.actionStatus==='withdrawn') return [];
- if(entry.answering && (type==='' || type==='response')) return ['open'];
+ if(entry.answering && (type==='response' || (type==='' && entry.answerFollowup))) return ['open'];
  const queue=questionQueue(reviewQueues[entry.state],entry.unreadAnswer,false,false,false);
  return [showsForQueue[queue]];
 }
@@ -3814,6 +3821,7 @@ function savedEntry(key,result){
  entry.state=result.state;entry.hiddenUntil=result.later;
  if(result.acknowledged) entry.unreadAnswer=false;
  if(result.answering!==undefined) entry.answering=result.answering;
+ if(result.answerFollowup!==undefined) entry.answerFollowup=result.answerFollowup;
  if(result.state==='Done') entry.actionStatus='done';
  if(result.type) entry.type=result.type;
 }
@@ -4238,7 +4246,7 @@ function bindForm(row){
     const marker={updated:row.dataset.updated,previousState:row.dataset.state,
      previousUnreadAnswer,readAnswer:outcome==='read' && previousUnreadAnswer,
      handed,state:result.state ?? (handed || outcome==='question' ? waitState : outcome==='later' ? row.dataset.state : 'Done'),
-     type:result.type,answering:summary?.answering,
+     type:result.type,answering:summary?.answering,answerFollowup:summary?.answerFollowup,
      later:result.later ?? (outcome==='later' ? Date.parse(data.get('later')) : 0),
      question:outcome==='question',acknowledged:outcome==='read' || outcome==='later' || outcome==='question',
      retained:showOwnDetail && result.state==='Done' ? index.get(key) : null,ownSession:showOwnDetail ? session : undefined,
