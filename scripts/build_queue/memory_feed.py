@@ -1033,6 +1033,7 @@ class MachineRun(TypedDict):
 
 class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField):
     assignment_target: NotRequired[str]
+    preparation_target: NotRequired[str]
     run_key: NotRequired[str]
     machine_runs: NotRequired[list[MachineRun]]
     kill_ref: NotRequired[str]
@@ -1086,6 +1087,12 @@ def step_job(step: str, pid: int | admission_records.PidNotRecorded, proc: Path 
 def job_step(job: StepJobReading, step: str) -> str:
     """Use the job key when the command identifies the job."""
     return job.step if isinstance(job, StepJob) else step
+
+
+def assignment_job_name(step: admission_records.RunningStep, job: StepJobReading, names: StepNames) -> str:
+    if step.assignment_target and step.project and isinstance(job, StepJob):
+        return f"{step.project} · {names.shown(job.step)}"
+    return ""
 
 
 CARGO_STEP_ALIASES = {"b": "build", "c": "check", "d": "doc", "r": "run", "t": "test", "cargo-nextest": "nextest"}
@@ -4068,6 +4075,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     step_seconds: dict[str, float] = {}
     step_rows: dict[str, RunRow] = {}
     for hold in captured.runs:
+        preparation_target = ""
         running = by_owner.get(hold.memory.owner)
         if running is None:
             step = None
@@ -4097,6 +4105,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             reservation_caller = reservation.get("queue_waiter", {}).get("session_name", reservation.get("session_name", ""))
             owner = step_page_owner(step, labels, ci_runners, members, machine, ci_label=ci_label,
                                     reservation_caller=reservation_caller)
+            preparation_target = step.assignment_target
             shown = replace(step, step=job_step(job, step.step), unit=owner.labels.unit)
             named = local_step_name(shown, owner, names, labels, ci_label, job)
             if isinstance(named, NoNamedStep):
@@ -4128,6 +4137,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                      **(local_call_notes(step) if step is not None else CallNotes()),
                      **(job_notes(job, names, step=step.step, verify=step.verify, ci=bool(ci_label))
                         if step is not None else job_notes(job, names, kind="between-steps"))})
+        if preparation_target:
+            walk[-1]["preparation_target"] = preparation_target
         if (cpu_records is not None and step is not None and step_host == machine
                 and (cpu := step_cpu_use(step, cpu_records)) is not None):
             walk[-1]["cpu"] = cpu
@@ -4198,12 +4209,14 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             if key in remote_groups:
                 continue
             job = NotGateStep() if guest_gate and not isinstance(step.job, StepJob) else local_job(step)
+            remote_job_title = ""
             if guest_gate:
                 guest_labels = replace(identity, unit=step.unit or identity.unit)
                 owner = replace(owner, labels=guest_labels, unit=staff_unit(guest_labels))
                 shown_step = replace(shown_step, step=job_step(job, step.step), unit=guest_labels.unit)
-            elif scaler is None and not step.mac_placement and step.assignment_target and step.project and isinstance(job, StepJob):
-                shown_step = replace(shown_step, what=f"{step.project} · {names.shown(job.step)}")
+            elif scaler is None and not step.mac_placement and (job_name := assignment_job_name(step, job, names)):
+                remote_job_title = job_name
+                shown_step = replace(shown_step, what=job_name)
             named = local_step_name(shown_step, owner, names, labels, "",
                                     job if guest_gate or step.gate_targets is not None else NotGateStep())
             if isinstance(named, NoNamedStep):
@@ -4222,7 +4235,10 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             elif (not guest_gate and isinstance(step.remote_use, remote_use.RemoteUse)
                   and isinstance(step.remote_use.vcpus, int)):
                 row_vcpus = step.remote_use.vcpus
-            remote_row: RunRow = {**queue_row_labels(named.title, named.name, unit=owner.unit, caller=owner.caller),
+            row_labels = queue_row_labels(named.title, named.name, unit=owner.unit, caller=owner.caller)
+            if remote_job_title and not row_labels["title"]["unit"]:
+                row_labels["title"]["step"] = named.title
+            remote_row: RunRow = {**row_labels,
                 "name_parts": named.parts if staff_names.parts_text(named.parts) == named.name else staff_names.text_parts(named.name),
                 **owner.fields(),
                 "state": ("running" if guest_gate or scaler is not None
