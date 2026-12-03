@@ -355,6 +355,17 @@ class LinuxProcessTests(unittest.TestCase):
             self.assertEqual(linux_runner.print_slot_processes(self.mirror, include_open_files=True), 0)
         self.assertFalse(marker.exists())
 
+    def test_stale_scan_reads_a_process_name_with_invalid_utf8(self) -> None:
+        self.process(200, cwd=self.root)
+        process = self.proc / "200"
+        (process / "fd").mkdir()
+        _ = (process / "stat").write_bytes(b"200 (name\xff) S 1 100 " + b"0 " * 16 + b"123")
+        _ = (process / "status").write_bytes(b"Name:\tname\xff\nUid:\t" + str(os.getuid()).encode() + b"\n")
+        marker = self.marker()
+        with mock.patch.object(linux_runner, "PROC_ROOT", self.proc):
+            self.assertEqual(linux_runner.print_slot_processes(self.mirror, include_open_files=True), 0)
+        self.assertFalse(marker.exists())
+
     def test_stale_scan_refuses_an_incomplete_live_process_inventory(self) -> None:
         with mock.patch.object(linux_runner, "PROC_ROOT", self.proc):
             for pid, missing in ((201, "fd"), (202, "status"), (203, "stat")):

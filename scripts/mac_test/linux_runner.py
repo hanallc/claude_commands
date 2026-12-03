@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 import uuid
 
 from scripts.lib import process_stat
+from scripts.lib.proc_text import read_proc_text
 from scripts.lib.dev_shell import (
     ShellEnvironment as ShellEnvironment,
     exports_are_valid as exports_are_valid,
@@ -313,7 +314,8 @@ class ProcessIdentity:
 
 
 def process_real_uid(process: Path) -> int:
-    status = (process / 'status').read_text()
+    # The process name in status can hold any bytes.
+    status = read_proc_text(process / 'status')
     uid = re.search(r'^Uid:\s+(\d+)\b', status, re.MULTILINE)
     if uid is None:
         raise ValueError('process real UID is unavailable')
@@ -334,7 +336,8 @@ def process_exiting(process: Path) -> bool:
     try:
         fields = process_stat.process_fields(int(process.name), process.parent)
     except (FileNotFoundError, ProcessLookupError):
-        return True
+        # A process directory with no stat file is incomplete evidence, not an exit.
+        return not process.is_dir()
     return fields[0] in ('Z', 'X') or int(fields[6]) & PF_EXITING != 0
 
 
