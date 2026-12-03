@@ -101,17 +101,21 @@ class ConsoleTextCheckTests(unittest.TestCase):
             title = "Show the new layout"
             with (redirect_stderr(errors), patch.object(review, "review_question") as reader,
                   patch.object(review, "state_path", return_value=Path(folder))):
-                _ = draft.write_text(f"## {title}\n\nRead ../notes/proof.")
+                failing = f"## {title}\n\nRead ../notes/proof."
+                _ = draft.write_text(failing)
+                # One refusal names the code rule and the model rule (List 2237).
+                reader.return_value = review.QuestionReviewFailed(
+                    failing, (), (review.RuleFailure("console-standard-3", "Read"),))
                 self.assertEqual(check.main(arguments), 1)
-                self.assertIn("omit-file-path: ../notes/proof", errors.getvalue())
-                reader.assert_not_called()
+                self.assertIn("omit-file-path: ../notes/proof; console-standard-3: Read", errors.getvalue())
 
                 accepted = f"## {title}\n\nThe labels stay visible."
                 _ = draft.write_text(accepted)
                 reader.return_value = review.QuestionAccepted(accepted)
                 self.assertEqual(check.main(arguments), 0)
-                reader.assert_called_once_with(review.QuestionKey("proposal", str(draft.resolve())), accepted,
-                                               console_kind="proposal")
+                reader.assert_called_with(review.QuestionKey("proposal", str(draft.resolve())), accepted,
+                                          console_kind="proposal")
+                self.assertEqual(reader.call_count, 2)
 
     def test_cli_uses_the_resolved_file_for_the_review_scope(self) -> None:
         with TemporaryDirectory() as folder:

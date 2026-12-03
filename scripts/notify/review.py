@@ -1012,6 +1012,32 @@ class ConsoleDraftLine:
     end: int
 
 
+SENTENCE_END = re.compile(
+    r"""(?:(?<!\b[A-Z])(?<!\b[A-Z][a-z])(?<!\b[A-Z][a-z]{2})\.|[!?])[.!?]*["'’”)]*(?=\s|$)"""
+)
+_LIST_MARK = re.compile(r"\d+\.")
+
+
+def draft_sentences(body: str) -> list[ConsoleDraftLine]:
+    """Give each sentence with its place. A heading stays whole, and a list number stays with its sentence."""
+    sentences: list[ConsoleDraftLine] = []
+    offset = 0
+    for raw in body.splitlines(keepends=True):
+        line = raw.rstrip()
+        ends = () if line.lstrip().startswith("#") else tuple(match.end() for match in SENTENCE_END.finditer(line))
+        begin = 0
+        for end in (*ends, len(line)):
+            piece = line[begin:end]
+            if _LIST_MARK.fullmatch(piece.strip()):
+                continue
+            if text := piece.strip():
+                start = offset + begin + len(piece) - len(piece.lstrip())
+                sentences.append(ConsoleDraftLine(text, start, start + len(text)))
+            begin = end
+        offset += len(raw)
+    return sentences
+
+
 @dataclass(frozen=True)
 class ConsoleLineReview:
     lines: tuple[str, ...] = ()
@@ -1039,13 +1065,8 @@ class ConsoleLineReview:
         return replace(self, passed=approved)
 
     def apply(self, body: str, verdict: QuestionPartVerdict) -> tuple[QuestionPartVerdict, ConsoleLineReview]:
-        lines: list[ConsoleDraftLine] = []
-        offset = 0
-        for raw in body.splitlines(keepends=True):
-            if stripped := raw.strip():
-                start = offset + len(raw) - len(raw.lstrip())
-                lines.append(ConsoleDraftLine(stripped, start, start + len(stripped)))
-            offset += len(raw)
+        # Keep each passed sentence, so that a change to one sentence reopens only that sentence (List 2237).
+        lines = draft_sentences(body)
         text = tuple(line.text for line in lines)
         previous = {line for index, line in enumerate(line_occurrences(self.lines)) if index in self.passed}
         passed_before = {index for index, line in enumerate(line_occurrences(text)) if line in previous}
@@ -1187,8 +1208,8 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
     # The full draft includes whitespace between parts.
     draft_fingerprint = question_part_digest((line_rules, context.console_kind, key.console_draft_digest, draft.body))
     cache_rules = draft_fingerprint if whole else rules
-    fingerprints = ({number: question_part_digest((cache_rules, part, parts[:number - 1].count(part)))
-                     for number, part in enumerate(parts, 1)} if question else {})
+    fingerprints = {number: question_part_digest((cache_rules, part, parts[:number - 1].count(part)))
+                    for number, part in enumerate(parts, 1)}
 
     try:
         with ExitStack() as locks:
@@ -1216,7 +1237,8 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
                 for number, digest in fingerprints.items() if digest in saved
             }
             if whole and reused:
-                cached, _, _ = combine_question_verdicts(draft, list(reused.values()), metadata(), line_review)
+                # The saved verdict holds the kept failures, so the same text gets the same result (List 2237).
+                cached, _, _ = combine_question_verdicts(draft, list(reused.values()), metadata(), ConsoleLineReview())
                 return cached
             if question and whole:
                 old_digest = question_part_digest((rules, parts[0], 0))
@@ -1268,7 +1290,8 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
             if isinstance(combined, Failed):
                 return combined
             kept: set[RuleFailure] = set(combined.failures) if isinstance(combined, (Questions, Rewritten)) else set()
-            saved = {
+            earlier = {name: entry for name, entry in saved.items() if whole and re.fullmatch(r"[0-9a-f]{64}", name)}
+            saved = earlier | {
                 fingerprints[number]: {
                     "questions": [{"text": item.text, "quote": item.quote} if item.quote else item.text
                                   for item in verdict.questions if item in kept_questions],

@@ -39,9 +39,6 @@ _SHELL_LINE = re.compile(
 )
 _CODE_COMMAND = re.compile(r"`(?:[a-z_][\w-]*|[\w./~+-]+\s+[^\n`]+)`")
 _ITEM = re.compile(r"^(?:\d+\. |[-*] )")
-_SENTENCE_END = re.compile(
-    r"""(?:(?<!\b[A-Z])(?<!\b[A-Z][a-z])(?<!\b[A-Z][a-z]{2})\.|[!?])[.!?]*["'’”)]*(?=\s|$)"""
-)
 _YES_NO = re.compile(r"Choices:\s*\n- (yes|no)\b[^\n]*\n- (yes|no)\b[^\n]*\s*\Z", re.I)
 _COMMAND_LABEL = re.compile(r"(?<![\w`])(?i:run) this command:")
 _LABELED_CODE_COMMAND = re.compile(
@@ -58,8 +55,8 @@ def _length_failures(text: str, kind: Kind) -> list[review.RuleFailure]:
     if kind == "question" and (_ITEM.match(point) or point.startswith(("Choices:", "Recommended:"))):
         point = blocks[0]
     failures: list[review.RuleFailure] = []
-    sentences = len(_SENTENCE_END.findall(point))
-    if _SENTENCE_END.split(point)[-1].strip():
+    sentences = len(review.SENTENCE_END.findall(point))
+    if review.SENTENCE_END.split(point)[-1].strip():
         sentences += 1
     if sentences > 3:
         failures.append(review.RuleFailure("point-at-most-three-sentences", point))
@@ -134,13 +131,8 @@ def check(text: str, kind: Kind, *, key: review.QuestionKey | None = None,
     separate_title = bool(title) and title not in lines and heading not in lines
     if separate_title:
         failures += fast_check(title, "list field")
-    if failures:
-        outcome = review.QuestionReviewFailed(text, (), failures)
-        if key is not None:
-            review.save_question_review(key, outcome)
-        return outcome
     if kind in _FAST_ONLY:
-        return review.QuestionAccepted(text)
+        return _with_code_failures(review.QuestionAccepted(text), failures, key)
     draft = f"{heading}\n\n{text}" if separate_title else text
     model_key = key or review.QuestionKey(kind, draft)
     if title:
@@ -150,7 +142,21 @@ def check(text: str, kind: Kind, *, key: review.QuestionKey | None = None,
         result = review.review_question(model_key, draft, console_kind=kind)
     else:
         result = review.review_question(model_key, draft, console_kind=kind, caption_layout=caption_layout)
-    return replace(result, question=text) if separate_title else result
+    # The model also reads a draft that fails a code rule, so one refusal names both (List 2237).
+    return _with_code_failures(replace(result, question=text) if separate_title else result, failures, key)
+
+
+def _with_code_failures(result: review.QuestionOutcome, failures: tuple[review.RuleFailure, ...],
+                        key: review.QuestionKey | None) -> review.QuestionOutcome:
+    if not failures:
+        return result
+    if isinstance(result, (review.QuestionAwaitingFacts, review.QuestionReviewFailed)):
+        outcome = replace(result, failures=(*failures, *result.failures))
+    else:
+        outcome = review.QuestionReviewFailed(result.question, (), failures)
+    if key is not None:
+        review.save_question_review(key, outcome)
+    return outcome
 
 
 def require(text: str | Sequence[str], kind: Kind, *, identity: str | review.QuestionKey = "", title: str = "",

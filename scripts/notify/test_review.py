@@ -822,6 +822,36 @@ class LocalReviewTests(unittest.TestCase):
                          review.QuestionAwaitingFacts(revised.body, ("How much of the file is ready?",),
                                                       (review.RuleFailure(**failure),)))
 
+    def test_console_reply_gives_the_same_text_its_first_result(self) -> None:
+        body = "The file is ready. The copy took 4 min."
+        draft = replace(self.draft, title="", action=NoActionRequired(), body=body)
+        revised = replace(draft, body="The file is ready. The copy took 5 min.")
+        key = review.QuestionKey("demo", "reply")
+        failure = review.RuleFailureRecord(rule="console-standard-7", quote="4 min")
+        failed = review.QuestionReviewFailed(body, (), (review.RuleFailure(**failure),))
+        runner = FakeReviewer(verdict(draft, "rewrite", failed_rules=[failure]))
+        self.assertEqual(review.review_question(key, body, runner=runner, console_kind="reply"), failed)
+        runner.value = verdict(revised)
+        self.assertEqual(review.review_question(key, revised.body, runner=runner, console_kind="reply"),
+                         review.QuestionAccepted(revised.body))
+        runner.value = verdict(draft)
+        self.assertEqual(review.review_question(key, body, runner=runner, console_kind="reply"), failed)
+        self.assertEqual(sum(Path(call.argv[0]).name == "claude" for call in runner.calls), 2)
+
+    def test_console_revision_judges_only_the_changed_sentence_of_a_line(self) -> None:
+        draft = replace(self.draft, title="", action=NoActionRequired(), body="1. The file is ready. It took 4 min.")
+        revised = replace(draft, body="1. The file is ready. It took 5 min.")
+        key = review.QuestionKey("demo", "reply")
+        runner = FakeReviewer(verdict(draft))
+        self.assertEqual(review.review_question(key, draft.body, runner=runner, console_kind="reply"),
+                         review.QuestionAccepted(draft.body))
+        changed = review.RuleFailureRecord(rule="console-standard-7", quote="5 min")
+        runner.value = verdict(revised, "rewrite", failed_rules=[
+            {"rule": "console-standard-10", "quote": "1. The file is ready."}, changed,
+        ])
+        self.assertEqual(review.review_question(key, revised.body, runner=runner, console_kind="reply"),
+                         review.QuestionReviewFailed(revised.body, (), (review.RuleFailure(**changed),)))
+
     def test_console_question_checks_an_unchanged_recommendation_against_a_revised_fact(self) -> None:
         title = "Retry the download?"
         recommendation = "Recommended: Yes. You get the full file."
