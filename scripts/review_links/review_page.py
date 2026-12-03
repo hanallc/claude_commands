@@ -44,8 +44,9 @@ DELIVERY_RESULT_HEADER = 'X-Review-Delivery-Result'
 SAVE_FAILURE_PATH = '/console/review-save-failure'
 DELIVERY_RETRY_PATH = '/console/review-delivery-retry'
 SAVE_ATTEMPT_HEADER = 'X-Review-Save-Attempt'
-NEW_ITEM_PATH = '/console/review/new-item'
+NEW_ITEM_PATH = new_item_dialog.STUDIO_NEW_ITEM_PATH
 ATTACHMENT_PATH = '/console/review/attachment'
+SAVED_ATTACHMENT_PATH = '/console/attachment'
 ASK_FOLLOW_UP_LABEL = 'Ask a follow-up'
 HEADERS = ('Id', 'Type', 'Owner', 'Item', 'State', 'Age')
 CARD_COLUMNS = ('<colgroup><col style="width:17%"><col style="width:13%"><col style="width:14%">'
@@ -551,7 +552,7 @@ def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission) -> str
 
 
 def attachment_url(key: str, image: new_item_dialog.ImageReference) -> str:
-    return html.escape(ATTACHMENT_PATH+'?'+urlencode({'key': key, 'id': image.id}), quote=True)
+    return html.escape(SAVED_ATTACHMENT_PATH+'?'+urlencode({'key': key, 'id': image.id}), quote=True)
 
 
 def submission_screenshot(key: str, title: str) -> str:
@@ -684,6 +685,12 @@ def linked_review_keys(item: the_list.ListItem) -> tuple[str, ...]:
 
 def review_detail_keys(item: the_list.ListItem, *, change_keys: frozenset[str] = NO_LINKED_CHANGE_KEYS) -> tuple[str, ...]:
     keys = tuple(key for key in linked_review_keys(item) if key not in change_keys)
+    native = item.native_question
+    if isinstance(native, the_list.NativeQuestionItem):
+        question_key = (native.source_key if native.kind is the_list.QuestionItemKind.TO_NATE
+                        else the_list.original_question_link(item))
+        if question_key and question_key not in change_keys and question_key not in keys:
+            keys = (*keys, question_key)
     report = item.report
     if isinstance(report, the_list.ListReport) and report.evidence_key not in change_keys and report.evidence_key not in keys:
         return (*keys, report.evidence_key)
@@ -2123,9 +2130,11 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
         age_label = f'{age // 1440} d' if age >= 1440 else f'{age // 60} h' if age >= 60 else f'{age} min'
         state = linked_change_state(item)
         tone = ' change-open' if state is ReviewState.OPEN else ''
+        waiting = ('<span class="review-waiting-why">' + html.escape(item.waiting_why) + '</span>'
+                   if state is ReviewState.WAITING and item.waiting_why else '')
         meta = (f'<div class="review-box-meta"><span>{html.escape(item.id)}</span><span>Change</span>'
                 + names.html(item.owner, owner) + f'<span class="list-state{tone}">{state}</span>'
-                + f'<time datetime="{item.times.filed.isoformat()}">{age_label}</time></div>')
+                + f'<time datetime="{item.times.filed.isoformat()}">{age_label}</time>' + waiting + '</div>')
         log = record_table.log_panel(log_id, log_html(item, inputs, owner))
         return ('<div class="studio-change-card">' + meta + '<div data-review-body>' + body + '</div>'
                 + log + footer + exchange + actions + '</div>')

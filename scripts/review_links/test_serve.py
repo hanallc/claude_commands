@@ -69,7 +69,7 @@ from scripts.review_links.server_test_support import started_review_server
 from scripts.production import (
     list_exchange,
     change_review, change_routing, delivery_state, investigation, log_backup, next_item, proposal_issue,
-    record_store, staff, the_list, tidy_wrapped, unrouted_alert, update_registration,
+    record_store, staff, the_list, tidy_wrapped, unrouted_alert, update_registration, waiting_why,
 )
 from scripts.production.issues import Issue
 from scripts.production.production_doc import read_new_production
@@ -457,9 +457,9 @@ class ReviewLinksServerTests(unittest.TestCase):
 
         class ReviewFixtureHandler(serve.ReviewLinksHandler):
             @override
-            def review_post(self) -> None:
+            def card_post(self) -> None:
                 with review_posts.running():
-                    super().review_post()
+                    super().card_post()
 
             @override
             def review_delivery_retry_post(self, query: str) -> None:
@@ -902,12 +902,42 @@ class ReviewLinksServerTests(unittest.TestCase):
             self.assertEqual((saved["list_number"], saved.get("list_owner"), saved.get("list_producer")),
                              (row.number, unit.name, producer.name))
 
+            with self.subTest("New evidence"):
+                self.assertEqual(row.evidence, review_actions.studio_card_url(str(saved["key"])))
+                self.assertIn(b'href="' + row.evidence.encode() + b'"', self.studio_detail(keeper.id, row).body)
+            with self.subTest("Native Waiting reason"):
+                output = StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(waiting_why.main([
+                        "--root", str(case.root), "set", "--item", str(saved["key"]),
+                        "--text", "The owner checks the new build.",
+                    ]), 0)
+                self.assertEqual(output.getvalue(), "")
+                detail = self.studio_detail(keeper.id, row)
+                self.assertEqual(detail.status, 200)
+                self.assertIn(b'class="review-waiting-why">The owner checks the new build.</p>', detail.body)
+
             _ = the_list.update(keeper.id, row.id, {"owner": owner.id, "producer": keeper.id}, source="morty")
             retry = self.new_item_http(body, finished=True)
             self.assertEqual(retry.status, 200, retry.body)
             saved = cast(dict[str, object], json.loads(retry.body))
             self.assertEqual((saved["list_number"], saved.get("list_owner"), saved.get("list_producer")),
                              (row.number, owner.name, keeper.name))
+
+            with self.subTest("Legacy Note and Evidence share a URL"):
+                legacy = "https://example.invalid" + review_page.PAGE_PATH + "?" + urlencode({"item": saved["key"]})
+                _ = the_list.update(keeper.id, row.id, {"evidence": legacy}, source="morty")
+                path = the_list.folder(keeper.id) / f"{row.id}.md"
+                _ = path.write_text(path.read_text().replace("## Log\n\n",
+                    f"## Log\n\n- 2020-01-01 12:00:00+00:00 {legacy} — morty\n", 1))
+                detail = self.studio_detail(keeper.id, row).body
+                href = b'https://example.invalid' + row.evidence.encode()
+                links = detail.split(b'<section class="item-links">', 1)[1].split(b"</section>", 1)[0]
+                self.assertIn(b'href="' + href + b'" target="_blank" rel="noopener">Review item</a>'
+                              + b'<span class="item-link-field">Note</span>', links)
+                log = detail.split(b'<ol class="list-log">', 1)[1].split(b"</ol>", 1)[0]
+                self.assertNotIn(b'href="' + legacy.encode() + b'"', log)
+                self.assertEqual(log.count(b'href="' + href + b'"'), 2)
 
     def test_builds_question_has_no_receipt_without_an_active_list_keeper(self) -> None:
         case = self.review_fixture(list_keeper=False)
@@ -2622,10 +2652,11 @@ addEventListener('DOMContentLoaded', async () => {
         signed = urlencode({"keeper": "keeper", "id": "L1", "action": "tell", "words": "Words", "until": "",
                             "request": request, "token": list_page.signed_token("token", "keeper", "L1", request)})
         paths = (review_page.PAGE_PATH, list_page.PAGE_PATH, studio_page.PAGE_PATH,
-                 images.PAGE_PATH, review_page.NEW_ITEM_PATH, browser)
+                 list_page.STUDIO_CARD_PATH, images.PAGE_PATH, review_page.NEW_ITEM_PATH,
+                 new_item_dialog.NEW_ITEM_PATH, browser)
         requests = [(path, signed.encode() if path in (list_page.PAGE_PATH, studio_page.PAGE_PATH) else b"outcome=works")
                     for path in paths]
-        requests.append((review_page.NEW_ITEM_PATH, b"{}" + b" " * (1024 * 1024)))
+        requests.extend((path, b"{}" + b" " * (1024 * 1024)) for path in serve.NEW_ITEM_PATHS)
         for path, body in requests:
             with self.subTest(path=path, size=len(body)), patch.object(serve.ReviewLinksHandler, "_write_post") as write:
                 status, hold, fields = self.held_http("POST", path, body, headers=marked)
@@ -5501,27 +5532,87 @@ addEventListener('DOMContentLoaded', async () => {
         from scripts.review_links.test_review_submissions import PNG, identify_fixture_image
 
         _, cache, request = self.page_bug_fixture()
+        keeper = fixture_member("producer", name="morty")
         configuration = conf.path("review_links")
-        self.addCleanup(configuration.write_bytes, configuration.read_bytes())
-        request = replace(request, images=(new_item_dialog.PastedImage("image/png", PNG),) * 2)
-        with (patch.object(change_page, "send_to_staff") as deliver,
-              patch.object(review_submissions, "_identify_image", side_effect=identify_fixture_image)):
-            reply = self.new_item_http(self.new_item_body(request), finished=True)
-            self.assertEqual(reply.status, 200, reply.body)
-            key = cast(dict[str, str], json.loads(reply.body))["key"]
-            _ = write_config_fixture(configuration, "# whole: 1..4\nnew_item.max_images=1\n")
-            reopened_cache = review_page.ReviewSnapshotCache(cache.root, start_worker=False)
-            _ = self.enterContext(patch.object(self.server, "review_cache", reopened_cache))
-            saved = review_items.submission_origin(reopened_cache.get().records[key])
-            assert isinstance(saved, new_item_dialog.ReviewSubmission)
-            self.assertEqual(len(saved.images), 2)
-            for image in saved.images:
-                attachment = self.request(review_page.ATTACHMENT_PATH + "?" + urlencode({"key": key, "id": image.id}))
-                self.assertEqual(attachment, HttpReply(200, "image/png", base64.b64decode(PNG)))
-            fresh = self.new_item_http(self.new_item_body(replace(request, request_id="r2-" + uuid4().hex)),
-                                       finished=True)
-            self.assertEqual(fresh.status, 400, fresh.body)
-            deliver.assert_called_once()
+        original = configuration.read_bytes()
+        self.addCleanup(configuration.write_bytes, original)
+        for filed in (False, True):
+            with (self.subTest(filed=filed),
+                  self.without_review_page(),
+                  patch.object(change_page, "send_to_staff") as deliver,
+                  patch.object(review_submissions, "_identify_image", side_effect=identify_fixture_image)):
+                _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id if filed else 'missing'}\n")
+                _ = configuration.write_bytes(original)
+                attempt = replace(request, request_id="r2-" + uuid4().hex,
+                                  images=(new_item_dialog.PastedImage("image/png", PNG),) * 2)
+                if not filed:
+                    # Recreate a bug saved before New item required a List destination.
+                    _ = review_submissions.submit(attempt)
+                reply = self.new_item_http(self.new_item_body(attempt), finished=True)
+                self.assertEqual(reply.status, 200, reply.body)
+                receipt = cast(dict[str, str], json.loads(reply.body))
+                key = receipt["key"]
+                _ = write_config_fixture(configuration, "# whole: 1..4\nnew_item.max_images=1\n")
+                reopened_cache = review_page.ReviewSnapshotCache(cache.root, start_worker=False)
+                self.addCleanup(reopened_cache.close)
+                with patch.object(self.server, "review_cache", reopened_cache):
+                    saved = review_items.submission_origin(reopened_cache.get().records[key])
+                    assert isinstance(saved, new_item_dialog.ReviewSubmission)
+                    self.assertEqual(len(saved.images), 2)
+                    detail = b""
+                    item_key = ""
+                    if filed:
+                        item, = the_list.records(keeper.id)
+                        item_key = f"{keeper.id}/{item.id}"
+                        receipt_url = urlsplit(receipt["list_url"])
+                        self.assertEqual(receipt_url.path, studio_page.PAGE_PATH)
+                        self.assertEqual(parse_qs(receipt_url.fragment), {"item": [item_key]})
+                        self.assertIn(item.title.encode(), self.request(receipt_url.path).body)
+                        detail = self.studio_detail(keeper.id, item).body
+                    else:
+                        self.assertNotIn("list_url", receipt)
+                        self.assertEqual(the_list.records(keeper.id), [])
+                    for image in saved.images:
+                        query = "?" + urlencode({"key": key, "id": image.id})
+                        current = "/console/attachment" + query
+                        if filed:
+                            self.assertIn(html.escape(current, quote=True).encode(), detail)
+                        for path in (review_page.ATTACHMENT_PATH + query, current):
+                            with self.subTest(path=path):
+                                attachment = self.request(path)
+                                self.assertEqual(attachment, HttpReply(200, "image/png", base64.b64decode(PNG)))
+                    fresh = self.new_item_http(self.new_item_body(replace(attempt, request_id="r2-" + uuid4().hex)),
+                                               finished=True)
+                    self.assertEqual(fresh.status, 400, fresh.body)
+                    deliver.assert_called_once()
+                    if item_key:
+                        with self.subTest("Open the Studio receipt after reload"):
+                            if not shutil.which("google-chrome"):
+                                self.skipTest("Chrome is required to follow the receipt.")
+                            self.assert_studio_receipt_opens_item(shared_chrome(self), receipt["list_url"], item_key)
+
+    def assert_studio_receipt_opens_item(self, browser: Chrome, url: str, key: str) -> None:
+        browser.navigate("about:blank")
+        browser.navigate(f"http://127.0.0.1:{self.port}{url}")
+        result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
+(async()=>{
+ const key=__ITEM__;
+ const open=()=>{
+  const row=document.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
+  return row && recordIsOpen(row) && !row.hidden && recordDetails(row).querySelector('.list-panel');
+ };
+ if (!open()) await new Promise((resolve,reject)=>{
+  const observer=new MutationObserver(()=>{
+   if(open()){observer.disconnect();clearTimeout(timeout);resolve();}
+  });
+  const timeout=setTimeout(()=>{
+   observer.disconnect();reject(new Error('The receipt did not open '+key));
+  },5000);
+  observer.observe(document.body,{subtree:true,childList:true,attributes:true});
+ });
+})();
+""".replace("__ITEM__", json.dumps(key))}, browser.session)
+        self.assertNotIn("exceptionDetails", result, result)
 
     def test_bug_evidence_write_failure_keeps_the_success_and_delivery(self) -> None:
         folder, cache, request = self.page_bug_fixture()
@@ -6797,7 +6888,7 @@ addEventListener('DOMContentLoaded', async () => {
         with (patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")),
               capture_sender("send_message")):
             browser.navigate(f"http://127.0.0.1:{self.port}{studio_page.PAGE_PATH}")
-            result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
+            result = browser.command("Runtime.evaluate", {"awaitPromise": True, "returnByValue": True, "expression": r"""
 (async () => {
  document.querySelector('[data-owner-new]').click();
  const dialog = document.querySelector('#review-new-item');
@@ -6828,10 +6919,16 @@ addEventListener('DOMContentLoaded', async () => {
  const confirmation = dialog.querySelector('[data-saved-confirmation]');
  if (confirmation.hidden || !confirmation.textContent.includes('Saved List item 1.'))
   throw new Error(dialog.querySelector('.new-item-error').textContent || confirmation.textContent);
+ const link = new URL(confirmation.querySelector('a').href);
+ if (link.pathname !== '/console/studio.html' || new URLSearchParams(link.hash.slice(1)).get('item') !== __ITEM__)
+  throw new Error('The receipt must open the saved Studio item.');
+ return link.pathname + link.search + link.hash;
 })();
-""".replace("__PRODUCER__", json.dumps(producer.id))}, browser.session)
+""".replace("__PRODUCER__", json.dumps(producer.id)).replace("__ITEM__", json.dumps(f"{keeper.id}/L1"))}, browser.session)
             self.finish_new_item_posts()
         self.assertNotIn("exceptionDetails", result, result)
+        url = cast(str, cast(dict[str, object], result["result"])["value"])
+        self.assert_studio_receipt_opens_item(browser, url, f"{keeper.id}/L1")
         item, = the_list.records(keeper.id)
         self.assertEqual((item.id, item.title, item.producer), ("L1", "Check the Scheduled item.", producer.id))
         self.assertIsNotNone(item.schedule)
@@ -7696,7 +7793,7 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(saved['reply_owner'], owner.id)
                     fields = {'id', 'key', 'version', 'reply_owner'}
                     if kind in (new_item_dialog.SubmissionKind.BUG, new_item_dialog.SubmissionKind.INVESTIGATION):
-                        fields.update(('list_number', 'list_owner', 'list_producer'))
+                        fields.update(('list_number', 'list_owner', 'list_producer', 'list_url'))
                         self.assertEqual((saved['list_owner'], saved['list_producer']), (owner.name, owner.name))
                         keeper = fixture_member('producer', name='morty')
                         row = the_list.load(keeper.id, f"L{saved['list_number']}")
@@ -12033,8 +12130,10 @@ addEventListener('DOMContentLoaded', async () => {
         detail = self.studio_detail(row.keeper, row.item)
         self.assertIn(b'data-studio-question-card=', detail.body)
         self.assertNotIn(b'>Answer question</a>', detail.body)
-        fragment = review_page.PAGE_PATH + "?" + urlencode({"body": key, "view": "studio-inline", "item": row.key})
+        legacy = review_page.PAGE_PATH + "?" + urlencode({"body": key, "view": "studio-inline", "item": row.key})
+        fragment = list_page.STUDIO_CARD_PATH + "?" + urlencode({"body": key, "item": row.key})
         response = self.request(fragment)
+        self.assertEqual(self.request(legacy).body, response.body)
         self.assertEqual(response.status, 200, response.body)
         for part in (b'Both layouts fit the list.', b'Use the compact layout.', b'Use the wide layout.',
                      b'so readers can see the controls.', b'Your words', b'>Answer</button>',
@@ -12045,8 +12144,9 @@ addEventListener('DOMContentLoaded', async () => {
         revision = re.search(rb'name="revision" value="([^"]+)"', response.body)
         assert revision is not None
         body = case.body(key, "answer", "Use the wide layout.") + "&" + urlencode({"revision": revision[1].decode()})
-        with capture_sender("send_to_staff") as send:
-            status, answer = self.post(review_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
+        with self.without_review_page(), capture_sender("send_to_staff") as send:
+            self.assertEqual(self.request(legacy).status, 404)
+            status, answer = self.post(list_page.STUDIO_CARD_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
             send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(status, 200, answer)
         self.assert_studio_question_message(send, row, "Use the wide layout.")
@@ -12111,12 +12211,13 @@ addEventListener('DOMContentLoaded', async () => {
         reassigned = the_list.update(row.keeper, row.item.id, {"owner": new_owner.id}, source="nate")
         until = (datetime.now(timezone.utc) + timedelta(days=1)).replace(microsecond=0)
         with capture_sender("send_to_staff") as send:
-            for action in ("later", "answer", "question"):
-                with self.subTest(action=action):
-                    body = case.body(key, action, "Check the desktop layout.") + "&" + urlencode({
-                        "revision": shown[1].decode(), "later": until.isoformat()})
-                    status, reply = self.post(review_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
-                    self.assertEqual(status, 409, reply)
+            for path in (review_page.PAGE_PATH, list_page.STUDIO_CARD_PATH):
+                for action in ("later", "answer", "question"):
+                    with self.subTest(path=path, action=action):
+                        body = case.body(key, action, "Check the desktop layout.") + "&" + urlencode({
+                            "revision": shown[1].decode(), "later": until.isoformat()})
+                        status, reply = self.post(path, body, headers={send_hold.REPLAY_HEADER: "1"})
+                        self.assertEqual(status, 409, reply)
         send.assert_not_called()
         self.assertEqual(the_list.load(row.keeper, row.item.id), reassigned)
 
@@ -14145,7 +14246,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     def post(self, path: str, body: str, *, origin: str = "", headers: Mapping[str, str] | None = None,
              wait_for_delivery: bool = True) -> tuple[int, bytes]:
-        review_post = path == review_page.PAGE_PATH
+        review_post = path in serve.CARD_SAVE_PATHS
         connection = HTTPConnection("127.0.0.1", self.port, timeout=TEST_HANG_GUARD_SECS)
         try:
             sent = {"Content-Type": "application/x-www-form-urlencoded"}
@@ -14159,6 +14260,27 @@ addEventListener('DOMContentLoaded', async () => {
             return response.status, content
         finally:
             connection.close()
+
+    @contextmanager
+    def without_review_page(self) -> Generator[None]:
+        handler = cast(type[serve.ReviewLinksHandler], self.server.RequestHandlerClass)
+        send_head = handler.send_head
+        card_post = handler.card_post
+
+        def head(request: serve.ReviewLinksHandler) -> BinaryIO | None:
+            if urlsplit(request.path).path == review_page.PAGE_PATH:
+                request.send_error(404)
+                return None
+            return send_head(request)
+
+        def post(request: serve.ReviewLinksHandler) -> None:
+            if urlsplit(request.path).path == review_page.PAGE_PATH:
+                request.send_error(404)
+                return
+            card_post(request)
+
+        with patch.object(handler, "send_head", head), patch.object(handler, "card_post", post):
+            yield
 
     def test_the_disks_measure_returns_its_state_and_sessions(self) -> None:
         from scripts.disks import disks_page, sessions

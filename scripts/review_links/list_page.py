@@ -39,6 +39,7 @@ from scripts.review_links.review_actions import ListFeedbackDelivery as ListFeed
 from scripts.statusline import rebuild_row
 
 PAGE_PATH = page_frame.LIST_PAGE_PATH
+STUDIO_CARD_PATH = review_actions.STUDIO_CARD_PATH
 COUNTS_QUERY = "counts=1"
 REVIEW_UNAVAILABLE = "Linked review status unavailable"
 COUNTS_AND_LINKS_QUERY = COUNTS_QUERY + "&linked-reviews=1"
@@ -65,6 +66,7 @@ SORTED_HEADERS = HEADERS[:-1]
 # The characters before the first scheme letter can belong to the previous URL.
 ITEM_URL_BOUNDARY = re.compile(r'[\s<>"]|(?<![A-Za-z0-9+.-])[0-9+.-]*(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://')
 BRACKETED_URL_HOST = re.compile(r"https?://[^/?#\[\]]*\[[^/?#\[\]]+\]", re.IGNORECASE)
+RELATIVE_REVIEW_URL = re.compile(r"(?m)^[ \t]*(/console/(?:review(?:\.html)?[?#]|studio/card\?)[^\s<>]+)[ \t]*$")
 
 
 class ItemUrlMatch(NamedTuple):
@@ -105,12 +107,51 @@ def item_url_html(url: str, label: str, css: str = "item-url") -> str:
             + html.escape(label) + '</a>')
 
 
+def may_have_item_url(text: str) -> bool:
+    return "://" in text or "/console/" in text
+
+
+def saved_url_matches(text: str) -> Iterable[ItemUrlMatch]:
+    matches = list(item_url_matches(text))
+    for match in RELATIVE_REVIEW_URL.finditer(text):
+        url = match[1]
+        matches.append(ItemUrlMatch(match.start(1), url, urlsplit(url)))
+    return sorted(matches, key=lambda match: match.start)
+
+
+def studio_review_href(match: ItemUrlMatch) -> str:
+    """Use the Studio card route on the host named by the saved link."""
+    saved = route = match.address
+    if saved.path.rstrip("/") in ("/console", "/console/console.html", "/console/index.html"):
+        query = parse_qs(saved.query)
+        if query.get("page") != ["review"] or not query.get("at.review"):
+            return match.text
+        try:
+            route = urlsplit(query["at.review"][0])
+        except ValueError:
+            return match.text
+        if route.netloc and (route.scheme, route.netloc) != (saved.scheme, saved.netloc):
+            return match.text
+        if route.path == STUDIO_CARD_PATH:
+            return saved._replace(path=route.path, query=route.query, fragment=route.fragment).geturl()
+    if route.path.removesuffix(".html") != "/console/review":
+        return match.text
+    query = parse_qs(route.query)
+    fragment = parse_qs(route.fragment)
+    key = (query.get("jump") or query.get("item") or query.get("body")
+           or fragment.get("jump") or fragment.get("item"))
+    if not key or len(key) != 1:
+        return match.text
+    card = urlsplit(review_actions.studio_card_url(key[0]))
+    return saved._replace(path=card.path, query=card.query, fragment="").geturl()
+
+
 def item_text_html(text: str, *, paragraphs: bool = False, link_urls: bool = True) -> str:
-    """Escape the text and render HTTP and HTTPS links."""
+    """Escape the text and render saved links."""
     render: Callable[[str], str] = html.escape
     if paragraphs:
         render = change_browser.question_paragraphs if "`" in text else change_browser.paragraph_text_html
-    if "://" not in text:
+    if not may_have_item_url(text):
         return render(text)
     links: dict[str, str] = {}
     parts: list[str] = []
@@ -119,9 +160,9 @@ def item_text_html(text: str, *, paragraphs: bool = False, link_urls: bool = Tru
     marker = "\0"
     while marker in text:
         marker += "\0"
-    for match in item_url_matches(text) if link_urls else ():
+    for match in saved_url_matches(text) if link_urls else ():
         token = f"{marker}url{len(links)}{marker}"
-        links[token] = item_url_html(match.text, match.text)
+        links[token] = item_url_html(studio_review_href(match), match.text)
         parts.extend((text[end:match.start], token))
         end = match.start + len(match.text)
     parts.append(text[end:])
@@ -720,8 +761,9 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
         elif not the_list.is_page_request_receipt(change):
             markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record.keeper, asked)
             rows.append((change.time, markup))
-            if ("://" in markup or isinstance(content, (the_list.AskOpened, the_list.GoGiven, the_list.GoNotDelivered))
-                    and "://" in content.ask.why):
+            if (may_have_item_url(markup) or isinstance(content, the_list.FieldChange) and "evidence" in content.fields
+                    or isinstance(content, (the_list.AskOpened, the_list.GoGiven, the_list.GoNotDelivered))
+                    and may_have_item_url(content.ask.why)):
                 url_candidates.append(change)
     for question in item.questions:
         answer = question.answer
@@ -1235,7 +1277,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
 
 
 def review_card_link(key: str, label: str) -> str:
-    url = html.escape(review_page.card_url(key), quote=True)
+    url = html.escape(review_actions.studio_card_url(key), quote=True)
     return f'<a href="{url}" data-list-review-card="" aria-haspopup="dialog">{html.escape(label)}</a>'
 
 
@@ -1596,10 +1638,10 @@ class ItemLinkSource(NamedTuple):
 def field_link_text(fields: Mapping[str, object]) -> Iterable[tuple[str, str]]:
     for field, value in fields.items():
         if isinstance(value, str):
-            if "://" in value:
+            if may_have_item_url(value):
                 yield FIELD_LABELS[field], value
         elif isinstance(value, (the_list.CheckCondition, the_list.EtaDescription)):
-            if "://" in value.text:
+            if may_have_item_url(value.text):
                 yield FIELD_LABELS[field], value.text
         elif isinstance(value, the_list.ScheduledRun):
             yield FIELD_LABELS["next_step"], value.words
@@ -1610,7 +1652,7 @@ def field_link_text(fields: Mapping[str, object]) -> Iterable[tuple[str, str]]:
                     yield FIELD_LABELS["next_step"], exception.run.words
         elif field == "blocked_by":
             for dependency in cast(tuple[the_list.ItemDependency, ...], value):
-                if "://" in dependency.condition:
+                if may_have_item_url(dependency.condition):
                     yield FIELD_LABELS[field], dependency.condition
 
 
@@ -1634,21 +1676,21 @@ def item_link_sources(item: the_list.ListItem, log: ItemLog, displayed_next_step
     for change in log.url_candidates:
         content = change.what
         for field, text in log_link_text(content):
-            if "://" in text:
+            if may_have_item_url(text):
                 source_time = (datetime.fromisoformat(content.question.asked_at).astimezone(UTC)
                                if isinstance(content, the_list.QuestionClosed) else change.time)
                 yield ItemLinkSource(source_time, field, text)
     for question in item.questions:
-        if "://" in question.words:
+        if may_have_item_url(question.words):
             asked = datetime.fromisoformat(question.asked_at).astimezone(UTC)
             yield ItemLinkSource(asked, "Question", question.words)
-        if question.answer is not None and "://" in question.answer.text:
+        if question.answer is not None and may_have_item_url(question.answer.text):
             answered = datetime.fromisoformat(question.answer.answered_at).astimezone(UTC)
             yield ItemLinkSource(answered, "Answer", question.answer.text)
     for ask in item.asks:
-        if "://" in ask.what:
+        if may_have_item_url(ask.what):
             yield ItemLinkSource(ask.opened, "What", ask.what)
-        if "://" in ask.why:
+        if may_have_item_url(ask.why):
             yield ItemLinkSource(ask.opened, "Why", ask.why)
     fields = {"title": item.title, "blocked_by": item.blocked_by, "next_check": item.next_check, "eta": item.eta,
               "next_step": item.next_step, "latest_status": item.latest_status, "evidence": item.evidence,
@@ -1656,13 +1698,13 @@ def item_link_sources(item: the_list.ListItem, log: ItemLog, displayed_next_step
     updated = item.updated if isinstance(item.updated, datetime) else datetime.max.replace(tzinfo=UTC)
     for field, text in field_link_text(fields):
         yield ItemLinkSource(updated, field, text)
-    if displayed_next_step != item.next_step and "://" in displayed_next_step:
+    if displayed_next_step != item.next_step and may_have_item_url(displayed_next_step):
         yield ItemLinkSource(updated, FIELD_LABELS["next_step"], displayed_next_step)
 
 
 def console_item_label(address: SplitResult) -> str:
     path = address.path.removesuffix(".html")
-    if path.endswith("/console/review"):
+    if path.endswith(("/console/review", STUDIO_CARD_PATH)):
         return "Review item"
     if path.endswith(("/console/images", "/console/list", "/console/studio")):
         fragment = parse_qs(address.fragment)
@@ -1699,11 +1741,12 @@ def item_links_html(entry: ListRecord, log: ItemLog, displayed_next_step: str) -
     ]
     links: dict[str, str] = {}
     for source in sorted(item_link_sources(item, log, displayed_next_step), key=lambda source: source.time):
-        for match in item_url_matches(source.text):
+        for match in saved_url_matches(source.text):
             url = match.text
             if url in links:
                 continue
-            links[url] = ('<li>' + item_url_html(url, item_url_label(match.address), "item-link-label")
+            href = studio_review_href(match)
+            links[url] = ('<li>' + item_url_html(href, item_url_label(match.address), "item-link-label")
                           + f'<span class="item-link-field">{source.field}</span>'
                           + f'<span class="item-link-address">{html.escape(url)}</span></li>')
     if not blockers and not links:
@@ -2444,6 +2487,10 @@ def review_links(item: the_list.ListItem, reviews: ReviewDisplay, today: datetim
             cards = (review_card(identity, reviews) for identity in keys)
             links = ('<p>' + review_summary(item, reviews, today, change_keys=change_keys)
                      + '</p><p>' + ' · '.join(cards) + '</p>')
+        reasons = dict.fromkeys(review.waiting_why for key in review_detail_keys(item, change_keys=change_keys)
+                                if (review := reviews.get(key)) is not None
+                                and review.state is review_items.ReviewState.WAITING and review.waiting_why)
+        links += ''.join('<p class="review-waiting-why">' + html.escape(reason) + '</p>' for reason in reasons)
         links += _report_review_details(item, reviews, change_keys=change_keys)
     return '<div data-list-review-links>' + links + '</div>'
 
@@ -6684,7 +6731,7 @@ function bindLinkedChange(card,view){
    if(view!==tableView) await refreshRefusedListOverlay(item,view,{changeKey:key,reason,focus});
   };
   await saveReviewAction(data,{
-   url:reviewPagePath,form,hold,button,saveOnly:!button,
+   url:studioCardPath,form,hold,button,saveOnly:!button,
    sending:()=>{
     card.dataset.changeSaving='true';
     setCardSubmitting(form,true);quick.forEach(control=>control.disabled=true);
@@ -6963,11 +7010,11 @@ async function loadStudioQuestion(item,card,view){
  if(card.dataset.loaded==='loading') return;
  const session=view.openSession;
  const current=()=>view.openItem===item && view.openSession===session && card.isConnected;
- const query=new URLSearchParams({body:card.dataset.studioQuestionCard,view:'studio-inline',item:item.dataset.key});
+ const query=new URLSearchParams({body:card.dataset.studioQuestionCard,item:item.dataset.key});
  const notice=card.querySelector('[data-send-status]');
  card.dataset.loaded='loading';
  try{
-  const response=await fetch(reviewPagePath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
+  const response=await fetch(studioCardPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
   if(!response.ok) throw new Error('The item is unavailable.');
   const template=document.createElement('template');
   template.innerHTML=await response.text();
@@ -7026,7 +7073,7 @@ function bindStudioQuestion(item,card,form,view){
    await refreshRefusedListOverlay(item,view);
   };
   await saveReviewAction(data,{
-   url:reviewPagePath,form,hold,button,saveOnly:true,
+   url:studioCardPath,form,hold,button,saveOnly:true,
    sending:()=>setCardSubmitting(form,true),
    confirmedSave:result=>{
     saved=true;
@@ -9062,8 +9109,7 @@ const reviewDialog=document.querySelector('[data-list-review-dialog]');
 const listOverlay=reviewDialog.querySelector('[data-list-linked-overlay]');
 const reviewTitle=reviewDialog.querySelector('#list-review-title'),reviewClose=reviewDialog.querySelector('[data-close]');
 const reviewPagePath=''' + json.dumps(review_page.PAGE_PATH) + r''';
-// The Studio source serves the card even after the answer moves to the List.
-const studioCardSource=''' + json.dumps(review_page.ReviewBodyView.STUDIO_QUESTION.value) + r''';
+const studioCardPath=''' + json.dumps(STUDIO_CARD_PATH) + r''';
 const reviewMotion=createCardMotion(()=>content);
 const listHost=window.frameElement?.matches('iframe[data-console-page="list"],iframe[data-console-page="studio"]')
  ? window.frameElement : null;
@@ -9396,12 +9442,13 @@ function studioReviewCard(link,row){
   if(!place || !URL.canParse(place,url)) return;
   url=new URL(place,url);
  }
- if(url.origin!==location.origin || url.pathname.replace(/\.html$/,'')!==reviewPagePath.replace(/\.html$/,'')) return;
+ if(url.origin!==location.origin || (url.pathname!==studioCardPath &&
+    url.pathname.replace(/\.html$/,'')!==reviewPagePath.replace(/\.html$/,''))) return;
  const fragment=new URLSearchParams(url.hash.slice(1));
  const key=url.searchParams.get('jump') || url.searchParams.get('item') || url.searchParams.get('body') ||
     fragment.get('jump') || fragment.get('item');
  if(!key || (!marked && !JSON.parse(row.dataset.listReviewKeys).includes(key))) return;
- return new URL(reviewPagePath+'?'+new URLSearchParams({body:key,view:'card',from:studioCardSource}),location.href).href;
+ return new URL(studioCardPath+'?'+new URLSearchParams({body:key}),location.href).href;
 }
 const titleSaves=new Set();
 function setTitleText(title,text){

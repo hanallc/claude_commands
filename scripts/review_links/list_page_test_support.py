@@ -1521,7 +1521,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
 </script>'''
         page = page.replace(b"</body>", probe.replace(b"READABLE", json.dumps(readable).encode()) + b"</body>", 1)
         self.assertEqual(window_probe_results(
-            {list_page.PAGE_PATH: page, review_page.PAGE_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
+            {list_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
 
     @contextmanager
     def studio_review_server(self) -> Generator[str]:

@@ -266,13 +266,18 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
  const pageOptions=__PAGE_OPTIONS__;
  window.fetch=async (input, options)=>{
   const route=new URL(input, location.href);
-  if(route.pathname==='/console/review/new-item' && route.search) {
+  const newItem = ['/console/review/new-item', '/console/studio/new-item'].includes(route.pathname);
+  if(newItem && route.search) {
+   const page=route.searchParams.get('page');
+   check(route.pathname===(page==='studio' ? '/console/studio/new-item' : '/console/review/new-item'),
+         'Options use the route for '+page+'.');
    check(options?.headers?.['X-New-Item-Route']==='producer', 'The dialog requests producer routing.');
    requests.push(route.search);
    return Response.json(pageOptions[route.searchParams.get('page')]);
   }
-  if(route.pathname==='/console/review/new-item' && options?.method==='POST') {
-   captures.push(options.body);
+  if(newItem && options?.method==='POST') {
+   captures.push(route.pathname);
+   return Response.json({id:'I1',key:'fixture/I1'});
   }
   return Response.json({}, {status:400});
  };
@@ -323,6 +328,13 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
   check(dialog.querySelector('[data-route-assignee]').textContent==='morty assigns it',
         'The Studio dialog lets the producer assign the item.');
   check(choices()==='dwight,morty', 'The Studio dialog offers both producers.');
+  const words=dialog.querySelector('textarea');
+  words.value='Save from unavailable Studio.';
+  words.dispatchEvent(new Event('input',{bubbles:true}));
+  const posted=new Promise(resolve=>document.addEventListener('review-item-created',resolve,{once:true}));
+  dialog.querySelector('[type=submit]').click();
+  await posted;
+  check(captures.join()==='/console/studio/new-item','The Studio Send uses the Studio route.');
  } catch(error) {failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>""".replace(b"__PAGE_OPTIONS__", json.dumps(options).encode())
