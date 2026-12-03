@@ -327,7 +327,8 @@ class RunningTableRule(TypedDict):
 
 RUNNING_TABLE_RULE: RunningTableRule = {
     "kinds": ("cloud", "mac-build", "mac-unavailable"),
-    "flags": {"guest_run": (), "guest_unconfirmed": (), "scaler_run": (), "queued": ("ci",)},
+    "flags": {"guest_run": (), "guest_unconfirmed": (), "scaler_run": (),
+              "assignment_target": (), "queued": ("ci",)},
 }
 
 
