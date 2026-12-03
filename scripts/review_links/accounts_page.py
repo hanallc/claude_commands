@@ -18,9 +18,7 @@ import time
 from typing import Literal, TypedDict, cast
 
 from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, role_activity
-from scripts.agents import shutdown_record
 from scripts.lib import atomic_file, conf, file_lock, live_settings, waiting_rows
-from scripts.production import staff
 from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link
 from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
 from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry
@@ -354,7 +352,13 @@ def clear_next_move(group: str) -> Saved | Refused | SaveFailed:
 
 
 def clear_moves(batch: str) -> Saved | Refused | SaveFailed:
-    """Remove one ended move from the Moves dialog, or all ended moves for "all"."""
+    """Handle a Moves card action through its same-origin POST form."""
+    action, separator, identity = batch.partition("/")
+    if separator and action == "stop":
+        group = moves.claude_move_group(identity)
+        return stop_move(group) if group is not None else Refused("Choose a running group move.")
+    if separator and action == "back" and re.fullmatch(r"[a-f0-9]{32}", identity):
+        return move_back(identity)
     if batch != "all" and not re.fullmatch(r"[a-f0-9]{32}", batch):
         return Refused("Choose one move or all moves.")
     try:
@@ -363,6 +367,34 @@ def clear_moves(batch: str) -> Saved | Refused | SaveFailed:
         return Refused(str(error))
     except (OSError, ValueError):
         return SaveFailed("The move could not be cleared.")
+    return Saved()
+
+
+def stop_move(group: accounts.ClaudeGroup) -> Saved | Refused | SaveFailed:
+    """Stop the group shown on the progress row."""
+    try:
+        _ = accounts.stop_group_move(group)
+    except (FileNotFoundError, ValueError, accounts.AccountsError) as error:
+        return Refused(moves.move_failure_reason(str(error)))
+    except (OSError, subprocess.SubprocessError) as error:
+        return SaveFailed(moves.move_failure_reason(str(error)))
+    return Saved()
+
+
+def move_back(batch_id: str) -> Saved | Refused | SaveFailed:
+    """Start a normal move of the members that moved in this batch."""
+    from scripts.agents import stop_resume
+
+    try:
+        progress = moves.read_tracked_move(batch_id).progress
+        if progress.stopped is None or not progress.stopped.source or not progress.moved_count:
+            return Refused("Choose a stopped move with members to move back.")
+        _ = stop_resume.detach(["console-move-back", batch_id], "move",
+                               program=Path(accounts.__file__), initiator=moves.MoveInitiator.CONSOLE)
+    except (FileNotFoundError, ValueError) as error:
+        return Refused(moves.move_failure_reason(str(error)))
+    except (OSError, subprocess.SubprocessError) as error:
+        return SaveFailed(moves.move_failure_reason(str(error)))
     return Saved()
 
 
@@ -1377,38 +1409,22 @@ def _move_result(moved: int, total: int, failed: int, already: int, stopped: int
 
 
 def _retryable_members(history: Sequence[moves.MoveProgress], reading: accounts.StatusReading) -> set[tuple[str, str]]:
-    failed = [(move.batch_id, row, row.state.target) for move in history for row in move.members
-              if row.kind is not moves.MoveMemberKind.REQUEST and isinstance(row.state, moves.MemberMoveFailed)
-              and isinstance(row.state.target, str)]
-    if not failed:
-        return set()
-    try:
+    local: list[moves.MoveProgress] = []
+    remote: dict[str, list[moves.MoveProgress]] = {}
+    for move in history:
         try:
-            record = staff.local_snapshot()
-        except staff.StaffAbsent:
-            record = staff.StaffSnapshot(())
-        restarting: set[str] = set(shutdown_record.read()) if shutdown_record.active() else set()
-    except (OSError, ValueError, staff.StaffRefused):
-        return set()
+            route = accounts.recorded_move_route(move.machine)
+        except accounts.AccountsError:
+            continue
+        if route is None:
+            local.append(move)
+        else:
+            remote.setdefault(route.alias, []).append(move)
     live = reading.live_claude_accounts.union((observed["session"], account.label)
         for account in reading.rows for observed in account.sessions if observed["state"] in ("busy", "idle"))
-    retryable: set[tuple[str, str]] = set()
-    for batch_id, row, target in failed:
-        reference = row.member.reference
-        owner = record.by_id(staff.StaffId(reference)) if row.kind is moves.MoveMemberKind.STAFF else None
-        try:
-            if row.kind is moves.MoveMemberKind.STAFF and owner is None:
-                continue
-            identity = str(owner.current_session if owner is not None else staff.native_id(reference))
-            owner = owner or record.by_current_session(identity)
-            if ((identity, target) in live or not isinstance(staff.row_activity(moves.native_row_key(identity)), staff.RowAvailable)
-                    or (owner is not None and (owner.id in restarting
-                        or not isinstance(staff.row_activity(owner.id), staff.RowAvailable)))
-                    or moves.move_holds_session(identity)):
-                continue
-        except (OSError, ValueError, staff.StaffRefused):
-            continue
-        retryable.add((batch_id, reference))
+    retryable = moves.local_retryable_members(local, live, {move.batch_id for move in local})
+    for records in remote.values():
+        retryable.update(moves.recorded_retryable_members(records))
     return retryable
 
 
@@ -1422,6 +1438,8 @@ def move_failure_text(kind: moves.MoveFailureKind, member_name: str = "") -> str
             return "Another task held its row. Try again when it ends."
         case moves.MoveFailureKind.MOVE_ENDED:
             return "The move ended before it reached this row. Try again."
+        case moves.MoveFailureKind.USER_STOP:
+            return moves.USER_STOP_REASON
         case moves.MoveFailureKind.OTHER:
             return "The retry did not start. Try again."
 
@@ -1447,6 +1465,8 @@ def _move_members(move: moves.MoveProgress) -> str:
         if row.kind is moves.MoveMemberKind.REQUEST:
             continue
         state = row.state
+        if move.stopped is not None and isinstance(state, moves.MemberAlreadyOnTarget):
+            continue
         elapsed = ""
         if isinstance(state, moves.MemberMoved):
             destination = f" to {html.escape(state.target)}" if isinstance(state.target, str) and state.target != move.target else ""
@@ -1460,7 +1480,13 @@ def _move_members(move: moves.MoveProgress) -> str:
             word = f'<span class="next-muted">already on {html.escape(state.target)}</span>'
             elapsed = _move_duration(state.elapsed)
         elif isinstance(state, moves.MemberMoveFailed):
-            word = f'<span class="error">{"did not start" if state.stopped else "did not move"}</span>'
+            if move.stopped is not None:
+                source = html.escape(row.account_if_skipped(move.stopped.source))
+                note = ("not moved, needs recovery" if state.stopped else
+                        f"not moved, stays on {source}" if source else "not moved")
+                word = f'<span class="next-muted">{note}</span>'
+            else:
+                word = f'<span class="error">{"did not start" if state.stopped else "did not move"}</span>'
             elapsed = _move_duration(state.elapsed)
         elif isinstance(state, moves.MemberMoving) and not state.stopped:
             word = '<span class="mv-starting">stops</span>'
@@ -1469,7 +1495,7 @@ def _move_members(move: moves.MoveProgress) -> str:
             word = (f'<span class="mv-starting">starts on {html.escape(label)}</span>' if isinstance(label, str)
                     else '<span class="mv-starting">moving</span>')
         else:
-            word = '<span class="next-muted">next</span>'
+            word = '<span class="next-muted">waits</span>'
         rows.append("<tr>" + _cell(html.escape(row.member.name)) + _cell(word) + _cell(elapsed, "right") + "</tr>")
     if not rows:
         return ""
@@ -1490,6 +1516,46 @@ def _move_holder_notes(move: moves.MoveProgress, wait_seconds: float | Literal["
             lines.append(f'<p class="mv-line"><span class="next-muted">Note:</span> a hung {holder} held {name}. '
                          + f'The move ended it after {limit} and moved {name}.</p>')
     return "".join(lines)
+
+
+def _stopped_move_card(move: moves.MoveProgress, stop: moves.StoppedGroupMove, zone: tzinfo) -> str:
+    moved, not_moved = move.moved_count, move.not_moved_count
+    total = moved + not_moved
+    source = html.escape(stop.source)
+    destination = html.escape(move.target) if isinstance(move.target, str) else "the destination"
+    group = html.escape(move.group)
+    lines: list[str] = []
+    if total:
+        lines.append(f'<div class="mv-bar" role="img" aria-label="{moved} of {total} moved">'
+                     + f'<span class="mv-done" style="width:{moved / total:.3%}"></span>'
+                     + f'<span class="mv-stopped" style="width:{not_moved / total:.3%}"></span></div>')
+    lines.append(f'<p class="mv-line"><span class="bold">Stopped by nate</span> · '
+                 + f'<span class="success">{moved} of {total} moved</span> · '
+                 + f'<span class="next-muted">{not_moved} not moved · ended {_move_time(stop.ended, zone)}</span></p>')
+    recovery = 0
+    accounts_left: dict[str, int] = {}
+    for row in move.members:
+        if row.kind is moves.MoveMemberKind.REQUEST or not isinstance(row.state, moves.MemberMoveFailed):
+            continue
+        if row.state.stopped:
+            recovery += 1
+        elif account := row.account_if_skipped(stop.source):
+            accounts_left[account] = accounts_left.get(account, 0) + 1
+    stays = [f"The {count} {group} that did not move stay on {html.escape(account)}."
+             for account, count in sorted(accounts_left.items())]
+    restored_account = stop.source if stop.restored_account is None else stop.restored_account
+    if restored_account and stop.restored:
+        stays.append(f"New {group} start on {html.escape(restored_account)} again.")
+    if stays:
+        lines.append(f'<p class="mv-line">{" ".join(stays)}</p>')
+    if recovery:
+        lines.append(f'<p class="mv-line">{recovery} need recovery.</p>')
+    if moved:
+        batch = html.escape(move.batch_id, quote=True)
+        back = (f' <button type="button" class="mv-action" data-move-back="{batch}">'
+                + f'Move the {moved} back to {source}</button>' if isinstance(moves.move_destination(stop.source), str) else "")
+        lines.append(f'<p class="mv-line">The {moved} {group} that moved are on {destination}.{back}</p>')
+    return "".join(lines) + _move_members(move)
 
 
 def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_seconds: float | Literal["configured"],
@@ -1515,6 +1581,15 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
     cause = _move_cause(move)
     head = (f'<p class="mv-head"><span class="bold">{html.escape(move.group)} → {target}</span>'
             + f'<span class="next-muted"> · {cause} · started {_move_time(move.started, zone)}</span></p>')
+    if move.stopped is not None:
+        return head + _stopped_move_card(move, move.stopped, zone)
+    action = ""
+    if move.active and move.stop_allowed and moves.claude_move_group(move.group) is not None:
+        if move.stop_requested:
+            action = ' <span class="next-muted">Stop requested</span>'
+        else:
+            group = html.escape(move.group, quote=True)
+            action = f' <button type="button" class="mv-action" data-stop-move="{group}">Stop move</button>'
     lines = [head]
     if any(row.kind is not moves.MoveMemberKind.REQUEST for row in move.members):
         segments = (("done", len(moved)), ("stopped", len(starting)), ("now", len(stopping)), ("failed", len(failed)))
@@ -1523,9 +1598,9 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
         label = f"{len(moved)} of {total} moved" + (f", {len(starting)} stopped" if starting else "")
         lines.extend((f'<div class="mv-bar" role="img" aria-label="{label}">{bar}</div>',
                       f'<p class="mv-line">{_move_result(len(moved), total, len(failed), len(already), len(starting))}'
-                      + f'<span class="next-muted"> · {timing}</span></p>'))
+                      + f'<span class="next-muted"> · {timing}</span>{action}</p>'))
     else:
-        lines.append(f'<p class="mv-line"><span class="next-muted">{timing}</span></p>')
+        lines.append(f'<p class="mv-line"><span class="next-muted">{timing}</span>{action}</p>')
     for row in move.members:
         if isinstance(row.state, moves.MemberWaiting):
             lines.append(f'<p class="mv-line"><span class="next-muted">Now:</span> '
@@ -1560,7 +1635,9 @@ def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo, wait_seco
         ended = [state.ended for state in (*moved, *already)] + [state.ended for _, state in failed]
         failures = "".join(_move_failure(move, member, failure, retryable) for member, failure in failed)
         holder_notes = _move_holder_notes(move, wait_seconds)
-        if all(row.kind is moves.MoveMemberKind.REQUEST for row in move.members):
+        if move.stopped is not None:
+            result = _stopped_move_card(move, move.stopped, zone)
+        elif all(row.kind is moves.MoveMemberKind.REQUEST for row in move.members):
             result = failures
         elif failures or holder_notes:
             result = (f'<details data-move-details="{html.escape(move.batch_id, quote=True)}"><summary>{result}</summary>'
@@ -1585,6 +1662,8 @@ def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo, wait_seco
 
 def _move_ended_at(move: moves.MoveProgress) -> datetime:
     """Give the time of the last member result, or the start when no member has a result."""
+    if move.stopped is not None:
+        return move.stopped.ended
     return max((row.state.ended for row in move.members
                 if isinstance(row.state, (moves.MemberMoved, moves.MemberAlreadyOnTarget, moves.MemberMoveFailed))),
                default=move.started)
@@ -1669,10 +1748,21 @@ def active_faults(reading: accounts.StatusReading) -> str:
 def moves_dialog(history: Sequence[moves.MoveProgress], zone: tzinfo,
                  wait_seconds: float | Literal["configured"] = "configured",
                  retryable: Collection[tuple[str, str]] = ()) -> str:
-    """Show the earlier moves in the dialog of the Moves page action."""
-    earlier = [move for move in history if not move.active]
+    """Show active and stopped moves above the earlier moves."""
+    latest = history[0] if history and history[0].stopped is not None else None
+    earlier = [move for move in history if not move.active and move is not latest]
+    now = datetime.now(timezone.utc)
+    current = "".join('<div class="mv-current">' + _move_current(move, now, zone, wait_seconds, retryable) + "</div>"
+                      for move in history if move.active)
+    if latest is not None:
+        batch = html.escape(latest.batch_id, quote=True)
+        current += (f'<div class="mv-current" data-move-row="{batch}">'
+                    + _move_current(latest, now, zone, wait_seconds, retryable)
+                    + f'<p class="mv-clear-all"><button type="button" class="mv-clear" data-clear-move="{batch}">'
+                    + 'Clear</button></p></div>')
+    earlier_html = _move_history(earlier, zone, wait_seconds, retryable) if earlier or not current else ""
     body = (page_frame.action_failure("moves-clear-failure")
-            + f'<div class="mv-card" data-moves-history>{_move_history(earlier, zone, wait_seconds, retryable)}</div>')
+            + f'<div class="mv-card" data-moves-history>{current}<div data-earlier-moves>{earlier_html}</div></div>')
     return page_frame.console_dialog(MOVES_DIALOG, "accounts-moves-title", "Moves", body)
 
 
@@ -1760,12 +1850,15 @@ def page() -> bytes:
     refresh_seconds = settings.number("page_refresh_seconds")
     move_refresh_seconds = settings.number(MOVE_REFRESH_KEY)
     request_timeout = settings.whole("page_request_timeout_seconds")
+    stop_timeout = request_timeout + conf.read("accounts").whole("group_stop_drain_seconds")
     retry_failure = html.escape(move_failure_text(moves.MoveFailureKind.OTHER), quote=True)
+    retry_refusals = html.escape(json.dumps([reason.value for reason in moves.MoveRetryRefusal]), quote=True)
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             + '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Accounts</title>'
             + f'{STYLE}</head><body><main data-refresh-seconds="{refresh_seconds}"'
             + f' data-move-refresh-seconds="{move_refresh_seconds}"'
-            + f' data-request-timeout-seconds="{request_timeout}" data-retry-failure="{retry_failure}">'
+            + f' data-request-timeout-seconds="{request_timeout}" data-stop-timeout-seconds="{stop_timeout}"'
+            + f' data-retry-failure="{retry_failure}" data-retry-refusals="{retry_refusals}">'
             + page_frame.title("Accounts", "accounts", SCRIPT_VERSION)
             + f'<div data-accounts>{body}</div></main>' + POPUP + MOVE_DIALOG + QUOTA_PANEL
             + moves_dialog(history, reading.zone, retryable=retryable) + active_faults(reading)
@@ -1810,10 +1903,10 @@ h2{margin:16px 0 4px}
 .mv-now{background:color-mix(in srgb,var(--room) 45%,var(--line))}
 .mv-failed{background:var(--error)}
 .mv-current+.mv-current,.mv-units{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
-.mv-fault button,[data-read-logins]{margin-left:8px;border:0;border-radius:7px;padding:3px 12px;background:var(--filter-selected-bg);
+.mv-fault button,.mv-action,[data-read-logins]{margin-left:8px;border:0;border-radius:7px;padding:3px 12px;background:var(--filter-selected-bg);
 color:var(--filter-selected-ink);font:inherit;font-weight:600;cursor:pointer}
 .fable-dim{opacity:.4}
-.mv-fault button:disabled,[data-read-logins]:disabled{opacity:.5;cursor:default}
+.mv-fault button:disabled,.mv-action:disabled,[data-read-logins]:disabled{opacity:.5;cursor:default}
 .mv-card summary{width:fit-content;margin-left:-6px;padding:2px 6px;border-radius:4px;font-weight:700;cursor:pointer}
 .mv-card :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .mv-units summary{font-size:.93rem}
@@ -2296,7 +2389,10 @@ document.addEventListener('click',async event=>{
  const rows=[...history.querySelectorAll('[data-move-row]')];
  const gone=batch==='all' ? rows : rows.filter(row=>row.dataset.moveRow===batch);
  for(const row of gone) row.remove();
- if(!history.querySelector('[data-move-row]')) history.innerHTML='<p class="next-muted">No earlier moves.</p>';
+ const earlier=history.querySelector('[data-earlier-moves]');
+ if(!earlier.querySelector('[data-move-row]')){
+  earlier.innerHTML=history.querySelector('.mv-current') ? '' : '<p class="next-muted">No earlier moves.</p>';
+ }
  try{
   const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
    headers:{'Content-Type':'application/x-www-form-urlencoded'},
@@ -2307,6 +2403,31 @@ document.addEventListener('click',async event=>{
   failure.textContent=saveTimeoutWords(error) || error.message || 'The move could not be cleared.';
   failure.hidden=false;
  }finally{
+  if(!hold()) void updates.refresh(true);
+ }
+});
+document.addEventListener('click',async event=>{
+ const button=event.target instanceof Element ? event.target.closest('[data-stop-move],[data-move-back]') : null;
+ if(!button || button.disabled) return;
+ const {stopMove,moveBack}=button.dataset;
+ const form={clear_moves:stopMove ? 'stop/'+stopMove : 'back/'+moveBack};
+ const failure=button.closest('dialog') ? document.getElementById('moves-clear-failure') : message;
+ const fallback=stopMove ? 'The move could not be stopped.' : 'The move back could not start.';
+ const save={form};
+ button.disabled=true;pendingMoves.add(save);updates.abandon();
+ showActionFailure(failure);
+ try{
+  const signal=stopMove
+   ? AbortSignal.timeout(Number(document.querySelector('[data-stop-timeout-seconds]').dataset.stopTimeoutSeconds)*1000)
+   : pageRequestSignal();
+  const response=await fetch(location.pathname,{method:'POST',signal,
+   headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(form).toString()});
+  const result=await response.json().catch(()=>({}));
+  if(!response.ok) throw new Error(result.reason || fallback);
+ }catch(error){
+  showActionFailure(failure,saveTimeoutWords(error) || error.message || fallback);
+ }finally{
+  button.disabled=false;pendingMoves.delete(save);updates.changed();
   if(!hold()) void updates.refresh(true);
  }
 });
@@ -2575,19 +2696,23 @@ function keepMoveFocus(){
 }
 async function saveMove(form,button=null){
  const save={form};
- const fallback=button ? document.querySelector('main').dataset.retryFailure : 'The move could not be saved.';
+ const failure=button?.closest('dialog') ? document.getElementById('moves-clear-failure') : message;
+ const {retryFailure,retryRefusals}=document.querySelector('main').dataset;
+ const fallback=button ? retryFailure : 'The move could not be saved.';
  if(button){button.disabled=true;updates.abandon();}
- pendingMoves.add(save);showActionFailure(message);
+ pendingMoves.add(save);showActionFailure(failure);
  try{
   const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
    headers:{'Content-Type':'application/x-www-form-urlencoded'},
    body:new URLSearchParams(form).toString()});
   const result=await response.json();
   if(!response.ok || (button && result?.state!=='saved')){
-   throw new Error(button ? fallback : result.reason || fallback);
+   if(!button) throw new Error(result.reason || fallback);
+   const refused=response.status===400 && JSON.parse(retryRefusals).includes(result?.reason);
+   showActionFailure(failure,refused ? result.reason : fallback);
   }
  }catch(error){
-  showActionFailure(message,button ? fallback : form.group+': '+(saveTimeoutWords(error) || error.message || fallback));
+  showActionFailure(failure,button ? fallback : form.group+': '+(saveTimeoutWords(error) || error.message || fallback));
  }finally{
   if(button) button.disabled=false;
   pendingMoves.delete(save);updates.changed();

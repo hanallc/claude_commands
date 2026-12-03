@@ -35,11 +35,11 @@ from datetime import date, datetime, timedelta, timezone, tzinfo
 from enum import Enum, auto
 from functools import cached_property, partial
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from time import time_ns
 from typing import override, TYPE_CHECKING, BinaryIO, Literal, NamedTuple, NotRequired, Protocol, TypedDict, TextIO, cast, overload
 from importlib import import_module
-from uuid import UUID
+from uuid import UUID, uuid4
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
@@ -50,7 +50,7 @@ _ = sys.modules.setdefault("scripts.accounts.accounts", sys.modules[__name__])
 from scripts.whoami import account  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.whoami.account import ResolvedHistoryLabel as ResolvedHistoryLabel, HistoricalAccountUnresolved as HistoricalAccountUnresolved  # noqa: E402
-from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows, session_folder, transcripts  # noqa: E402
+from scripts.lib import atomic_file, conf, file_lock, machines, models_registry, registry_rows, session_folder, transcripts  # noqa: E402
 from scripts.lib.agent_program import resolve_program as resolve_program
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
@@ -548,6 +548,8 @@ class CommandLine(argparse.Namespace):
     codex_stop_request: str = ""
     claude_weekly_logins: Sequence[str] = ()
     move_log: Path = Path()
+    batch: str = ""
+    selection_id: str = ""
 
 
 class SwapDirectorOwner(TypedDict):
@@ -1873,11 +1875,405 @@ def read_role_map(*, fresh: bool = False) -> RoleMap:
         raise AccountsError(str(error)) from error
 
 
-def write_role_map(change: RoleMapChange | role_map.WorkersClaudeRouteChange) -> None:
+def write_role_map(change: RoleMapChange | role_map.WorkersClaudeRouteChange, *, completion: bool = False) -> None:
     try:
-        role_map.write_role_map(change, resolve_legacy_group_source=_legacy_group_source)
+        if isinstance(change, RoleMapChange) and change.role != "workers" and role_map.is_role_map_host():
+            group = change.role
+            with moves.group_admission_lock(group):
+                if moves.group_stop_request(group, change.move_id, change.move_id) is not None:
+                    raise AccountsError(moves.USER_STOP_REASON)
+                groups = read_role_map(fresh=True).groups
+                if completion and moves.completion_paused(group, groups):
+                    raise moves.GroupAdmissionClosed(moves.USER_STOP_REASON)
+                if re.fullmatch(r"[a-f0-9]{32}", change.move_id):
+                    moves.save_selection_progress(group, change.move_id, groups, _previous_group_account(groups, group))
+                role_map.write_role_map(change, resolve_legacy_group_source=_legacy_group_source)
+        else:
+            role_map.write_role_map(change, resolve_legacy_group_source=_legacy_group_source)
     except role_map.RoleMapWriteRefused as error:
         raise AccountsError(str(error)) from error
+
+
+def _previous_group_account(groups: StoredGroupSelections, group: ClaudeGroup) -> str:
+    source = group_label(_group_accounts(groups), group)
+    if isinstance(source, str) and source in ("default", "~/.claude"):
+        legacy = _legacy_group_source(role_map.effective_claude_group(groups, group), source)
+        if isinstance(legacy, note_file.NumberedAccountLabel):
+            return legacy.label
+    return source if isinstance(source, str) else ""
+
+
+def group_completion_paused(group: ClaudeGroup) -> bool:
+    """Check the restored selection on the role-map host."""
+    if not role_map.is_role_map_host():
+        return role_map.ssh_role_map(("group-completion-paused", group)).strip() == "yes"
+    return moves.has_group_stops(group) and moves.completion_paused(group, read_role_map(fresh=True).groups)
+
+
+def _remote_group_stop(arguments: tuple[str, ...]) -> moves.GroupStopRequest | None:
+    raw = cast(object, json.loads(role_map.ssh_role_map(arguments)))
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise ValueError("invalid remote group stop")
+    source, revision, requested, restored_account = cast(list[object], raw)
+    if (not isinstance(source, str) or not isinstance(revision, str) or not isinstance(requested, str)
+            or restored_account is not None and not isinstance(restored_account, str)):
+        raise ValueError("invalid remote group stop")
+    return moves.GroupStopRequest(source, revision, datetime.fromisoformat(requested), restored_account)
+
+
+def _move_machine() -> str:
+    return socket.gethostname().split(".", 1)[0]
+
+
+def register_group_batch(group: ClaudeGroup, progress: moves.MoveProgress) -> None:
+    if role_map.is_role_map_host():
+        return
+    record = moves.read_tracked_move(progress.batch_id)
+    payload = _encode_local_group_batch(record)
+    response = role_map.ssh_role_map(("group-move-register", group, progress.batch_id, progress.selection_id, payload))
+    if response.strip() == "stopped":
+        raise moves.GroupAdmissionClosed(moves.USER_STOP_REASON)
+
+
+def _encode_local_group_batch(record: moves.TrackedMove) -> str:
+    return moves.encode_move_progress(replace(record, progress=replace(record.progress, machine=_move_machine())))
+
+
+_renewing_group_batches: ContextVar[frozenset[str]] = ContextVar("renewing_group_batches", default=frozenset())
+
+
+@contextmanager
+def keep_group_batch_registered(group: ClaudeGroup, batch_id: str) -> Generator[None]:
+    """Renew the Mac batch while this process owns its local record."""
+    renewing = _renewing_group_batches.get()
+    if role_map.is_role_map_host() or batch_id in renewing:
+        yield
+        return
+    settings = conf.read("accounts")
+    interval = min(moves.remote_group_registration_lifetime() / 2, settings.whole("role_map_timeout_seconds"))
+    end = Event()
+
+    def renew() -> None:
+        while not end.wait(interval):
+            try:
+                with moves.group_admission_lock(group):
+                    if end.is_set():
+                        return
+                    try:
+                        record = moves.read_tracked_move(batch_id)
+                    except FileNotFoundError:
+                        continue
+                    if record.owner.pid != os.getpid() or isinstance(record.ended, datetime):
+                        return
+                    register_group_batch(group, record.progress)
+            except moves.GroupAdmissionClosed:
+                pass
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                print(f"{group}: could not renew the Mac move: {error}", file=sys.stderr)
+
+    thread = Thread(target=renew, daemon=True)
+    thread.start()
+    token = _renewing_group_batches.set(renewing | {batch_id})
+    try:
+        yield
+    finally:
+        end.set()
+        _renewing_group_batches.reset(token)
+
+
+def group_batch_stop_requested(group: ClaudeGroup, batch_id: str, selection: str) -> bool:
+    if role_map.is_role_map_host():
+        return moves.group_stop_request(group, batch_id, selection) is not None
+    return role_map.ssh_role_map(("group-move-stopped", group, batch_id, selection)).strip() == "yes"
+
+
+def _stopped_group_request(group: ClaudeGroup, progress: moves.MoveProgress) -> moves.GroupStopRequest | None:
+    _ = _recover_group_stop(group)
+    stop = moves.group_stop_request(group, progress.batch_id, progress.selection_id)
+    if stop is None:
+        return None
+    previous = progress.previous_selection or moves.read_previous_selection(group, progress.selection_id)
+    return replace(stop, source=previous.source) if previous is not None else stop
+
+
+def finish_group_batch(group: ClaudeGroup, record: moves.TrackedMove, *, startup: moves.HandMoveWait | None = None) -> None:
+    """Close the batch under the local admission lock."""
+    progress = record.progress
+    ended = replace(record, ended=record.updated)
+    local = role_map.is_role_map_host()
+    arguments = (group, progress.batch_id, progress.selection_id)
+    if local:
+        stop = _stopped_group_request(group, progress)
+    else:
+        stop = _remote_group_stop(("group-move-close", *arguments, _encode_local_group_batch(ended)))
+    if stop is not None:
+        ended = moves.stopped_group_batch_result(record, stop)
+        if not local:
+            _ = role_map.ssh_role_map(("group-move-report", *arguments, _encode_local_group_batch(ended)))
+    elif startup is not None:
+        if local:
+            moves.retain_selection_history(progress)
+        startup.discard_startup()
+        return
+    moves.write_move_progress(ended)
+
+
+def recover_local_group_batches(group: ClaudeGroup | None = None, batch_id: str = "") -> None:
+    """Finish Mac batches whose owners died and report their results to the host."""
+    if role_map.is_role_map_host():
+        return
+    for candidate in CLAUDE_GROUPS if group is None else (group,):
+        for batch in moves.tracked_group_batches(candidate):
+            if (isinstance(batch.ended, datetime) or moves.group_batch_live(batch)
+                    or (batch_id and batch.progress.batch_id != batch_id)):
+                continue
+            with moves.group_admission_lock(candidate):
+                try:
+                    record = moves.read_tracked_move(batch.progress.batch_id)
+                except FileNotFoundError:
+                    continue
+                if isinstance(record.ended, moves.MoveNotEnded) and not moves.group_batch_live(record):
+                    finish_group_batch(candidate, replace(record, progress=moves.visible_move_progress(record)))
+
+
+def _check_group_admission(group: ClaudeGroup, batch_id: str, selection_id: str) -> None:
+    if moves.group_stop_request(group, batch_id, selection_id) is not None:
+        raise moves.GroupAdmissionClosed(moves.USER_STOP_REASON)
+    if selection_id or moves.has_group_stops(group):
+        groups = read_role_map(fresh=True).groups
+        if (selection_id and moves.completion_selection_id(groups, group) != selection_id
+                or moves.completion_paused(group, groups)):
+            raise moves.GroupAdmissionClosed("The group selection changed before the stop.")
+
+
+@contextmanager
+def group_member_admission(intent: moves.SelectedGroupMove, batch_id: str) -> Generator[None]:
+    """Check admission with the member's row locked."""
+    selection = intent.selection_id
+    if role_map.is_role_map_host():
+        with moves.group_admission_lock(intent.group):
+            _check_group_admission(intent.group, batch_id, selection)
+            yield
+        return
+    with moves.remote_member_check_lock(intent.group):
+        response = role_map.ssh_role_map(("group-move-check", intent.group, batch_id, selection)).strip()
+        if response:
+            raise moves.GroupAdmissionClosed(response)
+        yield
+
+
+def _restore_group_selection(group: ClaudeGroup, restore: moves.PendingGroupRestore) -> tuple[str, str]:
+    """Restore the prior selection while this move owns the current selection."""
+    path = role_map.groups_file()
+    with file_lock.exclusive(path.with_suffix(".lock")):
+        current = read_role_map(fresh=True).groups
+        _mark_stopped_group_history(group, {restore.selection})
+        if moves.selection_id(current, group) != restore.selection:
+            revision = moves.group_revision(current, group)
+            if revision != restore.revision:
+                return "", ""
+            account = group_label(_group_accounts(current), group)
+            return revision, account if isinstance(account, str) else ""
+        fields = cast(object, json.loads(path.read_text(encoding="utf-8")))
+        if not isinstance(fields, dict):
+            raise ValueError("invalid group selections")
+        groups = cast(dict[str, object], fields)
+        previous = restore.previous
+        if isinstance(previous, moves.PreviousExplicitSelection):
+            groups[group] = previous.entry
+            current[group] = previous.entry
+        else:
+            _ = groups.pop(group, None)
+            if group in current:
+                del current[group]
+        revision = moves.group_revision(current, group)
+        if revision != restore.revision:
+            moves.update_pending_restore_revision(group, revision)
+        atomic_file.write_locked_atomic(path, json.dumps(groups, sort_keys=True) + "\n", mode=0o600)
+        account = group_label(_group_accounts(current), group)
+        return revision, account if isinstance(account, str) else ""
+
+
+def _mark_stopped_group_history(group: ClaudeGroup, selections: set[str]) -> None:
+    """Keep stopped selections out of account resolution."""
+    if not selections:
+        return
+    path = roles_history_file()
+    with worker_names.roles_lock():
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        except FileNotFoundError:
+            return
+        changed = False
+        for index, line in enumerate(lines):
+            try:
+                decoded = cast(object, json.loads(line))
+            except ValueError:
+                continue
+            if not isinstance(decoded, dict):
+                continue
+            row = cast(dict[str, object], decoded)
+            identity = row.get("move_id")
+            if (row.get("group") == group and isinstance(identity, str) and identity in selections
+                    and row.get("stopped") is not True):
+                row["stopped"] = True
+                lines[index] = json.dumps(row, sort_keys=True) + "\n"
+                changed = True
+        if changed:
+            atomic_file.write_locked_atomic(path, "".join(lines), mode=0o600)
+
+
+def _recover_group_stop(group: ClaudeGroup) -> bool:
+    restore = moves.pending_group_restore(group)
+    if restore is None:
+        return False
+    revision, account = _restore_group_selection(group, restore)
+    if revision:
+        moves.mark_stopped_batches_restored(group, restore, account)
+    moves.finish_group_restore(group, revision, account)
+    return bool(revision)
+
+
+def _stop_move_lines(progress: moves.MoveProgress, source: str, *, draining: bool = False) -> str:
+    rows = tuple(row for row in progress.members if row.kind is not moves.MoveMemberKind.REQUEST
+                 and not isinstance(row.state, moves.MemberAlreadyOnTarget))
+    moved = progress.moved_count
+    unfinished = tuple(row for row in rows if not isinstance(row.state, moves.MemberMoved))
+    lines: list[str] = []
+    resuming = 0
+    admissions = moves.group_member_admissions(progress.batch_id) if draining else {}
+    for row in unfinished:
+        state = row.state
+        account = row.account_if_skipped(source)
+        if isinstance(state, moves.MemberMoveFailed) and state.stopped:
+            detail = "needs recovery."
+        elif draining and isinstance(state, moves.MemberMoving) and (
+                state.stopped or row.member.reference in admissions):
+            detail = "still resuming."
+            resuming += 1
+        elif account:
+            detail = f"not moved, stays on {account}."
+        else:
+            detail = "not moved."
+        lines.append(f"{row.member.name}: {detail}")
+    target = progress.target if isinstance(progress.target, str) else "unknown account"
+    action = "Stop requested for" if draining else "Stopped"
+    summary = f"{action} {progress.group} -> {target}: {moved} of {len(rows)} moved, {len(unfinished) - resuming} not moved"
+    summary += f", {resuming} still resuming." if resuming else "."
+    if source and unfinished and all(line.endswith(f"stays on {source}.") for line in lines):
+        summary += f" The {len(unfinished)} stay on {source}."
+    lines.append(summary)
+    return "\n".join(lines)
+
+
+def _drain_stopped_batches(group: ClaudeGroup, local: set[str], remote: set[str], deadline: float) -> list[str]:
+    results = dict.fromkeys(sorted(local | remote), "")
+    while True:
+        for batch in results:
+            if results[batch]:
+                continue
+            try:
+                record = moves.read_tracked_move(batch)
+            except FileNotFoundError:
+                continue
+            if isinstance(record.ended, moves.MoveNotEnded) and batch in local and not moves.group_batch_live(record):
+                with moves.group_admission_lock(group):
+                    try:
+                        record = moves.read_tracked_move(batch)
+                    except FileNotFoundError:
+                        continue
+                    if isinstance(record.ended, moves.MoveNotEnded) and not moves.group_batch_live(record):
+                        finish_group_batch(group, record)
+                        record = moves.read_tracked_move(batch)
+            if isinstance(record.ended, datetime):
+                progress = record.progress
+                source = progress.stopped.source if progress.stopped is not None else ""
+                results[batch] = _stop_move_lines(progress, source)
+        remaining = deadline - time.monotonic()
+        if all(results.values()) or remaining <= 0:
+            break
+        time.sleep(min(remaining, file_lock.LOCK_RETRY_SECONDS))
+    for batch in local:
+        if not results[batch]:
+            try:
+                progress = moves.read_tracked_move(batch).progress
+            except FileNotFoundError:
+                continue
+            previous = progress.previous_selection or moves.read_previous_selection(group, progress.selection_id)
+            results[batch] = _stop_move_lines(progress, previous.source if previous is not None else "", draining=True)
+    lines = [line for line in results.values() if line]
+    if any(not results[batch] for batch in remote):
+        lines.append("Result for the Mac batch comes on the Moves page.")
+    return lines
+
+
+def stop_group_move(group: ClaudeGroup) -> str:
+    """Stop admissions and let admitted members finish their resume."""
+    if not role_map.is_role_map_host():
+        settings = conf.read("accounts")
+        limit = settings.whole("group_stop_drain_seconds") + settings.whole("role_map_timeout_seconds")
+        code, result = remote.run_remote(["_stop-move", group], limit={"kind": "time limit", "seconds": limit})
+        if code:
+            raise AccountsError(result or "The host did not return a stop result.")
+        return result
+    with moves.group_admission_lock(group):
+        recovered = _recover_group_stop(group)
+        now = datetime.now(timezone.utc)
+        running: list[moves.MoveProgress] = []
+        lines: list[str] = []
+        mac_recovery: set[str] = set()
+        for record in moves.open_group_batches(group):
+            progress = record.progress
+            if progress.machine:
+                prior = moves.group_stop_request(group, progress.batch_id, progress.selection_id)
+                if prior is not None:
+                    mac_recovery.add(progress.machine)
+                elif record.remote_expires is None or record.remote_expires <= now:
+                    lines.append(f"Ignored expired Mac batch {progress.batch_id}.")
+                    continue
+            running.append(progress)
+        if not running:
+            if recovered:
+                lines.append("The previous selection was restored.")
+            if lines:
+                return "\n".join(lines)
+            raise AccountsError(f"No {group} move is running.")
+        groups = read_role_map(fresh=True).groups
+        current = moves.selection_id(groups, group)
+        selections = {progress.selection_id for progress in running if progress.selection_id}
+        previous = next((progress.previous_selection for progress in running
+                         if progress.selection_id == current and progress.previous_selection is not None), None)
+        if previous is None and current in selections:
+            previous = moves.read_previous_selection(group, current)
+        restore = None
+        if previous is not None and current in selections:
+            after = groups.copy()
+            if isinstance(previous, moves.PreviousExplicitSelection):
+                after[group] = previous.entry
+            elif group in after:
+                del after[group]
+            restore = moves.PendingGroupRestore(current, previous, moves.group_revision(after, group))
+        revision = moves.group_revision(groups, group)
+        paused = restore is None and any(progress.staged_revision == revision
+                    or progress.selection_id == moves.completion_selection_id(groups, group) for progress in running)
+        local = {progress.batch_id for progress in running if not progress.machine}
+        remote_batch_ids = {progress.batch_id for progress in running if progress.machine}
+        moves.request_group_stop(group, local | remote_batch_ids, selections, restore=restore, now=now,
+                                 paused_revision=revision if paused else "")
+        _mark_stopped_group_history(group, selections if restore is None else selections - {restore.selection})
+        _ = _recover_group_stop(group)
+    deadline = time.monotonic() + conf.read("accounts").whole("group_stop_drain_seconds")
+    for machine in sorted(mac_recovery):
+        route = machines.machine_alias(machine)
+        if isinstance(route, machines.MachineAlias):
+            try:
+                _ = role_map.ssh_role_map(("group-move-recover", group), machine=route.alias)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                print(f"{group}: could not recover the Mac move: {error}", file=sys.stderr)
+    lines.extend(_drain_stopped_batches(group, local, remote_batch_ids, deadline))
+    return "\n".join(lines)
 
 
 def _workers_home() -> Path:
@@ -2805,6 +3201,8 @@ def _resolve_group_selection_label(group: ClaudeGroup, label: str) -> ResolvedHi
                 row = cast(dict[str, object], decoded)
                 if row.get("group") != group and not (group == "units" and row.get("role") == "unit"):
                     continue
+                if row.get("stopped") is True:
+                    continue
                 # Use evidence only from the last assignment.
                 stamp = ""
                 login = ""
@@ -2827,6 +3225,7 @@ def _resolve_group_selection_label(group: ClaudeGroup, label: str) -> ResolvedHi
 @dataclass(frozen=True)
 class GroupSelectionClaim:
     group: ClaudeGroup
+    completion: bool = False
 
 
 @dataclass(frozen=True)
@@ -2854,13 +3253,16 @@ def set_group_account(group: ClaudeGroup, label: str, *, why: str,
                       prepare: Callable[[], None] | None = None,
                       held_claim: GroupSelectionClaim | AcquireGroupSelectionClaim = ACQUIRE_GROUP_SELECTION_CLAIM,
                       hand_wait: moves.HandMoveWait | None = None) -> GroupTransition:
-    """Claim the selection and keep the claim through the move if the caller supplies a scope.
+    """Claim the selection and keep its startup record if the caller supplies a scope.
 
     A move by hand gives hand_wait: it waits for a task that holds the claim when no other move runs.
     """
     from uuid import uuid4
 
     with ExitStack() as selection:
+        if hand_wait is not None:
+            _ = selection.enter_context(keep_group_batch_registered(group, hand_wait.batch_id))
+            _ = selection.callback(_finish_group_startup, hand_wait)
         local = role_map.is_role_map_host()
         if isinstance(held_claim, GroupSelectionClaim):
             if held_claim.group != group:
@@ -2876,43 +3278,69 @@ def set_group_account(group: ClaudeGroup, label: str, *, why: str,
             with role_map.supplied_role_map(read_role_map(fresh=True)):
                 transition = group_transition(group)
                 current = group_label(group_accounts(), group)
-            if isinstance(transition, GroupTransition) and current == label:
+            if isinstance(transition, GroupTransition) and current == label and not group_completion_paused(group):
+                if hand_wait is not None:
+                    _stage_group_startup(hand_wait, transition.move_id, move_origin_fields(origin)["cause"])
                 if keep_claim is not None:
                     _ = keep_claim.enter_context(selection.pop_all())
                 return transition
         at = now if isinstance(now, datetime) else datetime.now(timezone.utc)
         fields = move_origin_fields(origin)
-        decision = move_id or uuid4().hex
+        decision = move_id or (hand_wait.batch_id if hand_wait is not None else uuid4().hex)
+        if hand_wait is not None:
+            _stage_group_startup(hand_wait, decision, fields["cause"])
         _write_group_selection(RoleMapChange(group, label, why, at.isoformat(), decision,
-            fields["cause"], fields["window"], fields.get("reset", "")), hand_wait)
+            fields["cause"], fields["window"], fields.get("reset", "")), hand_wait,
+            completion=isinstance(held_claim, GroupSelectionClaim) and held_claim.completion)
         if keep_claim is not None:
             _ = keep_claim.enter_context(selection.pop_all())
         return GroupTransition(decision, origin, RecordedTransitionReason(why), at)
 
 
-def _write_group_selection(change: RoleMapChange, hand_wait: moves.HandMoveWait | None) -> None:
+def _stage_group_startup(startup: moves.HandMoveWait, selection_id: str, cause: moves.MoveCause) -> None:
+    with moves.group_admission_lock(startup.group):
+        local = role_map.is_role_map_host()
+        if local and moves.group_stop_request(startup.group, startup.batch_id, selection_id) is not None:
+            raise moves.GroupAdmissionClosed(moves.USER_STOP_REASON)
+        groups = read_role_map(fresh=True).groups
+        previous = (moves.read_previous_selection(startup.group, selection_id) if local else None)
+        if previous is None and selection_id == startup.batch_id:
+            source = _previous_group_account(groups, startup.group)
+            previous = moves.previous_group_selection(startup.group, groups, source)
+        progress = startup.stage(selection_id, cause=cause, previous=previous,
+                                 revision=moves.group_revision(groups, startup.group))
+        if not local:
+            register_group_batch(startup.group, progress)
+
+
+def _write_group_selection(change: RoleMapChange, hand_wait: moves.HandMoveWait | None, *, completion: bool) -> None:
     """Write the selection; a move by hand from the Mac tries again while the quota check on the host holds the group."""
     waiting = False
-    try:
-        while True:
-            try:
+    while True:
+        try:
+            if completion:
+                write_role_map(change, completion=True)
+            else:
                 write_role_map(change)
-                return
-            except AccountsError as error:
-                remote_error = error.__cause__.__cause__ if error.__cause__ is not None else None
-                reason = str(remote_error) if isinstance(remote_error, role_map.RemoteCommandRefused) else ""
-                if reason == moves.QUOTA_CHECK_HOLDS_REASON and hand_wait is not None:
-                    if not waiting:
-                        hand_wait.begin(moves.GroupLockHolder.QUOTA_CHECK.value)
-                        waiting = True
-                    time.sleep(conf.read("accounts").number("role_map_busy_retry_seconds"))
-                    continue
-                if reason in (moves.GROUP_MOVE_BUSY_REASON, moves.QUOTA_CHECK_HOLDS_REASON):
-                    raise GroupMoveBusy() from error
-                raise
-    finally:
-        if waiting and hand_wait is not None:
-            hand_wait.end()
+            return
+        except AccountsError as error:
+            remote_error = error.__cause__.__cause__ if error.__cause__ is not None else None
+            reason = str(remote_error) if isinstance(remote_error, role_map.RemoteCommandRefused) else ""
+            if reason == moves.USER_STOP_REASON or str(error) == moves.USER_STOP_REASON:
+                raise moves.GroupAdmissionClosed(moves.USER_STOP_REASON) from error
+            if reason == moves.QUOTA_CHECK_HOLDS_REASON and hand_wait is not None:
+                if not waiting:
+                    holder = moves.GroupLockHolder.QUOTA_CHECK.value
+                    with moves.group_admission_lock(hand_wait.group):
+                        progress = hand_wait.stage(change.move_id, holder=holder)
+                        register_group_batch(hand_wait.group, progress)
+                    print(f"{hand_wait.group}: waits for {holder} to end.", file=sys.stderr, flush=True)
+                    waiting = True
+                time.sleep(conf.read("accounts").number("role_map_busy_retry_seconds"))
+                continue
+            if reason in (moves.GROUP_MOVE_BUSY_REASON, moves.QUOTA_CHECK_HOLDS_REASON):
+                raise GroupMoveBusy() from error
+            raise
 
 
 def placement_report(now: datetime | AccountDecisionNow = ACCOUNT_DECISION_NOW, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> str:
@@ -3769,6 +4197,20 @@ def _record_hand_refusal(member: str, target: str, refusal: MoveRefused, *, dry_
     return refusal
 
 
+def _finish_group_startup(startup: moves.HandMoveWait) -> None:
+    group, batch_id = startup.group, startup.batch_id
+    with moves.group_admission_lock(group):
+        try:
+            record = moves.read_tracked_move(batch_id)
+        except FileNotFoundError:
+            return
+        progress = record.progress
+        if (not isinstance(record.ended, moves.MoveNotEnded)
+                or not all(row.kind is moves.MoveMemberKind.REQUEST for row in progress.members)):
+            return
+        finish_group_batch(group, record, startup=startup)
+
+
 @role_map.role_map_command
 def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: str = "", alerts: MoveAlerts = "user",
                account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
@@ -3792,12 +4234,20 @@ def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: s
 
     with ExitStack() as claim:
         reason = why or f"{group} moved by hand"
+        batch_id = uuid4().hex
+        startup = moves.HandMoveWait(group, target, initiator, batch_id)
+        intent = moves.FollowGroupAccount(group)
         try:
             if dry_run:
                 prepare_target()
             else:
-                _ = set_group_account(group, target, why=reason, keep_claim=claim, reuse_current=True,
-                                      prepare=prepare_target, hand_wait=moves.HandMoveWait(group, target, initiator))
+                transition = set_group_account(group, target, why=reason, keep_claim=claim, reuse_current=True,
+                    move_id=batch_id, prepare=prepare_target, hand_wait=startup)
+                selection_id = cast(object, transition.move_id)
+                if isinstance(selection_id, str) and selection_id:
+                    intent = moves.SelectedGroupMove(group, selection_id, batch_id)
+        except moves.GroupAdmissionClosed as error:
+            return MoveRefused(str(error))
         except (GroupMoveBusy, GroupMoveTargetRefused) as error:
             return _record_hand_refusal(group, target, MoveRefused(str(error)), dry_run=dry_run,
                                         group=group, initiator=initiator)
@@ -3830,7 +4280,7 @@ def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: s
         rows = (*(member.row for member in members.live), *stopped)
         # Only the user's move command calls move_group.
         results = move_sessions(tuple(row.id for row in rows), target, why=reason, account_config=account_config,
-                                intent=moves.FollowGroupAccount(group), staff_members=rows, user_command=True,
+                                intent=intent, staff_members=rows, user_command=True,
                                 initiator=initiator) if rows else ()
         reported = [(row, result) for row, result in zip(rows, results)
                     if not isinstance(result, stop_results.ClaudeUp)
@@ -5119,6 +5569,8 @@ def _role_selections(lines: Sequence[str]) -> tuple[_RecordedRoleSelection, ...]
             if not isinstance(decoded, dict):
                 continue
             fields = cast(dict[str, object], decoded)
+            if fields.get("stopped") is True:
+                continue
             role = fields.get("group", fields.get("role"))
             if role == "unit":
                 role = "units"
@@ -8489,6 +8941,17 @@ def _parser() -> argparse.ArgumentParser:
     _ = commands.add_parser("migrate-accounts-state", help="move the local account document to the state folder")
     _ = commands.add_parser("role-map-read")
     _ = commands.add_parser("completion-plan-read")
+    stop_move = commands.add_parser("stop-move", help="stop admission to a group move")
+    _ = stop_move.add_argument("group", choices=CLAUDE_GROUPS)
+    for action in ("group-completion-paused", "group-move-check", "group-move-stopped",
+                   "group-move-register", "group-move-close", "group-move-report", "group-move-recover"):
+        control = commands.add_parser(action, help=argparse.SUPPRESS)
+        _ = control.add_argument("group", choices=CLAUDE_GROUPS)
+        if action not in ("group-completion-paused", "group-move-recover"):
+            _ = control.add_argument("batch")
+            _ = control.add_argument("selection_id")
+        if action in ("group-move-register", "group-move-close", "group-move-report"):
+            _ = control.add_argument("change")
     _ = commands.add_parser("session-counts-read")
     claude_stop = commands.add_parser("claude-stop-local")
     _ = claude_stop.add_argument("claude_stop_request")
@@ -8580,6 +9043,15 @@ def _parser() -> argparse.ArgumentParser:
     _ = detached_group.add_argument("--requester", default="", help=argparse.SUPPRESS)
     _ = detached_group.add_argument("group", choices=CLAUDE_GROUPS)
     _ = detached_group.add_argument("label")
+    move_back = commands.add_parser("console-move-back", help=argparse.SUPPRESS)
+    _ = move_back.add_argument("--log", dest="move_log", type=Path, required=True)
+    _ = move_back.add_argument("--requester", default="", help=argparse.SUPPRESS)
+    _ = move_back.add_argument("batch")
+    remote_back = commands.add_parser("group-move-back-start", help=argparse.SUPPRESS)
+    _ = remote_back.add_argument("batch")
+    remote_retry = commands.add_parser("group-move-retry-start", help=argparse.SUPPRESS)
+    _ = remote_retry.add_argument("batch")
+    _ = remote_retry.add_argument("session", metavar="MEMBER")
     for action in ("role", "env"):
         command = commands.add_parser(action)
         _ = command.add_argument("role")
@@ -8611,6 +9083,160 @@ def validate_next_move_target(entry: next_moves.NextMove) -> None:
         _ = check_codex_target(entry.to.label, accounts_home() / ".codex", repair=False)
     elif isinstance(entry.to.account, next_moves.ClaudeWorkersTarget):
         _ = claude_workers_account(entry.to.account.label)
+
+
+def _completion_plan_for_current_selection() -> str:
+    try:
+        text = role_map.completion_plan_file().read_text(encoding="utf-8")
+    except OSError as error:
+        raise AccountsError(f"accounts: no completion plan: {error.strerror or error}") from error
+    value = cast(object, json.loads(text))
+    if not isinstance(value, dict):
+        raise ValueError("invalid group completion plan")
+    plan = cast(dict[str, object], value)
+    groups = plan.get("groups")
+    if not isinstance(groups, dict):
+        raise ValueError("invalid group completion plan")
+    planned = cast(dict[str, object], groups)
+    current_groups = read_role_map(fresh=True).groups
+    removed = False
+    for group in CLAUDE_GROUPS:
+        candidate = planned.get(group)
+        if isinstance(candidate, dict):
+            selection = cast(dict[str, object], candidate).get("selection_id")
+            if (moves.completion_paused(group, current_groups)
+                    or selection != moves.completion_selection_id(current_groups, group)):
+                _ = planned.pop(group)
+                removed = True
+    return json.dumps(plan) + "\n" if removed else text
+
+
+def recorded_move_route(machine: str) -> machines.MachineAlias | None:
+    """Resolve the route to the machine that ran the batch."""
+    if not machine or machine == _move_machine():
+        return None
+    route = machines.machine_alias(machine)
+    if isinstance(route, machines.MachineNameRefused):
+        raise AccountsError(route.reason)
+    return route if route.alias != machines.this_machine() else None
+
+
+def _move_back(batch_id: str, account_config: conf.ConfigRead) -> int:
+    from scripts.production import staff
+
+    record = moves.read_tracked_move(batch_id)
+    route = recorded_move_route(record.progress.machine)
+    if route is not None:
+        _ = role_map.ssh_role_map(("group-move-back-start", batch_id), machine=route.alias)
+        return 0
+    stopped = record.progress.stopped
+    if stopped is None or not _label_is(stopped.source, "claude"):
+        raise AccountsError("This move has no account to move back to.")
+    members = tuple(row for row in record.progress.members if isinstance(row.state, moves.MemberMoved))
+    if not members:
+        raise AccountsError("No members moved.")
+    staff_record = staff.initial_snapshot()
+    rows: list[staff.StaffRow] = []
+    ids: list[str] = []
+    names: dict[str, str] = {}
+    for member in members:
+        identity = member.member.reference
+        if member.kind is moves.MoveMemberKind.STAFF:
+            row = staff_record.by_id(staff.StaffId(identity))
+            if row is None:
+                continue
+            rows.append(row)
+        ids.append(identity)
+        names[identity] = member.member.name
+    results = move_sessions(tuple(ids), stopped.source, why="move back after a stopped group move",
+                            user_command=True, staff_members=tuple(rows), account_config=account_config,
+                            initiator=moves.MoveInitiator.CONSOLE)
+    stdout, stderr, code = _move_output(results, (), names=names)
+    _ = sys.stdout.write(stdout)
+    _ = sys.stderr.write(stderr)
+    return code
+
+
+class ConsoleMoveLauncher(Protocol):
+    def __call__(self, arguments: list[str], task: str, *, program: Path, initiator: moves.MoveInitiator) -> Path: ...
+
+
+_GROUP_MOVE_COMMANDS = ("completion-plan-read", "stop-move", "group-completion-paused",
+                        "group-move-check", "group-move-stopped", "group-move-register",
+                        "group-move-close", "group-move-report", "group-move-recover",
+                        "console-move-back", "group-move-back-start", "group-move-retry-start")
+
+
+def _group_move_command(options: CommandLine, account_config: conf.ConfigRead) -> int:
+    action = options.action
+    if action == "console-move-back":
+        with (options.move_log.open("a", encoding="utf-8") as output,
+              redirect_stdout(output), redirect_stderr(output)):
+            return _move_back(options.batch, account_config)
+    if action == "group-move-back-start":
+        detach = cast(ConsoleMoveLauncher, import_module("scripts.agents.stop_resume").detach)
+        _ = detach(["console-move-back", options.batch], "move", program=Path(__file__),
+                   initiator=moves.MoveInitiator.CONSOLE)
+        return 0
+    if action == "group-move-retry-start":
+        observed = _read_local_role_sessions(GroupAccounts(), include_workers=False)
+        if observed.claude_registry_unreadable:
+            raise AccountsError(moves.MoveRetryRefusal.STATE_UNAVAILABLE.value)
+        checks = moves.local_move_retry_checks(moves.read_move_progress(), observed.live_claude_accounts, {options.batch})
+        check = checks.get((options.batch, options.session), moves.MoveRetryRefusal.NO_FAILED_MEMBER)
+        if isinstance(check, moves.MoveRetryRefusal):
+            raise AccountsError(check.value)
+        retry = cast(Callable[[str, str], None], import_module("scripts.agents.stop_resume").accept_console_retry)
+        retry(options.batch, options.session)
+        return 0
+    if action == "stop-move":
+        print(stop_group_move(cast(ClaudeGroup, options.group)))
+        return 0
+    if action == "group-move-recover":
+        recover_local_group_batches(cast(ClaudeGroup, options.group))
+        return 0
+    if not role_map.is_role_map_host():
+        raise AccountsError(f"accounts: the group move authority is {role_map.ROLE_MAP_HOST}")
+    if action == "completion-plan-read":
+        print(_completion_plan_for_current_selection(), end="")
+        return 0
+    group = cast(ClaudeGroup, options.group)
+    if action == "group-completion-paused":
+        print("yes" if group_completion_paused(group) else "no")
+    elif action == "group-move-check":
+        try:
+            _check_group_admission(group, options.batch, options.selection_id)
+        except moves.GroupAdmissionClosed as error:
+            print(error)
+    elif action == "group-move-stopped":
+        print("yes" if group_batch_stop_requested(group, options.batch, options.selection_id) else "no")
+    elif action == "group-move-register":
+        with moves.group_admission_lock(group):
+            batch_stop = moves.group_stop_request(group, options.batch, "")
+            stopped = batch_stop is not None or moves.group_stop_request(group, "", options.selection_id) is not None
+            if not stopped or batch_stop is not None:
+                moves.register_remote_group_batch(group, options.batch, options.selection_id, options.change)
+            if stopped:
+                print("stopped")
+    elif action == "group-move-report":
+        with moves.group_admission_lock(group):
+            moves.publish_remote_group_result(group, options.batch, options.selection_id, options.change)
+    elif action == "group-move-close":
+        with moves.group_admission_lock(group):
+            _ = _recover_group_stop(group)
+            request = moves.group_stop_request(group, options.batch, options.selection_id)
+            if request is None:
+                moves.publish_remote_group_result(group, options.batch, options.selection_id, options.change)
+            else:
+                try:
+                    previous = moves.read_tracked_move(options.batch).progress.previous_selection
+                except FileNotFoundError:
+                    previous = None
+                if previous is not None:
+                    request = replace(request, source=previous.source)
+        print(json.dumps(None if request is None else
+                         (request.source, request.revision, request.requested.isoformat(), request.restored_account)))
+    return 0
 
 
 @role_map.role_map_command
@@ -8716,14 +9342,8 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
             else:
                 print(next_moves.list_next_moves())
             return 0
-        if options.action == "completion-plan-read":
-            if not role_map.is_role_map_host():
-                raise AccountsError(f"accounts: the completion plan belongs on {role_map.ROLE_MAP_HOST}")
-            try:
-                print(role_map.completion_plan_file().read_text(encoding="utf-8"), end="")
-            except OSError as error:
-                raise AccountsError(f"accounts: no completion plan: {error.strerror or error}") from error
-            return 0
+        if options.action in _GROUP_MOVE_COMMANDS:
+            return _group_move_command(options, account_config)
         if options.action in ("role-map-read", "role-map-write"):
             if not role_map.is_role_map_host():
                 raise AccountsError(f"accounts: role map belongs on {role_map.ROLE_MAP_HOST}")
@@ -8733,7 +9353,7 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 change = role_map.decode_role_map_change(options.change)
                 if isinstance(change, RoleMapChange) and change.role in CLAUDE_GROUPS:
                     # A move by hand from the other machine waits there while the quota check holds the group here.
-                    forwarded = moves.ForwardedHandMove() if change.cause == "by hand" else None
+                    forwarded = moves.ForwardedHandMove(change.move_id) if change.cause == "by hand" else None
                     try:
                         with claim_group_selection(change.role, wait=forwarded):
                             write_role_map(change)
