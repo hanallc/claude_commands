@@ -3723,7 +3723,11 @@ class LaunchDestinationTests(StaffTestCase):
 
     def test_a_member_claude_launch_starts_in_the_member_session_folder(self) -> None:
         member = fixture_member("showrunner", name="boss")
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"AGENT_NOTES_DIR": str(Path.home() / "launch-notes")})))
+        registry = self.root / "models.conf"
+        _ = registry.write_text("[production.claude]\nshowrunner=opus:high\n[claude.agents]\nopus=high\n")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            "AGENT_NOTES_DIR": str(Path.home() / "launch-notes"), "MODELS_CONFIG_FILE": str(registry),
+        })))
         create_staff_launch_claude_account("claude2", "claude2@example.invalid")
         account = self.root / "folder-account"
         account.mkdir()
@@ -4583,7 +4587,7 @@ class HerdrTests(unittest.TestCase):
         text = "/model gpt-6.2-sol --reasoning=high"
         for draft in ("", "typed text", " "):
             screen = f"Earlier output\n  › {draft}\n\n  gpt-6.1-sol medium"
-            responses = [screen, screen, ""]
+            responses = [screen, ""]
             with (self.subTest(draft=draft),
                   patch.dict(os.environ, {"CONVERSATION_PAUSE_STATE_DIR": str(self.root / "evidence")}),
                   patch.object(client, "readiness",
@@ -4595,20 +4599,16 @@ class HerdrTests(unittest.TestCase):
                 transport.attach_mock(native, "conversation")
                 transport.attach_mock(destination, "terminal")
                 transport.attach_mock(run, "run")
-                reads = [
-                    call("pane", "read", pane, "--source", "recent-unwrapped", "--lines", "60", deadline=math.inf),
-                    call("pane", "read", pane, "--source", "visible", "--format", "ansi"),
-                ]
+                reads = [call("pane", "read", pane, "--source", "visible", "--format", "ansi")]
                 if draft:
                     with self.assertRaisesRegex(herdr_types.HerdrFailure, "^has unsent text$"):
-                        _ = client.idle_command(pane, terminal, text, target=session, codex=True)
+                        client.idle_command(pane, terminal, text, target=session, codex=True)
                     self.assertEqual(run.call_args_list, reads)
                 else:
-                    self.assertEqual(client.idle_command(pane, terminal, text, target=session, codex=True),
-                                     ("Earlier output",))
+                    client.idle_command(pane, terminal, text, target=session, codex=True)
                     self.assertEqual(run.call_args_list, [*reads, call("agent", "prompt", pane, text)])
                 self.assertEqual([step[0] for step in transport.mock_calls],
-                                 ["run", "conversation", "terminal", "run"] + ([] if draft else ["run"]))
+                                 ["conversation", "terminal", "run"] + ([] if draft else ["run"]))
 
     def test_idle_command_still_requires_idle_by_default(self) -> None:
         client = self.herdr
@@ -4616,7 +4616,7 @@ class HerdrTests(unittest.TestCase):
                            return_value={"agent_status": herdr.AgentStatus.WORKING, "interactive_ready": True}),
               patch.object(client, "run") as run):
             with self.assertRaisesRegex(herdr_types.HerdrFailure, "the pane is not idle"):
-                _ = client.idle_command("w1:p1", "terminal-1", "/resume", target="fixture-submission", codex=True)
+                client.idle_command("w1:p1", "terminal-1", "/resume", target="fixture-submission", codex=True)
         run.assert_not_called()
 
     def test_working_claude_command_submits_while_output_scrolls(self) -> None:
@@ -4642,7 +4642,7 @@ class HerdrTests(unittest.TestCase):
               patch.object(client, "_prompt") as prompt,
               patch.object(client, "result", side_effect=pane_rows) as get,
               patch.object(client, "_visible_screen", side_effect=read_screen) as visible):
-            _ = client.idle_command(pane, terminal, "/effort high", target=target, codex=False, allow_working=True)
+            client.idle_command(pane, terminal, "/effort high", target=target, codex=False, allow_working=True)
         self.assertEqual(visible.call_args_list, [call(pane), call(pane)])
         check_target.assert_called_once_with(pane, terminal, target=target, codex=False)
         get.assert_not_called()
@@ -4662,14 +4662,13 @@ class HerdrTests(unittest.TestCase):
 
         with (patch.object(client, "readiness",
                            return_value={"agent_status": herdr.AgentStatus.WORKING, "interactive_ready": True}),
-              patch.object(client, "read", return_value=empty),
               patch.object(client, "native_session", return_value=session),
               patch.object(client, "command_terminal", return_value=terminal),
               patch.object(client, "_visible_screen", side_effect=read_composer) as visible,
               patch.object(client, "_prompt") as submit):
             with self.assertRaisesRegex(herdr_types.HerdrFailure, "^has unsent text$"):
-                _ = client.idle_command(pane, terminal, "/model gpt-6.2-sol --reasoning=high",
-                                        target=session, codex=True, allow_working=True)
+                client.idle_command(pane, terminal, "/model gpt-6.2-sol --reasoning=high",
+                                    target=session, codex=True, allow_working=True)
         self.assertEqual(visible.call_args_list, [call(pane), call(pane)])
         submit.assert_not_called()
 
@@ -4700,15 +4699,15 @@ class HerdrTests(unittest.TestCase):
             self.assertEqual(herdr.session_socket_request("fixture", "pane.process_info"), {"ok": True})
         self.assertEqual(set_timeout.call_args_list, [call(0.5), call(0.375), call(0.25), call(0.1875)])
 
-    def test_idle_command_refuses_a_conversation_that_changes_during_the_history_read(self) -> None:
+    def test_working_command_refuses_a_conversation_that_changes_during_the_first_composer_read(self) -> None:
         client = self.herdr
         pane, terminal, session = "w1:p1", "terminal-1", "fixture-submission"
         text = "/model gpt-6.2-sol --reasoning=high"
         conversation = session
 
-        def read_history(pane: str, lines: int, *, joined: bool, ansi: bool, deadline: float = math.inf) -> str:
+        def read_composer(pane_id: str) -> str:
             nonlocal conversation
-            del pane, lines, joined, ansi, deadline
+            self.assertEqual(pane_id, pane)
             conversation = "replacement"
             return "Earlier output\n  › \n\n  gpt-6.1-sol medium"
 
@@ -4717,13 +4716,14 @@ class HerdrTests(unittest.TestCase):
 
         with (patch.dict(os.environ, {"CONVERSATION_PAUSE_STATE_DIR": str(self.root / "evidence")}),
               patch.object(client, "readiness",
-                           return_value={"agent_status": herdr.AgentStatus.IDLE, "interactive_ready": True}),
+                           return_value={"agent_status": herdr.AgentStatus.WORKING, "interactive_ready": True}),
               patch.object(client, "native_session", side_effect=read_conversation),
               patch.object(client, "command_terminal", return_value=terminal),
-              patch.object(client, "read", side_effect=read_history),
+              patch.object(client, "_visible_screen", side_effect=read_composer) as visible,
               patch.object(client, "run") as run):
             with self.assertRaisesRegex(herdr_types.HerdrFailure, "the conversation changed"):
-                _ = client.idle_command(pane, terminal, text, target=session, codex=True)
+                client.idle_command(pane, terminal, text, target=session, codex=True, allow_working=True)
+        visible.assert_called_once_with(pane)
         run.assert_not_called()
 
     def test_timed_out_prose_keeps_its_source_in_the_delayed_hook(self) -> None:

@@ -712,7 +712,6 @@ class NoComposer:
 
 @dataclass(frozen=True)
 class ComposerRegion:
-    start: int
     end: int
     input: ComposerInput
 
@@ -779,7 +778,7 @@ def _composer_region(screen: str, *, codex: bool = False) -> ComposerRegion | No
                         or any(line.strip() and not line.startswith("  ") for line in lines[end:])):
                     break
                 draft = "\n".join((typed[index][marker.end():], *typed[index + 1:end])).rstrip("\xa0")
-                return ComposerRegion(index, end, ComposerInput(draft))
+                return ComposerRegion(end, ComposerInput(draft))
         return NoComposer()
     closing_borders = [i for i, line in enumerate(lines) if re.fullmatch(r"\s*[─━-]{3,}\s*", line)]
     if not closing_borders:
@@ -799,7 +798,7 @@ def _composer_region(screen: str, *, codex: bool = False) -> ComposerRegion | No
     if not region:
         return NoComposer()
     region[0] = re.sub(r"^[❯>][ \xa0]?", "", region[0])
-    return ComposerRegion(start, closing + 1, ComposerInput("\n".join(region).rstrip("\xa0")))
+    return ComposerRegion(closing + 1, ComposerInput("\n".join(region).rstrip("\xa0")))
 
 
 def _composer_input(screen: str) -> ComposerInput | NoComposer:
@@ -807,15 +806,6 @@ def _composer_input(screen: str) -> ComposerInput | NoComposer:
     if isinstance(region, NoComposer):
         return region
     return ComposerInput("\n".join(line.strip() for line in region.input.text.split("\n")))
-
-
-def _codex_command_history(recent: str) -> tuple[str, ...]:
-    region = _composer_region(recent, codex=True)
-    lines = recent.splitlines()
-    history = lines[:region.start] if isinstance(region, ComposerRegion) else lines
-    while history and not history[-1].strip():
-        _ = history.pop()
-    return tuple(history)
 
 
 def prompt_recipient_process(session_id: str) -> PromptRecipientProcess | PromptRecipientUnavailable:
@@ -3353,17 +3343,9 @@ class Herdr:
         if region.input.text:
             raise HerdrFailure("has unsent text", "wrong_target")
 
-    @overload
-    def idle_command(self, pane: str, terminal: str, text: str, *, target: str, codex: Literal[True],
-                     allow_working: bool = False) -> tuple[str, ...]: ...
-
-    @overload
-    def idle_command(self, pane: str, terminal: str, text: str, *, target: str, codex: Literal[False],
-                     allow_working: bool = False) -> None: ...
-
     def idle_command(self, pane: str, terminal: str, text: str, *, target: str, codex: bool,
-                     allow_working: bool = False) -> tuple[str, ...] | None:
-        """Submit to an empty composer. Return the prior output for Codex."""
+                     allow_working: bool = False) -> None:
+        """Submit to an empty composer."""
         record = (script_prompts.prepare_record(pane, text, deadline=worker_lifecycle.effective_deadline())
                   if script_prompts.needs_record(text) else None)
         if record is not None:
@@ -3376,7 +3358,6 @@ class Herdr:
                 if allow_working:
                     raise HerdrFailure(f"{pane}: the pane is not ready for a model command", "wrong_target")
                 raise HerdrFailure(f"{pane}: the pane is not idle", "wrong_target")
-            history = _codex_command_history(self.read(pane, 60, joined=True, ansi=False)) if codex else None
             if not codex or allow_working:
                 self._check_empty_command_composer(pane, codex=codex)
             self.check_command_target(pane, terminal, target=target, codex=codex)
@@ -3392,7 +3373,6 @@ class Herdr:
                     record.trim()
                 else:
                     record.path.unlink(missing_ok=True)
-        return history
 
     def _wait_for_submit(self, receipt: Callable[[], PromptSubmitted | TranscriptReadable | TranscriptUnreadable],
                          deadline: float) -> PromptSubmitted | None:

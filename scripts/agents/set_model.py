@@ -241,7 +241,7 @@ def _update_codex(client: herdr.Herdr, pane: str, terminal: str, identity: str,
     transcript = CodexTranscriptCursor.before_send(client, pane, identity)
     settings = {f"{label} {target.effort}{tier}" for label in _codex_model_labels(transcript.home, target.model)
                 for tier in ("", " fast", " standard", " flex")}
-    _ = client.idle_command(pane, terminal, command, target=identity, codex=True, allow_working=True)
+    client.idle_command(pane, terminal, command, target=identity, codex=True, allow_working=True)
     footer_mismatch = False
     while time.monotonic() < deadline:
         result = transcript.check_settings(command, target)
@@ -259,6 +259,10 @@ def _update_codex(client: herdr.Herdr, pane: str, terminal: str, identity: str,
             footer = client.command_footer(pane, terminal, target=identity, codex=True)
         except TimeoutError:
             break
+        except HerdrFailure:
+            if time.monotonic() >= deadline:
+                break
+            raise
         if time.monotonic() >= deadline:
             break
         result = transcript.check_settings(command, target)

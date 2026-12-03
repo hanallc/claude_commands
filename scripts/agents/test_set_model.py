@@ -19,7 +19,7 @@ from typing import ClassVar, cast, override
 from unittest.mock import patch
 
 from scripts.agents import remote, set_model, shutdown, worker_lifecycle
-from scripts.herdr import herdr
+from scripts.herdr import herdr, herdr_types
 from scripts.lib import models_registry
 from scripts.message import codex_daemon
 from scripts.production import session_staff, staff, unit_lookup
@@ -429,14 +429,32 @@ class SetModelTests(unittest.TestCase):
         self.assert_panes(self.invoke("producers", "sol", panes=(pane,)), 1, "brain: unconfirmed\n")
         self.assertEqual(FakeHerdr.calls, [("brain", "native-brain", "/model gpt-6.2-sol --reasoning=high")])
 
-    def test_codex_receipt_requires_the_new_footer_in_a_working_pane(self) -> None:
-        for footer in ("", "gpt-6.1-sol high", "gpt-6.2-sol medium"):
-            with self.subTest(footer=footer):
+    def test_codex_receipt_requires_the_new_footer_before_the_pane_deadline(self) -> None:
+        command_footer = FakeHerdr.command_footer
+        mismatch = "the footer did not confirm the model and effort"
+        for footer, read_reaches_deadline, problem in (
+            ("", False, mismatch),
+            ("gpt-6.1-sol high", False, mismatch),
+            ("gpt-6.2-sol medium", False, mismatch),
+            ("gpt-6.2-sol high", True, "unconfirmed"),
+        ):
+            with self.subTest(footer=footer, read_reaches_deadline=read_reaches_deadline):
                 fixture = FakePane("codex", "Fixture history", agent_status=herdr.AgentStatus.WORKING,
                                    status="gpt-6.1-sol medium", final_status=footer)
                 pane = self.row("brain", fixture)
-                self.assert_panes(self.invoke("producers", "sol", panes=(pane,)),
-                                  1, "brain: the footer did not confirm the model and effort\n")
+                now = time.monotonic()
+
+                def read_footer(client: FakeHerdr, pane_id: str, terminal: str, *, target: str,
+                                codex: bool) -> tuple[str, ...]:
+                    nonlocal now
+                    if read_reaches_deadline:
+                        now = worker_lifecycle.effective_deadline()
+                        raise herdr_types.HerdrFailure("fixture footer read timed out")
+                    return command_footer(client, pane_id, terminal, target=target, codex=codex)
+
+                with (patch.object(FakeHerdr, "command_footer", read_footer),
+                      patch.object(time, "monotonic", side_effect=lambda: now)):
+                    self.assert_panes(self.invoke("producers", "sol", panes=(pane,)), 1, f"brain: {problem}\n")
 
     def test_f002_rejects_an_incorrect_claude_footer(self) -> None:
         for status in ("", "Fable 5.2 high", "Fable 5.2", "Opus 5.5 medium"):
