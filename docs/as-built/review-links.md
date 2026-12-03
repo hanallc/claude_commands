@@ -3316,6 +3316,10 @@ If that write fails, the List row stays open and Nate can still answer.
 After the source write, ordinary filing or a retry saves the closed exchange and the closing words together.
 Repeat the close with the same words if filing fails.
 The command returns success after it verifies the saved words and the receipt for the closed exchange.
+After a producer close saves, the asker receives one notice with the item, the closer, and the saved closing words.
+The notice uses the source saved with the close to name whose words they are.
+A notice failure leaves the close saved. Repeat the close with the same words to send the notice again.
+If the source question is missing or the exchange ID or asker differs, ask the List keeper to check the linked records.
 On a retry with a matching receipt, the command syncs the receipt directory before it clears the pending exchange.
 The item's producer can retry a saved close only when the source withdrawal and the List log show a close from **New**.
 Studio and producer edits preserve the question type until filing confirms the saved close.

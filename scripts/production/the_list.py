@@ -4611,6 +4611,9 @@ def file_exchanges(source: LockedExchangeSource, exchanges: tuple[list_exchange.
                                          submission_question=submission_question, withdrawal=withdrawal)
     if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
         _start_followers(destination.keeper, item)
+        initial = _closed_initial_question(item)
+        if initial and confirmed_exchanges(key, destination, initial):
+            _notify_question_asker(item, reservation, withdrawal, initial[0].asker, members)
     return destination
 
 
@@ -7590,6 +7593,7 @@ class LegacyWithdrawnQuestionClose:
     """Close a Working List row whose source already records a withdrawal."""
 
     destination: investigation.ListDestination
+    caller: staff.StaffId
     source: str
     words: str
     closed_at: datetime
@@ -7709,8 +7713,14 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             accepted = verifier(record, user_zone(), members, history).resolve(key, ())
             initial = next((exchange for exchange in accepted.exchanges
                             if exchange.direction is list_exchange.Direction.QUESTION_TO_NATE), None)
-            if initial is None or initial.exchange_id != cached.exchange_id or initial.asker != cached.asker:
-                raise ListError("Cannot confirm the source question's current state. Try the close again.")
+            if initial is None:
+                raise ListError("The source has no question to Nate. Ask the List keeper to check the source link.")
+            if initial.exchange_id != cached.exchange_id:
+                raise ListError("The source exchange ID differs from the List exchange ID. "
+                                + "Ask the List keeper to check the linked exchange.")
+            if initial.asker != cached.asker:
+                raise ListError("The source asker differs from the List asker. "
+                                + "Ask the List keeper to verify the asker on both records.")
             withdrawal = update_registration.list_question_withdrawal(record)
             answer = cached.updated(initial).answer
             if history and (saved := _native_prompt(history)).exchange_id == cached.exchange_id:
@@ -7753,7 +7763,7 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             elif legacy_withdrawn:
                 if item.state is not ItemState.WORKING:
                     raise ListError("The source question was already withdrawn.")
-                filing_close = LegacyWithdrawnQuestionClose(destination, source, words, now())
+                filing_close = LegacyWithdrawnQuestionClose(destination, caller.member.id, source, words, now())
             else:
                 filing_close = withdrawal
             if skip_run:
@@ -7774,7 +7784,10 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
         if changed.closing_words != words or not confirmed_exchanges(key, destination, _closed_initial_question(changed)):
             raise ListError("Cannot confirm the source question withdrawal. Repeat the close with the same words.")
         _start_followers(keeper, changed)
-        return changed
+        reservation = locked.reservation
+    if isinstance(filing_close, (update_registration.ListQuestionWithdrawal, LegacyWithdrawnQuestionClose)):
+        _notify_question_asker(changed, reservation, filing_close, record.asker, members)
+    return changed
 
 
 def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
@@ -9566,14 +9579,45 @@ def _cli_item_id(text: str) -> str:
     return f"L{text}" if text.isascii() and text.isdecimal() else text
 
 
-def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: bool = False) -> None:
+def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: bool = False, once_key: str = "") -> None:
     """An urgent notice passes the recipient's review hold at once."""
+    delivery = ("--key", once_key, "--once-per-key") if once_key else ()
     command = session_send.send_argv("--to", recipient.id, "--recipient-kind", recipient.kind,
-                                     "--from", "morty", "--text", text, *(("--urgent",) if urgent else ()))
+                                     "--from", "morty", "--text", text, *delivery, *(("--urgent",) if urgent else ()))
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     if send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True):
         return
     raise ListError((result.stderr or result.stdout).strip() or "message delivery failed")
+
+
+def _notify_question_asker(item: ListItem, reservation: Path,
+                           close: update_registration.ListQuestionWithdrawal | LegacyWithdrawnQuestionClose,
+                           asker: staff.StaffId | list_exchange.Nate, members: staff.StaffSnapshot) -> None:
+    if isinstance(asker, list_exchange.Nate) or asker == close.caller or item.closed != close.closed_at:
+        return
+    recipient = members.by_id(asker)
+    asker_name = recipient.name if recipient is not None else asker
+    closer = members.by_id(close.caller)
+    closer_name = closer.name if closer is not None else close.caller
+    once_key = f"list-question-close:{reservation.name}:{close.closed_at.isoformat()}"
+    receipt = reservation.with_suffix(".close-notice")
+    with exclusive(receipt.with_suffix(".close-notice.lock")):
+        with suppress(FileNotFoundError):
+            if receipt.read_text(encoding="utf-8").strip() == once_key:
+                return
+        try:
+            if recipient is None:
+                raise ListError("The asker has no current staff row.")
+            message = (f"{closer_name} closed List item {item.number}: {item.title}\n"
+                       f"{close.source}'s closing words:\n{item.closing_words}")
+            _send_assignment_notice(recipient, message, once_key=once_key)
+        except (ListError, OSError, subprocess.SubprocessError, UnicodeError) as error:
+            details = " ".join(str(error).splitlines())
+            raise ListError(f"{item.id} was closed. The notice to {asker_name} was not sent. {details}") from error
+        try:
+            write_text_atomic(receipt, once_key + "\n", new_file_mode=0o600)
+        except OSError as error:
+            raise ListError(f"{item.id} was closed. Could not save the notice receipt for {asker_name}. {error}") from error
 
 
 def notify_producer_assignment(item: ListItem, previous_producer: staff.StaffId, keeper: staff.StaffId, *,
