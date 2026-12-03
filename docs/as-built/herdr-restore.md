@@ -121,7 +121,7 @@ The [launch-name policy](shutdown-and-restart.md#launch-names) supplies current 
   `--model` only.
 - The record omits `-c projects=...` so a resume uses the current launch folder after a move.
   `codex_trust.trust_arguments` passes one `projects` value for the launch.
-  It trusts the launch folder and also the main checkout for a linked worktree.
+  It trusts the launch folder. For a linked worktree, it also trusts the main checkout when Git confirms it.
 - `herdr.pane_native_process` reads pane membership for one foreground `codex`:
   - an `agent_session` equal to the row's `current_session` proves the pane;
   - a `resume` argument proves the pane when the report is empty (`UnreportedResume`: a resumed

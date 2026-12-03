@@ -9,12 +9,15 @@ from scripts.lib import git_files
 def _trusted_folders(folder: Path) -> tuple[Path, ...]:
     try:
         checkout = git_files.locate(folder)
-    except git_files.GitFilesError:
+        main_folder = checkout.common_dir.parent
+        if checkout.git_dir == checkout.common_dir or main_folder == folder:
+            return (folder,)
+        main_checkout = git_files.locate(main_folder)
+    except (git_files.GitFilesError, OSError):
         return (folder,)
-    repository_root = checkout.common_dir.parent
-    if checkout.git_dir == checkout.common_dir or repository_root == folder:
+    if main_checkout.toplevel != main_folder or main_checkout.git_dir != checkout.common_dir:
         return (folder,)
-    return folder, repository_root
+    return folder, main_folder
 
 
 def trust_arguments(kind: Literal["claude", "codex"], folder: str, arguments: list[str]) -> list[str]:

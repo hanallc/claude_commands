@@ -6,8 +6,10 @@ import tomllib
 import unittest
 from pathlib import Path
 from typing import cast, final, override
+from unittest.mock import patch
 
 from scripts.agents.codex_trust import trust_arguments
+from scripts.lib import git_files
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -59,3 +61,34 @@ class CodexTrustTests(unittest.TestCase):
         folder = self.root / "outside"
         folder.mkdir()
         self.assert_trust(folder, folder)
+
+    def test_linked_worktree_of_a_bare_repository_trusts_only_the_folder(self) -> None:
+        storage = self.root / "bare-storage"
+        storage.mkdir()
+        bare = storage / "bare.git"
+        self.git("clone", "-q", "--bare", str(self.main), str(bare))
+        folder = self.root / "bare-worktree"
+        self.git("-C", str(bare), "worktree", "add", "-q", "--detach", str(folder))
+
+        self.assert_trust(folder, folder)
+
+    def test_linked_worktree_with_separate_git_storage_trusts_only_the_folder(self) -> None:
+        separate = self.root / "separate-checkout"
+        self.git("init", "-q", "--separate-git-dir", str(self.main / "separate.git"), str(separate))
+        _ = commit_repository(separate, "Fixture", allow_empty=True, env=self.environment)
+        folder = self.root / "separate-worktree"
+        self.git("-C", str(separate), "worktree", "add", "-q", "--detach", str(folder))
+
+        self.assert_trust(folder, folder)
+
+    def test_permission_error_in_either_git_lookup_trusts_only_the_launch_folder(self) -> None:
+        locate = git_files.locate
+        for unreadable in (self.worktree, self.main):
+            with self.subTest(unreadable=unreadable):
+                def locate_readable(folder: Path, denied: Path = unreadable) -> git_files.Checkout:
+                    if folder == denied:
+                        raise PermissionError("fixture Git lookup denied")
+                    return locate(folder)
+
+                with patch.object(git_files, "locate", side_effect=locate_readable):
+                    self.assert_trust(self.worktree, self.worktree)
