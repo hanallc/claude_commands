@@ -1260,6 +1260,13 @@ class FieldChange:
 
 
 @dataclass(frozen=True)
+class OwnerUpdateChange(FieldChange):
+    """Record an owner's update outside the unread log."""
+
+    action: Literal["Updated"]
+
+
+@dataclass(frozen=True)
 class TagsChanged:
     tags: tuple[Tag, ...]
 
@@ -2608,6 +2615,8 @@ def _log_content(content: LogContent) -> dict[str, object]:
         return {"note": content.note}
     if isinstance(content, PageParkingChange):
         return {"action": content.action, "fields": _log_fields(content.fields), "request": _request_id(content.request)}
+    if isinstance(content, OwnerUpdateChange):
+        return {"action": content.action, "fields": _log_fields(content.fields), "owner_update": True}
     if isinstance(content, FieldChange):
         return {"action": content.action, "fields": _log_fields(content.fields)}
     if isinstance(content, TagsChanged):
@@ -2723,6 +2732,9 @@ def _read_log_line(line: str, number: int, read_schedule: Callable[[object], Sch
             case {"action": "Parked", "fields": values, "request": request} if len(fields) == 3:
                 parking = _read_field_change("Parked", values, number, read_schedule)
                 content = PageParkingChange("Parked", parking.fields, _request_id(request))
+            case {"action": "Updated", "fields": values, "owner_update": True} if len(fields) == 3:
+                update = _read_field_change("Updated", values, number, read_schedule)
+                content = OwnerUpdateChange("Updated", update.fields)
             case {"action": action, "fields": values} if len(fields) == 2 and action in ("Added", "Updated", "Parked", "Closed"):
                 content = _read_field_change(action, values, number, read_schedule)
             case {"action": "Answered", "question_id": question_id} if len(fields) == 2:
@@ -5174,8 +5186,9 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             keep_reply_update = (not reads_question and question_move is not QuestionMove.MAKE_WORK_ITEM
                                  and isinstance(item.question_kind, QuestionItemKind)
                                  and bool(unread_answer_ids(item)))
-            unread_since = (item.unread_since if tags_only or type_only or keep_reply_update and not stays_unread
-                            else moment if stays_unread else NoTimestamp.UNSET)
+            keep_unread = (tags_only or type_only or isinstance(event, OwnerUpdateChange)
+                           or keep_reply_update and not stays_unread)
+            unread_since = item.unread_since if keep_unread else moment if stays_unread else NoTimestamp.UNSET
             changed = replace(changed, updated=moment, unread_since=unread_since)
             if (isinstance(event, FieldChange) and event.action == "Updated"
                     and event.fields.get("state") == ItemState.DELIVERED
@@ -6253,16 +6266,22 @@ def added_words(item: ListItem) -> str:
 
 
 def item_description(item: ListItem) -> str:
-    """Give the saved description; until nate saves one, give the report words or the words that filed the item."""
+    """Give the saved description or use the report or filing words."""
     if item.description:
         return item.description
     return item.report.words if isinstance(item.report, ListReport) else added_words(item)
 
 
+def _description_text(description: str) -> str:
+    text = description.strip()
+    if not text:
+        raise ListError("Write a description before you save it.")
+    return text
+
+
 def save_description(keeper: staff.StaffId, identity: str, request: str, before: str, description: str) -> ListItem:
     """Save the description at the shown value and keep a receipt for retries."""
-    if not description.strip():
-        raise ListError("Write a description before you save it.")
+    description = _description_text(description)
     receipt = PageRequest(request, "edit-description", description, before)
     return _update(keeper, identity, {"description": description}, source="nate", schedule_edits={},
                    page_edit=receipt).item
@@ -6712,10 +6731,11 @@ PRODUCER_SCHEDULE_UPDATE_OPTIONS = (*_PRODUCER_UPDATE_OPTIONS, *("--" + field fo
 
 
 def _check_producer_update_fields(fields: Iterable[str]) -> None:
-    refused_fields = set(fields).difference(_PRODUCER_UPDATE_FIELDS, _PRODUCER_SCHEDULE_FIELDS, _PRODUCER_MARK_OPTIONS)
+    refused_fields = set(fields).difference(_PRODUCER_UPDATE_FIELDS, _PRODUCER_SCHEDULE_FIELDS,
+                                           _PRODUCER_MARK_OPTIONS, {"description"})
     refused = sorted("--" + field.replace("_", "-") for field in refused_fields)
     if refused:
-        raise ListError(f"producers can update only {', '.join(_PRODUCER_UPDATE_OPTIONS)}. "
+        raise ListError(f"producers can update only {', '.join((*_PRODUCER_UPDATE_OPTIONS, '--description'))}. "
                         + f"Refused options: {', '.join(refused)}")
 
 
@@ -6897,6 +6917,8 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             fields["state"] = changed.state
         if add_evidence:
             fields["evidence"] = changed.evidence
+        if isinstance(scope, ListOwnerUpdateCaller):
+            return OwnerUpdateChange("Updated", fields)
         return FieldChange("Updated", fields)
     return _record_decision(_change(keeper, identity, edit, event, source, assigned_to=scope, page_action=page_edit))
 
@@ -7515,7 +7537,7 @@ _NO_LINKED_CHANGES: frozenset[str] = frozenset()
 
 def _update_log(item: ListItem, linked_changes: frozenset[str] = _NO_LINKED_CHANGES
                 ) -> list[tuple[int, str, str | dict[str, object], str]]:
-    log = tuple(entry for entry in item.log if not isinstance(entry.what, TagsChanged)
+    log = tuple(entry for entry in item.log if not isinstance(entry.what, (TagsChanged, OwnerUpdateChange))
                 and not (isinstance(entry.what, ReturnedAnswer) and entry.what.identity.source_key in linked_changes))
     return [(index, entry.time.isoformat(), _unread_log_content(entry.what), entry.source) for index, entry in enumerate(log)
             if not (_own_page_entry(entry) or _is_tell_move(log, index))]
@@ -7558,7 +7580,7 @@ def _unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> G
                 or isinstance(content, FieldChange) and content.action == "Closed"):
             return
         park_receipt = include_park_receipts and isinstance(content, PageRequest) and content.action == "park"
-        if park_receipt or not (isinstance(content, TagsChanged) or _own_page_entry(change)
+        if park_receipt or not (isinstance(content, (TagsChanged, OwnerUpdateChange)) or _own_page_entry(change)
                                 or _is_tell_move(item.log, index)):
             yield change
         if isinstance(content, Reopened) or content == "Reopened":
@@ -8567,6 +8589,10 @@ def image_list_folder_keeper(identity: str) -> staff.StaffId:
     """Find the List folder that holds this item, including old folders."""
     if re.fullmatch(r"L[1-9][0-9]*", identity) is None:
         raise ListError("Use a List item id such as L324.")
+    return _unique_list_folder_keeper(identity)
+
+
+def _unique_list_folder_keeper(identity: str) -> staff.StaffId:
     candidates = tuple(record_store.owner_state_paths(
         record_store.state_root(), f"list/{identity}.md", strict=True))
     if not candidates:
@@ -8957,6 +8983,8 @@ def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evi
         value = options.get(key)
         if isinstance(value, str):
             changes[key] = value
+    if isinstance(description := options.get("description"), str):
+        changes["description"] = _description_text(description)
     owner_id = options.get("owner")
     if isinstance(owner_id, str):
         if owner_id in UnassignedOwner:
@@ -9024,7 +9052,7 @@ def _cli_queue(args: argparse.Namespace, record: staff.StaffSnapshot, caller: st
         raise ListError("The List keeper is unavailable.")
     identity = _cli_item_id(cast(str, args.id))
     keeper = _record_keeper(list_keeper.id, caller.id, identity, cast(staff.StaffId | None, args.keeper),
-                            policy=_KeeperRouting.UPDATE)
+                            policy=_KeeperRouting.CONFIGURED)
     command = cast(str, args.command)
     if command == "queue":
         item = queue_item(keeper, identity, top=cast(bool, args.top), source=caller.name)
@@ -9191,6 +9219,7 @@ _CALLER_FIRST_HELP = " (defaults to your folder if it holds the item, else morty
 class _KeeperRouting(StrEnum):
     CALLER_FIRST = "caller-first"
     UPDATE = "update"
+    CONFIGURED = "configured"
 
 
 def _active_morty(members: staff.StaffSnapshot) -> staff.StaffId | _NoActiveMorty:
@@ -9216,6 +9245,8 @@ def _record_keeper(morty: staff.StaffId | _NoActiveMorty, caller: staff.StaffId,
             return caller
     if morty is _NoActiveMorty.UNAVAILABLE:
         raise ListError("default List routing requires one active morty staff row")
+    if policy is _KeeperRouting.UPDATE and not record_store.saved_path_exists(_store(morty).path(identity)):
+        return _unique_list_folder_keeper(identity)
     return morty
 
 
@@ -9303,7 +9334,11 @@ def _parser(prog: str) -> argparse.ArgumentParser:
         elif name not in ("add", "list", "clean-evidence"):
             _ = command.add_argument("--id", required=True)
         if name in ("update", "deliver", "not-fixed"):
-            _ = command.add_argument("--keeper", type=staff.StaffId, help=_KEEPER_HELP + " (defaults to morty's)")
+            default_keeper = (" (defaults to the configured List folder, then a unique legacy folder)"
+                              if name == "update" else " (defaults to morty's)")
+            _ = command.add_argument("--keeper", type=staff.StaffId, help=_KEEPER_HELP + default_keeper)
+        if name == "update":
+            _ = command.add_argument("--description", help="the description to save on the item")
         if name == "not-fixed":
             _ = command.add_argument("--words", required=True, help="nate's words, quoted as he said them")
             _ = command.add_argument("--reason", required=True,
@@ -9398,8 +9433,8 @@ def _cli_owner_update(args: argparse.Namespace, record: staff.StaffSnapshot, cal
                                if key not in {"command", "id"} and value is not None
                                and value is not ScheduleScope.UNSPECIFIED)
     identity = _cli_item_id(cast(str, args.id))
-    keeper = _cli_list_keeper(record)
-    _ = _update(keeper.id, identity, _cli_changes(args, record, None), source=caller.member.name, assigned_to=caller,
+    keeper = _record_keeper(_cli_list_keeper(record).id, caller.member.id, identity, None, policy=_KeeperRouting.UPDATE)
+    _ = _update(keeper, identity, _cli_changes(args, record, None), source=caller.member.name, assigned_to=caller,
                 schedule_edits={}, delivery=DeliveryRule.FIXED, state_rules=StateRules.MODEL, members=record)
 
 
@@ -9588,7 +9623,7 @@ def main(argv: list[str] | None = None) -> int:
         if name == "deliver":
             identity = _cli_item_id(cast(str, args.id))
             keeper = _record_keeper(list_keeper.id, caller.id, identity, cast(staff.StaffId | None, args.keeper),
-                                    policy=_KeeperRouting.UPDATE)
+                                    policy=_KeeperRouting.CONFIGURED)
             facts = DeliveryFacts(cast(str, args.how), cast(str, args.where), cast(str, args.proof))
             if assigned_to is not AllItems.INCLUDED:
                 delivered = deliver(keeper, identity, facts, source=source or "", assigned_to=caller)
@@ -9601,7 +9636,7 @@ def main(argv: list[str] | None = None) -> int:
         if name == "not-fixed":
             identity = _cli_item_id(cast(str, args.id))
             keeper = _record_keeper(list_keeper.id, caller.id, identity, cast(staff.StaffId | None, args.keeper),
-                                    policy=_KeeperRouting.UPDATE)
+                                    policy=_KeeperRouting.CONFIGURED)
             words, reason = cast(str, args.words), cast(str, args.reason)
             if assigned_to is not AllItems.INCLUDED:
                 reopened = not_fixed(keeper, identity, words, reason, source=source or "", assigned_to=caller)

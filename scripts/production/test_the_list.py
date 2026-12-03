@@ -445,7 +445,12 @@ class TheListTests(unittest.TestCase):
         with self.assertRaisesRegex(the_list.ListError, "The description changed"):
             _ = the_list.save_description(destination.keeper, item.id, "a" * 32, "Older words", "New words")
         self.assertEqual(the_list.load(destination.keeper, item.id), item)
-        saved = the_list.save_description(destination.keeper, item.id, "b" * 32, report.words, "A longer ask.\n\nTwo parts.")
+        path = the_list.folder(destination.keeper) / f"{item.id}.md"
+        before = path.read_bytes(), path.stat().st_mtime_ns
+        self.assertEqual(self.command("update", "--id", item.id, "--description", "  \n ", "--source", "morty"),
+                         (1, "", "the_list: Write a description before you save it.\n"))
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        saved = the_list.save_description(destination.keeper, item.id, "b" * 32, report.words, " A longer ask.\n\nTwo parts. ")
         self.assertEqual((saved.description, the_list.item_description(saved)), ("A longer ask.\n\nTwo parts.",) * 2)
         self.assertEqual(the_list.load(destination.keeper, item.id), saved)
         self.assertEqual(the_list.item_description(self.add()), "")
@@ -2831,24 +2836,46 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(saved.log[-2].what, the_list.FieldChange("Updated", {
             "latest_status": "The plan is ready.", "next_step": "Review the plan.", "eta": the_list.EtaStatus.NO_TIME_YET,
             "title": "Publish the plan", "done_when": "The plan is public."}))
+        for caller, supplied_source, source in ((OTHER, "morty", "dwight"), (MORTY, "check", "check")):
+            with self.subTest(description_caller=caller.name):
+                item = self.add(changes={"producer": OTHER.id})
+                description = "Publish the plan.\n\nInclude the dates."
+                with patch.dict(os.environ, {"CODEX_THREAD_ID": caller.current_session}):
+                    self.assertEqual(self.command("update", "--id", item.id, "--description", f" {description} ",
+                                                  "--source", supplied_source), (0, "", ""))
+                entry = the_list.ItemChange(START, the_list.FieldChange("Updated", {"description": description}), source)
+                self.assertEqual(the_list.load(MORTY.id, item.id),
+                                 replace(item, description=description, log=(*item.log, entry)))
         self.assertEqual(self.notices, [])
 
     def test_unit_and_showrunner_update_their_own_items_without_a_message(self) -> None:
-        for owner in (RUNNER, OWNER):
-            with self.subTest(owner=owner.name):
+        cases = ((RUNNER, "unread", MORTY.id), (OWNER, "unread", MORTY.id),
+                 (RUNNER, "read", MORTY.id), (RUNNER, "unread", BOB.id))
+        for owner, unread_state, keeper in cases:
+            with self.subTest(owner=owner.name, unread_state=unread_state, keeper=keeper):
                 item = self.add(changes={"owner": owner.id, "producer": OTHER.id})
+                if keeper != MORTY.id:
+                    copy_list_item(item.id, source_keeper=MORTY.id, destination_keeper=keeper)
+                    (the_list.folder(MORTY.id) / f"{item.id}.md").unlink()
+                    item = the_list.load(keeper, item.id)
+                if unread_state == "read":
+                    item = the_list.mark_read(keeper, item.id, source="nate")
+                target = the_list.unread_update(item)
+                updated = START + timedelta(minutes=1)
                 with (patch.dict(os.environ, {"CODEX_THREAD_ID": owner.current_session}),
+                      patch.object(the_list, "now", return_value=updated),
                       patch.object(session_send, "send_argv") as send):
                     self.assertEqual(self.command("update", "--id", item.id, "--latest-status", "The plan is ready.",
                                                   "--next-step", "Review the plan.", "--eta", "Paused"), (0, "", ""))
                 send.assert_not_called()
-                saved = the_list.load(MORTY.id, item.id)
-                entry = the_list.ItemChange(START, the_list.FieldChange("Updated", {
+                saved = the_list.load(keeper, item.id)
+                self.assertEqual(the_list.unread_update(saved), target)
+                entry = the_list.ItemChange(updated, the_list.OwnerUpdateChange("Updated", {
                     "latest_status": "The plan is ready.", "next_step": "Review the plan.",
                     "eta": the_list.EtaStatus.PAUSED,
                 }), owner.name)
                 self.assertEqual(saved, replace(item, latest_status="The plan is ready.", next_step="Review the plan.",
-                                                eta=the_list.EtaStatus.PAUSED, log=(*item.log, entry)))
+                                                eta=the_list.EtaStatus.PAUSED, updated=updated, log=(*item.log, entry)))
         self.assertEqual(self.notices, [])
 
     def test_producer_can_set_working_but_cannot_set_closed(self) -> None:
@@ -2992,11 +3019,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     self.assertEqual((result, output), (1, ""))
                     self.assertIn("producers can update only --title, --done-when, --unit, --latest-status, "
                                   + "--next-step, --eta, --state, --next-check, --owner, --related-to, --blocked-by, "
-                                  + "--evidence, --add-evidence, --needs-me-sentence, --item-type, --mark, --clear-mark.", error)
+                                  + "--evidence, --add-evidence, --needs-me-sentence, --item-type, --mark, --clear-mark, "
+                                  + "--description.", error)
                     self.assertIn(f"Refused options: {field}", error)
                     self.assertEqual(the_list.load(MORTY.id, item.id), item)
         owner_fields = (
             (("--title", "New title"), "--title"),
+            (("--description", "New description"), "--description"),
             (("--state", "Working", "--owner", OWNER.id), "--owner, --state"),
             (("--related-to",), "--related-to"),
             (("--add-evidence", "First line.\nSecond line.", "--scope", "all"), "--add-evidence, --scope"),
