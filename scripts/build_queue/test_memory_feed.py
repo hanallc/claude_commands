@@ -7714,6 +7714,27 @@ const refresh = createPageRefresh(tick);
 
 
 class PageTextTests(unittest.TestCase):
+    def test_aws_run_row_shows_the_gpu_bundle_transfer_estimate_next_to_cost(self) -> None:
+        html = Path(memory_feed.__file__).with_name("memory_live.html").read_text(encoding="utf-8")
+        renderer = html[html.index("const AWS_DAY_MS ="):html.index("function awsRunGroups(")]
+        escape = html[html.index("function esc(s)"):html.index("const consoleHidden =")]
+        script = renderer + escape + """
+const roleLabel = (_role, label) => label;
+const runs = JSON.parse(process.argv[1]);
+process.stdout.write(awsRunTable(runs, false, [], false));
+"""
+        home = {"start": AWS_COST_TIME, "kind": "gate", "job": None, "unit": None, "region": "us-east-2",
+                "zone": None, "machine": "g6.2xlarge", "mode": "Spot", "seconds": 120, "cost_usd": "0.12"}
+        remote = {**home, "region": "eu-south-2",
+                  "gpu_bundle_transfer_estimate": {"size_bytes": 10_000_000_000, "usd": "0.20"}}
+        result = subprocess.run([node_executable(), "-e", script, json.dumps([remote, home])],
+            text=True, capture_output=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('<td class="num">$0.12<span class="aws-dim aws-hint">Transfer estimate $0.20</span></td>',
+                      result.stdout)
+        self.assertIn('<td class="num">$0.12</td>', result.stdout)
+        self.assertEqual(result.stdout.count('Transfer estimate'), 1)
+
     def test_the_page_and_its_fixtures_use_only_configured_job_names(self) -> None:
         # bob, 2026-11-23 12:59: job names come from config/build_steps.conf (names.gate=gate), so no file shows the retired name.
         retired = " ".join(("merge", "gate"))

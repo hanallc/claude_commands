@@ -697,6 +697,7 @@ small .aws-point { cursor: help; }
 .aws-run-scroll .aws-table { min-width: 47rem; }
 .aws-run-scroll .aws-table :is(th, td) { padding-right: 12px; }
 .aws-run-scroll .aws-table :is(th, td):last-child { padding-right: 0; }
+.aws-run-scroll .aws-table tr:has(> td:last-child > .aws-hint) > td { vertical-align: baseline; }
 .aws-group-scroll { min-width: 0; overflow: auto; contain: inline-size; }
 .aws-group-scroll > .aws-table { min-width: 27rem; }
 .aws-group-scroll tr[data-aws-group] { cursor: pointer; }
@@ -1741,9 +1742,12 @@ function awsRunTable(runs, estimated, extraRows, units, group = "") {
   const columns = values => units ? values : values.filter((_, index) => index !== AWS_UNIT_COLUMN);
   const rows = runs.map(run => {
     const [job, unit, region, zone, machine, mode] = awsRunFields(run);
+    const transfer = run.gpu_bundle_transfer_estimate;
+    const cost = awsMoney(awsCents(run.cost_usd), estimated) + (transfer ?
+      `<span class="aws-dim aws-hint">Transfer estimate ${awsMoney(awsCents(transfer.usd))}</span>` : "");
     return {values:[awsDateTime(new Date(run.start * 1000)), esc(awsJob(job)), unit == null ? esc(awsUnit(unit)) : staffName(unit),
       ...[region, zone, machine, mode].map(value => value ? esc(value) : "—"),
-      awsRunTime(run.seconds), awsMoney(awsCents(run.cost_usd), estimated)]};
+      awsRunTime(run.seconds), cost]};
   });
   const tableRows = [...rows, ...extraRows].map(row => ({...row, values:columns(row.values)}));
   const headers = awsRunHeaders().map((label, index) => index === AWS_UNIT_COLUMN ? roleLabel("unit", label) : esc(label));
