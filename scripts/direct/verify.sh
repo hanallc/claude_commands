@@ -3699,9 +3699,14 @@ target_for_settings() {
 
 release_wait_claim() {
     [[ -n "${HOLD_WAIT_DIR:-}" ]] || return 0
-    local claim_id="" episode="" attempt="" claim_session=""
+    local claim_id="" episode="" attempt="" claim_session="" target=""
     if [[ -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then
         IFS=$'\t' read -r claim_id episode attempt claim_session < "$HOLD_WAIT_DIR/ssh-reservation.identity"
+        if [[ -s "$HOLD_WAIT_DIR/ssh-reservation" ]]; then
+            IFS=$'\t' read -r target _ < "$HOLD_WAIT_DIR/ssh-reservation"
+            verify_helper "$MAC_TEST_SCRIPT" give-back --pid $$ --claim-id "$claim_id" \
+                --episode "$episode" --attempt "$attempt" --target "$target" >/dev/null 2>&1 || true
+        fi
         verify_helper "$BUILD_TARGETS_SCRIPT" release-wait --pid $$ --claim-id "$claim_id" \
             --episode "$episode" --attempt "$attempt" --session "$claim_session" >/dev/null 2>&1 || true
     fi
@@ -4157,6 +4162,7 @@ route_test() {
         collect_routing_wait
         if [[ "$MAC_ONLY" == 1 ]] && cache_lookup; then exit "$LOOKUP_STATUS"; fi
         if [[ "$PLACEMENT_PROVIDER" == local ]]; then
+            if [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then release_wait_claim; fi
             if [[ "${LINT_MAC_FIX:-0}" == 1 ]]; then
                 verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \
                     --pid "${PLACEMENT_OWNER_PID:-$$}" --reason "the Mac fix pass runs only on the Mac" >/dev/null || return $?
@@ -4232,7 +4238,10 @@ route_test() {
                 continue
             fi
         fi
-        try_reserved_target "$last_decline" || return $?
+        local target_status=0
+        try_reserved_target "$last_decline" || target_status=$?
+        if [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then release_wait_claim; fi
+        (( target_status == 0 )) || return "$target_status"
         [[ "$MAC_PASSED" != 1 ]] || return 0
         if [[ "${LINT_MAC_FIX:-0}" == 1 && "${LAST_TARGET_REASON:-}" != busy && "${LAST_TARGET_REASON:-}" != blocked ]]; then
             verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \

@@ -2469,7 +2469,8 @@ def give_back_claim(controller: ProcessController, target: str = "") -> None:
     The claim then shows an ended owner, so the watcher rechecks the Mac each pass.
     """
     identity = controller.claim_identity
-    if not isinstance(controller.pending, SettledDispatchOperations) or isinstance(identity, claim_state.NoClaimIdentity):
+    if (not isinstance(controller.pending, (SettledDispatchOperations, PendingStartOperation))
+            or isinstance(identity, claim_state.NoClaimIdentity)):
         return
     result = controller.capture([
         str(Path(__file__).resolve().parents[1] / "lib/py"),
@@ -2483,6 +2484,8 @@ def give_back_claim(controller: ProcessController, target: str = "") -> None:
     ])
     if isinstance(result, CommandOutput) and result.status == 0:
         controller.claim_identity = claim_state.NO_CLAIM_IDENTITY
+        # The watcher now owns cleanup of the saved start fence.
+        controller.pending = SettledDispatchOperations()
     elif isinstance(result, CommandOutput):
         print(result.stderr.strip() or f"give-back exited {result.status}", file=sys.stderr)
 
@@ -5111,9 +5114,14 @@ def adopt_wait_for_cleanup(controller: ProcessController, config: OffloadConfig,
             if isinstance(claim, MacClaimNotConfirmed):
                 return claim_refusal(controller, request, claim, started, claim_from_wait=True)
             if isinstance(claim, (TakenOverMacClaim, TakeoverHostUnreadable)):
-                if isinstance(claim, TakenOverMacClaim) and (claim.host != host or controller.mac_repository != saved):
-                    return declined("state", started)
-                return cleanup_taken_over_claim(controller, config, request, claim, repository, started)
+                try:
+                    if isinstance(claim, TakenOverMacClaim) and (claim.host != host or controller.mac_repository != saved):
+                        give_back_claim(controller, request.target)
+                        return declined("state", started)
+                    return cleanup_taken_over_claim(controller, config, request, claim, repository, started)
+                except BaseException:
+                    give_back_claim(controller, request.target)
+                    raise
             return declined("state", started)
     except copies.BusyRemoteMirror:
         return BusyMacDecline(LostRunLeftovers(), elapsed_seconds(started))
@@ -5163,11 +5171,15 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
         if not cleanup_takeover:
             give_back_claim(controller, request.target)
             return BusyMacDecline(LostRunLeftovers(), elapsed_seconds(started))
-        lease.close()
-        if isinstance(claim, TakenOverMacClaim):
-            with mac_cleanup_lease(controller.mac_repository, claim.host, request.target):
-                return cleanup_taken_over_claim(controller, config, request, claim, repository, started)
-        return cleanup_taken_over_claim(controller, config, request, claim, repository, started)
+        try:
+            lease.close()
+            if isinstance(claim, TakenOverMacClaim):
+                with mac_cleanup_lease(controller.mac_repository, claim.host, request.target):
+                    return cleanup_taken_over_claim(controller, config, request, claim, repository, started)
+            return cleanup_taken_over_claim(controller, config, request, claim, repository, started)
+        except BaseException:
+            give_back_claim(controller, request.target)
+            raise
     if isinstance(claim, MacClaimNotConfirmed):
         return claim_refusal(controller, request, claim, started, claim_from_wait=claim_from_wait)
     if isinstance(claim, LegacyWaitClaimReleased):

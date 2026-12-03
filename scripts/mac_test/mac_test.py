@@ -2274,8 +2274,9 @@ def take_over_kept_claim(args: CliArguments, claim: HeldClaim, kept: RemoteJobCl
     proc_start = process_identity.process_start(args.pid)
     if not isinstance(proc_start, process_identity.Started):
         return ClaimDenied(1, f"cannot claim: process {args.pid} is not running", to_stderr=True)
-    kept["cleanup_previous_pid"] = kept["pid"]
-    kept["cleanup_previous_proc_start"] = kept["proc_start"]
+    if kept["pid"] != args.pid or kept["proc_start"] != proc_start.start:
+        kept["cleanup_previous_pid"] = kept["pid"]
+        kept["cleanup_previous_proc_start"] = kept["proc_start"]
     kept["pid"] = args.pid
     kept["proc_start"] = proc_start.start
     kept["submitting_session"] = claim_state.session_id(session)
@@ -2577,9 +2578,8 @@ def adopt_wait_claim(args: CliArguments, paths: StatePaths, scope: ClaimScope,
             record["mac_repository"] = saved.for_remote_claim().record()
     record["pid"] = args.pid
     record["proc_start"] = start.start
+    # The runner needs the ended owner's identity if cleanup cannot finish.
     _ = record.pop("cleanup_request_id", None)
-    _ = record.pop("cleanup_previous_pid", None)
-    _ = record.pop("cleanup_previous_proc_start", None)
     cleanup_only = record.get("cleanup_pending") is True
     if not cleanup_only:
         record["worktree"] = str(claim_worktree_path(record["worktree"]))

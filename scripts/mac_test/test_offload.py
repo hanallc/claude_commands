@@ -1333,6 +1333,33 @@ class BusyHolderTests(unittest.TestCase):
 
 @final
 class VerifyMirrorWaitTests(verify_mac_offload_test_support.VerifyMacOffloadFixture):
+    def test_verify_returns_the_kept_claim_before_continuing_locally(self) -> None:
+        assignment = self.assigned_remote("mac", "nextest")
+        path = Path(self.environment["MAC_TEST_STATE_DIR"]) / "run.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        previous: claim_state.RemoteJobClaim = {
+            "pid": 1073741824, "proc_start": "gone", "what": "older tests", "worktree": str(self.root),
+            "since": datetime.now(timezone.utc).isoformat(), "remote_host": "fixture-mac",
+            "claim_id": "kept-claim", "episode": "kept-episode", "attempt": "kept-attempt", "submitting_session": "",
+        }
+        mac_test.write_json(path, previous)
+        result = self.call_mac_functions(r'''
+status=0
+verify_helper "$BUILD_TARGETS_SCRIPT" reserve --assignment-file "$TEST_ASSIGNMENT" --pid $$ \
+    --repo-root "$PACKAGE_ROOT" --package sample --kind test --reservation-file "$HOLD_WAIT_DIR/ssh-reservation" \
+    --claim-identity-file "$HOLD_WAIT_DIR/ssh-reservation.identity" || status=$?
+printf 'Reserve status: %s\n' "$status"
+[[ "$status" == 13 ]]
+release_wait_claim
+printf 'Verify can continue locally\n'
+''', extra={"TEST_ASSIGNMENT": str(assignment), "VERIFY_MAC_TEST_SCRIPT": str(mac_test.__file__)})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Verify can continue locally", result.stdout)
+        given = claim_state.read_run(path)
+        assert not isinstance(given, claim_state.NoRun)
+        self.assertEqual((given["pid"], given["proc_start"]), (previous["pid"], previous["proc_start"]))
+        self.assertEqual(claim_state.claim_identity(given), claim_state.claim_identity(previous))
+
     def test_verify_refuses_the_mirror_descriptor_environment_variable(self) -> None:
         name = "COPIES_MIRROR_LEASE_FDS"
         result = self.verify("test", "sample", "--mac", "fixture", "--env", name, extra={name: ""})
@@ -2854,6 +2881,9 @@ select.select([], [], [], 2)
         self.assertTrue(result.stdout.endswith(f"mac_test: not running on the {target} (busy)\n"), result.stdout)
         self.assert_wire("declined", "busy")
         self.assertTrue(claim_file.exists())
+        given = claim_state.read_run(claim_file)
+        assert not isinstance(given, claim_state.NoRun)
+        self.assertEqual((given["pid"], given["proc_start"]), (retained["pid"], retained["proc_start"]))
         cleanup, = self.leftover_events()
         self.assertEqual(self.events(), [cleanup])
         adopted = cleanup.get("claim")
@@ -3472,6 +3502,8 @@ select.select([], [], [], 2)
         self.assert_wire("declined", "busy")
         self.assertTrue(self.claim_file.exists())
         self.assertEqual(self.events_for("rsync"), [])
+        given = self.remote_claim()
+        self.assertEqual((given["pid"], given["proc_start"]), (claim["pid"], claim["proc_start"]))
         takeover, = self.leftover_events()
         self.assertNotIn('kill "$leftover_pid"', takeover["args"][-1])
         self.assertNotIn('kill -9 "$leftover_pid"', takeover["args"][-1])
