@@ -2088,7 +2088,7 @@ if(JSON.stringify(firstRows)===JSON.stringify(loadedRows))
   JSON.stringify(loaded.chips.filter((chip,index)=>JSON.stringify(chip)!==JSON.stringify(firstPaint.chips[index]))));
 check(document.querySelector('#filter-show-all').dataset.filterCount===String(allCount),'The All chip has the expected count.');
 const row=document.querySelector('[data-number="1"]');
-check(JSON.parse(row.dataset.sortValues)[3].includes('\0'),'The Item sort key keeps the null character.');
+check(JSON.parse(row.dataset.sortValues)[4].includes('\0'),'The Item sort key keeps the null character.');
 void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 </script>'''
         script = "<script>" + list_page.SCRIPT

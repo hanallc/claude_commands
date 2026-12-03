@@ -58,8 +58,8 @@ FIELD_LABELS = {
     "item_type": "Type", "work_group": "Work group", "start_delay_hours": "Start",
     "marks": "Marks",
 }
-HEADERS = ("#", FIELD_LABELS["owner"], FIELD_LABELS["producer"], "Item",
-           *(FIELD_LABELS[field] for field in ("state", "next_step", "eta")))
+HEADERS = ("#", FIELD_LABELS["owner"], FIELD_LABELS["producer"], FIELD_LABELS["eta"], "Item",
+           FIELD_LABELS["state"], FIELD_LABELS["next_step"])
 # The characters before the first scheme letter can belong to the previous URL.
 ITEM_URL_BOUNDARY = re.compile(r'[\s<>"]|(?<![A-Za-z0-9+.-])[0-9+.-]*(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://')
 BRACKETED_URL_HOST = re.compile(r"https?://[^/?#\[\]]*\[[^/?#\[\]]+\]", re.IGNORECASE)
@@ -2708,8 +2708,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     timed = shows_eta(item, eta, scheduled=scheduled)
     eta_sort = eta_sort_value(eta, today, timed=timed)
     shown_state = primary_mark(item.state, item.marks) or item.state
-    values = (item.number, owner_sort, producer.casefold(), item.title.casefold(), shown_state.value.casefold(),
-              progress.next_step.casefold(), eta_sort,
+    values = (item.number, owner_sort, producer.casefold(), eta_sort, item.title.casefold(),
+              shown_state.value.casefold(), progress.next_step.casefold(),
               max(unread_at.timestamp() if unread else 0, change_unread.timestamp() if change_unread else 0))
     parking = (the_list.ParkUntilDelivered.DELIVERED.value
                if item.parked_until is the_list.ParkUntilDelivered.DELIVERED else str(parked).lower())
@@ -2763,8 +2763,6 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     title = type_icon(the_list.item_type(item)) + '<strong>' + html.escape(item.title) + '</strong>'
     if mark is TopPriorityMark.TOP_ITEM:
         title = TOP_ITEM_MARK + title
-    if item.unit:
-        title += '<small>' + field_html("unit", item.unit, today, names) + '</small>'
     if item.tags:
         tags = html.escape(json.dumps([tag.text for tag in item.tags], ensure_ascii=False), quote=True)
         attrs += f' data-tags="{tags}"'
@@ -2807,9 +2805,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     eta_cell = (f'<span class="{eta_class}" id="list-eta-{row_id}" tabindex="0" title="{full_eta}">'
                 + f'<span class="list-eta-text">{eta_lines_html(short_eta)}</span>'
                 + f'<span class="list-eta-full" aria-hidden="true">{full_eta}</span></span>')
-    cells = (number, owner_cell, field_html("producer", item.producer, today, names),
-             title + row_tags(item), state, "—" if item.state == the_list.ItemState.CLOSED else progress.next_step_html(),
-             eta_cell)
+    cells = (number, owner_cell, field_html("producer", item.producer, today, names), eta_cell,
+             title + row_tags(item), state, "—" if item.state == the_list.ItemState.CLOSED else progress.next_step_html())
     row = ''.join(f'<td' + (' class="record-id"' if label == '#' else '')
                   + f' data-label="{label}">{cell}</td>' for label, cell in zip(HEADERS, cells))
     hidden_attr = ' hidden' if hidden else ''
@@ -4401,7 +4398,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     linked_headers = ''.join(f'<th scope="col">{colored_producer if label == producer_label else label}</th>'
                              for label in HEADERS)
     columns = ('<colgroup><col class="list-number-column"><col class="list-owner-column"><col class="list-producer-column">'
-               '<col><col class="list-state-column"><col class="list-next-step-column"><col class="list-eta-column">'
+               '<col class="list-eta-column"><col><col class="list-state-column"><col class="list-next-step-column">'
                '</colgroup>')
     request_timeout = settings.whole("page_request_timeout_seconds")
     undo_seconds = settings_page.undo_seconds(root, settings)
@@ -4976,8 +4973,9 @@ overflow-wrap:anywhere}
 .list-panel:has([data-waiting-note]:not([hidden])){min-height:12rem}
 .list-panel [data-waiting-note]{margin-top:16px}
 .list-panel [data-closed-note]{margin-top:16px;color:var(--ink-2)}
-.list-table td[data-label="State"]{color:var(--ink)}
+.list-table td:is([data-label="Item"],[data-label="State"]){color:var(--ink)}
 .list-table td[data-label="Producer"],.list-table td[data-label="ETA"]{color:var(--ink-2)}
+.list-table td[data-label="Next step"]{color:var(--ink-2);text-align:left}
 .list-eta{display:block;position:relative;min-width:0}
 .list-eta-text{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .list-eta:focus-visible{outline:2px solid currentColor;outline-offset:2px}
@@ -4995,6 +4993,7 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-table .list-row>td{padding:13px 8px 14px}
 .list-table .list-row>td:first-child{padding-left:20px}
 .list-table .list-row>td:last-child,.list-table thead th:last-child{padding-right:20px}
+.list-table td[data-label="ETA"]{text-align:center}
 .list-table td[data-label="Item"] strong{font-size:15px;font-weight:600;line-height:22px;text-wrap:balance}
 .list-table td[data-label="State"] [data-new-answer]:not([data-item-mark]){
  display:block;margin-top:6px;font-weight:600;color:var(--working,#5aa8ff)}
@@ -5082,11 +5081,11 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 @media(max-width:960px){
 .list-table .list-row .record-id{width:auto}
 .list-table .list-row td[data-label="Producer"]{font-size:inherit}.list-table .list-row td[data-label="Item"]{font-size:17px}
-.list-table .list-row td[data-label="State"]::before{content:none}
+.list-table .list-row td:is([data-label="Item"],[data-label="State"])::before{content:none}
 .list-table [data-keeper-produces=true] .list-row td[data-label="Producer"]{display:none}
 .list-table .list-row td[data-label="ETA"]{display:flex;gap:4px}
 .list-eta-text{white-space:normal;overflow:visible}
-.list-table .list-row td[data-label="Producer"]::before,.list-table .list-row td[data-label="ETA"]::before{
+.list-table .list-row td:is([data-label="Producer"],[data-label="ETA"],[data-label="Next step"])::before{
 content:attr(data-label) ': ';color:var(--ink-3)}
 .list-table .list-row td[data-label="Producer"]::before{color:var(--producer-label-color,var(--ink-3))}
 }
@@ -6515,7 +6514,7 @@ function showListState(item,value,marks=item.dataset.marks){
  const waits=cell?.querySelector('[data-list-waits]');
  if(waits) waits.hidden=!savedMarks.includes('Blocked');
  const sortValues=JSON.parse(item.dataset.sortValues);
- sortValues[4]=(primary ?? value).toLowerCase();
+ sortValues[5]=(primary ?? value).toLowerCase();
  item.dataset.sortValues=JSON.stringify(sortValues);
  return badge;
 }
@@ -7347,11 +7346,11 @@ function bindFeedbackForm(form,view=tableView){
     showEtaLines(eta.querySelector('.list-eta-text'),result.eta_short);
     eta.classList.toggle('warning',!result.scheduled_note && confirmed.state!=='Closed' &&
      result.eta_sort[0]===0 && result.eta_sort[1]*1000<Date.now());
-    sortValues[6]=result.eta_sort;
+    sortValues[3]=result.eta_sort;
    }
    if(typeof result.next_step_html==='string'){
     item.querySelector('[data-label="Next step"]').innerHTML=result.next_step_html;
-    sortValues[5]=result.next_step_sort;
+    sortValues[6]=result.next_step_sort;
    }
    item.dataset.sortValues=JSON.stringify(sortValues);
    if(typeof result.parked_until==='string'){
@@ -9139,7 +9138,7 @@ function showListTitle(key,title,titleSort){
    setTitleText(item.querySelector('[data-label="Item"] strong'),title);
    item.dataset.title=normalizeWords(title);
    const sort=JSON.parse(item.dataset.sortValues);
-   sort[3]=titleSort;item.dataset.sortValues=JSON.stringify(sort);
+   sort[4]=titleSort;item.dataset.sortValues=JSON.stringify(sort);
   }
   if(overlay?.dataset.key===key) reviewTitle.textContent='#'+overlay.dataset.number+' '+title;
  });

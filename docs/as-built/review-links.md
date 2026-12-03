@@ -237,8 +237,8 @@ The saved confirmation shows the List number, start, repeat, and any assignment 
 If the dialog cannot confirm the save, **Retry** sends the original submitted fields.
 A retry of a filed Scheduled draft returns the same List number.
 
-The List colors Owner, Producer, supporting unit names, staff names in log sources, and showrunner names in the count strip.
-If a stored unit value is a staff ID, the List shows the staff name when the snapshot has that row.
+The List colors Owner, Producer, staff names in log sources, and showrunner names in the count strip.
+The log shows the staff name for a stored unit ID when the staff snapshot has the ID.
 The Producer filter, table headers, and narrow card label use the producer color.
 The log colors Producer and Unit labels. The Go box colors the role phrase.
 The status colors Producer in Producer answering. The waiting note and Go box color staff names.
@@ -2067,8 +2067,9 @@ The result names the type and assignee.
 It includes the List number if the server filed a row.
 For a new filing to a showrunner or unit, it also names the producer.
 
-The columns are #, Owner, Producer, Item, State, Next step, and ETA (List 2214).
+The columns are #, Owner, Producer, ETA, Item, State, and Next step (List 2263).
 The Producer cell shows the name of the record's producer.
+The item title in the row omits the unit name (List 2265).
 A one-time Scheduled row shows its start below the state.
 A repeated row shows the rule and the next start, or **No next run**.
 For a pending run, Next step shows the instruction and ETA shows the start.

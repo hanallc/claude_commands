@@ -2303,7 +2303,9 @@ window.fetch=()=>new Promise(resolve=>{
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_owner_pill_selects_or_types_an_owner(self) -> None:
         for number, owner in ((1, OWNER.id), (2, OWNER.id), (3, OTHER.id)):
-            _ = self.add(f"Item {number}", number=number, owner=owner)
+            item = self.add(f"Item {number}", number=number, owner=owner)
+            if number == 1:
+                _ = the_list.update(MORTY.id, item.id, {"unit": "quietmarker"}, source="morty")
         page = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         line = page.partition('class="record-filter-row list-filter-line"')[2].partition('data-filter-row="type"')[0]
         self.assertIn('data-picker="owner"', line)
@@ -2316,6 +2318,8 @@ window.fetch=()=>new Promise(resolve=>{
  const input=picker.querySelector('input'),menu=picker.querySelector('[role=listbox]');
  const options=()=>[...menu.querySelectorAll('[data-value-option]')];
  const label=option=>option.querySelector('span').textContent;
+ const count=option=>option.querySelector('b').textContent;
+ const firstOwner=()=>options().find(choice=>label(choice)!==other);
  const pill=()=>picker.querySelector('[data-value-pill]');
  const visible=()=>rows.filter(row=>!row.hidden).map(row=>row.dataset.number).sort().join(',');
  const other=NAME;
@@ -2323,6 +2327,7 @@ window.fetch=()=>new Promise(resolve=>{
  input.focus();
  check(menu.matches(':popover-open') && options().length===2 && !options().some(choice=>label(choice)==='All'),
        'The menu offers each owner.');
+ check(count(firstOwner())==='2','The Owner count includes the item with a stored unit.');
  input.value='bld';input.dispatchEvent(new Event('input',{bubbles:true}));
  check(options().length===1 && label(options()[0])===other &&
        [...options()[0].querySelectorAll('mark')].map(mark=>mark.textContent).join('')==='bld' &&
@@ -2337,6 +2342,17 @@ window.fetch=()=>new Promise(resolve=>{
        'A click replaces the selected owner.');
  pill().querySelector('button').click();
  check(visible()==='1,2,3' && !pill() && input.placeholder==='All','The X restores All.');
+ const search=document.querySelector('#list-search');
+ const searchFor=async words=>{
+  const changed=new Promise(resolve=>search.addEventListener('filterchange',resolve,{once:true}));
+  search.value=words;search.dispatchEvent(new Event('input'));
+  await changed;
+ };
+ await searchFor('quietmarker');
+ check(!visible() && options().every(choice=>count(choice)==='0'),'Search omits the unit from the results and Owner counts.');
+ await searchFor('#1');
+ check(visible()==='1' && count(firstOwner())==='1',
+       'Search can still find the item and count it under its owner.');
 """.replace("NAME", json.dumps(OTHER.name)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -4716,7 +4732,7 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertRegex(body, r'data-color-text="role.producer"[^>]*>morty</span>')
         self.assertIn('<td data-label="Owner"><span class="list-owner-name"><span>nate</span></span></td>', body)
 
-    def test_legacy_unit_id_shows_the_staff_name_in_the_list_row(self) -> None:
+    def test_list_item_title_omits_the_stored_unit(self) -> None:
         item = self.add("Legacy unit")
         _ = the_list.update(MORTY.id, item.id, {"unit": "old-unit"}, source="test")
         path = the_list.folder(MORTY.id) / f"{item.id}.md"
@@ -4724,7 +4740,8 @@ window.fetch=()=>new Promise(resolve=>{
         _ = path.write_text(stored)
         self.assertEqual(the_list.load(MORTY.id, item.id).unit, OWNER.id)
         body = self.render_card_fixture(self.root / "reviews").decode()
-        self.assertIsNotNone(re.search(r'<small><span[^>]*data-color-text="role.showrunner"[^>]*>sdlc</span></small>', body))
+        title_cell = body.split('<td data-label="Item">', 1)[1].split('</td>', 1)[0]
+        self.assertIn('<strong>Legacy unit</strong><div data-tag-editor>', title_cell)
         self.assertEqual(path.read_text(), stored)
 
         names = staff_names.StaffNames(staff.StaffSnapshot((), retired_producers=(DWIGHT,)))
@@ -5102,6 +5119,28 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertIn('--producer-label-color:#90fe42', body)
         self.assertIn('td[data-label="Producer"]::before{color:var(--producer-label-color,var(--ink-3))}', body)
         self.assertIn('<td data-label="Producer">', body)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_eta_column_follows_producer_and_sorts_by_eta(self) -> None:
+        for number, title, hours in ((1, "Alpha", 2), (2, "Zulu", 1)):
+            item = self.add(title, number=number)
+            _ = the_list.update(MORTY.id, item.id, {"eta": NOW + timedelta(hours=hours)}, source="morty")
+        self.browser_row_expansion(r"""
+ const table=document.querySelector('table[aria-label="The List"]');
+ const linked=document.querySelector('[data-linked-item] table');
+ const expected='#,Owner,Producer,ETA,Item,State,Next step';
+ const headers=table=>[...table.querySelectorAll('thead th')].map(header=>header.textContent).join(',');
+ check(headers(table)===expected && headers(linked)===expected,'ETA follows Producer in both table headers.');
+ check(rows.every(row=>[...row.querySelectorAll('.list-row td')].map(cell=>cell.dataset.label).join(',')===expected),
+       'The row cells use the header order.');
+ check(table.querySelector('colgroup').children[3].classList.contains('list-eta-column'),'The ETA column keeps its width.');
+ const sort=table.querySelector('thead [data-sort="3"]');
+ const order=()=>[...table.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>row.dataset.number).join(',');
+ sort.click();
+ check(order()==='2,1','The ETA button sorts by time.');
+ sort.click();
+ check(order()==='1,2','A second click reverses the ETA sort.');
+""")
 
     def test_updated_log_shows_full_eta_and_shares_the_next_step_renderer(self) -> None:
         item = self.add("Log an update")
@@ -5673,8 +5712,8 @@ check(!paused.hidden && working.hidden,'Paused matches only the Paused item.');
         _ = self.add("Read the page", the_list.ItemState.NEW, number=3)
         self.browser_action_sequence(r'''
 const order=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>row.dataset.number).join();
-const sortKey=()=>JSON.parse(row.dataset.sortValues)[4];
-document.querySelector('[data-sort="4"]').click();
+const sortKey=()=>JSON.parse(row.dataset.sortValues)[5];
+document.querySelector('[data-sort="5"]').click();
 check(order()==='3,2,1','The State sort puts New, Paused and Working in order.');
 submit('read');
 finishPost({item_state:'Working',item_marks:'[]',unread:'true'});
@@ -5790,7 +5829,7 @@ check(order()==='2','Answering includes the paused item with an open question.')
         def eta_sort_key(row: str) -> list[float]:
             encoded = row.split('data-sort-values="', 1)[1].split('"', 1)[0]
             values = cast(list[object], json.loads(html.unescape(encoded)))
-            return cast(list[float], values[6])
+            return cast(list[float], values[3])
 
         with self.subTest(check="display"):
             self.assertIn('<span class="list-eta-text">Nov 20</span>', dated_row)
@@ -8479,7 +8518,7 @@ window.fetch=async(_path,options={})=>{
  show('parked');
  check(!recordIsOpen(row) && !row.querySelector('[data-list-check]'),
   'The Park response collapses the row and removes the check before a refresh.');
- document.querySelector('[data-sort="3"]').click();
+ document.querySelector('[data-sort="4"]').click();
  row.querySelector('.list-toggle').click();
  unpark.focus();
  submit('unpark');
@@ -8657,7 +8696,7 @@ window.fetch=async(_path,options={})=>{
  finishPost({item_state:'Closed',parked:'true',unread:'false'});await flush();
  check(unpark.hidden && row.dataset.parked==='true','A confirmed Remove leaves Unpark hidden.');
  const sortValues=JSON.parse(row.dataset.sortValues);
- check(sortValues[3]==='active parked item' && sortValues[4]==='closed',
+ check(sortValues[4]==='active parked item' && sortValues[5]==='closed',
        'Remove keeps the Item key and updates the State key.');
 ''', add_item=False)
 
@@ -8991,7 +9030,7 @@ window.fetch=async(_path,options={})=>{
  const other=document.querySelector('[data-number="5"]'),summary=item=>item.querySelector('.list-row');
  const topOf=item=>summary(item).getBoundingClientRect().top;
  const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
- document.querySelector('[data-sort="4"]').click();
+ document.querySelector('[data-sort="5"]').click();
  submit('park-until-delivered');
  other.querySelector('.list-toggle').click();
  scrollBy({top:topOf(other)-140,behavior:'instant'});
@@ -11371,7 +11410,7 @@ document.body.append(result);
     def test_browser_restores_the_column_sort_focus_after_refresh(self) -> None:
         _ = self.add_item_with_failed_question()
         self.browser_action_sequence(r"""
- const sort=document.querySelector('[data-sort="3"]');
+ const sort=document.querySelector('[data-sort="4"]');
  refreshMarkup=listSnapshot();
  form.elements.words.value='Which check is next?';form.elements.words.dispatchEvent(new Event('input'));
  form.querySelector('[value="question"]').focus();
@@ -11379,7 +11418,7 @@ document.body.append(result);
  document.querySelector('[data-list-item] .list-toggle[aria-expanded=true]').click();
  sort.focus();
  finishPost({unread:'false',waiting_for_answer:'false'});await flush();
- const renewed=document.querySelector('[data-sort="3"]');
+ const renewed=document.querySelector('[data-sort="4"]');
  check(renewed!==sort,'The List replaces the sort button during refresh');
  check(document.activeElement===renewed,'The selected column sort keeps focus');
 """, reduced_motion=True, add_item=False)
