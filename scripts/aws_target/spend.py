@@ -94,9 +94,11 @@ def _has_bill(day: ledger.DailySpend) -> bool:
 
 
 def day_card(day: ledger.DailySpend, *, bill_so_far: bool) -> CardSpend:
-    """Split a day's spend. Use the bill so far when the caller requests it and a read exists."""
+    """Split a day's spend. Add Cost Explorer fees to estimates."""
     bill = day.bill_so_far if bill_so_far else None
     total, machine = (bill.usd, bill.machine) if bill is not None else (day.usd, day.parts.machine)
+    if bill is None and day.source != 'AWS bill':
+        total += day.query_usd
     outside = min(day.outside_daily_limit.usd, machine)
     fixed = total - machine
     return CardSpend(machine - outside, fixed, min(day.parts.hana_storage, max(fixed, Decimal(0))), day.parts.booked,

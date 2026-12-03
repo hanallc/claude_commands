@@ -415,25 +415,40 @@ class AwsPageSpendCardTests(unittest.TestCase):
                 assert daily_chart is not None and monthly_chart is not None
                 self.assertEqual(daily_chart['forecast'], day_words)
                 self.assertEqual(monthly_chart['forecast'], month_words)
-        for source, saved_usd, fee, historic_fee, prior_total, day_end, day_forecast, month_forecast in (
-                ('AWS bill', '2', '0', '0', 2, 12, '$24.00', '$62.00'),
-                ('estimate', '2', '1', '.25', 2, 13, '$26.38', '$62.00'),
-                ('AWS bill', '2.25', '1', '.25', 2.25, 13, '$26.38', '$66.00')):
-            with self.subTest(source=source, fee=fee, historic_fee=historic_fee):
+        for source, saved_usd, bill_so_far, fee, historic_fee, prior_total, day_forecast, month_forecast in (
+                ('AWS bill', '2', None, '0', '0', '2', '$24.00', '$62.00'),
+                ('estimate', '2', None, '2', '.25', '2.25', '$28.77', '$62.25'),
+                ('estimate', '2', ledger.BillSoFar(Decimal('2.25'), Decimal(0)),
+                 '2', '.25', '2.25', '$28.77', '$66.00'),
+                ('AWS bill', '2.25', None, '2', '.25', '2.25', '$28.77', '$66.00')):
+            with self.subTest(source=source, bill_so_far=bill_so_far, fee=fee):
                 fee_at = start + 86400 + 6 * 3600
-                today = replace(day, day='2026-12-02', query_usd=Decimal(fee), intervals=(
+                today = replace(day, day='2026-12-02', query_usd=Decimal(fee),
+                                parts=ledger.SpendParts(machine=Decimal(18)),
+                                outside_daily_limit=ledger.OutsideDailyLimitSpend(usd=Decimal(6)), intervals=(
                     *(replace(charge, start=charge.start + 86400, end=charge.end + 86400) for charge in day.intervals),
                     ledger.ChargedInterval(fee_at, fee_at, Decimal(fee), 'query', 'explorer')))
                 yesterday = replace(billed, day='2026-12-01', source=source, query_usd=Decimal(historic_fee),
+                                    bill_so_far=bill_so_far,
                                     groups=(ledger.SpendGroupCost('compute', Decimal(saved_usd)),))
                 month_spend = replace(spend, days=(today, yesterday, billed))
-                day_tile, _, month_tile = aws_page.spend_data(month_spend, now + 86400, 3)['tiles']
+                day_tile, yesterday_tile, month_tile = aws_page.spend_data(month_spend, now + 86400, 3)['tiles']
                 daily_chart, monthly_chart = day_tile.get('chart'), month_tile.get('chart')
                 assert daily_chart is not None and monthly_chart is not None
+                day_end = 12 + Decimal(fee)
                 self.assertEqual(daily_chart['points'][-1], (12, day_end))
                 self.assertEqual(daily_chart['forecast'], f'Forecast {day_forecast} at 24:00 UTC, over the limit')
-                self.assertEqual(monthly_chart['points'][1], (24, prior_total))
-                self.assertEqual(monthly_chart['points'][-1], (36, prior_total + 18))
+                amounts = [amount for _, amount in monthly_chart['points']]
+                self.assertEqual(amounts, sorted(amounts))
+                self.assertEqual(monthly_chart['points'][1], (24, Decimal(prior_total)))
+                month_total = Decimal(prior_total) + day_end + 6
+                self.assertEqual(monthly_chart['points'][-1], (36, month_total))
+                today_readout, month_readout = day_tile.get('readout'), month_tile.get('readout')
+                assert today_readout is not None and month_readout is not None
+                self.assertEqual(month_readout['total_usd'], f'${month_total:.2f}')
+                self.assertEqual(today_readout['total_usd'], f'${day_end + 6:.2f}')
+                self.assertEqual(day_tile['usd'], f'${day_end:.2f}')
+                self.assertEqual(yesterday_tile['usd'], f'${Decimal(prior_total):.2f}')
                 self.assertEqual(monthly_chart['forecast'], f'Forecast {month_forecast} at Dec 31')
         falling = [(0, Decimal('10.50')), (12 * 3600, Decimal('9.94'))]
         for end_hour, end_label, month_forecast in ((24, '24:00 UTC', None), (31 * 24, 'Dec 31', Decimal('9.94'))):
