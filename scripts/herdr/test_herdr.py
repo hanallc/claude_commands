@@ -4662,6 +4662,7 @@ class HerdrTests(unittest.TestCase):
 
         with (patch.object(client, "readiness",
                            return_value={"agent_status": herdr.AgentStatus.WORKING, "interactive_ready": True}),
+              patch.object(client, "read", return_value=empty) as scrollback,
               patch.object(client, "native_session", return_value=session),
               patch.object(client, "command_terminal", return_value=terminal),
               patch.object(client, "_visible_screen", side_effect=read_composer) as visible,
@@ -4671,6 +4672,7 @@ class HerdrTests(unittest.TestCase):
                                     target=session, codex=True, allow_working=True)
         self.assertEqual(visible.call_args_list, [call(pane), call(pane)])
         submit.assert_not_called()
+        scrollback.assert_not_called()
 
     def test_socket_request_uses_the_remaining_deadline_for_each_exchange_step(self) -> None:
         now = 100.0
@@ -4703,13 +4705,14 @@ class HerdrTests(unittest.TestCase):
         client = self.herdr
         pane, terminal, session = "w1:p1", "terminal-1", "fixture-submission"
         text = "/model gpt-6.2-sol --reasoning=high"
+        screen = "Earlier output\n  › \n\n  gpt-6.1-sol medium"
         conversation = session
 
         def read_composer(pane_id: str) -> str:
             nonlocal conversation
             self.assertEqual(pane_id, pane)
             conversation = "replacement"
-            return "Earlier output\n  › \n\n  gpt-6.1-sol medium"
+            return screen
 
         def read_conversation(_pane: str, _kind: str, _timeout: float) -> str:
             return conversation
@@ -4720,7 +4723,7 @@ class HerdrTests(unittest.TestCase):
               patch.object(client, "native_session", side_effect=read_conversation),
               patch.object(client, "command_terminal", return_value=terminal),
               patch.object(client, "_visible_screen", side_effect=read_composer) as visible,
-              patch.object(client, "run") as run):
+              patch.object(client, "run", return_value=screen) as run):
             with self.assertRaisesRegex(herdr_types.HerdrFailure, "the conversation changed"):
                 client.idle_command(pane, terminal, text, target=session, codex=True, allow_working=True)
         visible.assert_called_once_with(pane)
