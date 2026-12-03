@@ -1784,7 +1784,7 @@ reboot
     return script
 
 
-def gpu_aws_executor(execute: AwsExecutor) -> AwsExecutor:
+def gpu_aws_executor(execute: AwsExecutor, launch_times: GpuLaunchTimeRecorder) -> AwsExecutor:
     """Keep AWS arguments and response details out of trial diagnostics."""
     def call(arguments: Sequence[str], *, capture_output: bool, text: bool,
              timeout: float, check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -1804,6 +1804,8 @@ def gpu_aws_executor(execute: AwsExecutor) -> AwsExecutor:
                 raise AwsUnavailable(f'{operation}: AwsUnavailable')
             first_attempt = operation == 'run-instances' and bool(aws_error_code(error, first_attempt_of='RunInstances'))
             raise cloud_gate.AwsServiceFailure(operation, code, first_attempt=first_attempt)
+        if operation == 'describe-instances':
+            launch_times.observe(arguments[4], result.stdout)
         return result
     return call
 
@@ -1995,26 +1997,28 @@ def gpu_attempt_id(trial_id: str, size: str, region: str = '', zone: str = '') -
     return hashlib.sha256(':'.join(parts).encode()).hexdigest()
 
 
-def gpu_launch_timestamp(aws_time: object, accepted_at: float) -> float:
+def gpu_launch_timestamp(aws_time: object) -> float | Literal['unreported']:
     if isinstance(aws_time, str):
         try:
             launched = datetime.fromisoformat(aws_time)
             if launched.tzinfo is not None:
                 return launched.timestamp()
         except (ValueError, OverflowError, OSError):
-            return accepted_at
-    return accepted_at
+            return 'unreported'
+    return 'unreported'
 
 
-def gpu_launch_report(launched: dict[str, object], accepted_at: float, region: str, zone: str, size: str,
+def gpu_launch_report(launched: dict[str, object], instance: str, region: str, zone: str, size: str,
                       offer: PricedSubnet, ranked_offers: Sequence[EligibleHanaGpuOffer]) -> dict[str, object]:
     placement = launched.get('Placement')
     reply_zone = cast(dict[str, object], placement).get('AvailabilityZone') if isinstance(placement, dict) else None
     launched_zone = reply_zone if isinstance(reply_zone, str) and reply_zone else zone
     reply_size = launched.get('InstanceType')
     launched_size = reply_size if isinstance(reply_size, str) and reply_size else size
-    report: dict[str, object] = {'region': region, 'zone': launched_zone,
-                                 'launched_at': gpu_launch_timestamp(launched.get('LaunchTime'), accepted_at)}
+    report: dict[str, object] = {'region': region, 'zone': launched_zone, 'instance': instance}
+    launched_at = gpu_launch_timestamp(launched.get('LaunchTime'))
+    if launched_at != 'unreported':
+        report['launched_at'] = launched_at
     if launched_zone == offer.subnet.get('zone') and launched_size == size:
         report['spot_price'] = {'usd_per_hour': str(offer.price), 'zone': launched_zone}
     else:
@@ -2024,6 +2028,37 @@ def gpu_launch_report(launched: dict[str, object], accepted_at: float, region: s
                 report['spot_price'] = {'usd_per_hour': str(ranked.spot_price), 'zone': launched_zone}
                 break
     return report
+
+
+@dataclass(frozen=True)
+class PendingGpuLaunchTime:
+    path: Path
+    region: str
+    instance: str
+    report: dict[str, object]
+
+
+@final
+class GpuLaunchTimeRecorder:
+    def __init__(self) -> None:
+        self.pending: PendingGpuLaunchTime | Literal['idle'] = 'idle'
+
+    def observe(self, region: str, stdout: str) -> None:
+        pending = self.pending
+        if pending == 'idle' or pending.region != region:
+            return
+        with suppress(ValueError, RecursionError):
+            reply = ledger.mapping(cast(object, json.loads(stdout)))
+            for group in ledger.rows(reply, 'Reservations'):
+                for instance in ledger.rows(group, 'Instances'):
+                    if instance.get('InstanceId') != pending.instance:
+                        continue
+                    launched_at = gpu_launch_timestamp(instance.get('LaunchTime'))
+                    if launched_at != 'unreported':
+                        self.pending = 'idle'
+                        with suppress(OSError):
+                            cloud_gate.save(pending.path, dict(pending.report, launched_at=launched_at))
+                        return
 
 
 def online_gpu_attempt_id(online: dict[str, object], size: str) -> str:
@@ -2080,8 +2115,10 @@ class GpuBoxEnded(ValueError):
 @final
 class GpuTrialWorker:
     """Run sequential boxes with durable bookings and shared gate cleanup."""
-    def __init__(self, gates: cloud_gate.GateWorker, *, report_pending_end: bool = True) -> None:
+    def __init__(self, gates: cloud_gate.GateWorker, launch_times: GpuLaunchTimeRecorder, *,
+                 report_pending_end: bool = True) -> None:
         self.gates = gates
+        self.launch_times = launch_times
         self.report_pending_end = report_pending_end
 
     def select_region(self, deployment: dict[str, object], limits: TrialLimits) -> dict[str, object]:
@@ -2977,15 +3014,16 @@ class GpuTrialWorker:
                     if isinstance(mode, HanaGpuRequest):
                         raise
                 else:
-                    accepted_at = self.gates.clock()
                     launched = ledger.rows(reply, 'Instances')[0]
                     instance = ledger.text(launched, 'InstanceId')
                     self.gates.book.resolve_gate(attempt, ledger.GateRunning(instance), instance_type=size)
                     self.gates.record_launch(request, size, zone, 'launched')
+                    report = gpu_launch_report(launched, instance, region, zone, size, offer, ranked_offers)
                     # The journal already has the location for cleanup.
                     with suppress(OSError):
-                        cloud_gate.save(launch_path,
-                            gpu_launch_report(launched, accepted_at, region, zone, size, offer, ranked_offers))
+                        cloud_gate.save(launch_path, report)
+                    if 'launched_at' not in report:
+                        self.launch_times.pending = PendingGpuLaunchTime(launch_path, region, instance, report)
                     if isinstance(mode, HanaGpuRequest):
                         self.collect_nextest(box, request, online, poll_seconds, instance=instance)
                     else:
@@ -3003,6 +3041,8 @@ class GpuTrialWorker:
                     if first_error is not None:
                         raise ValueError(f'{first_error}. {cleanup_failure}. {cleanup_error}') from first_error
                     raise
+                finally:
+                    self.launch_times.pending = 'idle'
                 if not cleanup_confirmed and not launch_failed:
                     if first_error is not None:
                         raise ValueError(f'{first_error}. {cleanup_error}') from first_error
@@ -3048,12 +3088,13 @@ def online_main(arguments: Sequence[str]) -> int:
         print('GPU size trial refused: ' + str(error), file=sys.stderr)
         return 1
     configuration = conf.read(settings_path)
+    launch_times = GpuLaunchTimeRecorder()
     api = AwsCli(configuration.text('credentials_profile'), configuration.text('region'),
-                 cloud_gate.settings().number('api_timeout_s'), gpu_aws_executor(execute_command))
+                 cloud_gate.settings().number('api_timeout_s'), gpu_aws_executor(execute_command, launch_times))
     assigned = cast(bool, args.assigned)
     # The assigned caller reports the pending end with the result.
     worker = GpuTrialWorker(cloud_gate.GateWorker(api, ledger.CostLedger(directory), settings_path,
-        folder / 'reservation.cgroup'), report_pending_end=not assigned)
+        folder / 'reservation.cgroup'), launch_times, report_pending_end=not assigned)
     try:
         if cleanup is not None:
             controller = directory / 'gpu-size-trial'
