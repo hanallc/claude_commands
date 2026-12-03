@@ -694,6 +694,13 @@ The feed reads the gate's target selection and the queue's eligibility for each 
 The feed keeps a busy candidate in the waiting row and shows its reason.
 The feed omits candidates with a `FixedExclusion` from the list of machines.
 A running gate shows its actual machine in the Machine column.
+For scaler and legacy AWS gate rows, the feed reads `launched_at` from the box's `launch.json`.
+The field holds the AWS `LaunchTime` in epoch seconds.
+The feed uses `aws_launch_clock_tolerance_seconds` in `build_queue.conf` to check launch times ahead of the feed clock.
+The feed omits elapsed time beyond that limit.
+It calculates `launch.elapsed_seconds` from the launch time and the queue snapshot time, with a minimum of zero.
+The feed uses local files for AWS launch timing and prices.
+The Cost cell shows `—` when the launch time or price is missing.
 A named module gate that uses a parent reservation reports `GateTargets` from the gate process.
 The parent row shows natedev while the reporting socket is open.
 The Because field shows `the gate uses its parent reservation` for Mac Linux and AWS.
@@ -3169,6 +3176,12 @@ It still waits during a `/build:hold` drain or a disk hold, and it holds back no
 When it starts, its need reduces the room for rows behind it.
 The hand command and the size comparison hold no place, so their preparation waits in the line.
 The queued path checks that AWS is on and the `hana-gpu` slot is free in `run_gpu_assignment` before preparation.
+The feed uses the assignment's claim ID to find the GPU trial folder.
+It uses the selected attempt in `online.json` to find the current box after a retry.
+When `online.json` is absent, the feed requires a running booking that matches the box.
+The Machine cell shows `instance_type` from the box's `request.json`.
+The feed reads `launched_at` and `spot_price` from the box's `launch.json`.
+The Cost cell uses the saved hourly price and increases while the box runs on the live page.
 The hand command runs the same `gpu_setup` check before its preparation.
 Its folder is the exported trial source under `~/.local/state/gpu-size-trial`.
 Its need reads only `build` peaks whose folder is under that root, so Cargo build peaks never size it.

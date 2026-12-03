@@ -50,8 +50,7 @@ from scripts.build_queue import admission_code
 ADMISSION_VERSION_AT_IMPORT = admission_code.admission_code_version(installed.code_root / "scripts")
 
 from scripts.aws_target import gate_dispatch, ledger, run_cost
-from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable
-from scripts.aws_target.config import account_settings_path
+from scripts.aws_target.config import money
 from scripts.aws_target.daily_limit import OutsideDailyLimit, command_daily_limit
 from scripts.buildlog import aws_costs, charts, cost_actions, index, mac_idle, mac_idle_alert, machine_facts, parse
 from scripts.buildlog.store import host_name, root
@@ -91,6 +90,7 @@ from scripts.lib import agent_program, code_version, conf, process_start, waits
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.user_zone import user_zone
+from scripts.mac_test import claim_state
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.review_links import console_theme, page_frame, review_link
 from scripts.review_links import staff_names
@@ -723,32 +723,11 @@ def running_cost_state(admission: Path, _stamp: conf.ConfigurationStamp
         return AdmissionStateUnavailable()
 
 
-def read_instance_launch_time(region: str, instance: str) -> float | limits_view.ReadingState:
-    """Read the time AWS launched this instance."""
-    try:
-        account = conf.read(account_settings_path())
-        timeout = conf.read_or_repository("cloud_gate").number("api_timeout_s")
-        evidence = AwsCli(account.text("credentials_profile"), region, timeout).observe(instance, int(time.time()))
-        launched_at = datetime.fromisoformat(evidence.generation.removeprefix(instance + ":"))
-        if launched_at.utcoffset() is not None:
-            return launched_at.timestamp()
-    except (AwsUnavailable, OSError, ValueError, KeyError, OverflowError, subprocess.SubprocessError):
-        pass
-    return limits_view.ReadingState.UNAVAILABLE
-
-
-@lru_cache(maxsize=128)
-def instance_launch_time_cache(region: str, instance: str) -> limits_view.SourceCache[float]:
-    return limits_view.SourceCache()
-
-
-def cached_instance_launch_time(region: str, instance: str) -> float | limits_view.ReadingState:
-    cache = instance_launch_time_cache(region, instance)
-    saved = cache.reusable()
-    if isinstance(saved, float):
-        return saved
-    # Retry failed reads in the background so AWS cannot delay the queue feed.
-    return cache.current(time.monotonic(), 30, lambda: read_instance_launch_time(region, instance))
+@lru_cache(maxsize=1)
+def running_cost_bookings(directory: Path, _stamp: conf.ConfigurationStamp) -> tuple[ledger.GateReservation, ...]:
+    """Read running bookings for this version of the cost ledger."""
+    return tuple(row for row in ledger.CostLedger(directory).read_snapshot().gate_reservations
+                 if isinstance(row.state, ledger.GateRunning))
 
 
 @dataclass(frozen=True)
@@ -757,7 +736,6 @@ class RunningAwsPrices:
     admission: Path
     now: float
     read_at: float
-    instance_launch_time: Callable[[str, str], float | limits_view.ReadingState]
 
     @cached_property
     def state(self) -> admission_service.ServiceState | AdmissionStateUnavailable:
@@ -771,17 +749,20 @@ class RunningAwsPrices:
         return target_config.ssh_target_state_directory("aws").resolve()
 
     @cached_property
-    def legacy_bookings(self) -> tuple[ledger.GateReservation, ...]:
+    def bookings(self) -> tuple[ledger.GateReservation, ...]:
+        stamp = conf.file_stamp(ledger.CostLedger(self.directory).path)
+        if not isinstance(stamp, conf.ConfigurationStamp):
+            return ()
         try:
-            return tuple(row for row in ledger.CostLedger(self.directory).read_snapshot().gate_reservations
-                         if isinstance(row.state, ledger.GateRunning) and not row.placement_claim)
-        except (OSError, ValueError):
+            return running_cost_bookings(self.directory, stamp)
+        except (OSError, ValueError, RecursionError):
             return ()
 
-    def scaler(self, step: admission_records.RunningStep, target: str) -> RunningMachineFields:
+    def assignment(self, step: admission_records.RunningStep, target: str,
+                   provider: Literal["scaler", "ssh"]) -> admission_records.SavedPlacementAssignment | None:
         run = step.owner_run
         if not isinstance(run, LiveBuildRun) or not isinstance(state := self.state, admission_service.ServiceState):
-            return {}
+            return None
         owner = wire.RunIdentity(run.pid, run.start_time)
         matches: list[admission_records.SavedPlacementAssignment] = []
         for episode, key in state.current_assignments.items():
@@ -789,17 +770,20 @@ class RunningAwsPrices:
             request = state.placement_requests.get(episode)
             destination = saved.assignment.destination
             # The consumed time rejects a queue view from an earlier assignment of the same run.
-            if (request is not None and request.run == owner and destination.provider == "scaler"
+            if (request is not None and request.run == owner and destination.provider == provider
                     and destination.target == target and destination.host == step.assignment_host
-                    and request.identity.session_id == step.session_id
+                    and (request.identity.session_id or claim_state.session_id(request.constraints.session)) == step.session_id
                     and (request.identity.step or request.profile.step) == step.step
                     and (request.identity.folder or request.profile.worktree) == step.folder
                     and isinstance(saved.permission, placement.PermissionConsumed)
                     and saved.permission.consumed_at == step.started_at):
                 matches.append(saved)
-        if len(matches) != 1:
+        return matches[0] if len(matches) == 1 else None
+
+    def scaler(self, step: admission_records.RunningStep, target: str) -> RunningMachineFields:
+        saved = self.assignment(step, target, "scaler")
+        if saved is None:
             return {}
-        saved = matches[0]
         claim = placement.assigned_claim_reference(saved.assignment)
         journal = gate_dispatch.GateDispatchJournal(self.admission / f"aws-gate-{claim.claim_id}.json")
         try:
@@ -811,6 +795,63 @@ class RunningAwsPrices:
             return {}
         return self.launched(dispatch.folders[-1], dispatch.binding.directory)
 
+    def gpu(self, step: admission_records.RunningStep) -> RunningMachineFields:
+        saved = self.assignment(step, "hana-gpu", "ssh")
+        if saved is None:
+            return {}
+        from scripts.aws_target import gpu_size_trial
+
+        claim = placement.assigned_claim_reference(saved.assignment)
+        trial = gpu_size_trial.trial_root() / claim.claim_id
+        fallback: ledger.GateReservation | None = None
+        try:
+            online_path = trial / "online.json"
+            if online_path.is_file():
+                online = gpu_size_trial.read_json(online_path)
+                size, = gpu_size_trial.string_list(online.get("types"))
+                if online.get("trial") != claim.claim_id:
+                    return {}
+                attempt = gpu_size_trial.online_gpu_attempt_id(online, size)
+            else:
+                fallback, = (row for row in self.bookings if isinstance(row.trial, ledger.GateTrialBudget)
+                             and row.trial.trial_id == claim.claim_id)
+                size, attempt = fallback.instance_type, fallback.attempt
+            if Path(size).name != size or size in ("", ".."):
+                return {}
+            box = gpu_size_trial.gpu_box(trial, claim.claim_id, size, attempt)
+            request = gpu_size_trial.read_json(box / "request.json")
+            fields: RunningMachineFields = {"machine_name": ledger.text(request, "instance_type")}
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            return {}
+        try:
+            launch = gpu_size_trial.read_json(box / "launch.json")
+            region = ledger.text(launch, "region")
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            return fields if fallback is None else {}
+        instance = launch.get("instance")
+        if fallback is not None:
+            if (request.get("attempt") != fallback.attempt or fields["machine_name"] != fallback.instance_type
+                    or region != fallback.region or not isinstance(fallback.state, ledger.GateRunning)
+                    or instance and instance != fallback.state.instance_id):
+                return {}
+            instance = fallback.state.instance_id
+        if not isinstance(instance, str) or not instance:
+            instance = next((row.state.instance_id for row in self.bookings
+                if isinstance(row.state, ledger.GateRunning) and row.attempt == request.get("attempt")
+                and row.region == region and isinstance(row.trial, ledger.GateTrialBudget)
+                and row.trial.trial_id == claim.claim_id), "")
+        if instance:
+            fields["launch"] = self.launch_timing(region, instance, launch.get("launched_at"))
+        try:
+            price = ledger.mapping(launch.get("spot_price"))
+            rate = money(str(price.get("usd_per_hour")))
+            zone = ledger.text(price, "zone")
+        except (ValueError, ArithmeticError):
+            return fields
+        fields["spot_price"] = {"usd_per_hour": format(rate.normalize(), "f"),
+                                "source": ledger.SAVED_SPOT_PRICE, "zone": zone}
+        return fields
+
     def legacy(self, cloud: wire.CloudRow) -> RunningMachineFields:
         if not isinstance(state := self.state, admission_service.ServiceState):
             return {}
@@ -819,8 +860,9 @@ class RunningAwsPrices:
         if len(sidecars) != 1:
             return {}
         workers: list[tuple[Path, str]] = []
-        for row in self.legacy_bookings:
-            if not isinstance(row.owner, ledger.GateWorkerOwner) or not isinstance(row.state, ledger.GateRunning):
+        for row in self.bookings:
+            if (row.placement_claim or not isinstance(row.owner, ledger.GateWorkerOwner)
+                    or not isinstance(row.state, ledger.GateRunning)):
                 continue
             argv = live_process_arguments(PROC / str(row.owner.pid), row.owner.start)
             if not isinstance(argv, list) or "--sidecar" not in argv or "--worker" not in argv:
@@ -852,18 +894,24 @@ class RunningAwsPrices:
         fields: RunningMachineFields = {"machine_name": size} if size else {}
         if not region:
             return fields
-        launch_id = hashlib.sha256(f"{region}:{instance}".encode()).hexdigest()[:24]
-        timing: RunningLaunch = {"launch_id": launch_id}
-        # The launch journal can record when the worker found an existing instance.
-        launched_at = self.instance_launch_time(region, instance)
-        if isinstance(launched_at, float) and 0 < launched_at <= self.now:
-            timing["elapsed_seconds"] = max(0.0, self.read_at - launched_at)
-        fields["launch"] = timing
+        fields["launch"] = self.launch_timing(region, instance, launch.get("launched_at"))
         rate = self.zone_prices(directory).get((region, size, zone))
         if rate is not None:
             fields["spot_price"] = {"usd_per_hour": format(rate.normalize(), "f"),
                                     "source": ledger.SAVED_SPOT_PRICE, "zone": zone}
         return fields
+
+    def launch_timing(self, region: str, instance: str, launched_at: object) -> RunningLaunch:
+        launch_id = hashlib.sha256(f"{region}:{instance}".encode()).hexdigest()[:24]
+        timing: RunningLaunch = {"launch_id": launch_id}
+        if isinstance(launched_at, (int, float)) and not isinstance(launched_at, bool) and 0 < launched_at < float("inf"):
+            if launched_at <= self.now + self.launch_clock_tolerance:
+                timing["elapsed_seconds"] = self.read_at - min(self.read_at, launched_at)
+        return timing
+
+    @cached_property
+    def launch_clock_tolerance(self) -> int:
+        return conf.read_or_repository("build_queue").whole("aws_launch_clock_tolerance_seconds")
 
     @cached_property
     def max_price_age(self) -> int:
@@ -4135,8 +4183,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             outside_sampled_at: float | None = None,
             step_cpu: StepCpuReadings | None = None,
             limit_source: Callable[[admission_records.QueueRead], limits_view.Background] | None = None,
-            mac_source: Callable[[target_availability.Snapshots], limits_view.MacReading | None] | None = None,
-            instance_launch_time: Callable[[str, str], float | limits_view.ReadingState] = read_instance_launch_time) -> MemoryPage:
+            mac_source: Callable[[target_availability.Snapshots], limits_view.MacReading | None] | None = None) -> MemoryPage:
     started = time.perf_counter()
     if isinstance(configuration, conf.UseConfiguredValue):
         configuration = read_configuration()
@@ -4145,7 +4192,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     admission = root() / "admission"
     with codec.snapshot_staff(staff_display.members):
         published = queue_snapshot.read_view_snapshot(admission)
-    aws_prices = RunningAwsPrices(admission, time.time(), published.written_at, instance_launch_time)
+    aws_prices = RunningAwsPrices(admission, time.time(), published.written_at)
     parsed = published.reading
     admission_records.warn_configuration_diagnostics(parsed.diagnostics)
     explanation = parsed.explanation
@@ -4507,6 +4554,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             elif not step.mac_placement and (step.started_at > 0
                     or isinstance(step.execution, execution_identity.ObservedExecution)):
                 remote_row["assignment_target"] = step.assignment_target or step.assignment_host
+                if remote_row["machine"] == "hana-gpu":
+                    remote_row.update(aws_prices.gpu(step))
             if reference := gate_kill_reference(step):
                 remote_row["kill_ref"] = reference
             if (remote_row.get("guest_run") or remote_row.get("guest_unconfirmed")
@@ -5018,8 +5067,7 @@ def main(argv: Sequence[str]) -> int:
             payload: MemoryPage | RetainedReading | PageUnavailable = reading(configuration, report_version, holders,
                 program_memory=program_memory, ci_history=ci_history, outside_cpu=outside_cpu, outside_sampled_at=now,
                 step_cpu=step_cpu,
-                limit_source=limit_source, mac_source=mac_source,
-                instance_launch_time=read_instance_launch_time if args.once else cached_instance_launch_time)
+                limit_source=limit_source, mac_source=mac_source)
             last_good = payload
         except (OSError, ValueError, KeyError, RuntimeError) as error:
             if isinstance(last_good, NoGoodReading):

@@ -21,6 +21,7 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from hashlib import sha256
 from http.client import HTTPConnection
 from pathlib import Path
 import shutil
@@ -38,7 +39,7 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 from scripts.accounts import outage_alerts
-from scripts.aws_target import config as aws_config, gate_dispatch, hana_result, ledger
+from scripts.aws_target import aws_cli, config as aws_config, gate_dispatch, hana_result, ledger
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.aws_target.hana_generation import HanaHostGeneration
 from scripts.aws_target.ledger_test_support import account_fixture_path, install_cost_settings, numeric_settings, text_setting
@@ -2111,10 +2112,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         retry = self.root / "replacement-gate"
         retry.mkdir()
         launches: list[dict[str, object]] = []
-        for attempt, instance, at in ((launch, "i-original", now - 24), (retry, "i-linked", now - 3)):
-            record = attempt / "launch.json"
-            record.write_text(json.dumps({"instance": instance, "region": "eu-south-2",
-                "zone": "eu-south-2b", "arguments": {"InstanceType": "c7a.4xlarge"}}))
+        for attempt, at in ((launch, now - 24), (retry, now - 3)):
             launches.append({"attempt": attempt.name, "time": at, "result": "launched", "region": "eu-south-2",
                              "availability_zone": "eu-south-2b", "instance_type": "c7a.4xlarge"})
         history = ledger.CostLedger(directory).launch_history_path
@@ -2132,7 +2130,8 @@ process.stdout.write($("leftover-rows").innerHTML);
         launch_ids: list[str] = []
         with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
               mock.patch.object(memory_feed, "host_name", return_value="natedev"),
-              mock.patch.object(memory_feed, "account_settings_path", return_value=account),
+              mock.patch.object(aws_cli.AwsCli, "__init__", side_effect=AssertionError("The feed started AwsCli")),
+              mock.patch.object(subprocess, "Popen", side_effect=AssertionError("The feed started a subprocess")),
               mock.patch.object(time, "time", return_value=now)):
             for case, folders, instance, elapsed, priced in (
                 ("original", (launch,), "i-original", 24.0, True),
@@ -2146,13 +2145,12 @@ process.stdout.write($("leftover-rows").innerHTML);
                     # Each case has a new snapshot at the same fixture time.
                     memory_feed.RunningAwsPrices.zone_prices.cache_clear()
                     path.write_text(wire.encode_record(gate_dispatch.GateDispatchRecord(binding, holder, folders=folders)))
-                    instance_data: dict[str, object] = {"InstanceId": instance, "State": {"Name": "running"}}
+                    record: dict[str, object] = {"instance": instance, "region": "eu-south-2",
+                        "zone": "eu-south-2b", "arguments": {"InstanceType": "c7a.4xlarge"}}
                     if elapsed is not None:
-                        instance_data["LaunchTime"] = datetime.fromtimestamp(now - elapsed, UTC).isoformat()
-                    with mock.patch.object(memory_feed.AwsCli, "call",
-                                           return_value={"Reservations": [{"Instances": [instance_data]}]}) as describe:
-                        page = memory_feed.reading()
-                    describe.assert_called_once_with("describe-instances", "--instance-ids", instance, timeout_s=None)
+                        record["launched_at"] = now - elapsed
+                    _ = (folders[-1] / "launch.json").write_text(json.dumps(record))
+                    page = memory_feed.reading()
                     linked, unlinked_row = [row for row in page["walk"] if row.get("scaler_run")]
                     local = [row for row in page["walk"] if row.get("queued") and row.get("machine") == "natedev"]
                     self.assertEqual(linked.get("machine_name"), "c7a.4xlarge")
@@ -2161,6 +2159,8 @@ process.stdout.write($("leftover-rows").innerHTML);
                     self.assertRegex(observed["launch_id"], r"^[0-9a-f]{24}$")
                     launch_ids.append(observed["launch_id"])
                     self.assertEqual(observed.get("elapsed_seconds"), elapsed)
+                    if elapsed is None:
+                        self.assertNotIn("elapsed_seconds", observed)
                     self.assertEqual(linked.get("spot_price"), {"usd_per_hour": "0.1343",
                         "source": ledger.SAVED_SPOT_PRICE, "zone": "eu-south-2b"} if priced else None)
                     self.assertEqual((unlinked_row.get("machine_name"), unlinked_row.get("spot_price")), ("AWS", None))
@@ -2172,6 +2172,185 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertNotEqual(original_id, replacement_id)
         self.assertEqual(replacement_id, untimed_id)
         self.assertEqual((unpriced_id, unpriced_replacement_id), (original_id, replacement_id))
+
+    def test_running_cost_retries_a_failed_ledger_read_without_a_file_change(self) -> None:
+        now = 200_000
+        book = ledger.CostLedger(target_config.ssh_target_state_directory("aws").resolve())
+        reservation = ledger.GateReservation("attempt", now - 30, now + 30, Decimal("0.5"), Decimal(0),
+            state=ledger.GateRunning("i-running"))
+        with book.transaction() as evidence:
+            evidence.gate_reservations.append(reservation)
+        stamp = conf.file_stamp(book.path)
+        saved = book.read_snapshot()
+        expected = tuple(saved.gate_reservations)
+        self.assertEqual(len(expected), 1)
+        admission = self.root / "admission"
+        with mock.patch.object(ledger.CostLedger, "read_snapshot",
+                               side_effect=(ledger.LedgerUnavailable("temporary read error"), saved)) as read:
+            first = memory_feed.RunningAwsPrices(admission, now, now)
+            self.assertEqual(first.bookings, ())
+            self.assertEqual(first.bookings, ())
+            self.assertEqual(read.call_count, 1)
+            self.assertEqual(memory_feed.RunningAwsPrices(admission, now + 3, now + 3).bookings, expected)
+            self.assertEqual(memory_feed.RunningAwsPrices(admission, now + 6, now + 6).bookings, expected)
+            self.assertEqual(read.call_count, 2)
+        self.assertEqual(conf.file_stamp(book.path), stamp)
+
+    def test_running_gpu_cost_uses_the_selected_trial_box(self) -> None:
+        _ = write_config_fixture(self.root / "build_queue.conf", "aws_launch_clock_tolerance_seconds=2\n")
+        base = captured_reading()
+        now = base.explanation.now
+        folder = "/fixture/hana"
+        target = "hana-gpu"
+        run = LiveBuildRun(8123, "12345", now - 3600)
+        destination = placement.PlacementDestination("ssh", target, target, RepositoryScope("hana"), slot=1)
+        step = admission_records.RunningStep("gpu-session", "fixture", "nextest", folder, 0,
+            admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
+            pid=admission_records.PidNotRecorded(), started_at=run.started_at,
+            assignment_host=target, assignment_target=target, owner_run=run)
+        entry = admission_records.ExplainedRunningStep(step, admission_records.AdmissionTimeNotRecorded(),
+            0, 0, 0, owner="gpu")
+        reading = replace(base, view=replace(base.view, running=(step,)),
+                          explanation=replace(base.explanation, running=(entry,)))
+
+        source = execution_identity.SourceKeyKnown("gpu-source")
+        owner = placement.SubmittingOwner("natedev", run.pid, run.start_time)
+        session = placement.NoOwningSession()
+        assignment = placement.PlacementAssignment("gpu-episode", "gpu-attempt", destination, source, owner,
+                                                   session, run.started_at)
+        claim = placement.assigned_claim_reference(assignment)
+        saved = admission_records.SavedPlacementAssignment(assignment,
+            permission=placement.PermissionConsumed(step.started_at), provider=claim)
+        request = wire.PlacementRequest(assignment.episode, owner, assignment.since,
+            admission_records.ProgramProfile(step.step, folder, folder,
+                admission_records.HistoryPeakSizing(0, admission_records.FirstProgramPeak(0), now)),
+            placement.PlacementConstraints(source, (), folder, "", session, ()),
+            identity=wire.Identity(step.session_id, step.session_name, step.step, folder),
+            run=wire.RunIdentity(run.pid, run.start_time))
+        state = admission_service.ServiceState({}, {}, {}, admission_records.ReadyToStart(),
+            placement_requests={assignment.episode: request}, assignments={"current": saved},
+            current_assignments={assignment.episode: "current"})
+        admission = memory_feed.root() / "admission"
+        admission.mkdir(parents=True, exist_ok=True)
+        _ = (admission / "state.json").write_text(wire.encode_record(state))
+
+        trial = self.root / ".local/state/gpu-size-trial" / claim.claim_id
+        size = "g4dn.2xlarge"
+        attempt = "a" * 64
+        first_box = trial / "boxes" / size
+        box = first_box / attempt
+        box.mkdir(parents=True)
+        _ = (trial / "online.json").write_text(json.dumps({
+            "trial": claim.claim_id, "types": [size], "selected_attempt": attempt}))
+        _ = (first_box / "request.json").write_text(json.dumps({"instance_type": size, "attempt": "refused"}))
+        _ = (first_box / "launch.json").write_text(json.dumps({"region": "us-east-2", "zone": "us-east-2a"}))
+        _ = (box / "request.json").write_text(json.dumps({"instance_type": size, "attempt": attempt}))
+
+        region, zone, instance = "eu-south-2", "eu-south-2b", "i-current-gpu"
+        book = ledger.CostLedger(target_config.ssh_target_state_directory("aws"))
+        with book.transaction() as evidence:
+            evidence.gate_reservations.append(ledger.GateReservation(attempt, int(now) - 1800, int(now) + 1800,
+                Decimal("0.5"), Decimal(0), state=ledger.GateRunning(instance), instance_type=size,
+                trial=ledger.GateTrialBudget(claim.claim_id, Decimal(1)), region=region))
+        launch_id = sha256(f"{region}:{instance}".encode()).hexdigest()[:24]
+        price = {"usd_per_hour": "0.40", "zone": zone}
+        priced = {"launched_at": now - 1800, "spot_price": price}
+        launch_path = box / "launch.json"
+        read_snapshot = ledger.CostLedger.read_snapshot
+        with mock.patch.object(ledger.CostLedger, "read_snapshot", autospec=True, side_effect=read_snapshot) as read_book:
+            for case, launch, seconds, cost, reads, snapshot_age in (
+                ("instance in journal", {**priced, "instance": instance}, 1800, "$0.20", 0, 0),
+                ("instance in ledger", priced, 1800, "$0.20", 1, 0),
+                ("older journal", {}, None, "—", 1, 0),
+                ("clock tolerance limit", {**priced, "launched_at": now + 2}, 0, "$0.00", 1, 0),
+                ("beyond configured tolerance", {**priced, "launched_at": now + 2.5}, None, "—", 1, 0),
+                ("one day ahead", {**priced, "launched_at": now + 86_400}, None, "—", 1, 0),
+                ("launch after snapshot", {**priced, "launched_at": now + 4}, 0, "$0.00", 1, 5),
+                ("missing selection", priced, 1800, "$0.20", 1, 0),
+            ):
+                with self.subTest(case=case):
+                    if case == "missing selection":
+                        (trial / "online.json").unlink()
+                    _ = launch_path.write_text(json.dumps({"region": region, "zone": zone, **launch}))
+                    page = self.read_aws_rows_without_processes(reading, snapshot_age=snapshot_age)
+                    self.assertEqual(read_book.call_count, reads)
+                    row, = (row for row in page["walk"] if row.get("machine") == target)
+                    self.assertEqual(row.get("machine_name"), size)
+                    if seconds is None:
+                        self.assertEqual(row.get("launch"), {"launch_id": launch_id})
+                    else:
+                        self.assertEqual(row.get("launch"), {"launch_id": launch_id, "elapsed_seconds": seconds})
+                    if "spot_price" in launch:
+                        self.assertEqual(row.get("spot_price"), {**price, "usd_per_hour": "0.4", "source": ledger.SAVED_SPOT_PRICE})
+                    else:
+                        self.assertNotIn("spot_price", row)
+                    payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+                    _tips, table = self.render_assignment_table(payload)
+                    self.assertIn(f'<span class="machine" data-machine="{target}">{size}</span>', table)
+                    self.assertRegex(table, rf'class="run-cost[^"<]*"[^>]*>{re.escape(cost)}</td>')
+
+            with book.transaction() as evidence:
+                evidence.gate_reservations[0] = replace(evidence.gate_reservations[0],
+                    state=ledger.GateTerminated(int(now), instance))
+            launch_path.unlink()
+            page = self.read_aws_rows_without_processes(reading)
+            self.assertEqual(read_book.call_count, 2)
+            row, = (row for row in page["walk"] if row.get("machine") == target)
+            self.assertEqual(row.get("machine_name"), target)
+            self.assertNotIn("launch", row)
+
+    def read_aws_rows_without_processes(self, reading: admission_records.QueueRead,
+                                       *, snapshot_age: float = 0) -> memory_feed.MemoryPage:
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+              mock.patch.object(aws_cli.AwsCli, "__init__", side_effect=AssertionError("The feed started AwsCli")),
+              mock.patch.object(subprocess, "Popen", side_effect=AssertionError("The feed started a subprocess")),
+              mock.patch.object(time, "time", return_value=reading.explanation.now + snapshot_age)):
+            return memory_feed.reading()
+
+    def test_legacy_aws_row_uses_its_linked_launch_journal(self) -> None:
+        _ = write_config_fixture(self.root / "cloud_gate.conf", "log_push_s=5\n")
+        _ = write_config_fixture(self.root / "aws_target.conf", "price_max_age_seconds=3600\n")
+        reading = cloud_reading(captured_reading())
+        cloud = reading.cloud[0]
+        now = reading.explanation.now
+        folder = self.root / "legacy-box"
+        folder.mkdir()
+        sidecar = str(folder / "reservation.cgroup")
+        waiter: admission_records.Waiter = {"pid": cloud.owner.pid, "start_time": cloud.owner.start_time,
+            "need": 0, "since": cloud.since}
+        reservation = admission_service.ReservationRecord("legacy", "legacy", cloud.owner, 0, "fixture",
+            cloud.identity.step, cloud.identity.folder, "", sidecar, admission_records.NoTestWidth(),
+            admission_records.NoCallRecord(), "legacy", waiter, place=cloud.place)
+        state = admission_service.ServiceState({"legacy": reservation}, {}, {}, admission_records.ReadyToStart())
+        admission = memory_feed.root() / "admission"
+        admission.mkdir(parents=True, exist_ok=True)
+        _ = (admission / "state.json").write_text(wire.encode_record(state))
+
+        worker = ledger.GateWorkerOwner(8123, "23456", str(folder))
+        proc = self.root / "proc"
+        write_process(proc, worker.pid, start=worker.start)
+        _ = (proc / str(worker.pid) / "cmdline").write_text(
+            "\0".join(("cloud_gate.py", "--worker", str(folder), "--sidecar", sidecar)) + "\0")
+        size, region, zone, instance = "c7a.4xlarge", "eu-south-2", "eu-south-2b", "i-legacy"
+        book = ledger.CostLedger(target_config.ssh_target_state_directory("aws"))
+        with book.transaction() as evidence:
+            evidence.gate_reservations.append(ledger.GateReservation("legacy", int(now) - 1800, int(now) + 1800,
+                Decimal("0.5"), Decimal(0), state=ledger.GateRunning(instance), instance_type=size, region=region,
+                owner=worker))
+        ledger.write_spot_prices(book.directory, (ledger.RegionalSpotPrice(region, zone, size, Decimal("0.4"), int(now)),))
+        launch_id = sha256(f"{region}:{instance}".encode()).hexdigest()[:24]
+        for timing, expected, cost in (({"launched_at": now - 1800}, {"elapsed_seconds": 1800}, "$0.20"), ({}, {}, "—")):
+            with self.subTest(cost=cost):
+                _ = (folder / "launch.json").write_text(json.dumps({"instance": instance, "region": region, "zone": zone,
+                    "arguments": {"InstanceType": size}, **timing}))
+                page = self.read_aws_rows_without_processes(reading)
+                row, = (row for row in page["walk"] if row.get("machine") == "aws")
+                self.assertEqual(row.get("machine_name"), size)
+                self.assertEqual(row.get("launch"), {"launch_id": launch_id, **expected})
+                self.assertEqual(row.get("spot_price"), {"usd_per_hour": "0.4", "source": ledger.SAVED_SPOT_PRICE, "zone": zone})
+                payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+                _tips, table = self.render_assignment_table(payload)
+                self.assertRegex(table, rf'class="run-cost[^"<]*"[^>]*>{re.escape(cost)}</td>')
 
     def test_remote_rows_show_the_reported_vcpus_memory_use_pid_and_aws_region(self) -> None:
         from scripts.build_queue import remote_use

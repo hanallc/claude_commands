@@ -1121,6 +1121,9 @@ The pack contains no older commits or objects found only in older trees.
 The scaler uploads the pack once to the home bucket alongside the request and guest program.
 Each launch region receives a signed GET and the expected SHA-256.
 The launch journal keeps the client token, instance type, and other launch metadata.
+The worker saves the AWS `LaunchTime` in epoch seconds as `launched_at` in `launch.json` with the instance ID.
+It uses the reply to `run-instances` or the existing lookup by client token.
+If the reply omits the time, the worker saves it from the first EC2 check that returns a valid `LaunchTime`.
 Signed user data stays out of controller records.
 For an EC2 launch timeout, the failure reason and launch history record the operation and timeout duration.
 The local pack stays until settlement and is removed after an interrupted submission when no worker can use it.
@@ -2219,6 +2222,14 @@ Without a recorded job, the queue uses the Verify verb or the request kind, in t
 Running shows the local preparation step on natedev while it has a reservation.
 After preparation releases the reservation, Running shows the repository, job and GPU machine.
 The held slot of the same run adds no row.
+The queue claim ID names the GPU trial folder under `~/.local/state/gpu-size-trial`.
+The box's `request.json` records its `instance_type` for the Machine cell.
+The box's `launch.json` supplies `launched_at` in epoch seconds and `spot_price` with `usd_per_hour` and `zone`.
+The feed uses those local records for the Cost cell.
+The feed uses the instance ID in `launch.json` when present.
+For older journals, the feed finds the instance ID in the running booking.
+The feed caches successful ledger reads by file version.
+After a failed read, the feed tries again on the next reading.
 
 - `check`, `build` and `doc` run `cargo check`, `cargo build` and `cargo doc` on the box.
 - `example` runs `cargo clippy` for the requested examples on the box.
