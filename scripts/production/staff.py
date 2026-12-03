@@ -3463,6 +3463,24 @@ def set_code_mode(identity: StaffId) -> StaffRow:
     return _transaction(edit)
 
 
+def clear_code_mode(identity: StaffId) -> StaffRow:
+    """Remove the Code Mode mark from a unit or showrunner."""
+    if not is_owner():
+        return _remote_row(["clear-code-mode", identity])
+
+    def edit(rows: list[StaffRow]) -> StaffRow:
+        row = _required(rows, identity)
+        if row.kind not in {"unit", "showrunner"}:
+            raise StaffRefused("clear-code-mode requires a unit or showrunner")
+        if isinstance(row.code_mode, NoCodeMode):
+            return row
+        changed = replace(row, code_mode=NoCodeMode())
+        rows[rows.index(row)] = changed
+        return changed
+
+    return _transaction(edit)
+
+
 @dataclass(frozen=True)
 class NoExpectedDocument:
     """The caller did not supply a prior binding."""
@@ -4459,9 +4477,10 @@ def _parser() -> argparse.ArgumentParser:
     _ = producer_top_item.add_argument("--number", required=True, help="a List item number")
     _ = producer_top_item.add_argument("--clear", metavar="REVISION")
     _ = producer_top_item.add_argument("--json", action="store_true")
-    code_mode_parser = verbs.add_parser("set-code-mode", help=argparse.SUPPRESS)
-    _ = code_mode_parser.add_argument("target")
-    _ = code_mode_parser.add_argument("--json", action="store_true")
+    for verb in ("set-code-mode", "clear-code-mode"):
+        code_mode_parser = verbs.add_parser(verb, help=argparse.SUPPRESS)
+        _ = code_mode_parser.add_argument("target")
+        _ = code_mode_parser.add_argument("--json", action="store_true")
     priority_request = verbs.add_parser("settle-priority-request", help=argparse.SUPPRESS)
     _ = priority_request.add_argument("--producer", default="")
     _ = priority_request.add_argument("--number", default="")
@@ -4610,6 +4629,8 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
         return update_current_session(StaffId(arguments.target), native_id(arguments.new_id), home=home)
     if arguments.verb == "set-code-mode":
         return set_code_mode(StaffId(arguments.target))
+    if arguments.verb == "clear-code-mode":
+        return clear_code_mode(StaffId(arguments.target))
     if arguments.verb == "set-producer-top-item":
         if not (arguments.number.isascii() and arguments.number.isdecimal()):
             raise StaffRefused("--number takes a List item number")
