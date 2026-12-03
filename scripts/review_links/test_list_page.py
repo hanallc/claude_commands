@@ -38,7 +38,7 @@ from scripts.production import (change_review, change_routing, delivery_state, i
                                 session_pane, session_staff, staff, the_list, unrouted_alert, update_registration)
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.update_registration import QuestionStaff
-from scripts.review_links import (console, delivered_page, go_ledger, image_store, list_page, org_chart, page_frame,
+from scripts.review_links import (console, delivered_page, go_ledger, image_store, list_page, org_chart, page_frame, picture_links,
                                   serve, settings_page, staff_names, studio_page, version_notice)
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
 from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions
@@ -6957,7 +6957,8 @@ window.fetch=(url,options)=>{
             self.assertEqual(send.call_args.args[2], message)
 
         with self.subTest(retry="legacy trimmed words after picture cleanup"):
-            item = self.add("Remove the picture report")
+            live, = self.register_picture_links("Keep this picture for the cleanup")
+            item = self.add("Remove the picture report", evidence=f"See {live}.")
             words = "Check /console/images.html#image=abcdef123456"
             fields = self.fields(item, "remove", words=f"  {words}  ")
             notice = the_list.PageItemNotice(fields["request"], words, "remove", words)
@@ -6969,6 +6970,16 @@ window.fetch=(url,options)=>{
             self.assertEqual(the_list.load(MORTY.id, item.id), saved)
             with self.assertRaisesRegex(the_list.ListError, "this request already has a different action or words"):
                 _ = list_page.submit(root, urlencode({**fields, "words": "Check a different report."}))
+
+            empty = images.images_root(root) / words.split("=")[-1]
+            empty.mkdir()
+            try:
+                with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}),
+                      self.assertRaisesRegex(picture_links.PictureWordsUnavailable, "Cannot check the picture links")):
+                    _ = list_page.submit(root, urlencode(fields))
+                self.assertEqual(the_list.load(MORTY.id, item.id), saved)
+            finally:
+                empty.rmdir()
 
         with self.subTest(retry="literal picture words and a live picture link"):
             link, = self.register_picture_links("Keep this picture")

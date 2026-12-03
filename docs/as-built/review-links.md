@@ -3668,7 +3668,12 @@ An agent deletes an image with this command:
 
 Delete and replacement leave List items as they are.
 `images.py clean-links` counts links to deleted pictures. Add `--write` to update the List fields and existing Log entries.
+Both modes refuse if the Mockups images path is missing or is not a directory.
+If the cleanup finds picture links, both modes require at least one link to a live picture or a live replacement.
+A picture counts as live only if its record is readable. An unreadable record causes cleanup to keep the item unchanged.
+After each rewrite that changes a link, cleanup checks the images folder's device and inode. A missing or different folder stops the item's update.
 A link update keeps the item's unread state and Log entry count.
+When cleanup changes unread Log content, the open page can report that the item changed.
 A link uses the live replacement when one exists. Otherwise it becomes `(picture deleted)`.
 A retry matches the saved words when each submitted link stays the same or names a recorded replacement.
 The retry matches a deleted marker when cleanup finds no live replacement.
@@ -3678,7 +3683,7 @@ If the check cannot read the picture state it needs, the request stops before it
 After a send succeeds, feedback completion keeps the latest words without reading the picture state.
 A fresh Ask joins an open question only when the words and recipient match exactly.
 An interrupted Ask requires the exact words in its saved preparation.
-`clean-links` continues past failed items and reports each failure at the end.
+`clean-links` reports failed items and continues, including when it cannot reread a rewritten Log entry.
 The command exits with status 1 if any item fails.
 
 ### Placement disk POC page

@@ -24,7 +24,6 @@ _LINK = re.compile(rf"{_LINK_PREFIX}(?P<identity>{image_store.IDENTITY.pattern})
                    + rf"(?:(?!\w)|(?={_LINK_PREFIX}{image_store.IDENTITY.pattern}))")
 _FIRST_LINK = re.compile(r"(?<![\w/])" + _LINK.pattern)
 DELETED = "(picture deleted)"
-_UPDATE_TOKEN = "(picture link)"
 _JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
 
 
@@ -49,11 +48,16 @@ def _links(text: str) -> Iterator[re.Match[str]]:
             match = adjacent
 
 
-def _replace_links(text: str, replacement: str | Callable[[re.Match[str]], str]) -> str:
+def picture_ids(text: str) -> Iterator[str]:
+    """Yield the IDs in the picture links that cleanup can change."""
+    return (link["identity"] for link in _links(text))
+
+
+def _replace_links(text: str, replacement: Callable[[re.Match[str]], str]) -> str:
     parts: list[str] = []
     offset = 0
     for link in _links(text):
-        parts.extend((text[offset:link.start()], replacement(link) if callable(replacement) else replacement))
+        parts.extend((text[offset:link.start()], replacement(link)))
         offset = link.end()
     if not parts:
         return text
@@ -105,18 +109,6 @@ def _is_request_array(text: str) -> bool:
 
 def map_request_words(text: str, transform: Callable[[str], str]) -> str:
     return map_quoted_text(text, transform) if _is_request_array(text) else transform(text)
-
-
-def _normalize_text(text: str) -> str:
-    if PAGE_LINK in text or CONSOLE_LINK in text:
-        text = _replace_links(text, _UPDATE_TOKEN)
-    return text.replace(DELETED, _UPDATE_TOKEN)
-
-
-def for_update_fingerprint(text: str) -> str:
-    if DELETED not in text and PAGE_LINK not in text and CONSOLE_LINK not in text:
-        return text
-    return map_request_words(text, _normalize_text)
 
 
 class DeletedPictureMarker(Enum):

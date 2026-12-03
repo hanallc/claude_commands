@@ -4196,7 +4196,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(chip(updated), list_page.ListChip.NEW)
 
         with self.subTest(update="cleanup before the last Go"):
-            item = self.add("Read /console/images.html#image=abcdef123456")
+            live = self.register_list_picture("Keep this picture")
+            item = self.add("Read /console/images.html#image=abcdef123456",
+                            changes={"evidence": f"See {images.PAGE_PATH}#image={live['id']}"})
             _ = the_list.mark_read(MORTY.id, item.id, source="morty")
             ask = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OWNER.id, what="Merge.",
                                    why="It needs nate.", config=False, requester=MORTY.id, source="morty")
@@ -4400,6 +4402,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
         stale = "/console/images.html#image=abcdef123456"
         reviews = self.root / "reviews"
+        kept = self.register_list_picture("Keep this picture")
+        _ = the_list.update(MORTY.id, item.id, {"evidence": f"See {images.PAGE_PATH}#image={kept['id']}"}, source="nate")
         first = self.register_list_picture("First picture")
         second = self.register_list_picture("Second picture")
         first_link = f"{images.PAGE_PATH}#image={first['id']}"
@@ -5662,20 +5666,15 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
         with self.subTest(update="picture link removed"):
             link = "/console/images.html#image=abcdef123456"
-            _ = the_list.update(MORTY.id, item.id, {"next_step": link}, source="morty")
-            asked = the_list.load(MORTY.id, item.id)
-            target = the_list.unread_update(asked)
-            assert isinstance(target, the_list.UnreadUpdate)
-            question_update = the_list.question_update_fingerprint(asked, frozenset())
+            live = self.register_list_picture("Keep this picture")
+            asked = the_list.update(MORTY.id, item.id, {"next_step": link,
+                                   "evidence": f"See {images.PAGE_PATH}#image={live['id']}"}, source="morty")
             with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(status.root)}), redirect_stdout(io.StringIO())):
                 self.assertEqual(images.main(["clean-links", "--write"]), 0)
             cleaned = the_list.load(MORTY.id, item.id)
             self.assertEqual(cleaned.questions, asked.questions)
-            with self.subTest(fingerprint="Mark read"):
-                self.assertEqual(the_list.unread_update(cleaned), target)
-            with self.subTest(fingerprint="Question"):
-                self.assertEqual(the_list.question_update_fingerprint(cleaned, frozenset()), question_update)
-            read = the_list.mark_read(MORTY.id, item.id, source=the_list.PAGE_SOURCE, update=target)
+            self.assertEqual(cleaned.next_step, "(picture deleted)")
+            read = self.page_read(cleaned, request="read-after-cleanup").item
             self.assertEqual(read.log[-1].what, the_list.MarkedRead())
 
     def test_page_mark_read_keeps_a_waiting_item_with_an_open_ask(self) -> None:

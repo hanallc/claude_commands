@@ -10475,12 +10475,13 @@ addEventListener('DOMContentLoaded', async () => {
 
             with self.subTest(operation='read picture answers for a Not works verdict'):
                 keeper = fixture_member('producer', name='morty')
-                item = the_list.add(keeper.id, 'Check the picture', owner=case.fixture.unit.id,
-                                    source='nate', changes={})
                 shot = case.fixture.temporary / 'picture.png'
                 _ = shot.write_bytes(base64.b64decode(PNG))
                 directory = images.images_root(case.root)
                 identity = image_store.register_file(shot, directory, 'Picture to delete')['id']
+                live_identity = image_store.register_file(shot, directory, 'Picture to keep')['id']
+                item = the_list.add(keeper.id, 'Check the picture', owner=case.fixture.unit.id, source='nate',
+                                    changes={'evidence': f'See {images.PAGE_PATH}#image={live_identity}.'})
                 words = f'Check {images.PAGE_PATH}#image={identity}.'
                 _ = the_list.file_change_verdict_report(item.id, key, words, title=item.title)
                 images.delete(case.root, identity)
