@@ -47,7 +47,7 @@ from scripts.lib.user_zone import shown_time, user_zone, zone_label
 from scripts.message import send_budget, send_result, session_send
 from scripts.production import issues, list_exchange, new_item_answer
 from scripts.production import delivery_state, goal, investigation, queue_order, record_store, repeat_rule, session_pane, staff
-from scripts.review_links import list_draft, new_item_dialog, page_frame, question_path, question_record
+from scripts.review_links import list_draft, new_item_dialog, page_frame, picture_links, question_path, question_record
 from scripts.review_links.review_items import LegacyValidationLog, ValidationLogStart
 
 
@@ -350,6 +350,11 @@ class PageRequest:
     words: str
     form_words: str = ""
     parked_until: Parking = NoTimestamp.UNSET
+
+    def matches(self, submitted: PageRequest) -> bool:
+        return (self.request == submitted.request and self.action == submitted.action
+                and self.parked_until == submitted.parked_until
+                and picture_links.same_request_words((self.words, submitted.words), (self.form_words, submitted.form_words)))
 
 
 class NoPageRequest(StrEnum):
@@ -1390,8 +1395,8 @@ class GoNotDelivered:
 PageReceipt = PageRequest | QuestionRequestReceipt | UnparkNoChangeReceipt
 PageActivity = PageFeedback | PageReceipt
 ListEvent = (FieldChange | TagsChanged | QuestionAnswered | ReturnedAnswer | QuestionClosed | MarkedRead | Reopened
-             | Unparked | ReviewLinksChanged | EvidenceCopyRemoved | AskOpened | AskWithdrawn | GoGiven | GoStateChanged
-             | GoNotDelivered | PageActivity)
+             | Unparked | ReviewLinksChanged | EvidenceCopyRemoved | AskOpened
+             | AskWithdrawn | GoGiven | GoStateChanged | GoNotDelivered | PageActivity)
 LogContent = str | ListEvent
 
 
@@ -2145,10 +2150,23 @@ def open_asks(item: ListItem) -> tuple[Ask, ...]:
     return tuple(ask for ask in item.asks if ask.is_open)
 
 
+def _validate_item_text(item: ListItem) -> None:
+    _line(item.title, "title")
+    if item.needs_me_sentence:
+        _line(item.needs_me_sentence, "Needs me sentence")
+    if item.state is ItemState.CLOSED:
+        _validate_closing_words(item.closing_words)
+    if item.state is ItemState.DELIVERED and isinstance(item.report, ListReport):
+        _line(item.next_step, "how to try the repair")
+    for name, value in (("next_step", item.next_step), ("latest_status", item.latest_status),
+                        ("evidence", item.evidence), ("done_when", item.done_when)):
+        _ = _field_text(value, name)
+
+
 def _validate(item: ListItem) -> None:
     if item.number < 1:
         raise ListError("number must be positive")
-    _line(item.title, "title")
+    _validate_item_text(item)
     _ = staff_id(item.owner, "owner")
     _ = staff_id(item.producer, "producer")
     _validate_unit(item.unit)
@@ -2156,8 +2174,6 @@ def _validate(item: ListItem) -> None:
         raise ListError("invalid item state")
     if not item.marks.issubset(ItemMark):
         raise ListError("invalid item mark")
-    if item.needs_me_sentence:
-        _line(item.needs_me_sentence, "Needs me sentence")
     if item.work_group:
         _line(item.work_group, "work group")
     _ = _start_delay(item.start_delay_hours)
@@ -2183,9 +2199,7 @@ def _validate(item: ListItem) -> None:
         raise ListError("a schedule requires the Scheduled state and a start and words")
     if item.schedule is not NoSchedule.UNSET and item.parked_until is not NoTimestamp.UNSET:
         raise ListError("a Scheduled item cannot be parked")
-    if item.state == ItemState.CLOSED:
-        _validate_closing_words(item.closing_words)
-    elif item.closing_words:
+    if item.state is not ItemState.CLOSED and item.closing_words:
         raise ListError("only a Closed item can have closing words")
     _validate_dependencies(item.blocked_by, item.number)
     _validate_related(item.related_to, item.number)
@@ -2203,12 +2217,7 @@ def _validate(item: ListItem) -> None:
                 item.report.kind is not ReportKind.VALIDATION or item.report.submission_scope
                 or start.first_result_index < 0):
             raise ListError("invalid validation log position")
-    if item.state == ItemState.DELIVERED and isinstance(item.report, ListReport):
-        _line(item.next_step, "how to try the repair")
-    for name, value in (("next_step", item.next_step), ("latest_status", item.latest_status),
-                        ("evidence", item.evidence), ("done_when", item.done_when),
-                        ("description", item.description)):
-        _ = _field_text(value, name)
+    _ = _field_text(item.description, "description")
     seen_runs: set[str] = set()
     seen_logs: set[int] = set()
     for delivery in item.run_deliveries:
@@ -3045,7 +3054,21 @@ def _state_with_marks(item: ListItem) -> str:
 def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_producer: staff.StaffId | None = None) -> None:
     _validate(item)
     _check_tag_count(item.tags)
+    text = _item_text(item)
     before = _folder_stamp(store.folder())
+    _publish_item(store, item, text, previous_producer=previous_producer)
+    _record_handoffs(store.owner, item, before)
+
+
+def _publish_item(store: record_store.NumberedRecords, item: ListItem, text: record_store.RecordText, *,
+                  previous_producer: staff.StaffId | None = None) -> None:
+    store.record_list_publication()
+    with goal.list_item_change(store.owner, item.id, item.producer, _goal_status(item), previous_producer,
+                               same_item=_same_list_item):
+        store.write(item.id, text.fields, text.body)
+
+
+def _item_text(item: ListItem) -> record_store.RecordText:
     fields = {"id": item.id, "number": str(item.number), "title": item.title,
               "owner": item.owner, "producer": item.producer, "unit": item.unit, "state": item.state.value,
               "next_check": next_check_text(item.next_check), "eta": eta_text(item.eta),
@@ -3108,11 +3131,7 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
                                           ("done_when", item.done_when, "Log", log)):
         fields[key + "_length"] = str(len(text))
         body += record_store.section(heading) + following
-    store.record_list_publication()
-    with goal.list_item_change(store.owner, item.id, item.producer, _goal_status(item), previous_producer,
-                               same_item=_same_list_item):
-        store.write(item.id, fields, body)
-    _record_handoffs(store.owner, item, before)
+    return record_store.RecordText(fields, body)
 
 
 def records(keeper: staff.StaffId, *, include_closed: bool = False,
@@ -4892,7 +4911,7 @@ def moved_report_candidate(keeper: staff.StaffId, evidence_key: str) -> investig
 def _with_change_verdict(item: ListItem, key: str, words: str) -> ListItem:
     previous = next((saved for entry in reversed(item.log) if isinstance(saved := entry.what, ChangeVerdict)
                      and saved.evidence_key == key), None)
-    if previous is not None and previous.words == words:
+    if previous is not None and picture_links.same_words(previous.words, words):
         return item
     moment = now()
     return replace(item, log=(*item.log, ItemChange(moment, ChangeVerdict(key, words), _CHANGE_VERDICT_SOURCE)),
@@ -5392,6 +5411,157 @@ def clean_evidence(keeper: staff.StaffId, *, source: str) -> tuple[int, int]:
             _save(store, replace(item, evidence=cleaned, updated=moment, log=(*item.log, *entries)))
             changed += 1
     return changed, unchanged
+
+
+@dataclass(frozen=True)
+class ListPictureLinksChanged:
+    keeper: staff.StaffId
+    item: str
+    deleted_pictures: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PictureLinkCleanupFailure:
+    keeper: staff.StaffId
+    item: str
+    reason: str
+
+    def message(self) -> str:
+        return f"{self.item} ({self.keeper}): {self.reason}"
+
+
+@dataclass(frozen=True)
+class PictureLinkCleanup:
+    changes: tuple[ListPictureLinksChanged, ...] = ()
+    failures: tuple[PictureLinkCleanupFailure, ...] = ()
+
+
+_LOG_LINK_REFERENCES = frozenset(("source_key", "exchange_id", "request", "go_id", "keys", "delivered_change"))
+
+
+def _map_legacy_log_text(content: LegacyFieldChange, transform: Callable[[str], str]) -> str:
+    if content.action in ("Added", "Updated"):
+        return picture_links.map_quoted_text(content.note, transform)
+    return transform(content.note)
+
+
+def _map_log_text(value: object, transform: Callable[[str], str]) -> object:
+    if isinstance(value, str):
+        return transform(value)
+    if isinstance(value, dict):
+        return {key: text if key in _LOG_LINK_REFERENCES else _map_log_text(text, transform)
+                for key, text in cast(dict[str, object], value).items()}
+    if isinstance(value, tuple):
+        return tuple(_map_log_text(text, transform) for text in cast(tuple[object, ...], value))
+    if isinstance(value, list):
+        return [_map_log_text(text, transform) for text in cast(list[object], value)]
+    return value
+
+
+def _rewrite_item_picture_links(item: ListItem, rewrite: Callable[[str], picture_links.RewrittenPictureLinks]
+                                ) -> tuple[ListItem, tuple[str, ...]]:
+    pictures: list[str] = []
+
+    def clean(text: str) -> str:
+        change = rewrite(text)
+        pictures.extend(change.deleted_pictures)
+        return change.text
+
+    def read_schedule(raw: object) -> Schedule:
+        return _read_schedule(raw, lambda: item.schedule.run_allowance if isinstance(item.schedule, ScheduledSeries)
+                              else series_run_limit())
+
+    def clean_request_words(text: str) -> str:
+        return picture_links.map_request_words(text, clean)
+
+    def clean_log(entry: ItemChange) -> ItemChange:
+        event = entry.what
+        if isinstance(event, LegacyFieldChange):
+            note = _map_legacy_log_text(event, clean)
+            if note == event.note:
+                return entry
+            saved = {"note": note}
+        elif isinstance(event, ChangeVerdict):
+            words = clean(event.words)
+            return replace(entry, what=ChangeVerdict(event.evidence_key, words)) if words != event.words else entry
+        elif isinstance(event, TagsChanged):
+            tags = tuple(dict.fromkeys(Tag(clean(tag.text)) for tag in event.tags))
+            return replace(entry, what=TagsChanged(tags)) if tags != event.tags else entry
+        elif isinstance(event, str):
+            text = clean(event)
+            if text != event and not isinstance(entry, ImageAnswerChange):
+                _log_line(text, "log text")
+            return replace(entry, what=text) if text != event else entry
+        else:
+            fields = _log_content(event)
+            transform = clean_request_words if isinstance(event, PageActivity) else clean
+            saved = cast(dict[str, object], _map_log_text(fields, transform))
+            if saved == fields:
+                return entry
+        line = "- " + json.dumps({"time": entry.time.isoformat(), "source": entry.source, **saved}, ensure_ascii=False)
+        changed = _read_log_line(line, item.number, read_schedule)
+        if type(changed.what) is not type(event):
+            raise ListError("picture link cleanup changed the Log entry type")
+        return changed
+
+    changed = replace(item, title=clean(item.title), next_step=clean(item.next_step),
+                      latest_status=clean(item.latest_status), evidence=clean(item.evidence),
+                      done_when=clean(item.done_when), needs_me_sentence=clean(item.needs_me_sentence),
+                      closing_words=clean(item.closing_words), log=tuple(clean_log(entry) for entry in item.log))
+    return changed, tuple(pictures)
+
+
+def _save_picture_link_cleanup(store: record_store.NumberedRecords, item: ListItem) -> None:
+    _validate_item_text(item)
+    # The handoff keys stay the same. A later index read can refresh the folder stamp.
+    _publish_item(store, item, _item_text(item))
+
+
+def clean_picture_links(candidate: Callable[[bytes], bool], rewrite: Callable[[str], picture_links.RewrittenPictureLinks],
+                        *, write: bool) -> PictureLinkCleanup:
+    """Find and clean picture links in every List folder."""
+    root = record_store.state_root()
+    if not record_store.saved_path_exists(root):
+        return PictureLinkCleanup()
+    changes: list[ListPictureLinksChanged] = []
+    failures: list[PictureLinkCleanupFailure] = []
+    seen: set[Path] = set()
+    with record_store.list_destination_lock() if write else nullcontext():
+        for owner in sorted(root.iterdir()):
+            if owner.is_symlink() or not owner.is_dir():
+                continue
+            store = _store(staff.StaffId(owner.name))
+            folder = store.folder()
+            if not folder.is_dir() or (physical := record_store.folder_identity(folder)) in seen:
+                continue
+            seen.add(physical)
+            with store.locked() if write else nullcontext():
+                with os.scandir(folder) as scan:
+                    entries = sorted(scan, key=lambda entry: entry.name)
+                for entry in entries:
+                    identity = entry.name.removesuffix(".md")
+                    if identity == entry.name or not store.valid_id(identity):
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        with open(entry.path, "rb") as stream:
+                            text = stream.read()
+                        if not candidate(text):
+                            continue
+                        fields, body = store.parse_text(identity, text.decode())
+                        item = _read_item(store, identity, fields, body)
+                        changed, pictures = _rewrite_item_picture_links(item, rewrite)
+                        if not pictures:
+                            continue
+                        if write:
+                            _save_picture_link_cleanup(store, changed)
+                        changes.append(ListPictureLinksChanged(store.owner, identity, pictures))
+                    except (OSError, ValueError, RecursionError, staff.StaffRefused) as error:
+                        reason = " ".join(str(error).removeprefix(f"{identity}: ").splitlines())
+                        failures.append(PictureLinkCleanupFailure(store.owner, identity, reason))
+    return PictureLinkCleanup(tuple(sorted(changes, key=lambda row: (row.keeper, int(row.item[1:])))),
+                              tuple(sorted(failures, key=lambda row: (row.keeper, int(row.item[1:])))))
 
 
 def schedule_revision(schedule: Schedule) -> str:
@@ -6808,9 +6978,9 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             _open(item)
         if isinstance(page_edit, PageRequest):
             if page_edit.action == "edit-description":
-                if item_description(item) != page_edit.form_words:
+                if not picture_links.same_words(item_description(item), page_edit.form_words):
                     raise ListError("The description changed. Check the current description before saving.")
-            elif item.title != page_edit.form_words:
+            elif not picture_links.same_words(item.title, page_edit.form_words):
                 raise ListError("The title changed. Check the current title before saving.")
         state = changes.get("state", item.state)
         if state is ItemState.CLOSED and not type_only:
@@ -7467,8 +7637,10 @@ def queue_text(rows: Iterable[QueueRow]) -> str:
 
 def _unread_log_content(content: LogContent) -> str | dict[str, object]:
     if isinstance(content, LegacyFieldChange):
-        return content.note
-    return content if isinstance(content, str) else _log_content(content)
+        return _map_legacy_log_text(content, picture_links.for_update_fingerprint)
+    if isinstance(content, str):
+        return picture_links.for_update_fingerprint(content)
+    return cast(dict[str, object], _map_log_text(_log_content(content), picture_links.for_update_fingerprint))
 
 
 _WORKING_CHANGE = FieldChange("Updated", {"state": ItemState.WORKING})
@@ -8158,7 +8330,7 @@ def save_priority_words(keeper: staff.StaffId, identity: str, request: str, word
         item = load(keeper, identity)
         previous = action_words_notice(item, request)
         if isinstance(previous, PageFeedback):
-            if previous.form_words != words:
+            if not picture_links.same_request_words((previous.form_words, words)):
                 raise ListError("this request already has different words")
             settled = _settle_priority_words(store, item, previous, staff.RefuseUnappliedPriority.REQUEST)
             return PriorityWordsSubmission(settled, new_request=False)
@@ -8214,12 +8386,12 @@ def _previous_page_request(
                     target = _request_parking(recorded[0])
             if target != request.parked_until:
                 raise ListError("this request already has a different parking time")
-            if key.form_words != request.form_words:
+            if not picture_links.same_request_words((key.form_words, request.form_words)):
                 raise ListError("this request already has a different action or words")
         elif key.action == request.action and request.action == "unpark":
-            if key.form_words != request.form_words:
+            if not picture_links.same_request_words((key.form_words, request.form_words)):
                 raise ListError("this request already has a different action or words")
-        elif key != request:
+        elif not key.matches(request):
             raise ListError("this request already has a different action or words")
     return previous
 
@@ -8450,7 +8622,8 @@ def _prepared_question_receiver(path: Path, request: PageRequest, routing: ListQ
         saved = delivery_state.read_fields(path)
     except FileNotFoundError:
         return ListQuestionRoute.CURRENT
-    if saved.get("request") != _request_fields(request):
+    prepared = saved.get("request")
+    if prepared != _request_fields(request):
         raise ListError("this request already has a different action or words")
     recipient = question_record.read_recipient(saved)
     if recipient is question_record.DefaultQuestionRecipient.PAGE:
@@ -8488,7 +8661,7 @@ def ask_question(keeper: staff.StaffId, identity: str, request: PageRequest,
                 return change_page.NoMessageDelivery()
             recipient = question.recipient_id(keeper)
             delivery = _claim_question(_ListQuestionStore(keeper, request, ask_recipient=recipient),
-                                       item, request.words, recipient, status)
+                                       item, question.words, recipient, status)
             with suppress(OSError):
                 preparation.unlink()
             return delivery
@@ -8509,7 +8682,8 @@ def ask_question(keeper: staff.StaffId, identity: str, request: PageRequest,
         _require_question_receiver(shown, receiver)
         questions = _ListQuestionStore(keeper, request, ask_recipient=receiver.identity, followup=followup)
         open_question = next((question for question in item.questions if question.answer is None
-                              and question.words == request.words and question.recipient_id(keeper) == receiver.identity), None)
+                              and question.words == request.words
+                              and question.recipient_id(keeper) == receiver.identity), None)
         if open_question is not None:
             questions.save_request(item, request, open_question)
         elif item.question_kind is not NoQuestionItem.ORDINARY and item.state is not ItemState.WORKING and not followup:
@@ -8518,7 +8692,8 @@ def ask_question(keeper: staff.StaffId, identity: str, request: PageRequest,
             record = {"request": _request_fields(request), "receiver_name": receiver.name,
                       **question_record.recipient_fields(receiver.recipient)}
             write_text_atomic(preparation, json.dumps(record) + "\n", new_file_mode=0o600)
-        delivery = _claim_question(questions, item, request.words, receiver.recipient, status)
+        delivery = _claim_question(questions, item, open_question.words if open_question is not None else request.words,
+                                   receiver.recipient, status)
         with suppress(OSError):
             preparation.unlink()
         return delivery
@@ -8673,8 +8848,12 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
         with store.locked():
             current = load(keeper, identity)
             latest = feedback_requests(current).get(request)
-            if latest is None or latest != feedback:
+            if latest is None:
                 return
+            # The delivery result keeps the latest words after cleanup.
+            if replace(latest, words=feedback.words, form_words=feedback.form_words) != feedback:
+                return
+            result = replace(result, words=latest.words, form_words=latest.form_words)
             moment = now()
             if latest.action is ReportVerdict.NOT_FIXED or latest.studio_save_notice:
                 log = tuple(replace(entry, what=result) if entry.what == latest else entry for entry in current.log)

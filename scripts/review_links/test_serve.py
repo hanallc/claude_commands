@@ -9827,6 +9827,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn('The fixture cleanup failed.', deliveries[0].message)
 
     def test_review_does_not_close_the_feature_log_when_verdict_preparation_fails(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
         case = self.review_fixture(changes=1, feature_project=True)
         key = 'page-owner/C1'
         self.propose_feature(key)
@@ -9853,6 +9855,38 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(cache.get().records[key].state, review_items.ReviewState.OPEN)
                     self.assertIn(status, (400, 503), body)
                     self.assertIn(b'could not be saved', body)
+
+            with self.subTest(operation='read picture answers for a Not works verdict'):
+                keeper = fixture_member('producer', name='morty')
+                item = the_list.add(keeper.id, 'Check the picture', owner=case.fixture.unit.id,
+                                    source='nate', changes={})
+                shot = case.fixture.temporary / 'picture.png'
+                _ = shot.write_bytes(base64.b64decode(PNG))
+                directory = images.images_root(case.root)
+                identity = image_store.register_file(shot, directory, 'Picture to delete')['id']
+                words = f'Check {images.PAGE_PATH}#image={identity}.'
+                _ = the_list.file_change_verdict_report(item.id, key, words, title=item.title)
+                images.delete(case.root, identity)
+                answers, = directory.glob(f'*{identity}.json')
+                saved_answers = answers.read_bytes()
+                answers.unlink()
+                answers.mkdir()
+                form = case.card_body(cache.get(), key, 'not works', words)
+
+                status, body = self.post(review_page.PAGE_PATH, form)
+                self.assertEqual(status, 400, body)
+                self.assertIn(b'Cannot check the picture links. Try again.', body)
+                page = change_page.ReviewPage(case.fixture.review_list, case.fixture.production, ('C1',), '')
+                self.assertIsInstance(case.status.slots(page, 'C1').verdict, change_page.NoDelivery)
+                self.assertEqual(case.status.request_attempts, {})
+                self.assertEqual(case.fixture.review_list.read_bytes(), before)
+
+                answers.rmdir()
+                _ = answers.write_bytes(saved_answers)
+                status, body = self.post(review_page.PAGE_PATH, form)
+                self.assertEqual(status, 200, body)
+                self.assertTrue(case.fixture.delivery_done.wait(TEST_HANG_GUARD_SECS))
+                self.assertEqual(case.fixture.proposal(key)['status'], 'dropped')
 
     def test_review_can_return_a_change_after_its_verdict_replace_fails(self) -> None:
         case = self.review_fixture(changes=1, feature_project=True)

@@ -53,6 +53,15 @@ from scripts.statusline import counts_row, rebuild_row
 
 
 class ListPageTests(ListPageFixture):
+    def register_picture_links(self, *titles: str) -> tuple[str, ...]:
+        from scripts.review_links.test_review_submissions import PNG
+
+        shot = self.root / "picture.png"
+        _ = shot.write_bytes(base64.b64decode(PNG))
+        directory = images.images_root(self.root / "reviews")
+        return tuple(f"{images.PAGE_PATH}#image={image_store.register_file(shot, directory, title)['id']}"
+                     for title in titles)
+
     def test_replacing_a_stopped_chrome_closes_it(self) -> None:
         process = self.enterContext(launch(["sh", "-c", "exit 7"]))
         self.assertEqual(process.wait(5), 7)
@@ -3044,6 +3053,15 @@ window.fetch=()=>new Promise(resolve=>{
  await ready(()=>form.hidden && title()==='Keep my title draft','the saved title');
 """)
         self.assertEqual(the_list.load(MORTY.id, target.id).title, 'Keep my title draft')
+
+        with self.subTest(title="a newer title names a different picture"):
+            first, second = self.register_picture_links("First picture", "Second picture")
+            item = self.add(f"Check {first}")
+            fields = self.fields(item, "edit-title", words=json.dumps([item.title, "Keep my draft"]))
+            current = the_list.update(MORTY.id, item.id, {"title": f"Check {second}"}, source="morty")
+            with self.assertRaisesRegex(the_list.ListError, "The title changed"):
+                _ = list_page.save_action(self.root / "reviews", urlencode(fields))
+            self.assertEqual(the_list.load(MORTY.id, item.id), current)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_item_dialog_refreshes_after_a_refused_mark_read(self) -> None:
@@ -6755,6 +6773,158 @@ window.fetch=(url,options)=>{
             send.assert_called_once()
             self.assertEqual(send.call_args.args[2], message)
 
+        with self.subTest(retry="legacy trimmed words after picture cleanup"):
+            item = self.add("Remove the picture report")
+            words = "Check /console/images.html#image=abcdef123456"
+            fields = self.fields(item, "remove", words=f"  {words}  ")
+            notice = the_list.PageItemNotice(fields["request"], words, "remove", words)
+            _ = the_list.close(MORTY.id, item.id, "Removed by nate on the List page.",
+                               source=the_list.PAGE_SOURCE, notice=notice)
+            with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}), redirect_stdout(io.StringIO())):
+                self.assertEqual(images.main(["clean-links", "--write"]), 0)
+            saved = the_list.load(MORTY.id, item.id)
+            _ = list_page.submit(root, urlencode(fields))
+            self.assertEqual(the_list.load(MORTY.id, item.id), saved)
+            with self.assertRaisesRegex(the_list.ListError, "this request already has a different action or words"):
+                _ = list_page.submit(root, urlencode({**fields, "words": "Check a different report."}))
+
+        with self.subTest(retry="literal picture words and a live picture link"):
+            link, = self.register_picture_links("Keep this picture")
+            item = self.add("Remove the picture report")
+            fields = self.fields(item, "remove", words=f"  Check {link}  ")
+            notice = the_list.PageItemNotice(fields["request"], "Removed.", "remove", "Check (picture link)")
+            closed = the_list.close(MORTY.id, item.id, "Removed by nate on the List page.",
+                                    source=the_list.PAGE_SOURCE, notice=notice)
+            with self.assertRaisesRegex(the_list.ListError, "this request already has a different action or words"):
+                _ = list_page.submit(root, urlencode(fields))
+            self.assertEqual(the_list.load(MORTY.id, item.id), closed)
+
+        for separator in (" and ", ""):
+            with self.subTest(retry="delete only the second picture", separator=separator):
+                first, second = self.register_picture_links("First picture", "Second picture")
+                first_id, second_id = (link.split("=")[-1] for link in (first, second))
+                if separator:
+                    images.delete(root, first_id)
+                else:
+                    second = "https://example.invalid" + second
+                item = self.add("Remove the picture report")
+                words = f"Check {first}{separator}{second}"
+                fields = self.fields(item, "remove", words=f"  {words}  ")
+                notice = the_list.PageItemNotice(fields["request"], words, "remove", words)
+                _ = the_list.close(MORTY.id, item.id, "Removed by nate on the List page.",
+                                   source=the_list.PAGE_SOURCE, notice=notice)
+                images.delete(root, second_id)
+                saved = the_list.load(MORTY.id, item.id)
+                receipt = the_list.remove_receipt(saved, fields["request"])
+                assert isinstance(receipt, the_list.PageFeedback)
+                self.assertEqual(receipt.form_words, f"Check {first}{separator}(picture deleted)")
+                _ = list_page.submit(root, urlencode(fields))
+                self.assertEqual(the_list.load(MORTY.id, item.id), saved)
+
+        with self.subTest(retry="the saved link names an intermediate replacement"):
+            original, intermediate = self.register_picture_links("Picture", "Picture")
+            intermediate_id = intermediate.split("=")[-1]
+            directory = images.images_root(root)
+            item = self.add("Remove the replaced picture report")
+            words = f"Check {original}"
+            fields = self.fields(item, "remove", words=f"  {words}  ")
+            notice = the_list.PageItemNotice(fields["request"], words, "remove", words)
+            _ = the_list.close(MORTY.id, item.id, "Removed by nate on the List page.",
+                               source=the_list.PAGE_SOURCE, notice=notice)
+            record = image_store.read_record(directory / intermediate_id)
+            self.assertEqual(images.replace_older_copies(root, record), (original.split("=")[-1],))
+            newest, = self.register_picture_links("Picture")
+            # Simulate a replacement that stops before the List cleanup.
+            answers = image_store.new_answers(record)
+            answers["replaced_by"] = newest.split("=")[-1]
+            image_store.write_answers(directory, answers)
+            shutil.rmtree(directory / intermediate_id)
+            saved = the_list.load(MORTY.id, item.id)
+            receipt = the_list.remove_receipt(saved, fields["request"])
+            assert isinstance(receipt, the_list.PageFeedback)
+            self.assertEqual(receipt.form_words, f"Check {intermediate}")
+            _ = list_page.submit(root, urlencode(fields))
+            self.assertEqual(the_list.load(MORTY.id, item.id), saved)
+
+        for layout in ("nested array", "object keys"):
+            with self.subTest(retry="JSON words after picture cleanup", layout=layout):
+                first, second = self.register_picture_links("First JSON picture", "Second JSON picture")
+                words = (json.dumps(["Check", [first, [second]]]) if layout == "nested array"
+                         else json.dumps([{first: "First region", second: "Second region"}]))
+                item = self.add("Remove the JSON picture report")
+                fields = self.fields(item, "remove", words=words)
+                notice = the_list.PageItemNotice(fields["request"], words, "remove", words)
+                _ = the_list.close(MORTY.id, item.id, "Removed by nate on the List page.",
+                                   source=the_list.PAGE_SOURCE, notice=notice)
+                for link in (first, second):
+                    images.delete(root, link.split("=")[-1])
+                saved = the_list.load(MORTY.id, item.id)
+                receipt = the_list.remove_receipt(saved, fields["request"])
+                assert isinstance(receipt, the_list.PageFeedback)
+                self.assertEqual(receipt.form_words, words.replace(first, "(picture deleted)").replace(
+                    second, "(picture deleted)"))
+                _ = list_page.submit(root, urlencode(fields))
+                if layout == "object keys":
+                    changed = words.replace("First region", "Different region")
+                    with self.assertRaisesRegex(the_list.ListError, "this request already has a different action or words"):
+                        _ = list_page.submit(root, urlencode({**fields, "words": changed}))
+                self.assertEqual(the_list.load(MORTY.id, item.id), saved)
+
+        for chain in ("invalid chain", "live replacement with unreadable answers"):
+            with self.subTest(retry=chain):
+                original, replacement = self.register_picture_links(chain, chain)
+                old_id, new_id = (link.split("=")[-1] for link in (original, replacement))
+                directory = images.images_root(root)
+                item = self.add("Remove the picture report")
+                words = f"Check {original}"
+                fields = self.fields(item, "remove", words=words)
+                notice = the_list.PageItemNotice(fields["request"], words, "remove", words)
+                _ = the_list.close(MORTY.id, item.id, "Removed by nate on the List page.",
+                                   source=the_list.PAGE_SOURCE, notice=notice)
+                if chain == "invalid chain":
+                    answers = image_store.new_answers(image_store.read_record(directory / old_id))
+                    answers["replaced_by"] = "invalid"
+                    image_store.write_answers(directory, answers)
+                    shutil.rmtree(directory / old_id)
+                    with redirect_stdout(io.StringIO()):
+                        self.assertEqual(images.main(["clean-links", "--write"]), 0)
+                    expected = "Check (picture deleted)"
+                else:
+                    newer = image_store.read_record(directory / new_id)
+                    self.assertEqual(images.replace_older_copies(root, newer), (old_id,))
+                    image_store.write_answers(directory, image_store.new_answers(newer))
+                    answer_file, = directory.glob(f"*{new_id}.json")
+                    answer_file.unlink()
+                    answer_file.mkdir()
+                    expected = f"Check {replacement}"
+                saved = the_list.load(MORTY.id, item.id)
+                receipt = the_list.remove_receipt(saved, fields["request"])
+                assert isinstance(receipt, the_list.PageFeedback)
+                self.assertEqual(receipt.form_words, expected)
+                _ = list_page.submit(root, urlencode(fields))
+                self.assertEqual(the_list.load(MORTY.id, item.id), saved)
+
+        for mismatch in ('form words', 'later JSON token'):
+            with self.subTest(retry='different text with unreadable picture answers', mismatch=mismatch):
+                link, = self.register_picture_links('Picture to delete')
+                identity = link.split('=')[-1]
+                item = self.add('Remove the picture report')
+                fields = self.fields(item, 'remove')
+                words = json.dumps([f'Check {link}', 'Keep the first report.'])
+                notice = the_list.PageItemNotice(fields['request'], words, 'remove', 'Keep the first report.')
+                closing_words = 'Removed by nate on the List page.'
+                _ = the_list.close(MORTY.id, item.id, closing_words, source=the_list.PAGE_SOURCE, notice=notice)
+                images.delete(root, identity)
+                saved = the_list.load(MORTY.id, item.id)
+                answers, = images.images_root(root).glob(f'*{identity}.json')
+                answers.unlink()
+                answers.mkdir()
+                changed = (replace(notice, form_words='Keep a different report.') if mismatch == 'form words'
+                           else replace(notice, words=words.replace('first report', 'different report')))
+                with self.assertRaisesRegex(the_list.ListError, 'this request already has a different action or words'):
+                    _ = the_list.close(MORTY.id, item.id, closing_words, source=the_list.PAGE_SOURCE, notice=changed)
+                self.assertEqual(the_list.load(MORTY.id, item.id), saved)
+
     def test_list_adds_the_next_number_after_a_page_remove(self) -> None:
         first = self.add("Keep the first item", number=206)
         removed = self.add("Remove the highest item", number=207)
@@ -9225,6 +9395,44 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertIsInstance(saved.log[-2].what, the_list.QuestionRequestReceipt)
         self.assertEqual(saved.log[-1].what, the_list.MarkedRead())
 
+        def ask_about(first: str, second: str) -> None:
+            item = self.add("Check both pictures")
+            questions = [f"What changed in {link}?" for link in (first, second)]
+            status = change_page.DeliveryStatus(root)
+
+            def submit(words: str) -> change_page.MessageDelivery:
+                current = the_list.load(MORTY.id, item.id)
+                request = self.fields(current, "question", words=words)
+                sent = list_page.submit(root, urlencode(request), status)
+                assert isinstance(sent, list_page.ListQuestionDelivery)
+                delivery = sent.delivery
+                if isinstance(delivery, change_page.PageQuestionSend) and isinstance(delivery.job, change_page.QuestionJob):
+                    _ = delivery.job.release()
+                return delivery
+
+            _ = submit(questions[0])
+            delivery = submit(questions[1])
+            saved = the_list.load(MORTY.id, item.id)
+            self.assertEqual([(question.question_id, question.words) for question in saved.questions],
+                             list(zip(("Q1", "Q2"), questions, strict=True)))
+            self.assertIn(questions[1], delivery.message)
+
+        first, second = self.register_picture_links("First picture", "Second picture")
+        with self.subTest(question="a new question names a different picture"):
+            ask_about(first, second)
+
+        directory = images.images_root(root)
+        with self.subTest(question="fresh questions name different steps in a replacement"):
+            older, newer = self.register_picture_links("Replace this picture", "Replace this picture")
+            _ = images.replace_older_copies(root, image_store.read_record(directory / newer.split("=")[-1]))
+            ask_about(older, newer)
+            ask_about(newer, older)
+
+        with self.subTest(question="the picture folder is a file"):
+            _ = directory.rename(self.root / "saved-pictures")
+            _ = directory.write_text("The picture store is unavailable.")
+            ask_about(first, second)
+
     def test_words_actions_keep_updates_that_arrive_after_render_unread(self) -> None:
         root = self.root / "reviews"
         for action in ("question", "tell"):
@@ -9701,6 +9909,25 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                     list_page.deliver(list_page.submit(root, fields, status))
                     send.assert_not_called()
                 self.assertEqual(the_list.load(MORTY.id, item.id).questions, current.questions)
+
+        with self.subTest(retry="prepared question names the replacement picture"):
+            old, new = self.register_picture_links("Replace the picture", "Replace the picture")
+            directory = images.images_root(root)
+            _ = images.replace_older_copies(root, image_store.read_record(directory / new.split("=")[-1]))
+            item = self.add("Keep the words of the prepared Ask")
+            words = f"Check {new}"
+            fields = self.fields(item, "question", words=words)
+            target = the_list.list_question_target(MORTY.id, item, MORTY.id)
+            saved = target.saved(question_record.Question("Q1", NOW.isoformat(), words))
+            path = status.path(saved.page(), saved.source.row)
+            path.mkdir()
+            with self.assertRaisesRegex(question_record.AnswerRefused, "cannot read the question delivery record"):
+                _ = list_page.submit(root, urlencode(fields), status)
+            path.rmdir()
+            before = the_list.load(MORTY.id, item.id)
+            with self.assertRaisesRegex(the_list.ListError, "this request already has a different action or words"):
+                _ = list_page.submit(root, urlencode({**fields, "words": f"Check {old}"}), status)
+            self.assertEqual(the_list.load(MORTY.id, item.id), before)
 
     def test_restart_resends_a_ready_question_from_before_the_keeper_flag(self) -> None:
         root = self.root / "reviews"

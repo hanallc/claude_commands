@@ -34,7 +34,7 @@ from scripts.review_links import new_item_dialog, page_frame, page_version, past
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
 from scripts.review_links.review_page import linked_review_keys as linked_review_keys, review_detail_keys
 from scripts.review_links import review_save_bug, search_fold, settings_page, staff_names, studio_page
-from scripts.review_links import question_record
+from scripts.review_links import picture_links, question_record
 from scripts.review_links.review_actions import ListFeedbackDelivery as ListFeedbackDelivery
 from scripts.statusline import rebuild_row
 
@@ -3198,7 +3198,7 @@ def _submit_ask(keeper: staff.StaffId, identity: str, request: the_list.PageRequ
                         and entry.what.request.request == request.request), None)
         if receipt is None:
             return the_list.ask_question(keeper, identity, request, status, shown=shown, seen=seen)
-        if receipt.request != request:
+        if not receipt.request.matches(request):
             raise the_list.ListError("this request already has a different action or words")
         return _replay_ask(keeper, item, receipt, status)
 
@@ -3585,7 +3585,7 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
             message = receipt.words
             trimmed = words.strip()
             legacy_words = submitted.receipt_words(action, trimmed) if submitted.scope else trimmed
-            if legacy_words == receipt.form_words:
+            if picture_links.same_request_words((receipt.form_words, legacy_words)):
                 saved_words = legacy_words
         notice = the_list.PageItemNotice(request, message, "remove", saved_words, recipient=recipient)
         changed = the_list.close(keeper, identity, words or "Closed by nate on the Studio.", source=the_list.PAGE_SOURCE,

@@ -6,10 +6,13 @@ import json
 import re
 import secrets
 import shutil
+import stat
 import tempfile
 from collections.abc import Iterator
+from contextlib import suppress
 from datetime import UTC, datetime
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
@@ -177,6 +180,37 @@ def read_answers(directory: Path, identity: str) -> ImageAnswers:
             saved["words"] = words
         answers["attempts"][key] = saved
     return answers
+
+
+@dataclass(frozen=True)
+class LivePicture:
+    identity: str
+
+
+class PictureUnavailable(Enum):
+    DELETED = "no picture or live replacement"
+
+
+def picture_replacement_chain(directory: Path, identity: str) -> Iterator[str]:
+    """Yield each picture ID before reading its answers for the next ID."""
+    seen: set[str] = set()
+    while identity and identity not in seen:
+        seen.add(identity)
+        yield identity
+        try:
+            identity = read_answers(directory, identity).get("replaced_by", "")
+        except (FileNotFoundError, ValueError):
+            return
+
+
+def picture_link_destination(directory: Path, identity: str) -> LivePicture | PictureUnavailable:
+    """Find the first picture still present in the replacement chain."""
+    for current in picture_replacement_chain(directory, identity):
+        # Replacement saves the answers before it removes the picture folder.
+        with suppress(FileNotFoundError):
+            if stat.S_ISDIR((directory / current).lstat().st_mode):
+                return LivePicture(current)
+    return PictureUnavailable.DELETED
 
 
 def approved_at(identity: str) -> datetime | None:
