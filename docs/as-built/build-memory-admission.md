@@ -695,7 +695,9 @@ For example, the row shows `natedev: memory pressure · mac: busy` when both con
 When a current Mac assignment blocks a candidate with an overlapping scope, the candidate names the run that holds the assignment.
 The reason marks cleanup when the submitting owner has ended or the final report shows pending cleanup.
 The queue sends the same reason to `PlacementWait` and the waiting row, including rows with only a Mac candidate.
-The reason clears after settlement. Retry decisions and Mac busy holds use the original eligibility.
+Publication checks that the assignment still holds the Mac. Settlement clears the reason before the next placement pass.
+A candidate can show a busy hold from an earlier waiter. Retry decisions and Mac busy holds use the original eligibility.
+The note and hover use the same wording for AWS spending limits.
 Claude gate rows show the reason for each excluded machine in the existing Because field.
 The feed reads the gate's target selection and the queue's eligibility for each candidate.
 The feed keeps a busy candidate in the waiting row and shows its reason.

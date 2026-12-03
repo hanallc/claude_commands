@@ -1151,6 +1151,11 @@ GATE_SPENDING_REASONS = {"daily_limit": DAILY_SPENDING_LIMIT, "monthly_limit": M
 CLAUDE_GATE_REPOSITORIES = frozenset({"claude", ".claude", "claude_commands"})
 
 
+def candidate_reason_words(reason: str) -> str:
+    """Give the display words for a placement reason."""
+    return placement.PLACEMENT_REASON_TEXT.get(reason, GATE_SPENDING_REASONS.get(reason, reason))
+
+
 def old_claude_gate(step: str, folder: str, project: str = "") -> bool:
     return step in GATE_STEPS and (project in CLAUDE_GATE_REPOSITORIES
                                   or Path(folder).name in CLAUDE_GATE_REPOSITORIES)
@@ -1179,7 +1184,7 @@ def gate_target_reasons(selection: placement.GateTargets | None,
         reason = reason or excluded.get(machine, "")
         if not reason and machine in named:
             continue
-        words = placement.PLACEMENT_REASON_TEXT.get(reason, GATE_SPENDING_REASONS.get(reason, reason))
+        words = candidate_reason_words(reason)
         reasons.append(f"{machine}: {route_reason(words) or GATE_REASON_NOT_RECORDED}")
     return " · ".join(reasons)
 
@@ -2490,7 +2495,7 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
         elif isinstance(state, placement.AllowedHost):
             reason = wait_why(local_cause) if destination.provider == "local" else "eligible"
         else:
-            reason = placement.PLACEMENT_REASON_TEXT.get(state.reason, state.reason)
+            reason = candidate_reason_words(state.reason)
             if destination.provider == "mac" and reason.startswith(MAC_ASSIGNMENT_HOLD_PREFIX):
                 mac_assignment_wait = True
             if reason == placement.PLACEMENT_REASON_TEXT["busy"]:

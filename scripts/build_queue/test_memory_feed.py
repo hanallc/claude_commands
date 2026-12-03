@@ -1498,6 +1498,15 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertIn(f'<span class="wait-note">{expected}</span>', table)
         self.assertIn(expected, "\n".join(tips["waiters"][0]))
 
+    def test_waiting_gate_note_and_hover_explain_the_daily_spending_limit(self) -> None:
+        local, guest, scaler = gate_candidates(placement.TemporaryExclusion("busy"))
+        aws = replace(scaler, destination=replace(scaler.destination, target="claude-aws"),
+                      eligibility=placement.TemporaryExclusion("daily_limit"))
+        page = self.placement_wait_page("/fixture/claude_commands", (local, guest, aws))
+        row, = page["waiters"]
+        self.assertIn("claude-aws: the daily spending limit is reached", row.get("candidate_reasons", ""))
+        self.assertIn("aws: the daily spending limit is reached", row.get("because", ""))
+
     def test_running_gate_reasons_use_saved_eligibility_and_the_actual_machine(self) -> None:
         local, guest, scaler = gate_candidates(placement.AllowedHost())
         aws = replace(scaler, destination=replace(scaler.destination, target="claude-aws"),

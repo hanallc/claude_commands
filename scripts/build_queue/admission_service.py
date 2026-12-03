@@ -3017,7 +3017,8 @@ class AdmissionServer:
         self.execution_evidence: dict[str, execution_identity.ExecutionEvidence] = {}
         self.prerequisites: dict[str, placement.LocalExecutionPrerequisite] = {}
         self.placement_eligibility: dict[str, tuple[placement.CandidateEligibility, ...]] = {}
-        self.mac_assignment_waits: dict[str, dict[placement.PlacementDestination, str]] = {}
+        self.placement_candidate_waits: dict[str, dict[
+            placement.PlacementDestination, str | placement.PlacementAssignment]] = {}
         self.local_hold_holders: dict[str, placement.ResourceHolder] = {}
         self.provider_hold_holders: dict[str, dict[placement.PlacementDestination, placement.ResourceHolder]] = {}
         self.host_probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] = (
@@ -4769,7 +4770,7 @@ class AdmissionServer:
         self._prune_verify_run_slots()
         self.configuration = configuration
         self.pass_stale = False
-        self.mac_assignment_waits.clear()
+        self.placement_candidate_waits.clear()
         if isinstance(self.configuration, gate.UnusableAdmissionConfiguration):
             if self._reload_for_unusable_configuration(self.configuration):
                 return self.configuration
@@ -5114,13 +5115,19 @@ class AdmissionServer:
         return wire.CloudQueueRead(reading.view, reading.explanation, reading.ordered, reading.diagnostics,
             tuple(rows), slots, cloud_gate_stale_pushes=configuration.cloud_gate_stale_pushes, cloud_slots_used=used)
 
-    def _placement_wait_reading(self, reading: records.QueueRead) -> records.QueueRead:
+    def _placement_wait_reading(self, reading: records.QueueRead,
+                                routed: dict[str, wire.PlacementRequest]) -> records.QueueRead:
         candidates = dict(reading.explanation.decided_from.placement_candidates)
         if not candidates:
             return reading
-        published = {(step.pid, step.since): named
-                     for step, (_, row) in zip(reading.view.waiting, reading.ordered, strict=True)
-                     if (named := candidates.get(records.waiter_owner(row), ()))}
+        published: dict[tuple[int, float], tuple[placement.CandidateEligibility, ...]] = {}
+        for step, (_, row) in zip(reading.view.waiting, reading.ordered, strict=True):
+            named = candidates.get(records.waiter_owner(row), ())
+            if not named:
+                continue
+            request = routed.get(row.get("move_id", ""))
+            published[(step.pid, step.since)] = (self._with_placement_candidate_waits(request.episode, named)
+                                                if request is not None else named)
 
         def with_candidates(step: records.WaitingStep) -> records.WaitingStep:
             named = published.get((step.pid, step.since), ())
@@ -5165,7 +5172,7 @@ class AdmissionServer:
                        explanation=replace(reading.explanation, running=tuple(explained)))
 
     def _placement_reading(self, reading: records.QueueRead) -> records.QueueRead:
-        reading = self._local_placement_reading(self._placement_wait_reading(reading))
+        reading = self._local_placement_reading(reading)
         remote: list[records.RunningStep] = []
         local_indices = (index for index, entry in enumerate(reading.explanation.running)
                          if gate.running_has_reservation(entry.step))
@@ -5370,7 +5377,7 @@ class AdmissionServer:
                 speculative_copy=request is not None and isinstance(request.purpose, placement.SpeculativeCopy),
                 took_place=took_place, what=row.get("what", "")))
         reading = replace(reading, ordered=ordered, view=replace(reading.view, waiting=tuple(visible)))
-        reading = self._placement_reading(reading)
+        reading = self._placement_reading(self._placement_wait_reading(reading, routed))
         move_line = self._current_move_line(reading.ordered, self._movable_wait_ids() - hidden)
         reading = replace(reading, view=replace(reading.view, move_line=move_line))
         remaining_cloud = (waiting for waiting in self.last_cloud_waiters
@@ -7606,7 +7613,7 @@ done
                 if isinstance(candidate.eligibility, placement.FixedExclusion))
             return wire.DispatchStatus(placement.UnknownAssignment(request.episode, ""), placement.ClosedAssignment(reason),
                 placement.NoLaunchPermission(reason), reason, placement.DoNotRetry(reason))
-        reading = self._with_mac_assignment_waits(request.episode, candidates)
+        reading = self._with_placement_candidate_waits(request.episode, candidates)
         waiting = self.waiters.get(request.episode)
         wait = waiting.last_reply if waiting is not None else NO_WAIT_REPLY
         if isinstance(wait, wire.Wait):
@@ -7667,15 +7674,25 @@ done
                      and (reason := placement.PLACEMENT_REASON_TEXT.get(state.reason)) is not None else candidate
                      for candidate in candidates)
 
-    def _with_mac_assignment_waits(self, episode: str, candidates: tuple[placement.CandidateEligibility, ...]
-                                   ) -> tuple[placement.CandidateEligibility, ...]:
-        """Publish the hold without changing refusals, retries, or busy holds."""
-        reasons = self.mac_assignment_waits.get(episode)
-        if not reasons:
+    def _with_placement_candidate_waits(self, episode: str, candidates: tuple[placement.CandidateEligibility, ...]
+                                       ) -> tuple[placement.CandidateEligibility, ...]:
+        """Publish pass reasons and check that each assignment still holds its place."""
+        waits = self.placement_candidate_waits.get(episode)
+        if not waits:
             return candidates
-        return tuple(replace(candidate, eligibility=placement.TemporaryExclusion(reason))
-                     if (reason := reasons.get(candidate.destination)) is not None else candidate
-                     for candidate in candidates)
+        reading: list[placement.CandidateEligibility] = []
+        for candidate in candidates:
+            reason = waits.get(candidate.destination)
+            if isinstance(reason, placement.PlacementAssignment):
+                key = execution_identity.attempt_key(reason.episode, reason.attempt)
+                saved = self.assignments.get(key)
+                if (self.current_assignments.get(reason.episode) == key
+                        and saved is not None and isinstance(saved.state, placement.CurrentAssignment)):
+                    reason = (self._mac_assignment_wait_reason(saved) if reason.destination.provider == "mac"
+                              else placement.PLACEMENT_REASON_TEXT["busy"])
+            reading.append(replace(candidate, eligibility=placement.TemporaryExclusion(reason))
+                           if isinstance(reason, str) else candidate)
+        return tuple(reading)
 
     def _newer_remote_free_readings(self, queued: list[wire.PlacementRequest]
                                    ) -> dict[tuple[str, placement.PlacementDestination], float]:
@@ -7781,7 +7798,7 @@ done
             preview = gate.admission_pass(preview_with_returns, inputs.now, policy)
             local_starts = {row.owner for row in preview.rows if isinstance(row.admission, gate.ProposedAdmission)}
         copies = tuple(request for request in owners.values() if isinstance(request.purpose, placement.SpeculativeCopy))
-        held_copy_destinations = [saved.assignment.destination
+        held_copies = [saved.assignment
             for episode, key in self.current_assignments.items()
             if (saved := self.assignments.get(key)) is not None
             and isinstance(saved.state, placement.CurrentAssignment)
@@ -7805,7 +7822,7 @@ done
         cargo_folders = dict(inputs.cargo_folders)
         held: list[PlacementHold] = []
         held_mac_busy: dict[placement.PlacementDestination, list[MacBusyHold]] = {}
-        taken: list[placement.PlacementDestination] = []
+        taken: list[placement.PlacementAssignment] = []
         holds: dict[tuple[str, placement.PlacementDestination], float] = {}
         answers: dict[tuple[str, placement.PlacementDestination], float] = {}
         for _, row in ordered:
@@ -7813,18 +7830,29 @@ done
             request = owners.get(owner)
             if request is None:
                 continue
+            candidate_waits: dict[placement.PlacementDestination, str | placement.PlacementAssignment] = {}
+            candidates = self.placement_eligibility.get(request.episode, ())
+            considered = choices[owner]
+            if considered and len(considered) < len(candidates):
+                preferred = considered[-1].destination.target
+                for candidate in candidates[len(considered):]:
+                    if candidate.destination.provider != "local" and isinstance(candidate.eligibility, placement.AllowedHost):
+                        candidate_waits[candidate.destination] = f"waiting for the {preferred} answer"
             prerequisite = self.prerequisites.get(request.episode)
             initial_readiness_unchecked = (isinstance(prerequisite, placement.TokenRequired)
                 and isinstance(prerequisite.readiness, placement.TokenReadinessUnchecked))
             waiting_for: list[PlacementHold] = []
             waiting_for_mac_busy: list[MacBusyHold] = []
-            for candidate in choices[owner]:
+            for index, candidate in enumerate(considered):
                 destination = candidate.destination
                 if destination.provider == "local" and request.constraints.cargo_folder in local_occupied:
                     continue
                 if (initial_readiness_unchecked and destination.provider == "local"
                         and isinstance(inputs.build_space, records.NoBuildSpaceHold)
                         and isinstance(candidate.eligibility, placement.EvidenceNeeded)):
+                    for later in considered[index + 1:]:
+                        if later.destination.provider != "local" and isinstance(later.eligibility, placement.AllowedHost):
+                            candidate_waits[later.destination] = "waiting for the natedev reading"
                     break
                 shared_at = shared_free_at.get((request.episode, destination))
                 if shared_at is None and not isinstance(candidate.eligibility, placement.AllowedHost):
@@ -7836,7 +7864,9 @@ done
                         waiting_for_mac_busy.append(mac_busy_hold)
                     continue
                 if isinstance(request.purpose, placement.SpeculativeCopy):
-                    if candidate.destination in held_copy_destinations:
+                    copy_holder = next((saved for saved in held_copies if saved.destination == destination), None)
+                    if copy_holder is not None:
+                        candidate_waits[destination] = copy_holder
                         continue
                     competing = [copy for copy in copies if any(
                         choice.destination == destination and (isinstance(choice.eligibility, placement.AllowedHost)
@@ -7845,6 +7875,7 @@ done
                     newest = max(competing, key=lambda copy: placement.copy_order(
                         cast(placement.SpeculativeCopy, copy.purpose), copy.episode))
                     if newest.episode != request.episode:
+                        candidate_waits[destination] = "a newer copy has priority"
                         continue
                 if destination.provider == "local":
                     if owner in local_starts:
@@ -7855,6 +7886,7 @@ done
                                 else self._aws_gate_spending(command_daily_limit(request.constraints.command)))
                     if spending is None:
                         # The check for the current AWS grants runs; its answer wakes the loop.
+                        candidate_waits[destination] = "waiting for the AWS spending check"
                         continue
                     if isinstance(spending, placement.TemporaryExclusion):
                         self.placement_eligibility[request.episode] = tuple(
@@ -7862,9 +7894,13 @@ done
                             for item in self.placement_eligibility[request.episode])
                         continue
                 else:
-                    if any(same_remote_resource(other, destination) for other in taken):
+                    earlier_grant = next((other for other in taken
+                                          if same_remote_resource(other.destination, destination)), None)
+                    if earlier_grant is not None:
+                        candidate_waits[destination] = earlier_grant
                         continue
                     mac_busy_holds = held_mac_busy.get(destination)
+                    busy = False
                     if held or mac_busy_holds:
                         key = self.placement_host_keys.get((request.episode, destination))
                         observed_at = (shared_at if shared_at is not None else
@@ -7875,17 +7911,18 @@ done
                             has_other_hold = held_for_older and self._held_for_other_reason(
                                 destination, observed_at, held, holds, mac_busy_holds)
                             if not has_other_hold:
-                                held_for_older = self._held_for_mac_busy(
+                                busy = held_for_older = self._held_for_mac_busy(
                                     observed_at, mac_busy_holds, expedite=not held_for_older)
                         if held_for_older:
+                            candidate_waits[destination] = (placement.PLACEMENT_REASON_TEXT["busy"] if busy
+                                                            else "waiting for an earlier request")
                             continue
                 mac = destination.provider == "mac"
                 if mac and (blocker := next((saved for saved in open_mac_assignments
                         if same_remote_resource(saved.assignment.destination, destination)
                         and not self._mac_assignment_allows_handoff(saved, destination.scope, request.purpose, keys)),
                         None)) is not None:
-                    self.mac_assignment_waits.setdefault(request.episode, {})[destination] = (
-                        self._mac_assignment_wait_reason(blocker))
+                    candidate_waits[destination] = blocker.assignment
                     continue
                 hana_gpu = is_hana_gpu_destination(destination)
                 if hana_gpu:
@@ -7912,9 +7949,9 @@ done
                     assignment = self._new_assignment(request, destination, remote_start_hold_seconds)
                 if hana_gpu:
                     gpu_grants[placement.assigned_claim_reference(assignment).claim_id] = request.constraints.hana_gpu_region
-                taken.append(destination)
+                taken.append(assignment)
                 if isinstance(request.purpose, placement.SpeculativeCopy):
-                    held_copy_destinations.append(candidate.destination)
+                    held_copies.append(assignment)
                 saved = self.assignments[execution_identity.attempt_key(assignment.episode, assignment.attempt)]
                 if isinstance(saved.remote_start_hold, records.RemoteStartHold):
                     if self._local_placement_eligibility(request) != placement.TemporaryExclusion("blocked"):
@@ -7937,10 +7974,12 @@ done
                     # A hold lasts until the next probe of the older request; it never starts again on the same reading.
                     if start is not None and hold.observed_at < start:
                         holds[(hold.episode, hold.destination)] = start
+            if candidate_waits:
+                self.placement_candidate_waits[request.episode] = candidate_waits
         self.placement_holds = holds
         self.placement_hold_answers = answers
         local_order = (preview_inputs.waiter_orders.keys() | pending_remote_starts) - removed
-        named = {owner: self._with_mac_assignment_waits(request.episode, candidates) for owner, request in owners.items()
+        named = {owner: candidates for owner, request in owners.items()
                  if self._placement_waiting(request) and (candidates := self._placement_candidate_reading(request))}
         return replace(inputs, ordered=[(path, row) for path, row in ordered
             if records.waiter_owner(row) in local_order], slots=tuple(self.slots.values()), cargo_folders=cargo_folders,
