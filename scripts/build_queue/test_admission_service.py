@@ -31,6 +31,7 @@ import signal
 import shlex
 import socket
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -13049,26 +13050,24 @@ class RunPlaceTests(unittest.TestCase):
             self.assertEqual(place.repository, "fixture")
             baseline = fixture.root / "baseline"
             baseline.mkdir()
-            for name in ("admission_protocol.py", "admission_records.py", "admission_wire.py", "admission_service.py",
-                         "snapshot_codec.py"):
-                source = subprocess.check_output(
-                    ("git", "-C", str(repository), "show", f"892cb2d74f:scripts/build_queue/{name}"),
-                    timeout=5)
-                _ = (baseline / name).write_bytes(source)
+            archive = fixture.root / "baseline.tar"
+            _ = subprocess.run(("git", "archive", f"--output={archive}", "892cb2d74f", "scripts", "config"),
+                               cwd=repository, check=True, timeout=15)
+            with tarfile.open(archive) as tree:
+                tree.extractall(baseline, filter="data")
             check = """
 import sys
 from pathlib import Path
-import scripts.build_queue
-scripts.build_queue.__path__ = [sys.argv[1], *scripts.build_queue.__path__]
+sys.path.insert(0, str(Path.cwd()))
 from scripts.build_queue import admission_service, admission_protocol
-place, = admission_service.read_state(Path(sys.argv[2])).run_places.values()
+assert Path(admission_service.__file__).resolve().is_relative_to(Path.cwd())
+place, = admission_service.read_state(Path(sys.argv[1])).run_places.values()
 assert type(place) is admission_protocol.RunPlace
-assert place.run.pid == int(sys.argv[3])
+assert place.run.pid == int(sys.argv[2])
 assert not hasattr(place, 'move_id')
 assert not hasattr(place, 'repository')
 """
-            result = subprocess.run((sys.executable, "-c", check, str(baseline),
-                                     str(fixture.state_dir), str(run.pid)),
+            result = subprocess.run((sys.executable, "-c", check, str(fixture.state_dir), str(run.pid)), cwd=baseline,
                                     capture_output=True, text=True, check=False, timeout=8)
             self.assertEqual(result.returncode, 0, result.stderr)
 
