@@ -26,11 +26,11 @@ from scripts.build_queue import memory_feed
 from scripts.disks import disks_page
 from scripts.lib import conf
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
-from scripts.production import investigation, producer_map, staff
+from scripts.production import investigation, producer_map, record_store, staff, the_list
 from scripts.production.change_routing import UnavailableProduction
 from scripts.rebuild import need
 from scripts.review_links import (
-    change_browser, change_page, console, for_you, investigations_page, item_links, page_frame, record_table, review_link,
+    change_browser, change_page, console, for_you, investigations_page, item_links, list_page, page_frame, record_table, review_link,
     review_submissions, serve,
 )
 from scripts.review_links.browser_test_support import firefox_probe_results, firefox_until_complete
@@ -554,6 +554,84 @@ addEventListener('load',async()=>{
             "/console/": shell, page_frame.STUDIO_PAGE_PATH: b"<title>Studio fixture</title>",
             "/console/review.html": question.encode(),
         }, "/console/?page=review", "firefox"), [[]])
+
+        with self.subTest(studio="open with an unsaved description"):
+            keeper = staff.StaffId("keeper")
+            producer = staff.StaffRow(keeper, "producer", "keeper", staff.StaffRoot(), current_session=keeper)
+            members = staff.StaffSnapshot((producer,))
+            root = self.root / "snapshots"
+            _ = write_config_fixture(self.configuration / "user_zone.conf", "zone=UTC\n")
+            with (patch.object(record_store, "list_keeper", return_value=producer),
+                  patch.object(staff, "authority_snapshot", return_value=members),
+                  patch.object(staff, "snapshot", return_value=members)):
+                draft = the_list.add(keeper, "Draft source", owner=keeper, number=2261, source="test",
+                                     changes={"description": "The saved description."})
+                closed = the_list.add(keeper, target.title, owner=keeper, number=target.number, source="test",
+                                      changes={})
+                closed = the_list.close(keeper, closed.id, "The check passed.", source="test")
+                draft = the_list.update(keeper, draft.id, {"related_to": (closed.number,)}, source="test")
+                status = change_page.DeliveryStatus(root)
+                details = {f"{keeper}/{item.id}": list_page.render_item_detail(
+                    root, list_page.ListRecord(keeper, item), status=status, review_records={}).decode()
+                    for item in (draft, closed)}
+                studio_page = list_page.render(root, include_counts=False, status=status)
+            studio_setup = br"""<script>
+const fixtureDetails=FIXTURE_DETAILS,nativeFetch=window.fetch.bind(window);
+window.fetch=(path,options)=>{
+ const params=new URL(path,location.href).searchParams;
+ const detail=fixtureDetails[params.get('item')];
+ if(params.get('detail')==='1' && detail) return Promise.resolve(new Response(detail));
+ return nativeFetch(path,options);
+};
+</script>""".replace(b"FIXTURE_DETAILS", json.dumps(details).replace("</", "<\\/").encode())
+            studio_page = studio_page.replace(b"<head>", b"<head>" + studio_setup, 1)
+            warm_probe = br"""<script>
+addEventListener('load',async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const until=async(predicate,label)=>{
+  const limit=performance.now()+8000;
+  while(!predicate()){
+   if(performance.now()>limit) throw new Error(label);
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+ };
+ try{
+  const studio=document.querySelector('[data-console-page="studio"]');
+  const page=studio.contentDocument;
+  const saved=page.querySelector('[data-number="2261"]');
+  saved.querySelector('.list-toggle').click();
+  const detail=()=>studio.contentWindow.recordDetails(saved);
+  await until(()=>detail().querySelector('[data-edit-description]'),'The Description editor did not load.');
+  detail().querySelector('[data-edit-description]').click();
+  const editor=detail().querySelector('[data-description-editor]');
+  const words='Keep the unsaved description.';
+  editor.elements.description.value=words;
+  document.querySelector('[data-page="review"]').click();
+  const review=document.querySelector('[data-console-page="review"]');
+  await new Promise(resolve=>review.addEventListener('load',resolve,{once:true}));
+  const question=review.contentDocument.querySelector('details');
+  question.querySelector('a').click();
+  const dialog=page.querySelector('[data-list-review-dialog]');
+  await until(()=>studio.contentDocument!==page || dialog.querySelector('[data-number="2262"]'),
+   'Studio did not open the linked item.');
+  check(!studio.hidden && studio.contentDocument===page,'Studio must keep the existing document.');
+  check(dialog.open && dialog.querySelector('[data-number="2262"]'),'Studio must open the closed target.');
+  check(editor.isConnected && !editor.hidden && editor.elements.description.value===words,
+   'The Description editor must keep the unsaved text.');
+  if(dialog.open) dialog.querySelector('[data-close]').click();
+  check(editor.isConnected && editor.elements.description.value===words,'Closing the target must keep the draft.');
+  document.querySelector('[data-page="review"]').click();
+  check(review.contentDocument.querySelector('details[open]')===question,'Review must keep the question open.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+},{once:true});
+</script>"""
+            warm_shell = console.render((studio, review), console.UnavailablePage()).replace(
+                b"</body>", warm_probe + b"</body>")
+            self.assertEqual(window_probe_results({
+                "/console/": warm_shell, page_frame.STUDIO_PAGE_PATH: studio_page,
+                "/console/review.html": question.encode(),
+            }, "/console/?page=studio", "firefox"), [[]])
 
     def test_builds_url_resolves_from_its_public_function(self) -> None:
         folder = self.root / "snapshots/builds"

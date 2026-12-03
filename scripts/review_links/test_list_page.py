@@ -66,10 +66,41 @@ class ListPageTests(ListPageFixture):
         close.assert_called_once_with()
 
     def test_studio_question_card_closes_after_its_list_handoff_is_removed(self) -> None:
-        item = self.studio_team_question()
+        file_question = answer_sources.file_saved_question
+
+        def file_question_with_reference(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
+            assert 'parts' in record.item
+            parts = record.item['parts']
+            parts['context'] += ' Compare item 2262.'
+            record.item['question'] = update_registration.question_text(parts)
+            update_registration.write_question_record(record)
+            file_question(record, members)
+
+        with patch.object(answer_sources, 'file_saved_question', new=file_question_with_reference):
+            item = self.studio_team_question()
         source, = item.filed_exchanges
         query = urlencode({'body': source.source_key, 'view': 'studio-inline', 'item': f'{MORTY.id}/{item.id}'})
         root = self.root / 'reviews'
+        with patch.object(record_store, 'list_keeper', return_value=DWIGHT):
+            target = the_list.add(DWIGHT.id, 'Original layout result', owner=DWIGHT.id, number=2262,
+                                  source='test', changes={})
+        studio_key = f'{MORTY.id}/{item.id}'
+        row_revision = re.compile(rb'<tbody data-list-item[^>]* data-key="' + re.escape(studio_key.encode())
+                                  + rb'"[^>]* data-list-card-version="([^"]+)"')
+        versions: list[bytes] = []
+        for title in ('Original layout result', 'Renamed layout result'):
+            with self.subTest(filed_question_target=title):
+                if title != target.title:
+                    _ = the_list.update(DWIGHT.id, target.id, {'title': title}, source='test')
+                snapshot = review_page.build_snapshot(root)
+                body = snapshot.body(source.source_key, view=review_page.ReviewBodyView.STUDIO_INLINE,
+                                     studio_item=studio_key)
+                self.assertIn(f'title="{title}">2262</a>'.encode(), body)
+                page = list_page.render(root, include_counts=False, review_records=snapshot.records)
+                revision = row_revision.search(page)
+                assert revision is not None
+                versions.append(revision[1])
+        self.assertEqual(len(set(versions)), 2)
         published = threading.Event()
 
         def report(line: str) -> None:

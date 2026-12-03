@@ -1375,6 +1375,16 @@ def prose_link_targets(entry: ListRecord, links: ListLinks) -> tuple[item_links.
     return tuple(target for number in sorted(numbers) if (target := targets.target(number)) is not None)
 
 
+def inline_question_targets(entry: ListRecord, reviews: ReviewRecords | LinkedReviewRead) -> tuple[item_links.ItemLinkTarget, ...]:
+    if entry.item.state is the_list.ItemState.CLOSED or not isinstance(reviews, review_page.ReviewCardRecords):
+        return ()
+    keys = {exchange.source_key for exchange in entry.item.filed_exchanges
+            if exchange.source is not list_exchange.Source.LIST
+            and exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
+            and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN}
+    return tuple(target for key in sorted(keys) for target in reviews.inline_question_targets(key, entry.key))
+
+
 def question_text_html(text: str, links: AnswerLinks | None, *, paragraphs: bool = False) -> str:
     markup = item_text_html(text, paragraphs=paragraphs)
     return (item_links.link_html(markup, links.target, item_links.ItemLinkLocation.STUDIO_DIALOG)
@@ -2805,6 +2815,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
               change_keys: frozenset[str] = NO_CHANGE_KEYS, change_unread: datetime | None = None,
               change_read: str = '',
               change_versions: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = (),
+              inline_targets: tuple[item_links.ItemLinkTarget, ...] = (),
               chip: ListChip) -> str:
     item = entry.item
     producer = owner_name(names.members, item.producer)
@@ -2926,7 +2937,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
                               else tuple(reviews[key] for key in keys if key in reviews))
     sequence = ItemSequence.of(item, links)
     prose_targets = prose_link_targets(entry, links)
-    prose_version = hashlib.sha256(repr(prose_targets).encode()).hexdigest()[:24] if prose_targets else ''
+    prose_version = (hashlib.sha256(repr((prose_targets, inline_targets)).encode()).hexdigest()[:24]
+                     if prose_targets or inline_targets else '')
     version_data = (item, mark, visibility, parked, related_card_version(entry, linked_records, links, sequence),
                     linked_review_versions, change_read, change_versions, prose_version)
     # A new signing key needs fresh forms even when the item stays the same.
@@ -4468,7 +4480,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                         hidden=not (visible or linked), linked_records=linked_records,
                         links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS),
                         change_keys=change_keys, change_unread=change_unread,
-                        change_read=change_read_data(change_answers), change_versions=linked_changes.items, chip=chip)
+                        change_read=change_read_data(change_answers), change_versions=linked_changes.items,
+                        inline_targets=inline_question_targets(entry, review_records), chip=chip)
         if linked:
             linked_row = row
         else:
@@ -9286,6 +9299,7 @@ reviewDialog.addEventListener('keydown',event=>{
 function closeListCard({resume=true}={}){
  const card=activeListCard;
  if(!card) return;
+ if(card.restorePrevious){card.restorePrevious();return;}
  activeListCard=null;
  closeListReviewDialog();
  card.restoreHost();
@@ -9293,11 +9307,24 @@ function closeListCard({resume=true}={}){
  listOverlay.replaceChildren();
  placeUndoNotices();
  scrollTo({top:card.scrollTop,behavior:'instant'});
- restoreReviewLink(card.link);
+ card.restoreFocus();
  if(resume){
   reopenReturnedReview();
   refreshAfterListSave(false);
  }
+}
+
+function keepListCardEditor(editor){
+ const previous=activeListCard;
+ const nodes=[...listOverlay.childNodes],scrollTop=listOverlay.scrollTop,title=reviewTitle.textContent;
+ activeListCard={restorePrevious(){
+  activeListCard=previous;
+  listOverlay.replaceChildren(...nodes);
+  listOverlay.scrollTop=scrollTop;
+  reviewTitle.textContent=title;
+  editor.elements.description.focus({preventScroll:true});
+  placeUndoNotices();
+ }};
 }
 
 const linkedListDetails=new WeakMap();
@@ -9370,12 +9397,12 @@ async function readListRow(key,signal=listRequestSignal()){
  return rowIn(list,key);
 }
 
-async function showListCard(link,key){
+async function showListCard(key,label,restoreFocus,{readMissing=false}={}){
  let source=rowIn(content,key),unavailable=false;
  if(!activeListCard){
   if(activeReview) return;
   pageRefresh.abandon();
-  activeListCard={link:reviewLinkPlace(link),scrollTop:scrollY,restoreHost:fitReviewDialog()};
+  activeListCard={restoreFocus,scrollTop:scrollY,restoreHost:fitReviewDialog()};
  }
  const card=activeListCard;
  listOverlay.hidden=false;
@@ -9383,11 +9410,11 @@ async function showListCard(link,key){
  listOverlay.scrollTop=0;
  card.item=null;
  card.view=null;
- reviewTitle.textContent=link.textContent;
+ reviewTitle.textContent=label;
  reviewClose.disabled=false;
  if(!reviewDialog.open) showListReviewDialog();
  reviewClose.focus({preventScroll:true});
- if(!source && (inlineHost || closedKeys.has(resolveListKey(content,key)))){
+ if(!source && (readMissing || inlineHost || closedKeys.has(resolveListKey(content,key)))){
   const status=document.createElement('p');
   status.role='status';
   status.textContent='Loading the item…';
@@ -9416,7 +9443,7 @@ async function showListCard(link,key){
   setListRowToggle(toggle,true,'Hide item '+item.dataset.number);
   toggle.addEventListener('click',()=>closeListCard());
   const table=document.createElement('table');
-  table.setAttribute('aria-label',link.textContent);
+  table.setAttribute('aria-label',label);
   table.append(source.closest('table').querySelector('colgroup').cloneNode(true),item);
   for(const name of ['--list-owner-width','--list-log-max-height'])
    listOverlay.style.setProperty(name,content.style.getPropertyValue(name));
@@ -9943,7 +9970,11 @@ document.addEventListener('click',event=>{
  if(!row) return;
  if(link.hasAttribute('data-list-linked-card')){
   const key=new URLSearchParams(link.hash.slice(1)).get('item');
-  if(key){event.preventDefault();void showListCard(link,key);}
+  if(key){
+   event.preventDefault();
+   const place=reviewLinkPlace(link);
+   void showListCard(key,link.textContent,()=>restoreReviewLink(place));
+  }
   return;
  }
  const href=studioReviewCard(link,row);
@@ -10024,6 +10055,29 @@ content.addEventListener('keydown',event=>{
 });
 addEventListener('popstate',tableView.restorePlace);
 addEventListener('hashchange',tableView.restorePlace);
+window.consoleNavigate=place=>{
+ const target=new URL(place,location.href);
+ const params=recordPlaceParams({},target);
+ const key=params.get('item');
+ const selector='[data-description-editor]:not([hidden])';
+ const overlayEditor=recordDetails(activeListCard?.item)?.querySelector(selector);
+ const editor=overlayEditor ?? recordDetails(tableView.openItem)?.querySelector(selector);
+ if(key && editor){
+  if(recordFromDetail(editor).dataset.key===resolveListKey(content,key)){
+   if(!overlayEditor) closeListCard({resume:false});
+   return;
+  }
+  if(overlayEditor) keepListCardEditor(overlayEditor);
+  const label='Item #'+key.split('/').at(-1).replace(/^L/,'');
+  void showListCard(key,label,()=>editor.elements.description.focus({preventScroll:true}),{readMissing:true});
+  return;
+ }
+ while(activeListCard) closeListCard({resume:false});
+ closeReviewCard();
+ const address=target.pathname+'#'+params;
+ if(address!==location.pathname+location.search+location.hash) history.pushState(null,'',address);
+ tableView.restorePlace();
+};
 const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds,undefined,
  studioStatus.dataset.studioEtag ? {...pageRefreshFacts(),answeredAt:Date.now()/1000} : undefined);
 function refreshAfterNewItem(){

@@ -91,6 +91,12 @@ def studio_question_open(item: ReviewItem) -> bool:
             and handoff.open_staff_question and 'answer' in item.actions)
 
 
+def studio_question_at(item: ReviewItem, studio_item: str) -> bool:
+    handoff = item.exchange_handoff
+    return (isinstance(handoff, review_items.FiledReviewExchange) and studio_question_open(item)
+            and studio_item == f'{handoff.destination.keeper}/L{handoff.destination.number}')
+
+
 def card_url(key: str, *, studio_question: bool = False) -> str:
     values = {'body': key, 'view': ReviewBodyView.CARD.value}
     if studio_question:
@@ -237,6 +243,7 @@ class ReviewCardRecords(Mapping[str, ReviewItem]):
     """Give the console the Review cards and a lookup for List detail."""
     cards: dict[str, ReviewItem]
     list_detail_records: Mapping[str, ReviewItem]
+    item_targets: Mapping[int, item_links.ItemLinkTarget]
 
     @override
     def __getitem__(self, key: str) -> ReviewItem:
@@ -251,11 +258,21 @@ class ReviewCardRecords(Mapping[str, ReviewItem]):
         return len(self.cards)
 
     def copy(self) -> ReviewCardRecords:
-        return ReviewCardRecords(self.cards.copy(), self.list_detail_records)
+        return ReviewCardRecords(self.cards.copy(), self.list_detail_records, self.item_targets)
 
     def for_list_detail(self, keys: Iterable[str]) -> dict[str, ReviewItem]:
         return {key: item for key in keys
                 if (item := self.cards.get(key) or self.list_detail_records.get(key)) is not None}
+
+    def inline_question_targets(self, key: str, studio_item: str) -> tuple[item_links.ItemLinkTarget, ...]:
+        """Give the targets used by the Review question on this Studio item."""
+        item = self.cards.get(key)
+        if (not self.item_targets or item is None or not studio_question_at(item, studio_item)
+                or not isinstance(item.source, review_items.QuestionSource)):
+            return ()
+        markup = question_body(item.source.record.item, shown_filed_followups(item, studio_card=True))
+        numbers = sorted(set(item_links.reference_numbers(markup)))
+        return tuple(self.item_targets[number] for number in numbers if number in self.item_targets)
 
 
 @dataclass(frozen=True)
@@ -301,11 +318,11 @@ class ReviewSnapshot:
         # The console passes records to List detail. Keep its lookup on the same publication.
         records = self.records
         if isinstance(records, ReviewCardRecords):
-            if records.list_detail_records is self.list_detail_records:
+            if records.list_detail_records is self.list_detail_records and records.item_targets is self.item_targets:
                 return
             records = records.cards
-        if self.list_detail_records:
-            records = ReviewCardRecords(records, self.list_detail_records)
+        if self.list_detail_records or self.item_targets:
+            records = ReviewCardRecords(records, self.list_detail_records, self.item_targets)
         object.__setattr__(self, 'records', records)
 
     def facts(self) -> dict[str, float | str]:
@@ -330,11 +347,9 @@ class ReviewSnapshot:
         if item is None:
             raise LookupError('This item is not in the current snapshot.')
         if view is ReviewBodyView.STUDIO_INLINE:
-            handoff = item.exchange_handoff
-            if not isinstance(handoff, review_items.FiledReviewExchange) or not studio_question_open(item):
+            if not studio_question_open(item):
                 raise LookupError('This question is no longer open.')
-            destination = handoff.destination
-            if studio_item != f'{destination.keeper}/L{destination.number}':
+            if not studio_question_at(item, studio_item):
                 raise LookupError('This question is no longer open on this item.')
         body = self.render_body(item, self.assets, view=view)
         if view is ReviewBodyView.STUDIO_INLINE:
@@ -2030,6 +2045,30 @@ def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, 
     return '<section class="page-question" data-change-exchange>' + ''.join(body) + '</section>' if body else ''
 
 
+def shown_filed_followups(item: ReviewItem, *, studio_card: bool) -> frozenset[int]:
+    filed = item.exchange_handoff
+    return (filed.filed_followup_indices if isinstance(filed, review_items.FiledReviewExchange)
+            and not (studio_card and filed.hides_card) else frozenset())
+
+
+def question_body(question: update_registration.OutstandingItem, filed_followups: frozenset[int], *,
+                  targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
+                  location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.STUDIO_PAGE) -> str:
+    """Render the question with its List links when targets are available."""
+    ask = question['parts']['ask'] if 'parts' in question else change_browser.question_text(question)[0]
+    body_question = question.copy()
+    if 'parts' in question:
+        body_question['text'] = ask
+    if filed_followups:
+        body_question['followups'] = [pair for index, pair in enumerate(question.get('followups', ()))
+                                      if index not in filed_followups]
+    content, choices = change_browser.question_parts(body_question, targets=targets, location=location)
+    lead = change_page.review_text_html(ask, inline=True)
+    if targets:
+        lead = item_links.link_html(lead, targets.get, location)
+    return '<section><h3>Question</h3>'+lead+content+choices+'</section>'
+
+
 def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
             question_route: change_browser.QuestionRoute | change_browser.QuestionRouteReading =
                 change_browser.QuestionRouteReading.RESOLVE) -> str:
@@ -2048,9 +2087,7 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
     studio_card = inputs.view in (ReviewBodyView.STUDIO_QUESTION, ReviewBodyView.STUDIO_INLINE)
     link_location = (item_links.ItemLinkLocation.STUDIO_DIALOG if inline else item_links.ItemLinkLocation.STUDIO_PAGE)
     studio_question = studio_question_open(item)
-    filed_followups: frozenset[int] = (filed.filed_followup_indices
-                                     if isinstance(filed, review_items.FiledReviewExchange)
-                                     and not (studio_card and filed.hides_card) else frozenset())
+    filed_followups = shown_filed_followups(item, studio_card=studio_card)
     response = item.response
     if response is not None:
         body = section('You asked', response.question)
@@ -2064,20 +2101,7 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
             body += ('<section class="response-answer"><h3>Answer from '
                      +names.html(item.owner, owner)+'</h3>'+timestamp+change_browser.answer_html(response.answer)+'</section>')
     elif isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
-        question = source.record.item
-        ask = question['parts']['ask'] if 'parts' in question else change_browser.question_text(question)[0]
-        # The lead shows the ask. Keep the shared body renderer from repeating it.
-        body_question = question.copy()
-        if 'parts' in question:
-            body_question['text'] = ask
-        if filed_followups:
-            body_question['followups'] = [pair for index, pair in enumerate(question.get('followups', ()))
-                                          if index not in filed_followups]
-        content, choices = change_browser.question_parts(body_question, targets=inputs.item_targets, location=link_location)
-        lead = change_page.review_text_html(ask, inline=True)
-        if inputs.item_targets:
-            lead = item_links.link_html(lead, inputs.item_targets.get, link_location)
-        body = '<section><h3>Question</h3>'+lead+content+choices+'</section>'
+        body = question_body(source.record.item, filed_followups, targets=inputs.item_targets, location=link_location)
         if isinstance(source, review_items.UnownedQuestionSource):
             body += '<p>No showrunner owns this question.</p>'
     elif isinstance(source, review_items.ChangeSource):
