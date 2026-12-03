@@ -70,7 +70,7 @@ def nextest_name_filters(arguments: Sequence[str]) -> list[tuple[str, bool]]:
 
 
 def nextest_allows_empty(arguments: Sequence[str]) -> bool:
-    """Allow a warning for a plain workspace or package run with no tests."""
+    """Allow an empty workspace, package, or GPU group selection."""
     options = arguments[:arguments.index('--')] if '--' in arguments else arguments
     if '--no-tests=warn' not in options or nextest_name_filters(arguments):
         return False
@@ -87,8 +87,14 @@ def nextest_allows_empty(arguments: Sequence[str]) -> bool:
             option, separator, value = '-E', '=', argument[2:].removeprefix('=')
         if option in {'-E', '--filterset'}:
             expression = value if separator else next(parts, '')
-            if re.fullmatch(r'package\([A-Za-z0-9_-]+\)', expression) is None:
+            package = r'package\([A-Za-z0-9_-]+\)'
+            group = r'group\([^()]+\)'
+            group_selection = rf'(?P<package>{package} & )?(?:not )?\({group}(?: \| {group})*\)'
+            if re.fullmatch(package, expression):
+                package_scope = True
+            elif match := re.fullmatch(group_selection, expression):
+                package_scope = package_scope or bool(match['package'])
+            else:
                 return False
-            package_scope = True
     # A plain package run can include its integration targets in the build scope.
     return not named_target or package_scope
