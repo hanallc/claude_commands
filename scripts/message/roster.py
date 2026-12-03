@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 
-from scripts.lib import ssh_text, unit_runs  # noqa: E402
+from scripts.lib import process_stop, ssh_text, unit_runs  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.herdr.place import HerdrPlace  # noqa: E402
 from scripts.message import codex_daemon  # noqa: E402
@@ -277,6 +277,20 @@ class NoRegistryName:
 
 
 @dataclass(frozen=True)
+class BlindReviewer:
+    process: process_stop.ProcessLifetime
+    launcher: process_stop.ProcessLifetime
+    kind: Kind
+
+    def is_current(self) -> bool:
+        """Check the launcher and its reviewer before a stop."""
+        return (sessions.process_start(self.launcher.pid) == self.launcher.start
+                and _reviewer_process(self.launcher.pid, process_table.snapshot()) ==
+                _ReviewerProcess(self.kind, self.process.pid)
+                and sessions.process_start(self.process.pid) == self.process.start)
+
+
+@dataclass(frozen=True)
 class RosterEntry:
     machine: str
     kind: str
@@ -295,6 +309,7 @@ class RosterEntry:
     pane: HerdrPlace | NoHerdrPane = NoHerdrPane()
     registry_name: RegistryName | NoRegistryName = NoRegistryName()
     worker_closure: WorkerClosure = WorkerClosure.UNCONFIRMED
+    blind_reviewer: BlindReviewer | None = None
 
 
 @dataclass(frozen=True)
@@ -1255,6 +1270,11 @@ def _review_workers(
         process = _reviewer_process(launcher_pid, table)
         if isinstance(process, _ReviewerProcessNotFound):
             continue
+        started = sessions.process_start(process.pid)
+        launcher_start = sessions.process_start(launcher_pid) if started else None
+        proof = BlindReviewer(process_stop.ProcessLifetime(process.pid, started),
+                              process_stop.ProcessLifetime(launcher_pid, launcher_start), process.kind
+                              ) if started and launcher_start else None
         entries.append(RosterEntry(
             machine=machine,
             kind=process.kind,
@@ -1267,6 +1287,7 @@ def _review_workers(
             director=place.director,
             assignment=WorkerAssignment("review", str(run.path), "review", lens or "review"),
             account=_process_account(process.pid, process.kind, home_state=home_state),
+            blind_reviewer=proof,
         ))
     return entries
 

@@ -80,6 +80,7 @@ from scripts.message.codex_test_support import FakeDaemon, daemon_session_row, r
 from scripts.message import roster
 from scripts.message import sessions, session_records
 from scripts.accounts import accounts, role_map
+from scripts.agents import shutdown
 from scripts.agents.test_support import ShutdownTestCase, write_machine_config
 from scripts.lib.user_zone import user_zone
 from scripts.notify.user_action import REFUSED_BEFORE_SENDING, ActionRequired, NoActionRequired
@@ -6336,6 +6337,26 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertIn("Read the review.", output.getvalue())
         self.assertIn("from reviewer", output.getvalue())
         self.assertEqual(send.pending(send.CodexQueueOwner(thread)), "")
+
+    def test_codex_tool_hook_retries_a_studio_order_without_a_startup_receipt(self) -> None:
+        order = shutdown.RoleOrder("pause", "units", "a" * 32, "2026-12-03T16:00:00+00:00")
+        recipient = send.CodexQueueOwner("fixture-order-thread")
+        with (mock.patch.object(staff, "is_owner", return_value=False),
+              mock.patch.object(shutdown, "run_remote", side_effect=[(255, ""), (0, order.encode()),
+                                                                    (0, order.encode())]) as remote_read,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(send.pending(recipient, emit=True, output=send.CodexHookContext("SessionStart")), "")
+            self.assertEqual(output.getvalue(), "")
+            tool = send.CodexHookContext("PostToolUse")
+            self.assertEqual(send.pending(recipient, emit=True, output=tool), order.message())
+            self.assertEqual(send.pending(recipient, emit=True, output=tool), "")
+        self.assertEqual(json.loads(output.getvalue()), {"hookSpecificOutput": {
+            "hookEventName": "PostToolUse", "additionalContext": order.message(),
+        }})
+        self.assertEqual(remote_read.call_count, 3)
+        for read in remote_read.call_args_list:
+            self.assertEqual(read.args, (["_role-order-current"],))
+            self.assertEqual(read.kwargs, {"limit": {"kind": "time limit", "seconds": 2.0}})
 
     def test_codex_pending_follows_the_stable_owner_after_a_thread_change(self) -> None:
         member = staff.StaffRow(staff.StaffId("fixed"), "producer", "Agent", staff.StaffRoot(),

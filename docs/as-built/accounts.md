@@ -962,10 +962,9 @@ Each role has a color swatch and a line of its busy sessions over the last 24 ho
 `scripts/accounts/role_activity.py` keeps those samples: the time and the busy count of each role.
 `role_activity.sample()` records one sample from the notes job's stored-usage status read, and the file keeps 24 hours.
 A gap longer than `role_activity.SAMPLE_GAP` (10 minutes) breaks the line. The notes job samples about every 2 minutes.
-The count columns are busy, idle and total. Each shows the total for the role across all accounts.
-A warning icon after the total names the paused and exited sessions of the role.
-`StatusRow.named_sessions_by_role` gives the staff name and state of each local session of a role.
-It is filled only for local sessions, and only when the read uses `include_models=True`.
+The count columns show busy, idle, paused, and total.
+The total includes busy, idle, paused, and exited sessions.
+The warning icon names an exited session when its retained Herdr pane is open at its shell.
 The count tooltip lists counts by account when any observed sessions run outside the selected account.
 The tooltip also lists accounts outside the selected account when their counts are unknown.
 If the role has no selected account, the tooltip lists the count for each observed account.
@@ -973,6 +972,15 @@ If a role has no selected account, the account cell shows muted `no account` tex
 The next column shows the next move of the selected account as text.
 Only the Accounts table has the control that changes the next move.
 The total row stays last, including when the account list is empty.
+
+Each role has a pause switch. A paused role turns on the switches for all roles below it.
+The lower switches are dimmed and disabled. Their tooltip names the role that paused them.
+Select an available switch to preview the exact studio message. Select Cancel to close the preview.
+Select Go to apply the order. The dialog shows any failure.
+Only the console operator can apply an order. A newer order requires a new preview.
+The studio message replaces every earlier pause or resume order. A session that misses it receives the current order at its next start.
+The order changes session state and preserves all List items.
+`agents pause --role ROLE` and `agents resume --role ROLE` apply the same order from a terminal.
 
 The Models table groups session counts by model ID and effort.
 

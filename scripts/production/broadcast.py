@@ -216,7 +216,10 @@ def _send_message(session: str, sender: str, text: str, *options: str) -> tuple[
                           capture_output=True, text=True, check=False)
     result = send_result.send_outcome(done.returncode, done.stdout)
     announcement = "--announcement" in options
+    studio_order = "--studio-order" in options
     if isinstance(result, send_result.ConfirmedSendOutcome):
+        if studio_order and result.header.outcome != "sent":
+            return "not reached", " ".join(f"{result.header.outcome}: {result.header.detail}".split())
         if result.header.outcome == "kept":
             detail = result.header.detail
             address_prefix = f"{session} is "
@@ -253,6 +256,7 @@ def _unreachable(entry: roster.RosterEntry, reach: roster.CannotReceiveMessages)
 def _broadcast(
     sender: str, texts: Mapping[BroadcastGroup, str], entries: Sequence[roster.RosterEntry],
     scope: roster.RosterScope, producer_names: Mapping[str, str], message_kind: SessionMessageKind,
+    *, studio_order: str = "",
 ) -> list[Delivery]:
     if not texts:
         return []
@@ -277,14 +281,22 @@ def _broadcast(
         recipient = Recipient(shown.render(), shown.address)
         match entry.reach:
             case roster.CannotReceiveMessages():
-                if announcement and (
+                if studio_order or announcement and (
                     isinstance(entry.session, roster.ClaudeSession) or not isinstance(entry.pane, roster.NoHerdrPane)
                 ):
                     return Delivery(recipient, "not reached", " ".join(entry.reach.reason.split()))
                 return Delivery(recipient, "no live session", _unreachable(entry, entry.reach))
             case roster.Messageable(address):
                 try:
-                    outcome, detail = _send(address, sender, f"{text}\n\n{last}", message_kind, "--here")
+                    if studio_order:
+                        native = _native_id(entry)
+                        if not native:
+                            return Delivery(recipient, "not reached", "The native session is unavailable.")
+                        prefix = "codex:" if isinstance(entry.thread, roster.CodexThread) else "session:"
+                        outcome, detail = _send(prefix + native, sender, text, message_kind,
+                                                "--here", "--studio-order", studio_order)
+                    else:
+                        outcome, detail = _send(address, sender, f"{text}\n\n{last}", message_kind, "--here")
                 except OSError as error:
                     if announcement:
                         return Delivery(recipient, "not reached", " ".join(str(error).split()))
@@ -304,6 +316,36 @@ def broadcast(
     identity = roster.sender_identity(os.environ)
     membership = _producer_membership(Producers() in texts)
     return _orchestrate(sender, texts, recipients(membership), identity, scope, membership, SessionMessageKind.ORDINARY)
+
+
+def studio_order_failures(key: str, text: str) -> list[str]:
+    membership = staff.initial_snapshot()
+    found = _read_roster(roster.ThisMachine(), membership)
+    deliveries = _orchestrate("nate", {AllRoles(): text}, found.entries, roster.sender_identity(os.environ),
+                              roster.ALL_MACHINES, membership, SessionMessageKind.USER_ANNOUNCEMENT, studio_order=key)
+    deliveries.extend(_unlisted_studio_members(membership, found.entries))
+    failures = [f"Roster: {problem}" for problem in found.problems]
+    for recipient, outcome, detail in deliveries:
+        if outcome == "not reached":
+            name = recipient.session if isinstance(recipient, Recipient) else recipient.host if isinstance(recipient, PeerOutput) else ""
+            failures.append(f"{name} - not reached: {detail}")
+    return failures
+
+
+def _unlisted_studio_members(record: staff.StaffSnapshot, entries: Sequence[roster.RosterEntry]) -> list[Delivery]:
+    observed = {_native_id(entry) for entry in entries}
+    missing: list[Delivery] = []
+    for row in record.rows:
+        if not row.current_session or row.current_session in observed or isinstance(row.worktree, staff.RemovedWorktree):
+            continue
+        parent = record.parent_of(row) if row.kind == "worker" else None
+        machine = staff.member_machine(row) or (staff.member_machine(parent) if parent is not None else "")
+        if machine:
+            alias = roster.remote.machine_alias(machine)
+            if isinstance(alias, roster.remote.MachineAlias) and alias.alias == roster.remote.this_machine():
+                missing.append(Delivery(Recipient(row.name, row.current_session), "not reached",
+                                        "The session has no open route. It receives the current order at startup."))
+    return missing
 
 
 def report(deliveries: list[Delivery]) -> bool:
@@ -401,10 +443,13 @@ def _machine_texts(
             or (group.machine == roster.machine_name()) == here}
 
 
-def _remote_arguments(sender: str, texts: Mapping[BroadcastGroup, str], message_kind: SessionMessageKind) -> list[str]:
+def _remote_arguments(sender: str, texts: Mapping[BroadcastGroup, str], message_kind: SessionMessageKind,
+                      *, studio_order: str = "") -> list[str]:
     arguments = ["--here", "--from", sender]
     if message_kind is SessionMessageKind.USER_ANNOUNCEMENT:
         arguments.append("--announcement")
+    if studio_order:
+        arguments.extend(("--studio-order", studio_order))
     for group, text in texts.items():
         if isinstance(group, WorkersOfUnit):
             arguments.extend(("--of", group.address, "--workers", text))
@@ -420,7 +465,8 @@ def _remote_arguments(sender: str, texts: Mapping[BroadcastGroup, str], message_
     return arguments
 
 
-def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_kind: SessionMessageKind) -> list[Delivery]:
+def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_kind: SessionMessageKind,
+                      *, studio_order: str = "") -> list[Delivery]:
     host = roster.remote.other_machine()
     environment = ["env", "-u", "CODEX_THREAD_ID", "-u", "CLAUDE_CODE_SESSION_ID"]
     if "BROADCAST_SEND" in os.environ:
@@ -430,7 +476,7 @@ def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_
     )
     command = (shlex.join(environment)
                + ' "$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/production/broadcast.py" '
-               + shlex.join(_remote_arguments(sender, texts, message_kind)))
+               + shlex.join(_remote_arguments(sender, texts, message_kind, studio_order=studio_order)))
     try:
         done = subprocess.run(["ssh", "-o", "BatchMode=yes", host, command],
                               capture_output=True, text=True, timeout=120, check=False)
@@ -453,7 +499,10 @@ def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_
         outcome = cast(Outcome, status) if status in {"sent", "kept", "held", "NOT sent", "no live session"} else "no live session"
         deliveries.append(Delivery(PeerOutput(host, line), outcome, ""))
     for line in done.stderr.splitlines():
-        deliveries.append(Delivery(PeerOutput(host, line), "no live session", ""))
+        if studio_order and line.startswith("broadcast: roster: ") and not line.startswith("broadcast: roster: warning:"):
+            deliveries.append(Delivery(PeerOutput(host, line), "not reached", line.removeprefix("broadcast: roster: ")))
+        else:
+            deliveries.append(Delivery(PeerOutput(host, line), "no live session", ""))
     if done.returncode != 0 and not any(delivery.outcome in ("NOT sent", "not reached") for delivery in deliveries):
         deliveries.append(_machine_not_sent(host, f"exit {done.returncode}", message_kind))
     return deliveries
@@ -474,6 +523,7 @@ def _orchestrate(
     sender: str, texts: Mapping[BroadcastGroup, str], entries: Sequence[roster.RosterEntry],
     identity: roster.SenderIdentity, scope: roster.RosterScope,
     membership: staff.StaffSnapshot | staff.StaffUnreadable | None, message_kind: SessionMessageKind,
+    *, studio_order: str = "",
 ) -> list[Delivery]:
     if not texts:
         return []
@@ -481,20 +531,24 @@ def _orchestrate(
     peer_texts = _machine_texts(texts, here=False)
     candidates = [
         entry for entry in entries
-        if (entry.role != "worker" or isinstance(entry.reach, roster.Messageable))
-        and not roster.is_sender(entry, identity)
+        if studio_order or ((entry.role != "worker" or isinstance(entry.reach, roster.Messageable))
+                            and not roster.is_sender(entry, identity))
     ]
     deliveries: list[Delivery] = []
     producer_names: dict[str, str] = {}
     with ThreadPoolExecutor(max_workers=2) as pool:
-        peer = (pool.submit(_remote_broadcast, sender, peer_texts, message_kind)
+        peer = (pool.submit(_remote_broadcast, sender, peer_texts, message_kind, studio_order=studio_order)
                 if isinstance(scope, roster.AllMachines) and peer_texts else None)
         if isinstance(membership, staff.StaffUnreadable):
-            deliveries.append(_producer_failure(membership))
-            del here_texts[Producers()]
+            if studio_order:
+                deliveries.append(Delivery(Recipient("staff roster"), "not reached", str(membership)))
+            else:
+                deliveries.append(_producer_failure(membership))
+                del here_texts[Producers()]
         elif membership is not None:
             producer_names = {row.current_session: row.name for row in membership.find(kind="producer")}
-        deliveries.extend(_broadcast(sender, here_texts, candidates, scope, producer_names, message_kind))
+        deliveries.extend(_broadcast(sender, here_texts, candidates, scope, producer_names, message_kind,
+                                     studio_order=studio_order))
         for group in here_texts:
             if not any(selects(group, entry, producer_names) for entry in candidates):
                 deliveries.append(Delivery(GroupWithoutMembers(group), "no live session", ""))
@@ -509,6 +563,7 @@ def main(arguments: list[str]) -> int:
     sender = ""
     scope: roster.RosterScope = roster.AllMachines()
     message_kind = SessionMessageKind.ORDINARY
+    studio_order = ""
     production_pending = False
     index = 0
     while index < len(arguments):
@@ -521,12 +576,15 @@ def main(arguments: list[str]) -> int:
             message_kind = SessionMessageKind.USER_ANNOUNCEMENT
             index += 1
             continue
-        if index + 1 >= len(arguments) or flag not in FLAGS.keys() | {"--of", "--production", "--resolved-production", "--from"}:
+        if index + 1 >= len(arguments) or flag not in FLAGS.keys() | {
+                "--of", "--production", "--resolved-production", "--from", "--studio-order"}:
             print(USAGE, file=sys.stderr)
             return 2
         value = arguments[index + 1]
         if flag == "--from":
             sender = value
+        elif flag == "--studio-order":
+            studio_order = value
         else:
             pairs.append((flag, value))
             if flag == "--production":
@@ -538,7 +596,7 @@ def main(arguments: list[str]) -> int:
         print(USAGE, file=sys.stderr)
         return 2
     identity = roster.sender_identity(os.environ)
-    membership = _producer_membership(any(flag == "--producers" for flag, _ in pairs))
+    membership = _producer_membership(bool(studio_order) or any(flag == "--producers" for flag, _ in pairs))
     production_scope = any(flag in ("--production", "--resolved-production") for flag, _ in pairs)
     if production_scope or any(flag == "--of" for flag, _ in pairs):
         result = _read_roster(scope, membership)
@@ -593,7 +651,13 @@ def main(arguments: list[str]) -> int:
     except ValueError as error:
         print(f"broadcast: {error}", file=sys.stderr)
         return 2
-    deliveries = _orchestrate(sender, texts, entries, identity, scope, membership, message_kind)
+    if studio_order and (sender != "nate" or list(texts) != [AllRoles()]
+                         or message_kind is not SessionMessageKind.USER_ANNOUNCEMENT):
+        print(USAGE, file=sys.stderr)
+        return 2
+    deliveries = _orchestrate(sender, texts, entries, identity, scope, membership, message_kind, studio_order=studio_order)
+    if studio_order and isinstance(membership, staff.StaffSnapshot):
+        deliveries.extend(_unlisted_studio_members(membership, entries))
     every = report(deliveries)
     print(f"{sum(delivery.outcome == 'sent' for delivery in deliveries)} sent in {time.monotonic() - started:.0f} s")
     print(ending(texts, scope))

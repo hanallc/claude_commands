@@ -57,7 +57,7 @@ from xml.etree import ElementTree
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.accounts import login_sittings, moves
 from scripts.alerts import switch
-from scripts.agents import remote
+from scripts.agents import remote, shutdown
 from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files
 from scripts.for_you.action import ActionStore, review_place
@@ -17686,6 +17686,19 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(accounts, "stored_weekly_quotas", return_value=quotas)):
             self.assertEqual(self.post(accounts_page.PAGE_PATH, form)[0], 200)
         self.assertEqual(json.loads(state.read_text()), receipt)
+
+    def test_accounts_order_returns_the_applied_order_with_announcement_failures(self) -> None:
+        order = shutdown.RoleOrder("pause", "units", "b" * 32, "2026-12-03T16:00:00+00:00")
+        warning = "Fixture worker could not receive the announcement."
+        body = urlencode({"role_order": "pause", "role": "units", "previous_order": "a" * 32})
+        origin = f"http://127.0.0.1:{self.port}"
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(serve, "builds_operator", return_value=True),
+              patch.object(shutdown, "run_role_order", return_value=shutdown.RoleOrderResult(1, warning, order)) as run):
+            status, content = self.post(accounts_page.PAGE_PATH, body, origin=origin)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(content), {"state": "saved", "order": json.loads(order.encode()), "warning": warning})
+        run.assert_called_once_with("pause", "units", expected="a" * 32)
 
     def test_accounts_post_saves_and_clears_a_producers_next_move(self) -> None:
         from scripts.accounts import accounts, next_moves

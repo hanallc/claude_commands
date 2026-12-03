@@ -140,6 +140,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from functools import cache, partial
+from importlib import import_module
 from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, NoReturn, NotRequired, TextIO, TypedDict, cast, get_args, overload
@@ -1222,6 +1223,7 @@ class Options(NamedTuple):
     once_per_key: bool = False
     producer_release: review_hold.ReservedMessageBatch | LegacyReviewDelivery | review_hold.NoReservedMessageBatch = review_hold.NoReservedMessageBatch.EMPTY
     message_kind: review_hold.SessionMessageKind = review_hold.SessionMessageKind.ORDINARY
+    studio_order: str = ""
 
     @property
     def to(self) -> str:
@@ -3379,12 +3381,23 @@ def _pending_owner_is_current(session: sessions.SessionRecord) -> bool:
 def pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             output: PendingTextFormat | CodexHookContext = PendingTextFormat.TEXT) -> str:
     """Drain native session keys and the current member's fixed staff key."""
+    if emit and isinstance(to, CodexQueueOwner) and isinstance(output, CodexHookContext):
+        with studio_order_context(to.thread_id, "codex") as first:
+            return _pending(to, emit=emit, output=output, first=first)
     return _pending(to, emit=emit, output=output)
+
+
+def _emit_pending(text: str, output: PendingTextFormat | CodexHookContext, emit: bool) -> str:
+    if emit and text:
+        rendered = (json.dumps({"hookSpecificOutput": {"hookEventName": output.event, "additionalContext": text}})
+                    if isinstance(output, CodexHookContext) else text)
+        print(rendered, flush=True)
+    return text
 
 
 def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
              output: PendingTextFormat | CodexHookContext = PendingTextFormat.TEXT,
-             transfer: PauseQueueTransfer | None = None) -> str:
+             transfer: PauseQueueTransfer | None = None, first: str = "") -> str:
     if isinstance(to, str) and to.startswith("codex:"):
         to = CodexQueueOwner(to.removeprefix("codex:"))
     membership = staff.local_snapshot() if isinstance(to, CodexQueueOwner) else staff.snapshot()
@@ -3431,7 +3444,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
         elif isinstance(director, staff.StaffRow):
             if isinstance(output, CodexHookContext) or to is None:
                 if not locks.enter_context(review_hold.try_pause_lock(director.id)):
-                    return ""
+                    return _emit_pending(first, output, emit)
             else:
                 _ = locks.enter_context(review_hold.pause_lock(director.id))
             hold = current_director_hold(director.id)
@@ -3546,10 +3559,8 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             review_batch=entry.get("review_batch", False))
             for index, entry in enumerate(entries, 1))
         record_once_locked(entry["key"] for entry in entries if entry["key"] is not None and queued_once(entry))
-        if emit and text:
-            rendered = (json.dumps({"hookSpecificOutput": {"hookEventName": output.event, "additionalContext": text}})
-                        if isinstance(output, CodexHookContext) else text)
-            print(rendered, flush=True)
+        text = "\n\n".join(part for part in (first, text) if part)
+        _ = _emit_pending(text, output, emit)
         for path, kept in rewrites:
             _rewrite_queue(path, kept)
         return text
@@ -5873,6 +5884,7 @@ def parse(argv: list[str]) -> Options:
     _ = parser.add_argument("--announcement", dest="message_kind", action="store_const",
                             const=review_hold.SessionMessageKind.USER_ANNOUNCEMENT,
                             default=review_hold.SessionMessageKind.ORDINARY, help=argparse.SUPPRESS)
+    _ = parser.add_argument("--studio-order", default="", help=argparse.SUPPRESS)
     _ = parser.add_argument("--skip-closed", action="store_true", help="return CLOSED for a closed Codex worker or ABSENT for a confirmed missing Codex thread")
     _ = parser.add_argument("--text-id", default="", help="registered script push")
     _ = parser.add_argument("--value", action="append", default=[], help="registry template key=value")
@@ -6064,6 +6076,7 @@ def parse(argv: list[str]) -> Options:
                       review_delivery=get["review_delivery"] is True, urgent=get["urgent"] is True,
                       skip_closed=get["skip_closed"] is True, user_asked=get["user_asked"] is True,
                       once_per_key=get["once_per_key"] is True,
+                      studio_order=optional_str(get["studio_order"]) or "",
                       message_kind=cast(review_hold.SessionMessageKind, get["message_kind"]))
     if options.skip_closed and (not to.startswith("codex:") or not isinstance(selection, RosterLookup)):
         parser.error("--skip-closed needs a codex: thread address")
@@ -6247,13 +6260,67 @@ def switched_off(options: Options) -> Result | None:
     return Result("skipped", f"the Alerts page switched alert {number} off")
 
 
+def _current_studio_message(*, hook: bool = False) -> tuple[str, str] | None:
+    read = cast(Callable[[bool], tuple[str, str] | None],
+                cast(object, import_module("scripts.agents.shutdown").studio_order_message))
+    return read(hook)
+
+
+def _studio_delivery_key(order: str, address: str) -> str:
+    return f"studio-order:{order}:{address}"
+
+
+@contextmanager
+def studio_order_context(identity: str, family: Literal["claude", "codex"]) -> Generator[str]:
+    """Supply the current order and save a receipt after the caller emits it."""
+    key = ""
+    text = ""
+    try:
+        current = _current_studio_message(hook=True)
+        if current is not None:
+            order, body = current
+            address = (CODEX_PREFIX if family == "codex" else SESSION_PREFIX) + identity
+            key = _studio_delivery_key(order, address)
+            if not once_accepted(key):
+                text = body
+    except (OSError, ValueError, staff.StaffRefused) as error:
+        print(f"studio role order: {error}", file=sys.stderr)
+    yield text
+    if text:
+        try:
+            record_once(key)
+        except (OSError, ValueError) as error:
+            print(f"studio role order: {error}", file=sys.stderr)
+
+
+def _studio_send_options(options: Options) -> Options | Result:
+    if (not isinstance(options.selection, RosterLookup) or not isinstance(options.scope, LocalOnly)
+            or not options.to.startswith((CODEX_PREFIX, SESSION_PREFIX)) or options.sender != "nate"
+            or options.message_kind is not review_hold.SessionMessageKind.USER_ANNOUNCEMENT):
+        return Result("refused", "Use the current studio order and a local native session.")
+    try:
+        current = _current_studio_message()
+    except (OSError, ValueError, staff.StaffRefused) as error:
+        return Result("failed", f"Cannot read the studio role order. {error}")
+    if current is None or current != (options.studio_order, body_text(options).rstrip("\n")):
+        return Result("refused", "The studio role order changed.")
+    return options._replace(key=_studio_delivery_key(options.studio_order, options.to), repeat_minutes=None,
+                            once_per_key=True, urgent=False)
+
+
 def send(options: Options) -> Result:
+    if options.studio_order:
+        prepared = _studio_send_options(options)
+        if isinstance(prepared, Result):
+            return prepared
+        options = prepared
     if (off := switched_off(options)) is not None:
         return off
-    try:
-        review_hold.sweep_legacy_reviews(staff.local_snapshot, message_kind=options.message_kind)
-    except (OSError, ValueError, staff.StaffRefused) as error:
-        print(f"saved review messages: {error}", file=sys.stderr)
+    if not options.studio_order:
+        try:
+            review_hold.sweep_legacy_reviews(staff.local_snapshot, message_kind=options.message_kind)
+        except (OSError, ValueError, staff.StaffRefused) as error:
+            print(f"saved review messages: {error}", file=sys.stderr)
     once = options.key if options.once_per_key else None
     if once is not None:
         identity = Message("once", "", "", "", once, sent_header="")
@@ -6641,13 +6708,14 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                         selection: RecipientSelection | NoFixedStaffLookup = NO_FIXED_STAFF_LOOKUP,
                         review_text: str = "", skip_closed: bool = False,
                         batch_prompt: LegacyWorkerBatchPrompt | OrdinaryWorkerPrompt = OrdinaryWorkerPrompt.SEND,
+                        direct_only: bool = False,
                         ) -> Result | WorkerResultHolderRelay | WorkerResultSubmitted:
     """Deliver to a proved pane or retain the message through its holder."""
     from scripts.herdr import worker_panes
     from scripts.herdr import herdr
 
     holder = membership.parent_of(worker)
-    worker_only = isinstance(receipt, (WorkerResultProbe, WorkerResultSubmission)) and receipt.worker_only
+    worker_only = direct_only or isinstance(receipt, (WorkerResultProbe, WorkerResultSubmission)) and receipt.worker_only
     if holder is None:
         return Result("retry" if worker_only else "failed", f"{worker.name}: worker holder is unavailable")
 
@@ -7139,7 +7207,10 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
         route = RecipientLookupFailed(plan.failure.reason)
     announcement = options.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT
     announcement_to_open_session = announcement and (
-        isinstance(plan, RelayAttempt) or isinstance(route, (CodexPaneRecipient, CodexSessionRecipient)))
+        isinstance(plan, RelayAttempt) or isinstance(route, (CodexPaneRecipient, CodexSessionRecipient))
+        or bool(options.studio_order) and isinstance(route, PaneWorkerRecipient))
+    if options.studio_order and not announcement_to_open_session:
+        return Result("failed", "The session has no open transport.")
     recipient: ClaudeRecipientIdentity | NoRelayReplyMailbox = mailbox
     if isinstance(plan, RelayAttempt):
         attempt = plan.message.claude_attempt
@@ -7177,7 +7248,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                 print(f"saved review messages: {error}", file=sys.stderr)
     if keyed_pause and not isinstance(director, staff.StaffRow) and not isinstance(route, RemoteDelivery):
         return Result("failed", "the pause message requires a staff director")
-    if isinstance(director, staff.StaffRow) and (key is not None or not announcement_to_open_session):
+    if (not options.studio_order and isinstance(director, staff.StaffRow)
+            and (key is not None or not announcement_to_open_session)):
         try:
             _ = delivery_access.enter_context(review_hold.pause_lock(director.id))
             current = staff.authority_snapshot().by_id(director.id)
@@ -7328,7 +7400,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
             push=push_identity)
     log_route: Route = NO_CLAUDE_ROUTE
     guarded = repeat_guard.Decision()
-    if (pause_delivery is PauseDelivery.ORDINARY
+    if (not options.studio_order and pause_delivery is PauseDelivery.ORDINARY
             and not batch_delivery and not refused and held is None and isinstance(claim_result, ClaimGranted)
             and not isinstance(route, (RecipientLookupFailed, RemoteDelivery))):
         guarded = repeat_guard.check(STATE / "repeats", repeat_guard.Attempt(
@@ -7403,7 +7475,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                             else OrdinaryWorkerPrompt.SEND)
             result = deliver_worker_text(route.row, membership, agent_text(message),
                                          sender=message.sender, timeout=options.timeout, selection=options.selection,
-                                         skip_closed=options.skip_closed, batch_prompt=batch_prompt)
+                                         skip_closed=options.skip_closed, batch_prompt=batch_prompt,
+                                         direct_only=bool(options.studio_order))
             assert isinstance(result, Result)
         else:
             claude_started = time.monotonic()
@@ -7418,6 +7491,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                         return relayed_result._replace(receiver=owner.recipient.current.address)
                 if relayed_result.outcome != "queued":
                     return relayed_result
+                if options.studio_order:
+                    return Result("failed", relayed_result.detail)
                 if pause_delivery is not PauseDelivery.ORDINARY:
                     return Result("failed", relayed_result.detail)
                 attempt = delivery_message.claude_attempt

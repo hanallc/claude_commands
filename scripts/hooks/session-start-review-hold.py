@@ -12,7 +12,7 @@ import sys
 from typing import cast
 
 from scripts.hooks import review_hold_delivery
-from scripts.message import review_hold
+from scripts.message import review_hold, send
 from scripts.production import staff
 
 
@@ -21,6 +21,12 @@ def main() -> None:
     session = payload.get("session_id")
     if not isinstance(session, str) or not session:
         return
+    if payload.get("hook_event_name") == "SessionStart":
+        with send.studio_order_context(session, "claude") as order:
+            if order:
+                print(json.dumps({"hookSpecificOutput": {
+                    "hookEventName": "SessionStart", "additionalContext": order,
+                }}), flush=True)
     try:
         record = staff.local_snapshot()
     except staff.StaffAbsent:

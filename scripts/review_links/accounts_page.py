@@ -1,7 +1,6 @@
 """Render the accounts board on the Hana console Accounts page."""
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
@@ -18,7 +17,10 @@ import time
 from typing import Literal, TypedDict, cast
 
 from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, role_activity
+from scripts.agents import shutdown
+from scripts.herdr import herdr, herdr_types, pane_launch
 from scripts.lib import atomic_file, conf, file_lock, live_settings, waiting_rows
+from scripts.production import staff
 from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link
 from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
 from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry
@@ -524,14 +526,13 @@ ACCOUNT_COLUMNS = tuple(
         ("weekly reset", "right"), ("resets", "right"), ("credits", "right"), ("enabled", "left"),
     )
 )
-ROLE_COUNT_COLUMNS = ("busy", "idle", "total")
-# Paused and exited sessions are not running. They have no column: a warning icon after the role total names them.
-NOT_RUNNING_STATES: tuple[Literal["paused", "exited"], ...] = ("paused", "exited")
+ROLE_COUNT_COLUMNS = ("busy", "idle", "paused", "total")
 BUSY_LINE_HEADING = "busy, last 24 h"
 ROLE_COLUMNS = (
     *(accounts.BoardColumn(key=key, heading=key, align="left")
       for key in ("role", "", BUSY_LINE_HEADING, "account", "next")),
     *(accounts.BoardColumn(key=key, heading=key, align="right") for key in ROLE_COUNT_COLUMNS),
+    accounts.BoardColumn(key="pause", heading="pause", align="left"),
 )
 # The busy line of each role, in SVG pixels: the line area, then the hour labels under it.
 BUSY_LINE_WIDTH = 288
@@ -1045,41 +1046,54 @@ def _role_count_cell(row_id: str, assignments: list[tuple[str, accounts.BoardRow
     return f'<td class="right"{attributes}>{value}{after}</td>'
 
 
-NotRunningNames = dict[str, list[str]]
+def _terminal_exits(reading: accounts.StatusReading) -> dict[staff.StaffId, staff.StaffRow]:
+    """Find exited sessions whose retained Herdr pane is at its shell."""
+    exited = {staff.StaffId(session["session"]) for row in reading.rows for session in row.sessions
+              if session["state"] == "exited"}
+    if not exited:
+        return {}
+    try:
+        record = staff.local_snapshot()
+    except staff.StaffUnreadable:
+        return {}
+    members = {row.id: row for row in record.rows if row.current_session in exited}
+    found: dict[staff.StaffId, staff.StaffRow] = {}
+    for path in pane_launch.record_directory().glob("*.json"):
+        try:
+            entries = pane_launch.read_valid_entries(path, record=record)
+            targets = {reference.id for entry in entries.values()
+                       if isinstance(reference := pane_launch.launch_reference(entry, record), pane_launch.StaffLaunchReference)
+                       and reference.id in members and members[reference.id].current_session not in found}
+            if not targets:
+                continue
+            client = herdr.Herdr(path.stem)
+            panes = [dict(pane) for pane in client.panes()]
+            evidence = pane_launch.NativePaneEvidence(panes, client.scan_row_panes(record, panes))
+            for identity in targets:
+                retained = pane_launch.reference_panes(pane_launch.StaffLaunchReference(identity), record,
+                                                       client, entries, evidence=evidence)
+                if len(retained) == 1 and isinstance(client.pane_activity(str(retained[0]["pane_id"])), herdr.PaneAtShell):
+                    row = members[identity]
+                    found[row.current_session] = row
+        except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+            print(f"Accounts terminal exit: {error}", file=sys.stderr)
+    return found
 
 
-def _not_running(role: str, assignments: list[tuple[str, accounts.BoardRow]],
-                 facts: Mapping[str, accounts.StatusRow]) -> tuple[Counter[str], NotRunningNames]:
-    """The count of each not-running state of one role, and the local names in that state."""
-    counts: Counter[str] = Counter()
-    names: NotRunningNames = {state: [] for state in NOT_RUNNING_STATES}
-    for label, line in assignments:
-        named = facts[label].named_sessions_by_role.get(role, ()) if label in facts else ()
-        for state in NOT_RUNNING_STATES:
-            if (count := line["cells"][state][0]["text"]).isdecimal():
-                counts[state] += int(count)
-                names[state].extend(item.name for item in named if item.state == state)
-    return counts, names
-
-
-def _not_running_text(counts: Counter[str], names: NotRunningNames) -> str:
-    """For example "2 not running: 1 paused (tile), 1 exited (names unknown)"; no session not running gives ""."""
-    parts: list[str] = []
-    for state in NOT_RUNNING_STATES:
-        if not (count := counts[state]):
-            continue
-        known = sorted(names[state], key=lambda name: (name.casefold(), name))[:count]
-        unknown = count - len(known)
-        # A peer machine sends counts without names; never guess them.
-        missing = [] if not unknown else ["names unknown"] if not known else [
-            f"{unknown} {'name' if unknown == 1 else 'names'} unknown"]
-        parts.append(f"{count} {state} ({', '.join([*known, *missing])})")
-    return f"{counts.total()} not running: " + ", ".join(parts) if parts else ""
+def _exited_note(role: str, assignments: list[tuple[str, accounts.BoardRow]], facts: Mapping[str, accounts.StatusRow],
+                 terminal_exits: Mapping[staff.StaffId, staff.StaffRow]) -> str:
+    kind = dict(shutdown.STUDIO_ROLES).get(role)
+    names = [row.name for label, _ in assignments for session in facts[label].sessions
+             if session["state"] == "exited" and (row := terminal_exits.get(staff.StaffId(session["session"]))) is not None
+             and row.kind == kind]
+    if not names:
+        return ""
+    return f"{len(names)} exited at the terminal with the Herdr pane open. {', '.join(sorted(names, key=str.casefold))}."
 
 
 def _not_running_slot(cell_id: str, text: str, icon: str) -> str:
-    """A fixed slot after the total keeps the totals aligned; it holds the icon when sessions are not running."""
-    content = _tip_target(cell_id, "not-running", ' role="img" aria-label="not running"', icon, text) if text else ""
+    """Keep the same space after each total for the exited session warning."""
+    content = _tip_target(cell_id, "not-running", ' role="img" aria-label="exited sessions"', icon, text) if text else ""
     return f'<span class="not-running-slot">{content}</span>'
 
 
@@ -1103,6 +1117,30 @@ def _role_counts(row_id: str, assignments: list[tuple[str, accounts.BoardRow]], 
         after = _not_running_slot(f"role-not-running-{row_id}", not_running, icon) if key == "total" else ""
         cells.append(_role_count_cell(row_id, assignments, key, show_breakdown=show_breakdown, after=after))
     return "".join(cells)
+
+
+def _role_pause_switch(role: str, order: shutdown.RoleOrder | None, available: bool) -> str:
+    roles = shutdown.STUDIO_ROLE_NAMES
+    if role not in roles:
+        return _cell("")
+    paused_role = order.role if order is not None and order.action == "pause" else ""
+    paused = bool(paused_role) and roles.index(role) >= roles.index(paused_role)
+    inherited = paused and role != paused_role
+    incomplete = order is not None and (role in order.incomplete_roles or role == order.role and order.applying)
+    retry_resume = (order is not None and order.action == "resume"
+                    and (incomplete or role == order.role and bool(order.incomplete_roles)))
+    label = ("Resume incomplete" if retry_resume else "Pause incomplete") if incomplete or retry_resume else ""
+    title = f"Paused with {paused_role}" if inherited else "" if available else "The studio role order is unavailable."
+    state = (' disabled' if inherited or not available else "") + (' data-inherited' if inherited else "")
+    if title:
+        state += f' title="{title}"'
+    resume = paused or retry_resume
+    message = html.escape(shutdown.studio_role_message("resume" if resume else "pause", role), quote=True)
+    return _cell('<button type="button" class="credit-switch role-pause-switch" role="switch" '
+                 + f'aria-checked="{str(resume).lower()}" aria-label="Pause {role}"{state} '
+                 + f'data-role-order-message="{message}" '
+                 + f'data-role-pause-request="{role}" aria-haspopup="dialog" aria-controls="role-pause-confirm"></button>'
+                 + (f'<span class="role-order-incomplete">{label}</span>' if label else ""))
 
 
 def _busy_line(role: str, color: str, samples: Sequence[role_activity.RoleBusySample],
@@ -1162,7 +1200,8 @@ def _busy_line(role: str, color: str, samples: Sequence[role_activity.RoleBusySa
 def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[str, accounts.BoardRow]]],
                  labels: dict[str, accounts.BoardSpan], selected: dict[str, tuple[str, ...]],
                  total: accounts.BoardRow, colors: dict[str, str],
-                 samples: Sequence[role_activity.RoleBusySample]) -> str:
+                 samples: Sequence[role_activity.RoleBusySample], role_order: shutdown.RoleOrder | None,
+                 role_order_available: bool, terminal_exits: Mapping[staff.StaffId, staff.StaffRow]) -> str:
     rows: list[str] = []
     values: list[SortValues] = []
     placements: list[list[accounts.AccountRowPlacement]] = []
@@ -1170,13 +1209,7 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
     role_names = sorted(set(groups) | set(accounts.CLAUDE_GROUPS) | {accounts.CODEX_ROLE})
     # With no worker capacity, leftover Codex processes are not workers: the row and the total count none.
     no_workers = worker_quota_state.no_worker_mode()
-    counted = {role: [] if no_workers and role == accounts.CODEX_ROLE else groups.get(role, []) for role in role_names}
-    not_running = {role: _not_running(role, counted[role], facts) for role in role_names}
-    all_counts = sum((counts for counts, _ in not_running.values()), Counter[str]())
-    all_names = {state: [name for _, names in not_running.values() for name in names[state]]
-                 for state in NOT_RUNNING_STATES}
-    all_text = _not_running_text(all_counts, all_names)
-    icon = page_frame.icon_svg("triangle-alert") if all_text else ""
+    icon = page_frame.icon_svg("triangle-alert")
     for role in role_names:
         if no_workers and role == accounts.CODEX_ROLE:
             values.append({"role": role.casefold(), "account": None, "next": _next_sort_value("unselected"),
@@ -1190,7 +1223,7 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
                         + _cell(_busy_line(role, color.css if isinstance(color, accounts.AccountColor) else "", samples,
                                            reading.checked_at, reading.zone), "left busy-cell")
                         + _cell('<span class="next-muted">no capacity</span>') + _cell(DASH, "left next-cell")
-                        + zero + "</tr>")
+                        + zero + _role_pause_switch(role, role_order, role_order_available) + "</tr>")
             continue
         assignments = groups.get(role, [])
         selected_assignment = next((item for item in assignments if role in selected[item[0]]), None)
@@ -1216,7 +1249,7 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
             primary, other_accounts = assignments, []
         else:
             primary = []
-        count_cells = _role_counts(role, primary, _not_running_text(*_not_running(role, primary, facts)),
+        count_cells = _role_counts(role, primary, _exited_note(role, primary, facts, terminal_exits),
                                    icon, show_breakdown=show_breakdown)
         values.append({"role": role.casefold(), "account": account_value,
                        "next": _next_sort_value(move),
@@ -1227,32 +1260,37 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
         placements.append(group_rows)
         rows.append("<tr>" + _cell(_spans(role_span)) + _cell(_swatch(role_span))
                     + _cell(_busy_line(role, line_color, samples, reading.checked_at, reading.zone), "left busy-cell")
-                    + _cell(name) + _cell(next_text, "left next-cell") + count_cells + "</tr>")
+                    + _cell(name) + _cell(next_text, "left next-cell") + count_cells
+                    + _role_pause_switch(role, role_order, role_order_available) + "</tr>")
         for label, line in sorted(other_accounts, key=_role_assignment_order):
             account_span = labels[label].copy()
             _ = account_span.pop("color_key", None)
             row_id = f"{role}-{label}"
             detail = [(label, line)]
-            count_cells = _role_counts(row_id, detail, _not_running_text(*_not_running(role, detail, facts)), icon,
+            count_cells = _role_counts(row_id, detail, _exited_note(role, detail, facts, terminal_exits), icon,
                                        show_breakdown=line["cells"]["total"][0]["text"] == "unknown")
             group_rows.append(accounts.AccountRowPlacement(index=len(rows), details=False))
             rows.append("<tr>" + _cell("") * 3 + _cell(_spans([account_span]))
-                        + _cell(_next_text("none", labels, reading.zone), "left next-cell") + count_cells + "</tr>")
+                        + _cell(_next_text("none", labels, reading.zone), "left next-cell") + count_cells + _cell("") + "</tr>")
     cells = total["cells"]
     left_out = groups.get(accounts.CODEX_ROLE, []) if no_workers else []
     rows.append('<tr data-summary>' + _cell(_spans(cells["label"])) + _cell("") * 4
                 + "".join(_cell(_spans(_less(cells[key], _role_count_total(left_out, key)))
-                                + (_not_running_slot("role-not-running-total", all_text, icon)
+                                + (_not_running_slot("role-not-running-total", "", icon)
                                    if key == "total" else ""), "right")
-                          for key in ROLE_COUNT_COLUMNS) + "</tr>")
+                          for key in ROLE_COUNT_COLUMNS) + _cell("") + "</tr>")
     orders = {key: [row for index in order for row in placements[index]]
               for key, order in _sort_orders(values, ROLE_COUNT_COLUMNS).items()}
+    order_key = html.escape(role_order.key, quote=True) if role_order is not None else ""
     return _split_card("Roles", "roles", "role", ROLE_COLUMNS, rows, orders,
-                       descending=ROLE_COUNT_COLUMNS, unsorted=(BUSY_LINE_HEADING,), attributes=' data-detail-columns="0,1,2"')
+                       descending=ROLE_COUNT_COLUMNS, unsorted=(BUSY_LINE_HEADING, "pause"),
+                       attributes=f' data-detail-columns="0,1,2" data-role-pause-card data-role-order="{order_key}"',
+                       after=page_frame.action_failure("role-order-result"))
 
 
 def board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | None = None, *,
-          role_arrivals: Sequence[run_out.RoleArrival] = ()) -> str:
+          role_arrivals: Sequence[run_out.RoleArrival] = (), role_order: shutdown.RoleOrder | None = None,
+          role_order_available: bool = True, terminal_exits: Mapping[staff.StaffId, staff.StaffRow] | None = None) -> str:
     """Render the account facts, roles, and hand steps from the same reading."""
     lines = accounts.status_board(reading, include_empty_total=True)["rows"]
     rows_by_account: dict[str, list[accounts.BoardRow]] = {}
@@ -1272,7 +1310,8 @@ def board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | No
     colors = accounts.role_colors()
     samples = role_activity.read(reading.checked_at)
     return (_accounts_table(reading, rows_by_account, labels, alerts or {}, colors, role_arrivals)
-            + _roles_table(reading, groups, labels, selected, lines[-1], colors, samples))
+            + _roles_table(reading, groups, labels, selected, lines[-1], colors, samples, role_order, role_order_available,
+                           terminal_exits or {}))
 
 
 def _model_cell(row: accounts.ModelsBoardRow, column: accounts.BoardColumn) -> str:
@@ -1876,10 +1915,17 @@ def page() -> bytes:
         alerts = {}
     history = moves.read_move_progress()
     retryable = _retryable_members(history, reading)
+    try:
+        order = shutdown.current_role_order()
+        order_available = True
+    except (OSError, ValueError, staff.StaffRefused) as error:
+        print(f"Accounts studio role order: {error}", file=sys.stderr)
+        order, order_available = None, False
     body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable)
             + logins_board(reading)
             + github_unlock_board(reading, notice_days=accounts.github_unlock_notice_days())
-            + board(reading, alerts, role_arrivals=accounts.read_role_arrivals(history, reading.checked_at))
+            + board(reading, alerts, role_arrivals=accounts.read_role_arrivals(history, reading.checked_at),
+                    role_order=order, role_order_available=order_available, terminal_exits=_terminal_exits(reading))
             + models_board(reading) + tokens_board(reading))
     settings = conf.read("review_links")
     refresh_seconds = settings.number("page_refresh_seconds")
@@ -1897,6 +1943,7 @@ def page() -> bytes:
             + page_frame.title("Accounts", "accounts", SCRIPT_VERSION)
             + f'<div data-accounts>{body}</div></main>' + POPUP + MOVE_DIALOG + QUOTA_PANEL
             + moves_dialog(history, reading.zone, retryable=retryable) + active_faults(reading)
+            + ROLE_PAUSE_CONFIRM
             + '<div class="model-tooltip" hidden aria-hidden="true"></div>'
             + f"<script>{SCRIPT}</script></body></html>").encode()
 
@@ -1995,6 +2042,13 @@ font-size:.93rem;font-weight:700;cursor:pointer}
 scrollbar-color:var(--ink-2) var(--line);scrollbar-width:thin}
 .token-steps p{margin:0}
 .roles-table td{vertical-align:top}
+[data-role-pause-card]{width:100%}
+#role-pause-confirm{position:static;width:min(780px,100%);margin:12px 0 0;box-shadow:none}
+#role-pause-confirm p{margin:0}
+#role-order-error,#role-order-result{margin-top:12px;white-space:pre-wrap}
+.role-order-incomplete{display:block;color:var(--error)}
+#role-pause-confirm footer{display:flex;gap:8px;padding-bottom:16px}
+#role-pause-confirm [data-role-pause-go]{background:var(--filter-selected-bg);color:var(--filter-selected-ink)}
 .busy-cell{padding-top:6px;padding-bottom:2px}
 .busy-line{display:block;overflow:visible}
 .busy-line text{font-size:""" + f"{BUSY_LINE_LABEL_PX}px" + """;fill:var(--ink-3);text-anchor:middle}
@@ -2054,6 +2108,8 @@ background:var(--filter-selected-ink);box-shadow:0 1px 2px var(--edge);transitio
 .credit-switch[aria-checked=true]::before{transform:translateX(14px)}
 .credit-switch:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .credit-switch:disabled{cursor:wait}
+.role-pause-switch:disabled{cursor:default}
+.role-pause-switch[data-inherited]{opacity:.55}
 @media(prefers-reduced-motion:reduce){.credit-switch::before{transition:none}}
 .color-swatch{width:18px;height:18px;vertical-align:middle;background:var(--ink);border:1px solid var(--ink-3);border-radius:4px;cursor:pointer}
 .color-picker{position:fixed;inset:auto;margin:0;padding:16px;width:280px;box-sizing:border-box;max-width:calc(100vw - 16px);
@@ -2164,6 +2220,13 @@ maxlength="7" spellcheck="false" autocomplete="off" required>
 <div class="color-actions"><button type="button" data-color-try>Try</button>
 <button type="button" data-color-save>Save</button>
 <button type="button" data-color-cancel>Cancel</button></div></dialog>'''
+
+ROLE_PAUSE_CONFIRM = page_frame.console_dialog(
+    "role-pause-confirm", "role-pause-confirm-title", "Pause message to the whole studio",
+    '<p data-role-order-message></p>' + page_frame.action_failure("role-order-error"),
+    footer=('<footer><button type="button" class="mv-clear" data-role-pause-go>Go</button>'
+            '<button type="button" class="mv-clear" data-role-pause-cancel>Cancel</button></footer>'),
+)
 
 MOVE_DIALOG = """<dialog class="move-dialog" aria-labelledby="move-title" data-move-dialog>
 <form novalidate>
@@ -2339,7 +2402,13 @@ const pendingCreditChanges=new Set();
 let loginReading=false, loginReadError='';
 const quotaPanel=document.querySelector('#quota-panel'), quotaClear=quotaPanel.querySelector('[data-quota-clear]');
 let quotaButton=null, quotaSaving=false;
-const hold=()=>selected ? 'A color is being edited.' : moveButton ? 'An account move is being chosen.'
+const roleOrderDialog=document.querySelector('#role-pause-confirm');
+const roleOrderError=roleOrderDialog.querySelector('#role-order-error');
+const roleOrderGo=roleOrderDialog.querySelector('[data-role-pause-go]');
+const roleOrderCancel=roleOrderDialog.querySelector('[data-role-pause-cancel]');
+let roleOrderButton=null,roleOrderSaving=false,roleOrderWarning='';
+const hold=()=>roleOrderButton ? (roleOrderSaving ? 'The studio role order is running.' : 'The studio role order is open.')
+ : selected ? 'A color is being edited.' : moveButton ? 'An account move is being chosen.'
  : pendingSaves.size ? 'Colors are being saved.' : pendingMoves.size ? 'An account move is being saved.'
  : pendingCreditChanges.size ? 'Credit use is being saved.'
  : loginReading ? 'Login dates are being read.'
@@ -2399,6 +2468,66 @@ function sortGroupedRows(table,body,order,columns){
  }
 }
 function applySorts(){view.querySelectorAll('[data-sort-table]').forEach(applySort);}
+function closeRoleOrder(){
+ if(roleOrderSaving) return;
+ const button=roleOrderButton;
+ roleOrderButton=null;
+ roleOrderDialog.close();
+ document.body.append(roleOrderDialog);
+ button?.focus({preventScroll:true});
+ updates.changed();
+ void updates.refresh(true);
+}
+bindConsoleDialog(roleOrderDialog,closeRoleOrder);
+roleOrderCancel.addEventListener('click',closeRoleOrder);
+roleOrderDialog.addEventListener('keydown',event=>{
+ if(event.key==='Escape'){event.preventDefault();closeRoleOrder();}
+});
+document.addEventListener('click',event=>{
+ const button=event.target instanceof Element ? event.target.closest('[data-role-pause-request]:enabled') : null;
+ if(!button || hold()) return;
+ const action=button.getAttribute('aria-checked')==='true' ? 'Resume' : 'Pause';
+ roleOrderButton=button;
+ roleOrderDialog.querySelector('h2').textContent=action+' message to the whole studio';
+ roleOrderDialog.querySelector('[data-role-order-message]').textContent=button.dataset.roleOrderMessage;
+ showActionFailure(roleOrderError);
+ button.closest('[data-role-pause-card]').append(roleOrderDialog);
+ roleOrderDialog.show();
+ roleOrderDialog.scrollIntoView({block:'nearest'});
+ roleOrderCancel.focus({preventScroll:true});
+ updates.abandon();
+});
+roleOrderGo.addEventListener('click',async ()=>{
+ if(!roleOrderButton || roleOrderSaving) return;
+ const button=roleOrderButton;
+ const role_order=button.getAttribute('aria-checked')==='true' ? 'resume' : 'pause';
+ const body=new URLSearchParams({role_order,role:button.dataset.rolePauseRequest,
+  previous_order:button.closest('[data-role-pause-card]').dataset.roleOrder});
+ const buttons=roleOrderDialog.querySelectorAll('button');
+ const seconds=Number(document.querySelector('main').dataset.stopTimeoutSeconds);
+ showActionFailure(roleOrderError);
+ roleOrderSaving=true;
+ buttons.forEach(control=>control.disabled=true);
+ updates.changed();
+ let saved=false;
+ try{
+  const response=await fetch(location.pathname,{method:'POST',body,signal:AbortSignal.timeout(seconds*1000)});
+  const result=await response.json();
+  if(!response.ok || result.state!=='saved' || !result.order?.key)
+   throw new Error(result.reason || 'The studio role order could not be confirmed.');
+  button.closest('[data-role-pause-card]').dataset.roleOrder=result.order.key;
+  roleOrderWarning=result.warning || '';
+  showActionFailure(view.querySelector('#role-order-result'),roleOrderWarning);
+  saved=true;
+ }catch(error){
+  showActionFailure(roleOrderError,saveTimeoutWords(error,seconds) || error.message);
+ }finally{
+  roleOrderSaving=false;
+  buttons.forEach(control=>control.disabled=false);
+  if(saved) closeRoleOrder();
+  else{roleOrderCancel.focus({preventScroll:true});updates.changed();}
+ }
+});
 function chooseSort(header){
  if(hold()) return;
  const card=header.closest('[data-sort-table]'), name=card.dataset.sortTable;
@@ -2527,6 +2656,7 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   if (!fresh) throw new Error('The page has no accounts.');
   const top = scrollY;
   const creditAccount = document.activeElement?.dataset.creditAccount;
+  const pauseRole = document.activeElement?.dataset.rolePauseRequest;
   const loginFocused = document.activeElement?.matches('[data-read-logins]');
   const restoreFocus = countCell(document.activeElement) ? restoreFocusAfterRefresh() : keepStepFocus() || keepMoveFocus();
   keepOpenSteps(fresh);
@@ -2540,8 +2670,11 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   hoveredCountCell=null;
   restoreFocus?.();
   if(creditAccount) creditSwitches(creditAccount)[0]?.focus({preventScroll:true});
+  if(pauseRole) view.querySelector('[data-role-pause-request="'+CSS.escape(pauseRole)+'"]:enabled')?.focus({preventScroll:true});
   if(loginFocused) view.querySelector('[data-read-logins]')?.focus({preventScroll:true});
   showLoginReadError();
+  const roleOrderResult=view.querySelector('#role-order-result');
+  if(roleOrderResult) showActionFailure(roleOrderResult,roleOrderWarning);
   showCountTooltip(countCell(document.activeElement));
   return pageRefreshFacts(page);
 }
@@ -2975,7 +3108,7 @@ quotaClear.addEventListener('click',async()=>{
 for(const name of ['resize','scroll']) addEventListener(name,()=>closeQuota(false),{passive:true});
 for(const name of ['resize','scroll']) addEventListener(name,positionMoveDialog,{passive:true});
 })();"""
-VERSION_PARTS = (POPUP, MOVE_DIALOG, QUOTA_PANEL, STYLE, SCRIPT)
+VERSION_PARTS = (POPUP, MOVE_DIALOG, ROLE_PAUSE_CONFIRM, QUOTA_PANEL, STYLE, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)
 
 

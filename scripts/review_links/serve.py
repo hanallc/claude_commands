@@ -40,6 +40,7 @@ from urllib.parse import SplitResult, parse_qs, unquote, urlsplit
 STARTED_NS = time.time_ns()
 
 from scripts.accounts import moves
+from scripts.agents import shutdown
 from scripts.disks import disks_page, sessions
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
@@ -4210,6 +4211,28 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         print(f"review-links accounts POST: {reason}", file=sys.stderr)
         self.json_response(status, response)
 
+    def accounts_role_order(self, action: str, role: str, expected: str) -> None:
+        """Apply the studio order that the operator confirmed."""
+        if not builds_operator(self.client_address):
+            self.json_response(403, {"reason": "Studio role orders require the operator's Tailscale account."})
+            return
+        if (action not in ("pause", "resume") or role not in shutdown.STUDIO_ROLE_NAMES
+                or (expected and not re.fullmatch(r"[0-9a-f]{32}", expected))):
+            self.json_response(400, {"reason": "Choose pause or resume from the Roles table."})
+            return
+        server = cast(ReviewLinksServer, self.server)
+        try:
+            result = shutdown.run_role_order(action, role, expected=expected)
+        except (OSError, ValueError, conf.Unusable, staff.StaffRefused, subprocess.SubprocessError) as error:
+            print(f"review-links studio role order: {error}", file=sys.stderr)
+            result = shutdown.RoleOrderResult(1, "The studio role order could not be confirmed.")
+        server.accounts_cache = AccountsPageCache()
+        if result.order is not None:
+            self.json_response(200, {"state": "saved", "order": result.order.fields(), "warning": result.detail})
+        else:
+            status = 409 if result.code == shutdown.ROLE_ORDER_CHANGED else 503
+            self.json_response(status, {"reason": result.detail or "The studio role order is incomplete."})
+
     def accounts_post(self, query: str) -> None:
         """Apply one Accounts page action."""
         color_fields = {"key", "value"}
@@ -4222,6 +4245,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         credit_fields = {"credit_account", "credit_use"}
         login_fields = {"read_logins"}
         clear_moves_fields = {"clear_moves"}
+        role_fields = {"role_order", "role", "previous_order"}
         try:
             if query or self.headers.get_content_type() != "application/x-www-form-urlencoded":
                 raise ValueError("Use the Accounts form without a query.")
@@ -4234,7 +4258,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         action = set(fields)
         if (action not in (color_fields, quota_fields, retry_fields, save_fields, reset_fields, clear_fields, move_fields,
-                           credit_fields, login_fields, clear_moves_fields)
+                           credit_fields, login_fields, clear_moves_fields, role_fields)
                 or any(len(values) != 1 for values in fields.values())
                 or (action == clear_fields and fields["clear"] != ["first"])
                 or (action == login_fields and fields["read_logins"] != ["now"])):
@@ -4244,11 +4268,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             else:
                 self.accounts_post_failure(400, reason, {"reason": reason})
             return
-        if not self.same_origin(required=action in (retry_fields, move_fields, login_fields, clear_moves_fields)):
+        if not self.same_origin(required=action in (retry_fields, move_fields, login_fields, clear_moves_fields, role_fields)):
             if action == retry_fields:
                 self.json_response(403, {"reason": _retry_failure_text("Open the retry button on this console.")})
             else:
                 self.accounts_post_failure(403, "Invalid Accounts form origin.", {})
+            return
+        if action == role_fields:
+            self.accounts_role_order(fields["role_order"][0], fields["role"][0], fields["previous_order"][0])
             return
         server = cast(ReviewLinksServer, self.server)
         if action == retry_fields:

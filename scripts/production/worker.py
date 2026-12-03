@@ -1499,6 +1499,17 @@ def _busy_dispatch(reason: str) -> ExitCode:
     return ExitCode.BUSY
 
 
+def _worker_pause_reason(record: staff.StaffSnapshot, row: staff.StaffRow | None = None) -> str:
+    if row is not None and isinstance(row.paused, staff.Paused):
+        return f"{row.name}: the worker is paused."
+    paused = cast(Callable[[bool], bool], cast(object, import_module("scripts.agents.shutdown").studio_workers_paused))
+    try:
+        studio_paused = paused(not record.production)
+    except (OSError, ValueError) as error:
+        return f"Cannot read the studio role order. {error}"
+    return "The studio role order pauses workers." if studio_paused else ""
+
+
 def _prompt_conflict(conflict: pass_recorder.ActiveDispatchPromptConflict) -> ExitCode:
     return _busy_dispatch(f"{conflict.worker_name}: active pass {conflict.instance_id} has different prompt content; no prompt sent")
 
@@ -1590,6 +1601,8 @@ class CheckAssignmentAvailability:
         paths = self.runs.by_worker.get(row.id)
         if (current is None or not hold.owns(current) or current.current_session != row.current_session or not paths):
             return worker_panes.DispatchHoldsWorker("the worker changed before dispatch")
+        if reason := _worker_pause_reason(current_record, current):
+            return worker_panes.DispatchHoldsWorker(reason)
         if isinstance(retry, RetryingAssignment):
             passed = worker_panes.worker_pass(current, retry.run, record=current_record)
             delivery = pass_recorder.dispatch_delivery(passed)
@@ -1858,6 +1871,8 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
                     row.name, worker_admission.parent(staff.snapshot(), run=session_dir), session_dir,
                     worker_panes.worker_pass(row, session_dir)))
                 return DispatchSubmission.SUBMITTED
+        if reason := _worker_pause_reason(record, row):
+            return _busy_dispatch(reason)
         if isinstance(started, StartAtDispatch):
             before = rows_before_launch()
             current_start = worker_panes.start_or_resume(parent, name, role, lock=hold, policy=policy,
@@ -2526,6 +2541,8 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
            new_pass_instance_id: uuid.UUID | None = None) -> DispatchSubmission | ExitCode:
     with ExitStack() as cleanup, ExitStack() as notices, ExitStack() as operations:
         record = staff.snapshot()
+        if reason := _worker_pause_reason(record):
+            return _busy_dispatch(reason)
         if not name:
             source = prompt.resolve()
             selection = admit_dispatch(parent, progress_history.DispatchTargetAtUse.FROM_LAUNCHER, role, source,
@@ -3209,7 +3226,7 @@ def resume_workers(parent: StaffId, record: staff.StaffSnapshot) -> ResumeWorker
     from scripts.agents.inventory import worker_resumes
 
     holder = record.by_id(parent)
-    if holder is None:
+    if holder is None or _worker_pause_reason(record):
         return ResumeWorkers()
     try:
         enrolled = isinstance(worker_panes.enrolled_worker_owner(holder), EnrolledPaths)
@@ -3219,6 +3236,9 @@ def resume_workers(parent: StaffId, record: staff.StaffSnapshot) -> ResumeWorker
     results = {staff.StaffId(result.staff_id if isinstance(result, Unavailable) else result.seat["staff_id"]): result
                for result in legacy_launches}
     members = record.find(kind="worker", parent=parent)
+    paused = {row.id for row in members if isinstance(row.paused, staff.Paused)}
+    members = [row for row in members if row.id not in paused]
+    results = {identity: result for identity, result in results.items() if identity not in paused}
     unavailable = [row for row in members if isinstance(results.get(row.id), Unavailable)]
     recorded = session_staff.worker_run_entries(record, unavailable) if unavailable else {}
     results = {identity: result for identity, result in results.items()
@@ -3419,6 +3439,7 @@ class RestoreReport:
     run_failures: dict[Path, str] = field(default_factory=dict)
     skipped: dict[StaffId, str] = field(default_factory=dict)
     record_busy: set[StaffId] = field(default_factory=set)
+    deferred: set[StaffId] = field(default_factory=set)
     failure_actions: dict[StaffId, RestoreFailureAction] = field(default_factory=dict)
 
 
@@ -3432,6 +3453,8 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
             report: RestoreReport | None = None) -> ExitCode:
     completion_notices = _completion_notices()
     record = staff.snapshot() if record is None else record
+    if reason := _worker_pause_reason(record):
+        return _busy_dispatch(reason)
     holder = next(row for row in record.rows if row.id == parent)
     changed = False
     outcome = ExitCode.OK
@@ -3518,6 +3541,11 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     if (current is None or current.id != previous.row.id or not hold.owns(current)
                             or current.current_session != previous.row.current_session or current_holder is None):
                         failed(previous.row, "The worker changed before restore")
+                        continue
+                    if reason := _worker_pause_reason(current_record, current):
+                        if isinstance(report, RestoreReport):
+                            report.skipped[current.id] = reason
+                            report.deferred.add(current.id)
                         continue
                     run = worker_panes.worker_run(current, record=current_record, scanned=runs)
                     passed = worker_panes.worker_pass(current, run, record=current_record)
@@ -3681,6 +3709,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                                    notice=f"{name}: not resumed: no-worker mode")
                         elif isinstance(report, RestoreReport):
                             report.skipped[state.row.id] = "No-worker mode keeps this worker stopped"
+                            report.deferred.add(state.row.id)
                         else:
                             print(f"{name}: not resumed: no-worker mode")
                         continue

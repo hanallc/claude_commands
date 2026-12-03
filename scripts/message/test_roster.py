@@ -6,7 +6,7 @@ from __future__ import annotations
 from scripts.production.staff_test_support import foreign_hostname
 from scripts.herdr import herdr_types
 
-from scripts.lib import names, ssh_text
+from scripts.lib import names, process_stop, ssh_text
 from scripts.lib.test_names import clear_runtime_names, fixture_names, new_command_errors
 from scripts.agents.test_support import write_machine_config
 
@@ -1949,9 +1949,12 @@ class RosterTests(unittest.TestCase):
         self.assertEqual(sum("[worker-" in line for line in lines), 2)
 
     def test_review_status_and_pid_find_the_descendant_codex_reviewer(self) -> None:
-        with mock.patch.object(os, "readlink", return_value="/review/cwd"):
+        with (mock.patch.object(os, "readlink", return_value="/review/cwd"),
+              mock.patch.object(sessions, "process_start", return_value="fixture-start")):
             entries = self._entries()
         reviewer = entries["review:adversary"]
+        self.assertEqual(reviewer.blind_reviewer, roster.BlindReviewer(process_stop.ProcessLifetime(701, "fixture-start"),
+                         process_stop.ProcessLifetime(os.getpid(), "fixture-start"), "codex"))
         self.assertEqual(
             (reviewer.kind, reviewer.role, reviewer.assignment, reviewer.reach, reviewer.cwd),
             (
@@ -2926,6 +2929,7 @@ class RosterTests(unittest.TestCase):
         with (role_map.supplied_role_map(authority.accounts),
               mock.patch.object(codex_daemon, "loaded_sessions", return_value=self._daemon_sessions())):
             expected = roster.roster(os.environ, roster.ThisMachine(), membership=supplied)
+        expected = replace(expected, entries=[replace(row, blind_reviewer=None) for row in expected.entries])
         invalid_facts = cast(dict[str, object], json.loads(valid_document))
         invalid_facts["production_documents"] = []
         for document in (valid_document, "not JSON", '{"staff": {}, "role_map": {}}', json.dumps(invalid_facts)):

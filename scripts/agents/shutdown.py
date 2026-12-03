@@ -52,6 +52,7 @@ import subprocess
 import time
 from collections.abc import Generator, Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from enum import Enum
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from functools import partial
@@ -72,13 +73,15 @@ from scripts.build_queue import admission_records
 from scripts.copies import copies
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import herdr, pane_launch, worker_panes
-from scripts.lib import process_group, process_start, conf, berth_board, git_exclude, git_files, git_merge_tree, unit_runs, build_folders, waiting_rows
-from scripts.lib.file_lock import exclusive
+from scripts.lib import process_group, process_start, process_stop, conf, berth_board, git_exclude, git_files, git_merge_tree, unit_runs, build_folders, waiting_rows
+from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.conf import UseConfiguredValue
-from scripts.message import review_hold, sessions, session_send, send_budget, send_result
+from scripts.message import review_hold, roster, sessions, session_send, send_budget, send_result
 from scripts.production import (
+    broadcast,
     staff,
     staff_sources,
+    producer_map,
     session_staff,
     unit_config,
     unit_move,
@@ -150,6 +153,394 @@ class CommandLine(argparse.Namespace):
     model: str = ""
     effort: str = ""
     job: str = ""
+    studio_role: str = ""
+    pause_reason: str | None = None
+
+
+STUDIO_ROLES: tuple[tuple[str, staff.Kind], ...] = (
+    ("producers", "producer"), ("showrunners", "showrunner"), ("units", "unit"), ("workers", "worker"),
+)
+STUDIO_ROLE_NAMES = tuple(name for name, _ in STUDIO_ROLES)
+STUDIO_PAUSE_REASON = "studio role order"
+ROLE_ORDER_CHANGED = 2
+STUDIO_ORDER_HOOK_READ_LIMIT: remote.TimeLimit = {"kind": "time limit", "seconds": 2.0}
+
+
+@dataclass(frozen=True)
+class RoleOrder:
+    action: str
+    role: str
+    key: str
+    since: str
+    resume_workers: tuple[staff.StaffId, ...] = ()
+    incomplete_roles: tuple[str, ...] = ()
+    applying: bool = False
+
+    def message(self) -> str:
+        return studio_role_message(self.action, self.role)
+
+    def fields(self) -> dict[str, object]:
+        return {"action": self.action, "role": self.role, "key": self.key, "since": self.since,
+                "resume_workers": self.resume_workers, "incomplete_roles": self.incomplete_roles,
+                "applying": self.applying}
+
+    def encode(self) -> str:
+        return json.dumps(self.fields())
+
+    @classmethod
+    def decode(cls, source: str) -> RoleOrder:
+        raw = cast(object, json.loads(source))
+        fields = cast(dict[str, object], raw) if isinstance(raw, dict) else {}
+        match fields:
+            case {"action": str(action), "role": str(role), "key": str(key), "since": str(since)} if (
+                    action in ("pause", "resume") and role in STUDIO_ROLE_NAMES and key and since):
+                workers = _order_strings(fields.get("resume_workers", []))
+                incomplete = _order_strings(fields.get("incomplete_roles", []))
+                applying = fields.get("applying", False)
+                if set(incomplete) <= set(STUDIO_ROLE_NAMES) and isinstance(applying, bool):
+                    return cls(action, role, key, since, tuple(map(staff.StaffId, workers)), incomplete, applying)
+            case _:
+                pass
+        raise ValueError("The studio role order is invalid.")
+
+
+def _order_strings(value: object) -> tuple[str, ...]:
+    if isinstance(value, list) and all(isinstance(item, str) for item in cast(list[object], value)):
+        return tuple(cast(list[str], value))
+    raise ValueError("The studio role order has an invalid list.")
+
+
+def studio_role_message(action: str, role: str) -> str:
+    index = STUDIO_ROLE_NAMES.index(role)
+    roles = broadcast.series(list(STUDIO_ROLE_NAMES[index:]), "and")
+    supersedes = "This order replaces every earlier pause or resume order."
+    if action == "resume":
+        return f"Resume order from nate: {roles} are resumed now. {supersedes} {roles.capitalize()}: continue your work."
+    parts = [f"Pause order from nate: {roles} are paused now. {supersedes}",
+             f"{roles.capitalize()}: stop your current turn and wait."]
+    if index:
+        others = broadcast.series(list(STUDIO_ROLE_NAMES[:index]), "and")
+        parts.append(f"{others.capitalize()}: keep working.")
+    parts.append("List items keep their state, and no one sets Paused on an item for this pause.")
+    return " ".join(parts)
+
+
+@dataclass(frozen=True)
+class RoleOrderResult:
+    code: int
+    detail: str = ""
+    order: RoleOrder | None = None
+
+
+def _role_order_path() -> Path:
+    return staff.record_path().with_name("studio-role-order.json")
+
+
+def current_role_order(*, local: bool = False, hook: bool = False) -> RoleOrder | None:
+    if not local and not staff.is_owner():
+        limit = STUDIO_ORDER_HOOK_READ_LIMIT if hook else remote.STANDARD_TIME_LIMIT
+        code, output = run_remote(["_role-order-current"], limit=limit)
+        if code:
+            raise OSError("Cannot read the current studio role order.")
+        return RoleOrder.decode(output) if output else None
+    try:
+        return RoleOrder.decode(_role_order_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+
+
+def studio_workers_paused(local: bool) -> bool:
+    order = current_role_order(local=local)
+    return order is not None and order.action == "pause"
+
+
+def studio_order_message(hook: bool = False) -> tuple[str, str] | None:
+    order = current_role_order(hook=hook)
+    if order is None or order.applying or (order.action == "resume" and order.incomplete_roles):
+        return None
+    return order.key, order.message()
+
+
+def _role_order_rows(role: str, record: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
+    levels = STUDIO_ROLES[STUDIO_ROLE_NAMES.index(role):]
+    rows = [row for _, kind in levels for row in staff.active(record, kind)]
+    if role != "producers":
+        return tuple(rows)
+    children: dict[staff.StaffId, list[staff.StaffRow]] = {}
+    for row in rows:
+        parent = record.parent_of(row)
+        if row.kind in ("showrunner", "unit"):
+            mapped = producer_map.producer_for(row.id, record)
+            if isinstance(mapped, producer_map.MappedProducer):
+                children.setdefault(mapped.producer.id, []).append(row)
+        if parent is not None:
+            children.setdefault(parent.id, []).append(row)
+    ordered: dict[staff.StaffId, staff.StaffRow] = {}
+
+    def visit(row: staff.StaffRow) -> None:
+        if row.id in ordered:
+            return
+        ordered[row.id] = row
+        for child in children.get(row.id, ()):
+            visit(child)
+
+    for row in rows:
+        visit(row)
+    return tuple(ordered.values())
+
+
+def _apply_role_hold(row: staff.StaffRow, order: RoleOrder, selected: bool) -> int:
+    with staff.row_operation(row.id):
+        current = staff.initial_snapshot().by_id(row.id)
+        if current is None or isinstance(current.exited, staff.Exited):
+            return 0
+        pause = current.paused
+        if selected and order.action == "pause":
+            if isinstance(pause, staff.Active):
+                _ = staff.set_hold(row.id, staff.Paused(order.since, "nate", STUDIO_PAUSE_REASON))
+            return 0
+        covered = selected or _has_studio_hold(current)
+        if not covered or isinstance(pause, staff.Active) and isinstance(current.resume_pending, staff.NoPendingResume):
+            return 0
+        if current.kind == "worker":
+            _ = staff.resume(current.id)
+            return 0
+        options = CommandLine(command="resume", session=current.id, why=STUDIO_PAUSE_REASON)
+    return _lifecycle(options)
+
+
+def _has_studio_hold(row: staff.StaffRow) -> bool:
+    return (isinstance(row.paused, staff.Paused) and row.paused.why == STUDIO_PAUSE_REASON
+            or isinstance(row.resume_pending, staff.ResumePending)
+            and row.resume_pending.original_pause.why == STUDIO_PAUSE_REASON)
+
+
+@dataclass
+class RoleWorkerResult:
+    pending: set[staff.StaffId]
+    failures: list[str]
+
+
+def _stop_blind_reviewer(reviewer: roster.BlindReviewer) -> None:
+    pid, started = reviewer.process.pid, reviewer.process.start
+    same_process = stop_resume._same_process  # pyright: ignore[reportPrivateUsage]
+    if pid <= 1 or not same_process(pid, started):
+        return
+    settings = conf.read("shutdown")
+    try:
+        with process_group.watch_process_exit(pid, "blind reviewer") as wait_for_exit:
+            for number, seconds in ((signal.SIGTERM, stop_resume.stop_grace_seconds()),
+                                    (signal.SIGKILL, float(settings.text("kill_grace_seconds")))):
+                if not same_process(pid, started):
+                    return
+                if not reviewer.is_current():
+                    raise OSError("The blind reviewer changed before the stop.")
+                stop_resume._signal_process(pid, number)  # pyright: ignore[reportPrivateUsage]
+                try:
+                    wait_for_exit(seconds)
+                except subprocess.TimeoutExpired:
+                    continue
+                return
+    except ProcessLookupError:
+        return
+    raise OSError("The blind reviewer still runs after SIGKILL.")
+
+
+def _pause_blind_reviewers(record: staff.StaffSnapshot) -> list[str]:
+    observed = roster.roster(os.environ, roster.ThisMachine(), membership=record)
+    failures = [f"Roster: {problem}" for problem in observed.problems]
+    stopped: set[process_stop.ProcessLifetime] = set()
+    for entry in observed.entries:
+        if (entry.role != "worker" or entry.status != "running" or
+                not isinstance(entry.reach, roster.CannotReceiveMessages) or entry.reach.reason != "blind reviewer"):
+            continue
+        name = entry.name or entry.cwd or "Blind reviewer"
+        reviewer = entry.blind_reviewer
+        if reviewer is None:
+            failures.append(f"{name}: the reviewer process identity is unavailable.")
+        elif reviewer.process not in stopped:
+            stopped.add(reviewer.process)
+            try:
+                _stop_blind_reviewer(reviewer)
+            except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+                failures.append(f"{name}: {error}")
+    return failures
+
+
+def _role_worker_groups(record: staff.StaffSnapshot, selected: frozenset[staff.StaffId],
+                        order: RoleOrder) -> RoleWorkerResult:
+    groups: dict[staff.StaffId, set[staff.StaffId]] = {}
+    failures: list[str] = []
+    resuming = order.action == "resume"
+    pending: set[staff.StaffId] = set(selected) if resuming else set()
+    for identity in sorted(selected):
+        row = record.by_id(identity)
+        if row is None or row.kind != "worker" or isinstance(row.exited, staff.Exited):
+            pending.discard(identity)
+            continue
+        parent = record.parent_of(row)
+        if parent is None:
+            failures.append(f"{row.name}: the worker's owner is unavailable.")
+            continue
+        if isinstance(row.paused, staff.Paused) != resuming:
+            groups.setdefault(parent.id, set()).add(identity)
+    for parent, identities in groups.items():
+        try:
+            if order.action == "pause":
+                keep = frozenset(row.id for row in record.find(kind="worker", parent=parent) if row.id not in identities)
+                failures.extend(stop_resume.stop_unit_workers(parent, record, keep_running=keep))
+            else:
+                report = worker.RestoreReport()
+                code = worker.restore(parent, record=record, only=frozenset(identities), report=report)
+                unresolved = report.failures.keys() | report.record_busy | report.deferred
+                if code:
+                    unresolved |= identities - report.restored - report.skipped.keys()
+                if report.run_failures:
+                    unresolved |= identities - report.restored
+                pending.difference_update(identities - unresolved)
+                failures.extend(f"{identity}: {reason}" for identity, (_, reason) in report.failures.items())
+                failures.extend(f"{path}: {reason}" for path, reason in report.run_failures.items())
+                if unresolved - report.failures.keys() and not report.run_failures:
+                    failures.append(f"{parent}: worker resume is incomplete.")
+        except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
+            failures.append(f"{parent}: {error}")
+    if not resuming:
+        failures.extend(_pause_blind_reviewers(record))
+    return RoleWorkerResult(pending, failures)
+
+
+def _apply_role_workers(order: RoleOrder, record: staff.StaffSnapshot,
+                        selected: tuple[staff.StaffRow, ...]) -> RoleWorkerResult:
+    targets = (frozenset(row.id for row in selected if row.kind == "worker")
+               if order.action == "pause" else frozenset(order.resume_workers))
+    here: set[staff.StaffId] = set()
+    peer: set[staff.StaffId] = set()
+    for identity in targets:
+        row = record.by_id(identity)
+        parent = record.parent_of(row) if row is not None else None
+        machine = stop_resume.member_machine(parent) if parent is not None else ""
+        (peer if machine and not unit_machine_is_local(machine) else here).add(identity)
+    result = _role_worker_groups(record, frozenset(here), order)
+    if peer or order.action == "pause":
+        code, output = run_remote(["_role-order-workers", order.key, *sorted(peer)])
+        if code:
+            result.failures.append(output or f"Worker {order.action} is incomplete on {other_machine()}.")
+            if order.action == "resume":
+                result.pending.update(peer)
+        else:
+            try:
+                remote_result = cast(dict[str, object], json.loads(output))
+                remaining = set(map(staff.StaffId, _order_strings(remote_result["pending"])))
+                if not remaining <= peer:
+                    raise ValueError("The worker resume reply contains an unknown worker.")
+                result.failures.extend(_order_strings(remote_result["failures"]))
+                result.pending.update(remaining)
+            except (ValueError, TypeError, KeyError) as error:
+                result.failures.append(f"Cannot read the worker order reply from {other_machine()}. {error}")
+                if order.action == "resume":
+                    result.pending.update(peer)
+    return result
+
+
+def _remote_role_workers(key: str, identities: list[str]) -> int:
+    order = current_role_order()
+    if order is None or order.key != key:
+        print("The studio role order changed.")
+        return 1
+    with redirect_stdout(sys.stderr):
+        result = _role_worker_groups(staff.initial_snapshot(), frozenset(map(staff.StaffId, identities)), order)
+    print(json.dumps({"pending": sorted(result.pending), "failures": result.failures}))
+    return 0
+
+
+def run_role_order(action: str, role: str, *, expected: str | None = None) -> RoleOrderResult:
+    if action not in ("pause", "resume") or role not in STUDIO_ROLE_NAMES:
+        raise ValueError("Choose pause or resume and one studio role.")
+    if not staff.is_owner():
+        arguments = [action, "--role", role] if expected is None else ["_role-order-confirm", action, role, expected]
+        code, output = run_remote(arguments)
+        if expected is not None and code == 0:
+            result = cast(dict[str, object], json.loads(output))
+            response_code, detail = result.get("code"), result.get("detail")
+            saved = result.get("order")
+            if not isinstance(response_code, int) or not isinstance(detail, str):
+                raise ValueError("The studio role order reply is invalid.")
+            return RoleOrderResult(response_code, detail, RoleOrder.decode(json.dumps(saved)) if saved else None)
+        return RoleOrderResult(code, output or ("Cannot reach the staff owner." if code else ""))
+    path = _role_order_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with exclusive(path.with_suffix(".lock"), wait=False) as held:
+        if held is LockResult.BUSY:
+            return RoleOrderResult(1, "Another studio role order is running.")
+        previous = current_role_order()
+        if expected is not None and expected != (previous.key if previous is not None else ""):
+            return RoleOrderResult(ROLE_ORDER_CHANGED, "The studio role order changed. Close this dialog and review the new order.")
+        record = staff.initial_snapshot()
+        selected = _role_order_rows(role, record)
+        affected = {row.id for row in selected}
+        resume_workers = set(previous.resume_workers if previous is not None else ())
+        if action == "resume":
+            resume_workers.update(row.id for row in selected if row.kind == "worker"
+                                  and isinstance(row.paused, staff.Paused) and not isinstance(row.exited, staff.Exited))
+        order = RoleOrder(action, role, uuid4().hex, datetime.now(timezone.utc).isoformat(),
+                          tuple(sorted(resume_workers)), applying=True)
+        write_text_atomic(path, order.encode() + "\n")
+        rows = {row.id: row for row in selected}
+        rows.update((row.id, row) for row in record.rows if _has_studio_hold(row))
+        return _finish_role_order(path, order, rows, selected, affected)
+
+
+def _finish_role_order(path: Path, order: RoleOrder, rows: dict[staff.StaffId, staff.StaffRow],
+                       selected: tuple[staff.StaffRow, ...], affected: set[staff.StaffId]) -> RoleOrderResult:
+    failures: list[str] = []
+    failed_holds: dict[staff.StaffId, str] = {}
+    for row in rows.values():
+        try:
+            if _apply_role_hold(row, order, row.id in affected):
+                failed_holds[row.id] = f"{row.name}: resume is incomplete."
+        except (OSError, ValueError, staff.StaffRefused, staff.StaffNotFound) as error:
+            failed_holds[row.id] = f"{row.name}: {error}"
+    try:
+        workers = _apply_role_workers(order, staff.initial_snapshot(), selected)
+        current = staff.initial_snapshot()
+        incomplete: set[str] = {"workers"} if workers.pending else set()
+        roles = {kind: name for name, kind in STUDIO_ROLES}
+        for identity, original in rows.items():
+            row = current.by_id(identity)
+            if row is None or isinstance(row.exited, staff.Exited):
+                continue
+            pausing = order.action == "pause" and identity in affected
+            paused = isinstance(row.paused, staff.Paused)
+            if paused != pausing or not pausing and isinstance(row.resume_pending, staff.ResumePending):
+                if role := roles.get(original.kind):
+                    incomplete.add(role)
+                _ = failed_holds.setdefault(identity, f"{row.name}: {order.action} is incomplete.")
+        failures.extend(failed_holds.values())
+        failures.extend(workers.failures)
+        if incomplete and not failures:
+            failures.append("The studio role order is incomplete.")
+        pending = workers.pending if order.action == "resume" else {
+            identity for identity in order.resume_workers if identity not in affected or
+            (row := current.by_id(identity)) is not None and isinstance(row.paused, staff.Active)
+        }
+        finished = replace(order, resume_workers=tuple(sorted(pending)), applying=False,
+                           incomplete_roles=tuple(role for role in STUDIO_ROLE_NAMES if role in incomplete))
+        write_text_atomic(path, finished.encode() + "\n")
+    except (OSError, ValueError, conf.Unusable, staff.StaffRefused, subprocess.SubprocessError) as error:
+        return RoleOrderResult(1, f"The studio role order is incomplete. {error}", order)
+    if not finished.incomplete_roles or finished.action == "pause":
+        try:
+            failures.extend(broadcast.studio_order_failures(finished.key, finished.message()))
+        except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
+            failures.append(f"Studio announcement: {error}")
+    return RoleOrderResult(int(bool(failures)), "\n".join(failures), finished)
+
+
+def _role_order_command(action: str, role: str, *, expected: str | None = None) -> int:
+    result = run_role_order(action, role, expected=expected)
+    if result.detail:
+        print(result.detail)
+    return result.code
 
 
 def wait_for_workers(record: staff.StaffSnapshot) -> None:
@@ -845,13 +1236,19 @@ def _parse_command(arguments: list[str]) -> CommandLine:
         selection = command.add_mutually_exclusive_group(required=True)
         _ = selection.add_argument("session", nargs="?")
         _ = selection.add_argument("--production", default="")
+        if verb != "exit":
+            _ = selection.add_argument("--role", dest="studio_role", choices=STUDIO_ROLE_NAMES,
+                                       help="Apply a studio order to this role and the roles below it.")
         if verb == "resume":
             _ = command.add_argument("--here", action="store_true", help=argparse.SUPPRESS)
             _ = command.add_argument("--resend-opening-prompt", action="store_true")
             _ = command.add_argument("--to")
             _ = command.add_argument("--why", default="resumed by name")
         else:
-            _ = command.add_argument("--why", required=True)
+            if verb == "pause":
+                _ = command.add_argument("--why", dest="pause_reason", help="Give the reason for a named pause.")
+            else:
+                _ = command.add_argument("--why", required=True)
             _ = command.add_argument("--finish-step", action="store_true")
             _ = command.add_argument("--except", dest="excluded", action="append", default=[])
             if verb == "pause":
@@ -895,7 +1292,15 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("--proc-start", required=True)
     _ = command.add_argument("--who", required=True)
     _ = command.add_argument("--session", dest="account", required=True)
-    return parser.parse_args(arguments, namespace=CommandLine())
+    options = parser.parse_args(arguments, namespace=CommandLine())
+    if options.studio_role and (options.finish_step or options.keep_workers or options.excluded or options.to
+                               or options.resend_opening_prompt or options.pause_reason is not None):
+        parser.error("--role takes no other lifecycle options")
+    if options.command == "pause" and not options.studio_role:
+        if options.pause_reason is None:
+            parser.error("pause requires --why")
+        options.why = options.pause_reason
+    return options
 
 
 def _save_held_sessions(options: CommandLine) -> int:
@@ -1059,6 +1464,27 @@ def main(argv: list[str] | None = None) -> int:
         return retry_retirement_journal_here(arguments[1])
     if len(arguments) == 3 and arguments[0] == "_keep-workers-check":
         return _remote_keep_workers_check(arguments[1], arguments[2])
+    if arguments == ["_role-order-current"] and staff.is_owner():
+        order = current_role_order()
+        if order is not None:
+            print(order.encode())
+        return 0
+    if len(arguments) == 4 and arguments[0] == "_role-order-confirm" and staff.is_owner():
+        try:
+            with redirect_stdout(sys.stderr):
+                result = run_role_order(arguments[1], arguments[2], expected=arguments[3])
+            print(json.dumps({"code": result.code, "detail": result.detail,
+                              "order": result.order.fields() if result.order is not None else None}))
+            return 0
+        except (OSError, ValueError, conf.Unusable, staff.StaffRefused) as error:
+            print(error)
+            return 1
+    if len(arguments) >= 2 and arguments[0] == "_role-order-workers":
+        try:
+            return _remote_role_workers(arguments[1], arguments[2:])
+        except (OSError, ValueError, staff.StaffRefused) as error:
+            print(error)
+            return 2
     options = _parse_command(arguments)
     if options.command == set_model.COMMAND:
         try:
@@ -1067,6 +1493,8 @@ def main(argv: list[str] | None = None) -> int:
             return set_model.report_error(error)
     locks = ExitStack()
     try:
+        if options.studio_role:
+            return _role_order_command(options.command, options.studio_role)
         if options.command in ("resume", "restart", "add-producer", "transfer", "move", "clone") and not options.dry_run:
             locks.enter_context(herdr.reboot_lock())
         if options.command == "clone":
