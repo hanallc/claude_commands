@@ -41,7 +41,7 @@ from scripts.production.update_registration import QuestionStaff
 from scripts.review_links import (console, delivered_page, go_ledger, image_store, list_page, org_chart, page_frame,
                                   serve, settings_page, staff_names, studio_page, version_notice)
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
-from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions
+from scripts.review_links import review_actions, review_events, review_items, review_link, review_page, review_submissions
 from scripts.review_links.browser_test_support import Chrome, assert_status_states, firefox_probe_results
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_staff_names import without_role_colors
@@ -3251,8 +3251,9 @@ window.fetch=()=>new Promise(resolve=>{
             with self.assertRaisesRegex(the_list.ListError, 'A new answer arrived'):
                 _ = list_page.submit(status.root, urlencode(stale), status)
             stale = self.rendered_list_read(item, status)
+            cutoff = datetime.fromisoformat(stale['change_read'].split(',', 1)[0])
             change_review.record_review_log(page.review_list, 'C2', 'Answer: The labels fit.',
-                                            page.production, OWNER.id, event_time=NOW)
+                                            page.production, OWNER.id, event_time=cutoff + timedelta(minutes=1))
             with self.assertRaisesRegex(the_list.ListError, 'A new answer arrived'):
                 _ = list_page.submit(status.root, urlencode(stale), status)
             self.assertIs(the_list.load(MORTY.id, item.id).state, the_list.ItemState.ANSWERED)
@@ -3967,8 +3968,9 @@ window.fetch=()=>new Promise(resolve=>{
  check(change(1).querySelector('.review-box-meta .list-state')?.textContent==='Done','Works closes the card.');
 """)
 
-    def test_returned_linked_change_answer_matches_the_render_and_poll(self) -> None:
-        item = self.add('Check the returned change answer')
+    def test_unread_linked_change_answer_joins_answered_in_render_and_poll(self) -> None:
+        item = self.add('Check the window')
+        _ = the_list.mark_read(MORTY.id, item.id, source='nate')
         _, page, status = self.linked_change_records(item)
         with patch.object(change_review, '_commit'):
             self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
@@ -3979,13 +3981,20 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertEqual(answer.source_key, 'sdlc/C1')
 
         markup = without_scripts(list_page.render(status.root, include_counts=False, status=status,
-                                                  query='show=answered').decode())
+                                                  query='show=answered&q=Working').decode())
         row = re.search(rf'<tbody data-list-item[^>]+data-number="{item.number}"[^>]*>', markup)
         assert row is not None
         self.assertNotIn(' hidden', row[0])
         self.assertIn('data-unread-answer="false"', row[0])
         self.assertIn('data-unread-change="true"', row[0])
-        self.assertIn('data-reply-chip=""', row[0])
+        self.assertIn('data-reply-chip="answered"', row[0])
+        self.assertIn('data-reply-pill=""', row[0])
+        sort = re.search(r'data-sort-values="([^"]+)"', row[0])
+        assert sort is not None
+        self.assertEqual(json.loads(html.unescape(sort[1]))[5], 'working')
+        self.assertIn('<span class="list-state state-working">Working</span>', markup)
+        self.assertRegex(markup, r'data-filter-value="answered"[^>]*data-filter-count="1"')
+        self.assertEqual(markup.count('<small data-new-answer>New answer</small>'), 1)
         stamp = re.search(r'data-change-answer-time="([^"]+)"', row[0])
         assert stamp is not None
 
@@ -3993,8 +4002,71 @@ window.fetch=()=>new Promise(resolve=>{
         poll = list_page.saved_action_state(MORTY.id, item.id, status=status, include_detail=True)
         for reply in (action, poll):
             self.assertEqual(reply['unread_answer'], 'false')
-            self.assertEqual(reply['reply_chip'], '')
+            self.assertEqual(reply['reply_chip'], 'answered')
+            self.assertEqual(reply['reply_pill'], '')
             self.assertEqual(reply.get('change_answer_time'), float(stamp[1]))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_closed_item_with_an_open_agent_question_counts_only_in_answered(self) -> None:
+        item = self.add('Check the window')
+        prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, f'question/{OWNER.id}/window.md',
+            'initial', list_exchange.Direction.QUESTION_TO_NATE, 'Which width?', NOW, OWNER.id, list_exchange.Nate.USER,
+            list_exchange.QuestionWithoutAnswer.OPEN)
+        with the_list.lock_exchange_source(prompt.source_key) as source:
+            _ = the_list.file_exchanges(source, (prompt,), prompt.question,
+                linked=investigation.ListDestination(MORTY.id, item.number), owner=OWNER.id, members=staff.snapshot())
+        _, page, status = self.linked_change_records(item)
+        with (patch.object(change_review, '_commit'),
+              patch.object(settings_page, 'studio_shows_closed', return_value=False),
+              self.studio_review_server() as origin):
+            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            closed = the_list.close(MORTY.id, item.id, 'The check is complete.', source='morty')
+            self.assertTrue(the_list.has_open_question_to_nate(closed))
+            markup = without_scripts(list_page.render(status.root, include_counts=False, status=status,
+                                                      query='show=question').decode())
+            self.assertRegex(markup, r'data-filter-value="question"[^>]*data-filter-count="0"')
+            self.assertRegex(markup, r'data-filter-value="answered"[^>]*data-filter-count="1"')
+            self.open_studio_review_fixture(origin, '?show=answered')
+            self.studio_review_check(r"""
+ const item=row(1),question=document.querySelector('#filter-show-question');
+ check(item.dataset.agentQuestion==='true' && item.dataset.state==='Closed','The agent question is still open.');
+ check(!item.hidden && item.querySelector('[data-new-answer]'),'Answered shows the closed item and the mark.');
+ check(question.dataset.filterCount==='0','Question counts zero closed items.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_closed_work_item_shows_each_returned_reply_before_mark_read(self) -> None:
+        item = self.add('Check the layout')
+        closed = the_list.close(MORTY.id, item.id, 'The check is complete.', source='morty')
+        destination = investigation.ListDestination(MORTY.id, item.number)
+        for index, words in enumerate(('Use the wide layout.', 'Keep the height.'), start=1):
+            reply = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, f'submission/question/closed-{index}',
+                'followup:1', list_exchange.Direction.ANSWER_TO_NATE, f'Question {index}', NOW,
+                list_exchange.Nate.USER, OWNER.id, list_exchange.ExchangeAnswer(
+                    words, closed.updated + timedelta(minutes=index), list_exchange.AnswerRead.UNREAD))
+            with the_list.lock_exchange_source(reply.source_key) as source:
+                _ = the_list.file_exchanges(source, (reply,), reply.question, linked=destination,
+                                            owner=OWNER.id, members=staff.snapshot())
+        saved = the_list.load(MORTY.id, item.id)
+        self.assertIs(saved.state, the_list.ItemState.CLOSED)
+        self.assertEqual(len(the_list.unread_answer_ids(saved)), 2)
+
+        with (patch.object(settings_page, 'studio_shows_closed', return_value=False),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, '?show=answered')
+            self.studio_review_check(r"""
+ document.querySelector('[data-list]').dataset.undoSeconds='0';
+ const item=row(1),detail=await openRow(item),log=detail.querySelector('.list-log-fold');
+ const replies=[...detail.querySelectorAll('[data-filed-answer]')]
+  .filter(card=>card.getClientRects().length && card.querySelector('.question-unread'))
+  .map(card=>card.querySelector('p:last-of-type').textContent).sort();
+ check(log.hidden,'The Log stays folded.');
+ check(replies.join('|')==='Keep the height.|Use the wide layout.','The detail shows both unread replies.');
+ detail.querySelector('[value="read"]').click();
+ await until(()=>document.querySelector('#filter-show-answered').dataset.filterCount==='0');
+""")
+        self.assertFalse(the_list.unread_answer_ids(the_list.load(MORTY.id, item.id)))
 
     def test_closed_question_keeps_mark_read_for_a_linked_change_answer(self) -> None:
         prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, f'question/{OWNER.id}/checked.md',
@@ -4056,7 +4128,7 @@ window.fetch=()=>new Promise(resolve=>{
  check(!item.hidden && item.dataset.state==='Closed' && answered.dataset.filterCount==='1',
   'Answered counts the closed Question once.');
  const detail=await openRow(item);
- const replies=key=>[...detail.querySelectorAll(`[data-closed-change-replies="sdlc/${key}"] p`)]
+ const replies=key=>[...detail.querySelectorAll(`[data-change-replies="sdlc/${key}"] p`)]
   .filter(p=>p.getClientRects().length).map(p=>p.textContent);
  check(replies('C1').length===2 && replies('C1').includes('The window stays open.') &&
   replies('C1').includes('The dialog stays open.') && replies('C2').join('')==='The labels fit.',
@@ -4096,6 +4168,132 @@ window.fetch=()=>new Promise(resolve=>{
             self.assertEqual(state.get('change_answer_time'), 0)
             change = review_page.read_linked_changes(status.root, {'sdlc/C1'}, staff.snapshot(), zone=user_zone())['sdlc/C1']
             self.assertIsNone(review_page.linked_change_answer(change))
+
+    def test_mark_read_clears_replies_through_the_detail_cutoff(self) -> None:
+        item = self.add('Check the layout')
+        _, page, status = self.linked_change_records(item)
+        destination = investigation.ListDestination(MORTY.id, item.number)
+
+        def file_reply(number: int, words: str, stamp: datetime) -> the_list.ReturnedAnswerId:
+            key = f'submission/question/layout-{number}'
+            exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, 'followup:1',
+                list_exchange.Direction.ANSWER_TO_NATE, 'Which layout fits?', NOW, list_exchange.Nate.USER,
+                OWNER.id, list_exchange.ExchangeAnswer(words, stamp, list_exchange.AnswerRead.UNREAD))
+            with the_list.lock_exchange_source(key) as source:
+                _ = the_list.file_exchanges(source, (exchange,), exchange.question, linked=destination,
+                                            owner=OWNER.id, members=staff.snapshot())
+            return the_list.ReturnedAnswerId(key, exchange.exchange_id)
+
+        with patch.object(change_review, '_commit'):
+            _ = file_reply(1, 'Keep the width.', NOW)
+            change_review.record_review_log(page.review_list, 'C1', 'Answer: The window stays open.',
+                                            page.production, OWNER.id, event_time=NOW)
+            before = the_list.load(MORTY.id, item.id)
+            fields = self.rendered_list_read(before, status)
+            self.assertEqual(datetime.fromisoformat(fields['change_read'].split(',', 1)[0]), NOW)
+            later_time = NOW + timedelta(minutes=1)
+            later = file_reply(2, 'Keep the height.', later_time)
+            change_review.record_review_log(page.review_list, 'C1', 'Answer: The labels fit.',
+                                            page.production, OWNER.id, event_time=later_time)
+            _, saved = list_page.save_action(status.root, urlencode(fields), status, include_detail=True)
+
+        current = the_list.load(MORTY.id, item.id)
+        self.assertEqual(the_list.unread_answer_ids(current), {later})
+        receipt, = (entry for entry in current.log if isinstance(entry.what, the_list.MarkedRead))
+        self.assertEqual(receipt.time, NOW)
+        changes = review_page.read_linked_changes(status.root, {'sdlc/C1'}, staff.snapshot(), zone=user_zone())
+        change = changes['sdlc/C1']
+        source = change.source
+        assert isinstance(source, review_items.ChangeSource)
+        events = review_events.decode(source.row['Review log'])
+        change_receipt, = (event for event in events if event.words == 'Marked read')
+        self.assertEqual((change_receipt.time, change_receipt.feedback_request_id), (NOW, ''))
+        self.assertEqual([answer.words for answer in review_page.unread_linked_change_answers(change)],
+                         ['Answer: The labels fit.'])
+        assert saved is not None
+        self.assertEqual(saved['reply_chip'], 'answered')
+        block = saved['detail_html'].split('data-unread-replies>', 1)[1].split('</div>', 1)[0]
+        self.assertIn('The labels fit.', block)
+        self.assertIn('Keep the height.', block)
+        self.assertNotIn('The window stays open.', block)
+        self.assertNotIn('Keep the width.', block)
+
+    def test_mark_read_refuses_an_unseen_reply_from_a_new_link(self) -> None:
+        item = self.add('Check the layout')
+        _, page, status = self.linked_change_records(item)
+        _ = the_list.unlink(MORTY.id, item.id, ('sdlc/C2',), source='test')
+        with patch.object(change_review, '_commit'):
+            for row, words, stamp in (
+                ('C1', 'The window stays open.', NOW),
+                ('C2', 'The labels fit.', NOW - timedelta(minutes=1)),
+            ):
+                change_review.record_review_log(page.review_list, row, 'Answer: ' + words,
+                                                page.production, OWNER.id, event_time=stamp)
+            before = the_list.load(MORTY.id, item.id)
+            fields = self.rendered_list_read(before, status)
+            linked = the_list.link(MORTY.id, item.id, ('sdlc/C2',), source='test')
+
+            with self.assertRaisesRegex(list_page.LinkedAnswerChanged, 'A new answer arrived'):
+                _ = list_page.save_action(status.root, urlencode(fields), status)
+
+            self.assertEqual(the_list.load(MORTY.id, item.id), linked)
+            saved = list_page.saved_action_state(MORTY.id, item.id, status=status, include_detail=True)
+            block = saved['detail_html'].split('data-unread-replies>', 1)[1].split('</div>', 1)[0]
+            self.assertIn('The window stays open.', block)
+            self.assertIn('The labels fit.', block)
+            _, read = list_page.save_action(status.root, urlencode(self.rendered_list_read(linked, status)), status,
+                                            include_detail=True)
+            assert read is not None
+            self.assertEqual(read['change_answer_time'], 0)
+
+    def test_mark_read_retry_shows_the_list_copy_after_the_change_receipt_saves(self) -> None:
+        item = self.answered_list_question()
+        _, page, status = self.linked_change_records(item)
+        words = 'The window stays open.'
+        with patch.object(change_review, '_commit'):
+            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.answer_linked_change(page, status, 'C1', words)
+            before = the_list.load(MORTY.id, item.id)
+            self.assertTrue(any(isinstance(reply, the_list.ReturnedAnswerId) and reply.source_key == 'sdlc/C1'
+                                for reply in the_list.unread_answer_ids(before)))
+            fields = self.rendered_list_read(before, status)
+            with (patch.object(the_list, '_save_page_request', side_effect=OSError('The List write failed.')),
+                  self.assertRaisesRegex(OSError, 'The List write failed.')):
+                _ = list_page.save_action(status.root, urlencode(fields), status)
+
+            saved = list_page.saved_action_state(MORTY.id, item.id, status=status, include_detail=True)
+            self.assertEqual(saved['reply_chip'], 'answered')
+            self.assertEqual(saved['change_answer_time'], 0)
+            reply_block = saved['detail_html'].split('data-unread-replies>', 1)[1].split('</div>', 1)[0]
+            self.assertIn(words, reply_block)
+            self.assertIn('data-filed-answer=', reply_block)
+            retry = self.rendered_list_read(the_list.load(MORTY.id, item.id), status)
+            _ = list_page.save_action(status.root, urlencode(retry), status)
+
+        read = the_list.load(MORTY.id, item.id)
+        self.assertIs(read.state, the_list.ItemState.CLOSED)
+        self.assertFalse(the_list.unread_answer_ids(read))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_open_item_shows_linked_replies_before_expansion(self) -> None:
+        item = self.add('Check the layout')
+        _, page, status = self.linked_change_records(item)
+        with (patch.object(change_review, '_commit'), self.studio_review_server() as origin):
+            for words in ('The window stays open.', 'The labels fit.'):
+                change_review.record_review_log(page.review_list, 'C1', 'Answer: ' + words,
+                                                page.production, OWNER.id, event_time=NOW)
+            self.open_studio_review_fixture(origin, '?show=answered')
+            self.studio_review_check(r"""
+ document.querySelector('[data-list]').dataset.undoSeconds='0';
+ const item=row(1),detail=await openRow(item);
+ const change=detail.querySelector('[data-studio-change="sdlc/C1"] details');
+ const block=detail.querySelector('[data-unread-replies] [data-change-replies="sdlc/C1"]');
+ const replies=[...block.querySelectorAll('p')].filter(p=>p.getClientRects().length).map(p=>p.textContent);
+ check(!change.open && detail.querySelector('.list-log-fold').hidden,'The Change and Log stay folded.');
+ check(replies.join('|')==='The window stays open.|The labels fit.','The detail shows both replies.');
+ detail.querySelector('[value="read"]').click();
+ await until(()=>document.querySelector('#filter-show-answered').dataset.filterCount==='0');
+""")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_answer_uses_the_item_mark_read(self) -> None:
@@ -4577,7 +4775,7 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_saved_followup_moves_the_row_to_answering(self) -> None:
+    def test_browser_saved_followup_keeps_the_unread_reply_in_answered(self) -> None:
         self.file_answered_studio_question()
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
               self.studio_review_server() as origin):
@@ -4600,13 +4798,13 @@ window.fetch=()=>new Promise(resolve=>{
  form.querySelector('[value="question"]').click();
  await until(()=>item.dataset.openFollowup==='true');
  await paint();
- check(count('answered')==='0','Remove the row from the Answered count.');
- check(count('answering')==='1','Count the row under Answering.');
+ check(count('answered')==='1','The unread reply keeps the row in Answered.');
+ check(count('answering')==='0','Answering excludes the item while its reply is unread.');
  check(item.querySelector('[data-open-question-note]')?.textContent==='Producer answering',
   'Show the Producer answering note after the save.');
- show('answering').click();
+ show('answered').click();
  await paint();
- check(!item.hidden,'Show the row under Answering.');
+ check(!item.hidden && item.querySelector('[data-new-answer]'),'Answered shows the row and the mark.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -6711,11 +6909,14 @@ entries.forEach(([name,shown,counted],index)=>{
 });
 const row=number=>document.querySelector('[data-number="'+number+'"]');
 chip('all').click();
-for(const [number,mark] of [[3,'Blocked'],[4,'Needs me'],[20,'New answer']]){
+for(const [number,mark] of [[3,'Blocked'],[4,'Needs me']]){
  const state=row(number).querySelector('.list-state');
  check(state?.textContent==='Working' && state.nextElementSibling?.textContent===mark,
        mark+' shows beside the Working state.');
 }
+check(row(20).querySelector('.list-state')?.textContent==='Working' &&
+ row(20).querySelector('.list-row [data-new-answer]')?.textContent==='New answer',
+ 'The Answered item shows New answer and keeps its Working state.');
 const expand=number=>row(number).querySelector('.list-toggle').click();
 const detail=number=>(recordIsOpen(row(number)) ? recordDetails(row(number)) : null);
 const paused=row(7);
@@ -6778,7 +6979,7 @@ document.body.append(result);
         check_counts(initial, 0, 2, 0)
         answered = self.render_card_fixture(root, include_counts=False).decode()
         check_counts(answered, 2, 0, 0)
-        self.assertEqual(without_scripts(answered).count('data-item-mark data-new-answer>New answer</span>'), 2)
+        self.assertEqual(without_scripts(answered).count('<small data-new-answer>New answer</small>'), 2)
         news = list_page.waiting_updates(console.NewsRequest(root))
         self.assertEqual({key.rsplit('/', 1)[0] for key in news}, {f'{MORTY.id}/{item.id}' for item in items})
         read_responses: list[list_page.SavedActionState] = []
@@ -6852,7 +7053,7 @@ document.body.append(result);
             parked = without_scripts(self.render_card_fixture(root, include_counts=False).decode())
             controls = parked.split(' data-filter-row="show">', 1)[1].split('</div>', 1)[0]
             self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["2", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "2"])
-            self.assertNotIn("data-item-mark data-new-answer>New answer</span>", parked)
+            self.assertNotIn('<small data-new-answer>New answer</small>', parked)
             with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=2)):
                 answer("Q2")
             answered = self.render_card_fixture(root, include_counts=False).decode()
@@ -9849,7 +10050,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertIn(question_row + '<p>What changed in &lt;List&gt;?</p></div></li>', log)
         self.assertIn(answer_row + '<p>The &lt;filter&gt; changed.</p></div></li>', log)
         self.assertEqual(log.count(answer_row), 1)
-        self.assertEqual(log.count('12:36 EST'), 2)
+        self.assertIn(logged_time + '<div>Marked read <small>', log)
         self.assertNotIn('12:35 EST', log)
         self.assertLess(log.index(answer_row), log.index(question_row))
 
@@ -9879,11 +10080,13 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             waiting = list_page.saved_action_state(MORTY.id, item.id, status=status).get("waiting_details_html", "")
             self.assertIn('data-question="Q1"', waiting)
             self.assertIn('value="read">Mark read</button>', waiting)
-            fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', waiting))
+            fields = {key: html.unescape(value) for key, value in
+                      re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', waiting)}
             _ = list_page.submit(root, urlencode({**stale, **fields}), status)
             self.assertIn('data-log-index="Q1-answered"',
                           list_page.saved_action_state(MORTY.id, item.id, status=status).get("waiting_details_html", ""))
-            self.assertEqual(the_list.main(["answer", item.id, "--question", "Q2", "--text", "The next check passed."]), 0)
+            with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=1)):
+                self.assertEqual(the_list.main(["answer", item.id, "--question", "Q2", "--text", "The next check passed."]), 0)
 
         current = the_list.load(MORTY.id, item.id)
         for fields in (stale, already_read):
@@ -10304,7 +10507,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                                          question=True), chips.ANSWERED)
         for state in (the_list.ItemState.WORKING, the_list.ItemState.DELIVERED):
             with self.subTest(parked_state=state):
-                self.assertIs(list_page.list_chip(state, parked=True, unread_answer=True), chips.NEEDS_ME)
+                self.assertIs(list_page.list_chip(state, parked=True, unread_answer=True), chips.ANSWERED)
                 self.assertIs(list_page.list_chip(state, parked=True, open_ask=True), chips.NEEDS_ME)
         self.assertIs(list_page.list_chip(the_list.ItemState.WORKING, parked=True,
                                          question=True), chips.PARKED)
@@ -10341,8 +10544,11 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
     def test_list_chip_unread_answer_on_an_ordinary_item(self) -> None:
         for state, expected in STATE_CHIPS.items():
             with self.subTest(state=state):
-                self.assertIs(list_page.list_chip(state, parked=False, unread_answer=True), list_page.ListChip.NEEDS_ME)
+                self.assertIs(list_page.list_chip(state, parked=False, unread_answer=True), list_page.ListChip.ANSWERED)
                 self.assertIs(list_page.list_chip(state, parked=False, unread_answer=False), expected)
+        marks = frozenset({the_list.ItemMark.NEW_ANSWER})
+        self.assertIs(list_page.list_chip(the_list.ItemState.WORKING, parked=False, marks=marks),
+                      list_page.ListChip.WORKING)
 
     def test_a_question_item_has_one_of_three_question_chips(self) -> None:
         # nate, List 1037: Question waits for nate, Answering for the producer, Answered for nate to read.
@@ -10367,7 +10573,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                 self.assertIs(chip(state, marks=marks, parked=True), chips.PARKED)
         for state in (states.ANSWERED, states.DELIVERED):
             with self.subTest(answered_state=state):
-                self.assertIs(chip(state), chips.ANSWERED)
+                self.assertIs(chip(state), chips.DELIVERED)
         self.assertIs(chip(states.CLOSED), chips.CLOSED)
         self.assertIs(chip(states.CLOSED, unread_answer=True), chips.ANSWERED)
 
@@ -10394,6 +10600,62 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertEqual(list_page.action_state(MORTY.id, saved, status=status)['reply_chip'], 'needs-me')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_mark_read_removes_a_delivered_question_from_answered(self) -> None:
+        item = self.add('Check the layout', the_list.ItemState.DELIVERED, item_type=the_list.ItemType.QUESTION)
+        with self.studio_review_server() as origin:
+            root = self.root / 'reviews'
+            status = change_page.DeliveryStatus(root)
+            _ = list_page.submit(root, urlencode(self.fields(item, 'question', words='Does the layout fit?')), status)
+            with patch.object(staff, 'caller_identity', return_value=MORTY.current_session), redirect_stdout(io.StringIO()):
+                self.assertEqual(the_list.main(['answer', item.id, '--question', 'Q1', '--text', 'It fits.']), 0)
+            self.open_studio_review_fixture(origin, '?type=question&show=answered')
+            self.studio_review_check(r"""
+ document.querySelector('[data-list]').dataset.undoSeconds='0';
+ const item=row(1),chip=name=>document.querySelector('#filter-show-'+name);
+ check(!item.hidden && item.querySelector('[data-new-answer]') && chip('answered').dataset.filterCount==='1',
+  'Answered shows the delivered item and the mark.');
+ (await openRow(item)).querySelector('[value="read"]').click();
+ await until(()=>chip('answered').dataset.filterCount==='0');
+ check(item.hidden && !item.querySelector('[data-new-answer]'),'Mark read removes the row and the mark.');
+ check(chip('delivered').dataset.filterCount==='1' && !chip('delivered').hidden,'Delivered counts the read item.');
+""")
+            saved = list_page.saved_action_state(MORTY.id, item.id, status=status)
+            self.assertEqual((saved['item_state'], saved['unread_answer']), ('Delivered', 'false'))
+            read = without_scripts(list_page.render(root, include_counts=False, status=status, query='show=answered').decode())
+            self.assertNotIn('<small data-new-answer>New answer</small>', read)
+            self.assertRegex(read, r'data-filter-value="answered"[^>]*data-filter-count="0"')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_answering_state_label_stays_after_one_of_two_questions_gets_a_reply(self) -> None:
+        item = self.add('Check the layout')
+        root = self.root / 'reviews'
+        status = change_page.DeliveryStatus(root)
+        for words in ('Does the layout fit?', 'Do the labels fit?'):
+            current = the_list.load(MORTY.id, item.id)
+            _ = list_page.submit(root, urlencode(self.fields(current, 'question', words=words)), status)
+
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, '?q=Answering')
+            self.studio_review_check(r"""
+ const item=row(1);
+ check(!item.hidden && item.querySelector('.list-state').textContent==='Answering' &&
+  JSON.parse(item.dataset.sortValues)[5]==='answering','State search and sort start with Answering.');
+""")
+            with patch.object(staff, 'caller_identity', return_value=MORTY.current_session), redirect_stdout(io.StringIO()):
+                self.assertEqual(the_list.main(['answer', item.id, '--question', 'Q1', '--text', 'It fits.']), 0)
+            self.open_studio_review_fixture(origin, '?q=Answering')
+            self.studio_review_check(r"""
+ document.querySelector('[data-list]').dataset.undoSeconds='0';
+ const item=row(1);
+ const keepsState=()=>!item.hidden && item.querySelector('.list-state').textContent==='Answering' &&
+  JSON.parse(item.dataset.sortValues)[5]==='answering';
+ check(keepsState() && item.querySelector('[data-new-answer]'),'An unread reply keeps the Answering label.');
+ (await openRow(item)).querySelector('[value="read"]').click();
+ await until(()=>item.dataset.unreadAnswer==='false');
+ check(keepsState() && !item.querySelector('[data-new-answer]'),'Mark read keeps the Answering label.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_open_approval_keeps_the_new_answer_mark_until_mark_read(self) -> None:
         item = self.add('Check the layout', item_type=the_list.ItemType.QUESTION)
         with self.studio_review_server() as origin:
@@ -10412,8 +10674,8 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
  const answer=()=>item.querySelector('.list-row [data-new-answer]');
  check(chip('answered').dataset.filterCount==='1' && chip('needs-me').dataset.filterCount==='0',
   'Only Answered counts the item with an open approval and an unread reply.');
- check(item.dataset.replyPill==='answered' && answer()?.textContent==='New answer',
-  'The New answer mark shows with the Answered pill.');
+ check(item.dataset.replyPill==='needs-me' && answer()?.textContent==='New answer',
+  'The New answer mark shows beside the Needs me pill.');
  chip('answered').click();await paint();
  const detail=await openRow(item);
  detail.querySelector('[value="read"]').click();
@@ -10473,14 +10735,14 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
 
     def test_an_open_question_to_nate_has_one_pill_in_each_open_state_and_mark(self) -> None:
         saved = self.studio_team_question()
-        members = staff.snapshot()
         for state in STATE_CHIPS:
             for mark in (the_list.NO_ITEM_MARKS, *(frozenset({mark}) for mark in the_list.ItemMark)):
                 with self.subTest(state=state, marks=mark):
                     item = replace(saved, state=state, marks=mark)
-                    chip = list_page.item_reply_chip(item, members, parked=False, unread_answer=False, open_question=False)
-                    self.assertIs(chip, list_page.ListChip.QUESTION)
-                    self.assertEqual(list_page.item_state_badges(item, list_page.reply_pill(item, chip)),
+                    reply = list_page.item_reply(item, parked=False, unread_reply=False, open_question=False,
+                                                 open_ask=False, agent_question=True)
+                    self.assertIs(reply.chip, list_page.ListChip.QUESTION)
+                    self.assertEqual(list_page.item_state_badges(item, reply.state_pill),
                                      '<span class="list-state state-needs-me">Question</span>')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")

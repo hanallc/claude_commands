@@ -6787,6 +6787,29 @@ void fetch('/results',{method:'POST',body:JSON.stringify(marked ? [] : ['The Ope
             self.assertFalse(read.for_you(now))
             self.assertEqual(review_later.times()[key], until)
 
+    def test_linked_change_renders_feedback_answer_from_the_delivery_slot(self) -> None:
+        page = self.fixture.page
+        key = 'page-owner/C1'
+        words, answer = 'Adjust the spacing.', 'The spacing is adjusted.'
+        with self.status.locked():
+            slots = self.status.slots(page, 'C1')
+            feedback = change_page.CompletedFeedback('saved-feedback', words, answer)
+            self.status.write_slots(page, 'C1', replace(slots, question=feedback),
+                                    answered_at=datetime.now(user_zone()), answered_by=staff.StaffId('page-owner'))
+        self.assertFalse(change_page.answer_row(page, 'C1').get('Review log'))
+        change = next(item for item in review_items.read(self.root) if item.key == key)
+        source = change.source
+        assert isinstance(source, review_items.ChangeSource)
+        snapshot = review_page.build_snapshot(self.root)
+        inputs = review_page.ReviewBodyInputs(snapshot.browser, snapshot.members, snapshot.words_rows,
+                                              {}, snapshot.zone, snapshot.names)
+
+        exchange = review_page.linked_change_exchange(change, source, inputs)
+
+        self.assertIn(words, exchange)
+        self.assertIn(answer, exchange)
+        self.assertNotIn('question-unread', exchange)
+
     def test_legacy_feedback_gets_a_review_log_on_return(self) -> None:
         key = 'page-owner/C1'
         request = self.status.ask(self.fixture.page, 'C1', 'Adjust the spacing.', kind='feedback')

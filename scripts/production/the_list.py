@@ -1098,7 +1098,8 @@ class ListItem:
                 if entry.time == self.unread_since:
                     return
                 break
-            if isinstance(entry.what, MarkedRead) or isinstance(entry.what, FieldChange) and entry.what.action == "Closed":
+            if (isinstance(entry.what, MarkedRead) and entry.time >= self.unread_since
+                    or isinstance(entry.what, FieldChange) and entry.what.action == "Closed"):
                 break
         object.__setattr__(self, "unread_since", NoTimestamp.UNSET)
 
@@ -5131,14 +5132,15 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
             question_move: QuestionMove = QuestionMove.OTHER,
             action_words: str = "",
             follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None = None,
-            review_keys: tuple[str, ...] = ()) -> ListEdit:
+            review_keys: tuple[str, ...] = (),
+            reply_cutoff: Callable[[], Timestamp] | None = None) -> ListEdit:
     """Save one edit and its log entry under the write lock, then start the items that waited only on it.
 
     `follow` gives the entries that come after the edit's own entry, from the item before and after the edit.
     """
     result = _change_locked(keeper, identity, edit, what, source, unread=unread, page_action=page_action,
                             assigned_to=assigned_to, question_move=question_move, action_words=action_words,
-                            follow=follow, review_keys=review_keys)
+                            follow=follow, review_keys=review_keys, reply_cutoff=reply_cutoff)
     if isinstance(result, SavedEdit) and before_done(result.item) and not before_done(result.before):
         _start_followers(keeper, result.item)
     return result
@@ -5152,7 +5154,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                    question_move: QuestionMove,
                    action_words: str,
                    follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None,
-                   review_keys: tuple[str, ...]) -> ListEdit:
+                   review_keys: tuple[str, ...], reply_cutoff: Callable[[], Timestamp] | None) -> ListEdit:
     store = _store(keeper)
     _ = store.path(identity)
     with store.locked():
@@ -5180,7 +5182,8 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
         entries: list[ItemChange] = []
         schedule_changed = _schedule_fields(item.schedule) != _schedule_fields(changed.schedule)
         reads_question = question_move is QuestionMove.READ and isinstance(item.question_kind, QuestionItemKind)
-        if changed != item or schedule_changed or reads_question:
+        cutoff = reply_cutoff() if reply_cutoff is not None else NoTimestamp.UNSET
+        if changed != item or schedule_changed or reads_question or isinstance(cutoff, datetime):
             tags_changed = changed.tags != item.tags
             tags_only = tags_changed and not schedule_changed and not reads_question and replace(changed, tags=item.tags) == item
             # A new type sorts the item and is no news for nate, as a tag is not.
@@ -5199,7 +5202,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                 event = replace(event, fields=log_fields)
             elif mark_fields:
                 entries.append(ItemChange(moment, FieldChange("Updated", mark_fields), source))
-            entries.append(ItemChange(moment, event, source))
+            entries.append(ItemChange(cutoff if isinstance(cutoff, datetime) else moment, event, source))
             if tags_changed and not tags_only:
                 entries.append(ItemChange(moment, TagsChanged(changed.tags), source))
             if follow is not None:
@@ -5209,7 +5212,8 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             keep_reply_update = (not reads_question and question_move is not QuestionMove.MAKE_WORK_ITEM
                                  and isinstance(item.question_kind, QuestionItemKind)
                                  and bool(unread_answer_ids(item)))
-            unread_since = (item.unread_since if tags_only or type_only or keep_reply_update and not stays_unread
+            unread_since = (changed.unread_since if isinstance(cutoff, datetime)
+                            else item.unread_since if tags_only or type_only or keep_reply_update and not stays_unread
                             else moment if stays_unread else NoTimestamp.UNSET)
             changed = replace(changed, updated=moment, unread_since=unread_since)
             if (isinstance(event, FieldChange) and event.action == "Updated"
@@ -7764,8 +7768,12 @@ def _unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> G
     for index in range(len(item.log) - 1, -1, -1):
         change = item.log[index]
         content = change.what
-        if (isinstance(content, MarkedRead) or content == "Marked read"
-                or isinstance(content, FieldChange) and content.action == "Closed"):
+        if isinstance(content, MarkedRead) or content == "Marked read":
+            if not include_park_receipts:
+                return
+            yield change
+            continue
+        if isinstance(content, FieldChange) and content.action == "Closed":
             return
         park_receipt = include_park_receipts and isinstance(content, PageRequest) and content.action == "park"
         if park_receipt or not (isinstance(content, TagsChanged) or _own_page_entry(change)
@@ -7776,34 +7784,42 @@ def _unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> G
 
 
 def _unread_question_replies(item: ListItem) -> Iterator[ItemChange]:
+    read_times: list[datetime] = []
     for change in reversed(item.log):
         if change.source == _IMAGE_ANSWER_SOURCE:
             continue
-        if isinstance(change.what, MarkedRead) or change.what == "Marked read":
-            return
         content = change.what
-        if isinstance(content, (QuestionAnswered, ReturnedAnswer)):
+        if isinstance(content, MarkedRead) or content == "Marked read":
+            read_times.append(change.time)
+        elif isinstance(content, (QuestionAnswered, ReturnedAnswer)):
             identity = content.question_id if isinstance(content, QuestionAnswered) else content.identity
-            if identity not in item.legacy_read_replies:
+            if identity not in item.legacy_read_replies and question_path.answer_is_unread(change.time, read_times):
                 yield change
 
 
-def unread_answer_ids(item: ListItem, *, linked_answers: Iterable[UnreadAnswerId] = ()) -> frozenset[UnreadAnswerId]:
-    """Find replies that still need acknowledgment."""
+def unread_reply_times(item: ListItem) -> dict[UnreadAnswerId, datetime]:
+    """Find the time of each List reply that needs acknowledgment."""
     question = isinstance(item.question_kind, QuestionItemKind)
     read_times: list[datetime] = []
-    answers = set(linked_answers)
+    answers: dict[UnreadAnswerId, datetime] = {}
     changes = _unread_question_replies(item) if question else _unread_changes(item, include_park_receipts=True)
     for change in changes:
         content = change.what
         if isinstance(content, (QuestionAnswered, ReturnedAnswer)):
             if question_path.answer_is_unread(change.time, read_times):
-                answers.add(content.question_id if isinstance(content, QuestionAnswered) else content.identity)
-        elif (isinstance(content, FieldChange) and content.action == "Parked"
+                identity = content.question_id if isinstance(content, QuestionAnswered) else content.identity
+                _ = answers.setdefault(identity, change.time)
+        elif (isinstance(content, MarkedRead) or content == "Marked read"
+              or isinstance(content, FieldChange) and content.action == "Parked"
               and content.fields.get("parked_until", NoTimestamp.UNSET) is not NoTimestamp.UNSET
               or isinstance(content, PageRequest) and content.action == "park"):
             read_times.append(change.time)
-    return frozenset(answers)
+    return answers
+
+
+def unread_answer_ids(item: ListItem, *, linked_answers: Iterable[UnreadAnswerId] = ()) -> frozenset[UnreadAnswerId]:
+    """Find replies that still need acknowledgment."""
+    return frozenset(unread_reply_times(item)).union(linked_answers)
 
 
 def _clear_unread(item: ListItem) -> ListItem:
@@ -7826,44 +7842,61 @@ def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
     return mark_read_edit(keeper, identity, source=source, update=update, page_request=page_request).item
 
 
+@dataclass(frozen=True)
+class PreparedReplyRead:
+    """Describe the replies at the cutoff and the Change receipts to save."""
+
+    cutoff: Timestamp
+    shown: bool
+    later: bool
+    save_changes: Callable[[], None]
+
+
 def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
                    update: UnreadUpdate | NoUnreadUpdate | ReadCurrentUpdate,
                    page_request: PageRequest | NoPageRequest,
-                   prepare_linked_read: Callable[[ListItem], Callable[[], frozenset[ReturnedAnswerId]]] | None = None
+                   prepare_reply_read: Callable[[ListItem], PreparedReplyRead] | None = None
                    ) -> ListEdit:
-    """Return the result and the item read under the write lock.
+    """Mark replies through the shown time while the List write lock is held."""
+    cutoff: Timestamp = NoTimestamp.UNSET
 
-    Mark read of an unread answer keeps the state of an ordinary item.
-    A page read clears the Needs me mark when no question or ask waits for nate.
-    """
     def edit(item: ListItem, moment: datetime) -> ListItem:
+        nonlocal cutoff
         question = question_item(item) is not NoQuestionItem.ORDINARY
         changed = update is not ReadCurrentUpdate.CURRENT and unread_update(item) != update
-        save_linked_read = prepare_linked_read(item) if prepare_linked_read is not None else None
+        prepared = prepare_reply_read(item) if prepare_reply_read is not None else None
+        current = unread_reply_times(item) if prepared is None else {}
+        shown = prepared.shown if prepared is not None else bool(current)
+        later = prepared is not None and prepared.later
         if question:
-            if changed:
+            if changed or later or not question_can_mark_read(item, frozenset(), shown_linked_answer=shown):
                 raise ListError(NEW_ANSWER_REFUSAL)
             if isinstance(page_request, PageRequest) and page_request.words:
                 if isinstance(item.owner, UnassignedOwner):
                     raise ListError("The question has no owner for your words.")
                 console_text.require(page_request.words, "list field", refusal=ListError)
-        linked_answers: frozenset[ReturnedAnswerId] = save_linked_read() if save_linked_read is not None else frozenset()
-        unread_answers = unread_answer_ids(item, linked_answers=linked_answers)
+        if prepared is not None:
+            prepared.save_changes()
+            if shown:
+                cutoff = prepared.cutoff
+        elif shown and not changed:
+            cutoff = max(moment, max(current.values()))
         if question:
-            if not question_can_mark_read(item, unread_answers):
-                raise ListError(NEW_ANSWER_REFUSAL)
             if item.state is not ItemState.ANSWERED:
                 return _clear_unread(item)
             state = ItemState.WORKING if item.question_kind is QuestionItemKind.TO_NATE else ItemState.CLOSED
             return _move_question(item, QuestionMove.READ, state, moment, source, closing_words="Read by nate")
-        if changed:
+        if later or (changed and not shown):
             return item
+        if changed:
+            return _with_marks(item, item.marks - {ItemMark.NEW_ANSWER})
         read = _with_marks(_clear_unread(item), item.marks - {ItemMark.NEW_ANSWER})
-        if unread_answers or not isinstance(page_request, PageRequest) or not _waits_for_nate(item, moment):
+        if shown or not isinstance(page_request, PageRequest) or not _waits_for_nate(item, moment):
             return read
         return _with_marks(read, read.marks - {ItemMark.NEEDS_ME})
+
     return _change(keeper, identity, edit, MarkedRead(), source, unread=False, page_action=page_request,
-                   question_move=QuestionMove.READ,
+                   question_move=QuestionMove.READ, reply_cutoff=lambda: cutoff,
                    action_words=page_request.words if isinstance(page_request, PageRequest) else "")
 
 
@@ -7961,7 +7994,7 @@ def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, so
 
     def stays_unread(changed: ListItem) -> bool:
         # Another open ask or an unread change other than an ask or a Go keeps the item unread.
-        if isinstance(changed.question_kind, QuestionItemKind) and unread_answer_ids(changed):
+        if unread_reply_times(changed):
             return True
         return bool(answerable_asks(changed, staff.snapshot())) or any(
             not isinstance(change.what, (AskOpened, GoGiven, GoStateChanged)) for change in _unread_changes(changed))
@@ -8100,10 +8133,8 @@ def reply_chip(*, open_question: bool = False, open_followup: bool = False, unre
         return ListChip.ANSWERED
     if open_question and not parked:
         return ListChip.ANSWERING
-    if question_state is NoQuestionItem.ORDINARY:
+    if question_state is NoQuestionItem.ORDINARY or question_state in (ItemState.ANSWERED, ItemState.DELIVERED):
         return OrdinaryStateChip.FROM_ITEM_STATE
-    if question_state in (ItemState.ANSWERED, ItemState.DELIVERED):
-        return ListChip.ANSWERED
     return ListChip.PARKED if parked else ListChip.ANSWERING
 
 

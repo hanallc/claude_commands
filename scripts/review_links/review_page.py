@@ -2008,33 +2008,33 @@ def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, 
             return ''
         return f'<time datetime="{stamp.isoformat()}">{stamp.astimezone(inputs.zone):%b %d %H:%M %Z}</time>'
 
-    def answer_html(text: str, stamp: question_path.AnswerTime, author: staff.StaffId, *,
-                    show_unread: bool = True) -> str:
+    unread_replies = set(unread_linked_change_answers(item))
+
+    def answer_html(text: str, stamp: question_path.AnswerTime, author: staff.StaffId, *, unread: bool = False) -> str:
         answerer = author or item.owner
         who = inputs.names.html(answerer, review_items.name(answerer, inputs.members))
-        unread = show_unread and question_path.has_unread_answer(stamp, log)
         marker = ' <span class="question-unread">Unread</span>' if unread else ''
         return f'<h3>Answer from {who}{marker}</h3>' + time(stamp) + change_browser.answer_html(text)
 
     body: list[str] = []
     matched = set(answers.values())
     for entry in recorded_answers:
-        if entry not in matched and question_path.has_unread_answer(change_page.linked_reply_time(entry), log):
-            body.append(answer_html(entry.words.removeprefix('Answer: '), entry.time, staff.StaffId(entry.who)))
+        if entry not in matched and entry in unread_replies:
+            body.append(answer_html(entry.words.removeprefix('Answer: '), entry.time, staff.StaffId(entry.who), unread=True))
     for index, (text, asked) in enumerate(questions):
         body.append('<h3>Question from nate</h3>' + time(asked) + change_browser.answer_html(text))
         if (answer := answers.get(index)) is not None:
             body.append(answer_html(answer.words.removeprefix('Answer: '), change_page.linked_reply_time(answer),
-                                    staff.StaffId(answer.who)))
+                                    staff.StaffId(answer.who), unread=answer in unread_replies))
         elif isinstance(question, change_page.AnsweredQuestion) and index == current:
             body.append(answer_html(question.answer, source.answered_at, source.answered_by))
     if feedback is not None:
         body.append('<h3>Feedback from nate</h3>' + time(source.handed_at) + change_browser.answer_html(feedback.text))
         if feedback_reply is not None:
             body.append(answer_html(feedback_reply.words.removeprefix('Answer: '), feedback_reply.time,
-                                    staff.StaffId(feedback_reply.who), show_unread=False))
+                                    staff.StaffId(feedback_reply.who)))
         else:
-            body.append(answer_html(feedback.answer, source.answered_at, source.answered_by, show_unread=False))
+            body.append(answer_html(feedback.answer, source.answered_at, source.answered_by))
     return '<section class="page-question" data-change-exchange>' + ''.join(body) + '</section>' if body else ''
 
 

@@ -55,7 +55,7 @@ NOW = datetime(2026, 11, 16, 18, tzinfo=UTC)
 STATE_CHIPS = {
     the_list.ItemState.NEW: list_page.ListChip.NEW,
     the_list.ItemState.WORKING: list_page.ListChip.WORKING,
-    the_list.ItemState.ANSWERED: list_page.ListChip.ANSWERED,
+    the_list.ItemState.ANSWERED: list_page.ListChip.DELIVERED,
     the_list.ItemState.SCHEDULED: list_page.ListChip.NEW,
     the_list.ItemState.DELIVERED: list_page.ListChip.DELIVERED,
     the_list.ItemState.QUEUED: list_page.ListChip.NEW,
@@ -71,13 +71,12 @@ def without_scripts(markup: str) -> str:
 class FixtureCardFields(TypedDict):
     parked: bool
     visibility: the_list.WaitingForAnswer | the_list.QuestionAttention
-    unread_answers: frozenset[the_list.UnreadAnswerId]
+    replies: list_page.UnreadItemReplies
     schedule: list_page.DisplayedSchedule
     mark: list_page.TopPriorityMark
     linked_records: Mapping[tuple[Path, int], list_page.ListRecord]
     links: list_page.ListLinks
     change_keys: NotRequired[frozenset[str]]
-    change_read: NotRequired[str]
 
 
 def rows_with_fixture_cards[**P](
@@ -96,13 +95,13 @@ def rows_with_fixture_cards[**P](
         schedule = fields["schedule"]
         parking_label = list_page.field_html("parked_until", item.parked_until, today, names) if fields["parked"] else ""
         body = list_page.details(
-            entry, today, secret, reviews, names, fields["visibility"], fields["unread_answers"],
+            entry, today, secret, reviews, names, fields["visibility"], fields["replies"],
             parking_label=parking_label, schedule=schedule, mark=fields["mark"],
             progress=list_page.item_progress(item, names, schedule),
             routing=list_page.list_routing(names.members, conf.read("review_links")),
             linked_items=list_page.linked_items_html(entry, fields["linked_records"], secret, links,
                                                    list_page.ItemSequence.of(item, links)),
-            change_keys=fields.get("change_keys", frozenset()), change_read=fields.get("change_read", ""), links=links,
+            change_keys=fields.get("change_keys", frozenset()), links=links,
         )
         revision = list_page.detail_revision(item, body, secret)
         start, end, _ = row.rpartition("</td></tr></tbody>")
@@ -1661,7 +1660,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
   await ready(()=>change(number).querySelector('.studio-change-card'),'the open change C'+number);
  };
  const itemRead=()=>row(1).querySelector('[data-feedback-form] [value="read"]');
- const answerChip=()=>document.querySelector('[data-filter-row="show"] [data-filter-value="needs-me"]');
+ const answerChip=()=>document.querySelector('[data-filter-row="show"] [data-filter-value="answered"]');
  const turn=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  const refreshList=async()=>{
   const fetchList=window.fetch;
@@ -2110,7 +2109,8 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
                                 names: staff_names.StaffNames, unread_answers: frozenset[str], *,
                                 schedule: list_page.DisplayedSchedule = the_list.NoSchedule.UNSET) -> str:
         progress = list_page.item_progress(entry.item, names, schedule)
-        return list_page.detail_panel(entry, sections, today, names, unread_answers, progress, schedule=schedule)
+        return list_page.detail_panel(entry, sections, today, names, list_page.UnreadItemReplies({identity: today for identity in unread_answers}),
+                                      progress, schedule=schedule)
 
     def legacy_log(self, *lines: str) -> str:
         item = self.add("Keep the original log")
@@ -2204,8 +2204,11 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
     def fields(self, item: the_list.ListItem, action: str, **changes: str) -> dict[str, str]:
         folder = change_page.console_folder(self.root / "reviews")
         secret = change_browser.browser_manifest(folder)[0]
-        form = list_page.signed_form_fields(list_page.ListRecord(MORTY.id, item), secret)
-        fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form))
+        replies = list_page.unread_item_replies(item, list_page.ItemChangesSection())
+        form = list_page.signed_form_fields(list_page.ListRecord(MORTY.id, item), secret,
+                                            change_read=replies.read_data() if action == "read" else "")
+        fields = {key: html.unescape(value) for key, value in
+                  re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
         return {**fields, "action": action, "words": "", "until": "", **changes}
 
     def waiting_dwight_item(self) -> tuple[the_list.ListItem, dict[str, str]]:

@@ -12,7 +12,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, tzinfo
 from enum import Enum, StrEnum
 from functools import cache, partial
@@ -142,7 +142,7 @@ CHIP_BY_STATE = {
     # List 1103: a Queued item waits in its owner's queue; no one works on it yet.
     the_list.ItemState.QUEUED: ListChip.NEW,
     the_list.ItemState.WORKING: ListChip.WORKING,
-    the_list.ItemState.ANSWERED: ListChip.ANSWERED,
+    the_list.ItemState.ANSWERED: ListChip.DELIVERED,
     # The scheduler sets Working at the start time; until then no one works on the item.
     the_list.ItemState.SCHEDULED: ListChip.NEW,
     the_list.ItemState.DELIVERED: ListChip.DELIVERED,
@@ -150,7 +150,6 @@ CHIP_BY_STATE = {
 }
 CHIP_BY_MARK = {
     the_list.ItemMark.NEEDS_ME: ListChip.NEEDS_ME,
-    the_list.ItemMark.NEW_ANSWER: ListChip.ANSWERED,
     the_list.ItemMark.BLOCKED: ListChip.BLOCKED,
     the_list.ItemMark.PAUSED: ListChip.PAUSED,
 }
@@ -231,24 +230,21 @@ def primary_mark(state: the_list.ItemState, marks: frozenset[the_list.ItemMark])
 def list_chip(state: the_list.ItemState, *, parked: bool, unread_answer: bool = False, open_ask: bool = False,
               question: bool = False,
               marks: frozenset[the_list.ItemMark] = the_list.NO_ITEM_MARKS) -> ListChip:
-    """Find the one Show chip. Needs me, Question and Answered hold what waits for nate, Parked the hidden items."""
-    if state is the_list.ItemState.CLOSED and not question:
+    """Find the Show chip for the unread reply, question, or saved state."""
+    if unread_answer:
+        return ListChip.ANSWERED
+    if state is the_list.ItemState.CLOSED:
         return ListChip.CLOSED
-    new_answer = state is not the_list.ItemState.CLOSED and the_list.ItemMark.NEW_ANSWER in marks
     reply = the_list.reply_chip(
         parked=parked, question_state=state if question else the_list.NoQuestionItem.ORDINARY,
         open_ask=open_ask,
-        unread_answer=(question or open_ask) and (unread_answer or new_answer),
     )
     if isinstance(reply, ListChip):
         return reply
-    if new_answer and (unread_answer or not parked):
-        return ListChip.ANSWERED
-    if unread_answer:
-        return ListChip.NEEDS_ME
     if parked:
         return ListChip.PARKED
-    return next((CHIP_BY_MARK[mark] for mark in the_list.ordered_marks(marks)), CHIP_BY_STATE[state])
+    return next((CHIP_BY_MARK[mark] for mark in the_list.ordered_marks(marks) if mark in CHIP_BY_MARK),
+                CHIP_BY_STATE[state])
 
 
 def is_question(item: the_list.ListItem) -> bool:
@@ -257,27 +253,27 @@ def is_question(item: the_list.ListItem) -> bool:
             or the_list.question_item(item) is not the_list.NoQuestionItem.ORDINARY)
 
 
-def item_reply_chip(item: the_list.ListItem, members: staff.StaffSnapshot, *, parked: bool,
-                    unread_answer: bool, open_question: bool, unread_change: bool = False) -> the_list.ReplyChip:
-    """Use the saved questions and asks for the row and its detail."""
+class ListReply(NamedTuple):
+    chip: the_list.ReplyChip
+    state_pill: ListChip | None
+
+
+def item_reply(item: the_list.ListItem, *, parked: bool, unread_reply: bool,
+               open_question: bool, open_ask: bool, agent_question: bool) -> ListReply:
+    """Find the Show chip and the State pill for the row."""
     question = is_question(item)
-    if item.state is the_list.ItemState.CLOSED and not question:
-        return ListChip.CLOSED
-    open_ask = bool(the_list.answerable_asks(item, members))
-    new_answer = the_list.ItemMark.NEW_ANSWER in item.marks and item.state is not the_list.ItemState.CLOSED
-    return the_list.reply_chip(
-        open_question=open_question, open_followup=the_list.has_open_followup(item), parked=parked,
-        unread_answer=unread_answer or (question or open_ask) and (unread_change or new_answer),
-        open_ask=open_ask,
-        question_to_nate=the_list.has_open_question_to_nate(item),
+    state_reply = ListChip.CLOSED if item.state is the_list.ItemState.CLOSED else the_list.reply_chip(
+        open_question=open_question, parked=parked, open_ask=open_ask, question_to_nate=agent_question,
         question_state=item.state if question else the_list.NoQuestionItem.ORDINARY,
     )
+    return ListReply(ListChip.ANSWERED if unread_reply else state_reply, reply_pill(item, state_reply))
 
 
 def reply_pill(item: the_list.ListItem, chip: the_list.ReplyChip) -> ListChip | None:
     """Use one pill for a question item or an open ask."""
-    if isinstance(chip, ListChip) and chip in QUESTION_PILLS and (chip in (ListChip.QUESTION, ListChip.NEEDS_ME) or is_question(item)
-            or not item.marks and chip in (ListChip.ANSWERED, ListChip.ANSWERING)):
+    state_marks = item.marks - {the_list.ItemMark.NEW_ANSWER}
+    if isinstance(chip, ListChip) and chip in QUESTION_PILLS and (chip in (ListChip.QUESTION, ListChip.NEEDS_ME)
+            or is_question(item) or not state_marks and chip is ListChip.ANSWERING):
         return chip
     return None
 
@@ -287,11 +283,14 @@ def shown_state(item: the_list.ListItem, pill: ListChip | None) -> str:
 
 
 def count_list_row(entry: ListRecord, chip: ListChip, selected: Mapping[str, str],
-                   counts: Mapping[str, Counter[str]], *, ask_and_question: bool, matches_tags: bool) -> bool:
+                   counts: Mapping[str, Counter[str]], *, open_ask: bool, agent_question: bool,
+                   parked: bool, matches_tags: bool) -> bool:
     chips = (chip,)
-    if ask_and_question and chip in (ListChip.NEEDS_ME, ListChip.ANSWERED):
-        chips = ((ListChip.NEEDS_ME, ListChip.QUESTION) if chip is ListChip.NEEDS_ME
-                 else (ListChip.ANSWERED, ListChip.NEEDS_ME, ListChip.QUESTION))
+    if agent_question and entry.item.state is not the_list.ItemState.CLOSED:
+        if open_ask and chip is ListChip.NEEDS_ME:
+            chips = (chip, ListChip.QUESTION)
+        elif chip is ListChip.ANSWERED and (open_ask or not parked):
+            chips = (chip, ListChip.NEEDS_ME, ListChip.QUESTION) if open_ask else (chip, ListChip.QUESTION)
     effective = next((choice for choice in chips if choice == selected["show"]), chip)
     show_counts = counts["show"]
     before = show_counts["all"]
@@ -313,7 +312,7 @@ def show_chips(counts: Counter[str], *, item_type: str, show: str, show_closed: 
     The selected chip always shows. Closed is left out when the Studio setting hides closed items.
     """
     question_type = item_type == type_value(the_list.ItemType.QUESTION)
-    question_chips = (*QUESTION_TYPE_CHIPS, ListChip.NEEDS_ME) if counts[ListChip.NEEDS_ME] else QUESTION_TYPE_CHIPS
+    question_chips = (*QUESTION_TYPE_CHIPS, *(chip for chip in (ListChip.NEEDS_ME, ListChip.DELIVERED) if counts[chip]))
     return [record_table.Chip(chip.value, chip.label, counts[chip],
                               hidden=chip != show and ((chip not in question_chips) if question_type
                                                        else chip in QUESTION_CHIPS and not counts[chip]))
@@ -412,8 +411,8 @@ def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
               and isinstance(item.unread_since, datetime) and (not parked_for_delivery(item) or replies)):
             updates.add(f"{entry.key}/{item.unread_since.isoformat()}")
         if changes and item.state is not the_list.ItemState.CLOSED:
-            for key, answer in item_changes(entry, changes).unread_answers().items():
-                updates.add(f"{entry.key}/{key}/{change_answer_revision(answer)}")
+            for reply in unread_item_replies(item, item_changes(entry, changes)).linked:
+                updates.add(f"{entry.key}/{reply.change.key}/{reply.answer.time.isoformat()}")
     return frozenset(updates)
 
 
@@ -811,7 +810,7 @@ def state_badge(state: the_list.ItemState) -> str:
     return f'<span class="list-state {STATE_TONES.get(state, "muted")}">{html.escape(state.value)}</span>'
 
 
-def item_state_badges(item: the_list.ListItem, pill: ListChip | None = None) -> str:
+def item_state_badges(item: the_list.ListItem, pill: ListChip | None = None, *, show_saved_answer: bool = True) -> str:
     """Show the primary state and the other marks of the item."""
     if pill is not None:
         return f'<span class="list-state {QUESTION_PILLS[pill]}">{html.escape(pill.label)}</span>'
@@ -822,7 +821,7 @@ def item_state_badges(item: the_list.ListItem, pill: ListChip | None = None) -> 
         badge = state_badge(item.state)
     pills = [badge]
     for mark in the_list.ordered_marks(item.marks):
-        if mark is primary:
+        if mark is primary or (mark is the_list.ItemMark.NEW_ANSWER and not show_saved_answer):
             continue
         answer = ' data-new-answer' if mark is the_list.ItemMark.NEW_ANSWER else ''
         pills.append(f'<span class="list-state {MARK_TONES[mark]}" data-item-mark{answer}>{mark.value}</span>')
@@ -906,13 +905,13 @@ class ListFormRequestPrefix:
     ask_signature: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT
     priority: SignedPriority = NoSignedPriority.ABSENT
     priority_producer: the_list.FeedbackRecipient = the_list.LegacyFeedbackRecipient.KEEPER
-    linked_answers: str = ""
+    shown_replies: str = ""
 
     @classmethod
     def parse(cls, request: str) -> tuple[ListFormRequestPrefix, str]:
         """Read the signed prefix and its optional retry suffix."""
         match = re.fullmatch(r"(?P<nonce>[a-f0-9]{32})(?P<update>[a-f0-9]{64})?" +
-                             r"(?::(?P<linked_answers>[a-f0-9]{64}))?" +
+                             r"(?::(?P<shown_replies>[a-f0-9]{64}))?" +
                              r"(?:!(?P<repair>[a-f0-9]{64}))?(?:@(?P<ask>[a-f0-9]{64}))?" +
                              r"(?:\^(?P<priority>[a-f0-9]{32}|legacy)(?::(?P<priority_producer>[^~.\s]+))?)?" +
                              r"(?:~(?P<escaped>\.)?(?P<recipient>[^.\s]+))?" +
@@ -939,13 +938,13 @@ class ListFormRequestPrefix:
             except the_list.ListError as error:
                 raise question_record.AnswerRefused("the List request does not match this page") from error
         return cls(match["nonce"], update, recipient, repair, ask_signature, priority, priority_producer,
-                   match["linked_answers"] or ""), match["retry"] or ""
+                   match["shown_replies"] or ""), match["retry"] or ""
 
     def format(self) -> str:
         update = self.seen_update
         unread = update.fingerprint if isinstance(update, the_list.UnreadUpdate) else ""
         repair = "!" + self.repair.digest if isinstance(self.repair, the_list.RepairRevision) else ""
-        linked = ":" + self.linked_answers if self.linked_answers else ""
+        linked = ":" + self.shown_replies if self.shown_replies else ""
         prefix = self.nonce + unread + linked + repair
         if isinstance(self.ask_signature, str):
             prefix += "@" + self.ask_signature
@@ -990,7 +989,7 @@ def signed_item_request(entry: ListRecord, secret: str, *,
                         priority: SignedPriority = NoSignedPriority.ABSENT, change_read: str = '') -> tuple[str, str]:
     request = ListFormRequestPrefix(secrets.token_hex(16), the_list.unread_update(entry.item),
                                     feedback_recipient(entry.item), entry.item.repair_revision, ask_signature,
-                                    priority, entry.item.producer, change_read_digest(change_read)).format()
+                                    priority, entry.item.producer, shown_replies_digest(change_read)).format()
     return request, signed_token(secret, entry.keeper, entry.item.id, request)
 
 
@@ -1330,12 +1329,15 @@ def question_time_html(stamp: str, today: datetime) -> str:
 
 
 def panel_questions(item: the_list.ListItem, today: datetime, unread_answers: frozenset[the_list.UnreadAnswerId],
-                    failed: frozenset[str] = NO_FAILED_QUESTIONS, *, answer_links: AnswerLinks | None = None) -> str:
+                    failed: frozenset[str] = NO_FAILED_QUESTIONS, *, answer_links: AnswerLinks | None = None,
+                    unread_only: bool = False, show_unread: bool = True) -> str:
     sections: list[str] = []
     for question in item.questions:
         answer = question.answer
         identity = html.escape(question.question_id)
         unread = question.question_id in unread_answers
+        if (unread_only and not unread) or (unread and not show_unread):
+            continue
         if answer is not None and not unread and item.question_kind is the_list.NoQuestionItem.ORDINARY:
             continue
         pending = answer is None and question.question_id not in failed
@@ -1385,19 +1387,26 @@ def from_question_html(entry: ListRecord, links: ListLinks, today: datetime, nam
 
 @dataclass(frozen=True)
 class QuestionCard:
-    """Item 1087: one question card, the time of its newest part, and its log rows when the log holds it."""
+    """A question card and its rows for the folded Log."""
 
     markup: str
     time: datetime | None
-    waits: bool
+    keep_visible: bool
     log_rows: tuple[tuple[datetime, str], ...]
+    unread: bool = False
+
+
+def filed_answer_key(identity: the_list.ReturnedAnswerId) -> str:
+    return html.escape(json.dumps((identity.source_key, identity.exchange_id)), quote=True)
 
 
 def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_names.StaffNames,
                          unread_answers: frozenset[the_list.UnreadAnswerId], *,
                          change_keys: frozenset[str] = NO_CHANGE_KEYS,
                          answer_links: AnswerLinks | None = None) -> list[QuestionCard]:
-    returned = {entry.what.identity for entry in item.log if isinstance(entry.what, the_list.ReturnedAnswer)}
+    returned = {entry.what.identity: (entry.time, entry.source, entry.what.words)
+                for entry in item.log if isinstance(entry.what, the_list.ReturnedAnswer)}
+    unshown_replies = set(unread_answers)
     native = item.question_kind is not the_list.NoQuestionItem.ORDINARY
     cards: list[QuestionCard] = []
     open_cards: set[str] = set()
@@ -1427,37 +1436,44 @@ def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_
                                       asked_at, True, tuple(rows)))
             continue
         identity = the_list.ReturnedAnswerId(exchange.source_key, exchange.exchange_id)
+        unread = identity in unread_answers
         answer_key = ''
         newest = asked_at
-        if isinstance(answer, list_exchange.ExchangeAnswer) and (native or identity not in returned):
-            key = html.escape(json.dumps((identity.source_key, identity.exchange_id)), quote=True)
-            answer_key = f' data-filed-answer="{key}"'
+        if isinstance(answer, list_exchange.ExchangeAnswer) and (native or unread or identity not in returned):
+            unshown_replies.discard(identity)
+            answer_key = f' data-filed-answer="{filed_answer_key(identity)}"'
             actor = exchange.answerer
             answerer = html.escape(actor.name) if isinstance(actor, list_exchange.RecordedAnswerer) else names.html(actor, owner_name(names.members, staff.StaffId(actor)))
             answered_at = answer.time if isinstance(answer.time, datetime) else None
             answered = " · " + time_html(answered_at, today) if answered_at is not None else ""
-            unread = (' <span class="question-unread">Unread</span>'
-                      if item.state is not the_list.ItemState.CLOSED
-                      and (identity in unread_answers if native else answer.read is list_exchange.AnswerRead.UNREAD)
-                      else "")
-            body += f'<h3>Answer from {answerer}{unread}{answered}</h3>' + answer_html(answer.text, answer_links)
+            marker = ' <span class="question-unread">Unread</span>' if unread else ''
+            body += f'<h3>Answer from {answerer}{marker}{answered}</h3>' + answer_html(answer.text, answer_links)
             if answered_at is not None:
                 newest = answered_at if newest is None else max(newest, answered_at)
                 rows.append((answered_at, log_row(f"{row_key}-answered", answered_at, f" <small>— {answerer}</small>"
                                                   + item_text_html(answer.text, paragraphs=True), today,
                                                   question="Answer")))
         cards.append(QuestionCard(f'<section class="page-question"{answer_key}>' + body + '</section>',
-                                  newest, False, tuple(rows)))
+                                  newest, unread and bool(answer_key), tuple(rows), unread and bool(answer_key)))
+    for identity, (stamp, source, words) in returned.items():
+        if identity not in unshown_replies:
+            continue
+        who = the_list.source_without_clock(source)
+        answerer = names.html(who, owner_name(names.members, staff.StaffId(who)))
+        body = (f'<section class="page-question" data-filed-answer="{filed_answer_key(identity)}">'
+                + f'<h3>Answer from {answerer} <span class="question-unread">Unread</span></h3>'
+                + time_html(stamp, today) + answer_html(words, answer_links) + '</section>')
+        cards.append(QuestionCard(body, stamp, True, (), unread=True))
     return cards
 
 
 def shown_question_cards(cards: list[QuestionCard]) -> tuple[list[QuestionCard], list[tuple[datetime, str]]]:
-    """Item 1087: show the newest question and each question that waits for nate; the log holds the others."""
+    """Show the newest card and each card that needs a reply or Mark read."""
     if not cards:
         return [], []
     newest = max(range(len(cards)), key=lambda index: (cards[index].time is not None, cards[index].time or datetime.min.replace(tzinfo=UTC), index))
-    shown = [card for index, card in enumerate(cards) if index == newest or card.waits]
-    logged = [row for index, card in enumerate(cards) if not (index == newest or card.waits) for row in card.log_rows]
+    shown = [card for index, card in enumerate(cards) if index == newest or card.keep_visible]
+    logged = [row for index, card in enumerate(cards) if not (index == newest or card.keep_visible) for row in card.log_rows]
     return shown, logged
 
 
@@ -2039,65 +2055,136 @@ class ItemChangesSection:
     def keys(self) -> frozenset[str]:
         return frozenset(change.key for change, _ in self.items)
 
-    def unread_answers(self) -> dict[str, review_events.ReviewLog]:
-        return {change.key: answer for change, _ in self.items
-                if (answer := review_page.linked_change_answer(change)) is not None}
+
+@dataclass(frozen=True)
+class LinkedChangeReply:
+    change: review_items.ReviewItem
+    answer: review_events.ReviewLog
 
 
-def change_answer_revision(answer: review_events.ReviewLog) -> str:
-    fields = (answer.time.astimezone(UTC).isoformat(), answer.feedback_request_id, answer.who, answer.words)
-    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+@dataclass(frozen=True)
+class UnreadItemReplies:
+    list_times: Mapping[the_list.UnreadAnswerId, datetime] = field(default_factory=dict)
+    linked: tuple[LinkedChangeReply, ...] = ()
+
+    def __bool__(self) -> bool:
+        return bool(self.list_times or self.linked)
+
+    @property
+    def list_ids(self) -> frozenset[the_list.UnreadAnswerId]:
+        return frozenset(self.list_times)
+
+    @property
+    def change_time(self) -> datetime | None:
+        return max((reply.answer.time for reply in self.linked), default=None)
+
+    def read_data(self) -> str:
+        times = list(self.list_times.values())
+        if (change_time := self.change_time) is not None:
+            times.append(change_time)
+        if not times:
+            return ''
+        cutoff = max(times).astimezone(UTC)
+        return ','.join((cutoff.isoformat(), *sorted(self.fingerprints_through(cutoff))))
+
+    def fingerprints_through(self, cutoff: datetime) -> frozenset[str]:
+        fingerprints = {
+            reply_fingerprint('question', (identity,), time)
+            if isinstance(identity, str)
+            else reply_fingerprint('filed', (identity.source_key, identity.exchange_id), time)
+            for identity, time in self.list_times.items() if time <= cutoff
+        }
+        fingerprints.update(
+            reply_fingerprint('change', (reply.change.key, reply.answer.who, reply.answer.words,
+                                         reply.answer.feedback_request_id), reply.answer.time)
+            for reply in self.linked if reply.answer.time <= cutoff
+        )
+        return frozenset(fingerprints)
 
 
-def change_read_data(answers: Mapping[str, review_events.ReviewLog]) -> str:
-    if not answers:
-        return ''
-    return json.dumps({key: change_answer_revision(answer) for key, answer in answers.items()}, sort_keys=True, separators=(',', ':'))
+def reply_fingerprint(kind: str, identity: tuple[str, ...], time: datetime) -> str:
+    return hashlib.sha256(json.dumps((kind, identity, time.astimezone(UTC).isoformat())).encode()).hexdigest()
 
 
-def change_read_digest(observed: str) -> str:
+def unread_item_replies(item: the_list.ListItem, changes: ItemChangesSection) -> UnreadItemReplies:
+    """Find the replies that the List shows and can mark read."""
+    linked = tuple(LinkedChangeReply(change, answer) for change, _ in changes.items
+                   for answer in review_page.unread_linked_change_answers(change))
+    times = the_list.unread_reply_times(item)
+    if not linked or not times:
+        return UnreadItemReplies(times, linked)
+    visible = {(reply.change.key, reply.answer.time, reply.answer.words.removeprefix('Answer: ')) for reply in linked}
+    # Keep a List copy if the linked Change no longer shows the reply.
+    for entry in item.log:
+        if (isinstance(answer := entry.what, the_list.ReturnedAnswer)
+                and (answer.identity.source_key, entry.time, answer.words) in visible):
+            _ = times.pop(answer.identity, None)
+    return UnreadItemReplies(times, linked)
+
+
+def shown_replies_digest(observed: str) -> str:
     return hashlib.sha256(observed.encode()).hexdigest() if observed else ''
 
 
-def observed_change_answers(prefix: ListFormRequestPrefix, observed: str) -> dict[str, str]:
-    if not secrets.compare_digest(prefix.linked_answers, change_read_digest(observed)):
+@dataclass(frozen=True)
+class ShownReplyRead:
+    cutoff: the_list.Timestamp
+    fingerprints: frozenset[str] = frozenset()
+
+
+def shown_reply_read(prefix: ListFormRequestPrefix, observed: str) -> ShownReplyRead:
+    if not secrets.compare_digest(prefix.shown_replies, shown_replies_digest(observed)):
         raise question_record.AnswerRefused('Use Mark read on the List item.')
-    return cast(dict[str, str], json.loads(observed)) if observed else {}
+    if not observed:
+        return ShownReplyRead(the_list.NoTimestamp.UNSET)
+    cutoff, *fingerprints = observed.split(',')
+    try:
+        return ShownReplyRead(datetime.fromisoformat(cutoff), frozenset(fingerprints))
+    except ValueError as error:
+        raise question_record.AnswerRefused('Open the item again to mark its replies read.') from error
 
 
 class LinkedAnswerChanged(the_list.ListError):
-    """A linked change has an answer the form did not show."""
+    """A reply arrived after the List detail opened."""
 
 
-def prepare_linked_changes_read(root: Path, keeper: staff.StaffId, observed: Mapping[str, str],
-                                item: the_list.ListItem) -> Callable[[], frozenset[the_list.ReturnedAnswerId]]:
-    """Check every linked answer before marking any of them read."""
-    if not item.reviews:
-        return frozenset
-    members = staff.snapshot()
+def prepare_item_reply_read(root: Path, keeper: staff.StaffId, shown_read: ShownReplyRead,
+                            item: the_list.ListItem) -> the_list.PreparedReplyRead:
+    """Prepare the read from the same replies that the detail shows."""
     changes = item_changes(ListRecord(keeper, item),
-                           review_page.read_linked_changes(root, set(item.reviews), members, zone=user_zone()))
-    unread = changes.unread_answers()
-    if any(observed.get(key) != change_answer_revision(answer) for key, answer in unread.items()):
+                           review_page.read_linked_changes(root, set(item.reviews), staff.snapshot(), zone=user_zone()))
+    replies = unread_item_replies(item, changes)
+    cutoff = shown_read.cutoff
+    if isinstance(cutoff, datetime) and replies.fingerprints_through(cutoff) - shown_read.fingerprints:
         raise LinkedAnswerChanged(the_list.NEW_ANSWER_REFUSAL)
-    writes: list[tuple[review_items.ChangeSource, Path, datetime]] = []
-    for change, _ in changes.items:
-        answer = unread.get(change.key)
-        if answer is None:
+
+    def within_cutoff(time: datetime) -> bool:
+        return isinstance(cutoff, datetime) and time <= cutoff
+
+    later_change = any(not within_cutoff(reply.answer.time) for reply in replies.linked)
+    if the_list.question_item(item) is not the_list.NoQuestionItem.ORDINARY and later_change:
+        raise LinkedAnswerChanged(the_list.NEW_ANSWER_REFUSAL)
+    writes: dict[str, tuple[review_items.ChangeSource, Path, datetime]] = {}
+    for reply in replies.linked:
+        stamp = reply.answer.time
+        if not within_cutoff(stamp):
             continue
-        source = change.source
+        source = reply.change.source
         assert isinstance(source, review_items.ChangeSource)
         production = source.assignment.production
         if not isinstance(production, Path):
             raise question_record.AnswerRefused('The change has no production document.')
-        writes.append((source, production, answer.time))
-    def save() -> frozenset[the_list.ReturnedAnswerId]:
-        for source, production, stamp in writes:
-            change_review.record_review_log(source.path, source.row['#'], 'Marked read', production, event_time=stamp)
-        # A retry can see the read in the change log before it sees the List receipt.
-        return frozenset(the_list.ReturnedAnswerId(key, revision) for key, revision in observed.items())
+        previous = writes.get(reply.change.key)
+        if previous is None or stamp > previous[2]:
+            writes[reply.change.key] = (source, production, stamp)
 
-    return save
+    def save() -> None:
+        for source, production, stamp in writes.values():
+            change_review.record_review_log(source.path, source.row['#'], 'Marked read', production, event_time=stamp)
+
+    shown = bool(writes) or any(within_cutoff(stamp) for stamp in replies.list_times.values())
+    later = later_change or any(not within_cutoff(stamp) for stamp in replies.list_times.values())
+    return the_list.PreparedReplyRead(cutoff, shown, later, save)
 
 
 CHANGE_TABLE_HEAD = ('<li class="link-head" data-link-head="" aria-hidden="true"><span>Change</span><span>On main</span>'
@@ -2119,7 +2206,7 @@ def change_verdict_cell(state: review_items.ReviewState, verdict: str, open_acti
 
 
 def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, browser: change_page.ReviewBrowser | None,
-                        unread: Mapping[str, review_events.ReviewLog], members: staff.StaffSnapshot) -> str:
+                        unread: frozenset[str], members: staff.StaffSnapshot) -> str:
     if not changes.items:
         return ''
     rows: list[str] = []
@@ -2212,11 +2299,6 @@ def linked_change_card(root: Path, address: str, key: str) -> str:
         staff_names.StaffNames(members), linked_change=target))
 
 
-def list_answer_ids(item: the_list.ListItem, change_keys: frozenset[str]) -> frozenset[the_list.UnreadAnswerId]:
-    return frozenset(answer for answer in the_list.unread_answer_ids(item)
-                     if not isinstance(answer, the_list.ReturnedAnswerId) or answer.source_key not in change_keys)
-
-
 def log_toggle_html(log_id: str, count: int) -> str:
     """Item 1084: the log is folded under the buttons; one click opens it."""
     return (f'<button type="button" class="list-log-toggle" data-log-toggle aria-expanded="false" aria-controls="{log_id}-panel">'
@@ -2234,7 +2316,7 @@ def answer_state_text(item: the_list.ListItem, names: staff_names.StaffNames) ->
 
 
 def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff_names.StaffNames,
-                 unread_answers: frozenset[the_list.UnreadAnswerId], progress: ListProgress, asks: str = "",
+                 replies: UnreadItemReplies, progress: ListProgress, asks: str = "",
                  *, schedule: DisplayedSchedule = the_list.NoSchedule.UNSET, linked_items: str = "",
                  changes_html: str = '', change_keys: frozenset[str] = NO_CHANGE_KEYS, description: str = '',
                  links: ListLinks | None = None) -> str:
@@ -2246,10 +2328,11 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     links = ListLinks.loaded(entry.keeper) if links is None else links
     item = entry.item
     question = the_list.question_item(item) is not the_list.NoQuestionItem.ORDINARY
-    cards = filed_exchange_cards(item, today, names, unread_answers, change_keys=change_keys,
-                                 answer_links=AnswerLinks(entry.keeper, links))
+    answer_links = AnswerLinks(entry.keeper, links)
+    cards = filed_exchange_cards(item, today, names, replies.list_ids, change_keys=change_keys,
+                                 answer_links=answer_links)
     shown_cards, logged_rows = shown_question_cards(cards)
-    log = item_log(entry, today, names, unread_answers, extra_rows=logged_rows)
+    log = item_log(entry, today, names, replies.list_ids, extra_rows=logged_rows)
     log_id = html.escape('log-' + entry.key.replace('/', '-'), quote=True)
     asked = asked_words(item)
     latest_status = progress.latest_status
@@ -2283,7 +2366,9 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
         item.report, words=the_list.item_description(item).strip() != item.report.words.strip())
         if isinstance(item.report, the_list.ListReport) else '')
     item_links = item_links_html(entry, log, progress.next_step)
-    exchanges = ''.join(card.markup for card in shown_cards)
+    exchanges = ''.join(card.markup for card in shown_cards if not card.unread)
+    if replies:
+        exchanges += unread_reply_block(entry, replies, shown_cards, today, answer_links)
     lead = (exchanges + status) if question_is_newest or question else (status + exchanges)
     fingerprint = f' data-question-update="{the_list.question_update_fingerprint(item, change_keys)}"' if question else ''
     done = ('<section class="list-done" data-list-done><p class="list-done-mark"><span>✓ Done</span></p>'
@@ -2292,9 +2377,11 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
             + '</section>') if delivered else ''
     count = log.markup.count(' data-log-index="')
     parked = the_list.parking_active(item.parked_until, today) and not the_list.asked_after_park(item)
-    reply = item_reply_chip(item, names.members, parked=parked, unread_answer=bool(unread_answers),
-                            open_question=item.state is not the_list.ItemState.CLOSED and the_list.has_open_question(item))
-    needs_me = "" if reply_pill(item, reply) is not None else needs_me_html(item)
+    reply = item_reply(item, parked=parked, unread_reply=False,
+                       open_question=item.state is not the_list.ItemState.CLOSED and the_list.has_open_question(item),
+                       open_ask=bool(the_list.answerable_asks(item, names.members)),
+                       agent_question=the_list.has_open_question_to_nate(item))
+    needs_me = "" if reply.state_pill is not None else needs_me_html(item)
     return ('<div class="list-panel list-panel-column"><div>' + needs_me + done + report + asks
             + '<div class="list-lead-cards">' + lead + '</div>'
             + '<div class="list-item-fields">' + description + from_question_html(entry, links, today, names) + fields
@@ -2565,70 +2652,71 @@ def filter_line(owners: list[record_table.Chip], owner_selected: str, tags: tupl
             + '</div></div></div>')
 
 
+def unread_reply_block(entry: ListRecord, replies: UnreadItemReplies, cards: list[QuestionCard],
+                       today: datetime, answer_links: AnswerLinks) -> str:
+    """Show the replies that the Mark read form identifies."""
+    list_replies = (panel_questions(entry.item, today, replies.list_ids, answer_links=answer_links, unread_only=True)
+                    + ''.join(card.markup for card in cards if card.unread))
+    sections: dict[str, tuple[str, list[str]]] = {}
+    for reply in replies.linked:
+        change, answer = reply.change, reply.answer
+        heading = f'Replies from {html.escape(change.id)} · {html.escape(change.title)}'
+        _, answers = sections.setdefault(change.key, (heading, []))
+        answers.append(time_html(answer.time, today)
+                       + answer_html(answer.words.removeprefix('Answer: '), answer_links))
+    linked_html = ''.join(f'<section class="page-question" data-change-replies="{html.escape(key, quote=True)}">'
+                          + f'<h3>{heading}</h3>' + ''.join(answers) + '</section>'
+                          for key, (heading, answers) in sections.items())
+    return '<div data-unread-replies>' + list_replies + linked_html + '</div>'
+
+
 def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisplay,
             names: staff_names.StaffNames, visibility: the_list.WaitingForAnswer | the_list.QuestionAttention,
-            unread_answers: frozenset[the_list.UnreadAnswerId], *, parking_label: str,
-            schedule: DisplayedSchedule, mark: TopPriorityMark, progress: ListProgress,
-            routing: the_list.ListQuestionRouting, linked_items: str = "", changes_html: str = '',
-            change_keys: frozenset[str] = NO_CHANGE_KEYS, change_read: str = '', links: ListLinks | None = None,
-            changes: ItemChangesSection = ItemChangesSection()) -> str:
+            replies: UnreadItemReplies, *, parking_label: str, schedule: DisplayedSchedule, mark: TopPriorityMark,
+            progress: ListProgress, routing: the_list.ListQuestionRouting, linked_items: str = "", changes_html: str = '',
+            change_keys: frozenset[str] = NO_CHANGE_KEYS, links: ListLinks | None = None) -> str:
     item = entry.item
     links = ListLinks.loaded(entry.keeper) if links is None else links
     if item.state is the_list.ItemState.CLOSED:
-        return closed_detail(entry, today, secret, names, progress, changes, linked_items=linked_items,
+        return closed_detail(entry, today, secret, names, progress, replies, linked_items=linked_items,
                              reviews={} if reviews is LinkedReviewRead.AFTER_RENDER else reviews, links=links,
-                             unread_answers=unread_answers)
+                             change_keys=change_keys)
     waiting = isinstance(visibility, the_list.WaitingForAnswer) and not awaits_check(item)
     sections = review_links(item, reviews, today, change_keys=change_keys) + waiting_note(entry, names, hidden=not waiting)
     failed = visibility.failed if isinstance(visibility, the_list.QuestionAttention) else NO_FAILED_QUESTIONS
-    questions = (panel_questions(item, today, unread_answers, failed, answer_links=AnswerLinks(entry.keeper, links))
-                 if isinstance(schedule, the_list.NoSchedule) else '')
+    questions = (panel_questions(item, today, replies.list_ids, failed, answer_links=AnswerLinks(entry.keeper, links),
+                                 show_unread=False) if isinstance(schedule, the_list.NoSchedule) else '')
     if waiting:
         questions = '<div data-waiting-questions>' + questions + '</div>'
     waits_for_answer = (the_list.question_item(item) is the_list.QuestionItemKind.TO_NATE
                         and the_list.ItemMark.NEEDS_ME in item.marks)
+    change_read = replies.read_data()
     if waits_for_answer:
-        can_read = the_list.question_can_mark_read(item, unread_answers, shown_linked_answer=bool(change_read))
+        can_read = the_list.question_can_mark_read(item, replies.list_ids, shown_linked_answer=bool(replies.linked))
         form = waiting_feedback_form(entry, secret, "", names.members, unread=can_read,
                                      mark=TopPriorityMark.HIDDEN, change_read=change_read)
     else:
         form = feedback_form(entry, secret, members=names.members, parking_label=parking_label, schedule=schedule,
-                             today=today, mark=mark, routing=routing, unread_answers=unread_answers, change_read=change_read)
+                             today=today, mark=mark, routing=routing, unread_answers=replies.list_ids, change_read=change_read)
     return detail_panel(
-        entry, sections + questions + form + saved_words_retry_source(entry, secret), today, names, unread_answers, progress, ask_boxes(entry, secret, names),
-        schedule=schedule, linked_items=linked_items, changes_html=changes_html, change_keys=change_keys,
-        description=description_section(entry, secret), links=links)
+        entry, sections + questions + form + saved_words_retry_source(entry, secret), today, names, replies, progress,
+        ask_boxes(entry, secret, names), schedule=schedule, linked_items=linked_items, changes_html=changes_html,
+        change_keys=change_keys, description=description_section(entry, secret), links=links)
 
 
 def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_names.StaffNames,
-                  progress: ListProgress, changes: ItemChangesSection, *, reviews: ReviewRecords,
-                  unread_answers: frozenset[the_list.UnreadAnswerId], linked_items: str = "",
-                  links: ListLinks | None = None) -> str:
+                  progress: ListProgress, replies: UnreadItemReplies, *, reviews: ReviewRecords,
+                  change_keys: frozenset[str] = NO_CHANGE_KEYS, linked_items: str = "", links: ListLinks | None = None) -> str:
     item = entry.item
     links = ListLinks.loaded(entry.keeper) if links is None else links
-    linked_replies = [(change, replies) for change, _ in changes.items
-                      if (replies := tuple(review_page.unread_linked_change_answers(change)))]
-    reply = item_reply_chip(item, names.members, parked=False, open_question=False,
-                            unread_answer=bool(unread_answers), unread_change=bool(linked_replies))
-    can_read = reply is ListChip.ANSWERED
     sections = _report_review_details(item, reviews) + closed_note(item, names, today.tzinfo)
-    if can_read:
-        answer_links = AnswerLinks(entry.keeper, links)
-        unread_answers = the_list.unread_answer_ids(item)
-        sections += panel_questions(item, today, unread_answers, answer_links=answer_links)
-        for change, replies in linked_replies:
-            key = html.escape(change.key, quote=True)
-            sections += (f'<section class="page-question" data-closed-change-replies="{key}">'
-                         + f'<h3>Replies from {html.escape(change.id)} · {html.escape(change.title)}</h3>'
-                         + ''.join(time_html(answer.time, today)
-                                   + answer_html(answer.words.removeprefix('Answer: '), answer_links)
-                                   for answer in replies) + '</section>')
-        change_read = change_read_data({change.key: max(replies, key=lambda answer: answer.time)
-                                        for change, replies in linked_replies})
+    if replies:
+        sections += panel_questions(item, today, replies.list_ids, answer_links=AnswerLinks(entry.keeper, links),
+                                    show_unread=False)
         sections += waiting_feedback_form(entry, secret, "", names.members, unread=True,
-                                          mark=TopPriorityMark.HIDDEN, change_read=change_read)
-    return detail_panel(entry, sections, today, names, unread_answers if can_read else frozenset(), progress,
-                        linked_items=linked_items, description=description_section(entry, secret), links=links)
+                                          mark=TopPriorityMark.HIDDEN, change_read=replies.read_data())
+    return detail_panel(entry, sections, today, names, replies, progress, linked_items=linked_items,
+                        change_keys=change_keys, description=description_section(entry, secret), links=links)
 
 
 def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.DeliveryStatus,
@@ -2638,7 +2726,7 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     today = the_list.now().astimezone(user_zone())
     names = staff_names.StaffNames(staff.snapshot())
     changes = item_changes(entry, review_page.read_linked_changes(root, set(item.reviews), names.members, zone=user_zone()))
-    change_answers = changes.unread_answers() if item.state is not the_list.ItemState.CLOSED else {}
+    replies = unread_item_replies(item, changes)
     if isinstance(review_records, review_page.ReviewCardRecords) and item.state is not the_list.ItemState.CLOSED:
         review_records = review_records.for_list_detail(review_detail_keys(item))
     reviews: ReviewRecords = (linked_reviews(root, names.members, review_records, (item,))
@@ -2651,15 +2739,15 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     routing = list_routing(names.members, conf.read("review_links"))
     secret = form_secret(root)
     links = ListLinks.loaded(entry.keeper)
-    body = details(entry, today, secret, reviews, names, visibility, list_answer_ids(item, changes.keys),
+    body = details(entry, today, secret, reviews, names, visibility, replies,
                    parking_label=field_html("parked_until", item.parked_until, today, names) if parked else "",
                    schedule=schedule, mark=top_priority_mark(TopPriority.SHOWN, names.members, item),
                    progress=item_progress(item, names, schedule), routing=routing,
                    linked_items=single_linked_items_html(entry, secret, links), links=links,
                    changes_html=(render_item_changes(item, changes, change_card_browser(root) if changes.items else None,
-                                                     change_answers, names.members)
+                                                     frozenset(reply.change.key for reply in replies.linked), names.members)
                                  if item.state is not the_list.ItemState.CLOSED else ''),
-                   change_keys=changes.keys, change_read=change_read_data(change_answers), changes=changes)
+                   change_keys=changes.keys)
     return (f'<div data-list-card-detail>{body}</div>').encode()
 
 
@@ -2729,15 +2817,13 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
               open_question: bool, open_followup: bool, open_ask: bool, asked_after_park: bool = False,
               agent_question: bool = False,
               visibility: the_list.WaitingForAnswer | the_list.QuestionAttention,
-              unread_answers: frozenset[the_list.UnreadAnswerId],
-              schedule: DisplayedSchedule, mark: TopPriorityMark,
+              replies: UnreadItemReplies, schedule: DisplayedSchedule, mark: TopPriorityMark,
               hidden: bool = False, linked_records: Mapping[tuple[Path, int], ListRecord], links: ListLinks,
-              change_keys: frozenset[str] = NO_CHANGE_KEYS, change_unread: datetime | None = None,
-              change_read: str = '',
+              change_keys: frozenset[str] = NO_CHANGE_KEYS,
               change_versions: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = (),
-              reply: the_list.ReplyChip, pill: ListChip | None,
-              unparked_reply: the_list.ReplyChip = the_list.OrdinaryStateChip.FROM_ITEM_STATE) -> str:
+              reply: ListReply, unparked_reply: ListReply) -> str:
     item = entry.item
+    pill = reply.state_pill
     producer = owner_name(names.members, item.producer)
     unread_at = item.unread_at
     unread = isinstance(unread_at, datetime)
@@ -2748,6 +2834,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     due = the_list.eta_due(eta)
     timed = shows_eta(item, eta, scheduled=scheduled)
     eta_sort = eta_sort_value(eta, today, timed=timed)
+    change_unread = replies.change_time
     values = (item.number, owner_sort, producer.casefold(), eta_sort, item.title.casefold(),
               shown_state(item, pill).casefold(), progress.next_step.casefold(),
               max(unread_at.timestamp() if unread else 0, change_unread.timestamp() if change_unread else 0))
@@ -2759,10 +2846,10 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         "item-type": type_value(the_list.item_type(item)),
         "state": item.state.value, "marks": json.dumps(the_list.ordered_marks(item.marks)),
         "unread": str(unread).lower(), "parked": parking, "waiting-for-answer": str(waiting).lower(),
-        "open-question": str(open_question).lower(), "reply-chip": reply.value, "reply-pill": pill or "",
-        "unpark-reply-chip": unparked_reply.value, "unpark-reply-pill": reply_pill(item, unparked_reply) or "",
+        "open-question": str(open_question).lower(), "reply-chip": reply.chip.value, "reply-pill": pill or "",
+        "unpark-reply-chip": unparked_reply.chip.value, "unpark-reply-pill": unparked_reply.state_pill or "",
         "unread-delivery": str(the_list.unread_delivery(item)).lower(),
-        "unread-answer": str(bool(unread_answers)).lower(),
+        "unread-answer": str(bool(replies.list_ids)).lower(),
         "title": search_text.title, "owner-name": search_text.owner,
         "order": str(index), "sort-values": json.dumps(values, ensure_ascii=False),
     }
@@ -2805,12 +2892,10 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     if item.tags:
         tags = html.escape(json.dumps([tag.text for tag in item.tags], ensure_ascii=False), quote=True)
         attrs += f' data-tags="{tags}"'
-    state = item_state_badges(item, pill) + waits_html(item, links)
-    if open_ask and pill is ListChip.ANSWERED:
+    state = item_state_badges(item, pill, show_saved_answer=False) + waits_html(item, links)
+    if reply.chip is ListChip.ANSWERED:
         state += question_path.NEW_ANSWER_HTML
     if pill is None:
-        if (unread_answers or change_unread is not None) and the_list.ItemMark.NEW_ANSWER not in item.marks:
-            state += question_path.NEW_ANSWER_HTML
         state += state_note_html(item)
     if stamp := report_state_time(item, today):
         state += '<small data-list-state-time>' + stamp + '</small>'
@@ -2856,7 +2941,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
                               else tuple(reviews[key] for key in keys if key in reviews))
     sequence = ItemSequence.of(item, links)
     version_data = (item, mark, visibility, parked, related_card_version(entry, linked_records, links, sequence),
-                    linked_review_versions, change_read, change_versions)
+                    linked_review_versions, replies.read_data(), change_versions)
     # A new signing key needs fresh forms even when the item stays the same.
     card_version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
     return (f'<tbody data-list-item{attrs} data-list-card-version="{card_version}" data-detail-revision="{card_version}"'
@@ -3055,14 +3140,16 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     members = staff.snapshot()
     entry = ListRecord(owner, item)
     changes = item_changes(entry, review_page.read_linked_changes(reading.root, set(item.reviews), members, zone=zone))
-    change_answers = changes.unread_answers()
-    unread_answers = list_answer_ids(item, changes.keys)
+    replies = unread_item_replies(item, changes)
     asked_after_park = parked and the_list.asked_after_park(item)
-    reply = item_reply_chip(item, members, parked=parked and not asked_after_park,
-                            unread_answer=bool(unread_answers), open_question=open_question,
-                            unread_change=bool(change_answers))
-    unparked_reply = (item_reply_chip(item, members, parked=False, unread_answer=bool(unread_answers),
-                                     open_question=open_question, unread_change=bool(change_answers)) if parked else reply)
+    open_ask = bool(the_list.answerable_asks(item, members))
+    agent_question = the_list.has_open_question_to_nate(item)
+    unread_reply = bool(replies)
+    reply = item_reply(item, parked=parked and not asked_after_park, unread_reply=unread_reply,
+                       open_question=open_question, open_ask=open_ask, agent_question=agent_question)
+    unparked_reply = (item_reply(item, parked=False, unread_reply=unread_reply, open_question=open_question,
+                                 open_ask=open_ask, agent_question=agent_question)
+                      if parked and not asked_after_park else reply)
     saved: SavedActionState = {"unread": str(isinstance(unread, datetime)).lower(),
                                "unread_sort": unread.timestamp() if isinstance(unread, datetime) else 0,
                                "item_state": item.state.value,
@@ -3071,17 +3158,16 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
                                "check_html": check_row_html(item, local_today, parked=parked or scheduled),
                                "waiting_for_answer": str(waiting).lower(),
                                "open_question": str(open_question).lower(),
-                               "reply_chip": reply.value, "reply_pill": reply_pill(item, reply) or "",
-                               "unpark_reply_chip": unparked_reply.value,
-                               "unpark_reply_pill": reply_pill(item, unparked_reply) or "",
+                               "reply_chip": reply.chip.value, "reply_pill": reply.state_pill or "",
+                               "unpark_reply_chip": unparked_reply.chip.value,
+                               "unpark_reply_pill": unparked_reply.state_pill or "",
                                "open_followup": str(the_list.has_open_followup(item)).lower(),
                                "asked_after_park": str(asked_after_park).lower(),
-                               "open_ask": str(bool(the_list.answerable_asks(item, members))).lower(),
-                               "agent_question": str(the_list.has_open_question_to_nate(item)).lower(),
+                               "open_ask": str(open_ask).lower(),
+                               "agent_question": str(agent_question).lower(),
                                "unread_delivery": str(the_list.unread_delivery(item)).lower(),
-                               "unread_answer": str(bool(unread_answers)).lower(),
-                               "change_answer_time": max((answer.time.timestamp() for answer in change_answers.values()),
-                                                         default=0)}
+                               "unread_answer": str(bool(replies.list_ids)).lower(),
+                               "change_answer_time": stamp.timestamp() if (stamp := replies.change_time) else 0}
     if include_top_band:
         saved["top_band_html"] = (
             top_item_band(ListRecord(owner, item), local_today, staff_names.StaffNames(members))
@@ -3137,19 +3223,17 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
                 reviews = review_records
     if read_closed:
         saved["detail_html"] = closed_detail(entry, local_today, form_secret(reading.root),
-                                             names, progress, changes, reviews=reviews,
-                                             unread_answers=unread_answers)
+                                             names, progress, replies, reviews=reviews, change_keys=changes.keys)
     if has_detail:
         secret = form_secret(reading.root)
         if linked_review_keys(item):
             saved['review_summary_html'] = review_summary(item, reviews, today, change_keys=changes.keys)
         changes_html = render_item_changes(item, changes, change_card_browser(reading.root) if changes.items else None,
-                                           change_answers, members)
+                                           frozenset(reply.change.key for reply in replies.linked), members)
         body = details(entry, local_today, secret, reviews, names,
-                       visibility, unread_answers, parking_label=parked_until,
+                       visibility, replies, parking_label=parked_until,
                        schedule=schedule, mark=top_priority_mark(top_priority, members, item), progress=progress,
-                       routing=the_list.ListQuestionRouting(members), changes_html=changes_html, change_keys=changes.keys,
-                       change_read=change_read_data(change_answers))
+                       routing=the_list.ListQuestionRouting(members), changes_html=changes_html, change_keys=changes.keys)
         if waiting:
             saved["waiting_details_html"] = body
         if include_detail:
@@ -3161,6 +3245,7 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
 def _mark_seen_update_read(keeper: staff.StaffId, item: the_list.ListItem,
                            update: the_list.UnreadUpdate | the_list.NoUnreadUpdate) -> None:
     if (item.question_kind is the_list.NoQuestionItem.ORDINARY
+            and not the_list.unread_answer_ids(item)
             and isinstance(update, the_list.UnreadUpdate) and update == the_list.unread_update(item)):
         try:
             _ = the_list.mark_read(keeper, item.id, source=the_list.PAGE_SOURCE, update=update)
@@ -3512,11 +3597,11 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         changed_item = the_list.make_work_item(keeper, identity, kind, source=the_list.PAGE_SOURCE)
         delivery = change_page.NoMessageDelivery()
     elif action == "read":
-        observed = observed_change_answers(prefix, fields.get("change_read", [""])[0])
+        shown_read = shown_reply_read(prefix, fields.get("change_read", [""])[0])
         with change_review.linked_answer_read_lock(root):
             read_edit = the_list.mark_read_edit(keeper, identity, source=the_list.PAGE_SOURCE, update=prefix.seen_update,
                 page_request=the_list.PageRequest(request, "read", words),
-                prepare_linked_read=partial(prepare_linked_changes_read, root, keeper, observed))
+                prepare_reply_read=partial(prepare_item_reply_read, root, keeper, shown_read))
         delivery = _with_action_words(keeper, read_edit.item, request,
                                       _notice_delivery(keeper, read_edit.item, request, status or change_page.DeliveryStatus(root)), words)
     else:
@@ -4208,24 +4293,18 @@ def owner_displays(names: staff_names.StaffNames) -> Callable[[the_list.ItemOwne
 
 
 def list_changes(root: Path, entries: Iterable[ListRecord], members: staff.StaffSnapshot, zone: ZoneInfo) -> ReviewRecords:
-    keys = {key for entry in entries if entry.item.state is not the_list.ItemState.CLOSED or is_question(entry.item)
-            for key in entry.item.reviews}
+    keys = {key for entry in entries for key in entry.item.reviews}
     return review_page.read_linked_changes(root, keys, members, zone=zone)
 
 
-def closed_entries(snapshot: list[ListRecord], changes: ReviewRecords, members: staff.StaffSnapshot) -> list[ListRecord]:
-    """Find the Closed items for deferred loading. Load unread question replies at once."""
+def closed_entries(snapshot: list[ListRecord], changes: ReviewRecords) -> list[ListRecord]:
+    """Find the Closed items that have no unread replies."""
     closed: list[ListRecord] = []
     for entry in snapshot:
         if entry.item.state is not the_list.ItemState.CLOSED:
             continue
-        if not is_question(entry.item):
-            closed.append(entry)
-            continue
         linked = item_changes(entry, changes)
-        if item_reply_chip(entry.item, members, parked=False, open_question=False,
-                           unread_answer=bool(list_answer_ids(entry.item, linked.keys)),
-                           unread_change=bool(linked.unread_answers())) is ListChip.CLOSED:
+        if not unread_item_replies(entry.item, linked):
             closed.append(entry)
     return closed
 
@@ -4261,13 +4340,14 @@ def closed_row(entry: ListRecord, index: int, *, names: staff_names.StaffNames, 
                linked_records: Mapping[tuple[Path, int], ListRecord],
                               owner_display: Callable[[the_list.ItemOwner], tuple[str, str, str]], links: ListLinks) -> str:
     owner_cell, owner_sort, _ = owner_display(entry.item.owner)
+    reply = ListReply(ListChip.CLOSED, reply_pill(entry.item, ListChip.CLOSED))
     return item_rows(
         entry, names, today, CLOSED_ROW_ORDER + index, secret, {}, owner_cell=owner_cell, owner_sort=owner_sort,
         search_text=closed_search_text(entry, owner_display), parked=False,
         open_question=False, open_followup=False, open_ask=False,
-        visibility=the_list.QuestionAttention(), unread_answers=frozenset(), schedule=the_list.NoSchedule.UNSET,
+        visibility=the_list.QuestionAttention(), replies=UnreadItemReplies(), schedule=the_list.NoSchedule.UNSET,
         mark=TopPriorityMark.HIDDEN, hidden=True,
-        linked_records=linked_records, links=links, reply=ListChip.CLOSED, pill=reply_pill(entry.item, ListChip.CLOSED))
+        linked_records=linked_records, links=links, reply=reply, unparked_reply=reply)
 
 
 def list_routing(members: staff.StaffSnapshot, settings: conf.ConfigRead) -> the_list.ListQuestionRouting:
@@ -4296,7 +4376,7 @@ def render_closed_rows(root: Path) -> bytes:
     return ''.join(closed_row(entry, index, names=names, today=today, secret=secret,
                               linked_records=linked_records, owner_display=owner_display,
                               links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS))
-                   for index, entry in enumerate(closed_entries(closed, changes, members))).encode()
+                   for index, entry in enumerate(closed_entries(closed, changes))).encode()
 
 
 TOP_ITEM_BAND_TEMPLATE = top_band("none", '<div class="list-top-what">'
@@ -4322,7 +4402,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                for alias in shared_folders.get(entry.keeper, ()) if alias != entry.keeper}
     zone = user_zone()
     changes = list_changes(root, snapshot, members, zone)
-    closed = closed_entries(snapshot, changes, members) if inline_item is None else []
+    closed = closed_entries(snapshot, changes) if inline_item is None else []
     hidden_closed_keys = {entry.key for entry in closed}
     items = [entry for entry in snapshot if entry.key not in hidden_closed_keys]
     targets = {(the_list.list_folder_identity(entry.keeper), number)
@@ -4388,25 +4468,19 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         visibility = (the_list.question_visibility(entry.keeper, entry.item, status) if open_question
                       else the_list.QuestionAttention())
         linked_changes = item_changes(entry, changes)
-        change_answers = linked_changes.unread_answers()
-        change_unread = max((answer.time for answer in change_answers.values()), default=None)
+        replies = unread_item_replies(entry.item, linked_changes)
         change_keys = linked_changes.keys
-        unread_answers = list_answer_ids(entry.item, change_keys)
         asked_after_park = parked and the_list.asked_after_park(entry.item)
         open_ask = bool(the_list.answerable_asks(entry.item, members))
         agent_question = the_list.has_open_question_to_nate(entry.item)
-        reply = item_reply_chip(
-            entry.item, members, open_question=open_question, unread_answer=bool(unread_answers),
-            unread_change=change_unread is not None, parked=parked and not asked_after_park,
-        )
-        unparked_reply = (item_reply_chip(entry.item, members, parked=False, unread_answer=bool(unread_answers),
-                                         open_question=open_question, unread_change=change_unread is not None)
+        unread_reply = bool(replies)
+        reply = item_reply(entry.item, parked=parked and not asked_after_park, unread_reply=unread_reply,
+                           open_question=open_question, open_ask=open_ask, agent_question=agent_question)
+        unparked_reply = (item_reply(entry.item, parked=False, unread_reply=unread_reply, open_question=open_question,
+                                     open_ask=open_ask, agent_question=agent_question)
                           if parked and not asked_after_park else reply)
-        chip = reply if isinstance(reply, ListChip) else list_chip(
-            entry.item.state, parked=parked and not asked_after_park,
-            unread_answer=change_unread is not None, marks=entry.item.marks,
-        )
-        pill = reply_pill(entry.item, reply)
+        chip = (reply.chip if isinstance(reply.chip, ListChip) else
+                list_chip(entry.item.state, parked=parked and not asked_after_park, marks=entry.item.marks))
         owner_cell, owner_sort, owner_search = owner_display(entry.item.owner)
         search_text = SearchText(owner_search, normalize_search_text(entry.item.title),
                                  normalize_search_text(request_search_words(entry.item)))
@@ -4414,9 +4488,10 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         matches_tags = selected_tags <= tags
         matches_other_filters = (
             (show_closed or chip is not ListChip.CLOSED)
-            and selection.eligible(entry, search_text, search, parked=parked, pill=pill)
-            and count_list_row(entry, chip, selection.selected, chip_totals,
-                               ask_and_question=open_ask and agent_question, matches_tags=matches_tags))
+            and selection.eligible(entry, search_text, search, parked=parked, pill=reply.state_pill)
+            and count_list_row(entry, chip, selection.selected, chip_totals, open_ask=open_ask,
+                               agent_question=agent_question, parked=parked and not asked_after_park,
+                               matches_tags=matches_tags))
         visible = matches_other_filters and matches_tags
         linked = not visible and selection.reveals(entry, open_question)
         shown += visible
@@ -4433,12 +4508,11 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                         search_text=search_text, parked=parked, asked_after_park=asked_after_park,
                         open_question=open_question, open_followup=the_list.has_open_followup(entry.item),
                         open_ask=open_ask, agent_question=agent_question, visibility=visibility,
-                        unread_answers=unread_answers, schedule=schedule, mark=mark,
+                        replies=replies, schedule=schedule, mark=mark,
                         hidden=not (visible or linked), linked_records=linked_records,
                         links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS),
-                        change_keys=change_keys, change_unread=change_unread,
-                        change_read=change_read_data(change_answers), change_versions=linked_changes.items,
-                        reply=reply, pill=pill, unparked_reply=unparked_reply)
+                        change_keys=change_keys, change_versions=linked_changes.items,
+                        reply=reply, unparked_reply=unparked_reply)
         if linked:
             linked_row = row
         else:
@@ -4799,9 +4873,9 @@ font-weight:700}
 .item-links li:first-child{padding-top:0;border-top:0}
 .list-panel.list-panel-column{display:block}
 .list-lead-cards:empty{display:none}
-.list-panel .list-lead-cards>section{margin:12px 0 14px;padding:12px 14px;border:1px solid var(--line);border-left:3px solid var(--accent);
+.list-panel .list-lead-cards>section,.list-panel [data-unread-replies]>section{margin:12px 0 14px;padding:12px 14px;border:1px solid var(--line);border-left:3px solid var(--accent);
  border-radius:10px;background:var(--card)}
-.list-panel .list-lead-cards>section h3:first-child{margin-top:0}
+.list-panel .list-lead-cards>section h3:first-child,.list-panel [data-unread-replies]>section h3:first-child{margin-top:0}
 .list-lead-cards .list-field-latest_status p{font-size:15px;line-height:1.5;color:var(--ink)}
 .list-panel .list-lead-cards>.page-question[data-studio-question-card]{padding-block:12px;border-bottom:1px solid var(--line)}
 .list-log-toggle{display:inline-flex;align-items:center;gap:8px;margin-top:16px;padding:5px 12px;border:1px solid var(--line);
@@ -5095,7 +5169,7 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-eta-text b{display:block;font-weight:400}
 .list-eta-text small{display:block;margin-top:0;font-size:12px;line-height:17px;color:var(--ink-3)}
 .list-eta.warning .list-eta-text small{color:var(--warning)}
-.list-panel .list-lead-cards>section{border:1px solid var(--line);border-radius:10px;background:var(--card)}
+.list-panel .list-lead-cards>section,.list-panel [data-unread-replies]>section{border:1px solid var(--line);border-radius:10px;background:var(--card)}
 .list-panel .list-lead-cards>.list-field-latest_status{padding:13px 16px 15px;border-color:color-mix(in srgb,var(--accent) 38%,var(--line));
  background:color-mix(in srgb,var(--accent) 9%,var(--card))}
 .list-panel .list-lead-cards>.list-field-latest_status h3{margin:0 0 5px;font-size:13px;line-height:19px;color:var(--working,#5aa8ff)}
@@ -5155,7 +5229,7 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-composer-bar .list-tell [value="question"]{border:1px solid #55534d;background:var(--hover);color:var(--ink)}
 .list-composer-bar .list-tell [value="tell"]{font-weight:600}
 .list-panel-column [data-feedback-form]{margin-top:18px;padding-top:0;border-top:0}
-.list-panel .list-lead-cards>section>:last-child{margin-bottom:0}
+.list-panel .list-lead-cards>section>:last-child,.list-panel [data-unread-replies]>section>:last-child{margin-bottom:0}
 .list-state{display:inline-flex;align-items:center;height:22px;padding:0 9px;border:0;line-height:1;white-space:nowrap}
 .list-state + [data-item-mark]{margin-inline-start:4px}
 .list-table td[data-label="State"] [data-item-mark]{display:flex;width:fit-content;margin:6px 0 0}
@@ -5742,24 +5816,22 @@ function primaryMark(state,marks){
 }
 const questionNeedsRead=data=>data.questionItem!==undefined &&
  (data.state==='Answered' || data.unreadAnswer==='true');
-const chipFor=data=>{
- if(data.undoPending==='true' || data.sendHeld!==undefined) return;
+function listRowChip(data){
  if(data.state==='Closed') return data.replyChip==='answered' ? 'answered' : 'closed';
- const parked=isParked(data) && data.askedAfterPark!=='true';
- const unreadAnswer=((data.questionItem!==undefined || data.unread==='true') && data.unreadAnswer==='true') ||
-  data.unreadChange==='true';
- const marks=itemMarks(data);
- if(parked) return data.replyChip || (unreadAnswer
-  ? (marks.includes('New answer') ? 'answered' : 'needs-me') : 'parked');
  if(data.replyChip) return data.replyChip;
- if(marks.includes('New answer')) return 'answered';
- if(unreadAnswer) return 'needs-me';
- return chipByMark[marks[0]] ?? chipByState[data.state];
-};
-function listFilterChips(data,chip){
- if(data.openAsk==='true' && data.agentQuestion==='true'){
-  if(chip==='needs-me') return ['needs-me','question'];
-  if(chip==='answered') return ['answered','needs-me','question'];
+ const parked=isParked(data) && data.askedAfterPark!=='true';
+ if(parked) return 'parked';
+ return itemMarks(data).map(mark=>chipByMark[mark]).find(Boolean) ?? chipByState[data.state];
+}
+function listFilterChips(data){
+ if(data.undoPending==='true' || data.sendHeld!==undefined) return [];
+ const chip=listRowChip(data);
+ if(data.agentQuestion==='true' && data.state!=='Closed'){
+  if(chip==='needs-me' && data.openAsk==='true') return [chip,'question'];
+  if(chip==='answered'){
+   if(data.openAsk==='true') return [chip,'needs-me','question'];
+   if(!isParked(data) || data.askedAfterPark==='true') return [chip,'question'];
+  }
  }
  return [chip];
 }
@@ -5779,7 +5851,8 @@ function showQuestionChips(type){
 /** Hide a chip by the question rule of show_chips: by Type Question, or a question chip at zero. */
 function questionRuleHides(button,type){
  const value=filterControl.value(button);
- return type===questionType ? !questionTypeChips.has(value) && !(value==='needs-me' && Number(button.dataset.filterCount)>0)
+ return type===questionType ? !questionTypeChips.has(value) &&
+  !(['needs-me','delivered'].includes(value) && Number(button.dataset.filterCount)>0)
   : questionChips.has(value) && button.dataset.filterCount==='0';
 }
 /** Keep a selected Show chip that the question rule hides; another hidden chip falls back to All. */
@@ -5825,7 +5898,7 @@ const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
 const closedFilterRows=list=>JSON.parse(list.dataset.closedRows || '[]');
 // The switch hides the Closed chip and its rows. Answered rows stay visible.
 const closedShown=()=>content.dataset.showClosed!=='false';
-const closedHidden=data=>!closedShown() && chipFor(data)==='closed' &&
+const closedHidden=data=>!closedShown() && listRowChip(data)==='closed' &&
  data.key!==tableView.linkedItem && !tableView.opened.has(data.key);
 let closedKeys=new Set(closedFilterRows(content).map(row=>row.key));
 // Until the Closed rows load, the filters count them from their filter values.
@@ -6317,40 +6390,41 @@ function matchesWords(data,search){
  return searchFields.some(([field,pattern])=>pattern && text(field).includes(search.replace(pattern,''))) ||
   fuzzyMatches(search,searchFields.map(([field])=>text(field)));
 }
-function hasNewAnswer(data){
- return data.unreadAnswer==='true' || data.unreadChange==='true' || itemMarks(data).includes('New answer');
+function hasUnreadReply(data){
+ return data.unreadAnswer==='true' || data.unreadChange==='true';
 }
 function syncSuggestedAction(item,form){
  const data=item.dataset;
  const worksShown=Boolean(form.querySelector('.list-repair-actions:not([hidden]) [value="works"]:not([hidden])'));
- const unread=Boolean(form.querySelector('[value="read"]')) && (data.unread==='true' || hasNewAnswer(data));
+ const unread=Boolean(form.querySelector('[value="read"]')) && (data.unread==='true' || hasUnreadReply(data));
  const action=suggestedActions[data.state]?.[Number(worksShown)][Number(unread)];
  for(const button of form.querySelectorAll('button:is([value="read"],[value="works"])')){
   button.toggleAttribute('data-suggested',button.value===action);
  }
+}
+function syncNewAnswer(item){
+ const state=item.querySelector('.list-row [data-label="State"]');
+ const answerMark=state.querySelector('[data-new-answer]');
+ if(listRowChip(item.dataset)==='answered'){
+  if(!answerMark){
+   const after=state.querySelector('[data-list-waits]') ?? [...state.querySelectorAll('.list-state')].at(-1);
+   after.insertAdjacentHTML('afterend',newAnswerMarkup);
+  }
+ }else answerMark?.remove();
 }
 function syncUnread(item,form,unread,unreadSort){
  item.dataset.unread=String(unread);
  const sortValues=JSON.parse(item.dataset.sortValues);
  sortValues[7]=Math.max(unread ? unreadSort : 0,Number(item.dataset.changeAnswerTime || 0));
  item.dataset.sortValues=JSON.stringify(sortValues);
- const state=item.querySelector('.list-row [data-label="State"]');
- const read=form?.querySelector('[value="read"]');
- const answerMark=state.querySelector('[data-new-answer]:not([data-item-mark])');
- // List 1088: New answer sits under the state; the row has no unread dot.
- const answerWithAsk=item.dataset.openAsk==='true' && item.dataset.replyPill==='answered';
- const unreadReply=item.dataset.unreadChange==='true' ||
-  (unread || item.dataset.questionItem!==undefined) && item.dataset.unreadAnswer==='true';
- if(answerWithAsk || (!item.dataset.replyPill && !itemMarks(item.dataset).includes('New answer') && unreadReply)){
-  if(!answerMark) (state.querySelector('[data-list-waits]') ?? state.querySelector('.list-state'))
-   .insertAdjacentHTML('afterend',newAnswerMarkup);
- }else answerMark?.remove();
+ syncNewAnswer(item);
  if(!form) return;
+ const read=form.querySelector('[value="read"]');
  const canRead=item.dataset.state==='Closed' ? item.dataset.replyChip==='answered' :
   Boolean(form.elements.change_read) || (item.dataset.questionItem!==undefined ? questionNeedsRead(item.dataset)
   : form.hasAttribute('data-waiting-actions')
    ? unread && (item.dataset.unreadDelivery==='true' || item.dataset.unreadAnswer==='true')
-   : unread || hasNewAnswer(item.dataset));
+   : unread || hasUnreadReply(item.dataset));
  if(!canRead) read?.remove();
  if(canRead){
   const button=read ?? document.createElement('button');
@@ -6490,7 +6564,8 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
   const shown=recordDetails(item),incoming=recordDetails(snapshot);
   const previous=shown.querySelector('.list-changes'),next=incoming.querySelector('.list-changes');
   const form=shown.querySelector('[data-feedback-form]'),nextForm=incoming.querySelector('[data-feedback-form]');
-  const answersChanged=form?.elements.change_read?.value!==nextForm?.elements.change_read?.value;
+  const answersChanged=form?.elements.change_read?.value!==nextForm?.elements.change_read?.value ||
+   shown.querySelector('[data-unread-replies]')?.innerHTML!==incoming.querySelector('[data-unread-replies]')?.innerHTML;
   const changesChanged=previous?.dataset.changesRevision!==next?.dataset.changesRevision;
   const itemChanged=inlineHost && snapshot.dataset.listCardVersion!==item.dataset.listCardVersion;
   const replaceDetails=answersChanged || itemChanged;
@@ -6608,12 +6683,11 @@ function showListState(item,value,marks=item.dataset.marks){
  cell?.querySelectorAll('[data-item-mark]').forEach(pill=>pill.remove());
  let previous=badge;
  for(const mark of savedMarks){
-  if(mark===primary) continue;
+  if(mark===primary || mark==='New answer') continue;
   const pill=document.createElement('span');
   pill.className='list-state '+markTones[mark];
   pill.textContent=mark;
   pill.dataset.itemMark='';
-  if(mark==='New answer') pill.dataset.newAnswer='';
   previous.after(pill);
   previous=pill;
  }
@@ -6621,6 +6695,7 @@ function showListState(item,value,marks=item.dataset.marks){
  if(note) note.hidden=!savedMarks.includes(note.dataset.stateNote);
  const waits=cell?.querySelector('[data-list-waits]');
  if(waits) waits.hidden=!savedMarks.includes('Blocked');
+ syncNewAnswer(item);
  const sortValues=JSON.parse(item.dataset.sortValues);
  sortValues[5]=badge.textContent.toLowerCase();
  item.dataset.sortValues=JSON.stringify(sortValues);
@@ -6965,9 +7040,9 @@ const tableView=createRecordTable({content:()=>content,
   closedRowsSelection={active,matches,count};
   const showRow=filterControl.row(content,'show');
   for(const row of rows){
-   if(row.dataset.openAsk!=='true' || row.dataset.agentQuestion!=='true') continue;
-   const chips=listFilterChips(row.dataset,chipFor(row.dataset));
-   if(chips.length===1 || !matches(row,{...active,show:'all'})) continue;
+   if(row.dataset.agentQuestion!=='true') continue;
+   const chips=listFilterChips(row.dataset);
+   if(chips.length<2 || !matches(row,{...active,show:'all'})) continue;
    const counted=chips.includes(active.show) ? active.show : chips[0];
    for(const button of filterControl.buttons(showRow)){
     const value=filterControl.value(button);
@@ -6992,7 +7067,7 @@ const tableView=createRecordTable({content:()=>content,
    if(!tags.every(tag=>itemTags.includes(tag))) return;
   }
   if(closedHidden(data)) return;
-  const chips=listFilterChips(data,chipFor(data));
+  const chips=listFilterChips(data);
   return chips.includes(show) ? show : chips[0];
  },
  filterFacets,

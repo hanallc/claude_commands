@@ -893,7 +893,7 @@ Changes use Validating while the showrunner checks the change.
 Records use Waiting while they await an answer or action.
 List and Review use the queue rule in `question_path.py`.
 An active Later value hides the item in Review and puts it in Parked on the List.
-An unread answer puts the item in Open on Review and Needs me on the List.
+An unread answer puts the item in Open on Review and Answered on the List.
 The row shows **New answer** while the answer is unread.
 Review uses the saved answer time or the latest Answer event time.
 An answer is unread if its time is after the last Mark read or Later.
@@ -2165,7 +2165,7 @@ An item with an open Go or approval ask and an open agent question shows under N
 All counts that item once.
 New, Working, Delivered and Closed follow the saved state. Blocked and Paused follow the marks.
 A Paused mark on a Working item keeps it out of the Working count, including when a producer owes a follow-up.
-Answered includes items with New answer and Answered Question items.
+The List shows New answer on each row in Answered.
 New also holds Scheduled items, because no one works on them before their start time.
 The scheduler sets Working at the start time.
 A question item has the type Question or comes from a saved question exchange (item 1037).
@@ -2173,19 +2173,23 @@ The question and reply chips use the saved exchanges, asks, and answers (List 22
 
 1. Question holds items with an open question from an agent to nate.
 2. Answering holds items that wait for the producer's answer.
-3. Answered holds unread replies on open items, unread replies on closed questions, and questions in the Answered or Delivered state.
+3. Answered holds items with unread replies that Mark read clears. It includes replies from linked Changes.
 
+The Answered count and the New answer mark use the same unread reply check.
+New answer leaves the State label and its search and sort values unchanged.
+The Answering label stays while another question waits for a reply.
+Delivered holds completed questions after Mark read clears the last reply.
 An open Go or approval ask puts the item under Needs me until an unread reply puts it under Answered.
-The row shows New answer while the ask is open and the reply is unread.
+An item with an open ask and an open agent question appears under Needs me and Question.
 On the Review page, a row that waits for a reply shows Answering. The State sort and search use that label.
-A closed question returns to Closed after Mark read.
-The closed detail shows each unread reply from a linked Change.
+A closed item with an unread linked reply stays in Answered even if an agent question is open.
+A closed item returns to Closed after Mark read clears its replies.
+The closed detail shows each unread List reply and each unread reply from a linked Change.
 Mark read clears its unread List and linked Change replies.
 A parked question item shows under Parked, unless it has an unread answer.
 The row shows one pill for the question item or open ask. State sort and search use that pill.
 The Needs me mark does not select a question chip. The open question or ask replaces the Needs me box.
-Needs me also holds the remaining marked work items and unread change answers.
-An ordinary item with New answer appears under Answered.
+Needs me also holds the remaining marked work items.
 Mark read clears New answer and applies the chip for the saved state and remaining marks.
 Parked holds items with an active park, no unread answer, and no open Go request.
 A parked item with New answer shows under Answered until Mark read returns it to Parked.
@@ -2207,7 +2211,7 @@ So a load under another chip or at the top of All draws only the open rows.
 Until they load, the chip counts and the total count them from their filter values in `data-closed-rows`.
 A refresh keeps the Closed rows it read while `data-closed-version` stays the same; else it reads them again.
 The State cell shows the parking end time or delivery condition under the saved state.
-The row shows no unread dot (List 1088). An unread answer shows **New answer** under the state.
+The row shows **New answer** under the state when it is in Answered (List 1088).
 The total does not count unread items.
 Each chip count reflects the words box and the filters in the other rows.
 The server applies the address query filters before the first paint. Python and the script share one filter rule and one list of address names.
@@ -2223,7 +2227,9 @@ In All, each Owner and Producer chip counts matching parked items.
 The “need you” total adds the Needs me, Question, and Answered chip counts.
 A zero-count chip stays visible and dimmed, except the Question and Answering chips.
 They show only when they hold an item, so the Show row of a List without question items does not change.
-With Type Question, the Show row has only All, Question, Answering, Answered, Closed, and Parked, with each count. Closed shows only when the Settings switch shows closed items.
+With Type Question, the Show row has All, Question, Answering, Answered, Closed, and Parked.
+Needs me and Delivered also show when they count items.
+Closed shows only when the Settings switch shows closed items.
 The selected Show chip always shows, also after a refresh brings its count to zero.
 A selected Show chip that the question rule does not hide falls back to All when it hides, as on the other pages.
 When filters hide every row, the empty row names the filters and offers a reset.
@@ -2410,7 +2416,8 @@ A row opens to show one column (List 1084, 1087 and 1088):
 The Log row spans the open item and uses the same chevron as the rows.
 The latest status card is the only accent card. The description has no box border.
 The open row and its body are one block, with one accent bar on the left side.
-The open item shows the newest question card and each question that waits for nate; the log holds the others (List 1087).
+The detail shows the newest question card, each question that waits for nate, and each unread reply.
+The other cards stay in the folded Log (List 1087).
 A question that is newer than the latest status comes first, and the status card does not show.
 On a question item the status card shows after the question card.
 The words box and the item buttons are one box (List 1088).
@@ -3378,10 +3385,10 @@ The save sends no message. `the_list.make_work_item` refuses a closed item and a
 Question rules follow the item's current type (List 1102).
 An item with a type other than Question keeps its question record but follows the ordinary item rules.
 An answer does not set **Answered**, and **Mark read** does not close it. A reopen passes.
-An open follow-up keeps an unparked question item under **Working** until it gets a reply.
-A question item in **Working** that waits for its first reply also stays under **Working**.
+An open follow-up puts an unparked question item under **Answering** when it has no unread reply.
+A question item that waits for its first reply also shows under **Answering**.
 A closed staff question with an open follow-up files in **Working**.
-An unread reply puts a question item with no open follow-up under **Answered**.
+An unread reply puts a question item under **Answered**, including while it waits for a follow-up.
 This includes **Closed** questions and questions with the **Needs me** mark.
 Only **Mark read** clears a reply mark.
 The reply mark stays when Nate answers the original question or the asker closes it.
@@ -3398,7 +3405,7 @@ After a restart interrupts a held Mark read, Studio checks the List receipt.
 A missing receipt confirms that the interrupted Mark read did not save.
 A saved receipt clears the unknown outcome message.
 Studio applies the receipt to the open dialog for that item, including a dialog that the user reopened.
-If a new answer changed the item, Studio says “A new answer arrived. Read it, then press Mark read again.”
+If a new reply arrives before a question can close, Studio asks you to read it before you press **Mark read** again.
 If the asker tries to close it outside **Working**, the List says “Close a question only from Working state.”
 **Tell** sends to the question owner. **Ask question** sends to the recipient named in the form.
 When the recipients differ, each button names its recipient.
@@ -3476,8 +3483,7 @@ Publishing a row clears the marker so an initialized folder cannot accept a seco
 Source recovery checks the complete List before it writes the reserved row.
 The writer saves pending exchanges before it writes the List item.
 A new unread Review answer adds one log entry with its words, time, and author in the same save.
-The Studio shows **New answer** under **Answered** while the reply mark remains.
-An ordinary item uses **Needs me**.
+The Studio shows **New answer** on the row and includes the item in **Answered** while a reply is unread.
 Mark read clears the mark and keeps the log entry.
 A reply to a question asked on the List keeps its existing route.
 A retry uses the recorded destination and pending exchanges.
@@ -3913,7 +3919,14 @@ The blue check icon stays visible until the showrunner saves a verdict.
 **Ask question** keeps the question and answer with the change.
 The question and answer appear between the Review log and **Your words**.
 A new question keeps the previous answer unread.
-**Mark read** on the List item clears the linked answers that the page showed.
+The open or closed List detail shows each unread reply before the folded Log.
+The unread reply block includes linked Change replies before you expand a Change.
+The **Answered** filter and **New answer** mark use the same unread replies as the block.
+**Mark read** clears replies through the newest reply time in the block.
+Replies with a later time stay unread.
+If the detail did not show an unread reply at or before that time, **Mark read** reloads the detail and clears no replies.
+Giving a Go keeps unread replies unread.
+If the Change receipt saves before a List write fails, the detail shows the copy saved in the List.
 
 **Ask showrunner to check** sends the showrunner the row ID and **the user asks you to validate this**.
 The message includes any feedback from the form.
