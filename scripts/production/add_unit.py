@@ -512,29 +512,16 @@ def worktree_on_branch(request: UnitLaunch) -> bool:
 
 def director_agent(request: UnitLaunch) -> DirectorAgent:
     """Resolve the unit director in this script's checkout before any writes."""
-    resolver = Path(__file__).resolve().parents[1] / "agents" / "models_config.sh"
     try:
         with chdir(request.production.checkout):
-            configuration = models_registry.launch_configuration(
-                os.environ, registry=models_registry.registry_path(os.environ))
+            configuration = models_registry.current_launch_snapshot()
+            settings = models_registry.launch_settings("production", "director", configuration=configuration)
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-        raise Refusal(f"ERROR: {error}") from error
-    result = subprocess.run(
-        ["bash", "-c", 'source "$1" && { IFS= read -r -d "" table; _models_table_load "$table"; } && '
-         + 'agents_resolve production.director && printf "%s\\n%s\\n%s\\n" "$AGENT_FAMILY" "$AGENT_MODEL" "$AGENT_EFFORT"',
-         "_", str(resolver)], cwd=request.production.checkout,
-        input=models_registry.configuration_shell(configuration), text=True, capture_output=True, check=False)
-    if result.returncode != 0:
-        error = next((line for line in result.stderr.splitlines() if line.startswith("ERROR:")),
-                     result.stderr.splitlines()[0] if result.stderr else "ERROR: cannot resolve production.director.")
-        raise Refusal(error)
-    values = result.stdout.splitlines()
-    if len(values) != 3 or not values[0] or not values[1]:
-        raise Refusal("ERROR: production.director resolver returned invalid output.")
-    family, model, effort = values
-    if family != "claude":
-        raise Refusal(f"unit directors launch only on claude; production.director resolves to {family} ({model})")
-    return DirectorAgent(model, Effort(effort) if effort else DefaultEffort(), configuration)
+        first_line = str(error).partition("\n")[0]
+        raise Refusal("ERROR: " + first_line.removeprefix("ERROR: ")) from error
+    if settings.kind != "claude":
+        raise Refusal(f"unit directors launch only on claude; production.director resolves to {settings.kind} ({settings.model})")
+    return DirectorAgent(settings.model, Effort(settings.effort), configuration)
 
 
 def _is_excluded_standing_plan(production: Production, plan: Path) -> bool:
@@ -853,6 +840,7 @@ def launch_session(
 ) -> herdr.PromptSubmitOutcome:
     """Start Claude in a tab of the shared herdr session, carrying its session labels."""
     from scripts.accounts import accounts
+    from scripts.agents import member_launch
     from scripts.agents.launch_names import LaunchNames
     from scripts.whoami.account import named_account_environment
 
@@ -868,9 +856,13 @@ def launch_session(
             _ = environment.pop(key, None)
     else:
         environment.update(named_account_environment(selected.dir))
-    arguments = ["--model", model or director.model]
-    if isinstance(director.effort, Effort):
-        arguments.extend(["--effort", director.effort.value])
+    owner = staff.initial_snapshot().by_id(staff.StaffId(request.unit_id))
+    configured = (member_launch.configured_launch(owner.id) if owner is not None and owner.kind == "unit"
+                  else member_launch.director_launch("unit"))
+    if model and model != configured.model:
+        print(f"{request.identity.unit}: configured {configured.account.label}, {configured.model}, {configured.effort}. "
+              + "Use /set_model, then restart to change the model or effort.", file=sys.stderr)
+    arguments = configured.arguments()
     if isinstance(request.session, ResumedSession):
         session_id = request.session.session_id
         arguments.extend(["--resume", session_id])
@@ -910,7 +902,7 @@ def launch_session(
     launched = herdr.launch_agent(host, production.name,
         session_name, str(request.session_cwd), environment, kind="claude", agent=host_session_name(request),
         agent_arguments=arguments, opening=herdr.OpeningPrompt(prompt, herdr.SessionTranscript(selected.dir, session_id), published),
-        timeout_ms=timeout_ms)
+        timeout_ms=timeout_ms, configured=configured)
     if isinstance(launched, herdr.nix_env.Refused):
         raise Refusal(launched.reason)
     outcome = launched.outcome
@@ -1116,10 +1108,10 @@ def record(request: UnitLaunch) -> None:
 
 def account_for_launch(request: RequestedUnitLaunch, target: str = "", config_dir: str = "",
                        *, source_fallback: bool = False) -> ClaudeLaunchAccount:
-    """Resume a saved conversation on its launch account; otherwise use the units account."""
+    """Use the units account unless rollback requires the proved source account."""
     from scripts.accounts import accounts
     try:
-        if isinstance(request.session, ResumedSession) and not config_dir:
+        if source_fallback and isinstance(request.session, ResumedSession) and not config_dir:
             from scripts.production import unit_move
 
             try:
@@ -1128,12 +1120,10 @@ def account_for_launch(request: RequestedUnitLaunch, target: str = "", config_di
                 raise
             except (OSError, unit_move.RenameRefused):
                 conversation = unit_move.NoUnitConversation()
-            if source_fallback and (not isinstance(conversation, unit_move.UnitConversation)
-                                    or conversation.account != target):
+            if not isinstance(conversation, unit_move.UnitConversation) or conversation.account != target:
                 raise Refusal("--source-fallback must name the pane launch's source account")
-            if isinstance(conversation, unit_move.UnitConversation) and (not target or target == conversation.account):
-                _ = accounts.prepare_claude_launch(conversation.account, resume=True)
-                return accounts.NamedAccount(conversation.account, accounts.claude_account_dir(conversation.account))
+            _ = accounts.prepare_claude_launch(conversation.account, resume=True)
+            return accounts.NamedAccount(conversation.account, accounts.claude_account_dir(conversation.account))
         elif source_fallback:
             raise Refusal("--source-fallback requires a resumed session and its pane launch account")
         return accounts.account_for_group_launch("unit", resume=isinstance(request.session, ResumedSession),
@@ -1149,34 +1139,13 @@ def transcript_model(session_id: str) -> str:
 
 
 def model_for_resume(request: RequestedUnitLaunch, explicit: str = "") -> str:
-    """Read the model for a unit resume."""
-    return settings_for_resume(request, explicit).model
-
-
-def settings_for_resume(request: RequestedUnitLaunch, explicit: str = "", *config_dirs: Path) -> pane_record.ClaudeResumeSettings:
-    """Use the latest Claude turn, with an explicit model override."""
+    """Read the configured model for a unit resume."""
     if isinstance(request.session, NewSession):
         if explicit:
             raise Refusal("--model requires --resume")
-        return pane_record.ClaudeResumeSettings()
-    identity = request.session.session_id
-    record = staff.initial_snapshot()
-    owner = record.by_current_session(identity)
-    if owner is not None and isinstance(owner.home, staff.SessionHome):
-        config_dirs = (*config_dirs, owner.home.path)
-    turn = pane_record.claude_turn_settings(identity, *config_dirs)
-    try:
-        entry = pane_record.launch_for_session(identity)
-    except (OSError, ValueError) as error:
-        if not explicit and isinstance(turn, pane_record.NoClaudeTurn):
-            raise Refusal(f"pane launch unreadable: {error}") from error
-        entry = None
-    if entry is not None:
-        home = pane_launch.config_home(entry, record=record)
-        if isinstance(home, staff.SessionHome) and home.path not in (*config_dirs, *sessions.config_dirs()):
-            turn = pane_record.claude_turn_settings(identity, *config_dirs, home.path)
-    fallback = pane_record.ClaudeResumeSettings(model=entry["model"] if entry is not None else "")
-    return pane_record.claude_resume_settings(turn, fallback=fallback, explicit_model=explicit)
+        return ""
+    return models_registry.launch_settings("production", "director", "claude",
+                                            configuration=models_registry.current_launch_snapshot()).model
 
 
 def autocompact_for_resume(request: RequestedUnitLaunch, explicit: str = "") -> str:
@@ -1426,7 +1395,8 @@ def _main(argv: list[str]) -> int:
                     f"unit account {unit_account.label}: {problems[0]}; see Hana console, Accounts"
                 )
             explicit_model = cast(str, args.model)
-            resume = settings_for_resume(request, explicit_model, unit_account.dir)
+            if explicit_model and isinstance(request.session, NewSession):
+                raise Refusal("--model requires --resume")
             resume_autocompact = autocompact_for_resume(request, cast(str, args.autocompact))
 
             handoff: NoSessionHandoff | StoppedSessionHandoff = NoSessionHandoff()
@@ -1438,7 +1408,6 @@ def _main(argv: list[str]) -> int:
                 assert isinstance(source, RunningSessionHandoff)
                 stop_for_attach(source)
                 require_stopped_session(source)
-                resume = settings_for_resume(request, explicit_model, unit_account.dir)
                 handoff = StoppedSessionHandoff(source)
                 request = replace(request, session=request.session._replace(handoff=ResumeStoppedSession()))
 
@@ -1485,13 +1454,8 @@ def _main(argv: list[str]) -> int:
                 autocompact.record(request.session.session_id, cast(str, args.autocompact))
             if isinstance(labeled_session, NoLabeledSession):
                 prompt = prompt_for(request)
-                role_effort = ready.director.effort
-                launch_settings = pane_record.claude_resume_settings(resume, fallback=pane_record.ClaudeResumeSettings(
-                    effort=role_effort.value if isinstance(role_effort, Effort) else ""))
-                director = ready.director._replace(
-                    effort=Effort(launch_settings.effort) if launch_settings.effort else DefaultEffort())
-                outcome = launch_session(request, director, prompt, unit_account, target=unit_account.label
-                               if isinstance(request.session, ResumedSession) else "", model=launch_settings.model,
+                outcome = launch_session(request, ready.director, prompt, unit_account, target=unit_account.label
+                               if isinstance(request.session, ResumedSession) else "", model=explicit_model,
                                autocompact_window=resume_autocompact)
             elif opening_record(request.production, request.unit_id).exists():
                 recovered = finish_opening(request, labeled_session)

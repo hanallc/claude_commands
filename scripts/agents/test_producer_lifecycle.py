@@ -25,7 +25,9 @@ from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import roster, sessions
 from scripts.production import staff, the_list, update_registration
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, legacy_producer_fixture
+from scripts.production.staff_test_support import (
+    fixture_member, fixture_runtime_id, legacy_producer_fixture, write_staff_launch_accounts,
+)
 
 SUBMIT_OPENING = herdr.Herdr.submit_opening_prompt
 OPENING_TEXT = script_prompt("Read ~/rust/hanadocs/dwight/README.md, then run /producer:produce.")
@@ -135,11 +137,11 @@ class CreateProducerTests(unittest.TestCase):
         cases: tuple[tuple[Literal["claude", "codex"], tuple[str, ...], str, str, Rollout], ...] = (
             ("claude", (), "claude:fable:high", "claude3", "clean"),
             ("claude", ("--model", "opus", "--effort", "max"), "claude:opus:max", "claude3", "clean"),
-            ("codex", codex_arguments, "codex:gpt-test:high", "~/.codex3", "clean"),
-            ("codex", codex_arguments, "codex:gpt-test:high", "~/.codex3", "malformed"),
-            ("codex", codex_arguments, "codex:gpt-test:high", "~/.codex3", "malformed-only"),
-            ("codex", codex_arguments, "codex:gpt-test:high", "~/.codex3", "no-timestamp"),
-            ("codex", codex_arguments, "codex:gpt-test:high", "~/.codex3", "partial"),
+            ("codex", codex_arguments, "codex:gpt-test:high", "codex1", "clean"),
+            ("codex", codex_arguments, "codex:gpt-test:high", "codex1", "malformed"),
+            ("codex", codex_arguments, "codex:gpt-test:high", "codex1", "malformed-only"),
+            ("codex", codex_arguments, "codex:gpt-test:high", "codex1", "no-timestamp"),
+            ("codex", codex_arguments, "codex:gpt-test:high", "codex1", "partial"),
         )
         for kind, arguments, expected, account, rollout in cases:
             with self.subTest(arguments=arguments, rollout=rollout), producer_first_fixture(kind) as world:
@@ -351,6 +353,7 @@ class ProducerLifecycleTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        write_staff_launch_accounts(self.root)
         self.config = self.root / "configuration"
         _ = write_config_fixture(self.config / "staff.conf", f"producer_folder_root={self.root / 'documents'}\n")
         self.registry = self.config / "models.conf"

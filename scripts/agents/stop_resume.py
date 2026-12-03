@@ -49,7 +49,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.transcripts import open_transcript, transcript_paths
 from scripts.message import session_records, session_send
-from scripts.agents import code_mode, member_account, pane_record, producer_creation, remote, shutdown_record, worker_lifecycle
+from scripts.agents import code_mode, member_account, member_launch, pane_record, producer_creation, remote, shutdown_record, worker_lifecycle
 from scripts.agents.launch_names import LaunchNames, LaunchNamesNotRead
 from scripts.agents.codex_trust import trust_arguments
 from scripts.herdr import pane_launch
@@ -665,13 +665,18 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
         starter = cast(RowStarter, cast(object, import_module("scripts.agents.restart")))
         configuration = (request.configuration if isinstance(request, ProducerFamilyChange)
                          else models_registry.launch_snapshot())
+        configured = (member_launch.configured_launch(member.id, configuration=configuration)
+                      if isinstance(member, staff.StaffRow)
+                      else member_launch.producer_launch(request.name, configuration=configuration))
         settings = models_registry.launch_settings("producers", request.name, configuration=configuration)
+        settings = settings._replace(kind=configured.account.tool, model=configured.model, effort=configured.effort)
         kind = settings.kind
+        selected = accounts.configured_launch_account(configured)
+        configured_home = selected.dir if isinstance(selected, accounts.NamedAccount) else selected.home
         client = herdr.Herdr(herdr.shared_session()) if isinstance(client, herdr.LaunchClientSource) else client
         path = _producer_admission_path(request.name)
         recovering_admission = path.exists()
         if isinstance(request, ProducerFamilyChange) and not recovering_admission:
-            _ = member_account.producer_account(kind, to=to)
             _stop_producer_for_family_change(request)
         conflicts = producer_conflicts(request.name, client)
         if len(conflicts) > 1:
@@ -712,9 +717,7 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
             _check_producer_admission_account(pending, to)
             _write_producer_reservation(request, pending)
         else:
-            selected = member_account.producer_account(kind, to=to)
-            home = selected.dir if isinstance(selected, accounts.NamedAccount) else selected.home
-            pending = _reserve_producer_pane(request, kind, home, client)
+            pending = _reserve_producer_pane(request, kind, configured_home, client)
             _save_producer_reservation(request, pending, client)
         pane_row = client.pane_row(pending.pane)
         if isinstance(pane_row, herdr.NoPane) or pane_row.get("terminal_id") != pending.terminal:
@@ -746,6 +749,9 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
         if resend_opening and starting:
             raise ValueError("the reserved pane is at a shell. Run agents resume without the resend option.")
         if starting:
+            if pending.home.resolve() != configured_home.resolve():
+                pending = replace(pending, home=configured_home)
+                _write_producer_reservation(request, pending)
             retained = pane_record.read_strict(client.session).get(pending.pane)
             if retained is not None:
                 arguments = pane_record.configured_resume_arguments(retained, pane_record.resume_launch(retained)["session_id"], request.name,
@@ -760,19 +766,12 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                     if not isinstance(herdr.read_conversation(member.current_session, kind), herdr.StoppedConversation):
                         raise ValueError("the admitted producer conversation is not proved stopped")
             shell_setup = ":"
+            if recovering_admission:
+                selected_environment = accounts.configured_launch_environment(configured)
+                exports = shlex.join([f"{key}={value}" for key, value in selected_environment.items()])
+                shell_setup = f"export {exports}"
             if kind == "claude":
-                if recovering_admission:
-                    if not to and isinstance(opening, herdr.NoOpeningPrompt) and isinstance(pending.opening, ProducerOpeningUnconfirmed):
-                        selected = member_account.producer_account(kind)
-                        assert isinstance(selected, accounts.NamedAccount)
-                        if selected.dir.resolve() != pending.home.resolve():
-                            pending = replace(pending, home=selected.dir)
-                            _write_producer_reservation(request, pending)
                 accounts.check_claude_launch_credit(pending.home, datetime.now(timezone.utc))
-                if recovering_admission:
-                    # A retry can follow an interruption between the write and the shell update.
-                    exports = shlex.join([f"{key}={value}" for key, value in account_reader.named_account_environment(pending.home).items()])
-                    shell_setup = f"export {exports}"
                 herdr.trust_claude_launch(request.folder, pending.home)
                 arguments = models_registry.claude_arguments(arguments,
                     configuration.environment(herdr.agent_base_environment(
@@ -1519,22 +1518,6 @@ def resume_arguments(entry: pane_launch.NativePaneLaunch, *,
     if row is not None and row.kind == "producer":
         restart = cast(RowStarter, cast(object, import_module("scripts.agents.restart")))
         return restart.producer_resume(row, current, configuration=configuration, mode=mode)[2]
-    if (row is not None and row.kind == "worker" and isinstance(row.role, staff.KnownWorkerRole)
-            and pane_launch.saved_kind(current) == "claude"):
-        role = row.role.value
-        worker_configuration = models_registry.optional_launch_snapshot() if configuration is None else configuration
-
-        def claude_role_fallback() -> pane_record.ClaudeResumeSettings:
-            from scripts.herdr import worker_panes
-
-            try:
-                settings = worker_panes.role_launch_settings(role, "claude", worker_configuration)
-            except (OSError, ValueError, subprocess.SubprocessError):
-                return pane_record.NO_CLAUDE_RESUME_SETTINGS
-            return pane_record.ClaudeResumeSettings(settings.model, settings.effort)
-
-        return pane_record.resume_arguments(current, claude_role_fallback=claude_role_fallback, record=names.tab_record,
-                                            configuration=worker_configuration, mode=mode)
     return pane_record.resume_arguments(current, record=names.tab_record, configuration=configuration, mode=mode)
 
 
@@ -1597,7 +1580,8 @@ def _pane_command(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, ac
     program = [sys.executable, str(SCRIPTS / "accounts/accounts.py"), "exec", account]
     if kind == "codex":
         environment["CODEX_HOME"] = environment.get("CODEX_HOME") or str(_launch_home(entry).path)
-        program = [agent_program.resolve_program("codex", environment={**os.environ, **environment})]
+        binary = agent_program.resolve_program(kind, environment={**os.environ, **environment})
+        program = [sys.executable, str(SCRIPTS / "accounts/accounts.py"), "exec-prepared", kind, binary]
     if kind == "claude" and configuration is None:
         configuration = models_registry.optional_launch_snapshot()
     arguments = resume_arguments(entry, configuration=configuration, mode=mode)
@@ -1659,18 +1643,15 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
             print(f"anomaly: {row.id}: pane home is unavailable: {error}", file=sys.stderr)
     try:
         child_env = staff.child_environment(environment)
-        if kind == "claude":
-            member = session_folder.member_for(row, record) if row is not None else session_folder.FolderOwner.UNSTAFFED
-            launch = session_folder.claude_launch(command[1:])
-            with session_folder.prepare_launch(launch, child_env, Path(entry["cwd"]), member=member) as folder:
-                os.execvpe(program, [program, *launch.arguments], folder)
-        else:
-            os.execvpe(program, command, child_env)
-    except OSError:
+        member = session_folder.member_for(row, record) if row is not None else session_folder.FolderOwner.UNSTAFFED
+        raise SystemExit(accounts.exec_prepared_agent(kind, program, command[1:], child_env, member=member))
+    except (OSError, accounts.AccountsError) as error:
         if row is not None and row.home != selected_home and isinstance(row.home, staff.SessionHome):
             _ = staff.set_home(row.id, row.home)
         if row is not None and isinstance(row.exited, staff.Exited):
             _ = staff.set_hold(str(row.id), row.exited)
+        if isinstance(error, accounts.AccountsError) and isinstance(error.__cause__, OSError):
+            raise error.__cause__ from None
         raise
 
 
@@ -2261,6 +2242,10 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         if row is None and entry is None:
             return SessionNotFound(session)
         if row is not None:
+            if (row.kind != "session" and kind == "claude" and to
+                    and isinstance(_move_resume.get(), ResumeOutsideMove)):
+                _ = accounts.claude_account_dir(to)
+                moves.pin_member(row.id, moves.member_group(row), to)
             result = _resume_through_restart(row, names.tab_record, entry, client, kind, to=to or "",
                 configuration=configuration, keep_workers=keep_workers, pending=pending, began=began)
             if not isinstance(result, ResumeInPane):
@@ -2285,7 +2270,10 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             source_label = agent_accounts.codex_home_role_label(source.path) if kind == "codex" else accounts.claude_config_label(source.path)
         else:
             print(f"anomaly: {identity}: session home is unknown; select the normal account", file=sys.stderr)
-        selected = member_account.resume_account(kind, row if row is not None else SESSION_WITHOUT_STAFF_ROW, to=to or "")
+        configured = (member_launch.configured_launch(row.id, worker_family=kind) if row is not None and row.kind != "session"
+                      else member_launch.LaunchWithoutStaff())
+        selected = (accounts.configured_launch_account(configured) if isinstance(configured, member_launch.ConfiguredLaunch)
+                    else member_account.resume_account(kind, row if row is not None else SESSION_WITHOUT_STAFF_ROW, to=to or ""))
         implicit = member_account.implicit_claude_resume(
             row if row is not None else SESSION_WITHOUT_STAFF_ROW, entry, to or "")
         copied_from = ""
@@ -2402,7 +2390,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             try:
                 launched = herdr.launch_prepared_agent(client.session, herdr.ExistingPane(tab.pane_id, ""), prepared, kind,
                     trust_arguments(kind, entry["cwd"], resume_arguments(entry)), herdr.NoOpeningPrompt(),
-                    int(allowed * 1000), agent=entry["name"] or identity, client=client)
+                    int(allowed * 1000), agent=entry["name"] or identity, client=client, configured=configured)
             except Exception:
                 _record_start_spent(start_seconds, allowed, began, work)
                 raise
@@ -4052,6 +4040,16 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                 except MoveRequestRefused as error:
                     print(f"{failure.session_id}: {error}", file=sys.stderr)
             failures[session] = failure
+        if (cause == "by hand" and batch.intent is moves.ExplicitMoveTarget.REQUESTED_ACCOUNT
+                and isinstance(label, note_file.NumberedAccountLabel) and label.tool == "claude"):
+            for session, plan in plans.items():
+                row = plan.member.staff_row(admitted_record)
+                if session in failures or row is None or row.kind == "session":
+                    continue
+                try:
+                    moves.pin_member(row.id, moves.member_group(row), label.label)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    failures[session] = StopFailed(plan.identity, f"could not record the account pin: {error}")
         move_deadline = worker_lifecycle.effective_deadline()
         stops = {session: pool.submit(_stop_move, attempt, move_deadline)
                  for session, attempt in attempts.items() if session not in failures}

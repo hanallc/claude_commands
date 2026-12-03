@@ -14,21 +14,21 @@ class AssignClaudeLauncherWorkerTests(ClaudeLauncherFixture):
         for row, expected_effort in (("sonnet:low", "low"), ("sonnet", "")):
             with self.subTest(row=row):
                 session_dir = self.start_phase(f"effort-{row.replace(':', '-')}")
+                launch = self.root / "launch_args.json"
+                launch.unlink(missing_ok=True)
                 result = self.claude_launch(
                     session_dir, row
                 )
 
+                if not expected_effort:
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("direct.impl: missing effort", result.stderr)
+                    self.assertFalse(launch.exists())
+                    continue
                 self.assertEqual(result.returncode, 0, result.stderr)
-                arguments = cast("list[str]", json.loads(
-                    (self.root / "launch_args.json").read_text(encoding="utf-8")
-                ))
+                arguments = cast(list[str], json.loads(launch.read_text(encoding="utf-8")))
                 self.assertEqual(arguments[arguments.index("--model") + 1], "sonnet")
-                if expected_effort:
-                    self.assertEqual(
-                        arguments[arguments.index("--effort") + 1], expected_effort
-                    )
-                else:
-                    self.assertNotIn("--effort", arguments)
+                self.assertEqual(arguments[arguments.index("--effort") + 1], expected_effort)
                 self.assertEqual(
                     self.recorded_worker(session_dir).current_session,
                     json.loads(next((self.root / "sessions").glob("*.json")).read_text())["sessionId"],

@@ -56,13 +56,13 @@ def note_name(label: str) -> str:
 
 def _configured_notes_dir() -> Path:
     source = conf.path("accounts")
-    return _notes_dir_at(source, conf.file_stamp(source))
+    return _notes_dir_at(source, conf.file_stamp(source)).expanduser()
 
 
-# The path and its stamp are the cache key, so a long-lived process (verify_helper.py) sees an edit.
+# Cache the configured path before expanding the home. The stamp detects edits.
 @lru_cache(maxsize=1)
 def _notes_dir_at(_source: Path, _stamp: ConfigurationStamp | UnstampedConfiguration) -> Path:
-    return Path(conf.read("accounts").text("notes_directory")).expanduser()
+    return Path(conf.read("accounts").text("notes_directory"))
 
 
 def notes_dir() -> Path:
