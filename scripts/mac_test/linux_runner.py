@@ -501,7 +501,8 @@ def check_process_open_files(descriptors: Sequence[Path], checkout: Path) -> Non
             try:
                 link = os.readlink(fd)
             except FileNotFoundError as error:
-                if process_exiting(fd.parent.parent):
+                # The process can close the descriptor between the reads.
+                if not fd.exists(follow_symlinks=False) or process_exiting(fd.parent.parent):
                     continue
                 raise SlotProcessesUnresolved(f'{fd}: a live file descriptor is unreadable') from error
         target = Path(link.removesuffix(' (deleted)'))
