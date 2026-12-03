@@ -3726,9 +3726,9 @@ function rowTypes(entry){
 function reviewQueue(entry,now){
  return questionQueue(reviewQueues[entry.state],entry.unreadAnswer,entry.hiddenUntil>now,false,false);
 }
-function rowShows(entry,type){
+function rowShows(entry){
  if(entry.actionStatus==='withdrawn') return [];
- if(entry.answering && (type==='response' || (type==='' && entry.answerFollowup))) return ['open'];
+ if(entry.answering && entry.answerFollowup) return ['open'];
  const queue=questionQueue(reviewQueues[entry.state],entry.unreadAnswer,false,false,false);
  return [showsForQueue[queue]];
 }
@@ -3761,7 +3761,7 @@ function isListed(entry,filters){
   departure.handed && entry.state!=='Open' || departure.question && entry.answering) &&
   availableForFilters(entry,filters) && (!owner || rowOwners(entry).includes(owner)) &&
   rowTypes(entry).includes(type) && (!sourceOwner || entry.sourceOwner===sourceOwner) &&
-  (show==='all' || rowShows(entry,type).includes(show));
+  (show==='all' || rowShows(entry).includes(show));
 }
 function updateReviewChips(rows,filters,matches,shown){
  const {owner,show,type}=filters;
@@ -3777,11 +3777,8 @@ function updateReviewChips(rows,filters,matches,shown){
  };
  for(const item of rows){
   const row=item.dataset,ownersForRow=rowOwners(row),typesForRow=rowTypes(row);
-  const showsForRow=['all',...rowShows(row,type)];
-  const typesForClick=typesForRow.filter(kind=>{
-   const nextShow=typeChipShow(show,kind);
-   return nextShow==='all' || rowShows(row,kind).includes(nextShow);
-  });
+  const showsForRow=['all',...rowShows(row)];
+  const typesForClick=typesForRow.filter(kind=>showsForRow.includes(typeChipShow(show,kind)));
   if(availableForFilters(row,filters)){
    if(typesForRow.includes(type)) for(const id of ownersForRow) eligibleOwners.add(id);
    if(ownersForRow.includes(owner)) for(const kind of typesForRow) ownerTypes.add(kind);

@@ -7693,12 +7693,11 @@ window.fetch=async(url,options)=>{
   all.click();
   check(rows().length===allCount,'The All count equals the number of Questions after the click.');
   const answers=chip('type','response');
-  check(!answers.hidden && answers.textContent.trim()==='Answers 1','Answers counts the saved question.');
+  check(!answers.hidden && answers.textContent.trim()==='Answers 1','Answers counts the waiting question under Show All.');
   chip('show','open').click();
+  check(answers.textContent.trim()==='Answers 0','Open excludes the waiting question from the Answers count.');
   answers.click();
-  check(content.dataset.show==='open' && rows().length===1 &&
-   rows()[0].dataset.key===answered && rows()[0].dataset.state==='Waiting',
-   'Answers in Open shows the question that waits for a reply.');
+  check(content.dataset.show==='open' && rows().length===0,'Answers under Open excludes the waiting question.');
  }catch(error){failures.push(String(error));}
  finally{releaseRefresh(Response.json({version:content.dataset.version,facts:pageRefreshFacts()}));}
  await fetchPage('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -7710,11 +7709,13 @@ window.fetch=async(url,options)=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_pending_followup_counts_and_shows_under_all_and_answers_in_open(self) -> None:
+        waiting_change = 'page-owner/C1'
+        _ = review_page.submit(self.root, self.body(waiting_change, 'question', 'Which setup did you use?'), self.status)
         key = self.file_response(self.ready_submission_recipient().id)
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
         body = self.card_body(cache.get(), key, 'question', 'Can I use the wide layout on a phone?')
         _ = cache.save(body, self.status)
-        records = [item for item in review_items.read(self.root) if item.key == key]
+        records = [item for item in review_items.read(self.root) if item.key in (waiting_change, key)]
         with patch.object(review_items, 'read', return_value=records):
             markup = browser_markup(self.root)
         probe = r'''<script>
