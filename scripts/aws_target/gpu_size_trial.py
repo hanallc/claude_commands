@@ -737,8 +737,7 @@ def is_cached_closure(folder: Path, status: os.stat_result) -> bool:
         return False
 
 
-def remove_run_inputs(folder: Path, at: float, identity: ValidatedManifestIdentity) -> None:
-    folder = host_trial_folder(folder)
+def validate_run_input_removal(folder: Path, identity: ValidatedManifestIdentity) -> None:
     refused: list[str] = []
     for name in RUN_INPUT_NAMES:
         path = folder / name
@@ -771,6 +770,11 @@ def remove_run_inputs(folder: Path, at: float, identity: ValidatedManifestIdenti
         reason = 'The validated manifest changed before input removal'
         report_kept_run_inputs(folder, reason)
         raise ValueError(reason)
+
+
+def remove_run_inputs(folder: Path, at: float, identity: ValidatedManifestIdentity) -> None:
+    folder = host_trial_folder(folder)
+    validate_run_input_removal(folder, identity)
     authorization = folder / 'inputs-removal-authorized.json'
     cloud_gate.save(authorization, identity.cleanup_authorization())
     for name in RUN_INPUT_NAMES:
@@ -780,6 +784,13 @@ def remove_run_inputs(folder: Path, at: float, identity: ValidatedManifestIdenti
             remove_trial_file(folder, folder / name)
     cloud_gate.save(folder / 'inputs-removed.json', {'at': at})
     authorization.unlink(missing_ok=True)
+
+
+def cleanup_worker_inputs(folder: Path, at: float, prepared: ValidatedTrialManifest) -> None:
+    if keep_run_inputs(folder, prepared.fields):
+        validate_run_input_removal(folder, prepared.identity)
+    else:
+        remove_run_inputs(folder, at, prepared.identity)
 
 
 def prepare(repo: Path, commit: str, folder: Path) -> None:
@@ -3046,14 +3057,15 @@ class GpuTrialWorker:
                 else:
                     self.run_trial(folder, deployment, prepared.fields)
             except Exception as error:
-                terminal = not (folder / 'online.json').exists() and str(error) != EARLIER_GPU_BOOKING_OPEN
+                terminal = (not (folder / 'online.json').exists()
+                            and (isinstance(mode, HanaGpuRequest) or str(error) != EARLIER_GPU_BOOKING_OPEN))
                 cloud_gate.save(folder / 'run-error.json', {'status': 'failed', 'reason': str(error),
                                                             **({'terminal': True} if terminal else {})})
                 raise
             finally:
                 require_cleanup_trial(folder, trial_id)
-                if not self.open_trial_bookings(trial_id) and not keep_run_inputs(folder, prepared.fields):
-                    remove_run_inputs(folder, self.gates.clock(), prepared.identity)
+                if not self.open_trial_bookings(trial_id):
+                    cleanup_worker_inputs(folder, self.gates.clock(), prepared)
 
     def run_trial(self, folder: Path, deployment: dict[str, object], manifest: dict[str, object], *,
                   regional_claim: bool = False) -> None:
@@ -3527,8 +3539,7 @@ def online_main(arguments: Sequence[str]) -> int:
                     report_kept_run_inputs(folder, reason)
                     raise ValueError(reason)
                 mode = nextest_request(prepared.fields)
-                if not keep_run_inputs(folder, prepared.fields):
-                    remove_run_inputs(folder, worker.gates.clock(), prepared.identity)
+                cleanup_worker_inputs(folder, worker.gates.clock(), prepared)
                 if isinstance(mode, HanaGpuRequest):
                     cloud_gate.save(cleanup_receipt(folder), {'trial': folder.name})
                 return 0
