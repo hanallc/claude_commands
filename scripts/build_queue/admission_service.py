@@ -6099,13 +6099,15 @@ class AdmissionServer:
         return self._read_host_evidence(key)
 
     def _read_host_evidence(self, key: placement.HostEvidenceKey) -> placement.HostEvidence:
-        """Limit an unusable setting to the affected target."""
+        """Report unavailable settings or claims for the affected target."""
+        from scripts.mac_test.claim_state import ClaimStateUnreadable
+
         if self.closing.is_set():
             return placement.HostEvidenceUnavailable(key, self.clock.now(), "The service is closing.")
         with conf.report_key_changes():
             try:
                 return self._read_target_evidence(key)
-            except conf.Unusable as error:
+            except (conf.Unusable, ClaimStateUnreadable) as error:
                 return placement.HostEvidenceUnavailable(key, self.clock.now(), str(error))
 
     def _begin_mac_backoff_probe(self, target: str) -> bool:
@@ -6705,6 +6707,15 @@ done
             return False
         report = saved.terminal_report
         if isinstance(report, placement.TerminalAttemptReport):
+            if (assignment.destination.provider == "mac"
+                    and isinstance(report.outcome, placement.AttemptCompleted)
+                    and isinstance(report.path, placement.DispatchPathPending)):
+                # The coordinator can continue with its next step after this holder exits.
+                return (evidence.observed_at > report.received_at
+                        and isinstance(saved.permission, placement.PermissionConsumed)
+                        and isinstance(saved.provider, placement.ProviderClaimReference)
+                        and self._confirmed_local_holder_ended(saved.holder)
+                        and not self._start_pending(saved))
             return (isinstance(report.path, placement.DispatchPathSettled)
                 and isinstance(report.outcome, placement.AttemptDeclined)
                 and evidence.observed_at >= report.received_at)

@@ -255,27 +255,43 @@ class ListPageFirefoxTests(ListPageFixture):
 ''', open_number=source.number)
         self.assertEqual(the_list.load(MORTY.id, source.id).related_to, before)
 
+    def check_open_list_tag_editor(self, steps: str) -> None:
+        self.check_list_browser_actions(r'''
+ const summary=()=>row().querySelector('.list-row');
+ const editor=()=>summary().querySelector('[data-open-tag-editor]');
+ const input=()=>editor()?.querySelector('[role="combobox"]');
+ const pending=()=>editor().querySelector('[data-tag-pending]');
+ const tags=()=>JSON.parse(row().dataset.tags ?? '[]');
+ const type=text=>{input().value=text;input().dispatchEvent(new Event('input',{bubbles:true}));};
+ const press=key=>input().dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+ const enter=text=>{type(text);press('Enter');};
+ await wait(()=>input()?.getClientRects().length);
+ input().focus();
+''' + steps, open_number=1)
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_list_tag_editor_adds_suggestions_and_displays_validation_errors(self) -> None:
         item = self.add("Edit tags", number=1)
         other = self.add("Existing tags", number=2)
         _ = the_list.add_tag(MORTY.id, other.id, the_list.Tag("review flow"), source="morty")
-        self.check_list_tag_editor(r'''
+        self.check_open_list_tag_editor(r'''
  let original=summary();
  enter('  Phone   Layout  ');
  await wait(()=>summary()!==original && tags().join()==='phone layout');
  check(!input().value && document.activeElement===input(),'A new tag clears the field and keeps focus.');
  type('Re');
- const choices=[...editor().querySelectorAll('[data-tag-choices] button')];
- check(choices.map(button=>button.textContent).join('|')==='review flow|Create "re"',
+ const choices=[...editor().querySelectorAll('[data-value-choices] [role="option"]')];
+ check(choices.map(choice=>choice.textContent).join('|')==='review flow|Create "re"',
        'An existing match appears before Create.');
  original=summary();
  choices[0].click();
  await wait(()=>summary()!==original && tags().join()==='phone layout,review flow');
  check(!input().value && document.activeElement===input(),'Selecting a suggestion keeps the field ready.');
+ press('Enter');
+ check(pending().hidden,'Enter with no suggestion sends no add.');
  for(const [text,error] of [['bad,tag','a tag cannot contain a comma'],
   ['a\u0000b','a tag cannot contain a control character'],
-  ['none',"'none' is reserved for an empty tag list"],['','tag must have one nonempty line']]){
+  ['none',"'none' is reserved for an empty tag list"]]){
   enter(text);
   await wait(()=>editor().querySelector('[data-tag-error]').textContent===error);
   check(input().value===text && tags().join()==='phone layout,review flow',
@@ -289,20 +305,21 @@ class ListPageFirefoxTests(ListPageFixture):
         item = self.add("Edit tags", number=1)
         for text in ("review flow", "keyboard"):
             _ = the_list.add_tag(MORTY.id, item.id, the_list.Tag(text), source="morty")
-        self.check_list_tag_editor(r'''
+        self.check_open_list_tag_editor(r'''
  const notice=()=>document.querySelector('.list-tag-notice');
  const undo=()=>notice()?.querySelector('button');
+ const remove=()=>editor().querySelector('[data-value-pill="keyboard"] button');
  let original=summary();
- editor().querySelector('[aria-label="Remove tag keyboard"]').click();
+ remove().click();
  await wait(()=>summary()!==original && tags().join()==='review flow' && undo());
  check(notice().textContent.includes('Removed "keyboard".') && notice().getAnimations().length===1,
        'The chip goes away and the Undo notice fades.');
  original=summary();
  undo().click();
  await wait(()=>summary()!==original && tags().join()==='review flow,keyboard' && !undo());
- check(editor().querySelector('[aria-label="Remove tag keyboard"]'),'Undo adds the chip back.');
+ check(remove(),'Undo adds the chip back.');
  original=summary();
- input().focus();input().dispatchEvent(new KeyboardEvent('keydown',{key:'Backspace',bubbles:true,cancelable:true}));
+ input().focus();press('Backspace');
  await wait(()=>summary()!==original && tags().join()==='review flow' && undo());
  check(undo().getAttribute('aria-label')==='Undo removal of keyboard' && document.activeElement===input(),
        'Backspace removes the last tag and keeps focus.');
@@ -338,7 +355,7 @@ class ListPageFirefoxTests(ListPageFixture):
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_list_tag_edits_wait_for_each_save_in_order(self) -> None:
         item = self.add("Queue tag edits", number=1)
-        self.check_list_tag_editor(r"""
+        self.check_open_list_tag_editor(r"""
  const sent=[],fetchPage=window.fetch;
  let release;
  const held=new Promise(resolve=>{release=resolve;});
@@ -352,7 +369,6 @@ class ListPageFirefoxTests(ListPageFixture):
  };
  enter('first tag');
  enter('second tag');
- const pending=()=>editor().querySelector('[data-tag-pending]');
  check(!pending().hidden && pending().textContent==='2 tag edits pending.',
        'The field reports both pending edits.');
  await Promise.resolve();
