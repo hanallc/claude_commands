@@ -5211,6 +5211,21 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(replace(saved, updated=closed.updated, unread_since=closed.unread_since,
                                  log=closed.log, questions=closed.questions, filed_exchanges=closed.filed_exchanges), closed)
 
+        for read, key, keys, unread in (
+            (False, "runner/C11", ("runner/C11",), answered_at),
+            (True, "runner/C12", ("runner/C11", "runner/C12"), the_list.NoTimestamp.UNSET),
+        ):
+            with self.subTest(action="publish a change", answer_read=read):
+                with patch.object(the_list, "now", return_value=answered_at + timedelta(minutes=1)):
+                    if read:
+                        _ = the_list.mark_read(MORTY.id, item.id, source="nate")
+                    before_link = the_list.load(MORTY.id, item.id)
+                    the_list.link_published_change(investigation.ListDestination(MORTY.id, item.number), key)
+                linked = the_list.load(MORTY.id, item.id)
+                self.assertEqual((linked.reviews, linked.unread_since, linked.state), (keys, unread, saved.state))
+                self.assertEqual((linked.questions, linked.filed_exchanges, linked.closed),
+                                 (before_link.questions, before_link.filed_exchanges, saved.closed))
+
     def test_list_command_keeps_an_item_while_its_question_waits(self) -> None:
         item = self.add("Check the List")
         item = the_list.queue_item(MORTY.id, item.id, top=False, source="nate")
