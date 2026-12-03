@@ -11,7 +11,7 @@ from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun, Sco
 
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, admission_configuration_fixture, admission_policy_fixture, fake_memory_readings, write_pressure_reading
 
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass, replace
@@ -1495,7 +1495,7 @@ class PlacementStatusTests(unittest.TestCase):
         )
         from scripts.mac_test import claim_state, offload
 
-        for outcome in (placement.AttemptCompleted(0), placement.AttemptCancelled("cancelled"),
+        for outcome in (placement.AttemptCancelled("cancelled"),
                 placement.PrelaunchRefused("busy"), placement.AttemptDeclined("lost")):
             with self.subTest(outcome=outcome), PlacementFixture() as fixture:
                 request = placement_request(fixture)
@@ -1523,6 +1523,125 @@ class PlacementStatusTests(unittest.TestCase):
                 self.assertIsInstance(replay, wire.PlacementWait)
                 self.assertEqual(fixture.server.assignments[key].state, placement.CurrentAssignment())
                 self.assertEqual(fixture.server.assignments[key].terminal_report, report)
+
+    def test_a_completed_mac_attempt_settles_after_release_while_its_owner_lives(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            adopt_assignment, assignment_for, consume_permission, local_candidate, ManualEvidenceWorker, placement_request,
+            PlacementFixture, publish_candidate,
+        )
+        from scripts.mac_test import claim_state, offload
+
+        with mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker), PlacementFixture() as fixture:
+            request = placement_request(fixture)
+            request = replace(request, constraints=replace(request.constraints,
+                candidates=(*request.constraints.candidates, local_candidate(fixture))))
+            _ = publish_candidate(fixture, request)
+            assignment = assignment_for(fixture, request)
+            claim = adopt_assignment(fixture, request, assignment)
+            runner = fixture.proc.spawn(used=0)
+            write_process(fixture.proc.path, runner.pid, 0, parent=request.owner.pid, start=runner.start_time)
+            holder = placement.ClaimHolderIdentity(fixture.server.host, runner.pid, runner.start_time)
+            adopted = placement.AdoptedProviderClaim(claim, holder, assignment.session,
+                                                     assignment.destination.host, "host-generation-a")
+            _ = publish_candidate(fixture, request, claims=(adopted,))
+            consume = replace(consume_permission("consume-completed", assignment, claim), holder=holder)
+            self.assertEqual(fixture.server.handle_request(consume), [wire.FirstAuthorization(assignment, claim)])
+
+            outcome = placement.AttemptCompleted(0)
+            path = placement.DispatchPathPending("adapter cleanup remains unresolved")
+            report = placement.TerminalAttemptReport(outcome, path, fixture.clock.now())
+            result, = fixture.server.handle_request(wire.ExecutionReport("completed", assignment, claim,
+                execution_identity.ExecutionEvidenceUnavailable("cleanup pending", fixture.clock.now()), outcome, path))
+            assert isinstance(result, wire.DispatchStatus)
+            self.assertEqual(result.state, placement.CurrentAssignment())
+            key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
+            self.assertIsInstance(fixture.server.assignments[key].remote_start_hold, records.RemoteStartHold)
+
+            following = placement_request(fixture, session=OwningSession("next-mac-session"))
+            _ = publish_candidate(fixture, following)
+            self.assertIsInstance(fixture.server.handle_request(following)[0], wire.PlacementWait)
+
+            def check_current() -> None:
+                status = self.read_only_status(fixture, assignment)
+                assert isinstance(status, status_wire.KnownPlacementStatus)
+                self.assertEqual(status.state, placement.CurrentAssignment())
+                _ = fixture.run_pass()
+                self.assertEqual(fixture.server.current_assignments[assignment.episode], key)
+                self.assertNotIn(following.episode, fixture.server.current_assignments)
+
+            fixture.clock.advance(1)
+            fresh = publish_candidate(fixture, request)
+            check_current()
+            fixture.proc.kill(runner)
+
+            retained = placement.RetainedCleanupClaim(claim, "cleanup remains unresolved", placement.CleanupOwner.ENDED)
+            for evidence in (replace(fresh, observed_at=report.received_at - 1),
+                    replace(fresh, observed_at=report.received_at),
+                    placement.StaleHostEvidence(fresh.key, fresh.observed_at, "provider evidence expired"),
+                    placement.HostEvidenceUnavailable(fresh.key, fresh.observed_at, "provider evidence unavailable"),
+                    replace(fresh, claims=(adopted,)), replace(fresh, cleanup_claims=(retained,))):
+                with self.subTest(evidence=evidence):
+                    fixture.server.publish_host_evidence(evidence)
+                    check_current()
+
+            identity = claim_state.ClaimIdentity(claim.claim_id, claim.episode, claim.attempt)
+            pending = offload.pending_start_path(assignment.destination.target, identity)
+            pending.parent.mkdir(parents=True, exist_ok=True)
+            _ = pending.write_text("pending startup\n")
+            fixture.server.publish_host_evidence(fresh)
+            check_current()
+            pending.unlink()
+
+            paths = claim_state.state_paths(assignment.destination.target)
+            paths.claims.mkdir(parents=True, exist_ok=True)
+            claim_file = paths.claims / "hana.json"
+            write_text_atomic(claim_file, json.dumps({
+                "claim_id": claim.claim_id, "episode": claim.episode, "attempt": claim.attempt,
+                "pid": holder.pid, "proc_start": holder.start_time, "remote_host": assignment.destination.host,
+                "submitting_session": claim_state.session_id(assignment.session), "repo_name": "hana",
+                "since": datetime.now(UTC).isoformat(), "what": "completed test", "worktree": str(fixture.root),
+            }))
+            iterdir = Path.iterdir
+
+            def list_claims(path: Path) -> Iterator[Path]:
+                if path == paths.claims:
+                    raise PermissionError(f"cannot list {paths.claims}")
+                return iterdir(path)
+
+            fixture.server.host_probe = fixture.read_host_evidence
+            fixture.server.host_requests[fresh.key] = request
+            worker = fixture.server.host_targets[("mac", assignment.destination.target)]
+            assert isinstance(worker, ManualEvidenceWorker)
+            with mock.patch.object(offload, "probe_mac_host", return_value=offload.MacHostProbeSnapshot(
+                offload.ProbeSnapshot(100, assignment.destination.host), {})):
+                with mock.patch.object(Path, "iterdir", list_claims):
+                    worker.probe_mac(fresh.key)
+                    check_current()
+                    evidence = worker.evidence(fresh.key)
+                    assert isinstance(evidence, placement.HostEvidenceUnavailable), evidence
+                    self.assertIn("cannot list", evidence.reason)
+                claim_file.unlink()
+                worker.probe_mac(fresh.key)
+                evidence = worker.evidence(fresh.key)
+                assert isinstance(evidence, placement.FreshHostEvidence), evidence
+                self.assertEqual(evidence.claims, ())
+                self.assertEqual(evidence.cleanup_claims, ())
+
+            status = self.read_only_status(fixture, assignment)
+            assert isinstance(status, status_wire.KnownPlacementStatus)
+            self.assertEqual(status.state, placement.ClosedAssignment("provider claim released"))
+
+            _ = publish_candidate(fixture, following)
+            _ = fixture.run_pass()
+            self.assertNotIn(assignment.episode, fixture.server.current_assignments)
+            self.assertEqual(fixture.proc.owner_start(request.owner.pid), service.LiveOwnerIdentity(request.owner.start_time))
+            saved = service.read_state(fixture.state_dir).assignments[key]
+            self.assertEqual(saved.state, placement.ClosedAssignment("completed"))
+            self.assertEqual(saved.terminal_report, report)
+            self.assertEqual(saved.remote_start_hold, records.RemoteStartHoldEnded())
+            granted, = fixture.server.handle_request(following)
+            assert isinstance(granted, wire.Assignment)
+            self.assertEqual(granted.assignment.destination, assignment.destination)
 
     def test_hana_claim_failure_uses_the_exact_dispatch_journal(self) -> None:
         from scripts.aws_target import hana_box, hana_execution, hana_placement, hana_placement_adapter, hana_result
@@ -1898,6 +2017,58 @@ class PlacementStatusTests(unittest.TestCase):
 
 
 class GuestPlacementProbeTests(unittest.TestCase):
+    def test_an_abandoned_guest_keeps_its_slot_until_cleanup_has_proof(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            ManualEvidenceWorker, PlacementFixture, assignment_for, consume_guest_permission, guest_gate,
+            mac_linux_and_natedev_request, publish_candidate, write_guest_proof,
+        )
+
+        for confirmed in (True, False):
+            with (PlacementFixture(private_child_starts=True) as fixture,
+                  mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker),
+                  self.subTest(confirmed=confirmed)):
+                request = mac_linux_and_natedev_request(fixture)
+                _ = publish_candidate(fixture, request)
+                assignment = assignment_for(fixture, request)
+                holder = guest_gate(fixture, assignment)
+                grant, = consume_guest_permission(fixture, assignment, holder, proof_required=True)
+                assert isinstance(grant, wire.FirstAuthorization), grant
+                if confirmed:
+                    evidence = execution_identity.ObservedExecution(execution_identity.GuestExecution(
+                        "mac-linux", assignment.attempt, "/fixture/build", "/fixture"))
+                    _ = fixture.server.handle_request(wire.ExecutionReport("guest-started", assignment, grant.claim, evidence))
+                    _ = fixture.run_pass()
+                    live, = fixture.server.handle_request(wire.ViewRequest())
+                    assert isinstance(live, wire.ViewReply)
+                    active, = (step for step in live.reading.view.running if step.assignment_target == "mac-linux")
+                    self.assertEqual(active.execution, evidence)
+
+                fixture.end_owner(holder)
+                fixture.end_owner(wire.Owner(request.owner.pid, request.owner.start_time))
+                _ = fixture.run_pass()
+                pending, = fixture.server.handle_request(wire.ViewRequest())
+                assert isinstance(pending, wire.ViewReply)
+                abandoned, = (step for step in pending.reading.view.running if step.assignment_target == "mac-linux")
+                self.assertEqual(abandoned.confirmed_guest is not None, confirmed)
+                self.assertEqual(abandoned.execution,
+                                 execution_identity.ExecutionEvidenceUnavailable("cleanup unconfirmed", fixture.clock.now()))
+                self.assertEqual(abandoned.mac_placement, f"{assignment.episode}/{assignment.attempt}")
+                self.assertIn(assignment.episode, fixture.server.current_assignments)
+
+                write_guest_proof(fixture, grant.claim, result="proven", detail="The Mac VM manager confirmed retirement")
+                key = fixture.server.host_evidence_key(request, assignment.destination)
+                worker = fixture.server.host_readers[key].worker
+                assert isinstance(worker, ManualEvidenceWorker)
+                self.assertEqual(worker.probe_next(), key)
+                _ = fixture.run_pass()
+                self.assertNotIn(assignment.episode, fixture.server.current_assignments)
+                attempt = execution_identity.attempt_key(assignment.episode, assignment.attempt)
+                self.assertEqual(fixture.server.assignments[attempt].state,
+                                 placement.ClosedAssignment("cancelled" if confirmed else "lost"))
+                ended, = fixture.server.handle_request(wire.ViewRequest())
+                assert isinstance(ended, wire.ViewReply)
+                self.assertFalse(any(step.assignment_target == "mac-linux" for step in ended.reading.view.running))
+
     def waiting_guest(self, *, enabled: str = "on"
                       ) -> tuple[PlacementFixture, wire.PlacementRequest]:
         from scripts.build_queue.placement_test_support import (

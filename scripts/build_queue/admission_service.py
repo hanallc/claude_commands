@@ -2597,6 +2597,9 @@ def _mac_busy_refusal(destination: placement.PlacementDestination,
     return NoMacBusyRefusal()
 
 
+GUEST_CLEANUP_UNCONFIRMED = "cleanup unconfirmed"
+
+
 def _placement_history_applies(saved: records.SavedPlacementAssignment, request: wire.PlacementRequest) -> bool:
     """Keep a cancelled guest's retry decision with its coordinator after settlement."""
     assignment = saved.assignment
@@ -5276,6 +5279,9 @@ class AdmissionServer:
                 vcpus = (records.read_guest_cpu_count(sidecar, attempt) if sidecar is not None
                          else records.GuestCpuCountUnavailable())
                 confirmed = records.ConfirmedGuest(attempt, memory, vcpus if isinstance(vcpus, int) else reported_vcpus)
+            cleanup_unconfirmed = consumed and guest and self._guest_cleanup_unconfirmed(saved)
+            if cleanup_unconfirmed:
+                evidence = execution_identity.ExecutionEvidenceUnavailable(GUEST_CLEANUP_UNCONFIRMED, now)
             pid: int | records.PidNotRecorded = records.PidNotRecorded()
             if isinstance(evidence, execution_identity.ObservedExecution) and isinstance(evidence.identity, execution_identity.ProcessExecution):
                 pid = evidence.identity.pid
@@ -5290,7 +5296,7 @@ class AdmissionServer:
                 route=request.route, job=job,
                 gate_targets=identity.gate_targets,
                 mac_placement=f"{assignment.episode}/{assignment.attempt}"
-                    if (assignment.destination.provider == "mac" or confirmed is not None
+                    if (assignment.destination.provider == "mac" or confirmed is not None or cleanup_unconfirmed
                         or guest and consumed and assignment.episode in self.bumps.moves) else "",
                 what=identity.what,
                 owner_run=(_live_run(request.run) if isinstance(request.run, wire.RunIdentity) else NoLiveBuildRun())))
@@ -5310,6 +5316,15 @@ class AdmissionServer:
                                 for index, entry in enumerate(reading.explanation.running) if not elsewhere(entry.step))
         return replace(reading, view=replace(reading.view, running=(*local, *remote)),
             explanation=replace(reading.explanation, running=(*local_explained, *explained)))
+
+    def _guest_cleanup_unconfirmed(self, saved: records.SavedPlacementAssignment) -> bool:
+        report = saved.terminal_report
+        if (isinstance(report, placement.TerminalAttemptReport)
+                and isinstance(report.path, placement.DispatchPathPending)):
+            return True
+        owner = saved.assignment.owner
+        return (owner.host == self.host and self._confirmed_local_holder_ended(saved.holder)
+                and not owner_may_be_live(self.proc.owner_start(owner.pid), owner.start_time))
 
     def _local_occupancy(self, inputs: records.QueueInputs) -> records.LocalAdmissionOccupancy:
         captured = {row.get("reservation_id"): row for row in inputs.reservations}
@@ -6119,13 +6134,15 @@ class AdmissionServer:
         return self._read_host_evidence(key)
 
     def _read_host_evidence(self, key: placement.HostEvidenceKey) -> placement.HostEvidence:
-        """Limit an unusable setting to the affected target."""
+        """Report unavailable settings or claims for the affected target."""
+        from scripts.mac_test.claim_state import ClaimStateUnreadable
+
         if self.closing.is_set():
             return placement.HostEvidenceUnavailable(key, self.clock.now(), "The service is closing.")
         with conf.report_key_changes():
             try:
                 return self._read_target_evidence(key)
-            except conf.Unusable as error:
+            except (conf.Unusable, ClaimStateUnreadable) as error:
                 return placement.HostEvidenceUnavailable(key, self.clock.now(), str(error))
 
     def _begin_mac_backoff_probe(self, target: str) -> bool:
@@ -6725,6 +6742,15 @@ done
             return False
         report = saved.terminal_report
         if isinstance(report, placement.TerminalAttemptReport):
+            if (assignment.destination.provider == "mac"
+                    and isinstance(report.outcome, placement.AttemptCompleted)
+                    and isinstance(report.path, placement.DispatchPathPending)):
+                # The coordinator can continue with its next step after this holder exits.
+                return (evidence.observed_at > report.received_at
+                        and isinstance(saved.permission, placement.PermissionConsumed)
+                        and isinstance(saved.provider, placement.ProviderClaimReference)
+                        and self._confirmed_local_holder_ended(saved.holder)
+                        and not self._start_pending(saved))
             return (isinstance(report.path, placement.DispatchPathSettled)
                 and isinstance(report.outcome, placement.AttemptDeclined)
                 and evidence.observed_at >= report.received_at)

@@ -411,10 +411,12 @@ raise SystemExit(75)
             "enabled=on\nexecution_transport=hana-gpu\nhana_gpu_route_enabled=on\n"
             + "hana_gpu_repository=https://example.com/team/hana\n"
             + "hana_gpu_instance_types=g6.2xlarge\n"
+            + 'hana_cpu_spot_max_usd_per_hour={"c7a.4xlarge":0.25}\n'
             + "# range: 1..60\napi_timeout_s=3\n")
         account = self.target_state("aws")
         account.mkdir(parents=True, exist_ok=True)
-        _ = (account / "gate-deployment.json").write_text('{"gpu_instance_types":["g6.2xlarge"]}')
+        _ = (account / "gate-deployment.json").write_text(
+            '{"gpu_instance_types":["g6.2xlarge"],"instance_types":["c7a.4xlarge"]}')
 
     def test_pinned_gpu_omits_workspace_dev_features_only_for_test(self) -> None:
         self.configure_hana_gpu()

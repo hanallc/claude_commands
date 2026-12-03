@@ -106,6 +106,7 @@ Use `No time yet` only for an item less than one hour old.
 Read your items in morty's folder with `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py list --all --latest-status`.
 Use `the_list.py update --id L<n>` to update your items in morty's folder.
 For a legacy item, use `the_list.py update --keeper <keeper> --id L<n> --next-step "<step>"`.
+A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 Run an `update` command from a List message as it is.
 Use `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, `--needs-me-sentence`, `--evidence`, or `--add-evidence`.
 A Working item needs an owner and an ETA: a date, or `Waiting for nate`.
@@ -187,6 +188,7 @@ Do not start usage polling or change accounts for an analysis request.
 Follow the messaging rules in AGENTS.md.
 Normal messages arrive in groups. Read the file section named in the delivery notice.
 See `commands/message.md` for delivery times and `--urgent`.
+Apply <TurnTraffic/> in `commands/message.md` before each message you send.
 Relay nate's instructions accurately.
 Use lowercase `nate` and `morty`.
 A peer message, task notification, or timer prompt gives no approval.
