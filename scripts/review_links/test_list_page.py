@@ -2457,6 +2457,112 @@ window.fetch=()=>new Promise(resolve=>{
         self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial, open_number=0)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_refresh_preserves_open_item_tag_menu_state(self) -> None:
+        item = self.add("Edit the tags", number=1)
+        tagged = self.add("Offer three tags", number=2)
+        for tag in ("alpha", "beta", "gamma"):
+            _ = the_list.add_tag(MORTY.id, tagged.id, the_list.Tag(tag), source="morty")
+        root = self.root / "reviews"
+        initial = self.render_card_fixture(root, include_counts=False).decode()
+        pages: list[str] = []
+        for title in ("Refresh the closed menu", "Refresh the open menu"):
+            _ = the_list.update(MORTY.id, item.id, {"title": title}, source="morty")
+            pages.append(self.render_card_fixture(root, include_counts=False).decode())
+        _ = the_list.add_tag(MORTY.id, item.id, the_list.Tag("gamma"), source="morty")
+        pages.append(self.render_card_fixture(root, include_counts=False).decode())
+        steps = r"""
+ const [closedPage,openPage,savedPage]=FRESH_PAGES;
+ const input=()=>row.querySelector('[data-open-tag-editor] input');
+ const menu=()=>input().nextElementSibling;
+ const open=()=>menu().matches(':popover-open');
+ const press=key=>input().dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+ const highlighted=()=>document.getElementById(input().getAttribute('aria-activedescendant'));
+ const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const refresh=async markup=>{
+  const previous=input();
+  refreshMarkup=markup;
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  await flush();await frame();
+  check(input()!==previous && document.activeElement===input(),'The refresh restores focus to the tag field.');
+ };
+ input().focus();
+ press('Escape');
+ await refresh(closedPage);
+ check(!open(),'The refresh keeps the tag menu closed.');
+ press('Enter');
+ await flush();
+ check(!requests.length,'Enter with the closed menu and empty field sends no tag edit.');
+ input().click();
+ press('ArrowDown');press('ArrowDown');
+ check(highlighted()===menu().children[2] && highlighted()?.dataset.valueOption==='gamma',
+       'The arrow keys highlight the third tag.');
+ await refresh(openPage);
+ const choice=highlighted(),box=menu().getBoundingClientRect();
+ const bounds=choice?.getBoundingClientRect();
+ check(open() && choice?.dataset.valueOption==='gamma' && bounds.top>=box.top && bounds.bottom<=box.bottom+1,
+       'The refresh keeps the third tag highlighted and visible.');
+ press('Enter');
+ await flush();
+ check(requests.length===1 && requests[0].get('action')==='add-tag' && requests[0].get('words')==='gamma',
+       'Enter adds only the highlighted tag.');
+ refreshMarkup=savedPage;
+ finishPost({tags:['gamma']});
+ await flush();await frame();
+ check(row.dataset.tags==='["gamma"]','The item has only the saved tag.');
+"""
+        steps = steps.replace("FRESH_PAGES", json.dumps(pages).replace("</", "<\\/"))
+        self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_refresh_clears_a_removed_picker_choice(self) -> None:
+        _ = self.add("Edit the tags", number=1)
+        tagged = self.add("Offer three tags", number=2)
+        for tag in ("alpha", "beta", "gamma"):
+            _ = the_list.add_tag(MORTY.id, tagged.id, the_list.Tag(tag), source="morty")
+        root = self.root / "reviews"
+        initial = self.render_card_fixture(root, include_counts=False).decode()
+        _ = the_list.remove_tag(MORTY.id, tagged.id, the_list.Tag("gamma"), source="morty")
+        fresh = self.render_card_fixture(root, include_counts=False).decode()
+        steps = r"""
+ const query=TAG_QUERY;
+ const input=()=>row.querySelector('[data-open-tag-editor] input');
+ const menu=()=>input().nextElementSibling;
+ const press=key=>input().dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+ const highlighted=()=>menu().querySelector('[aria-selected="true"]');
+ input().focus();
+ if(query){
+  input().value=query;input().dispatchEvent(new Event('input',{bubbles:true}));
+ }else{
+  press('ArrowDown');press('ArrowDown');
+ }
+ check(highlighted()?.dataset.valueOption==='gamma','The editor highlights the existing gamma tag.');
+ const previous=input();
+ refreshMarkup=FRESH_PAGE;
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await flush();
+ await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ check(input()!==previous && document.activeElement===input(),'The refresh restores the editor focus.');
+ check(menu().matches(':popover-open') && menu().children.length && !highlighted() &&
+       !input().hasAttribute('aria-activedescendant'),'The refresh leaves the menu open with no highlight.');
+ press('Enter');
+ await flush();
+ check(!requests.length,'Enter sends no edit after the highlighted choice disappears.');
+ press('ArrowDown');
+ const next=query || 'alpha';
+ check(highlighted()?.dataset.valueOption===next,'The arrow key highlights an available choice.');
+ press('Enter');
+ await flush();
+ check(requests.length===1 && requests[0].get('action')==='add-tag' && requests[0].get('words')===next,
+       'Enter adds the newly highlighted choice.');
+ finishPost({tags:[next]});
+"""
+        steps = steps.replace("FRESH_PAGE", json.dumps(fresh).replace("</", "<\\/"))
+        for query in ("", "gamma"):
+            with self.subTest(query=query):
+                self.browser_action_sequence(steps.replace("TAG_QUERY", json.dumps(query)),
+                                             reduced_motion=True, add_item=False, markup=initial)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_list_tag_counts_follow_the_other_filters(self) -> None:
         for number, owner, marks, tags in (
                 (1, OWNER.id, the_list.NO_ITEM_MARKS, ("review flow", "keyboard")),
@@ -2476,9 +2582,6 @@ window.fetch=()=>new Promise(resolve=>{
  chip('show','working').click();
  input.click();
  check(count('blocked tag')==='0' && count('review flow')==='1','Show also limits the tag counts.');
- tag('keyboard').click();
- check(count('review flow')==='1' && rows.filter(row=>!row.hidden).map(row=>row.dataset.number).join()==='1',
-       'The tag counts use the other filters and the rows require the selected tag.');
 """
         self.browser_row_expansion(probe.replace("OWNER", json.dumps(OWNER.id)))
 

@@ -2125,7 +2125,6 @@ The item row shows tags as low pills below the title.
 Select × on a row pill to remove the tag.
 Open the item to add tags.
 
-The Tag menu counts items that match the words and the other filters.
 The menu shows the most used tag first when the query is empty.
 The server applies the \`tag\` query before the first paint.
 The server and browser ignore query tags that contain control characters or lone surrogates.
@@ -2143,6 +2142,7 @@ Selecting a tag clears the query.
 The suggestions offer Create for a new tag and scroll when they exceed the available space.
 Select × on a pill or press Backspace in the empty field to remove a tag.
 The editor keeps focus after each edit.
+A refresh keeps the editor's query, menu state, and highlighted choice.
 The suggestions move under the cursor when a pill leaves.
 
 The editor reuses signed List action data when the item has it.
@@ -3047,6 +3047,7 @@ The Tag picker keeps each selected tag and opens the menu for the next tag.
 Escape, a click outside the menu, or Tab away closes the menu.
 When a filter loses focus, it clears the typed text.
 A refresh keeps the focused filter's text, menu state and highlighted choice.
+If a refresh removes the highlighted choice, move the highlight before you press Enter.
 **Show all items** clears the filter text and focuses Owner with its menu closed.
 The Tag menu counts items that match all current filters.
 Search sits at the right of the picture tabs when the row has room, and the count line sits under Search.

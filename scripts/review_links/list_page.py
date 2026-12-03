@@ -5222,7 +5222,8 @@ function bindValuePicker(field,{label,id,mode,values,selected,change,create,writ
  input.setAttribute('aria-controls',menu.id);
  menu.setAttribute('aria-label',label);
  const shown=()=>menu.matches(':popover-open');
- let options=[],active=0;
+ // A null index requires a new choice after the highlighted choice disappears.
+ let options=[],active;
  const hide=()=>{
   menu.hidePopover();
   if(activeValueChoices===menu) activeValueChoices=null;
@@ -5232,15 +5233,21 @@ function bindValuePicker(field,{label,id,mode,values,selected,change,create,writ
  input.closeValueChoices=hide;
  const highlight=(index,scroll=false)=>{
   const current=menu.children[index];
-  if(!current) return;
   menu.children[active]?.setAttribute('aria-selected','false');
+  active=index;
+  if(!current){
+   input.removeAttribute('aria-activedescendant');
+   return;
+  }
   current.setAttribute('aria-selected','true');
   input.setAttribute('aria-activedescendant',current.id);
-  active=index;
   if(scroll) current.scrollIntoView({block:'nearest'});
  };
- const menuState=()=>({highlighted:options[active].choice.value,scrollTop:menu.scrollTop});
- const suggest=({highlighted,scrollTop=0}={})=>{
+ const menuState=()=>{
+  const current=options[active];
+  return {open:shown(),highlighted:current?.choice.value,createsTag:current?.createsTag,scrollTop:menu.scrollTop};
+ };
+ const suggest=state=>{
   const query=input.value.trim();
   const chosen=new Set(selected().map(choice=>choice.value));
   options=values().filter(choice=>!chosen.has(choice.value))
@@ -5249,7 +5256,7 @@ function bindValuePicker(field,{label,id,mode,values,selected,change,create,writ
    .sort((one,two)=>one.match.rank-two.match.rank || compareChoices?.(one.choice,two.choice) ||
     one.choice.label.localeCompare(two.choice.label));
   const addition=create?.(input.value);
-  if(addition) options.push({choice:addition,match:{marks:new Set()}});
+  if(addition) options.push({choice:addition,match:{marks:new Set()},createsTag:true});
   const nodes=options.map(({choice,match},index)=>{
    const option=document.createElement('div');
    option.role='option';option.id=menu.id+'-'+index;
@@ -5267,13 +5274,19 @@ function bindValuePicker(field,{label,id,mode,values,selected,change,create,writ
    return option;
   });
   menu.replaceChildren(...nodes);
-  if(!nodes.length){hide();return;}
+  if(!nodes.length){
+   highlight(state ? null : undefined);
+   hide();
+   return;
+  }
   if(!shown()) menu.showPopover();
   activeValueChoices=menu;
   input.setAttribute('aria-expanded','true');
   placeValueChoices(menu);
-  menu.scrollTop=scrollTop;
-  highlight(Math.max(0,options.findIndex(option=>option.choice.value===highlighted)),true);
+  menu.scrollTop=state?.scrollTop ?? 0;
+  const index=state ? options.findIndex(option=>option.choice.value===state.highlighted &&
+   option.createsTag===state.createsTag) : 0;
+  highlight(index<0 ? null : index,true);
  };
  const select=choice=>{
   const next=mode==='one' ? [choice] : [...selected(),choice];
@@ -5302,12 +5315,13 @@ function bindValuePicker(field,{label,id,mode,values,selected,change,create,writ
   if(filter) input.value='';
   hide();
  });
- input.openChoicesState=()=>shown() ? menuState() : null;
+ input.openChoicesState=()=>shown() || active===null ? menuState() : null;
  input.focusValuePicker=state=>{
   input.removeEventListener('focus',openChoices);
   input.focus({preventScroll:true});
   input.addEventListener('focus',openChoices);
-  if(state) suggest(state);
+  if(state?.open) suggest(state);
+  else if(state) active=null;
  };
  input.addEventListener('click',()=>{if(!shown()) suggest();else placeValueChoices(menu);});
  input.addEventListener('keyup',event=>{
@@ -5318,7 +5332,7 @@ function bindValuePicker(field,{label,id,mode,values,selected,change,create,writ
   if(event.key==='ArrowDown' || event.key==='ArrowUp'){
    event.preventDefault();
    if(!shown()) suggest();
-   else highlight(Math.max(0,Math.min(options.length-1,active+(event.key==='ArrowDown' ? 1 : -1))),true);
+   else highlight(Math.max(0,Math.min(options.length-1,(active ?? -1)+(event.key==='ArrowDown' ? 1 : -1))),true);
   }
   if(event.key==='Backspace' && !input.value && !event.repeat){
    const last=selected().at(-1);
@@ -5326,6 +5340,7 @@ function bindValuePicker(field,{label,id,mode,values,selected,change,create,writ
   }
   if(event.key==='Enter'){
    event.preventDefault();
+   if(active===null) return;
    if(!shown() && input.value) suggest();
    if(shown()) select(options[active].choice);
    else if(create && input.value) select({value:input.value});
@@ -8648,7 +8663,7 @@ function applyListSnapshot(fresh){
  const field=listOwnsFocus() && content.contains(document.activeElement) ? document.activeElement : null;
  const focus=field?.id,start=field?.selectionStart,end=field?.selectionEnd;
  const direction=field?.selectionDirection;
- const picker=field?.matches('[data-picker] .list-value-picker input') ? field : null;
+ const picker=field?.matches('.list-value-picker input') ? field : null;
  const pickerText=picker?.value,pickerChoices=picker?.openChoicesState();
  const reviewLink=field?.matches('[data-list-review-card],[data-list-linked-card]') ? reviewLinkPlace(field) : null;
  const topLink=field?.matches('[data-top-band] .list-top-link') ? field.getAttribute('href') : null;
@@ -8714,17 +8729,16 @@ function applyListSnapshot(fresh){
  const openItem=tableView.openItem;
  if(links && openItem?.dataset.key===resolveListKey(content,key)) presentReviewLinks(openItem,links);
  tableView.restoreLog();
- if(field?.isConnected) field.focus({preventScroll:true});
- else if(focus){
-  const replacement=document.getElementById(focus);
+ const restored=field?.isConnected ? field : focus && document.getElementById(focus);
+ if(restored){
   if(picker){
-   replacement.value=pickerText;
-   replacement.setSelectionRange(start,end,direction);
-   replacement.focusValuePicker(pickerChoices);
+   restored.value=pickerText;
+   restored.setSelectionRange(start,end,direction);
+   restored.focusValuePicker(pickerChoices);
   }else{
-   replacement?.focus({preventScroll:true});
-   if(typeof replacement?.setSelectionRange==='function' && typeof start==='number' && typeof end==='number')
-    replacement.setSelectionRange(start,end,direction);
+   restored.focus({preventScroll:true});
+   if(restored!==field && typeof restored.setSelectionRange==='function' && typeof start==='number' && typeof end==='number')
+    restored.setSelectionRange(start,end,direction);
   }
  }
  if(reviewLink && !field?.isConnected) restoreReviewLink(reviewLink);
