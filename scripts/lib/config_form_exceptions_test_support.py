@@ -160,6 +160,14 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Read the nextest tail in fixed chunks.",
     ),
     InternalLiteral(
+        "scripts/aws_target/gpu_size_trial.py", "ARCHIVE_SINGLE_PUT_BYTES",
+        "Use one PUT for archives up to 5 GB.",
+    ),
+    InternalLiteral(
+        "scripts/aws_target/gpu_size_trial.py", "ARCHIVE_PART_BYTES",
+        "The uploader and cost calculation use the same fixed 128 MiB part size.",
+    ),
+    InternalLiteral(
         "scripts/aws_target/hana_protocol.py", "CONTROL_MAX_BYTES",
         "The Hana control message format has a fixed size limit.",
     ),
