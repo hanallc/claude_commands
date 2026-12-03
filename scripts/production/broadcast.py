@@ -91,7 +91,7 @@ class TopLevel:
 
 
 BroadcastGroup = AllRoles | Producers | Showrunners | UnitDirectors | UnitsOfProduction | Agents | Workers | WorkersOfUnit | TopLevel
-Outcome = Literal["sent", "kept", "held", "no live session", "NOT sent", "not reached"]
+Outcome = Literal["sent", "kept", "held", "skipped", "no live session", "NOT sent", "not reached"]
 NOT_REACHED_SUMMARY = "Sessions not reached - "
 NOT_REACHED_STATUS = " - not reached: "
 FLAGS: dict[str, BroadcastGroup] = {
@@ -218,20 +218,23 @@ def _send_message(session: str, sender: str, text: str, *options: str) -> tuple[
     announcement = "--announcement" in options
     studio_order = "--studio-order" in options
     if isinstance(result, send_result.ConfirmedSendOutcome):
-        if studio_order and result.header.outcome != "sent":
-            return "not reached", " ".join(f"{result.header.outcome}: {result.header.detail}".split())
-        if result.header.outcome == "kept":
-            detail = result.header.detail
+        outcome = result.header.outcome
+        detail = result.header.detail
+        if studio_order and outcome != "sent":
+            return "not reached", " ".join(f"{outcome}: {detail}".split())
+        if outcome == "sent":
+            return "sent", ""
+        if outcome == "kept":
             address_prefix = f"{session} is "
             if detail.startswith(address_prefix):
                 detail = detail.removeprefix(address_prefix).partition(";")[0]
             if announcement:
                 return "not reached", " ".join(f"kept: {detail}".split())
             return "kept", detail
-        if announcement and result.header.outcome not in ("sent", "skipped", "replaced"):
-            return "not reached", " ".join(f"{result.header.outcome}: {result.header.detail}".split())
-        if result.header.outcome in ("sent", "skipped", "replaced"):
-            return "sent", ""
+        if announcement:
+            return "not reached", " ".join(f"{outcome}: {detail}".split())
+        if outcome in ("skipped", "replaced"):
+            return "skipped", detail
     if announcement:
         detail = " ".join((done.stdout or done.stderr).split())
         reason = f"send did not confirm delivery (exit {done.returncode})"
@@ -244,7 +247,7 @@ def _send_message(session: str, sender: str, text: str, *options: str) -> tuple[
 def send(session: str, sender: str, text: str, *options: str) -> str:
     """Return a delivery error or an empty string for an accepted message."""
     outcome, detail = _send_message(session, sender, text, *options)
-    return detail if outcome in ("NOT sent", "not reached") else ""
+    return (detail or outcome) if outcome in ("skipped", "NOT sent", "not reached") else ""
 
 
 def _unreachable(entry: roster.RosterEntry, reach: roster.CannotReceiveMessages) -> str:
@@ -465,6 +468,14 @@ def _remote_arguments(sender: str, texts: Mapping[BroadcastGroup, str], message_
     return arguments
 
 
+def _peer_outcome(line: str) -> Outcome:
+    for field in reversed(line.split(" - ")[1:]):
+        status = field.partition(": ")[0]
+        if status in {"sent", "kept", "held", "skipped", "NOT sent", "no live session"}:
+            return cast(Outcome, status)
+    return "no live session"
+
+
 def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_kind: SessionMessageKind,
                       *, studio_order: str = "") -> list[Delivery]:
     host = roster.remote.other_machine()
@@ -495,9 +506,7 @@ def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_
             if separator:
                 deliveries.append(Delivery(Recipient(f"{host}: {label}"), "not reached", reason))
                 continue
-        status = line.partition(": ")[0].rpartition(" - ")[2]
-        outcome = cast(Outcome, status) if status in {"sent", "kept", "held", "NOT sent", "no live session"} else "no live session"
-        deliveries.append(Delivery(PeerOutput(host, line), outcome, ""))
+        deliveries.append(Delivery(PeerOutput(host, line), _peer_outcome(line), ""))
     for line in done.stderr.splitlines():
         if studio_order and line.startswith("broadcast: roster: ") and not line.startswith("broadcast: roster: warning:"):
             deliveries.append(Delivery(PeerOutput(host, line), "not reached", line.removeprefix("broadcast: roster: ")))
