@@ -904,10 +904,16 @@ class BroadcastTests(unittest.TestCase):
         self.assertIn("-u CLAUDE_CODE_SESSION_ID", command)
 
     def test_unreachable_peer_prints_one_failed_machine_line_while_local_sends_continue(self) -> None:
-        result, output, errors = self.run_main("--all", "all", here=False, SSH_FAIL="1")
-        self.assertEqual(result, 1, errors)
-        self.assertEqual(len(self.sends()), 5)
-        self.assertEqual(len([line for line in output.splitlines() if "mac:" in line and "NOT sent" in line]), 1)
+        for flags, summary in (((), []), (("--announcement",), [broadcast.NOT_REACHED_SUMMARY + "mac (ssh: connection refused)"])):
+            with self.subTest(flags=flags):
+                for path in self.root.glob("send-*.json"):
+                    path.unlink()
+                result, output, errors = self.run_main(*flags, "--all", "all", here=False, SSH_FAIL="1")
+                self.assertEqual(result, 1, errors)
+                self.assertEqual(len(self.sends()), 5)
+                self.assertEqual(len([line for line in output.splitlines() if "mac:" in line and "NOT sent" in line]), 1)
+                self.assertEqual([line for line in output.splitlines() if line.startswith(broadcast.NOT_REACHED_SUMMARY)],
+                                 summary)
 
     def test_recording_sender_is_forwarded_only_when_selected_in_the_environment(self) -> None:
         for selected in (True, False):

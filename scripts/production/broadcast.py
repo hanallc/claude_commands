@@ -313,6 +313,8 @@ def report(deliveries: list[Delivery]) -> bool:
         match recipient:
             case PeerOutput(host, line):
                 print(f"{host}: {line}")
+                if outcome == "not reached":
+                    not_reached.append(f"{host} ({detail})")
             case GroupWithoutMembers(group):
                 print(f"{_group_name(group)} - none on this machine")
             case Recipient(session, address):
@@ -434,10 +436,10 @@ def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_
                               capture_output=True, text=True, timeout=120, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         why = "timed out" if isinstance(error, subprocess.TimeoutExpired) else str(error).splitlines()[0]
-        return [Delivery(PeerOutput(host, f"NOT sent: {why}"), "NOT sent", "")]
+        return [_machine_not_sent(host, why, message_kind)]
     if done.returncode == 255:
         why = (done.stderr or done.stdout or "not reached").strip().splitlines()[0]
-        return [Delivery(PeerOutput(host, f"NOT sent: {why}"), "NOT sent", "")]
+        return [_machine_not_sent(host, why, message_kind)]
     deliveries: list[Delivery] = []
     for line in done.stdout.splitlines():
         if message_kind is SessionMessageKind.USER_ANNOUNCEMENT:
@@ -453,8 +455,15 @@ def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_
     for line in done.stderr.splitlines():
         deliveries.append(Delivery(PeerOutput(host, line), "no live session", ""))
     if done.returncode != 0 and not any(delivery.outcome in ("NOT sent", "not reached") for delivery in deliveries):
-        deliveries.append(Delivery(PeerOutput(host, f"NOT sent: exit {done.returncode}"), "NOT sent", ""))
+        deliveries.append(_machine_not_sent(host, f"exit {done.returncode}", message_kind))
     return deliveries
+
+
+def _machine_not_sent(host: str, why: str, message_kind: SessionMessageKind) -> Delivery:
+    """A machine that took no part: an announcement names it among the sessions not reached."""
+    if message_kind is SessionMessageKind.USER_ANNOUNCEMENT:
+        return Delivery(PeerOutput(host, f"NOT sent: {why}"), "not reached", why)
+    return Delivery(PeerOutput(host, f"NOT sent: {why}"), "NOT sent", "")
 
 
 def _producer_failure(error: staff.StaffUnreadable) -> Delivery:
