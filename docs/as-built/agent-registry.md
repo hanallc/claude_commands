@@ -378,7 +378,10 @@ Invalid argument counts print usage and return 1.
 `agents set-model` checks the selected live sessions on both hosts.
 Give a role to change its default, or give a producer name to change one profile.
 The producer commands select profiles from a fresh registry read and use `models_registry.store_producer` for each save.
-Publication applies each requested edit from that read, even if the local row already has the requested value.
+Each save assigns the requested model and effort to the local producer row.
+Publication applies the same assignment after each fetch.
+The command reports deferred publication.
+If the shared row differs and there is no local change to publish later, the command asks for a retry.
 The `producers` command saves `producer_defaults.model` after the profile saves.
 The command reports each refusal and continues with the next producer.
 Each producer update refuses a harness change.

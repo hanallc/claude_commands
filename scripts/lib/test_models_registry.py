@@ -306,16 +306,19 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
         self.assertEqual(registry.read_text(), local)
         self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), head)
 
-    def test_set_model_publishes_the_requested_profile_when_only_the_local_row_matches(self) -> None:
+    def test_set_model_saves_and_publishes_producer_assignments(self) -> None:
         from scripts.agents import set_model
         from scripts.production import staff
 
         wanted = "claude:fable:medium"
         upstream = "claude:fable:high"
-        registry = write_registry(self.repo / "config/models.conf", {"producers": {"brain": wanted}})
+        registry = write_registry(self.repo / "config/models.conf", {"producers": {"brain": upstream}})
         settings = Path(__file__).resolve().parents[2] / "config/set_model.conf"
         _ = self.write(registry.parent / settings.name, settings.read_text())
         self.seed()
+        stale = self.git("rev-parse", "HEAD").stdout.strip()
+        _ = write_registry(registry, {"producers": {"brain": wanted}}, update=True)
+        _ = self.git("commit", "-qam", "Set the local producer profile")
         head = self.git("rev-parse", "HEAD").stdout.strip()
         _ = write_registry(registry, {"producers": {"brain": upstream}}, update=True)
         _ = self.git("commit", "-qam", "Set the upstream producer profile")
@@ -337,6 +340,63 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
         published = self.git("--git-dir", str(self.remote), "show", "main:config/models.conf").stdout
         self.assertEqual(models_registry.parse_registry(published)["producers"]["brain"], wanted)
         self.assertEqual(models_registry.parse_registry(registry.read_text())["producers"]["brain"], wanted)
+
+        fresh_registry_text = models_registry.fresh_registry_text
+        land = land_main.land
+        peer_tip = ""
+        advance_during_retry = False
+
+        def advance_after_selection(path: Path) -> str:
+            fresh = fresh_registry_text(path)
+            self.assertEqual(models_registry.parse_registry(fresh)["producers"]["brain"], wanted)
+            if peer_tip:
+                _ = self.git("push", "-q", "origin", f"{peer_tip}:main")
+            return fresh
+
+        def advance_after_push(repo: Path, commit: str, branch: str) -> land_main.Landed:
+            nonlocal advance_during_retry
+            landed = land(repo, commit, branch)
+            if advance_during_retry:
+                advance_during_retry = False
+                peer = self.root / "peer"
+                _ = self.git("worktree", "add", "--detach", str(peer), commit)
+                _ = write_registry(peer / "config/models.conf", {"producers": {"brain": upstream}}, update=True)
+                _ = self.git("-C", str(peer), "commit", "-qam", "Change the producer after the push")
+                _ = self.git("-C", str(peer), "push", "-q", "origin", "HEAD:main")
+                raise OSError("The connection closed after the push")
+            return landed
+
+        for scenario in ("deferred", "publication fetch", "retry fetch"):
+            with self.subTest(scenario=scenario):
+                peer_tip = ""
+                advance_during_retry = scenario == "retry fetch"
+                _ = self.git("reset", "--hard", stale if scenario == "deferred" else "origin/main")
+                if scenario == "publication fetch":
+                    _ = write_registry(registry, {"producers": {"brain": upstream}}, update=True)
+                    _ = self.git("commit", "-qam", "Change the producer after selection")
+                    peer_tip = self.git("rev-parse", "HEAD").stdout.strip()
+                    _ = self.git("reset", "--hard", "HEAD^")
+                if advance_during_retry:
+                    _ = write_registry(registry, {"producers": {"morty": wanted}}, update=True)
+                publish = "later" if scenario == "deferred" else "1"
+                with (
+                    patch.dict(os.environ, {**environment, "MODELS_CONFIG_PUBLISH": publish}, clear=True),
+                    patch.object(models_registry, "DEFAULT_PATH", registry),
+                    patch.object(models_registry, "fresh_registry_text", advance_after_selection),
+                    patch.object(land_main, "land", advance_after_push),
+                    staff.supplied_snapshot(staff.StaffSnapshot(())),
+                    redirect_stdout(io.StringIO()) as output,
+                    redirect_stderr(io.StringIO()) as errors,
+                ):
+                    self.assertEqual(set_model.run("brain", "fable", "medium"), 0)
+                self.assertEqual(models_registry.parse_registry(registry.read_text())["producers"]["brain"], wanted)
+                published = self.git("--git-dir", str(self.remote), "show", "main:config/models.conf").stdout
+                self.assertEqual(models_registry.parse_registry(published)["producers"]["brain"], wanted)
+                self.assertEqual(output.getvalue(), "100 percent\n")
+                if publish == "later":
+                    self.assertIn("brain: publication is deferred", errors.getvalue())
+                if scenario == "retry fetch":
+                    self.assertFalse(advance_during_retry)
 
     def test_registry_publication_finishes_a_failed_write_at_the_same_tip(self) -> None:
         before = "[fixture]\nmodel=old\nsecond=old\n"

@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 from scripts.agents import pane_record, remote, restart, set_model, shutdown, worker_lifecycle
 from scripts.herdr import herdr
-from scripts.lib import atomic_file, models_registry
+from scripts.lib import atomic_file, models_registry, registry_rows
 from scripts.message import codex_daemon
 from scripts.production import session_staff, staff, unit_lookup
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -674,9 +674,9 @@ class SetModelTests(unittest.TestCase):
                       for name, refuses in (("new", False), ("morty", True)))
         save = models_registry.save_registry
 
-        def fail_publication(path: Path, before: str, after: str, description: str, **options: bool
-                             ) -> models_registry.SavedRegistry:
-            saved = save(path, before, after, description, **options)
+        def fail_publication(path: Path, before: str, after: str, description: str, *,
+                             assigned_rows: tuple[registry_rows.RowChange, ...] = ()) -> models_registry.SavedRegistry:
+            saved = save(path, before, after, description, assigned_rows=assigned_rows)
             return saved._replace(publication=models_registry.RegistryPublication.UNCONFIRMED, detail="fixture SSH failure")
 
         with patch.object(models_registry, "save_registry", side_effect=fail_publication):

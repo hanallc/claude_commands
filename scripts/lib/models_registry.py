@@ -574,7 +574,8 @@ def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_
             except OSError as retry_error:
                 last_error = str(retry_error)
                 break
-            if shared:
+            # A later commit can change the assigned row after the push succeeds.
+            if shared and (edit_after_fetch is None or edit_after_fetch(remote_text) == remote_text):
                 return _reconcile_shared(repo, path, remote, base)
             try:
                 if attempt < 2:
@@ -653,11 +654,12 @@ def _published_text(saved: SavedRegistry) -> str:
 
 
 def save_registry(registry: Path, before: str, after: str, description: str, *,
-                  additive_catalog: bool = False, reapply_edits: bool = False) -> SavedRegistry:
+                  additive_catalog: bool = False,
+                  assigned_rows: tuple[registry_rows.RowChange, ...] = ()) -> SavedRegistry:
     """Return the local save and the outcome of publication."""
     path = registry.resolve()
-    changes = [row for row in registry_rows.changes(before, after)
-               if not additive_catalog or row.section in ("codex.agents", "codex.families")]
+    changes = list(assigned_rows) or [row for row in registry_rows.changes(before, after)
+                                     if not additive_catalog or row.section in ("codex.agents", "codex.families")]
     replay = registry_rows.replay_pending
     target = _publish_repository(path)
     lock_path = _publish_lock_path(target, path)
@@ -694,8 +696,7 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
                 locks.enter_context(main_push_lock.main_push_lock(target.repository))
             lock = locks.enter_context(lock_path.open("a"))
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if reapply_edits and changes:
-                # A clean registry has no local edit for the fast-forward to replay.
+            if assigned_rows:
                 def apply_requested(text: str) -> str:
                     edited = registry_rows.replay(text, changes, additive_catalog)
                     return edited if registry_rows.changes(text, edited) else text
@@ -709,7 +710,7 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
     return SavedRegistry(result, changed, RegistryPublication.SHARED)
 
 
-def _producer_candidate(name: str, family: str, model: str, effort: str, *,
+def _producer_candidate(assignment: registry_rows.RowChange, *,
                         configuration: LaunchModelConfiguration | RegistryEditBase | None = None
                         ) -> tuple[Path, str, str, LaunchSettings]:
     if configuration is None:
@@ -717,8 +718,8 @@ def _producer_candidate(name: str, family: str, model: str, effort: str, *,
         before = registry_text(path)
     else:
         path, before = configuration.path, configuration.text
-    after = registry_rows.replay(before, [registry_rows.RowChange("producers", name, f"{name}={family}:{model}:{effort}")], False)
-    settings = launch_settings("producers", name,
+    after = registry_rows.replay(before, [assignment], False)
+    settings = launch_settings(assignment.section, assignment.key,
                                configuration=LaunchModelConfiguration(path, after, tuple(registry_rows.records(after))))
     return path, before, after, settings
 
@@ -726,22 +727,30 @@ def _producer_candidate(name: str, family: str, model: str, effort: str, *,
 def producer_settings(name: str, family: str, model: str, effort: str, *,
                       configuration: LaunchModelConfiguration | None = None) -> LaunchSettings:
     """Validate one producer's candidate settings without a write."""
-    return _producer_candidate(name, family, model, effort, configuration=configuration)[3]
+    assignment = registry_rows.RowChange("producers", name, f"{name}={family}:{model}:{effort}")
+    return _producer_candidate(assignment, configuration=configuration)[3]
 
 
 def store_producer(name: str, family: str, model: str, effort: str, *,
                    edit_base: RegistryEditBase | Literal["local registry"] = "local registry") -> LaunchSettings:
     """Validate one producer's settings and publish its row."""
     configuration = None if edit_base == "local registry" else edit_base
-    path, before, after, settings = _producer_candidate(name, family, model, effort, configuration=configuration)
-    description = f"{name} producer uses {family}:{model}:{effort}"
+    requested = f"{family}:{model}:{effort}"
+    assignment = registry_rows.RowChange("producers", name, f"{name}={requested}")
+    path, before, after, settings = _producer_candidate(assignment, configuration=configuration)
+    description = f"{name} producer uses {requested}"
     if configuration is None:
         _ = store_registry(path, before, after, description)
     else:
-        saved = save_registry(path, before, after, description, reapply_edits=True)
-        if saved.publication == RegistryPublication.DEFERRED and not saved.changed and registry_rows.changes(before, after):
-            raise OSError("publication is deferred and the shared row differs. Repeat the command after publication resumes.")
-        _ = _published_text(saved)
+        saved = save_registry(path, before, after, description, assigned_rows=(assignment,))
+        local = _published_text(saved)
+        if parse_registry(local).get("producers", {}).get(name) != requested:
+            raise OSError("the local producer profile does not hold the requested model and effort")
+        if saved.publication == RegistryPublication.DEFERRED:
+            if not saved.changed and registry_rows.changes(before, after):
+                raise OSError("publication is deferred and the shared row differs. Repeat the command after publication resumes.")
+            detail = f". {saved.detail.capitalize()}." if saved.detail else "."
+            print(f"{name}: publication is deferred{detail}", file=sys.stderr)
     return settings
 
 
