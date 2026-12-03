@@ -214,17 +214,24 @@ def write_json(path: Path, value: object) -> None:
     _ = path.write_text(json.dumps(value, indent=2, sort_keys=True) + '\n')
 
 
+class _HanaSpotPlacement(Protocol):
+    def gpu_setup(self, transport: HanaGpuNextestTransport, *, standard_spot: bool
+                  ) -> tuple[str, ...] | HanaStepRefused:
+        ...
+
+    def price_caps(self, text: str) -> dict[str, Decimal]:
+        ...
+
+    def hana_cpu_spot_caps(self, settings: conf.ConfigRead) -> dict[str, Decimal]:
+        ...
+
+
+def _hana_spot_placement() -> _HanaSpotPlacement:
+    return cast(_HanaSpotPlacement, cast(object, import_module('scripts.aws_target.hana_placement_adapter')))
+
+
 def price_caps(text: str) -> dict[str, Decimal]:
-    prices = mapping(cast(object, json.loads(text)))
-    maximums: dict[str, Decimal] = {}
-    for name, value in prices.items():
-        price = conf.decimal(str(value))
-        if not 0 < price <= 10:
-            raise ValueError('GPU trial prices must be greater than zero and at most 10 USD/hour')
-        maximums[name] = price
-    if not maximums:
-        raise ValueError('The GPU trial needs at least one type')
-    return maximums
+    return _hana_spot_placement().price_caps(text)
 
 
 def settings() -> TrialLimits:
@@ -237,18 +244,10 @@ def settings() -> TrialLimits:
                        source.whole('gpu_size_trial_lifetime_minutes'), maximums)
 
 
-def hana_cpu_spot_caps(source: conf.ConfigRead) -> dict[str, Decimal]:
-    caps = source.value('hana_cpu_spot_max_usd_per_hour', price_caps, default={}, recover_invalid=False)
-    for size in caps:
-        if ledger.spot_quota_class(size) is not ledger.SpotQuotaClass.STANDARD or not largest_gate_vcpus((size,)):
-            raise ValueError('Unsupported Hana standard Spot type: ' + size)
-    return caps
-
-
 def hana_nextest_limits(request: HanaGpuRequest) -> TrialLimits:
     source = conf.read_or_repository('cloud_gate')
     if request.quota_class is ledger.SpotQuotaClass.STANDARD:
-        maximums = hana_cpu_spot_caps(source)
+        maximums = _hana_spot_placement().hana_cpu_spot_caps(source)
         for size in request.instance_types:
             if size not in maximums:
                 raise ValueError('No Hana standard Spot price cap for ' + size)
@@ -2185,25 +2184,32 @@ class GpuTrialWorker:
         if instances.get('NextToken'):
             raise ValueError(f'The regional {pool} Spot usage is incomplete')
 
-        usage: dict[str, int] = {}
+        sizes: dict[str, str] = {}
         for reservation in ledger.rows(instances, 'Reservations'):
             for instance in ledger.rows(reservation, 'Instances'):
                 size = ledger.text(instance, 'InstanceType')
-                if gpu:
-                    vcpus = largest_gate_vcpus((size,))
-                elif STANDARD_SPOT_TYPE.fullmatch(size):
-                    cpu = mapping(instance.get('CpuOptions', {}))
-                    cores = cpu.get('CoreCount')
-                    threads = cpu.get('ThreadsPerCore')
-                    if type(cores) is not int or type(threads) is not int or cores <= 0 or threads <= 0:
-                        raise ValueError(f'The regional standard Spot usage has no valid CPU options for {size}')
-                    vcpus = cores * threads
-                else:
-                    continue
-                if not vcpus:
-                    raise ValueError(f'The regional {pool} Spot usage has a type with an unknown vCPU count')
-                usage[ledger.text(instance, 'InstanceId')] = vcpus
-        return max(Decimal(0), quota - sum(usage.values()))
+                if gpu or STANDARD_SPOT_TYPE.fullmatch(size):
+                    sizes[ledger.text(instance, 'InstanceId')] = size
+
+        defaults = {size: largest_gate_vcpus((size,)) for size in set(sizes.values())}
+        unknown = sorted(size for size, vcpus in defaults.items() if not vcpus)
+        if unknown:
+            if gpu:
+                raise ValueError(f'The regional {pool} Spot usage has a type with an unknown vCPU count')
+            try:
+                types = api.call('describe-instance-types', '--instance-types', *unknown)
+                for row in ledger.rows(types, 'InstanceTypes'):
+                    size = ledger.text(row, 'InstanceType')
+                    if size in unknown:
+                        info = ledger.mapping(row.get('VCpuInfo'))
+                        defaults[size] = ledger.nonnegative_integer(info, 'DefaultVCpus')
+            except (AwsUnavailable, ledger.LedgerUnavailable, ValueError) as error:
+                print(f'Cannot check Standard Spot usage in {region}: {error}', file=sys.stderr)
+                return Decimal(0)
+            if any(not defaults[size] for size in unknown):
+                print(f'Cannot check Standard Spot usage in {region}: missing default vCPU counts', file=sys.stderr)
+                return Decimal(0)
+        return max(Decimal(0), quota - sum(defaults[size] for size in sizes.values()))
 
     def earlier_gpu_bookings(self, trial_id: str, *, legacy_only: bool = False) -> tuple[ledger.GateReservation, ...]:
         directory = self.gates.book.directory
@@ -3196,20 +3202,13 @@ class StandaloneHanaGpuLaunch:
 STANDALONE_HANA_GPU_LAUNCH = StandaloneHanaGpuLaunch()
 
 
-class HanaSpotSetup(Protocol):
-    def gpu_setup(self, transport: HanaGpuNextestTransport, *, standard_spot: bool
-                  ) -> tuple[str, ...] | HanaStepRefused:
-        ...
-
-
 def require_hana_gpu_setup(request: HanaGpuRequest) -> None:
     """Refuse a hand run when AWS cannot take it, with the gpu_setup check of the queued path."""
     transport = read_execution_transport(target_config.configured_ssh_target('hana-gpu'))
     if not isinstance(transport, HanaGpuNextestTransport):
         raise ValueError('The hana-gpu target does not use the Hana GPU transport')
     if request.quota_class is ledger.SpotQuotaClass.STANDARD:
-        adapter = cast(HanaSpotSetup, cast(object, import_module('scripts.aws_target.hana_placement_adapter')))
-        setup = adapter.gpu_setup(transport, standard_spot=True)
+        setup = _hana_spot_placement().gpu_setup(transport, standard_spot=True)
     else:
         setup = gpu_setup(transport)
     if isinstance(setup, HanaStepRefused):

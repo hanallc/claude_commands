@@ -2239,7 +2239,10 @@ After a failed read, the feed tries again on the next reading.
 - `final` runs `cargo check` on a standard Spot box. If that step passes, it runs `cargo nextest run` on a GPU Spot box.
 
 The standard guest uses the Standard Spot quota. It omits the NVIDIA drivers and the hardware Vulkan check.
-The worker counts pending and running Standard Spot instances using the core and thread counts from EC2.
+The worker counts pending and running Standard Spot instances by their default vCPUs.
+If the local table lacks a type, the worker requests its default vCPUs from EC2.
+This request requires `ec2:DescribeInstanceTypes` on the scaler identity.
+The worker skips a region if it cannot read a required count.
 The GPU guest uses the G and VT Spot quota.
 
 `build` prints no binary path because the box ends with the step.

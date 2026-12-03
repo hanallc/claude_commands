@@ -1612,6 +1612,8 @@ class FakeGpuAws:
         self.used_types: dict[str, tuple[str, ...]] = {}
         self.pending_types: dict[str, tuple[str, ...]] = {}
         self.spot_cpu_options: dict[str, dict[str, int]] = {}
+        self.spot_default_vcpus: dict[str, int] = {}
+        self.instance_type_reads: list[tuple[str, tuple[str, ...]]] = []
         self.nextest_status = 'complete'
         self.nextest_exit = 0
         self.nextest_stdout = NEXTEST_PASSED
@@ -1705,6 +1707,12 @@ class FakeGpuAws:
             zones = tuple(self.zone_prices.get((region, size), {})) or (region + 'a',)
             reply = {'InstanceTypeOfferings': [] if size in self.missing else [
                 {'InstanceType': size, 'Location': zone} for zone in zones]}
+        elif operation == 'describe-instance-types':
+            sizes = tuple(arguments[arguments.index('--instance-types') + 1:arguments.index('--output')])
+            self.instance_type_reads.append((region, sizes))
+            reply = {'InstanceTypes': [
+                {'InstanceType': size, 'VCpuInfo': {'DefaultVCpus': self.spot_default_vcpus[size]}}
+                for size in sizes if size in self.spot_default_vcpus]}
         elif operation == 'describe-spot-price-history':
             size = arguments[arguments.index('--instance-types') + 1]
             prices = self.zone_prices.get((region, size))
@@ -2801,20 +2809,26 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             'c7a.xlarge': {'CoreCount': 4, 'ThreadsPerCore': 1},
             'm7a.xlarge': {'CoreCount': 4, 'ThreadsPerCore': 1},
             't3.micro': {'CoreCount': 1, 'ThreadsPerCore': 2},
+            'm5.2xlarge': {'CoreCount': 2, 'ThreadsPerCore': 2},
         }
-        for size, first_quota, second_quota, running, pending, excluded, price, quota_code in (
-            ('g6.2xlarge', 20, 8, 'g6.xlarge', 'vt1.3xlarge', (), '.4', 'L-3819A6DF'),
+        self.fake.spot_default_vcpus = {'t3.micro': 2, 't3.nano': 2}
+        for size, first_quota, second_quota, running, pending, excluded, price, quota_code, reads in (
+            ('g6.2xlarge', 20, 8, 'g6.xlarge', 'vt1.3xlarge', (), '.4', 'L-3819A6DF', []),
             ('c7a.4xlarge', 20, 16, 'c7a.xlarge', 'm7a.xlarge',
              ('g6.xlarge', 'vt1.3xlarge', 'p5.48xlarge', 'x2idn.16xlarge',
-              'dl1.24xlarge', 'inf2.xlarge', 'trn1.32xlarge'), '.24', 'L-34B43A08'),
-            ('c7a.4xlarge', 21, 16, 't3.micro', 'm7a.xlarge', (), '.24', 'L-34B43A08'),
+              'dl1.24xlarge', 'inf2.xlarge', 'trn1.32xlarge'), '.24', 'L-34B43A08', []),
+            ('c7a.4xlarge', 21, 16, 't3.micro', 'm7a.xlarge', (), '.24', 'L-34B43A08', [(first, ('t3.micro',))]),
+            ('c7a.4xlarge', 20, 16, 't3.small', 't3.nano', (), '.24', 'L-34B43A08',
+             [(first, ('t3.nano', 't3.small'))]),
+            ('c7a.4xlarge', 20, 16, 'm5.2xlarge', '', (), '.24', 'L-34B43A08', []),
         ):
             with self.subTest(size=size, running=running):
                 self.fake.quotas = {first: first_quota, second: second_quota}
                 self.fake.used_types = {first: (running,), second: excluded}
-                self.fake.pending_types = {first: (pending,)}
+                self.fake.pending_types = {first: (pending,)} if pending else {}
                 self.fake.live_prices = {(first, size): Decimal('.2'), (second, size): Decimal(price)}
                 self.fake.quota_reads.clear()
+                self.fake.instance_type_reads.clear()
                 previous = len(self.book.read_snapshot().gate_reservations)
                 if size == 'g6.2xlarge':
                     code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
@@ -2829,6 +2843,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 self.assertEqual(self.fake.launches[-1]['InstanceType'], size)
                 self.assertEqual(self.fake.quota_reads, [(region, quota_code)
                     for region in (first, second, _third, second)])
+                self.assertEqual(self.fake.instance_type_reads, reads)
                 self.assertNotIn('describe-spot-instance-requests', self.fake.events)
 
     def test_hana_expiry_reserves_each_async_attempt_and_retry_delay(self) -> None:
