@@ -2865,13 +2865,17 @@ def release_exact_claims(
         if path in retired:
             continue
         saved = claim_state.saved_mac_repository(record)
+        origin = record.get("mac_watch_origin")
+        stop_mac_groups = paths.platform == "macos" and isinstance(remote_work, EndStoppedWork)
+        root = MacMirrorRoot(origin["mirror_root"]) if origin is not None else None
         with ExitStack() as cleanup:
-            if paths.platform == "macos" and isinstance(remote_work, EndStoppedWork) and "remote_host" in record:
+            if stop_mac_groups and "remote_host" in record:
                 from scripts.copies import copies
                 from scripts.mac_test import offload
 
                 try:
-                    cleanup.enter_context(offload.mac_cleanup_lease(saved, record["remote_host"], paths.target))
+                    cleanup.enter_context(offload.mac_cleanup_lease(saved, record["remote_host"], paths.target,
+                                                                   mirror_root=root))
                 except copies.BusyRemoteMirror:
                     return ClaimReleaseRefused("the cleanup lease is busy")
                 except copies.CopyError as error:
@@ -2888,20 +2892,23 @@ def release_exact_claims(
                 if isinstance(remote_work, EndStoppedWork):
                     with provider_lock():
                         current = read_run(path)
-                        if isinstance(current, NoRun) or claim_owner(current) != claim_owner(record):
+                        if isinstance(current, NoRun) or not same_cleanup_claim(current, record):
                             return ClaimReleaseRefused("the exact claim changed before cleanup")
+                        if stop_mac_groups and not claim_state.claim_owner_ended(current):
+                            return ClaimReleaseRefused("the stopped claim owner has not ended")
                 connection = eligibility.read_connection_settings(Path(settings) if settings else config_path(paths.target))
                 if isinstance(remote_work, EndStoppedWork):
-                    # Check stopped work before settling the fence it can hold.
-                    mirror = offload.mac_cleanup_scope(saved) if paths.platform == "macos" else remote_work.repository
-                    fence = (offload.start_fence_relative(identity, paths.target, scope_key=scope_key).with_suffix(".lock")
-                             if fence_pending and paths.platform == "macos" else None)
-                    slot = claim_state.legacy_linux_claim_name(path)[1] if paths.platform == "linux" else 1
-                    command = (offload.leftover_check_script(mirror, paths.target, slot, fence=fence)
-                               if fence is not None else offload.leftover_check_script(mirror, paths.target, slot)) + "\n"
+                    if stop_mac_groups:
+                        fence = (offload.start_fence_relative(identity, paths.target, scope_key=scope_key)
+                                 .with_suffix(".lock") if fence_pending else None)
+                        command = offload.leftover_check_script(offload.mac_cleanup_scope(saved), paths.target, 1,
+                                                                fence=fence, stop_fence_groups=True, mirror_root=root)
+                    else:
+                        _, slot = claim_state.legacy_linux_claim_name(path)
+                        command = offload.leftover_check_script(remote_work.repository, paths.target, slot)
+                    command += "\n"
                 else:
                     command = ""
-                origin = record.get("mac_watch_origin")
                 if watched_claim is not None:
                     if origin is None or not isinstance(saved, claim_state.MacMirrorIdentity):
                         return ClaimReleaseRefused("the saved Mac or mirror is unavailable", idle_only=True)

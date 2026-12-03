@@ -303,7 +303,8 @@ def start_copy(request: WatchRequest, result: Path, assignment_file: Path) -> Ru
 
 
 def stop_copy(copy: RunningCopy, request: WatchRequest, repository: eligibility.KnownRepository) -> None:
-    if copy.process.poll() is None:
+    status = copy.process.poll()
+    if status is None:
         try:
             copy.process.send_signal(signal.SIGTERM)
         except ProcessLookupError:
@@ -313,6 +314,7 @@ def stop_copy(copy: RunningCopy, request: WatchRequest, repository: eligibility.
         except subprocess.TimeoutExpired:
             copy.process.kill()
             _ = copy.process.wait()
+    if status is None or status == STOPPED_BY_TERM:
         release_stopped_copy(copy, request, repository)
 
 
@@ -511,6 +513,8 @@ class Watch:
         copy.result.unlink(missing_ok=True)
         if isinstance(result, CopyWin):
             return result
+        if result.outcome == "gave_way":
+            release_stopped_copy(copy, self.request, self.repository)
         self.outcome = result.outcome
         self.final = result.final
         self.next_check = time.monotonic() + self.poll_s
@@ -646,7 +650,8 @@ class Watch:
         from scripts.build_queue import admission_client
 
         if isinstance(self.copy, RunningCopy):
-            stop_copy(self.copy, self.request, self.repository)
+            copy, self.copy = self.copy, NO_COPY
+            stop_copy(copy, self.request, self.repository)
         if isinstance(self.placement, QueuedCopyPlacement):
             submitted = self.placement.request
             try:

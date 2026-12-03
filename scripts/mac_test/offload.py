@@ -646,6 +646,37 @@ def fence_holders(path, timeout=None):
 '''
 
 
+STOP_FENCE_GROUPS_PROGRAM = FENCE_HOLDER_PROGRAM + '''import pathlib, signal, sys, time
+
+path = pathlib.Path.home() / bytes.fromhex(sys.argv[1]).decode()
+
+def signal_groups(number):
+    groups = set()
+    for pid in fence_holders(path):
+        try:
+            group = os.getpgid(int(pid))
+        except ProcessLookupError:
+            continue
+        if group <= 1 or group == os.getpgrp():
+            raise OSError("the start fence holder has no separate process group")
+        groups.add(group)
+    for group in groups:
+        try:
+            os.killpg(group, number)
+        except ProcessLookupError:
+            continue
+    return bool(groups)
+
+try:
+    if signal_groups(signal.SIGTERM):
+        time.sleep(1)
+        if signal_groups(signal.SIGKILL):
+            time.sleep(1)
+except OSError as error:
+    sys.exit(str(error))
+'''
+
+
 def start_fence_reason(identity: claim_state.ClaimIdentity, output: str) -> str | None:
     key = pending_start_key(identity)
     lines = output.splitlines()
@@ -3776,11 +3807,12 @@ def recover_idle_fixed_offload_folder(checkout: Path, target: str) -> bool:
 
 def leftover_check_script(repository: MirrorScope, target: str = "mac", slot: int = 1, *,
                            fence: Path | None = None, observe: bool = False,
+                           stop_fence_groups: bool = False,
                           mirror_root: MacMirrorRoot | None = None, saved_folder: SavedOffloadFolder | NoFixedOffloadFolder = NO_FIXED_OFFLOAD_FOLDER) -> str:
     checks = ""
     if isinstance(saved_folder, NoFixedOffloadFolder) and fence is not None:
         saved_folder = SavedOffloadFolder(fence.with_suffix(".folder"))
-    may_signal = not observe
+    may_signal = not observe and not stop_fence_groups
     if may_signal and isinstance(saved_folder, SavedOffloadFolder):
         pending = claim_state.state_paths(target).directory / "pending-starts" / saved_folder.path.stem
         may_signal = not mirror_observation_required(pending)
@@ -3829,6 +3861,9 @@ sys.exit(status)
         script = (f"if [ -e {path} ] || [ -L {path} ]; then\n"
                   + f'    "$HOME/.claude/scripts/lib/py" -c {shlex.quote(program)} {path} {arguments} || exit $?\n'
                   + "else\n" + script + "fi\n")
+    if stop_fence_groups and fence is not None:
+        stop = shlex.join(["python3", "-c", STOP_FENCE_GROUPS_PROGRAM, str(fence).encode().hex()])
+        script = stop + " || exit 1\n" + script
     return script
 
 

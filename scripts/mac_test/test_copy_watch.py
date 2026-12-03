@@ -347,6 +347,26 @@ class StopTests(unittest.TestCase):
 
 
 class StoppedCopyReleaseTests(unittest.TestCase):
+    def test_a_copy_stopped_by_a_new_test_releases_once(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            request = copy_watch.WatchRequest(
+                info=root / "info", result=root / "result", runner=root / "runner.py",
+                settings=root / "mac.conf", repo_root=root, package="sample", call_id="v-call",
+                call_started=1.0, filter_run=False, nextest_words=(),
+            )
+            repository = eligibility.KnownRepository("repo")
+            watch = copy_watch.Watch(request, repository, root)
+            process = subprocess.Popen([sys.executable, "-c", "raise SystemExit(143)"])
+            _ = process.wait(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            copy = copy_watch.RunningCopy(process, root / "copy.result", time.monotonic(), root / "assignment.json")
+            watch.copy = copy
+            with mock.patch.object(copy_watch, "release_stopped_copy") as release:
+                self.assertIsNone(watch.finish_copy(copy))
+                watch.close()
+            release.assert_called_once_with(copy, request, repository)
+            self.assertEqual(watch.outcome, "gave_way")
+
     @staticmethod
     def reap_copy_process(process: subprocess.Popen[bytes]) -> None:
         try:
