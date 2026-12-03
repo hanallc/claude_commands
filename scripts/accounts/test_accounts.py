@@ -9377,7 +9377,7 @@ class PaneWorkerMoveTests(unittest.TestCase):
         _ = self.enterContext(patch.object(herdr, "_startup_processes", side_effect=self.world.descendants))
         _ = self.enterContext(patch.object(herdr, "launch_prepared_agent", side_effect=self.world.launch))
         self.stop = cast(MagicMock, self.enterContext(patch.object(restart, "stop_row", side_effect=self.stop_worker)))
-        _ = self.enterContext(patch.object(accounts, "_codex_move_target"))
+        _ = self.enterContext(patch.object(accounts, "_codex_move_target", side_effect=self.codex_target))
         _ = self.enterContext(patch.object(accounts, "check_move_target", return_value=accounts.MoveTargetReady(accounts.NamedAccount("claude2", self.root / ".claude2"))))
         _ = self.enterContext(patch.object(accounts, "_codex_account_home", side_effect=self.account_home))
         _ = self.enterContext(patch.object(accounts, "codex_home_label", side_effect=self.account_label))
@@ -9411,6 +9411,10 @@ class PaneWorkerMoveTests(unittest.TestCase):
 
     def codex_home(self, label: str) -> agent_accounts.CodexHomeHoldingLogin:
         return agent_accounts.CodexHomeHoldingLogin(label, self.account_home(label), "fixture")
+
+    def codex_target(self, label: str) -> accounts.SelectableCodexAccount:
+        home = self.codex_home(label)
+        return accounts.SelectableCodexAccount(home.home, home.login, home.label)
 
     def claude_process_home(self, pid: int) -> account.ConfiguredClaudeFolder:
         return account.ConfiguredClaudeFolder(self.process_home(pid, "CLAUDE_CONFIG_DIR", ".claude1"))
@@ -9542,12 +9546,12 @@ class PaneWorkerMoveTests(unittest.TestCase):
         from scripts.herdr import pane_launch
         from scripts.production import worker_admission
 
-        for name, pane, saved_model, role_effort, turn_model, turn_effort, expected_effort in (
-            ("implementer", "w1:p1", "", "", "", "", ""),
-            ("reviewer", "w1:p2", "", "high", "opus", "xhigh", "xhigh"),
-            ("tester", "w1:p3", "", "high", "opus", "", "high"),
-            ("saved-opus", "w1:p4", "opus", "high", "claude-opus-5-5", "", "high"),
-            ("empty-saved-model", "w1:p5", "", "medium", "opus", "", "medium"),
+        for name, pane, saved_model, role_effort, turn_model, turn_effort in (
+            ("implementer", "w1:p1", "", "", "", ""),
+            ("reviewer", "w1:p2", "", "high", "opus", "xhigh"),
+            ("tester", "w1:p3", "", "high", "opus", ""),
+            ("saved-opus", "w1:p4", "opus", "high", "claude-opus-5-5", ""),
+            ("empty-saved-model", "w1:p5", "", "medium", "opus", ""),
         ):
             with self.subTest(worker=name):
                 row = self.worker(name)
@@ -9590,8 +9594,8 @@ class PaneWorkerMoveTests(unittest.TestCase):
                 if final_turn:
                     arguments = self.world.requests[-1][1]
                     self.assertEqual(arguments[:2], ["--resume", row.current_session])
-                    self.assertEqual(arguments[arguments.index("--model") + 1], turn_model)
-                    self.assertEqual(arguments[arguments.index("--effort") + 1], expected_effort)
+                    self.assertEqual(arguments[arguments.index("--model") + 1], "sonnet")
+                    self.assertEqual(arguments[arguments.index("--effort") + 1], role_effort)
 
     def test_codex_move_reads_the_process_account_and_resumes_the_same_thread(self) -> None:
         row = self.worker(family="codex")
@@ -9642,7 +9646,7 @@ class PaneWorkerMoveTests(unittest.TestCase):
                     arguments = self.world.requests[-1][1]
                     self.assertEqual(arguments[:2], ["--resume", row.current_session])
                     self.assertEqual(arguments[arguments.index("--model") + 1], "opus")
-                    self.assertEqual(arguments[arguments.index("--effort") + 1], "xhigh")
+                    self.assertEqual(arguments[arguments.index("--effort") + 1], "high")
                 self.assertEqual(self.world.closed, [])
 
     def test_stopped_idle_worker_move_closes_the_pane_and_keeps_the_conversation(self) -> None:
@@ -9860,7 +9864,8 @@ class PaneWorkerMoveTests(unittest.TestCase):
                         self.assertEqual(kind, "claude")
                         self.assertEqual(arguments[:2], ["--resume", row.current_session])
                         model = arguments.index("--model")
-                        self.assertEqual(arguments[model:model + len(saved_options)], saved_options)
+                        expected = ["--model", "sonnet", "--permission-mode", "bypassPermissions", "--effort", "low"]
+                        self.assertEqual(arguments[model:model + len(expected)], expected)
                         self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["instance_id"], "dispatch-" + name)
                     prompt = next(command[-1] for command in reversed(self.world.commands)
                                   if command[:2] == ("agent", "prompt"))
@@ -10154,6 +10159,35 @@ class PaneWorkerMoveTests(unittest.TestCase):
         result = self.move("claude2")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("plan", self.world.requests[-1][1])
+
+    def test_codex_rollback_pins_the_former_account_before_the_launch(self) -> None:
+        from scripts.agents import member_launch
+        from scripts.herdr import worker_panes
+
+        row = self.worker(family="codex")
+        self.dispatch(row)
+        start = worker_panes.start_or_resume
+
+        def refuse_destination(parent: staff.StaffId, name: staff.WorkerName, role: staff.WorkerRole, *,
+                               account: worker_panes.DestinationWorkerAccount, lock: worker_panes.WorkerLockHold,
+                               policy: worker_panes.LaunchPolicy) -> worker_panes.WorkerStart:
+            if account.label == "codex2":
+                return worker_panes.StartRefused(worker_panes.StartRefusal.ACCOUNT_UNAVAILABLE, "target unavailable")
+            self.assertEqual(member_launch.configured_launch(row.id).account.label, "codex1")
+            return start(parent, name, role, account=account, lock=lock, policy=policy)
+
+        with patch.object(worker_panes, "start_or_resume", side_effect=refuse_destination):
+            failed = self.move("codex2")
+
+        self.assertIsInstance(failed, accounts.GroupMoveStartFailed)
+        self.assertIn("source resumed on codex1", failed.stderr)
+        self.assertEqual(role_map.read_role_map().workers, "codex2")
+        self.assertEqual(self.world.requests[-1][2]["CODEX_HOME"], str(self.account_home("codex1")))
+        self.assertEqual(member_launch.configured_launch(row.id).account.label, "codex1")
+
+        role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "fixture new selection",
+                                                      datetime.now(timezone.utc).isoformat(), move_id="next-move"))
+        self.assertEqual(member_launch.configured_launch(row.id).account.label, "codex2")
 
     def test_transcript_refusal_marks_the_same_open_pass_before_the_move(self) -> None:
         from scripts.direct import progress_history

@@ -362,6 +362,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
             with (self.subTest(cancel=cancel), ShortUnixSocket() as gate):
                 backend = staff.CodexBackend(self.root / "source-codex")
                 old = fixture_worker("fresh-impl", self.fixture.unit.id, backend=backend)
+                old = staff.set_worker_role(old.id, staff.KnownWorkerRole("impl"))
                 source, evidence = transcript_fixture(old, backend)
                 before = self.staff_file.read_bytes()
                 parent = self.root / ("cancel-parent" if cancel else "complete-parent")
@@ -518,8 +519,9 @@ if len(sys.argv) > 1 and sys.argv[0] == "-c":
         return sessions.RegistryRead((), ()) if read_count <= 2 else read_registry()
     sessions.read_registry = delayed_registry
 ''')
-        environment = models_registry.launch_configuration(os.environ).environment(
-            models_registry.edit_base(os.environ).environment(self.fixture.environment))
+        registry_environment = {**self.fixture.environment, "MODELS_CONFIG_TIER_ONLY": "1"}
+        environment = models_registry.launch_configuration(registry_environment).environment(
+            models_registry.edit_base(registry_environment).environment(self.fixture.environment))
         result = self.launch(**{**environment, "PYTHONPATH": os.pathsep.join((str(CHECKOUT / "scripts/lib/python_startup"), str(fake_modules))),
                                "FIXTURE_REGISTRY_READS": str(reads), "CLAUDE_CODE_CHILD_SESSION": "1"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

@@ -25,7 +25,7 @@ from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.production import add_unit, demote_showrunner as demote, production_lifecycle, promote_showrunner, session_staff, showrunners, staff, transfer_unit, unit_config, unit_effort, unit_lookup, update_registration
 from scripts.production.production_doc import Production, read_production
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
-from scripts.production.staff_test_support import StaffTestCase, fixture_member
+from scripts.production.staff_test_support import StaffTestCase, create_staff_launch_claude_account, fixture_member
 from scripts.agents import pane_record, remote, shutdown, stop_resume
 
 
@@ -84,7 +84,9 @@ class DemoteShowrunnerTests(StaffTestCase):
         _ = self.enterContext(mock.patch.object(os, "fsync", return_value=None))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **fixture_git_environment(self.root), "GIT_CONFIG_SYSTEM": os.devnull,
+            "AGENT_NOTES_DIR": str(Path.home() / "launch-notes"),
         }, clear=True)))
+        create_staff_launch_claude_account("claude2", "showrunner-fixture@example.invalid")
         self.checkout = self.root / "parent"
         self.checkout.mkdir()
         self.child_tree = self.root / self.child_branch
@@ -950,7 +952,7 @@ class DemoteShowrunnerTests(StaffTestCase):
         self.assertEqual(self.run_command()[0], 0)
         self.start.assert_called_once()
 
-    def test_restore_reuses_the_original_role_account_and_conversation(self) -> None:
+    def test_restore_uses_the_configured_role_account_and_original_conversation(self) -> None:
         self.start.side_effect = None
         self.start.return_value = 2
         self.assertEqual(self.run_command()[0], 1)
@@ -965,7 +967,7 @@ class DemoteShowrunnerTests(StaffTestCase):
                 self.assertEqual(staff.by_id(self.child.id), self.child)
                 args = start.call_args.args
                 self.assertEqual(args[:4], ("fixture", self.child_name, self.child_name, str(self.child_tree)))
-                self.assertEqual(cast(dict[str, str], args[4])["CLAUDE_CONFIG_DIR"], str(self.root / "showrunner-account"))
+                self.assertEqual(cast(dict[str, str], args[4])["CLAUDE_CONFIG_DIR"], str(Path.home() / ".claude2"))
                 self.assertIn(self.child.current_session, cast(list[str], args[6]))
                 if isinstance(outcome, herdr.AgentNotStarted):
                     self.assertIn("fixture start failed", errors.getvalue())

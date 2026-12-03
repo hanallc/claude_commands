@@ -15,12 +15,13 @@ from pathlib import Path
 from collections.abc import Callable, Mapping
 from typing import TextIO, cast, override
 from unittest.mock import Mock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from scripts.accounts import accounts, moves, role_map
 from scripts.agents import member_launch, pane_record, remote, stop_resume
 from scripts.direct import claude_worker
 from scripts.herdr import herdr, pane_launch
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.lib import models_registry, nix_env, relaunch, session_folder
 from scripts.production import staff, worker_admission
 
@@ -75,7 +76,7 @@ class ConfiguredLaunchTests(unittest.TestCase):
             "CLAUDE_CONFIG_DIR": str(self.root / ".claude1"),
             "ANTHROPIC_API_KEY": "fixture-key"}))
         _ = cast(object, self.enterContext(patch.dict(os.environ,
-            {"HOME": str(self.root), "CLAUDE_BIN": str(self.program), "PATH": path,
+            {"HOME": str(self.root), "CLAUDE_BIN": str(self.program), "PATH": path, "HERDR_BIN": MISSING_HERDR_BIN,
              "CLAUDE_CONFIG_DIR": str(self.root / ".claude1"),
              "CONF_DIR": str(Path(__file__).resolve().parents[2] / "config")}, clear=True)))
         _ = self.enterContext(patch.object(sys.stdin, "isatty", return_value=False))
@@ -218,6 +219,18 @@ class ConfiguredLaunchTests(unittest.TestCase):
                 _ = accounts.main(["exec", "--bare", "claude", *terminal])
             self.assertEqual(readings[-1], (terminal, str(self.root / ".claude1"), "fixture-key"))
             self.assertEqual(errors.getvalue(), "")
+            request = ["--print", "--model=fable", "--effort=high", "--", "review prompt"]
+            with (self.subTest(source="print in a unit worktree"), chdir(self.unit),
+                  redirect_stderr(io.StringIO()) as errors):
+                starts = len(readings)
+                _ = accounts.main(["exec", "--bare", "claude", *request])
+                self.assertEqual(len(readings), starts + 1)
+                argv, home, key = readings[-1]
+                self.assertEqual(argv[0], "--session-id")
+                self.assertEqual(UUID(argv[1]).version, 4)
+                self.assertNotEqual(argv[1], self.conversation)
+                self.assertEqual((argv[2:], home, key), (request, str(self.root / ".claude1"), "fixture-key"))
+                self.assertEqual(errors.getvalue(), "")
 
     def test_nix_codex_exec_uses_the_configured_producer_account_and_settings(self) -> None:
         row = replace(self.row, kind="producer")

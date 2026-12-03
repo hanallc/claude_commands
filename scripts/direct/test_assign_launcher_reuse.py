@@ -66,27 +66,35 @@ class AssignReuseTests(launcher_fixture.FirstDispatchFixture):
         self.assertEqual(self.turn_starts, 2)
         self.assertEqual(read_object(self.session_dir / "phases/7/dispatch_2_paths.json")["worker"], name)
 
+    def assert_configured_notice(self, name: str, count: int) -> None:
+        messages = [line for path in (self.session_dir / "phases/7").glob(f"{name}_agent*.log")
+                    for line in path.read_text().splitlines() if line.startswith(f"{name}: configured ")]
+        expected = (f"{name}: configured codex1, gpt-kept-sol, high. "
+                    + "Use /set_model, then restart to change the model or effort.")
+        self.assertEqual(messages, [expected] * count)
+
     def test_explicit_turn_settings_reuse_the_named_worker_without_rewriting_its_identity(self) -> None:
         self.first_assignment()
         name, original = next(iter(self.assignment_records().items()))
-        for options, expected in ((["--model", "gpt-other-sol:high"], ("gpt-other-sol", "high")),
-                                  (["--effort", "max"], ("gpt-kept-sol", "max"))):
+        for count, options in enumerate((["--model", "gpt-other-sol:high"], ["--effort", "max"]), 1):
             with self.subTest(options=options):
                 _ = self.successful("implement", "--to", name, *options)
                 command = self.native.fixture.world.requests[-1][1]
-                self.assertEqual(command[command.index("--model") + 1], expected[0])
-                self.assertIn(f'model_reasoning_effort="{expected[1]}"', command)
+                self.assertEqual(command[command.index("--model") + 1], "gpt-kept-sol")
+                self.assertIn('model_reasoning_effort="high"', command)
                 self.assertEqual(self.assignment_records()[name], original)
+                self.assert_configured_notice(name, count)
         self.assertEqual(self.turn_starts, 3)
 
-    def test_a_model_override_reuses_an_idle_worker_with_the_requested_settings(self) -> None:
+    def test_a_model_override_reuses_an_idle_worker_with_the_configured_settings(self) -> None:
         self.first_assignment()
         name, before = next(iter(self.assignment_records().items()))
         _ = self.successful("implement", "--model", "gpt-other-sol:high")
         self.assertEqual(self.assignment_records(), {name: before})
         command = self.native.fixture.world.requests[-1][1]
-        self.assertEqual(command[command.index("--model") + 1], "gpt-other-sol")
+        self.assertEqual(command[command.index("--model") + 1], "gpt-kept-sol")
         self.assertIn('model_reasoning_effort="high"', command)
+        self.assert_configured_notice(name, 1)
         self.assertEqual(self.turn_starts, 2)
 
     def test_a_saved_identity_model_is_history_while_the_turn_uses_the_registry(self) -> None:

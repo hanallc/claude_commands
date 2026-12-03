@@ -1793,8 +1793,7 @@ def exec_account(label: str, arguments: list[str], *, probe: bool = False, accou
         if probe:
             raise AccountsError("accounts: --probe is only supported for Claude accounts")
         return _exec_codex_account(label, arguments, account_config=account_config)
-    environment = launch_shell_environment(Path.cwd())
-    if probe or isinstance(_launch_member("claude", arguments, environment), member_launch.LaunchWithoutStaff):
+    if probe or isinstance(_launch_member("claude", arguments, os.environ), member_launch.LaunchWithoutStaff):
         if label == "claude":
             check_claude_launch_credit(main_config_dir(), datetime.now(timezone.utc))
             prepared = PreparedAccount({}, frozenset({
@@ -1802,11 +1801,12 @@ def exec_account(label: str, arguments: list[str], *, probe: bool = False, accou
             }))
         else:
             prepared = prepare_claude_launch(label, resume="--resume" in arguments)
-        for name in prepared.remove:
-            _ = environment.pop(name, None)
-        environment.update(prepared.variables)
     else:
-        environment[LAUNCH_ACCOUNT_REQUEST] = label
+        prepared = PreparedAccount({LAUNCH_ACCOUNT_REQUEST: label}, frozenset())
+    environment = launch_shell_environment(Path.cwd())
+    for name in prepared.remove:
+        _ = environment.pop(name, None)
+    environment.update(prepared.variables)
     for name in tuple(environment):
         if name.startswith("SHOWRUNNER_"):
             _ = environment.pop(name, None)
@@ -1937,11 +1937,15 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
         requested_account = environment.pop(LAUNCH_ACCOUNT_REQUEST, "")
         identity = {**environment, "STAFF_ID": member.id} if isinstance(member, session_folder.Member) else environment
         configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff = member_launch.LAUNCH_WITHOUT_STAFF
+        configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration = (
+            models_registry.FRESH_LAUNCH_CONFIGURATION)
         name = ""
         if isinstance(source, BackgroundClaudeWorker) and isinstance(source.role, staff.KnownWorkerRole):
             worker_id = environment.get("STAFF_ID", "")
+            configuration = models_registry.current_launch_snapshot()
             configured = member_launch.worker_launch(source.role.value, "claude",
-                member=staff.StaffId(worker_id) if worker_id else member_launch.LAUNCH_WITHOUT_STAFF)
+                member=staff.StaffId(worker_id) if worker_id else member_launch.LAUNCH_WITHOUT_STAFF,
+                configuration=configuration)
             name = source.role.value
         else:
             row = _launch_member(tool, arguments, identity)
@@ -1970,7 +1974,11 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
             environment.update(configured_env)
             _ = environment.pop("STAFF_ID", None)
             if isinstance(source, BackgroundClaudeWorker):
-                arguments = [*kept[:1], *configured.arguments(), *kept[1:]]
+                separator = kept.index("--") if "--" in kept else len(kept)
+                catalog = configuration.environment(environment) if isinstance(
+                    configuration, models_registry.LaunchModelConfiguration) else environment
+                options = models_registry.claude_arguments(configured.arguments(), catalog)
+                arguments = [*kept[:separator], *options, *kept[separator:]]
             else:
                 arguments = [*configured.arguments(), *kept]
         with ExitStack() as scope:
@@ -8739,12 +8747,14 @@ def _member_pin_command(arguments: list[str]) -> int:
     if not role_map.is_role_map_host():
         raise AccountsError(f"member pins belong on {role_map.ROLE_MAP_HOST}")
     match arguments:
-        case ["member-pin-read", identity, "units" | "showrunners" | "producers" as group]:
+        case ["member-pin-read", identity, "units" | "showrunners" | "producers" | "workers" as group]:
             pin = moves.member_pin(staff.StaffId(identity), group)
             if isinstance(pin, note_file.NumberedAccountLabel):
                 print(pin.label)
-        case ["member-pin-write", identity, "units" | "showrunners" | "producers" as group, label]:
+        case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label]:
             moves.pin_member(staff.StaffId(identity), group, label)
+        case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label, "rollback"]:
+            moves.pin_member(staff.StaffId(identity), group, label, action=moves.MemberPinAction.ROLLBACK)
         case ["member-pins-current", "units" | "showrunners" | "producers" as group]:
             if moves.group_has_member_pins(group):
                 print("yes")

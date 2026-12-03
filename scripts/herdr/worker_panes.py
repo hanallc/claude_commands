@@ -2128,6 +2128,30 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                     return state
                 else:
                     return _uncertain(row, "retained launch proof is incomplete")
+    from scripts.accounts import accounts
+
+    try:
+        configured = (member_launch.configured_launch(row.id, worker_family=policy.settings.kind)
+                      if row is not None and row.role == staff.KnownWorkerRole(role)
+                      else member_launch.worker_launch(role, policy.settings.kind,
+                          member=row.id if row is not None else member_launch.LAUNCH_WITHOUT_STAFF))
+        if configured.account.tool != policy.settings.kind:
+            return StartRefused(StartRefusal.INVALID_ROLE_CONFIGURATION, "the worker launch family changed")
+        if isinstance(account, DestinationWorkerAccount):
+            if note_file.canonical_label(account.label) != configured.account.label:
+                return StartRefused(StartRefusal.ACCOUNT_UNAVAILABLE,
+                    f"{account.label} is not the configured worker account {configured.account.label}")
+            selected = account
+        else:
+            selected = accounts.configured_launch_account(configured)
+    except (OSError, ValueError) as error:
+        return StartRefused(StartRefusal.INVALID_ROLE_CONFIGURATION, str(error))
+    if (policy.settings.model, policy.settings.effort) != (configured.model, configured.effort):
+        print(f"{name.value}: configured {configured.account.label}, {configured.model}, {configured.effort}. "
+              + "Use /set_model, then restart to change the model or effort.", file=sys.stderr)
+    environment = launch_environment(policy, selected, row is not None and not switching)
+    if isinstance(environment, StartRefused):
+        return environment
     if isinstance(current, OpenWorker):
         passed = worker_pass(current.row, allowed.run)
         dispatch = worker_dispatch_state(current.row, worker_run(current.row, record=record), lock)
@@ -2155,15 +2179,10 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                         same_run = _uses_dispatch_run(launched, allowed.run)
                     elif check_run:
                         same_run = launched.environment.get("UNIT_RUN_DIR") == str(allowed.run)
-                    expected = launch_environment(policy, account, True)
-                    if isinstance(expected, StartRefused):
-                        return expected
-                    from scripts.accounts import accounts
-
                     key = "CODEX_HOME" if policy.settings.kind == "codex" else "CLAUDE_CONFIG_DIR"
                     default_home = str(Path.home() / ".codex" if policy.settings.kind == "codex" else accounts.main_config_dir())
                     running_home = Path(launched.environment.get(key, default_home)).expanduser().resolve()
-                    selected_home = Path(expected.get(key, default_home)).expanduser().resolve()
+                    selected_home = Path(environment[key]).expanduser().resolve()
                     same_account = running_home == selected_home
             if matches and same_run and same_account and same_berth:
                 recorder_lock.close()
@@ -2184,20 +2203,6 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
         closable = can_close(current, lock=lock)
         if isinstance(closable, Kept):
             return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, closable.blocker)
-    from scripts.accounts import accounts
-
-    try:
-        configured = (member_launch.configured_launch(row.id, worker_family=policy.settings.kind)
-                      if row is not None and row.role == staff.KnownWorkerRole(role)
-                      else member_launch.worker_launch(role, policy.settings.kind))
-        selected = accounts.configured_launch_account(configured)
-        if configured.account.tool != policy.settings.kind:
-            return StartRefused(StartRefusal.INVALID_ROLE_CONFIGURATION, "the worker launch family changed")
-    except (OSError, ValueError) as error:
-        return StartRefused(StartRefusal.INVALID_ROLE_CONFIGURATION, str(error))
-    environment = launch_environment(policy, selected, row is not None and not switching)
-    if isinstance(environment, StartRefused):
-        return environment
     if isinstance(policy.configuration, models_registry.LaunchModelConfiguration):
         environment = policy.configuration.environment(environment)
     launch_home = (staff.SessionHome(Path(environment["CODEX_HOME"]))

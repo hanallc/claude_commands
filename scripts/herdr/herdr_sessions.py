@@ -145,8 +145,6 @@ def _launch(verb: str, arguments: list[str]) -> int:
     options = parser.parse_args(arguments[:separator], namespace=LaunchOptions())
     claude_arguments = arguments[separator + 1:]
     values = claude_flags.parse_claude_flags(claude_arguments).values
-    if values.keys() & {"--model", "--effort"}:
-        raise ValueError("Herdr starts do not take --model or --effort. Use /set_model, then restart.")
     session_kind = herdr.security_session()
     folder = Path(options.cwd).expanduser().resolve(strict=True)
     if not folder.is_dir():
@@ -159,6 +157,8 @@ def _launch(verb: str, arguments: list[str]) -> int:
     unset_variables = {"CLAUDE_CODE_OAUTH_TOKEN"}
     configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff = member_launch.LaunchWithoutStaff()
     if owner is not None and owner.kind != "session":
+        if values.keys() & {"--model", "--effort"}:
+            raise ValueError("Staff starts do not take --model or --effort. Use /set_model, then restart.")
         configured = member_launch.configured_launch(owner.id)
         if configured.account.tool != "claude":
             raise ValueError(f"{owner.name}: use the configured {configured.account.tool} launch")
@@ -199,10 +199,10 @@ def _launch(verb: str, arguments: list[str]) -> int:
         if isinstance(prepared, herdr.nix_env.Refused):
             raise herdr_types.HerdrFailure(prepared.reason)
         member = owner if "--autocompact" not in values else None
-        if member is not None:
+        if member is not None or values.keys() & pane_launch.MODEL_FLAGS:
             configuration = models_registry.optional_launch_snapshot(prepared.env)
             prepared = replace(prepared, model_configuration=configuration)
-            if member.kind != "session":
+            if member is not None and member.kind != "session":
                 claude_arguments.extend(models_registry.compact_window_arguments(
                     member.kind, session_id=options.session_id, configuration=configuration))
         with ExitStack() as locks:

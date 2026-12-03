@@ -93,17 +93,22 @@ def launch_member(family: Family, arguments: Sequence[str], environment: Mapping
         record = staff.local_snapshot()
     except staff.StaffAbsent:
         return LaunchWithoutStaff()
-    row = (record.by_current_session(session_reference(family, arguments))
-           or record.by_id(staff.StaffId(environment.get("STAFF_ID", ""))))
+    member_id = staff.StaffId(environment.get("STAFF_ID", ""))
+    row = record.by_current_session(session_reference(family, arguments)) or record.by_id(member_id)
     if row is None and not (environment.get("HERDR_AGENT_PANE") == "1" and environment.get("UNIT_TEAM_ROLE")):
+        if family == "claude" and not member_id:
+            options = arguments[:arguments.index("--")] if "--" in arguments else arguments
+            if "--print" in options or "-p" in options:
+                return LaunchWithoutStaff()
         candidate = record.unit_by_worktree(machine, directory)
         if candidate is not None and isinstance(candidate.worktree, staff.PresentWorktree):
             row = candidate
     return row if row is not None and row.kind != "session" else LaunchWithoutStaff()
 
 
-def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Literal["assigned"] = "assigned"
-                      ) -> ConfiguredLaunch:
+def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Literal["assigned"] = "assigned",
+                      configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration =
+                      models_registry.FRESH_LAUNCH_CONFIGURATION) -> ConfiguredLaunch:
     """Read the member's launch settings without inspecting the current session."""
     name = str(staff_id)
     try:
@@ -111,7 +116,8 @@ def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Litera
         if row is None:
             raise LaunchConfigurationRefused("no staff row")
         name = row.name
-        configuration = models_registry.current_launch_snapshot()
+        if isinstance(configuration, models_registry.FreshLaunchConfiguration):
+            configuration = models_registry.current_launch_snapshot()
         if row.kind == "producer":
             settings = models_registry.launch_settings("producers", row.name, configuration=configuration)
         elif row.kind == "worker":
@@ -123,10 +129,9 @@ def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Litera
         else:
             raise LaunchConfigurationRefused("the session has no configured role")
         group = moves.member_group(row)
-        if settings.kind == "claude":
-            pin = moves.member_pin(staff_id, group)
-            if isinstance(pin, NumberedAccountLabel):
-                return ConfiguredLaunch(pin, ModelId(settings.model), Effort(settings.effort))
+        pin = moves.member_pin(staff_id, "workers" if settings.kind == "codex" else group)
+        if isinstance(pin, NumberedAccountLabel):
+            return ConfiguredLaunch(pin, ModelId(settings.model), Effort(settings.effort))
         return _launch_settings(settings, role_map.read_role_map(), group, claude_worker=row.kind == "worker")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise LaunchConfigurationRefused(f"{name}: {' '.join(str(error).splitlines())}") from error
@@ -143,13 +148,16 @@ def director_launch(role: DirectorRole) -> ConfiguredLaunch:
 
 
 def worker_launch(role: staff.WorkerRole, family: Family, *,
-                  member: staff.StaffId | LaunchWithoutStaff = LAUNCH_WITHOUT_STAFF) -> ConfiguredLaunch:
+                  member: staff.StaffId | LaunchWithoutStaff = LAUNCH_WITHOUT_STAFF,
+                  configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration =
+                  models_registry.FRESH_LAUNCH_CONFIGURATION) -> ConfiguredLaunch:
     """Read the worker role settings before staff admission."""
     try:
-        settings = models_registry.worker_launch_settings(role, family,
-                                                          configuration=models_registry.current_launch_snapshot())
-        if settings.kind == "claude" and not isinstance(member, LaunchWithoutStaff):
-            pin = moves.member_pin(member, "showrunners")
+        if isinstance(configuration, models_registry.FreshLaunchConfiguration):
+            configuration = models_registry.current_launch_snapshot()
+        settings = models_registry.worker_launch_settings(role, family, configuration=configuration)
+        if not isinstance(member, LaunchWithoutStaff):
+            pin = moves.member_pin(member, "workers" if settings.kind == "codex" else "showrunners")
             if isinstance(pin, NumberedAccountLabel):
                 return ConfiguredLaunch(pin, ModelId(settings.model), Effort(settings.effort))
         return _launch_settings(settings, role_map.read_role_map(), "showrunners", claude_worker=True)
@@ -157,11 +165,14 @@ def worker_launch(role: staff.WorkerRole, family: Family, *,
         raise LaunchConfigurationRefused(f"{role}: {' '.join(str(error).splitlines())}") from error
 
 
-def producer_launch(name: str) -> ConfiguredLaunch:
+def producer_launch(name: str, *,
+                    configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration =
+                    models_registry.FRESH_LAUNCH_CONFIGURATION) -> ConfiguredLaunch:
     """Read the named profile before producer admission."""
     try:
-        settings = models_registry.launch_settings("producers", name,
-                                                   configuration=models_registry.current_launch_snapshot())
+        if isinstance(configuration, models_registry.FreshLaunchConfiguration):
+            configuration = models_registry.current_launch_snapshot()
+        settings = models_registry.launch_settings("producers", name, configuration=configuration)
         return _launch_settings(settings, role_map.read_role_map(), "producers")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise LaunchConfigurationRefused(f"{name}: {' '.join(str(error).splitlines())}") from error

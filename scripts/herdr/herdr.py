@@ -6315,13 +6315,13 @@ class _LivePanePlaces:
         launch_pane = environment.get("HERDR_PANE_ID", "")
         if not launch_pane or environment.get("TMUX_PANE"):
             return NotInHerdr()
-        placement = self.placement(pid, launch_pane, parent)
+        placement = self.process_placement(pid, launch_pane, parent)
         if isinstance(placement, UnprovedHerdrPlacement):
             return (HerdrPlace(self.session, launch_pane) if self.pane_list_status is _PaneListStatus.UNREADABLE
                     else NotInHerdr())
         return placement
 
-    def placement(self, pid: int, launch_pane: str, parent: Callable[[int], int]) -> ProcessPlacement:
+    def process_placement(self, pid: int, launch_pane: str, parent: Callable[[int], int]) -> ProcessPlacement:
         if self.pane_list_status is _PaneListStatus.UNREADABLE:
             return UnprovedHerdrPlacement(f"cannot read panes for herdr session {self.session}")
         if launch_pane in self.panes:
@@ -6480,7 +6480,7 @@ def _placement_in_session(pid: int, environment: Mapping[str, str], session: str
         return NotInHerdr()
     pane = environment.get("HERDR_PANE_ID", "")
     if pane:
-        return _live_pane_reader.get()(session).placement(pid, pane, parent)
+        return _live_pane_reader.get()(session).process_placement(pid, pane, parent)
     if any(environment.get(key) for key in ("HERDR_ENV", "HERDR_SESSION", "HERDR_SOCKET_PATH")):
         return UnprovedHerdrPlacement(f"process {pid} has herdr markers but no pane id")
     return NotInHerdr()
@@ -7385,7 +7385,7 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             return AgentLaunched("", _without_prompt_transport(opening, launched_at, AgentNotStarted(str(error))))
         env = {key: value for key, value in prepared.env.items() if key not in accounts.ACCOUNT_LAUNCH_VARIABLES}
         env.update(selected)
-        if member:
+        if kind == "codex" and member:
             env["STAFF_ID"] = member
         unset = (prepared.unset_environment | accounts.ACCOUNT_LAUNCH_VARIABLES) - env.keys()
         prepared = replace(prepared, env=env, unset_environment=frozenset(unset),

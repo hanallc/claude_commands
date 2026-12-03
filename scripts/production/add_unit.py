@@ -517,7 +517,8 @@ def director_agent(request: UnitLaunch) -> DirectorAgent:
             configuration = models_registry.current_launch_snapshot()
             settings = models_registry.launch_settings("production", "director", configuration=configuration)
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-        raise Refusal(f"ERROR: {error}") from error
+        first_line = str(error).partition("\n")[0]
+        raise Refusal("ERROR: " + first_line.removeprefix("ERROR: ")) from error
     if settings.kind != "claude":
         raise Refusal(f"unit directors launch only on claude; production.director resolves to {settings.kind} ({settings.model})")
     return DirectorAgent(settings.model, Effort(settings.effort), configuration)
@@ -1107,10 +1108,10 @@ def record(request: UnitLaunch) -> None:
 
 def account_for_launch(request: RequestedUnitLaunch, target: str = "", config_dir: str = "",
                        *, source_fallback: bool = False) -> ClaudeLaunchAccount:
-    """Resume a saved conversation on its launch account; otherwise use the units account."""
+    """Use the units account unless rollback requires the proved source account."""
     from scripts.accounts import accounts
     try:
-        if isinstance(request.session, ResumedSession) and not config_dir:
+        if source_fallback and isinstance(request.session, ResumedSession) and not config_dir:
             from scripts.production import unit_move
 
             try:
@@ -1119,12 +1120,10 @@ def account_for_launch(request: RequestedUnitLaunch, target: str = "", config_di
                 raise
             except (OSError, unit_move.RenameRefused):
                 conversation = unit_move.NoUnitConversation()
-            if source_fallback and (not isinstance(conversation, unit_move.UnitConversation)
-                                    or conversation.account != target):
+            if not isinstance(conversation, unit_move.UnitConversation) or conversation.account != target:
                 raise Refusal("--source-fallback must name the pane launch's source account")
-            if isinstance(conversation, unit_move.UnitConversation) and (not target or target == conversation.account):
-                _ = accounts.prepare_claude_launch(conversation.account, resume=True)
-                return accounts.NamedAccount(conversation.account, accounts.claude_account_dir(conversation.account))
+            _ = accounts.prepare_claude_launch(conversation.account, resume=True)
+            return accounts.NamedAccount(conversation.account, accounts.claude_account_dir(conversation.account))
         elif source_fallback:
             raise Refusal("--source-fallback requires a resumed session and its pane launch account")
         return accounts.account_for_group_launch("unit", resume=isinstance(request.session, ResumedSession),

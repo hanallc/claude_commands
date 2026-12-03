@@ -160,9 +160,12 @@ def _prepare_launch(turn: ClaudeTurn, environment: dict[str, str], *,
         print(f"claude_worker: {turn.role}: unknown worker role", file=sys.stderr)
         raise _LaunchFailed(1)
     model = ""
+    configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration = (
+        models_registry.FRESH_LAUNCH_CONFIGURATION)
     try:
         if isinstance(role, staff.KnownWorkerRole):
-            configured = member_launch.worker_launch(role.value, "claude", member=member)
+            configuration = models_registry.launch_snapshot(environment)
+            configured = member_launch.worker_launch(role.value, "claude", member=member, configuration=configuration)
             account = accounts.prepare_claude_launch(configured.account.label, resume=False)
             for key in account.remove:
                 _ = environment.pop(key, None)
@@ -176,7 +179,7 @@ def _prepare_launch(turn: ClaudeTurn, environment: dict[str, str], *,
             else:
                 for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_REMOTE_MEMORY_DIR"):
                     _ = environment.pop(name, None)
-    except (accounts.AccountsError, member_launch.LaunchConfigurationRefused) as error:
+    except (OSError, ValueError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         raise _LaunchFailed(1) from error
     _ = environment.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
@@ -188,7 +191,12 @@ def _prepare_launch(turn: ClaudeTurn, environment: dict[str, str], *,
     if isinstance(loaded, nix_env.Refused):
         print(loaded.reason, file=sys.stderr)
         raise _LaunchFailed(1)
-    configuration = models_registry.optional_launch_snapshot(loaded.env)
+    if isinstance(configuration, models_registry.FreshLaunchConfiguration):
+        configuration = models_registry.optional_launch_snapshot(loaded.env)
+    if isinstance(role, staff.WorkerRoleUnknown):
+        model = turn.model
+    if model and not isinstance(configuration, models_registry.UnreadableLaunchModelConfiguration):
+        model = models_registry.claude_model(model, configuration.environment(loaded.env))
     window = models_registry.compact_window_arguments("worker", configuration=configuration)
     return PreparedClaudeLaunch(model, environment, loaded, tuple(window), role)
 
@@ -241,6 +249,11 @@ def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
                     _ = settings.pop(name, None)
             arguments = ["--bg", *conversation.arguments, "--name", turn.name, "--dangerously-skip-permissions", "--settings",
                          json.dumps({"sandbox": {"enabled": False}, "env": models_registry.agent_environment(settings)})]
+            if isinstance(prepared.role, staff.WorkerRoleUnknown):
+                if prepared.model:
+                    arguments += ["--model", prepared.model]
+                if turn.effort:
+                    arguments += ["--effort", turn.effort]
             arguments += prepared.compact_window
             for name in ("UNIT_RUN_DIR", "UNIT_TEAM_ROLE", "UNIT_RESOLVES_ROUND", "CLAUDE_CODE_CHILD_SESSION"):
                 _ = start_env.pop(name, None)

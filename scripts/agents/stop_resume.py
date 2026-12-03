@@ -665,8 +665,9 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
         starter = cast(RowStarter, cast(object, import_module("scripts.agents.restart")))
         configuration = (request.configuration if isinstance(request, ProducerFamilyChange)
                          else models_registry.launch_snapshot())
-        configured = (member_launch.configured_launch(member.id) if isinstance(member, staff.StaffRow)
-                      else member_launch.producer_launch(request.name))
+        configured = (member_launch.configured_launch(member.id, configuration=configuration)
+                      if isinstance(member, staff.StaffRow)
+                      else member_launch.producer_launch(request.name, configuration=configuration))
         settings = models_registry.launch_settings("producers", request.name, configuration=configuration)
         settings = settings._replace(kind=configured.account.tool, model=configured.model, effort=configured.effort)
         kind = settings.kind
@@ -1579,7 +1580,8 @@ def _pane_command(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, ac
     program = [sys.executable, str(SCRIPTS / "accounts/accounts.py"), "exec", account]
     if kind == "codex":
         environment["CODEX_HOME"] = environment.get("CODEX_HOME") or str(_launch_home(entry).path)
-        program = [sys.executable, str(SCRIPTS / "accounts/accounts.py"), "exec", "--bare", "codex"]
+        binary = agent_program.resolve_program(kind, environment={**os.environ, **environment})
+        program = [sys.executable, str(SCRIPTS / "accounts/accounts.py"), "exec-prepared", kind, binary]
     if kind == "claude" and configuration is None:
         configuration = models_registry.optional_launch_snapshot()
     arguments = resume_arguments(entry, configuration=configuration, mode=mode)
@@ -1643,11 +1645,13 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
         child_env = staff.child_environment(environment)
         member = session_folder.member_for(row, record) if row is not None else session_folder.FolderOwner.UNSTAFFED
         raise SystemExit(accounts.exec_prepared_agent(kind, program, command[1:], child_env, member=member))
-    except (OSError, accounts.AccountsError):
+    except (OSError, accounts.AccountsError) as error:
         if row is not None and row.home != selected_home and isinstance(row.home, staff.SessionHome):
             _ = staff.set_home(row.id, row.home)
         if row is not None and isinstance(row.exited, staff.Exited):
             _ = staff.set_hold(str(row.id), row.exited)
+        if isinstance(error, accounts.AccountsError) and isinstance(error.__cause__, OSError):
+            raise error.__cause__ from None
         raise
 
 
@@ -2238,6 +2242,10 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         if row is None and entry is None:
             return SessionNotFound(session)
         if row is not None:
+            if (row.kind != "session" and kind == "claude" and to
+                    and isinstance(_move_resume.get(), ResumeOutsideMove)):
+                _ = accounts.claude_account_dir(to)
+                moves.pin_member(row.id, moves.member_group(row), to)
             result = _resume_through_restart(row, names.tab_record, entry, client, kind, to=to or "",
                 configuration=configuration, keep_workers=keep_workers, pending=pending, began=began)
             if not isinstance(result, ResumeInPane):
@@ -4032,7 +4040,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                 except MoveRequestRefused as error:
                     print(f"{failure.session_id}: {error}", file=sys.stderr)
             failures[session] = failure
-        if (batch.user_command and isinstance(batch.intent, moves.ExplicitMoveTarget)
+        if (cause == "by hand" and batch.intent is moves.ExplicitMoveTarget.REQUESTED_ACCOUNT
                 and isinstance(label, note_file.NumberedAccountLabel) and label.tool == "claude"):
             for session, plan in plans.items():
                 row = plan.member.staff_row(admitted_record)

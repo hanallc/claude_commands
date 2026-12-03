@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 
 class AssignClaudeLauncherWorkerTests(ClaudeLauncherFixture):
-    def test_copied_claude_launcher_keeps_legacy_home_then_uses_showrunners_after_cutover(self) -> None:
+    def test_copied_claude_launcher_uses_showrunners_before_and_after_cutover(self) -> None:
         with patch.dict(os.environ, self.environment(), clear=True):
             self.assertEqual(accounts.setup("claude2"), [])
             _ = (accounts.account_dir("claude2") / ".claude.json").write_text(json.dumps({
@@ -30,8 +30,8 @@ class AssignClaudeLauncherWorkerTests(ClaudeLauncherFixture):
 
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads((self.root / "launch_environment.json").read_text()), {
-                    "CLAUDE_CONFIG_DIR": str(self.root / ".claude2") if cutover else "",
-                    "CLAUDE_CODE_REMOTE_MEMORY_DIR": str(self.root / ".claude") if cutover else "",
+                    "CLAUDE_CONFIG_DIR": str(self.root / ".claude2"),
+                    "CLAUDE_CODE_REMOTE_MEMORY_DIR": str(self.root / ".claude"),
                 })
 
 

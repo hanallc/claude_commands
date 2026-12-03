@@ -32,6 +32,20 @@ class FollowMemberGroup:
     """There is no pin for the current group selection."""
 
 
+class MemberPinAction(Enum):
+    MOVE = "move"
+    ROLLBACK = "rollback"
+
+
+@dataclass(frozen=True)
+class MemberPinSelection:
+    """The role selection that bounds a member pin."""
+
+    role: role_map.Role
+    label: str
+    revision: object
+
+
 def member_group(row: staff.StaffRow) -> role_map.ClaudeGroup:
     """Return the Claude group that owns a staff launch."""
     return "units" if row.kind == "unit" else "producers" if row.kind == "producer" else "showrunners"
@@ -51,51 +65,94 @@ def _member_pin_document(path: Path) -> tuple[dict[str, object], dict[str, objec
     return document, cast(dict[str, object], pins)
 
 
-def _local_member_pin(staff_id: staff.StaffId, group: role_map.ClaudeGroup
+def _pin_selection(path: Path, groups: dict[str, object], group: role_map.Role) -> MemberPinSelection:
+    if group != "workers":
+        active = role_map.effective_claude_group(groups, group)
+        revision = groups.get(active)
+        if isinstance(revision, dict):
+            fields = cast(dict[str, object], revision)
+            label = fields.get("label")
+            return MemberPinSelection(active, label if isinstance(label, str) else "", fields)
+        return MemberPinSelection(active, revision if isinstance(revision, str) else "", revision)
+    try:
+        label = worker_names.configuration(worker_names.read_accounts_document()).get("workers", "")
+    except FileNotFoundError:
+        label = ""
+    if not isinstance(label, str):
+        raise ValueError("invalid workers account")
+    history = path.with_name("roles.jsonl")
+    try:
+        lines = history.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        lines = []
+    revision = ""
+    for line in reversed(lines):
+        if not line.strip():
+            continue
+        entry = worker_names.journal_entry(cast(object, json.loads(line)))
+        if isinstance(entry, dict) and cast(dict[str, object], entry).get("role") == "workers":
+            revision = line
+            break
+    return MemberPinSelection(group, label, {"label": label, "revision": revision})
+
+
+def _local_member_pin(staff_id: staff.StaffId, group: role_map.Role
                       ) -> NumberedAccountLabel | FollowMemberGroup:
-    group_map, pins = _member_pin_document(role_map.groups_file())
+    path = role_map.groups_file()
+    group_map, pins = _member_pin_document(path)
     pin = pins.get(staff_id)
-    active = role_map.effective_claude_group(group_map, group)
     if not isinstance(pin, dict):
         return FollowMemberGroup()
     fields = cast(dict[str, object], pin)
-    if fields.get("group") != active or fields.get("selection") != group_map.get(active):
+    selection = _pin_selection(path, group_map, group)
+    if fields.get("group") != selection.role or fields.get("selection") != selection.revision:
         return FollowMemberGroup()
-    return _pin_label(fields.get("label"))
+    return _pin_label(fields.get("label"), group)
 
 
-def _pin_label(label: object) -> NumberedAccountLabel:
+def _pin_label(label: object, group: role_map.Role) -> NumberedAccountLabel:
     parsed = parse_account_label(label if isinstance(label, str) else "")
-    if not isinstance(parsed, NumberedAccountLabel) or parsed.tool != "claude":
-        raise ValueError("member pin requires a numbered Claude account")
+    family = "codex" if group == "workers" else "claude"
+    if not isinstance(parsed, NumberedAccountLabel) or parsed.tool != family:
+        raise ValueError(f"member pin requires a numbered {family.capitalize()} account")
     return parsed
 
 
-def member_pin(staff_id: staff.StaffId, group: role_map.ClaudeGroup
+def member_pin(staff_id: staff.StaffId, group: role_map.Role
                ) -> NumberedAccountLabel | FollowMemberGroup:
     """Read the pin while the selection it belongs to is current."""
     if role_map.is_role_map_host():
         return _local_member_pin(staff_id, group)
     result = role_map.ssh_role_map(("member-pin-read", staff_id, group)).strip()
-    return _pin_label(result) if result else FollowMemberGroup()
+    return _pin_label(result, group) if result else FollowMemberGroup()
 
 
-def pin_member(staff_id: staff.StaffId, group: role_map.ClaudeGroup, target: str) -> None:
+def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *,
+               action: MemberPinAction = MemberPinAction.MOVE) -> None:
     """Record a single-member move under the shared groups.json lock."""
-    label = _pin_label(target).label
+    label = _pin_label(target, group).label
     if not role_map.is_role_map_host():
-        _ = role_map.ssh_role_map(("member-pin-write", staff_id, group, label))
+        arguments = ("member-pin-write", staff_id, group, label)
+        _ = role_map.ssh_role_map((*arguments, action.value) if action is MemberPinAction.ROLLBACK else arguments)
         return
     path = role_map.groups_file()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with file_lock.exclusive(path.with_suffix(".lock")):
         group_map, pins = _member_pin_document(path)
-        active = role_map.effective_claude_group(group_map, group)
-        pin = {"group": active, "selection": group_map.get(active), "label": label}
-        if pins.get(staff_id) != pin:
+        selection = _pin_selection(path, group_map, group)
+        if group == "workers" and action is MemberPinAction.MOVE:
+            if label != selection.label:
+                raise ValueError(f"{label} is not the configured worker account {selection.label}")
+            if staff_id not in pins:
+                return
+            del pins[staff_id]
+        else:
+            pin = {"group": selection.role, "selection": selection.revision, "label": label}
+            if pins.get(staff_id) == pin:
+                return
             pins[staff_id] = pin
-            group_map["member_pins"] = pins
-            write_text_atomic(path, json.dumps(group_map, sort_keys=True) + "\n")
+        group_map["member_pins"] = pins
+        write_text_atomic(path, json.dumps(group_map, sort_keys=True) + "\n")
 
 
 def group_has_member_pins(group: role_map.ClaudeGroup) -> bool:

@@ -238,7 +238,7 @@ class AstraReviewTests(StaffTestCase):
         self.assertIn('model_reasoning_effort="xhigh"', settings)
         self.assertFalse(any("model_auto_compact_token_limit" in argument for argument in argv))
         self.assertEqual(argv[argv.index("--ask-for-approval") + 1], "never")
-        self.assertEqual(environment["CODEX_HOME"], str(self.root / "codex"))
+        self.assertEqual(environment["CODEX_HOME"], str(Path.home() / ".codex1"))
         self.assertNotIn("STAFF_ID", environment)
         command = self.router.commands[-1]
         self.assertEqual(command[command.index("--cwd") + 1], str(self.root))
