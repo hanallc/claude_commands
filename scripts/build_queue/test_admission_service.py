@@ -13696,16 +13696,28 @@ class VerifyRunSlotTests(unittest.TestCase):
     def test_final_local_grant_releases_the_slot_during_a_remote_step_after_restart(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, authorize_mac, placement_request
 
-        for remote_ends_first in (False, True):
-            with self.subTest(remote_ends_first=remote_ends_first), PlacementFixture() as fixture:
+        for remote_starts_first, remote_ends_first in ((False, False), (False, True), (True, False), (True, True)):
+            with (self.subTest(remote_starts_first=remote_starts_first, remote_ends_first=remote_ends_first),
+                  PlacementFixture(private_child_starts=True) as fixture):
                 self.configure(fixture, 1)
-                local = self.verify_step(fixture)
-                owner = wire.Owner(local.owner.pid, local.owner.start_time)
-                grant = self.grant(fixture, local)
+                run = fixture.run_owner()
+                owner = wire.Owner(run.pid, run.start_time)
+                child = fixture.proc.spawn()
+                write_process(fixture.proc.path, child.pid, parent=owner.pid, start=child.start_time)
+                local = replace(self.verify_step(fixture, owner=child), run=run)
                 remote = self.verify_step(fixture, owner=owner, episode="verify-remote")
                 remote = replace(remote, constraints=placement_request(fixture).constraints)
-                authorized = authorize_mac(fixture, remote)
                 key = service.VerifyRunSlot("fixture", owner).key
+                if remote_starts_first:
+                    authorized = authorize_mac(fixture, remote)
+                    self.assertFalse(fixture.server.verify_run_slots)
+                    self.assertEqual(set(service.read_state(fixture.state_dir).remote_verify_slots.values()), {key})
+                    fixture.restart()
+                    grant = self.grant(fixture, local)
+                else:
+                    grant = self.grant(fixture, local)
+                    authorized = authorize_mac(fixture, remote)
+                sibling = self.grant(fixture, self.verify_step(fixture, owner=owner))
                 self.assertIn(key, fixture.server.verify_run_slots)
                 fixture.restart()
                 self.assertIn(key, fixture.server.verify_run_slots)
@@ -13720,10 +13732,67 @@ class VerifyRunSlotTests(unittest.TestCase):
                     _ = fixture.server.handle_request(report)
                     self.assertNotIn(remote.episode, fixture.server.current_assignments)
                 fixture.release(grant.grant)
+                self.assertIn(key, service.read_state(fixture.state_dir).verify_run_slots)
+                fixture.release(sibling.grant)
                 self.assertEqual(key in service.read_state(fixture.state_dir).verify_run_slots, remote_ends_first)
                 if not remote_ends_first:
                     self.assertIn(remote.episode, fixture.server.current_assignments)
                     _ = self.grant(fixture, peer)
+
+    def test_verify_slot_survives_outer_exit_until_its_child_scope_ends(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture
+
+        for exit_event, outer_ends_first in ((True, True), (False, True), (True, False)):
+            with (self.subTest(exit_event=exit_event, outer_ends_first=outer_ends_first),
+                  PlacementFixture(private_child_starts=True) as fixture):
+                self.configure(fixture, 1)
+                run = fixture.run_owner()
+                outer = wire.Owner(run.pid, run.start_time)
+                child = fixture.proc.spawn()
+                write_process(fixture.proc.path, child.pid, parent=outer.pid, start=child.start_time)
+                local = replace(self.verify_step(fixture, owner=child), run=run)
+                scope = fixture.root / "child.scope"
+                worker = fixture.proc.spawn()
+                write_scope(scope, members=(worker.pid,))
+                sidecar = fixture.root / "child.cgroup"
+                assert isinstance(local.local, wire.LocalAdmissionContext)
+                local = replace(local, local=replace(local.local, sidecar=str(sidecar)))
+                _ = self.grant(fixture, local)
+                key = service.VerifyRunSlot("fixture", outer).key
+                self.assertIn(key, fixture.server.verify_run_slots)
+                _ = sidecar.write_text(f"{scope}\n")
+                fixture.end_owner(child)
+
+                if outer_ends_first:
+                    if exit_event:
+                        fixture.end_owner(outer)
+                    else:
+                        fixture.proc.kill(outer)
+                        _ = fixture.run_pass()
+                    self.assertIn(local.episode, fixture.server.reservations)
+                    self.assertIn(key, service.read_state(fixture.state_dir).verify_run_slots)
+                    fixture.restart()
+                    self.assertIn(key, fixture.server.verify_run_slots)
+                else:
+                    _ = (scope / "cgroup.procs").write_text("")
+                    _ = fixture.run_pass()
+                    self.assertNotIn(local.episode, fixture.server.reservations)
+                    self.assertIn(key, fixture.server.verify_run_slots)
+
+                peer = self.verify_step(fixture)
+                fixture.allow_next_start()
+                waiting, = fixture.connect(peer).replies()
+                assert isinstance(waiting, wire.PlacementWait) and isinstance(waiting.wait, wire.Wait), waiting
+                reason = waiting.wait.reason
+                self.assertEqual(reason.cause if isinstance(reason, records.HeadAdmissionStatus) else reason,
+                    records.RunLimitWait(1, 1, "fixture", fixture.server.host))
+                if outer_ends_first:
+                    _ = (scope / "cgroup.procs").write_text("")
+                    _ = fixture.run_pass()
+                else:
+                    fixture.end_owner(outer)
+                self.assertNotIn(key, service.read_state(fixture.state_dir).verify_run_slots)
+                _ = self.grant(fixture, peer)
 
     def test_remote_step_releases_the_slot_of_the_resolved_submitter(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, authorize_mac, placement_request
@@ -13777,6 +13846,34 @@ class VerifyRunSlotTests(unittest.TestCase):
             _ = (fixture.state_dir / "state.json").write_text(wire.encode_record(state))
             fixture.restart()
             self.assertEqual(list(fixture.server.verify_run_slots.values()), [granted])
+
+    def test_saved_verify_slots_decode_the_previous_grant_and_attempt_fields(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture
+
+        with PlacementFixture() as fixture:
+            self.configure(fixture, 1)
+            local = self.verify_step(fixture)
+            _ = self.grant(fixture, local)
+            owner = wire.Owner(local.owner.pid, local.owner.start_time)
+            slot = service.VerifyRunSlot("fixture", owner)
+            raw = cast(dict[str, object], json.loads(fixture.state_text()))
+            reservations = cast(dict[str, dict[str, object]], raw["reservations"])
+            grant = reservations[local.episode]
+            _ = grant.pop("verify_slot")
+            slots = cast(dict[str, dict[str, object]], raw["verify_run_slots"])
+            slots[slot.key]["remote_attempts"] = ["remote-attempt"]
+            for key, expected, uses_slot in (
+                (None, service.VerifySlotNotRecorded(), True),
+                ("", service.NoVerifySlot(), False),
+                (slot.key, service.VerifySlotGrant(slot.key), True),
+            ):
+                with self.subTest(key=key):
+                    grant["verify_slot_key"] = key
+                    state = service.parse_service_state(json.dumps(raw))
+                    record = state.reservations[local.episode]
+                    self.assertEqual(record.verify_slot, expected)
+                    self.assertEqual(service.reservation_uses_verify_slot(record, slot), uses_slot)
+                    self.assertEqual(state.remote_verify_slots, {"remote-attempt": slot.key})
 
     def test_exempt_verify_runs_locally_without_taking_a_slot(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture

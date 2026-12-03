@@ -983,6 +983,23 @@ CallerRelease = ReleaseStatus | FirstStepHandOff
 
 
 @dataclass(frozen=True)
+class VerifySlotNotRecorded:
+    """The service granted the reservation before it recorded slot ownership."""
+
+
+@dataclass(frozen=True)
+class NoVerifySlot:
+    """The reservation took no Verify slot."""
+
+
+@dataclass(frozen=True)
+class VerifySlotGrant:
+    """The reservation uses this Verify slot."""
+
+    key: str
+
+
+@dataclass(frozen=True)
 class ReservationRecord:
     """Service-owned reservation: width and call absence have domain names."""
     episode: str
@@ -1014,8 +1031,7 @@ class ReservationRecord:
     gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
     cloud_launch_seen: bool = False
     trace_sampling: wire.TraceSampling = wire.ScopeTraceSampling()
-    # None marks old grants. An empty key marks grants that took no Verify slot.
-    verify_slot_key: str | None = None
+    verify_slot: VerifySlotGrant | NoVerifySlot | VerifySlotNotRecorded = VerifySlotNotRecorded()
 
 
 def admitted_gate_job(request: wire.AdmitRequest, proc: Path) -> StepJob | GateJobNotRecorded:
@@ -1370,7 +1386,6 @@ class VerifyRunSlot:
     repository: str
     owner: wire.Owner
     use: PendingVerifyGrants | UsedVerifySlot = UsedVerifySlot()
-    remote_attempts: frozenset[str] = frozenset()
 
     @property
     def run_key(self) -> str:
@@ -1382,8 +1397,10 @@ class VerifyRunSlot:
 
 
 def reservation_uses_verify_slot(record: ReservationRecord, slot: VerifyRunSlot) -> bool:
-    if record.verify_slot_key is not None:
-        return record.verify_slot_key == slot.key
+    if isinstance(record.verify_slot, VerifySlotGrant):
+        return record.verify_slot.key == slot.key
+    if isinstance(record.verify_slot, NoVerifySlot):
+        return False
     # An old grant can outlive the process that linked it to the slot owner.
     return (isinstance(record.place, wire.LocalPlace) and "verify" in record.queue_waiter
             and record.queue_waiter.get("repository_name", record.repo) == slot.repository)
@@ -1416,6 +1433,7 @@ class ServiceState:
     queue_pins: QueuePins = ()
     bumps: person_actions.BumpProgress = field(default_factory=person_actions.BumpProgress)
     verify_run_slots: dict[str, VerifyRunSlot] = field(default_factory=dict, kw_only=True)
+    remote_verify_slots: dict[str, str] = field(default_factory=dict, kw_only=True)
     held_places: tuple[records.HeldPlace, ...] = field(default=(), kw_only=True)
     placement_replacements: dict[str, ReplayEntry] = field(default_factory=dict, kw_only=True)
     mac_outages: dict[str, MacOutageFence] = field(default_factory=dict, kw_only=True)
@@ -2995,6 +3013,7 @@ class AdmissionServer:
         self.socket_path: Path = socket_path if socket_path is not None else wire.admission_socket_path()
         self.waiters: dict[str, WaitingAdmission] = {}
         self.verify_run_slots: dict[str, VerifyRunSlot] = {}
+        self.remote_verify_slots: dict[str, str] = {}
         self.pending_cloud_groups: dict[str, PendingCloudGroup] = {}
         self.queue_pins: QueuePins = ()
         self.move_revision: QueueMoveRevision = QueueMoveRevision(records.QueueMoveLine(uuid.uuid4().hex, ()))
@@ -3227,9 +3246,17 @@ class AdmissionServer:
             self.placement_received_at = dict.fromkeys(self.placement_requests, self.clock.now())
             self.assignments = state.assignments
             self.current_assignments = state.current_assignments
+            self.remote_verify_slots = state.remote_verify_slots
+            for episode, key in self.current_assignments.items():
+                saved = self.assignments[key]
+                if (key not in self.remote_verify_slots and self._remote_verify_step_active(key)
+                        and saved.assignment.destination.provider != "local"
+                        and isinstance(saved.permission, placement.PermissionConsumed)
+                        and (request := self.placement_requests.get(episode)) is not None
+                        and not isinstance(request.purpose, placement.SpeculativeCopy)):
+                    self._release_remote_verify_slot(request, key)
             for slot in tuple(self.verify_run_slots.values()):
-                if slot.remote_attempts:
-                    self._release_unused_remote_verify_slot(slot)
+                self._release_unused_verify_slot(slot)
             self.mac_outages = state.mac_outages
             self.pending_cloud_groups = state.pending_cloud_groups
             self._check_saved_remote_slots()
@@ -3364,13 +3391,15 @@ class AdmissionServer:
             if not self.bumps.moves.keys() <= active:
                 self.bumps = replace(self.bumps, moves={episode: move for episode, move in self.bumps.moves.items()
                                                        if episode in active})
+        self.remote_verify_slots = {attempt: key for attempt, key in self.remote_verify_slots.items()
+                                    if self._remote_verify_step_active(attempt)}
         state = ServiceState(self.reservations, self.places, self.ledger, self.spacing, self.priority,
             self.build_history_generation, self.run_places, self.caller_versions,
             (*self.lifecycle_outbox, *(job.entry for job in self.source_alert_jobs)),
             self.placement_requests, self.assignments, self.current_assignments, self.pending_cloud_groups,
             queue_pins=self.queue_pins, bumps=self.bumps, verify_run_slots=self.verify_run_slots,
             held_places=self.held_places, placement_replacements=self.placement_replacements,
-            mac_outages=self.mac_outages)
+            mac_outages=self.mac_outages, remote_verify_slots=self.remote_verify_slots)
         encodings: dict[tuple[str, str], DurableRecordEncoding] = {}
         changed = False
 
@@ -3773,12 +3802,16 @@ class AdmissionServer:
                 else:
                     del self.slots[key]
 
-    def _prune_verify_run_slots(self) -> None:
+    def _prune_verify_run_slots(self, owner_exit: OwnerWatch | None = None) -> None:
         for key, slot in list(self.verify_run_slots.items()):
-            if owner_may_be_live(self.proc.owner_start(slot.owner.pid), slot.owner.start_time):
+            ended = owner_exit is not None and owner_exit.owner == slot.owner
+            if not ended and owner_may_be_live(self.proc.owner_start(slot.owner.pid), slot.owner.start_time):
                 self._watch_owner(slot.owner)
-            else:
+            elif not self._verify_slot_in_use(slot):
                 del self.verify_run_slots[key]
+
+    def _verify_slot_in_use(self, slot: VerifyRunSlot) -> bool:
+        return any(reservation_uses_verify_slot(record, slot) for record in self.reservations.values())
 
     def _verify_run_owners(self) -> dict[str, frozenset[str]]:
         owners: dict[str, set[str]] = {}
@@ -3802,8 +3835,8 @@ class AdmissionServer:
     def _retire_verify_grant(self, record: ReservationRecord) -> None:
         self._finish_verify_grant(record.reservation_id, started=False)
         for slot in tuple(self.verify_run_slots.values()):
-            if slot.remote_attempts and reservation_uses_verify_slot(record, slot):
-                self._release_unused_remote_verify_slot(slot)
+            if reservation_uses_verify_slot(record, slot):
+                self._release_unused_verify_slot(slot)
 
     def _verify_slot_owner(self, owner: wire.Owner, run: wire.RunIdentity | wire.NoRun,
                            repository: str) -> wire.Owner:
@@ -3833,23 +3866,27 @@ class AdmissionServer:
         return owner
 
     def _release_remote_verify_slot(self, request: wire.PlacementRequest, attempt: str) -> None:
-        if not isinstance(request.identity.verify, records.VerifyCall):
+        if request.owner.host != self.host or not isinstance(request.identity.verify, records.VerifyCall):
             return
         repository = profile_repository_name(request.profile)
         owner = self._verify_slot_owner(wire.Owner(request.owner.pid, request.owner.start_time), request.run, repository)
-        slot = self.verify_run_slots.get(VerifyRunSlot(repository, owner).key)
-        if slot is not None:
-            self._release_unused_remote_verify_slot(replace(slot, remote_attempts=slot.remote_attempts | {attempt}))
+        key = VerifyRunSlot(repository, owner).key
+        self.remote_verify_slots[attempt] = key
+        if (slot := self.verify_run_slots.get(key)) is not None:
+            self._release_unused_verify_slot(slot)
 
-    def _release_unused_remote_verify_slot(self, slot: VerifyRunSlot) -> None:
-        active = frozenset(key for key in slot.remote_attempts
-            if (saved := self.assignments.get(key)) is not None
-            and self.current_assignments.get(saved.assignment.episode) == key
-            and isinstance(saved.terminal_report, placement.NoTerminalReport))
-        if active and not any(reservation_uses_verify_slot(record, slot) for record in self.reservations.values()):
+    def _remote_verify_step_active(self, attempt: str) -> bool:
+        saved = self.assignments.get(attempt)
+        return (saved is not None and self.current_assignments.get(saved.assignment.episode) == attempt
+                and isinstance(saved.terminal_report, placement.NoTerminalReport))
+
+    def _release_unused_verify_slot(self, slot: VerifyRunSlot) -> None:
+        if self._verify_slot_in_use(slot):
+            return
+        if (any(key == slot.key and self._remote_verify_step_active(attempt)
+                for attempt, key in self.remote_verify_slots.items())
+                or not owner_may_be_live(self.proc.owner_start(slot.owner.pid), slot.owner.start_time)):
             del self.verify_run_slots[slot.key]
-        else:
-            self.verify_run_slots[slot.key] = replace(slot, remote_attempts=active)
 
     def _verify_slot_requests(self, inputs: records.QueueInputs, limits: records.RepositoryRunLimits
                               ) -> dict[str, VerifyRunSlot]:
@@ -4305,10 +4342,7 @@ class AdmissionServer:
 
     def _prune_places(self, owner_exit: OwnerWatch | None = None) -> None:
         if owner_exit is not None:
-            owner = owner_exit.owner
-            for key, slot in tuple(self.verify_run_slots.items()):
-                if slot.owner == owner:
-                    del self.verify_run_slots[key]
+            self._prune_verify_run_slots(owner_exit)
         for key, place in list(self.places.items()):
             ended = owner_exit is not None and owner_exit.owner == place.owner
             if (ended or not self._live(place.owner)) and not any(
@@ -5742,7 +5776,7 @@ class AdmissionServer:
                     gap_starts.append(line)
                 self._save_gate_rank(admission, waiting.row.get("move_id", ""))
                 slot = verify_slots.get(started)
-                admission = replace(admission, verify_slot_key=slot.key if slot is not None else "")
+                admission = replace(admission, verify_slot=VerifySlotGrant(slot.key) if slot is not None else NoVerifySlot())
                 self.reservations[request.episode] = admission
                 if isinstance(request, wire.AdmitRequest) and isinstance(admission.place, wire.LocalPlace):
                     self._granted(request.run, _local_step(admission))
@@ -10476,6 +10510,13 @@ def parse_service_state(text: str, *, warn_missing_folders: bool = False) -> Ser
     check_placement_shape(raw_state)
     state = wire.parse_record(text, ServiceState)
     state = replace(state, current_assignments=_valid_current_assignments(state))
+    saved_slots = cast(dict[str, dict[str, object]], raw_state.get("verify_run_slots", {}))
+    for key, row in saved_slots.items():
+        attempts = row.get("remote_attempts")
+        if isinstance(attempts, list):
+            for attempt in cast(list[object], attempts):
+                if isinstance(attempt, str):
+                    _ = state.remote_verify_slots.setdefault(attempt, state.verify_run_slots[key].key)
     for key in state.current_assignments.values():
         saved = state.assignments[key]
         report = saved.terminal_report
@@ -10483,6 +10524,12 @@ def parse_service_state(text: str, *, warn_missing_folders: bool = False) -> Ser
                 and isinstance(report, placement.TerminalAttemptReport) and report.outcome == GUEST_SETTLEMENT_REQUESTED):
             state.assignments[key] = replace(saved, terminal_report=placement.NoTerminalReport())
     saved_reservations = cast(dict[str, dict[str, object]], raw_state["reservations"])
+    for episode, row in saved_reservations.items():
+        key = row.get("verify_slot_key")
+        if "verify_slot" not in row and isinstance(key, str):
+            record = state.reservations[episode]
+            state.reservations[episode] = replace(record,
+                verify_slot=VerifySlotGrant(key) if key else NoVerifySlot())
     legacy_episodes = {episode for episode, record in saved_reservations.items() if "cargo_folder" not in record}
     if not legacy_episodes:
         return state

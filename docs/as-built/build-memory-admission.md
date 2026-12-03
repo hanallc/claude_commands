@@ -1930,9 +1930,10 @@ The run keeps its slot between local steps.
 When the queue authorizes a remote step, it releases the run's natedev slot if no local step uses it.
 If a local grant still uses the slot, the queue checks again when that grant ends.
 The slot becomes free when the last local grant ends during the remote step.
+This also applies when the remote step starts before the local grant.
 A speculative copy keeps the slot with its local step.
 A later local step takes a slot through the queue with its memory grant.
-The service releases any remaining slot when the outer Verify process exits.
+After the outer Verify process exits, the service keeps the slot until all local grants that use it end.
 A child Verify uses a live ancestor Verify's slot for the same repository.
 A `doc` step takes the slot like each other step. In a step list, it uses its list's slot.
 The service verifies each process in that chain by PID, start time, and parent PID.
