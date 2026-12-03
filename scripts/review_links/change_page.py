@@ -75,6 +75,9 @@ SEND_ERRORS = (OSError, RuntimeError, subprocess.SubprocessError)
 SENDER = Path(__file__).stem
 DELIVERY_PREFIX = ".review-link-delivery-"
 REVIEW_DELIVERY_KEY_PREFIX = "review:"
+ASK_REPLY_HEADING = "\nAnswer with this command:\n"
+CURRENT_ASK_REPLY_HEADING = "\nAnswer the current question with this command:\n"
+SUPERSEDED_ASK_NOTICE = "\n\nA newer question superseded this question.\n"
 CLOSEOUT_PREFIX = ".review-link-closeout-alert-"
 IMAGE_QUESTION_ROW_PREFIX = "Images "
 
@@ -2513,11 +2516,11 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str) -> None: .
 
 
 @overload
-def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: str,
+def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: str, review_ask: str = "",
                   purpose: Literal["console words", "alert"] = "console words") -> Literal["skipped", "pending"] | None: ...
 
 
-def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: str = "",
+def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: str = "", review_ask: str = "",
                   purpose: Literal["console words", "alert"] = "console words") -> Literal["skipped", "pending"] | None:
     """Resolve the current conversation immediately before each send."""
     member = staff.snapshot().by_id(identity)
@@ -2527,6 +2530,8 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: st
     if key:
         if purpose == "alert":
             return send_message(address, sender, message, key=key, recipient_key=identity, purpose=purpose)
+        if review_ask:
+            return send_message(address, sender, message, key=key, recipient_key=identity, review_ask=review_ask)
         return send_message(address, sender, message, key=key, recipient_key=identity)
     _ = send_message(address, sender, message)
     return None
@@ -2574,14 +2579,15 @@ class FinalSendFailure(RuntimeError):
 
 
 def send_message(recipient: str, sender: str, message: str, *, key: str = "",
-                 recipient_key: str = "", purpose: Literal["console words", "alert"] = "console words"
+                 recipient_key: str = "", review_ask: str = "", purpose: Literal["console words", "alert"] = "console words"
                  ) -> Literal["skipped", "pending"] | None:
     if not key:
         unrouted_alert.send_message(recipient, sender, message)
         return None
     outcome: ConsoleWordsOutcome
     if purpose == "console words":
-        outcome, error = console_words_outcome(recipient, sender, message, key, recipient_key)
+        options = ("--review-ask", review_ask) if review_ask else ()
+        outcome, error = console_words_outcome(recipient, sender, message, key, recipient_key, *options)
     else:
         outcome, error = unrouted_alert.message_outcome(recipient, sender, message, *review_send_options(key, recipient_key))
     # No result header can follow a delivery, and another sender of the key can still deliver it.
@@ -3085,7 +3091,7 @@ def review_delivery_key(source: Path, row: str, attempt: str, *, purpose: str = 
     return REVIEW_DELIVERY_KEY_PREFIX + hashlib.sha256(identity.encode()).hexdigest()
 
 
-def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], message: str | Callable[[], str], tries: int,
+def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], message: str | Callable[[], OutboundReviewMessage], tries: int,
                       pause: float, *, key: str,
                       skipped: set[staff.StaffId] | None = None,
                       pending_recipients: set[staff.StaffId] | None = None,
@@ -3100,7 +3106,8 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
         failures = []
         for target in remaining:
             try:
-                result = send_to_staff(target, sender, message() if callable(message) else message, key=key)
+                outbound = message() if callable(message) else OutboundReviewMessage(message)
+                result = outbound.send(target, sender, key)
                 if result == "pending":
                     if confirm:
                         failures.append(UnconfirmedDelivery(target, "The sender has not confirmed delivery."))
@@ -3238,9 +3245,32 @@ def check_review_question_source(page: ReviewPage, row: str, question: OpenQuest
 class OutboundReviewMessage:
     text: str = field(repr=False)
     token: str = field(default="", repr=False)
+    review_ask: str = ""
+
+    def send(self, recipient: staff.StaffId, sender: str, key: str) -> Literal["skipped", "pending"] | None:
+        if self.review_ask:
+            return send_to_staff(recipient, sender, self.text, key=key, review_ask=self.review_ask)
+        return send_to_staff(recipient, sender, self.text, key=key)
 
     def redact(self, error: str) -> str:
         return error.replace(self.token, "[reply token]") if self.token else error
+
+
+def native_ask_reference(page: UserQuestionPage, question: OpenQuestion) -> str:
+    """Name the saved Ask while the caller holds the delivery lock."""
+    try:
+        record = update_registration.read_question_record(page.review_list, page.saved["owner"])
+        events = review_events.decode(record.item.get("review_log", ""))
+    except (OSError, ValueError, update_registration.InputError) as error:
+        print(f"review-links question log {page.review_list}: {error}", file=sys.stderr)
+        return ""
+    for index in range(len(events) - 1, -1, -1):
+        event = events[index]
+        if event.who == "nate" and event.words.startswith("question: "):
+            if event.words.removeprefix("question: ").split() == question.text.split():
+                return f"{question.question_id}:{index}"
+            break
+    return ""
 
 
 def scoped_reply_message(key: str, proof: reply_tokens.ReplyTokenProof, prefix: str = "") -> OutboundReviewMessage:
@@ -3348,12 +3378,14 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
                     raise StaleQuestionAttempt("The Review question has a delivery result.")
                 started = True
             outbound = outbound_review_message(delivery)
+            if isinstance(page, UserQuestionPage) and page.saved.get("kind") == "question" and "scoped_reply" not in page.saved:
+                outbound = replace(outbound, review_ask=native_ask_reference(page, question))
 
     def send(recipient: staff.StaffId | MissingRecipient) -> DeliveryFailure | QuestionSendState:
         if isinstance(recipient, MissingRecipient):
             return DeliveryFailure(recipient, "no showrunner to send to")
         try:
-            outcome = send_to_staff(recipient, SENDER, outbound.text, key=key)
+            outcome = outbound.send(recipient, SENDER, key)
         except Exception as error:
             return DeliveryFailure(recipient, outbound.redact(str(error)))
         return QuestionSendState.UNKNOWN if outcome == "pending" else QuestionSendState.SENT
@@ -3432,25 +3464,29 @@ def deliver(delivery: MessageDelivery | NoMessageDelivery, status: DeliveryStatu
     _ = deliver_with_outcome(delivery, status)
 
 
-def studio_question_text(delivery: MessageDelivery, status: DeliveryStatus) -> str:
-    """Use the current reply ID while the caller holds the delivery lock."""
+def superseded_ask_message(original: str, current_words: str, command: str) -> str:
+    return original + SUPERSEDED_ASK_NOTICE + current_words + CURRENT_ASK_REPLY_HEADING + command
+
+
+def studio_question_message(delivery: MessageDelivery, status: DeliveryStatus
+                            ) -> tuple[str, OpenQuestion | NoQuestion]:
+    """Return the message and its reply target under the delivery lock."""
     page, message = delivery.page, delivery.message
     if not isinstance(page, UserQuestionPage) or page.saved.get("kind") != "question":
-        return message
+        return message, NoQuestion()
     question_id = page.saved.get("question_id", "")
     question = status.slots(page, page.review_list.stem).question
     if isinstance(question, OpenQuestion) and question.question_id == question_id:
-        return message
-    words, separator, command = message.rpartition("\nAnswer with this command:\n")
+        return message, question
+    words, separator, command = message.rpartition(ASK_REPLY_HEADING)
     if not separator:
-        return message
+        return message, NoQuestion()
     old_option = f" --question {shlex.quote(question_id)} "
     if isinstance(question, OpenQuestion) and old_option in command:
         current_option = f" --question {shlex.quote(question.question_id)} "
         command = command.replace(old_option, current_option, 1)
-        return (words + "\n\nA newer question superseded this question.\n"
-                + question.text + "\nAnswer the current question with this command:\n" + command)
-    return words + "\n\nThis question no longer accepts a reply."
+        return superseded_ask_message(words, question.text, command), question
+    return words + "\n\nThis question no longer accepts a reply.", NoQuestion()
 
 
 def defer_studio_review(status: DeliveryStatus, delivery: MessageDelivery, intent: DeliveryIntent,
@@ -3462,7 +3498,8 @@ def defer_studio_review(status: DeliveryStatus, delivery: MessageDelivery, inten
             if intent not in status.slots(page, row).intents():
                 retry = False
                 return DeliveryUnconfirmed()
-            alert_delivery = replace(delivery, message=studio_question_text(delivery, status))
+            message, _ = studio_question_message(delivery, status)
+            alert_delivery = replace(delivery, message=message)
             status.record_studio_failure_locked(alert_delivery, failures, tries)
     except (OSError, ValueError) as error:
         print(f"review-links delivery alert {row}: {error}", file=sys.stderr)
@@ -3529,12 +3566,15 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
     else:
         key = review_delivery_key(page.review_list, delivery.row, delivery.attempt)
 
-        def current_question_text() -> str:
+        def current_question_message() -> OutboundReviewMessage:
             with status.locked():
-                return studio_question_text(delivery, status)
+                message, question = studio_question_message(delivery, status)
+                reference = (native_ask_reference(page, question)
+                             if isinstance(page, UserQuestionPage) and isinstance(question, OpenQuestion) else "")
+                return OutboundReviewMessage(message, review_ask=reference)
 
         studio_ask = studio and isinstance(page, UserQuestionPage) and page.saved.get("kind") == "question"
-        message = current_question_text if studio_ask else outbound.text
+        message = current_question_message if studio_ask else outbound.text
         pending: set[staff.StaffId] = set()
         failures = (send_with_retries(SENDER, delivery.recipients, message, tries, pause,
                                        key=key, confirm=confirm, pending_recipients=pending) if delivery.recipients
@@ -4026,16 +4066,42 @@ def _save_and_file_change_reply(status: DeliveryStatus, page: ReviewPage, row: s
     return changed
 
 
-def sent_native_question(record: update_registration.QuestionRecord, key: str,
-                         question_id: str) -> OpenQuestion | AnsweredQuestion | NoQuestion:
-    """Recover an old ID from its delivered Review message."""
+def matching_legacy_asks(record: update_registration.QuestionRecord, members: staff.StaffSnapshot, key: str,
+                         command: str, asks: dict[int, str], messages: set[str]) -> list[int]:
+    from scripts.review_links import change_browser
+
+    route = change_browser.shown_question_route(record, members)
+    if not isinstance(route, change_browser.QuestionRoute):
+        return []
+    base_command = reply_command(key)
+    delayed_ending = " " + " ".join((CURRENT_ASK_REPLY_HEADING + command).split())
+    delayed = {message for message in messages if message.endswith(delayed_ending)}
+    matches: list[int] = []
+    earlier_blocks: list[str] = []
+    for index, words in asks.items():
+        message = change_browser.question_message("question", route.production.name, record.item["text"],
+                                                  route.relay.unit, words, key)
+        if (" ".join(message.replace(base_command, command).split()) in messages
+                or (delayed and any(" ".join(superseded_ask_message(block, words, command).split()) in delayed
+                                    for block in earlier_blocks))):
+            matches.append(index)
+        earlier_blocks.append(message.removesuffix(ASK_REPLY_HEADING + base_command))
+    return matches
+
+
+def sent_native_question(record: update_registration.QuestionRecord, key: str, question_id: str,
+                         members: staff.StaffSnapshot) -> OpenQuestion | AnsweredQuestion | NoQuestion:
+    """Recover an earlier Ask from its accepted Review message."""
     from scripts.message.review_hold import message_state_directory
 
     events = review_events.decode(record.item.get("review_log", ""))
-    asks = [index for index, event in enumerate(events)
-            if event.who == "nate" and event.words.startswith("question: ")]
-    command = "\nAnswer with this command:\n" + reply_command(key, question_id)
-    delivered: set[int] = set()
+    asks = {index: event.words.removeprefix("question: ").strip() for index, event in enumerate(events)
+            if event.who == "nate" and event.words.startswith("question: ")}
+    command = reply_command(key, question_id)
+    references: set[str] = set()
+    legacy_messages: set[str] = set()
+    reply_endings = tuple(" " + " ".join((heading + command).split())
+                          for heading in (ASK_REPLY_HEADING, CURRENT_ASK_REPLY_HEADING))
     try:
         with (message_state_directory() / "log.jsonl").open(encoding="utf-8") as log:
             for line in log:
@@ -4043,41 +4109,52 @@ def sent_native_question(record: update_registration.QuestionRecord, key: str,
                     continue
                 try:
                     entry = cast(object, json.loads(line))
-                    match entry:
-                        case {"from": sender, "outcome": "sent", "key": str(delivery_key),
-                              "time": str(stamp), "text": str(message)} if (
-                            sender == SENDER and delivery_key.startswith(REVIEW_DELIVERY_KEY_PREFIX)
-                            and message.rstrip().endswith(command)
-                        ):
-                            sent = datetime.fromisoformat(stamp)
-                        case _:
-                            continue
                 except ValueError:
                     continue
-                title, _, words = message.rstrip().removesuffix(command).partition("\n")
-                if not title.startswith("From the user (via Review), Ask question: "):
+                match entry:
+                    case {"from": str(sender), "outcome": "sent" | "queued" | "kept", "key": str(delivery_key),
+                          "text": str(message)} if sender == SENDER and delivery_key.startswith(REVIEW_DELIVERY_KEY_PREFIX):
+                        pass
+                    case _:
+                        continue
+                message = " ".join(message.split())
+                if not (message.startswith("From the user (via Review), Ask question: ")
+                        and message.endswith(reply_endings)):
                     continue
-                index = next((index for index in reversed(asks) if events[index].time <= sent), -1)
-                if index == -1:
-                    continue
-                prompt = " ".join(events[index].words.removeprefix("question: ").split())
-                body = words.partition("\n")[2] if words.startswith("For: ") else words
-                if prompt in (" ".join(words.split()), " ".join(body.split())):
-                    delivered.add(index)
+                match entry:
+                    case {"review_ask": str(reference)}:
+                        references.add(reference)
+                    case _:
+                        legacy_messages.add(message)
     except FileNotFoundError:
         pass
-    if len(delivered) != 1:
+
+    if references:
+        matches = [index for index in asks if f"{question_id}:{index}" in references]
+        if len(matches) != 1:
+            raise question_record.AnswerRefused("The recorded Ask ID does not identify one saved Ask.")
+    elif legacy_messages:
+        matches = matching_legacy_asks(record, members, key, command, asks, legacy_messages)
+        if not matches:
+            raise question_record.AnswerRefused("The delivered question does not match any saved Ask.")
+        if len(matches) > 1:
+            raise question_record.AnswerRefused("The delivered question matches more than one saved Ask.")
+    else:
         return NoQuestion()
-    start, = delivered
+
+    start, = matches
     end = next((index for index in asks if index > start), len(events))
-    prompt = events[start].words.removeprefix("question: ").strip()
-    positions = record.item.get("reply_log_positions", {})
-    for index, exchange in enumerate(record.item.get("followups", [])):
-        if start < positions.get(str(index), -1) < end and exchange["followup"].split() == prompt.split():
-            return AnsweredQuestion(question_id, exchange["followup"], exchange["reply"])
+    prompt = asks[start]
+    if not references:
+        positions = record.item.get("reply_log_positions", {})
+        for index, exchange in enumerate(record.item.get("followups", [])):
+            if start < positions.get(str(index), -1) < end and exchange["followup"].split() == prompt.split():
+                saved_id = exchange.get("question_id", "")
+                if saved_id and saved_id != question_id:
+                    raise question_record.AnswerRefused("The matching Ask already has a reply under a different ID.")
+                return AnsweredQuestion(question_id, exchange["followup"], exchange["reply"])
     superseded = "Superseded followup: " + " ".join(prompt.split())
-    if any(event.who == "nate" and " ".join(event.words.split()) == superseded
-           for event in events[start + 1:end]):
+    if any(event.who == "nate" and " ".join(event.words.split()) == superseded for event in events[start + 1:end]):
         return OpenQuestion(question_id, prompt, NoDelivery())
     return NoQuestion()
 
@@ -4088,8 +4165,11 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
     """Save a tracked reply and file it on the linked Studio item."""
     from scripts.review_links.answer_sources import file_saved_question
 
-    def reply_target(current: update_registration.QuestionRecord, slots: DeliverySlots,
-                     recovered: OpenQuestion | AnsweredQuestion | NoQuestion) -> OpenQuestion | AnsweredQuestion:
+    recovered_record: update_registration.QuestionRecord | None = None
+    recovered: OpenQuestion | AnsweredQuestion | NoQuestion = NoQuestion()
+
+    def reply_target(current: update_registration.QuestionRecord, slots: DeliverySlots) -> OpenQuestion | AnsweredQuestion:
+        nonlocal recovered_record, recovered
         for exchange in current.item.get("followups", []):
             if exchange.get("question_id") == question_id:
                 saved = AnsweredQuestion(question_id, exchange["followup"], exchange["reply"])
@@ -4098,6 +4178,9 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
             prompt = slots.earlier_questions.get(question_id)
             if prompt is not None:
                 return OpenQuestion(question_id, prompt, NoDelivery())
+            if current != recovered_record:
+                recovered = sent_native_question(current, key, question_id, members)
+                recovered_record = current
             if not isinstance(recovered, NoQuestion):
                 return status.question_for_reply(replace(slots, question=recovered), question_id, text)
         return status.question_for_reply(slots, question_id, text)
@@ -4114,12 +4197,7 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
 
     record = read_current()
     slots = status.slots(page, row)
-    recovered = NoQuestion()
-    try:
-        selected = reply_target(record, slots, recovered)
-    except question_record.AnswerRefused:
-        recovered = sent_native_question(record, key, question_id)
-        selected = reply_target(record, slots, recovered)
+    selected = reply_target(record, slots)
     if not text:
         raise update_registration.RegistrationFailure("reply", "the reply is empty")
     unavailable = (update_registration.review_console_reply(record, text, question_id)
@@ -4127,7 +4205,7 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
     with status.locked(), update_registration.wrap_question_locks(record.owner):
         current = read_current()
         slots = status.slots(page, row)
-        question = reply_target(current, slots, recovered)
+        question = reply_target(current, slots)
         latest = isinstance(slots.question, OpenQuestion) and slots.question.question_id == question_id
         changed = isinstance(question, OpenQuestion)
         if changed:
@@ -4139,6 +4217,7 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
             else:
                 current.item["followup"] = {"text": question.text, "sent": ""}
             update_registration.record_followup_reply(current.item, text, who, review_unavailable=unavailable)
+            assert "followups" in current.item and "answered_at" in current.item
             current.item["followups"][-1].update(question_id=question_id, replied_at=current.item["answered_at"])
             if not latest and pending is not None:
                 current.item["followup"] = pending

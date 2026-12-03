@@ -919,8 +919,13 @@ Review checks that the selected Question still matches the saved record before i
 The `answer-question` command rereads the selected Question file before draft review and under the owner lock.
 The command checks the record owner and the saved ID and refuses an unreadable target.
 A reply to an earlier Ask question keeps the latest question open.
-The original reply command can recover an earlier question ID from the message log.
-Review checks that the delivered message names the item and ID and that the question text matches a superseded question.
+The sender log records the question ID and the position of the Ask named by the reply command.
+Review uses sent, queued and kept entries to recover an earlier Ask.
+A recorded Ask ID identifies the Ask even if other Asks have the same words.
+For a legacy entry without a recorded ID, Review renders each saved Ask with the send formatter.
+Review compares the full message, including any routing line or delayed delivery notice, and normalizes only whitespace.
+Review refuses the legacy reply unless exactly one Ask matches.
+Review skips the write if that Ask already has the same answer, including a legacy answer without an ID.
 Ordinary reminders serve the owner's session; Review excludes them from items and counts.
 Questions without an owner remain visible under Owner unavailable.
 An owner id with no staff row also shows as Owner unavailable in the Owner menu and on each card.
