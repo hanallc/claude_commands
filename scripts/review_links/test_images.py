@@ -12,7 +12,7 @@ import threading
 import time
 import unittest
 from collections.abc import Callable, Iterator
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http.client import HTTPConnection, HTTPResponse
@@ -28,6 +28,7 @@ from scripts.review_links.browser_test_support import Chrome, assert_status_stat
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib import atomic_file, conf, file_lock, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.user_zone import shown_time
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send_result
 from scripts.notify import review
@@ -3201,32 +3202,172 @@ class ImagesServerTests(ImagesFixture):
             self.assertIn(marker, self.http("GET", images.PAGE_PATH)[2])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_approval_in_another_tab_preserves_unsent_feedback(self) -> None:
-        identity = self.register()["id"]
+    def test_refresh_drops_stale_drafts_without_a_retry(self) -> None:
         url = f"http://127.0.0.1:{self.port}{images.PAGE_PATH}"
         browser = Chrome(self.temporary)
         self.addCleanup(browser.close)
-        browser.navigate(url)
-        token = images.request_token(images.console_token(self.root), identity)
-        draft = "Keep these unsent words."
-        edit = r"""(()=>{
- const field=document.querySelector('[data-image-form] textarea');
+        other = self.register("Another picture")["id"]
+        other_draft = "Keep this other draft."
+        draft = "These words were not sent."
+        directory = images.images_root(self.root)
+        console_token = images.console_token(self.root)
+
+        def run(expression: str) -> object:
+            result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
+                                     "returnByValue": True}, browser.session)
+            self.assertNotIn("exceptionDetails", result, result)
+            return cast(dict[str, object], result["result"]).get("value")
+
+        def edit(picture: str, words: str) -> None:
+            _ = run(r"""(()=>{
+ const field=document.getElementById('feedback-'+PICTURE);
  field.value=DRAFT;
  field.dispatchEvent(new Event('input',{bubbles:true}));
-})()""".replace("DRAFT", json.dumps(draft))
-        result = browser.command("Runtime.evaluate", {"expression": edit}, browser.session)
-        self.assertNotIn("exceptionDetails", result, result)
-        body = urlencode({"image": identity, "token": token, "action": "approved", "feedback": "Looks good."})
-        self.assertEqual(self.http("POST", images.PAGE_PATH, body)[0], 200)
+})()""".replace("PICTURE", json.dumps(picture)).replace("DRAFT", json.dumps(words)))
+
         browser.navigate(url)
-        inspect = r"""(()=>{
- const root=document.querySelector('[data-images]'),field=root.querySelector('textarea');
- return {words:field?.value,readonly:field?.readOnly,pictures:root.querySelectorAll('[data-image],form').length};
-})()"""
-        result = browser.command("Runtime.evaluate", {"expression": inspect, "returnByValue": True}, browser.session)
-        self.assertNotIn("exceptionDetails", result, result)
-        self.assertEqual(cast(dict[str, object], result["result"]).get("value"),
-                         {"words": draft, "readonly": True, "pictures": 0})
+        edit(other, other_draft)
+        read_records = images.records
+
+        def read_without_complete_registration(root: Path, *, unavailable: set[str] | None = None
+                                               ) -> list[image_store.ImageRecord]:
+            if unavailable is not None:
+                unavailable.add("test registration read")
+            return read_records(root, unavailable=unavailable)
+
+        def refresh() -> None:
+            _ = run(r"""new Promise(resolve=>{
+ const list=document.querySelector('[data-images]');
+ const observer=new MutationObserver(()=>{
+  if (!list.isConnected) {observer.disconnect(); resolve();}
+ });
+ observer.observe(list.parentElement,{childList:true});
+ document.dispatchEvent(new Event('visibilitychange'));
+})""")
+
+        def reload_for_script_version() -> None:
+            # Mark the saved text as unchanged so the editable field permits the script reload.
+            _ = run(r"""(()=>{
+ const field=document.getElementById('feedback-'+OTHER);
+ field.defaultValue=field.value;
+})()""".replace("OTHER", json.dumps(other)))
+            with patch.object(images, "SCRIPT_VERSION", "discard-probe"):
+                browser.loaded.clear()
+                _ = run("document.dispatchEvent(new Event('visibilitychange'))")
+                deadline = time.monotonic() + 15
+                while not browser.loaded:
+                    _ = browser.read(deadline)
+                self.assertEqual(run("document.querySelector('[data-page-status]').dataset.scriptVersion"),
+                                 "discard-probe")
+
+        def inspect_draft(picture: str) -> object:
+            return run(r"""(()=>{
+ const root=document.querySelector('[data-images]');
+ const card=document.getElementById('feedback-'+PICTURE)?.closest('article');
+ const saved=JSON.parse(sessionStorage.getItem('images.answer-drafts:'+location.pathname) || '[]');
+ return {cards:root.querySelectorAll('article').length,
+         title:card?.querySelector('h2').textContent ?? null,
+         words:card?.querySelector('textarea').value ?? null,
+         readonly:card?.querySelector('textarea').readOnly ?? null,
+         buttons:[...card?.querySelectorAll('button') ?? []].map(button=>button.textContent),
+         other:document.getElementById('feedback-'+OTHER)?.value,
+         stored:saved.map(([id,draft])=>[id,draft.words])};
+})()""".replace("PICTURE", json.dumps(picture)).replace("OTHER", json.dumps(other)))
+
+        kept_drafts = [[other, other_draft]]
+        for source in ("removed", "inactive", "confirmed", "confirmed with an unmatched retry",
+                       "confirmed with an open question", "confirmed with a card render error"):
+            with self.subTest(source=source):
+                record = self.register("Target picture")
+                target = record["id"]
+                render_error = source == "confirmed with a card render error"
+                if render_error:
+                    record["registered_at"] = "2020-01-01T00:00:00+00:00"
+                    image_store.write_record(directory / target, record)
+                browser.navigate(url)
+                edit(target, draft)
+                token = images.request_token(console_token, target)
+                holds_retry = source == "confirmed with an unmatched retry"
+                live = source == "confirmed with an open question" or render_error
+                if holds_retry:
+                    _ = run(r"""(()=>{
+ const key='images.answer-drafts:'+location.pathname;
+ const drafts=JSON.parse(sessionStorage.getItem(key));
+ drafts.find(([id])=>id===PICTURE)[1].retryAction='feedback';
+ sessionStorage.setItem(key,JSON.stringify(drafts));
+})()""".replace("PICTURE", json.dumps(target)))
+                    browser.navigate(url)
+                if source == "removed":
+                    shutil.rmtree(directory / target)
+                elif source == "inactive":
+                    record["feedback_at"] = datetime.now(UTC).isoformat()
+                    image_store.write_record(directory / target, record)
+                else:
+                    if live:
+                        first = images.ask_question(self.root, target, "Which check passed?", self.status)
+                        change_page.deliver(first, self.status)
+                        images.answer_question(self.root, target, "Q1", "The first check passed.")
+                    body = urlencode({"image": target, "token": token, "action": "approved", "feedback": "Looks good."})
+                    self.assertEqual(self.http("POST", images.PAGE_PATH, body)[0], 200)
+                    if live:
+                        second = images.ask_question(self.root, target, "Which check is next?", self.status)
+                        with (patch.dict(os.environ, {"XDG_STATE_HOME": str(self.temporary / "xdg-state")}),
+                              patch.object(change_page, "send_question",
+                                           return_value=question_outcome("refused", "owner offline"))):
+                            change_page.deliver(second, self.status)
+                        page = self.http("GET", images.PAGE_PATH)[2].decode()
+                        self.assertIn(f'data-image="{target}"', page)
+                        self.assertIn('data-question="Q2"', page)
+                        confirmed = re.search(r'data-confirmed-drafts="([^"]+)"', page)
+                        assert confirmed is not None
+                        confirmed_drafts = cast(dict[str, object], json.loads(html.unescape(confirmed[1])))
+                        self.assertIn(token, confirmed_drafts)
+                    else:
+                        images.delete(self.root, target)
+
+                keeps_draft = holds_retry or live
+                if keeps_draft:
+                    kept_drafts.append([target, draft])
+                title = "Target picture" if live else f"Unsent feedback for picture {target}"
+                expected = {
+                    "cards": len(kept_drafts),
+                    "title": title if keeps_draft else None,
+                    "words": draft if keeps_draft else None,
+                    "readonly": holds_retry if keeps_draft else None,
+                    "buttons": ["Approved", "Send Feedback", "Ask question"] if live else [],
+                    "other": other_draft,
+                    "stored": kept_drafts,
+                }
+                if render_error:
+                    added = datetime.fromisoformat(record["registered_at"])
+
+                    def fail_target_time(value: datetime) -> str:
+                        if value == added:
+                            raise ValueError("The time zone is unavailable.")
+                        return shown_time(value)
+
+                    with patch.object(images, "shown_time", side_effect=fail_target_time):
+                        refresh()
+                    self.assertEqual(run(r"""(()=>{
+ const root=document.querySelector('[data-images]');
+ const unavailable=root.querySelector(':scope > [role=status]')?.textContent ?? '';
+ return [unavailable.includes('image '+PICTURE), !!JSON.parse(root.dataset.confirmedDrafts)[TOKEN]?.length];
+})()""".replace("PICTURE", json.dumps(target)).replace("TOKEN", json.dumps(token))), [True, True])
+                    after_error = cast(dict[str, object], inspect_draft(target))
+                    self.assertEqual(after_error["stored"], kept_drafts)
+                # Test the retry without a complete registration snapshot.
+                registration = (patch.object(images, "records", side_effect=read_without_complete_registration)
+                                if holds_retry else nullcontext())
+                with registration:
+                    refresh()
+                    self.assertEqual(inspect_draft(target), expected)
+                    browser.navigate(url)
+                    self.assertEqual(inspect_draft(target), expected)
+                    if not keeps_draft:
+                        refresh()
+                        self.assertEqual(inspect_draft(target), expected)
+                        reload_for_script_version()
+                        self.assertEqual(inspect_draft(target), expected)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_approved_images_stay_hidden_through_stale_refreshes_and_reload(self) -> None:
@@ -3471,7 +3612,7 @@ function refreshImages() {
         self.assertEqual(state, {"cards": [], "drafts": 0, "empty": "No images registered."})
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_a_card_without_a_picture_keeps_the_page_width(self) -> None:
+    def test_a_removed_picture_leaves_an_empty_list_at_full_width(self) -> None:
         identity = self.register()["id"]
         browser = Chrome(self.temporary)
         self.addCleanup(browser.close)
@@ -3499,13 +3640,13 @@ function refreshImages() {
                 while not browser.loaded:
                     _ = browser.read(deadline)
                 shown = run(r"""(()=>{
- const card=document.querySelector('[data-images] article'), title=card.querySelector('h2');
- return [title.textContent, Math.round(card.getBoundingClientRect().width),
-         Math.round(title.getBoundingClientRect().height/parseFloat(getComputedStyle(title).lineHeight))];
+ const root=document.querySelector('[data-images]');
+ const stored=sessionStorage.getItem('images.answer-drafts:'+location.pathname);
+ return [root.querySelectorAll('article,button').length, stored, Math.round(root.getBoundingClientRect().width)];
 })()""")
                 self.assertIsInstance(shown, list)
-                title, width, lines = cast(list[object], shown)
-                self.assertEqual((title, lines), (f"Picture {identity}", 1))
+                controls, stored, width = cast(list[object], shown)
+                self.assertEqual((controls, stored), (0, None))
                 self.assertGreaterEqual(cast(int, width), min(680, viewport - 64))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")

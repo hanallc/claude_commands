@@ -630,8 +630,13 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
     list_records = ImageListRecords()
     directory = images_root(root)
     unavailable: set[str] = set()
-    for record in records(root, unavailable=unavailable):
+    registered = records(root, unavailable=unavailable)
+    complete_registration_read = not unavailable
+    registered_tokens: list[str] = []
+    for record in registered:
         identity = record["id"]
+        image_token = request_token(token, identity)
+        registered_tokens.append(image_token)
         if identity in held:
             continue
         try:
@@ -640,7 +645,6 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                 cards.append(card(record, token, members, rows, names, open_questions=review.open_questions,
                                   directory=directory, list_records=list_records, confirmed=confirmed))
             else:
-                image_token = request_token(token, identity)
                 suppress_drafts.add(image_token)
                 if review.open_questions:
                     waiting.append(identity)
@@ -660,6 +664,8 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
     refresh_seconds = settings.number("page_refresh_seconds")
     waiting_text = page_frame.QUESTION_WAITING.format(owner_role="owner")
     request_timeout = settings.whole("page_request_timeout_seconds")
+    registration_snapshot = (f' data-registered-image-tokens="{" ".join(registered_tokens)}"'
+                             if complete_registration_read else '')
     content = (STYLE + page_frame.title("Mockups", "images", SCRIPT_VERSION)
                + page_frame.action_failure("image-action-failure")
                + f'<p hidden data-image-waiting role="status">{waiting_text}</p>'
@@ -667,6 +673,7 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                + f'<div><div data-images data-refresh-seconds="{refresh_seconds}"'
                + f' data-handled-answers="{" ".join(handled)}"'
                + f' {card_motion.attributes()} data-request-timeout-seconds="{request_timeout}"'
+               + registration_snapshot
                + f' data-suppress-drafts="{" ".join(sorted(suppress_drafts))}"'
                + f' data-inactive-drafts="{" ".join(sorted(inactive_drafts))}"'
                + f' data-confirmed-drafts="{html.escape(json.dumps(confirmed), quote=True)}"'
@@ -1139,6 +1146,8 @@ function restoreForms(root, previous = []) {
   const editable = new Map(), attempts = new Set();
   const suppressed = new Set((root.dataset.suppressDrafts || '').split(' '));
   const inactive = new Set((root.dataset.inactiveDrafts || '').split(' '));
+  const registration = root.dataset.registeredImageTokens;
+  const registered = registration === undefined ? null : new Set(registration.split(' '));
   const confirmed = JSON.parse(root.dataset.confirmedDrafts || '{}');
   for (const form of forms(root)) {
     const image = imageId(form), key = attemptKey(form), state = pictureState(image);
@@ -1173,8 +1182,13 @@ function restoreForms(root, previous = []) {
         cleared = true;
       }
     }
-    const draft = state.draft;
     let form = editable.get(image);
+    if (!form && state.draft && !state.draft.retryAction && !state.attempts.size) {
+      const {token} = state.draft;
+      const removed = registered && !registered.has(token) && !suppressed.has(token);
+      if (removed || inactive.has(token)) clearDraft(state);
+    }
+    const draft = state.draft;
     if (draft && !form && (draft.words || draft.retryAction || state.draftError)) {
       const template = document.querySelector('[data-image-draft-template]').content;
       if (inactive.has(draft.token) || confirmed[draft.token]?.length) {

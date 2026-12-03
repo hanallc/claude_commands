@@ -2150,7 +2150,8 @@ If a save fails, the List reads the item's current tags.
 The editor shows a save error only for the latest edit.
 
 Each item shows under one Show chip.
-New, Working, Delivered and Closed follow the state. Needs me, Blocked and Paused follow the marks.
+New, Working, Delivered and Closed follow the saved state. Needs me, Blocked and Paused follow the marks.
+A Paused mark on a Working item keeps it out of the Working count, including when a producer owes a follow-up.
 Answered includes items with New answer and Answered Question items.
 New also holds Scheduled items, because no one works on them before their start time.
 The scheduler sets Working at the start time.
@@ -2364,7 +2365,9 @@ A segment wraps within a word only if the segment exceeds the available width.
 The Owner menu includes record owners without a current staff row.
 The Producer menu beside it lists each producer that a record names.
 An address with a producer that no record names shows all producers.
-The State column shows the saved state of each item.
+The State column shows the saved state of each item. A Paused mark replaces the Working pill.
+The expanded item and the item on the Delivered page use the same pill.
+State sorting and search use the displayed state for paused work.
 Closing an item clears its unread mark.
 An older address with `show=done` or `state=Closed` opens Closed.
 An older address with `show=unread` or `unread=1` opens All and ignores the retired Unread only filter.
@@ -3637,8 +3640,13 @@ The tab sends each request ID with the generation of the server that served its 
 A server restart loses the receipts.
 The new server acknowledges a request for an earlier generation when the request never reached it, so the snapshot shows its result.
 Mockups and Review check the script version before the snapshot sequence so a rollback can reload the page.
-A reload restores the drafts, including drafts for removed pictures.
-The card list keeps its column when no picture card is left, so a draft card for a removed picture keeps the full width.
+A refresh or reload preserves the draft on an editable card, even when the snapshot confirms an earlier answer.
+For a picture without an editable card, the page clears a draft without a retry if the snapshot marks the picture inactive.
+A complete registration snapshot also clears such a draft when the picture is missing and the snapshot does not suppress it.
+If a card fails to render, its earlier answer confirmation does not clear the draft.
+The page clears the draft from memory and session storage without showing a card or sending a request.
+A draft with an unmatched retry can still show its words in a read-only **Unsent feedback** card.
+The card list keeps its column when the list has no pictures.
 If draft storage fails, the page keeps the drafts in memory and blocks automatic reloads.
 While one request is active for a picture, its submit buttons are disabled.
 The buttons remain disabled until response handling and card removal finish.
