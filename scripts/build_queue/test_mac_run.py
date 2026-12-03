@@ -702,12 +702,18 @@ sys.exit(71)
         connection = eligibility.SshConnectionSettings("fixture-mac", 1, 1, UNREACHABLE_WAIT_FIXTURE_SECONDS)
         with mock.patch.object(eligibility, "read_connection_settings", return_value=connection), \
                 mock.patch.object(offload, "check_leftovers", return_value=offload.LeftoversEnded()) as check:
+            before = cast(dict[str, object], json.loads(path.read_text()))
             with copies.remote_host_lease("fixture-mac", exclusive=True):
                 build_targets.cleanup_refused_claims(target, args, session=NoOwningSession())
             check.assert_not_called()
             given, = claim_state.read_claims(self.paths)
             self.assertEqual(claim_state.claim_identity(given.record), claim_state.claim_identity(saved.record))
             self.assertEqual((given.record["pid"], given.record["proc_start"]), (waiting.pid, "ended"))
+            after = cast(dict[str, object], json.loads(path.read_text()))
+            changed = {"pid", "proc_start", "cleanup_pending", "cleanup_given_back", "cleanup_request_id",
+                       "cleanup_previous_pid", "cleanup_previous_proc_start"}
+            self.assertEqual({key: value for key, value in after.items() if key not in changed},
+                             {key: value for key, value in before.items() if key not in changed})
             build_targets.cleanup_refused_claims(target, args, session=NoOwningSession())
         folder = offload.fixed_folder_record(claim_state.ClaimIdentity("old", "old-episode", "old-attempt"),
                                             "mac", path.stem)

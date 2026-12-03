@@ -3622,9 +3622,42 @@ fi
                 check.assert_not_called()
                 self.paths.claims.rmdir()
 
-    def test_returned_claim_without_saved_origin_releases_on_the_next_pass(self) -> None:
-        path, _ = self.saved_mirror_claim(mac_watch_origin=None, cleanup_pending=True,
-                                          cleanup_previous_pid=41, cleanup_previous_proc_start="ended-owner")
+        _ = write_config_fixture(self.root / "mac_test.conf",
+                                 "host=config-mac\nmirror_root=~/.new/mirrors\nclaim_idle_minutes=15\n")
+        known = {"mirror_root": self.original_root, "machine_id": self.machine_id}
+        for origin, active_root, released in ((known, "", True), (known, self.original_root, False),
+                                               (None, self.original_root, False)):
+            with self.subTest(returned_origin=origin, active_root=active_root):
+                path, fence = self.saved_mirror_claim(mac_watch_origin=origin, cleanup_pending=True,
+                                                      cleanup_given_back=True)
+                fence.parent.mkdir(parents=True, exist_ok=True)
+                fence.touch()
+                with mock.patch.dict(os.environ, {"WATCH_ACTIVE_ROOT": active_root}), \
+                     self.watch_mirror(mac_test.MacIdle()) as check:
+                    output = self.watch_once()
+                self.assertEqual(path.exists(), not released, output)
+                self.assertEqual(fence.exists(), not released, output)
+                if origin is None:
+                    check.assert_not_called()
+                    record = cast(dict[str, object], json.loads(path.read_text()))
+                    expired = mac_test.timestamp(self.now - timedelta(minutes=15))
+                    _ = path.write_text(json.dumps({**record, "idle_since": expired}))
+                    with self.watch_mirror(mac_test.MacIdle()) as check:
+                        output = self.watch_once()
+                    self.assertFalse(path.exists())
+                    self.assertIn("nothing ran on the Mac for 15 minutes", output)
+                    check.assert_not_called()
+                else:
+                    check.assert_called_once()
+                path.unlink(missing_ok=True)
+                fence.unlink(missing_ok=True)
+                self.paths.claims.rmdir()
+
+    def test_returned_claim_with_saved_origin_releases_on_the_next_pass(self) -> None:
+        path, fence = self.saved_mirror_claim(cleanup_pending=True, cleanup_previous_pid=41,
+                                              cleanup_previous_proc_start="ended-owner")
+        fence.parent.mkdir(parents=True, exist_ok=True)
+        fence.touch()
         args = mac_test.CliArguments()
         args.pid = os.getpid()
         args.claim_id, args.episode, args.attempt = "fixture-claim", "fixture-episode", "fixture-attempt"

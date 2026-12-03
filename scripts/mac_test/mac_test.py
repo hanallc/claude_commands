@@ -1795,8 +1795,7 @@ def watch_claim(
     if "remote_host" in run:
         saved = claim_state.saved_mac_repository(run)
         origin = run.get("mac_watch_origin") if isinstance(saved, claim_state.MacMirrorIdentity) else None
-        check_mirror = ((origin is not None or run.get("cleanup_given_back") is True)
-                        and recoverable_kept_claim(run))
+        check_mirror = origin is not None and recoverable_kept_claim(run)
         idle_expired = isinstance(activity, MacIdle) and claim_idle_expired(run, claim.path, config, now)
         if not check_mirror and not idle_expired:
             return apply_claim_activity(paths, config, claim, activity, now, holds, release_remote=False)
@@ -2903,6 +2902,8 @@ def release_exact_claims(
                 else:
                     command = ""
                 origin = record.get("mac_watch_origin") if isinstance(saved, claim_state.MacMirrorIdentity) else None
+                if watched_claim is not None and origin is None:
+                    return ClaimReleaseRefused("the saved Mac or mirror is unavailable", idle_only=True)
                 if watched_claim is not None and origin is not None:
                     machine_id = origin["machine_id"]
                     root = MacMirrorRoot(origin["mirror_root"])
@@ -2911,13 +2912,6 @@ def release_exact_claims(
                                                                 fence=fence, observe=True, mirror_root=root)
                     command = offload.start_fence_command(identity, paths.target, settle=True, scope_key=scope_key,
                         report_holders=True, leftover_observation=(observation, connection.leftover_timeout_s, machine_id))
-                elif watched_claim is not None:
-                    if record.get("cleanup_given_back") is not True:
-                        return ClaimReleaseRefused("the saved Mac or mirror is unavailable", idle_only=True)
-                    fence = offload.start_fence_command(identity, paths.target, settle=True, scope_key=scope_key)
-                    folder = offload.fixed_folder_record(identity, paths.target, scope_key)
-                    command = fence + " || exit $?\n" + offload.leftover_check_script(
-                        offload.mac_cleanup_scope(saved), paths.target, observe=True, saved_folder=folder)
                 elif fence_pending:
                     if isinstance(remote_work, EndStoppedWork):
                         # The suffix preserves the final newline in command substitution.
@@ -2953,7 +2947,7 @@ def release_exact_claims(
                             identity_reply + machine_id, f"dispatch_start_settled={key}", *receipt]:
                         return ClaimReleaseRefused(watched_mirror_refusal(record, identity, observed),
                                                    fence_holders=held_fence_holders(identity, observed.output))
-                elif fence_pending or watched_claim is not None:
+                elif fence_pending:
                     reason = offload.start_fence_reason(identity, observed.output)
                     if reason is not None:
                         return ClaimReleaseRefused(reason)

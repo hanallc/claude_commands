@@ -1181,6 +1181,14 @@ def published_wait_identity(path: str, session: SubmittingSession) -> claim_stat
     return claim_state.ClaimIdentity(claim_id, episode, attempt)
 
 
+def _still_owns_cleanup_claim(path: Path, record: claim_state.RemoteJobClaim) -> bool:
+    from scripts.mac_test import mac_test
+
+    current = mac_test.read_run(path)
+    return (isinstance(current, dict) and "cleanup_previous_pid" in current
+            and mac_test.same_cleanup_claim(current, record))
+
+
 def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: SubmittingSession) -> None:
     """Recover retained cleanup ownership without granting permission to execute."""
 
@@ -1266,10 +1274,10 @@ def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: Su
             except (OSError, conf.Unusable, copies.CopyError) as error:
                 print(f"build targets: {target.name}: cleanup unavailable: {error}", file=sys.stderr)
             finally:
-                if return_claim:
+                if return_claim and _still_owns_cleanup_claim(claim.path, record):
                     with redirect_stdout(io.StringIO()):
                         status = mac_test.command_give_back(release, paths)
-                    if status != 0:
+                    if status != 0 and _still_owns_cleanup_claim(claim.path, record):
                         raise OSError(f"{target.name}: could not return kept claim {release.claim_id}")
 
 

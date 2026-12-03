@@ -2683,7 +2683,12 @@ finish_hold_wait() {
     collect_hold_wait
     if [[ -n "${TOKEN_WAIT_ENTRY:-}" ]]; then rm -f -- "$TOKEN_WAIT_ENTRY"; fi
     if [[ -n "$HOLD_WAIT_DIR" ]]; then
-        remove_tool_folder "hold-wait folder removal" "$HOLD_WAIT_DIR"
+        if (( ${1:-0} == 0 )); then
+            remove_tool_folder "hold-wait folder removal" "$HOLD_WAIT_DIR"
+        else
+            find "$HOLD_WAIT_DIR" -mindepth 1 -maxdepth 1 \
+                ! -name ssh-reservation ! -name ssh-reservation.identity -exec rm -rf -- {} + || true
+        fi
         HOLD_WAIT_DIR=""
     fi
     [[ -z "${VERIFY_HELPER_LOCK:-}" ]] || rm -f -- "$VERIFY_HELPER_LOCK"
@@ -3702,22 +3707,31 @@ release_wait_claim() {
     [[ -n "${HOLD_WAIT_DIR:-}" ]] || return 0
     local claim_id="" episode="" attempt="" claim_session="" target="" answer="" status=0
     if [[ -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then
-        IFS=$'\t' read -r claim_id episode attempt claim_session < "$HOLD_WAIT_DIR/ssh-reservation.identity" || return $?
-        if [[ ! -s "$HOLD_WAIT_DIR/ssh-reservation" ]]; then
+        if ! IFS=$'\t' read -r claim_id episode attempt claim_session < "$HOLD_WAIT_DIR/ssh-reservation.identity"; then
+            echo 'verify.sh: cannot read the reservation identity for give-back' >&2
+            status=1
+        elif [[ ! -s "$HOLD_WAIT_DIR/ssh-reservation" ]]; then
             echo 'verify.sh: the saved reservation has no target for give-back' >&2
-            return 12
-        fi
-        IFS=$'\t' read -r target _ < "$HOLD_WAIT_DIR/ssh-reservation" || return $?
-        if [[ -z "$target" || -z "$claim_id" || -z "$episode" || -z "$attempt" ]]; then
+            status=12
+        elif ! IFS=$'\t' read -r target _ < "$HOLD_WAIT_DIR/ssh-reservation"; then
+            echo 'verify.sh: cannot read the reservation target for give-back' >&2
+            status=1
+        elif [[ -z "$target" || -z "$claim_id" || -z "$episode" || -z "$attempt" ]]; then
             echo 'verify.sh: the saved reservation has an incomplete claim identity' >&2
-            return 12
+            status=12
+        else
+            answer="$(verify_helper "$MAC_TEST_SCRIPT" give-back --pid $$ --claim-id "$claim_id" \
+                --episode "$episode" --attempt "$attempt" --target "$target" 2>&1)" || status=$?
+            if (( status == 12 )) && [[ "$answer" == "cannot give back: process $$ holds no taken-over claim" ]]; then
+                status=0
+            elif (( status != 0 )); then
+                printf 'verify.sh: Mac claim give-back failed: %s\n' "${answer:-exit $status}" >&2
+            fi
         fi
-        answer="$(verify_helper "$MAC_TEST_SCRIPT" give-back --pid $$ --claim-id "$claim_id" \
-            --episode "$episode" --attempt "$attempt" --target "$target" 2>&1)" || status=$?
-        if (( status != 0 )) && ! {
-            (( status == 12 )) && [[ "$answer" == "cannot give back: process $$ holds no taken-over claim" ]];
-        }; then
-            printf 'verify.sh: Mac claim give-back failed: %s\n' "${answer:-exit $status}" >&2
+        if (( status != 0 )); then
+            PLACEMENT_FAILED=1
+            # A step subshell must report the failure to the parent before it caches a verdict.
+            : > "$HOLD_WAIT_DIR/claim-give-back-failed" || true
             return "$status"
         fi
         verify_helper "$BUILD_TARGETS_SCRIPT" release-wait --pid $$ --claim-id "$claim_id" \
@@ -4505,6 +4519,7 @@ user_clock() {
 
 cache_record() {
     local kind=$1 repeat=$2 host=${3:-} key verb=passed other=fail key_options=()
+    [[ -z "${HOLD_WAIT_DIR:-}" || ! -e "$HOLD_WAIT_DIR/claim-give-back-failed" ]] || return 1
     [[ "$CMD" != lint || ( ! -s "${NATEDEV_FOLLOWUP_FILE:-}" && "${LINT_USED_DUAL_JUDGMENT:-0}" == 0 ) ]] || return 1
     # A lost token gives no verdict about the tree.
     (( EXIT_STATUS != 125 )) || return 1
@@ -4639,12 +4654,10 @@ export BUILDLOG_HOLD_WAITER_FILE="$HOLD_WAIT_DIR/waiter"
 export BUILDLOG_CHECK_FAILED_FILE="$HOLD_WAIT_DIR/check-failed"
 trap 'hold_status=$?
     interrupt_hold_wait
-    if release_wait_claim; then
-        finish_hold_wait
-    else
-        release_status=$?
-        if (( hold_status == 0 )); then hold_status=$release_status; fi
-    fi
+    release_status=0
+    release_wait_claim || release_status=$?
+    if (( hold_status == 0 )); then hold_status=$release_status; fi
+    finish_hold_wait "$release_status"
     remove_step_record
     finish_verify_run "$hold_status"
     finish_verify_script_pin
@@ -5428,7 +5441,7 @@ fi
 # or is interrupted still hands the token back instead of leaving its peers to
 # wait out the hold.
 verify_cleanup() {
-    local status=$1 outcome=ran code="${EXIT_STATUS}"
+    local status=$1 outcome=ran release_status=0
     if [[ "$EXIT_STATUS" == "$TREE_CHANGED_STATUS" ]]; then status=cancelled; fi
     if [[ -n "${DOC_COPY_OWNER_PID:-}" ]]; then step_close_checkout stop; fi
     if [[ -n "${COPY_RUN_WATCH_PID:-}" ]]; then collect_child "$COPY_RUN_WATCH_PID" TERM; fi
@@ -5440,6 +5453,11 @@ verify_cleanup() {
     fi
     stop_copy_watch || true
     if [[ "$status" != interrupted ]]; then interrupt_hold_wait; fi
+    release_wait_claim || release_status=$?
+    if (( release_status != 0 && EXIT_STATUS == 0 )); then
+        EXIT_STATUS=$release_status
+        status=error
+    fi
     finish_run "${status}" || true
     # finish_run notes only a run with a record log; every other call is noted
     # here (note_event notes a call once). Its build time is unknown.
@@ -5448,16 +5466,10 @@ verify_cleanup() {
         cancelled) outcome=cancelled ;;
         interrupted) outcome=interrupted ;;
     esac
-    note_event "${outcome}" "${RUN_STARTED}" $(( SECONDS - RUN_STARTED )) "" 0 "${code}" || true
+    note_event "${outcome}" "${RUN_STARTED}" $(( SECONDS - RUN_STARTED )) "" 0 "${EXIT_STATUS}" || true
     finish_hana_gpu_cost
     apply_placement_outcome
-    local release_status=0
-    release_wait_claim || release_status=$?
-    if (( release_status == 0 )); then
-        finish_hold_wait
-    elif (( EXIT_STATUS == 0 )); then
-        EXIT_STATUS=$release_status
-    fi
+    finish_hold_wait "$release_status"
     [[ -z "${MEM_KILL_FILE:-}" ]] || rm -f "$MEM_KILL_FILE"
     [[ -z "${MEM_KILL_FILE:-}" ]] || rm -f "${MEM_KILL_FILE}.stopped"
     if [[ "${ACTIVITY_ACTIVE}" -eq 1 ]]; then
