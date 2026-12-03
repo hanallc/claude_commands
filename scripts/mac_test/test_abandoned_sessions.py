@@ -1,5 +1,6 @@
 """Check the build-log record for abandoned compiler sessions."""
 
+from contextlib import suppress
 import fcntl
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import tempfile
 import time
 import unittest
 from typing import override
+from unittest import mock
 
 from scripts.buildlog import store
 from scripts.mac_test.abandoned_sessions import removal_script
@@ -193,6 +195,7 @@ class AbandonedSessionTests(unittest.TestCase):
     def assert_shim_paths(self, pid: int) -> None:
         lsof = shutil.which("lsof")
         proc = Path(f"/proc/{pid}")
+        open_paths: list[Path]
         if lsof is not None:
             result = subprocess.run(
                 [lsof, "-n", "-P", "-p", str(pid), "-Ffn"],
@@ -204,12 +207,40 @@ class AbandonedSessionTests(unittest.TestCase):
             open_paths = [Path(field[1:]) for field in fields if field.startswith("n/")]
         elif Path("/proc/self/cwd").is_symlink():
             self.assertEqual((proc / "cwd").readlink(), Path("/"))
-            open_paths = [fd.readlink() for fd in (proc / "fd").iterdir()]
+            open_paths = []
+            for fd in (proc / "fd").iterdir():
+                with suppress(FileNotFoundError):
+                    open_paths.append(fd.readlink())
         else:
             return
 
         mirror = self.mirror.resolve()
         self.assertEqual([path for path in open_paths if path.is_absolute() and path.resolve().is_relative_to(mirror)], [])
+
+    @unittest.skipUnless(Path("/proc/self/cwd").is_symlink(), "The test needs proc descriptor links.")
+    def test_shim_path_check_skips_a_closed_descriptor_and_rejects_an_open_mirror_file(self) -> None:
+        proc = Path(f"/proc/{os.getpid()}")
+        readlink = Path.readlink
+        with Path(os.devnull).open("rb") as transient:
+            descriptor = proc / "fd" / str(transient.fileno())
+
+            def close_after_listing(path: Path) -> Path:
+                if path == proc / "cwd":
+                    return Path("/")
+                if path == descriptor and not transient.closed:
+                    transient.close()
+                return readlink(path)
+
+            with (mock.patch.object(shutil, "which", return_value=None),
+                  mock.patch.object(Path, "readlink", autospec=True, side_effect=close_after_listing)):
+                self.assert_shim_paths(os.getpid())
+                self.assertTrue(transient.closed)
+
+                retained = self.target / "open-file"
+                retained.touch()
+                with retained.open("rb"), self.assertRaises(AssertionError) as refusal:
+                    self.assert_shim_paths(os.getpid())
+                self.assertIn(str(retained), str(refusal.exception))
 
     def test_recorder_releases_listed_lease_before_python_starts(self) -> None:
         session, _lock = self.create_session("old")
