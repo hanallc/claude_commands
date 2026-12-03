@@ -1231,24 +1231,62 @@ done
     def test_newer_probe_failure_takes_precedence_over_saved_mac_work(self) -> None:
         claim = self.claim(working=True)
         row = mac_idle.read_record(claim)
-        row.update(proc_start="ended-owner", cleanup_pending=True)
-        mac_idle.write_record(claim, row)
         observed = 1660
-        with (mock.patch.object(mac_test, "check_mac_activity", return_value=mac_test.MacActive(1, 1)),
-              mock.patch.object(mac_test, "utc_now", return_value=datetime.fromtimestamp(observed, timezone.utc))):
-            self.assertTrue(mac_test.claim_watch_pass(mac_test.StatePaths(self.paths.mac_state), mac_test.read_config()))
-
+        paths = mac_test.StatePaths(self.paths.mac_state)
+        config = mac_test.read_config()
         probe = self.paths.mac_state / "failed_probe"
         backoff = self.paths.mac_state / "unreachable_until"
-        for marker, content, expected in ((probe, "failed", mac_idle.MacUnreachable(0)),
-                                           (backoff, "1800", mac_idle.MacUnreachable(1800))):
-            with self.subTest(marker=marker.name):
-                _ = marker.write_text(content)
-                os.utime(marker, (observed - 1, observed - 1))
-                self.assertIsInstance(mac_idle.mac_work(self.paths, 1720), mac_idle.NatedevJobOnMac)
-                os.utime(marker, (observed + 1, observed + 1))
-                self.assertEqual(mac_idle.mac_work(self.paths, 1720), expected)
-            marker.unlink()
+        for holder in (row, {**row, "proc_start": "ended-owner", "cleanup_pending": True}):
+            mac_idle.write_record(claim, holder)
+            with (mock.patch.object(mac_test, "check_mac_activity", return_value=mac_test.MacActive(1, 1)),
+                  mock.patch.object(mac_test, "utc_now", return_value=datetime.fromtimestamp(observed, timezone.utc))):
+                self.assertTrue(mac_test.claim_watch_pass(paths, config))
+            for marker, content, expected in ((probe, "failed", mac_idle.MacUnreachable(0)),
+                                               (backoff, "1800", mac_idle.MacUnreachable(1800))):
+                with self.subTest(marker=marker.name, owner=holder["proc_start"]):
+                    _ = marker.write_text(content)
+                    os.utime(marker, (observed - 1, observed - 1))
+                    self.assertIsInstance(mac_idle.mac_work(self.paths, 1720), mac_idle.NatedevJobOnMac)
+                    os.utime(marker, (observed + 1, observed + 1))
+                    self.assertEqual(mac_idle.mac_work(self.paths, 1720), expected)
+                marker.unlink()
+
+    def test_failure_after_the_work_probe_takes_precedence_over_its_sample(self) -> None:
+        claim = self.claim(working=True)
+        row = mac_idle.read_record(claim)
+        row.update(proc_start="ended-owner", cleanup_pending=True)
+        mac_idle.write_record(claim, row)
+        now = 1660
+
+        def check(config: mac_test.MacTestConfig, host: str) -> mac_test.MacActivity:
+            nonlocal now
+            self.assertEqual(host, config.host)
+            now += 2
+            marker = self.paths.mac_state / "failed_probe"
+            _ = marker.write_text("failed\n")
+            os.utime(marker, (now - 1, now - 1))
+            return mac_test.MacActive(1, 1)
+
+        with (mock.patch.object(mac_test, "check_mac_activity", side_effect=check),
+              mock.patch.object(mac_test, "utc_now", side_effect=lambda: datetime.fromtimestamp(now, timezone.utc))):
+            self.assertTrue(mac_test.claim_watch_pass(mac_test.StatePaths(self.paths.mac_state), mac_test.read_config()))
+        self.assertEqual(mac_idle.mac_work(self.paths, now), mac_idle.MacUnreachable(0))
+
+    def test_work_on_a_previous_host_leaves_the_current_mac_unreachable(self) -> None:
+        claim = self.claim(working=True)
+        row = mac_idle.read_record(claim)
+        row.update(remote_host="previous-mac", proc_start="ended-owner", cleanup_pending=True)
+        mac_idle.write_record(claim, row)
+        marker = self.paths.mac_state / "failed_probe"
+        _ = marker.write_text("failed\n")
+        os.utime(marker, (1659, 1659))
+
+        with (mock.patch.object(mac_test, "check_mac_activity", return_value=mac_test.MacActive(1, 1)) as check,
+              mock.patch.object(mac_test, "utc_now", return_value=datetime.fromtimestamp(1660, timezone.utc))):
+            config = mac_test.read_config()
+            self.assertTrue(mac_test.claim_watch_pass(mac_test.StatePaths(self.paths.mac_state), config))
+            check.assert_called_once_with(config, "previous-mac")
+        self.assertEqual(mac_idle.mac_work(self.paths, 1720), mac_idle.MacUnreachable(0))
 
     def test_dead_process_claim_is_free_and_live_remote_holder_is_busy(self) -> None:
         _ = self.claim(working=True, remote=False)
