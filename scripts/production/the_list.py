@@ -23,7 +23,8 @@ import threading
 from bisect import bisect_right
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
-from dataclasses import dataclass, replace
+from contextvars import ContextVar
+from dataclasses import dataclass, fields as data_fields, replace
 from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
 from enum import Enum, StrEnum
 from functools import cache, partial
@@ -33,7 +34,7 @@ from itertools import chain, dropwhile, islice, takewhile
 from pathlib import Path
 from tempfile import TemporaryFile
 from time import monotonic
-from typing import IO, TYPE_CHECKING, ClassVar, Literal, NewType, TypedDict, cast
+from typing import IO, TYPE_CHECKING, ClassVar, Literal, Never, NewType, TypedDict, cast
 from unicodedata import category
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -3110,13 +3111,86 @@ def _item_record(item: ListItem) -> record_store.RecordText:
     return record_store.RecordText(fields, body)
 
 
+@dataclass(frozen=True)
+class _PublishedListWrite:
+    store: record_store.NumberedRecords
+    path: Path
+    original: bytes | None
+    saved: bytes | None
+    added_reviews: tuple[str, ...]
+
+
+_publication_writes: ContextVar[list[_PublishedListWrite] | None] = ContextVar(
+    "change review List writes", default=None)
+_PUBLICATION_ROLLBACK_SOURCE = "change review rollback"
+
+
+def _list_record_bytes(path: Path) -> bytes | None:
+    return path.read_bytes() if record_store.saved_path_exists(path) else None
+
+
+@contextmanager
+def rollback_published_changes() -> Generator[None]:
+    """Restore List records written by a failed Review publication."""
+    parent = _publication_writes.get()
+    writes: list[_PublishedListWrite] = []
+    token = _publication_writes.set(writes)
+    try:
+        yield
+    except BaseException as error:
+        failures: list[str] = []
+        _publication_writes.reset(token)
+        token = _publication_writes.set(None)
+        for write in reversed(writes):
+            path = write.path
+            try:
+                with write.store.locked():
+                    current = _list_record_bytes(path)
+                    if current == write.original:
+                        continue
+                    if current != write.saved:
+                        if current is None:
+                            continue
+                    elif write.original is None:
+                        path.unlink()
+                        sync_folder(path.parent)
+                        continue
+                    else:
+                        write_bytes_atomic(path, write.original)
+                        continue
+                _ = unlink(write.store.owner, path.stem, write.added_reviews, source=_PUBLICATION_ROLLBACK_SOURCE)
+            except (OSError, ValueError) as failure:
+                failures.append(str(failure))
+        if failures:
+            raise ListError(f"{error}. Could not restore the List items. " + " ".join(failures)) from error
+        raise
+    else:
+        if parent is not None:
+            parent.extend(writes)
+    finally:
+        _publication_writes.reset(token)
+
+
 def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_producer: staff.StaffId | None = None) -> None:
     before = _folder_stamp(store.folder())
     fields, body = _item_record(item)
     store.record_list_publication()
     with goal.list_item_change(store.owner, item.id, item.producer, _goal_status(item), previous_producer,
                                same_item=_same_list_item):
-        store.write(item.id, fields, body)
+        writes = _publication_writes.get()
+        if writes is None:
+            store.write(item.id, fields, body)
+        else:
+            path = store.path(item.id)
+            original = _list_record_bytes(path)
+            original_fields = store.parse_text(item.id, original.decode()).fields if original is not None else {}
+            original_reviews = _review_keys(cast(object, json.loads(original_fields.get("reviews", "[]"))))
+            added_reviews = tuple(key for key in item.reviews if key not in original_reviews)
+            try:
+                store.write(item.id, fields, body)
+            finally:
+                if added_reviews:
+                    writes.append(_PublishedListWrite(store, path, original, _list_record_bytes(path), added_reviews))
     _record_handoffs(store.owner, item, before)
 
 
@@ -5179,8 +5253,9 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             keep_reply_update = (not reads_question and question_move is not QuestionMove.MAKE_WORK_ITEM
                                  and isinstance(item.question_kind, QuestionItemKind)
                                  and bool(unread_answer_ids(item)))
-            closed_link_change = item.state is ItemState.CLOSED and isinstance(event, ReviewLinksChanged)
-            preserve_unread = tags_only or type_only or closed_link_change or keep_reply_update and not stays_unread
+            keep_link_unread = isinstance(event, ReviewLinksChanged) and (
+                item.state is ItemState.CLOSED or source == _PUBLICATION_ROLLBACK_SOURCE)
+            preserve_unread = tags_only or type_only or keep_link_unread or keep_reply_update and not stays_unread
             unread_since = (item.unread_since if preserve_unread
                             else moment if stays_unread else NoTimestamp.UNSET)
             changed = replace(changed, updated=moment, unread_since=unread_since)
@@ -6982,35 +7057,113 @@ def _require_separate_change_item(row: ScannedListRow, key: str) -> Path:
         initial = _change_item(item.number, item.title, item.owner, key, "change review", ItemType.TASK, route)
         initial = replace(initial, opened=item.opened, updated=item.opened, unread_since=item.opened,
                           log=tuple(replace(entry, time=item.opened) for entry in initial.log))
-        if path.read_bytes() == change_backfill_item_text(initial).encode():
-            return path
-    raise ListError(f"{item.id}: the separate item has work or saved activity. Keep it on the List.")
+        if item.log[:2] == initial.log:
+            expected = initial if item.reviews else replace(initial, reviews=())
+            if isinstance(item.report, ListReport) and item.report.evidence_key == key:
+                expected = replace(expected, report=item.report)
+            answer_times = {entry.time for entry in item.log[2:] if isinstance(entry, ImageAnswerChange)}
+            for index, entry in enumerate(item.log[2:], start=2):
+                event = entry.what
+                if isinstance(event, MarkedRead):
+                    expected = replace(expected, unread_since=NoTimestamp.UNSET)
+                elif event == _WORKING_CHANGE and _studio_verdict_follows(item.log, index):
+                    expected = replace(expected, state=ItemState.WORKING)
+                elif isinstance(event, FieldChange) and entry.source == _IMAGE_ANSWER_SOURCE and entry.time in answer_times:
+                    if set(event.fields) != {"next_step"} or not (step := event.fields.get("next_step")):
+                        _refuse_change_move(item.id, ", ".join(event.fields))
+                    else:
+                        expected = replace(expected, next_step=step)
+                elif not (isinstance(entry, ImageAnswerChange)
+                          or isinstance(event, ChangeVerdict) and event.evidence_key == key
+                          or isinstance(event, PageRequest) and (
+                              event.action in ("read", ReportVerdict.WORKS) or _studio_fault_receipt(entry))
+                          or isinstance(event, PageFeedback) and event.action == "read"):
+                    _refuse_change_move(item.id, ", ".join(event.fields) if isinstance(event, FieldChange)
+                                        else _stored_log_line(entry))
+                expected = replace(expected, log=(*expected.log, entry), updated=entry.time)
+            if path.read_bytes() == change_backfill_item_text(expected).encode():
+                return path
+            differences = [field.name for field in data_fields(item)
+                           if getattr(item, field.name) != getattr(expected, field.name)]
+            _refuse_change_move(item.id, ", ".join(differences) or "record text")
+    _refuse_change_move(item.id, "the original publication")
 
 
-def prepare_published_change_move(key: str, separate_id: str, work_id: str, *,
-                                  review_items: Collection[str]) -> dict[Path, bytes | None]:
+def _refuse_change_move(identity: str, difference: str) -> Never:
+    raise ListError(f"{identity}: the separate item has work or saved activity. Check {difference}.")
+
+
+def _studio_fault_receipt(entry: ItemChange) -> bool:
+    receipt = entry.what
+    return (entry.source == PAGE_SOURCE and isinstance(receipt, PageRequest)
+            and receipt.request.startswith("change-verdict:") and receipt.action == ReportVerdict.NOT_FIXED)
+
+
+def _studio_verdict_follows(log: tuple[ItemChange, ...], index: int) -> bool:
+    if log[index].source != PAGE_SOURCE or index + 1 == len(log):
+        return False
+    receipt = log[index + 1]
+    return receipt.time == log[index].time and _studio_fault_receipt(receipt)
+
+
+def _moved_change_text(work: ScannedListRow, separate: ListItem, key: str) -> bytes:
+    current = work.item
+    path = change_backfill_item_path(work.keeper, current.id)
+    before = path.read_bytes() if key in current.reviews else change_backfill_reverse_text(
+        work, (key,), "change review move", restore=False)
+    activity = tuple(replace(entry, what=f"Read change {key}") if isinstance(entry.what, MarkedRead) else entry
+                     for index, entry in enumerate(separate.log[2:], start=2)
+                     if not (isinstance(entry.what, FieldChange) and (entry.source == _IMAGE_ANSWER_SOURCE
+                             or entry.what == _WORKING_CHANGE and _studio_verdict_follows(separate.log, index))))
+    additions = tuple(entry for entry in activity if entry not in current.log)
+    text = before.decode()
+    if isinstance(separate.report, ListReport):
+        if current.report is NoListReport.ABSENT:
+            text = _replace_list_fields(text, issues.located_numbered_note(text),
+                                        {"report": _stored_report(separate.report)})
+        elif current.report != separate.report and (separate.report.kind is not ReportKind.CHANGE
+                                                     or not any(isinstance(entry.what, ChangeVerdict) for entry in activity)):
+            raise ListError(f"{key}: {current.id} already has a different report. Keep {separate.id}.")
+    if additions:
+        text = text.removesuffix("\n") + "\n" + "".join(_stored_log_line(entry) + "\n" for entry in additions)
+    return text.encode()
+
+
+@dataclass(frozen=True)
+class PublishedChangeMove:
+    destination_writes: dict[Path, bytes]
+    source_removals: tuple[Path, ...]
+    read_times: tuple[datetime, ...] = ()
+
+
+def prepare_published_change_move(key: str, separate_id: str, work_id: str) -> PublishedChangeMove:
     """Prepare List changes while the caller holds the List folder locks."""
     _validate_review_keys((key,))
     rows = change_item_records()
     if (work := rows.get(work_id)) is None:
         raise ListError(f"{work_id}: the work item is unavailable")
     holders = {identity for identity, row in rows.items() if key in row.item.reviews}
-    if holders - {separate_id, work_id}:
-        raise ListError(f"{key}: an unexpected List item holds this link")
+    if unexpected := holders - {separate_id, work_id}:
+        others = ", ".join(sorted(unexpected))
+        fixes = ". ".join(f"Run the_list.py unlink {identity} --review-key {key} --source 'List move'"
+                          for identity in sorted(unexpected))
+        raise ListError(f"{key}: cannot move {separate_id} to {work_id}. Unexpected link holders: {others}. "
+                        + f"{fixes}. Then run change_review.py move-item --row {key} --from {separate_id} --item {work_id}.")
     separate = rows.get(separate_id)
     if separate is None:
         if work_id in holders:
-            return {}
+            return PublishedChangeMove({}, ())
         raise ListError(f"{separate_id}: the separate item is unavailable")
     separate_path = _require_separate_change_item(separate, key)
-    if separate_id in review_items or separate.item.number in change_backfill_referenced_numbers(rows.values()):
+    if separate.item.number in change_backfill_referenced_numbers(rows.values()):
         raise ListError(f"{separate_id}: another record refers to the separate item")
-    updates: dict[Path, bytes | None] = {}
-    if work_id not in holders:
-        updates[change_backfill_item_path(work.keeper, work_id)] = change_backfill_reverse_text(
-            work, (key,), "change review move", restore=False)
-    updates[separate_path] = None
-    return updates
+    destination_writes: dict[Path, bytes] = {}
+    work_path = change_backfill_item_path(work.keeper, work_id)
+    work_text = _moved_change_text(work, separate.item, key)
+    if work_text != work_path.read_bytes():
+        destination_writes[work_path] = work_text
+    read_times = tuple(entry.time for entry in separate.item.log[2:] if isinstance(entry.what, MarkedRead))
+    return PublishedChangeMove(destination_writes, (separate_path,), read_times)
 
 
 def change_item_links() -> dict[str, tuple[str, ...]]:
