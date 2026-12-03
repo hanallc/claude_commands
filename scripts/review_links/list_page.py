@@ -106,7 +106,11 @@ def item_url_html(url: str, label: str, css: str = "item-url") -> str:
 
 
 def item_text_html(text: str, *, paragraphs: bool = False, link_urls: bool = True) -> str:
-    """Escape the text and render HTTP and HTTPS links."""
+    """Show the text with its links and pasted image previews."""
+    return pasted_image.render_words(text, lambda words: _item_prose_html(words, paragraphs=paragraphs, link_urls=link_urls))
+
+
+def _item_prose_html(text: str, *, paragraphs: bool, link_urls: bool) -> str:
     render: Callable[[str], str] = html.escape
     if paragraphs:
         render = change_browser.question_paragraphs if "`" in text else change_browser.paragraph_text_html
@@ -545,7 +549,14 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
     if isinstance(value, the_list.CheckCondition):
         return item_text_html(value.text)
     if field in ("next_step", "latest_status", "done_when", "closing_words", "description"):
-        return item_text_html(cast(str, value) or "Not recorded", paragraphs=True)
+        text = cast(str, value) or "Not recorded"
+        repair_label = "Not fixed: "
+        if field == "latest_status" and text.startswith(repair_label) and pasted_image.LINE_PREFIX in text:
+            def render_status(words: str) -> str:
+                label = repair_label.rstrip() + "\n\n" if page_frame.CODE_BLOCK.match(words) else repair_label
+                return _item_prose_html(label + words, paragraphs=True, link_urls=True)
+            return pasted_image.render_words(text.removeprefix(repair_label), render_status)
+        return item_text_html(text, paragraphs=True)
     if field == "unit":
         reference = cast(str, value)
         member = names.members.by_id(staff.StaffId(reference))
@@ -690,7 +701,9 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
         if isinstance(ask.status, the_list.GoResult):
             body += ": " + item_text_html(ask.status.result)
     elif isinstance(content, str):
-        body = item_text_html(content) + by
+        label = "Later: "
+        body = (label + item_text_html(content.removeprefix(label)) if content.startswith(label)
+                else item_text_html(content)) + by
     else:
         return ""
     return log_row(str(index), change.time, body, today, question=question)
@@ -6111,6 +6124,14 @@ function scheduleParkExpiry({readAt},requestStarted){
  schedule();
 }
 const drafts=inlineHost?.listDrafts ?? new Map();
+const listImageDrafts=window.pasteImageWords?.draftStorage('studio');
+for(const [key,draft] of listImageDrafts?.restore() ?? []){
+ if(!drafts.has(key)) drafts.set(key,{...draft,unconfirmed:new Set(draft.unconfirmed)});
+}
+function setListDraft(key,draft){
+ drafts.set(key,draft);
+ listImageDrafts?.save(key,{...draft,unconfirmed:[...(draft.unconfirmed ?? [])]},draft.words,draft.schedule?.words);
+}
 const repairRequests=(()=>{
  const records=new Map(),active=new Set();
  const namespace=location.origin+'/console/list-not-fixed-v1/';
@@ -6122,7 +6143,7 @@ const repairRequests=(()=>{
   if(typeof record?.payload?.body!=='string' || typeof record.payload.request!=='string' ||
      !/^[a-f0-9]{24}$/.test(record.hold) || typeof record.draft?.words!=='string') throw new Error(storageError);
   records.set(key,record);
-  if(!drafts.has(key)) drafts.set(key,record.draft);
+  if(!drafts.has(key)) setListDraft(key,record.draft);
  }
  try{
   for(const name of Object.keys(sessionStorage)){
@@ -6157,12 +6178,12 @@ const repairRequests=(()=>{
  function complete(key,id,delivered){
   const record=stored(key);
   if(record?.payload.request!==id) return false;
-  try{sessionStorage.removeItem(namespace+key);}catch{throw new Error(storageError);}
-  records.delete(key);
   const draft=drafts.get(key);
   const clearDraft=delivered && draft?.stamp===record.payload.stamp && draft.words===record.payload.words;
   if(clearDraft)
-   drafts.set(key,{...draft,words:''});
+   setListDraft(key,{...draft,words:''});
+  try{sessionStorage.removeItem(namespace+key);}catch{throw new Error(storageError);}
+  records.delete(key);
   return clearDraft;
  }
  const receiptState=(result,id)=>result?.not_fixed_receipt?.request===id ? result.not_fixed_receipt.state : '';
@@ -6347,6 +6368,14 @@ function syncUnread(item,form,unread,unreadSort){
  }
  syncSuggestedAction(item,form);
 }
+function showListDraftCopy(view,item,words,editable){
+ view.showDraftCopy(words,editable);
+ const field=recordDetails(item)?.querySelector('textarea[data-review-draft]:not([data-paste-image])');
+ if(field){
+  field.dataset.pasteImage='';
+  writePastedWords(field,field.value);
+ }
+}
 function installListDetail(item,view=tableView){
   const detail=recordDetails(item);
   if(!detail.childNodes.length || detail.querySelector('[data-list-loading]')){
@@ -6359,7 +6388,7 @@ function installListDetail(item,view=tableView){
   if(form && !form.retainDraft) bindFeedbackForm(form,view);
   for(const card of detail.querySelectorAll('[data-studio-question-card]')) if(!card.dataset.loaded) void loadStudioQuestion(item,card,view);
   for(const card of detail.querySelectorAll('[data-studio-change]')) bindLinkedChange(card,view);
-  view.showDraftCopy(drafts.get(item.dataset.key)?.words,form?.elements.words?.type==='textarea');
+  showListDraftCopy(view,item,drafts.get(item.dataset.key)?.words,form?.elements.words?.type==='textarea');
 }
 
 const linkedChangeLoads=new WeakMap();
@@ -7234,10 +7263,10 @@ function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
  const label=panel.querySelector('[data-repeat-field]');
  const {start='',rule='',repeatStart,repeatText,repeatZone,repeatOffset,revision}=panel.dataset;
  const number=Number(panel.dataset.run || 0);
- const savedWords=words.value;
+ const savedWords=readPastedWords(words);
  const currentDraft=draft?.revision===revision && draft.number===number ? draft : undefined;
  until.value=currentDraft?.until ?? start;
- words.value=currentDraft?.words ?? savedWords;
+ writePastedWords(words,currentDraft?.words ?? savedWords);
  let pickerUntil=until.value,editedUntil=currentDraft?.until;
  const draftUntil=()=>until.value===pickerUntil ? editedUntil : until.value;
  const startChanged=()=>!start || (draftUntil()!==undefined && start!==until.value);
@@ -7286,7 +7315,7 @@ function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
  }
  function update(){
   const at=scheduleDate(until.value);
-  select.hidden=label.hidden=!words.value.trim() || !at;
+  select.hidden=label.hidden=!readPastedWords(words).trim() || !at;
   custom.hidden=select.hidden || choice!=='custom';
   const repeat=repeatChange(at);
   status.textContent=select.hidden ? '' : repeatStartError(repeat,startChanged());
@@ -7304,7 +7333,7 @@ function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
  words.addEventListener('input',()=>{
   update();edit();
   const summary=menu.querySelector('[data-later-summary]');
-  summary.textContent=summary.textContent.replace(/^(Starts|Parks until) /,words.value.trim() ? 'Starts ' : 'Parks until ');
+  summary.textContent=summary.textContent.replace(/^(Starts|Parks until) /,readPastedWords(words).trim() ? 'Starts ' : 'Parks until ');
  });
  until.addEventListener('input',event=>{
   if(event.detail?.edited!==false && until.value!==pickerUntil) editedUntil=until.value;
@@ -7331,14 +7360,15 @@ function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
    const date=draftUntil();
    const changes={};
    if(date!==undefined && date!==start) changes.until=date;
-   if(words.value!==savedWords) changes.words=words.value;
+   const draftWords=readPastedWords(words);
+   if(draftWords!==savedWords) changes.words=draftWords;
    if(repeatEdited) changes.repeat={choice,rule:customRule};
    if(Object.keys(changes).length) return {revision,number,...changes};
   },
   retainDate:()=>{pickerUntil=editedUntil=until.value;},
   data:(action)=>{
    const repeat=action==='schedule' ? repeatChange(scheduleDate(until.value)) : undefined;
-   return {number,revision,scope:'',repeat,words:words.value.trim(),startChanged:startChanged()};
+   return {number,revision,scope:'',repeat,words:readPastedWords(words).trim(),startChanged:startChanged()};
   },
   applySeriesRepeat:data=>{
    if(data.scope==='this'){
@@ -7350,7 +7380,7 @@ function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
   },
   scheduled:!!(start || rule),
   repeating:!!rule,
-  words:()=>words.value.trim(),
+  words:()=>readPastedWords(words).trim(),
   scope:(action,data)=>chooseScheduleScope(menu.hidden ? form : menu,
    {number,canEditFollowing:panel.hasAttribute('data-following'),removing:action==='remove',
     parking:action==='park' || action==='park-until-delivered',
@@ -7477,6 +7507,7 @@ function bindFeedbackForm(form,view=tableView){
    }
   };
   const words=form.elements.words,until=form.elements.until;
+  const noWords=()=>!words.value.trim() && !window.pasteImageWords?.hasImages(words);
   const tell=form.querySelector('[value="tell"]'),ask=form.querySelector('[value="question"]');
   const notFixed=form.querySelector('[value="not works"]');
   const repairReceiver=sendReceiver(notFixed);
@@ -7505,7 +7536,7 @@ function bindFeedbackForm(form,view=tableView){
     notFixed.disabled=!canReject || Boolean(form.dataset.sending) || repairRequests.sending(key);
    }
    if(!tell){
-    if(ask) ask.disabled=Boolean(form.dataset.sending) || !words.value.trim();
+    if(ask) ask.disabled=Boolean(form.dataset.sending) || noWords();
     return;
    }
    const retry=matching('tell');
@@ -7519,7 +7550,7 @@ function bindFeedbackForm(form,view=tableView){
    tell.dataset.sendReceiver=name;
    words.placeholder=wordsLabel;
    words.setAttribute('aria-label',wordsLabel);
-   tell.disabled=closed || Boolean(form.dataset.sending) || !words.value.trim();
+   tell.disabled=closed || Boolean(form.dataset.sending) || noWords();
    if(ask){
     ask.textContent=split ? 'Ask '+askReceiver : 'Ask question';
     if(askReceiver==null) ask.removeAttribute('data-send-receiver');
@@ -7538,7 +7569,7 @@ function bindFeedbackForm(form,view=tableView){
    ...signed,
    request:signed.request+'.'+Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join(''),
   });
-  const draft=drafts.get(key);if(draft) words.value=draft.words;
+  const draft=drafts.get(key);if(draft) writePastedWords(words,draft.words);
   let draftStamp=draft?.stamp ?? 0;
   const unconfirmed=draft?.unconfirmed ?? new Set();
   const parkSettings=()=>JSON.parse(content.dataset.parking);
@@ -7549,7 +7580,7 @@ function bindFeedbackForm(form,view=tableView){
   const onParkClose=view===tableView ? undefined : refreshAfterOverlayPark;
   const scheduleEditor=form.querySelector('[data-schedule-template]')
    ? bindScheduleFields(form,until,zone,draft?.schedule,edit,onParkClose) : null;
-  const matching=(action,scheduleKey)=>[...unconfirmed].findLast(attempt=>attempt.words===words.value &&
+  const matching=(action,scheduleKey)=>[...unconfirmed].findLast(attempt=>attempt.words===readPastedWords(words) &&
    (attempt.action==='park-until-delivered' || attempt.until===until.value) &&
    (scheduleKey===undefined || attempt.scheduleKey===scheduleKey) &&
    (action===undefined || attempt.action===action));
@@ -7578,7 +7609,7 @@ function bindFeedbackForm(form,view=tableView){
   const retainDraft=()=>{
    const latest=drafts.get(key);
    if(retiredDraft || latest?.stamp>draftStamp) return;
-   drafts.set(key,{words:waitingForm ? latest?.words ?? '' : words.value,
+   setListDraft(key,{words:waitingForm ? latest?.words ?? '' : readPastedWords(words),
     stamp:draftStamp,unconfirmed,schedule:waitingForm ? latest?.schedule : scheduleEditor?.draft()});
    identity(matching() ?? fresh);
   };
@@ -7595,8 +7626,8 @@ function bindFeedbackForm(form,view=tableView){
    catch(error){showActionFailure(notice,error.message);}
   };
   form.clearSentWords=(stamp,sent)=>{
-   if(draftStamp!==stamp || words.value!==sent) return;
-   words.value='';syncTell();
+   if(draftStamp!==stamp || readPastedWords(words)!==sent) return;
+   writePastedWords(words,'');syncTell();
   };
   const clearSentDraftFields=(stamp,sent)=>{
    form.clearSentWords(stamp,sent);
@@ -7611,7 +7642,7 @@ function bindFeedbackForm(form,view=tableView){
   const clearSavedDraft=(stamp,sent)=>{
    const latest=drafts.get(key);
    if(latest?.stamp!==stamp || latest.words!==sent) return;
-   drafts.set(key,{...latest,words:''});
+   setListDraft(key,{...latest,words:''});
    clearSentDraftFields(stamp,sent);
    persistDraft();
   };
@@ -7652,7 +7683,7 @@ function bindFeedbackForm(form,view=tableView){
    const saveAttempt=questionRead ? newSaveAttempt() : '';
    if(questionRead && view===tableView && studioQuestionUpdateIsPending(current)) return;
    if(action==='question' && view===tableView && studioQuestionUpdateIsPending(current)){
-    if(!words.value.trim()) return;
+    if(noWords()) return;
     showStudioQuestionUpdate(current);
     const nextForm=recordDetails(current).querySelector('[data-question-read]');
     if(nextForm!==form) nextForm?.submitFollowupAfterUpdate();
@@ -7671,12 +7702,12 @@ function bindFeedbackForm(form,view=tableView){
     (parks || scheduleWrite || action==='works' || action==='remove' || action==='read' || rejectsRepair);
    const usesWords=action==='tell' || action==='question' || rejectsRepair;
    const saveAction=changesParking || action==='read' || action==='remove' || action==='works';
-   const readReceiver=questionRead && words.value.trim() ? form.dataset.readReceiver : null;
+   const readReceiver=questionRead && !noWords() ? form.dataset.readReceiver : null;
    const receiver=readReceiver ?? sendReceiver(submitter ?? tell);
    const heldSave=saveAction && content.dataset.undoEnabled==='true';
    const asksQuestion=action==='question';
    if(rejectsRepair && repairRequests.sending(key)) return;
-   const submittedWords=rejectsRepair ? normalizeRepairWords(words.value) : words.value.trim();
+   const submittedWords=rejectsRepair ? normalizeRepairWords(readPastedWords(words)) : readPastedWords(words).trim();
    if((action==='tell' || asksQuestion) && !submittedWords) return;
    if(parkForDelivery && scheduleEditor?.words()){
     scheduleEditor.showError('Clear the instruction to park until delivery.');return;
@@ -7705,7 +7736,7 @@ function bindFeedbackForm(form,view=tableView){
     }
    }
    if(changesParking) closeDateTimePicker(form.querySelector('[data-later-menu]'),false);
-   const attempt=retry ?? {...fresh,action,words:words.value,until:until.value,parkingTime,scheduleKey};
+   const attempt=retry ?? {...fresh,action,words:readPastedWords(words),until:until.value,parkingTime,scheduleKey};
    identity(attempt);
    const data=new URLSearchParams(new FormData(form));data.set('action',parkForDelivery ? 'park' : action);
    if(action==='read' && attempt.changeRead) data.set('change_read',attempt.changeRead);
@@ -7742,9 +7773,9 @@ function bindFeedbackForm(form,view=tableView){
     unconfirmed.delete(attempt);
     const latest=drafts.get(key);
     if(draftStamp!==stampAtSubmit || latest?.stamp!==stampAtSubmit) return;
-    const clearWords=remove && latest.words===attempt.words && words.value===attempt.words;
-    if(clearWords) words.value='';
-    drafts.set(key,{...latest,words:clearWords ? '' : latest.words,
+    const clearWords=remove && latest.words===attempt.words && readPastedWords(words)===attempt.words;
+    if(clearWords) writePastedWords(words,'');
+    setListDraft(key,{...latest,words:clearWords ? '' : latest.words,
      schedule:clearSchedule ? undefined : latest.schedule});
     retiredDraft=true;
     if(clearWords) persistDraft();
@@ -8178,7 +8209,7 @@ function bindFeedbackForm(form,view=tableView){
      if(nextForm && !stale){
       bindFeedbackForm(nextForm,view);
       if(currentRequest())
-       view.showDraftCopy(drafts.get(key)?.words,nextForm.elements.words?.type==='textarea');
+       showListDraftCopy(view,item,drafts.get(key)?.words,nextForm.elements.words?.type==='textarea');
      }
     });
     if(!stale && focusUnpark && listOwnsFocus() &&
@@ -8430,7 +8461,7 @@ document.addEventListener('submit',async event=>{
  const data=new URLSearchParams(new FormData(form));
  const feedback=recordDetails(item)?.querySelector('[data-feedback-form] textarea[name=words]');
  data.set('page',location.href);
- data.set('words',feedback?.value ?? drafts.get(key)?.words ?? '');
+ data.set('words',feedback ? readPastedWords(feedback) : drafts.get(key)?.words ?? '');
  const wordsPath={path:form.action,go:true};
  button.disabled=true;
  startListSave();

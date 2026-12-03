@@ -24,6 +24,7 @@ from scripts.production import change_review, change_routing, investigation, pro
 from scripts.production.production_doc import Production
 from scripts.review_links import change_browser, change_page, decision_store, efficiency_reviews, new_item_dialog, review_items, review_later, review_submissions
 from scripts.review_links import question_path, question_record, reply_tokens, review_events
+from scripts.review_links.change_browser import ReviewLogLabel
 from scripts.review_links.review_events import KeepMark, MarkChange, NoMark, ReviewMark
 
 PY = '~/.claude/scripts/lib/py ~/.claude/scripts/'
@@ -516,7 +517,7 @@ def save_timed_park[Result](value: str, zone: tzinfo,
 def _save_review_park(item: review_items.ReviewItem, until: datetime, words: str, *,
                       check_deadline: Callable[[datetime], None],
                       verify_revision: Callable[[], object] | None, root: Path | None) -> str:
-    event = 'Later until '+question_path.write_later(until)+(': '+words if words else '')
+    event = ReviewLogLabel.LATER_UNTIL+question_path.write_later(until)+(': '+words if words else '')
     def record_later(publish_deadline: Callable[[], None]) -> None:
         def check_and_publish() -> None:
             if verify_revision is not None:
@@ -686,7 +687,7 @@ def linked_change_feedback(item: review_items.ReviewItem, words: str, status: ch
     def save(delivery: ReviewActionWordsDelivery | NoReviewActionWordsDelivery) -> str:
         assert isinstance(delivery, ReviewActionWordsDelivery)
         with change_review.checked_review_write(source.path, status.root, check):
-            change_review.record_review_log(source.path, source.row['#'], 'feedback: ' + words, production,
+            change_review.record_review_log(source.path, source.row['#'], f'{ReviewLogLabel.FEEDBACK}: {words}', production,
                                             feedback_request_id=delivery.key)
         return 'feedback sent'
 
@@ -1228,7 +1229,7 @@ def save_investigation_read_with_words(source: review_items.InvestigationSource,
             raise investigation.InvestigationError("The selected investigation changed.")
         moment = datetime.now(user_zone() if waiting else UTC)
         stamp = moment.isoformat()
-        event = review_events.ReviewLog(moment, "nate", "Marked read: " + words, feedback_request_id=delivery.key)
+        event = review_events.ReviewLog(moment, "nate", f"{ReviewLogLabel.MARKED_READ}: {words}", feedback_request_id=delivery.key)
         updated = replace(current, state=investigation.InvestigationState.READ,
                           answered=current.answered or stamp, read=stamp, log=(*current.log, event))
         # Use the native writer for the record and its submission fields.
@@ -1295,7 +1296,8 @@ def decision_action(item: review_items.ReviewItem, action: str, words: str,
     waiting = item.state == review_items.ReviewState.WAITING
     recipient = item.owner
     approve_proposal_for_unit = False
-    logged = {'feedback':'feedback sent','question':'question','approve':'Approve','decline':'Decline'}[action]
+    logged: str = {'feedback':ReviewLogLabel.FEEDBACK_SENT,'question':ReviewLogLabel.QUESTION,
+                   'approve':ReviewLogLabel.APPROVE,'decline':ReviewLogLabel.DECLINE}[action]
     message = message_text(item,action,words)
     if action == 'approve':
         members = staff.snapshot()
@@ -1305,7 +1307,7 @@ def decision_action(item: review_items.ReviewItem, action: str, words: str,
                 raise question_record.AnswerRefused('Choose a current showrunner or unit director.')
             approve_proposal_for_unit = isinstance(source, review_items.ProposalSource) and assigned.kind == 'unit'
             recipient = assigned.id
-            answer = logged = f'approved, assigned to {assigned.name}'
+            answer = logged = f'{ReviewLogLabel.ASSIGNED_APPROVAL}{assigned.name}'
             if not approve_proposal_for_unit:
                 message += '\nThe user assigned this item to you.'
         else:

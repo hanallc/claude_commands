@@ -4752,6 +4752,16 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertEqual([(anchor.get("href"), anchor.tail) for anchor in anchors],
                          [(urls[0], ","), (urls[1], None), (second_urls[0], ","), (second_urls[1], None)])
 
+        image_name = "b" * 20 + ".png"
+        image_path = "/srv/attachments/pasted/" + image_name
+        with_image = replace(series, first=replace(first, words=first.words + "\nImage: " + image_path))
+        item = the_list.add(MORTY.id, "Schedule an image check", owner=OWNER.id, source="nate",
+                            changes={"state": the_list.ItemState.SCHEDULED, "schedule": with_image})
+        log = list_page.item_log(list_page.ListRecord(MORTY.id, item), NOW, staff_names.read(), frozenset())
+        self.assertNotIn(image_path, log.markup)
+        self.assertEqual(re.findall(r'<a\b[^>]*\bhref="([^"]+)"', log.markup),
+                         [*urls, f"/console/pasted-image?name={image_name}", *second_urls])
+
     def test_blocking_condition_links_keep_asterisks_and_apostrophes_inside_paths(self) -> None:
         _ = self.add("Blocking item", number=210)
         wildcard = "https://example.test/build/*/linux"

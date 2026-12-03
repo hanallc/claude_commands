@@ -4241,16 +4241,28 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
 ### Pasted images in words boxes
 
 List 707. nate can paste an image into a words box. The image goes with the words to the assignee.
-- The boxes: the Studio item words box and its schedule words box, the Review item words box, the Mockups Feedback box and the Builds Kill box. A box has the `data-paste-image` attribute.
-- Title, filter and search fields take no image. The New item window keeps its own image upload.
-- `pasted_image.py` holds the one shared script. `serve.owned_document` adds it to each owned console page.
-- A paste posts the image to `/console/pasted-image`. The server requires the same origin, checks the type and size against the New item limits, and checks the data with ImageMagick.
+- Studio item words, Studio schedule words, Review item words, Questions answers, Mockups feedback, and Builds Kill all accept pasted images.
+- The New item window also accepts pasted images. Title, filter and search fields accept text.
+- `pasted_image.py` shares the paste handler, file checks, file reader, previews and remove controls. The New item window uses these tools with its existing attachment upload.
+- A paste in a `data-paste-image` box posts the image to `/console/pasted-image`. The server requires the same origin and checks the image with ImageMagick.
+- The upload checks the file type and size against the New item limits.
 - ImageMagick sets a limit of 8192 pixels for width and height and 32 MP for area.
   It allows 28 bytes per pixel at the area limit for each of the memory and map limits. It disables the disk cache.
 - The server saves the image once as `<first 20 digest characters>.<type>` in `pasted/` under the Review attachment root.
-- The box gets one `Image: <path>` line at the cursor, and a preview row shows under the box. Each send path carries the line with the words, so the assignee reads the path.
+- Review, Studio, Questions, Mockups, Builds and the New item window show an image preview below the words. The words omit the image path.
+- An `Image: <path>` line in a fenced code block stays in the box and in the saved code.
+- An image line starts with `Image: `. Review separates the saved log label before it reads the words.
+- The draft keeps the image with the words. When the page restores the draft, the preview appears below the box.
+- The draft puts attachments before an unfinished code block. The words stay in their original order.
+- Builds restores the Kill draft for the same run after a reload. The confirmation stays closed until the user opens it.
+- Builds clears the draft when the user cancels, submits, or opens the confirmation for a different run.
+- When a box clears or restores its words, later replies from earlier image uploads do not change it.
+- A send from a `data-paste-image` box includes the `Image: <path>` line with the words. The recipient can open the saved image.
+- A New item send files the images as attachments. The owner's message links to the saved item in Review or Studio.
+- Review, Questions and Studio show the preview in saved questions, answers, feedback and logs. Studio also shows the preview in saved schedule instructions.
+- Mockups shows the preview in saved questions, answers and feedback. These displays omit the image path.
 - A GET of `/console/pasted-image?name=<file>` serves the image for the preview.
-- Each preview has an × button. It deletes the image line from the box and the preview goes.
+- Each editable preview has an × button. It removes the preview and its image line from the words to send.
 - A preview is an image link with `data-image-zoom`. A click opens the shared image zoom, and the browser menu opens it in a new tab.
 - An image whose line nate deletes before the send stays in `pasted/`.
 

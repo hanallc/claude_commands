@@ -599,8 +599,9 @@ def _pending_answer_cards(token: str, members: staff.StaffSnapshot, list_records
             else:
                 pending = pending_answer_recipients(answer, expected=(staff.StaffId(saved["owner"]),))
                 receiver = ImageAnswerRoute.resolve(members, pending).receiver
-            words = html.escape(answer.get("words", answer["message"]))
-            outcome = (f'<div data-saved-image-answer><p class="image-answer-words">{words}</p>'
+            words = pasted_image.words_html(answer.get("words", answer["message"]),
+                                            paragraph_class="image-answer-words")
+            outcome = ('<div data-saved-image-answer>' + words
                        + answer_delivery_lines(members, answer))
             if pending or not answer["recipients"]:
                 retry = page_frame.send_button("Retry", receiver, 'type="submit" name="action" value="retry"'
@@ -678,8 +679,9 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                     saved = answers.saved.get(identity)
                     if saved is not None:
                         handoffs = [
-                            '<p class="image-answer-words">' + html.escape(answer.get("words", answer["message"]))
-                            + '</p>' + answer_delivery_lines(members, answer)
+                            pasted_image.words_html(answer.get("words", answer["message"]),
+                                                    paragraph_class="image-answer-words")
+                            + answer_delivery_lines(members, answer)
                             for answer in saved["attempts"].values() if answer.get("pause_holds")]
                         if handoffs:
                             cards.append('<article>' + _card_heading(record) + "".join(handoffs) + '</article>')
@@ -704,7 +706,8 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                + f'{read_status}{"".join(cards)}</div><p hidden data-empty></p></div></div>'
                + '<noscript>Enable JavaScript to answer on an image.</noscript>'
                + f'<script>{SCRIPT}</script>')
-    return page_frame.rendered(change_page.document(content, "Mockups"), started, read_at, sequence=sequence)
+    document = pasted_image.with_assets(change_page.document(content, "Mockups"), read_settings=lambda: settings)
+    return page_frame.rendered(document, started, read_at, sequence=sequence)
 
 
 def image_form(body: str, token: str) -> tuple[str, str, dict[str, list[str]]]:
@@ -1071,6 +1074,7 @@ const actionFailure = document.getElementById('image-action-failure');
 const groups = document.querySelector('[data-image-groups]');
 const layout = document.querySelector('[data-image-layout]');
 const waiting = document.querySelector('[data-image-waiting]');
+const paste = window.pasteImageWords;
 let list = document.querySelector('[data-images]');
 const motion = createCardMotion(() => list);
 let refreshRequest = 0;
@@ -1160,9 +1164,10 @@ function saveDrafts() {
 }
 function readEdit(form, state, edited = false) {
   const {feedback, token, feedback_round: round} = form.elements;
-  const changed = feedback.value !== (state.draft?.words ?? '');
+  const words = paste.read(feedback);
+  const changed = words !== (state.draft?.words ?? '');
   if (edited || changed) state.revision++;
-  state.draft = {...(changed ? null : state.draft), words: feedback.value, token: token.value, round: round.value};
+  state.draft = {...(changed ? null : state.draft), words, token: token.value, round: round.value};
 }
 function restoreForms(root) {
   const editable = new Map(), attempts = new Set();
@@ -1205,7 +1210,7 @@ function restoreForms(root) {
     }
     const draft = state.draft;
     if (form) {
-      if (draft) form.elements.feedback.value = draft.words;
+      if (draft) paste.write(form.elements.feedback, draft.words);
       showActionFailure(formStatus(form), state.draftError);
     } else if (!draft && !state.attempts.size) {
       pictureStates.delete(image);
@@ -1221,13 +1226,13 @@ function setPictureSubmitting(image, submitting) {
 function clearDraft(state, form) {
   state.draft = null;
   state.draftError = '';
-  if (form) form.elements.feedback.value = '';
+  if (form) paste.write(form.elements.feedback, '');
   saveDrafts();
 }
 function syncAnswerRoutes(form, draft) {
   const [current, ...saved] = form.querySelectorAll('[data-image-answer-route]');
   if (!current) return;
-  const words = form.elements.feedback.value.trim();
+  const words = paste.read(form.elements.feedback).trim();
   for (const button of form.querySelectorAll('button[value="feedback"],button[value="approved"]')) {
     const round = (draft?.retryAction === button.value ? draft.retryRound : undefined)
       ?? form.elements.feedback_round.value;
@@ -1370,7 +1375,7 @@ async function submit(event) {
       throw new Error(reason || 'HTTP ' + response.status);
     }
     const result = question ? {} : await response.json().catch(() => ({}));
-    if (edit && edit.elements.feedback.value !== (state.draft?.words ?? '')) {
+    if (edit && paste.read(edit.elements.feedback) !== (state.draft?.words ?? '')) {
       readEdit(edit, state);
       saveDrafts();
     }
