@@ -27,8 +27,12 @@ else:
     from scripts.mac_test import offload
 
 
+def _bill_so_far_for_display(spend: ledger.DailySpend) -> ledger.BillSoFar | None:
+    return spend.bill_so_far if spend.source != 'AWS bill' else None
+
+
 def daily_spend_source(spend: ledger.DailySpend) -> str:
-    if spend.provisional_bill:
+    if spend.provisional_bill or _bill_so_far_for_display(spend) is not None:
         return 'provisional bill'
     return 'bill' if spend.source == 'AWS bill' else 'estimate'
 
@@ -39,16 +43,22 @@ def daily_spend_lines(spends: list[ledger.DailySpend], limit: Decimal, today: st
     latest = next((row for row in spends if row.day == today), spends[0])
     label = 'Today' if latest.day == today else 'Latest day'
     source = daily_spend_source(latest)
-    lines = [f'**{label} (UTC {latest.day}, {source}): ${latest.usd:.2f} of the ${limit:.2f} daily limit. '
+    bill = _bill_so_far_for_display(latest)
+    total = latest.usd if bill is None else bill.usd
+    lines = [f'**{label} (UTC {latest.day}, {source}): ${total:.2f} of the ${limit:.2f} daily limit. '
              + f'{latest.runs} gate runs.**', '']
     lines.extend(('| Day (UTC) | Total | 32-CPU compute | 16-CPU compute | Kept-machine compute | Storage | Other | Gate runs | Source |',
                   '|---|---:|---:|---:|---:|---:|---:|---:|---|'))
     groups = (*ledger.SPEND_GROUPS[:2], 'kept-machine compute', 'storage')
     for spend in spends:
+        source = daily_spend_source(spend)
+        bill = _bill_so_far_for_display(spend)
+        if bill is not None:
+            lines.append(f'| {spend.day} | ${bill.usd:.2f} | — | — | — | — | — | {spend.runs} | {source} |')
+            continue
         amounts = {row.group: row.usd for row in spend.groups}
         cells = [f'${amounts.get(group, Decimal(0)):.2f}' for group in groups]
         other = sum((usd for group, usd in amounts.items() if group not in groups), Decimal(0))
-        source = daily_spend_source(spend)
         lines.append(f'| {spend.day} | ${spend.usd:.2f} | ' + ' | '.join(cells)
                      + f' | ${other:.2f} | {spend.runs} | {source} |')
     return [*lines, '']

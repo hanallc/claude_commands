@@ -3,6 +3,7 @@ from __future__ import annotations
 from scripts.lint.memory_test_support import write_config_fixture
 
 from contextlib import closing, redirect_stderr
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from io import StringIO
@@ -24,9 +25,10 @@ from scripts.buildlog.test_index import use_test_log
 
 use_test_log()
 
-from scripts.aws_target import config as aws_config, ledger, measurement, run_cost
+from scripts.aws_target import aws_page, config as aws_config, ledger, measurement, run_cost
 from scripts.aws_target.ledger_test_support import account_fixture_path, numeric_settings, write_settled_bill
 from scripts.aws_target.measurement_test_support import DAY, MIDNIGHT, NOW, MeasurementFixture, narrow, read_only_evidence
+from scripts.aws_target.spend import Spend
 
 
 class AwsReportTests(MeasurementFixture):
@@ -265,11 +267,28 @@ class AwsReportTests(MeasurementFixture):
         spends = [spend('2026-01-15', 'estimated from the newest bill', '1', '0'),
                   spend('2026-01-14', 'AWS bill', '3', '1'), spend('2026-01-13', 'AWS bill', '1', '1'),
                   spend('2025-12-31', 'AWS bill', '9', '1')]
-        lines = report.spend_analysis(spends, Decimal(100), date(2026, 1, 15), 2)
-        self.assertEqual(lines[0], '**Month to date (UTC 2026-01): $7.00 of the $100.00 monthly limit. '
-                         + 'Month forecast: $57.00 at $3.00 a day, the average of the last 2 billed days.**')
-        self.assertIn('32-CPU gate compute is 67% of the spend on those days.', lines)
-        self.assertEqual(report.spend_analysis(spends[:1], Decimal(100), date(2026, 1, 15), 2), [])
+        booked = replace(spends[1], parts=ledger.SpendParts(booked_outside=Decimal('.50')))
+        with_booking = [spends[0], booked, *spends[2:]]
+        today = date(2026, 1, 15)
+        limit = Decimal(100)
+        for case, days, pace_days, total, forecast, pace, share, sample in (
+            ('two billed days', spends, 2, '7.00', '57.00', '3.00', '67%', 'the last 2 days with a bill'),
+            ('outside booking', with_booking, 2, '7.50', '61.75', '3.25', '62%', 'the last 2 days with a bill'),
+            ('one billed day', spends, 1, '7.00', '74.00', '4.00', '75%', 'the last day with a bill'),
+        ):
+            with self.subTest(case=case):
+                lines = report.spend_analysis(days, limit, today, pace_days)
+                data = aws_page.spend_data(Spend(tuple(days), Decimal(20), limit), NOW, pace_days)
+                month_tile = data['tiles'][2]
+                outside = month_tile.get('outside')
+                assert outside is not None, month_tile
+                shown_total = Decimal(month_tile['usd'].removeprefix('$')) + Decimal(outside['usd'].removeprefix('$'))
+                with self.subTest(check='same month total'):
+                    self.assertIn(f'**Month to date (UTC 2026-01): ${shown_total:.2f} of ', lines[0])
+                self.assertEqual(lines[0], f'**Month to date (UTC 2026-01): ${total} of the $100.00 monthly limit. '
+                                 + f'Month forecast: ${forecast} at ${pace} a day, the average of {sample}.**')
+                self.assertIn(f'32-CPU gate compute is {share} of the spend on those days.', lines)
+        self.assertEqual(report.spend_analysis(spends[:1], limit, today, 2), [])
 
     def test_daily_spend_shows_every_month_estimate_day(self) -> None:
         spends = tuple(
@@ -550,6 +569,20 @@ class AwsReportTests(MeasurementFixture):
                     current = self.render('2026-01-16')
                 self.assertIn('**Today (UTC 2026-01-16, estimate): $2.89 of the $20.00 daily limit. 1 gate runs.**', current)
                 self.assertIn(f'| 2026-01-15 | $3.00 | $0.08 | $0.03 | $0.00 | $2.29 | $0.60 | 3 | {label} |', current)
+        bill_so_far = ledger.DailySpend(DAY, 'estimated from configured prices', (
+            ledger.SpendGroupCost(ledger.SPEND_GROUPS[0], Decimal('10.00')),
+            ledger.SpendGroupCost(ledger.SPEND_GROUPS[1], Decimal('2.00')),
+            ledger.SpendGroupCost('kept-machine compute', Decimal('1.00')),
+            ledger.SpendGroupCost('storage', Decimal('3.00')),
+            ledger.SpendGroupCost('other', Decimal('1.55')),
+        ), 3, bill_so_far=ledger.BillSoFar(Decimal('45.41'), Decimal('14.27')))
+        for today, heading in ((DAY, 'Today'), ('2026-01-16', 'Latest day')):
+            with self.subTest(heading=heading):
+                lines = aws_report.daily_spend_lines([bill_so_far], Decimal(20), today)
+                self.assertEqual((lines[0], lines[4]), (
+                    f'**{heading} (UTC {DAY}, provisional bill): $45.41 of the $20.00 daily limit. 3 gate runs.**',
+                    f'| {DAY} | $45.41 | — | — | — | — | — | 3 | provisional bill |',
+                ))
         for amount in (Decimal('-0.0000036'), Decimal('0.0000036')):
             with self.subTest(amount=amount):
                 dust = ledger.ChargeRead(reading.day, at, reading.period_start, reading.period_end,
