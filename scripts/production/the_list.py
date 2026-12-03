@@ -5063,7 +5063,8 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             item = previous
             if (not report_elsewhere and retry is ReportRetry.UPDATE and saved.kind is report.kind
                     and saved.evidence_key == report.evidence_key):
-                updated_report = replace(saved, words=report.words, validation_log=report.validation_log)
+                words = saved.words if picture_links.same_words(saved.words, report.words) else report.words
+                updated_report = replace(saved, words=words, validation_log=report.validation_log)
                 if updated_report != saved:
                     item = replace(item, report=updated_report, updated=now())
         elif (previous is not None and isinstance(saved, NoListReport) and not report_elsewhere
@@ -5515,10 +5516,13 @@ def _rewrite_item_picture_links(item: ListItem, rewrite: Callable[[str], picture
             raise ListError("picture link cleanup changed the Log entry type")
         return changed
 
+    report = item.report
     changed = replace(item, title=clean(item.title), next_step=clean(item.next_step),
                       latest_status=clean(item.latest_status), evidence=clean(item.evidence),
                       done_when=clean(item.done_when), needs_me_sentence=clean(item.needs_me_sentence),
-                      closing_words=clean(item.closing_words), log=tuple(clean_log(entry) for entry in item.log))
+                      closing_words=clean(item.closing_words), description=clean(item.description),
+                      report=replace(report, words=clean(report.words)) if isinstance(report, ListReport) else report,
+                      log=tuple(clean_log(entry) for entry in item.log))
     return changed, tuple(pictures)
 
 
