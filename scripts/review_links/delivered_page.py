@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+import sys
 import time
 from collections import Counter
 from dataclasses import dataclass
@@ -18,6 +19,20 @@ from scripts.review_links import change_page, console, list_page, page_frame, pa
 PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/delivered.html"
 ITEM_PATH = f"/{change_page.CONSOLE_FOLDER}/delivered-item/"
 TITLE = "Delivered"
+
+
+def clear_closed_item(root: Path, key: str) -> str:
+    """Clear the item from the current notice after Close saves."""
+    try:
+        notice = version_notice.read(root)
+        for change in notice.changes:
+            if change.key == key and not change.cleared:
+                _ = version_notice.clear(root, notice.revision, version_notice.ClearOne(change.number))
+                break
+    except (OSError, ValueError) as error:
+        print(f"review-links Delivered clear {key}: {error}", file=sys.stderr)
+        return "The version notice could not save."
+    return ""
 
 
 def page_url() -> str:
@@ -289,6 +304,11 @@ function createItem(row){
  card.dataset.itemKey=key;
  card.title='Item '+button.querySelector('.list-toggle-number').textContent;
  card.listDrafts=listDrafts;
+ card.beginDeliveredClose=()=>{
+  const clear=holdClear(row.querySelector('button[name="clear"]'));
+  clear?.hold.hide();
+  return clear;
+ };
  if(!reviewDraftsByItem.has(key)) reviewDraftsByItem.set(key,new Map());
  card.itemReviewDrafts=reviewDraftsByItem.get(key);
  card.src=button.dataset.deliveredToggle;
@@ -404,7 +424,9 @@ async function refresh(_supersede,current){
  const focus=document.activeElement;
  const row=focus.closest('[data-delivered-key]');
  const restore=content.contains(focus) && focus!==itemFrame;
+ const submitting=Boolean(content.dataset.sending);
  replaceRows(form);
+ if(submitting) setCardSubmitting(content,true);
  const next=row && content.querySelector('[data-delivered-key="'+CSS.escape(row.dataset.deliveredKey)+'"]');
  if(restore){
   const selector=focus.matches('[data-delivered-toggle]') ? '[data-delivered-toggle]' : 'button[type=submit]';
@@ -416,11 +438,9 @@ async function refresh(_supersede,current){
 }
 const refreshPage=createPageRefresh(refresh,()=>content.dataset.refreshSeconds,
  ()=>saving ? 'A clear is pending.' : '');
-document.addEventListener('submit',async event=>{
- if(event.target!==content) return;
- event.preventDefault();
- const button=event.submitter,form=content;
- if(!button || cardSubmitBlocked(form)) return;
+function holdClear(button){
+ const form=content;
+ if(!button || saving || cardSubmitBlocked(form)) return;
  const all=button.value==='all';
  const rows=all ? [...form.querySelectorAll('[data-delivered-key]')] : [button.closest('[data-delivered-key]')];
  const [row,...companions]=rows;
@@ -430,14 +450,36 @@ document.addEventListener('submit',async event=>{
  refreshPage.abandon();
  clearFailure='';
  showFailures();
+ setCardSubmitting(form,true);
+ const undoText=all ? 'Clear all delivered items.' : 'Clear #'+button.value+'.';
+ return {hold,undoText,async finish(confirmed,refreshRows,failureMessage=''){
+  if(failureMessage){
+   clearFailure=failureMessage;
+   showFailures();
+  }
+  if(confirmed) confirmClear(rows);
+  else hold.restore();
+  saving=false;
+  setCardSubmitting(content,false);
+  if(document.activeElement===document.body){
+   const target=button.isConnected ? button : content.querySelector('header button');
+   target?.focus({preventScroll:true});
+  }
+  if(confirmed || refreshRows) await refreshPage.refresh(true);
+  refreshPage.changed();
+ }};
+}
+document.addEventListener('submit',async event=>{
+ if(event.target!==content) return;
+ event.preventDefault();
+ const form=content,button=event.submitter,clear=holdClear(button);
+ if(!clear) return;
  const data=new URLSearchParams(new FormData(form));
  data.set('clear',button.value);
- setCardSubmitting(form,true);
- let confirmed=false,refreshRows=false;
+ let confirmed=false,refreshRows=false,failureMessage='';
  try{
-  const response=await hold.post(form.action,{method:'POST',body:data,
-   requestTimeoutSeconds:Number(content.dataset.requestTimeoutSeconds),
-   undoText:all ? 'Clear all delivered items.' : 'Clear #'+button.value+'.'},null);
+  const response=await clear.hold.post(form.action,{method:'POST',body:data,undoText:clear.undoText,
+   requestTimeoutSeconds:Number(form.dataset.requestTimeoutSeconds)},null);
   if(!response.ok){
    const result=await response.json();
    refreshRows=response.status===409;
@@ -445,21 +487,9 @@ document.addEventListener('submit',async event=>{
   }
   confirmed=true;
  }catch(error){
-  if(!(error instanceof SendUndone)){
-   clearFailure=error.message;
-   showFailures();
-  }
+  if(!(error instanceof SendUndone)) failureMessage=error.message;
  }finally{
-  if(confirmed) confirmClear(rows);
-  else hold.restore();
-  saving=false;
-  if(confirmed || refreshRows) await refreshPage.refresh(true);
-  setCardSubmitting(form,false);
-  if(document.activeElement===document.body){
-   const target=button.isConnected ? button : content.querySelector('header button');
-   target?.focus({preventScroll:true});
-  }
-  refreshPage.changed();
+  await clear.finish(confirmed,refreshRows,failureMessage);
  }
 });
 })();""")

@@ -8486,6 +8486,263 @@ addEventListener('DOMContentLoaded', async () => {
             on_step={"Publish two more items.": publish_items})
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
+    def test_browser_delivered_closes_and_clears_with_one_undo(self) -> None:
+        self.check_delivered_close_and_clear("new revision")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
+    def test_browser_delivered_restores_the_row_when_close_fails(self) -> None:
+        self.check_delivered_close_and_clear("close failure")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
+    def test_browser_delivered_clears_after_studio_closes_with_the_same_words(self) -> None:
+        self.check_delivered_close_and_clear("closed in Studio")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
+    def test_browser_delivered_restores_a_closed_row_when_clear_fails(self) -> None:
+        self.check_delivered_close_and_clear("clear failure")
+
+    def check_delivered_close_and_clear(
+        self, scenario: Literal["new revision", "close failure", "closed in Studio", "clear failure"]
+    ) -> None:
+        actions = Mock()
+        fail_write = scenario == "clear failure"
+        write_text = atomic_file.write_text_atomic
+
+        def save_text(path: Path, content: str, *, new_file_mode: int | None = None,
+                      before_replace: Callable[[], None] | None = None) -> None:
+            nonlocal fail_write
+            if fail_write and path.name == version_notice.FILE and new_file_mode == 0o600:
+                fail_write = False
+                raise OSError("The fixture refused the clear.")
+            write_text(path, content, new_file_mode=new_file_mode, before_replace=before_replace)
+
+        def check_no_save(_keeper: staff.StaffRow, _status: change_page.DeliveryStatus) -> None:
+            self.assertEqual(actions.mock_calls, [])
+            send.assert_not_called()
+
+        def publish_revision(_keeper: staff.StaffRow, status: change_page.DeliveryStatus) -> None:
+            current = version_notice.read(status.root)
+            updated = replace(current, revision="c" * 40)
+            atomic_file.write_text_atomic(status.root / version_notice.FILE, json.dumps(asdict(updated)))
+
+        def close_in_studio(keeper: staff.StaffRow, _status: change_page.DeliveryStatus) -> None:
+            _ = the_list.close(keeper.id, "L504", "Keep these closing words.", source=the_list.PAGE_SOURCE)
+
+        def check_clear_failure(keeper: staff.StaffRow, status: change_page.DeliveryStatus) -> None:
+            self.assertIs(the_list.load(keeper.id, "L504").state, the_list.ItemState.CLOSED)
+            row = next(change for change in version_notice.read(status.root).changes if change.number == 504)
+            self.assertFalse(row.cleared)
+
+        with (capture_sender("send_to_staff") as send,
+              patch.object(atomic_file, "write_text_atomic", side_effect=save_text),
+              patch.object(version_notice, "clear", wraps=version_notice.clear) as clear,
+              patch.object(list_page, "save_action", wraps=list_page.save_action,
+                           side_effect=OSError("The fixture refused the close.") if scenario == "close failure"
+                           else None) as close):
+            actions.attach_mock(close, "close")
+            actions.attach_mock(clear, "clear")
+            notice, root = self.check_console_browser(console_probe(br"""
+ const frame=document.querySelector('iframe[data-console-page="delivered"]');
+ const page=()=>frame.contentDocument;
+ const row=()=>page().querySelector('[name="clear"][value="504"]')?.closest('li');
+ const ready=()=>row()?.querySelector('[name="clear"]:enabled');
+ const shown=element=>Boolean(element?.getClientRects().length);
+ const toast=()=>document.querySelector('[data-send-undo]:not([hidden])');
+ const message=()=>toast()?.querySelector('span').textContent;
+ const undo=()=>toast()?.querySelector('button');
+ await until(ready,'Delivered did not show item 504.');
+ row().querySelector('[data-delivered-toggle]').click();
+ const card=row().querySelector('.delivered-item');
+ const close=()=>card.contentDocument.querySelector('[data-detail]:not([hidden]) [value="remove"]:enabled');
+ await until(close,'The item did not show Close item.');
+ const child=card.contentDocument;
+ const draft=close().form.elements.words;
+ draft.value='Keep these closing words.';
+ draft.dispatchEvent(new child.defaultView.Event('input',{bubbles:true}));
+ ready().click();
+ await until(undo,'Clear did not show Undo.');
+ const clearMessage=message();
+ check(clearMessage==='Clear #504.' && toast().querySelector('[data-send-undo-bar]'),
+  'Clear shows its message with the countdown bar.');
+ undo().click();
+ await until(()=>ready() && shown(card),'Undo Clear did not restore the open item.');
+ const submitClose=async()=>{
+  close().click();
+  check(!shown(row()),'Close item removes the row at once.');
+  await until(undo,'Close item did not show Undo.');
+  check(message()===clearMessage && toast().querySelector('[data-send-undo-bar]'),
+   'Close item uses the Clear message and countdown bar.');
+ };
+ await submitClose();
+ await step('Check that the close hold has saved nothing.');
+ undo().click();
+ await until(()=>ready() && shown(card) && close(),'Undo Close did not restore the open item.');
+ check(card.contentDocument===child && close().form.elements.words.value==='Keep these closing words.',
+  'Undo Close restores the same item and draft.');
+ check(row().querySelector('[data-delivered-toggle]').getAttribute('aria-expanded')==='true',
+  'Undo Close keeps the item open.');
+ await step('Check that Undo saved nothing.');
+ const scenario=TEST_SCENARIO;
+ const error=()=>page().querySelector('#delivered-failure:not([hidden])');
+ const refresh=Promise.withResolvers();
+ let refreshStarted=false;
+ if(scenario==='clear failure'){
+  const win=page().defaultView,fetchPage=win.fetch.bind(win);
+  win.fetch=async(url,options)=>{
+   if(!refreshStarted && url===win.location.pathname && !options?.method && error()){
+    refreshStarted=true;
+    await refresh.promise;
+   }
+   return fetchPage(url,options);
+  };
+ }
+ await submitClose();
+ if(scenario==='close failure'){
+  const error=()=>child.querySelector('[data-send-status]:not([hidden])');
+  await until(()=>ready() && shown(card) && error()?.textContent.includes('The List request could not be saved.'),
+   'A refused close did not restore the row with the failure notice.');
+  check(close()?.form.elements.words.value==='Keep these closing words.','A refused close keeps the draft.');
+ }else{
+  if(scenario==='new revision') await step('Publish a new notice during the close hold.');
+  if(scenario==='closed in Studio') await step('Close the item in Studio with the same words.');
+  if(scenario==='clear failure'){
+   await until(()=>refreshStarted && shown(row()) && error()?.textContent==='The version notice could not save.',
+    'The row did not return with the Clear failure notice.');
+   try{
+    check(ready(),'Clear is enabled before the refresh ends.');
+    await step('Check the saved Close and the failed Clear.');
+    ready().click();
+    await until(undo,'The Clear retry did not show Undo.');
+   }finally{
+    refresh.resolve();
+   }
+  }
+  await until(()=>!row() && !undo() && page().querySelector('header button:enabled'),
+   'The row remained on Delivered.');
+ }
+""".replace(b"TEST_SCENARIO", json.dumps(scenario).encode())), undo_seconds=3, console_page="delivered",
+                on_step={"Check that the close hold has saved nothing.": check_no_save,
+                         "Check that Undo saved nothing.": check_no_save,
+                         "Publish a new notice during the close hold.": publish_revision,
+                         "Close the item in Studio with the same words.": close_in_studio,
+                         "Check the saved Close and the failed Clear.": check_clear_failure})
+        current = version_notice.read(root)
+        revision = "c" * 40 if scenario == "new revision" else notice.revision
+        self.assertEqual(current.revision, revision)
+        target = next(change for change in current.changes if change.number == 504)
+        keeper, identity = target.key.split("/")
+        item = the_list.load(staff.StaffId(keeper), identity)
+        if scenario == "close failure":
+            self.assertEqual([entry[0] for entry in actions.mock_calls], ["close"])
+            self.assertFalse(target.cleared)
+            self.assertNotEqual(item.state, the_list.ItemState.CLOSED)
+            send.assert_not_called()
+        else:
+            calls = ["close", "clear", "clear"] if scenario == "clear failure" else ["close", "clear"]
+            self.assertEqual([entry[0] for entry in actions.mock_calls], calls)
+            clear.assert_called_with(root, revision, version_notice.ClearOne(504))
+            self.assertTrue(target.cleared)
+            self.assertEqual(item.state, the_list.ItemState.CLOSED)
+            self.assertEqual(item.closing_words, "Keep these closing words.")
+            if scenario == "closed in Studio":
+                send.assert_not_called()
+            else:
+                send.assert_called_once()
+            with patch.object(the_list, "load", side_effect=OSError("The List record is unavailable.")):
+                self.assertNotIn(target.key, delivered_page.waiting_items(console.NewsRequest(root)))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
+    def test_browser_delivered_reload_during_close_keeps_the_clear(self) -> None:
+        with capture_sender("send_to_staff") as send:
+            notice, root = self.check_console_browser(console_probe(br"""
+ const key='delivered-reload-close';
+ const frame=()=>document.querySelector('iframe[data-console-page="delivered"]');
+ const page=()=>frame()?.contentDocument;
+ const row=()=>page()?.querySelector('[name="clear"][value="504"]')?.closest('li');
+ const holdId=sessionStorage.getItem(key);
+ if(holdId){
+  check(!document.querySelector('[data-send-undo]:not([hidden])'),'Reload removes the old Undo toast.');
+  const response=await fetch('/send-hold/'+holdId,{cache:'no-store'});
+  check(response.ok && (await response.json()).item_state==='Closed','The hold saved the Close.');
+  await until(()=>page()?.querySelector('[data-delivered]'),'Delivered did not open after reload.');
+  const delivered=page();
+  delivered.dispatchEvent(new delivered.defaultView.Event('visibilitychange'));
+  await until(()=>!row(),'The closed item remained on Delivered after reload.');
+  return;
+ }
+ await until(row,'Delivered did not show item 504.');
+ row().querySelector('[data-delivered-toggle]').click();
+ const child=()=>row().querySelector('.delivered-item')?.contentDocument;
+ const close=()=>child()?.querySelector('[data-detail]:not([hidden]) [value="remove"]:enabled');
+ await until(close,'Delivered did not show Close item.');
+ const realm=child().defaultView,send=realm.fetch.bind(realm),hold=Promise.withResolvers();
+ realm.fetch=async(url,options)=>{
+  const response=await send(url,options);
+  if(response.headers.get('X-Send-Hold')==='held') hold.resolve((await response.clone().json()).hold);
+  return response;
+ };
+ close().click();
+ sessionStorage.setItem(key,await hold.promise);
+ await until(()=>document.querySelector('[data-send-undo]:not([hidden]) button'),'Close did not show Undo.');
+ location.reload();
+ await new Promise(()=>{});
+"""), undo_seconds=4, console_page="delivered")
+        target = next(change for change in notice.changes if change.number == 504)
+        keeper, identity = target.key.split("/")
+        self.assertIs(the_list.load(staff.StaffId(keeper), identity).state, the_list.ItemState.CLOSED)
+        self.assertNotIn(target.key, delivered_page.waiting_items(console.NewsRequest(root)))
+        send.assert_called_once()
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
+    def test_browser_delivered_close_one_run_keeps_the_row(self) -> None:
+        def schedule_series(keeper: staff.StaffRow, status: change_page.DeliveryStatus) -> None:
+            item = the_list.load(keeper.id, "L504")
+            request, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, item),
+                                                          list_page.form_secret(status.root))
+            start = the_list.now() + timedelta(days=1)
+            _ = list_page.submit(status.root, urlencode({
+                "keeper": keeper.id, "id": item.id, "request": request, "token": token, "action": "schedule",
+                "words": "", "until": start.isoformat(), "schedule_words": "Check the next run.",
+                "repeat": "FREQ=DAILY;COUNT=3",
+            }), status)
+
+        with capture_sender("send_to_staff") as send:
+            notice, root = self.check_console_browser(console_probe(br"""
+ await step('Schedule a series for item 504.');
+ const frame=document.querySelector('iframe[data-console-page="delivered"]');
+ const row=()=>frame.contentDocument.querySelector('[name="clear"][value="504"]')?.closest('li');
+ const toggle=()=>row()?.querySelector('[data-delivered-toggle]');
+ await until(toggle,'Delivered did not show item 504.');
+ toggle().click();
+ const card=()=>row()?.querySelector('.delivered-item');
+ const close=()=>card()?.contentDocument.querySelector('[data-detail]:not([hidden]) [value="remove"]:enabled');
+ await until(close,'The scheduled item did not show Close item.');
+ close().click();
+ const scope=card().contentDocument.querySelector('.list-schedule-dialog[open]');
+ check(scope?.querySelector('[value="this"]:enabled'),'Close item offers This run.');
+ scope.querySelector('[value="this"]').click();
+ scope.querySelector('[data-done]').click();
+ const undo=()=>document.querySelector('[data-send-undo]:not([hidden]) button');
+ await until(undo,'Close of one run did not show Undo.');
+ await until(()=>!undo() && row()?.getClientRects().length && !row().querySelector('[name="clear"]').disabled,
+  'Close of one run did not restore the Delivered row.');
+ toggle().click();
+ await until(()=>card()?.contentDocument.querySelector('[data-number="504"][data-state="Scheduled"]'),
+  'The item did not stay Scheduled.');
+"""), undo_seconds=2, console_page="delivered",
+                on_step={"Schedule a series for item 504.": schedule_series})
+        target = next(change for change in notice.changes if change.number == 504)
+        keeper, identity = target.key.split("/")
+        item = the_list.load(staff.StaffId(keeper), identity)
+        self.assertIs(item.state, the_list.ItemState.SCHEDULED)
+        self.assertIsInstance(item.schedule, the_list.ScheduledSeries)
+        assert isinstance(item.schedule, the_list.ScheduledSeries)
+        self.assertEqual(item.schedule.exceptions, (the_list.RunException(
+            1, the_list.SkippedRun("Closed by nate on the Studio.")),))
+        self.assertIn(target.key, delivered_page.waiting_items(console.NewsRequest(root)))
+        send.assert_called_once()
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
     def test_browser_delivered_reports_a_failed_not_fixed_send_after_closing(self) -> None:
         release = threading.Event()
         deliver_repair = self.server.deliver_repair
@@ -8770,12 +9027,6 @@ addEventListener('DOMContentLoaded', async () => {
  await until(()=>!item() && !expanded(),'Park did not close the item after Undo.');
  toggle().click();
  await until(()=>action('unpark')?.getClientRects().length,'Reopening the row did not show the saved Park.');
- write('Close from Delivered.');
- action('remove').click();
- await until(()=>!item() && !expanded(),'Close item did not close the item after Undo.');
- toggle().click();
- await until(()=>panel()?.closest('[data-list-item]')?.dataset.state==='Closed' &&
-  panel().textContent.includes('Close from Delivered.'),'Reopening the row did not show the closed item.');
 
  toggle(499).click();
  const otherWords=()=>panel(499)?.querySelector('[data-feedback-form] textarea[name="words"]');
@@ -8787,7 +9038,7 @@ addEventListener('DOMContentLoaded', async () => {
  field.dispatchEvent(new field.ownerDocument.defaultView.Event('input',{bubbles:true}));
  await checkReloadHold('The draft holds the script reload before Clear.');
  toggle().click();
- await until(panel,'The closed item did not reopen before Clear.');
+ await until(panel,'The item did not reopen before Clear.');
  row(504).querySelector('[name="clear"]').click();
  await until(()=>!row(504) && !toggle(499).disabled,
   'The confirmed Clear did not remove the row while the reload was held.');
@@ -8804,13 +9055,11 @@ addEventListener('DOMContentLoaded', async () => {
         saved = the_list.load(staff.StaffId(keeper), identity)
         feedback = tuple(the_list.feedback_requests(saved).values())
         self.assertEqual([(entry.action, entry.state) for entry in feedback],
-                         [("tell", "sent"), ("park", "sent"), ("remove", "sent")])
-        tell, park, close = feedback
+                         [("tell", "sent"), ("park", "sent")])
+        tell, park = feedback
         self.assertEqual(tell.words, "Tell from Delivered.")
-        self.assertEqual(saved.state, the_list.ItemState.CLOSED)
-        self.assertEqual(saved.closing_words, "Close from Delivered.")
         self.assertEqual([cast(str, sent.args[2]) for sent in send.call_args_list],
-                         [f"{tell.origin}: nate's words for item 504\n{tell.words}", park.words, close.words])
+                         [f"{tell.origin}: nate's words for item 504\n{tell.words}", park.words])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
     def test_browser_delivered_restores_review_drafts_and_refreshes_related_answers(self) -> None:

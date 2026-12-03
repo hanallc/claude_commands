@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, tzinfo
 from enum import Enum, StrEnum
 from functools import cache, partial
+from importlib import import_module
 from pathlib import Path
 from typing import Literal, NamedTuple, NotRequired, TypedDict, cast
 from urllib.parse import SplitResult, parse_qs, quote, unquote, urlsplit
@@ -2998,8 +2999,11 @@ class SavedActionState(TypedDict):
     detail_html: NotRequired[str]
     detail_revision: NotRequired[str]
     detail_closed: NotRequired[bool]
+    detail_unavailable: NotRequired[bool]
     state_time_html: NotRequired[str]
     remove_request_saved: NotRequired[bool]
+    delivered_cleared: NotRequired[bool]
+    delivered_clear_failure: NotRequired[str]
     scheduled_note: NotRequired[str]
     next_step_html: NotRequired[str]
     next_step_sort: NotRequired[str]
@@ -3413,16 +3417,21 @@ def words_delivery_status(delivery: ListFeedbackDelivery) -> change_page.Deliver
 
 
 _SCHEDULE_FORM_FIELDS = {"scope", "run", "schedule_words", "repeat", "schedule_revision"}
+_DELIVERED_CLOSE_FIELDS = {"clear_delivered", "delivered_key"}
 
 
 def list_action_fields(body: str) -> dict[str, list[str]]:
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     required = {"keeper", "id", "request", "token", "action", "words", "until"}
     if (not required <= fields.keys()
-            or fields.keys() - required - _SCHEDULE_FORM_FIELDS - {"change_read"}
+            or fields.keys() - required - _SCHEDULE_FORM_FIELDS - _DELIVERED_CLOSE_FIELDS - {"change_read"}
             or ("change_read" in fields and fields.get("action") != ["read"])
             or any(len(values) != 1 for values in fields.values())):
         raise question_record.AnswerRefused("use the form on this page")
+    if fields.keys() & _DELIVERED_CLOSE_FIELDS and (
+            fields["action"] != ["remove"] or fields.get("clear_delivered") != ["1"]
+            or fields.get("delivered_key") != [f'{fields["keeper"][0]}/{fields["id"][0]}']):
+        raise question_record.AnswerRefused("Use the Close form for this Delivered item.")
     return fields
 
 
@@ -3448,6 +3457,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     if action in ("top", "clear-top") and top_priority is TopPriority.HIDDEN:
         raise question_record.AnswerRefused("this page has no top priority items")
     changed_item: the_list.ListItem | None = None
+    clear_failure: str | None = None
     removed_tags: list[str] = []
     edits_tags = action in (ListTagAction.ADD, ListTagAction.REMOVE)
     edits_links = action in ("unlink-item", "undo-unlink-item", "link-order", "link-item", "start-delay")
@@ -3513,6 +3523,13 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
                 prepare_linked_read=partial(prepare_linked_changes_read, root, keeper, observed))
         delivery = _with_action_words(keeper, read_edit.item, request,
                                       _notice_delivery(keeper, read_edit.item, request, status or change_page.DeliveryStatus(root)), words)
+    elif action == "remove":
+        changed_item = _save_close(keeper, identity, request, prefix, words, submitted)
+        if "clear_delivered" in fields and changed_item.state is the_list.ItemState.CLOSED:
+            clear_closed_item = cast(Callable[[Path, str], str],
+                                     import_module("scripts.review_links.delivered_page").clear_closed_item)
+            clear_failure = clear_closed_item(root, fields["delivered_key"][0])
+        delivery = _notice_delivery(keeper, changed_item, request, status or change_page.DeliveryStatus(root))
     else:
         delivery = _submit_action(root, keeper, identity, request, prefix, action, words, until, status, submitted)
     if not include_detail:
@@ -3537,8 +3554,40 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
             state["linked_items_html"] = single_linked_items_html(ListRecord(keeper, item), form_secret(root))
     except Exception as error:
         print(f"review-links List saved {identity}: {error}", file=sys.stderr)
-        return delivery, None
+        if clear_failure is None or changed_item is None:
+            return delivery, None
+        unread = changed_item.unread_at
+        state = SavedActionState(item_state=changed_item.state.value, detail_unavailable=True,
+                                 unread=str(isinstance(unread, datetime)).lower(),
+                                 unread_sort=unread.timestamp() if isinstance(unread, datetime) else 0,
+                                 parked="false", parked_until="", check_html="", waiting_for_answer="false",
+                                 open_question="false", open_ask="false")
+    if clear_failure is not None:
+        state["delivered_cleared"] = not clear_failure
+        state["delivered_clear_failure"] = clear_failure
     return delivery, state
+
+
+def _save_close(keeper: staff.StaffId, identity: str, request: str, prefix: ListFormRequestPrefix,
+                words: str, submitted: SchedulePageAction) -> the_list.ListItem:
+    item = the_list.load(keeper, identity)
+    one_run = submitted.scope is the_list.ScheduleScope.THIS
+    target = f"run {submitted.run_number} of item {item.number}" if one_run else f"item {item.number}"
+    saved_words = submitted.receipt_words("remove", words) if submitted.scope else words
+    recipient = prefix.recipient if item.state is the_list.ItemState.SCHEDULED else the_list.LegacyFeedbackRecipient.KEEPER
+    message = f"Studio: nate closed {target}." + (f"\n\n{words}" if words else "")
+    receipt = the_list.remove_receipt(item, request)
+    if receipt is not the_list.NoPageRequest.ABSENT:
+        message = receipt.words
+        trimmed = words.strip()
+        legacy_words = submitted.receipt_words("remove", trimmed) if submitted.scope else trimmed
+        if legacy_words == receipt.form_words:
+            saved_words = legacy_words
+    notice = the_list.PageItemNotice(request, message, "remove", saved_words, recipient=recipient)
+    run_number = submitted.run_number or repeat_rule.NoNextRun.REMAINING
+    expected = the_list.ScheduleExpectation(submitted.revision, run_number)
+    return the_list.close(keeper, identity, words or "Closed by nate on the Studio.", source=the_list.PAGE_SOURCE,
+                          notice=notice, schedule_scope=submitted.scope, expected_schedule=expected)
 
 
 def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: str,
@@ -3574,23 +3623,7 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
             _mark_seen_update_read(keeper, item, prefix.seen_update)
             return ListQuestionDelivery(question, status)
         return question
-    if action == "remove":
-        one_run = submitted.scope is the_list.ScheduleScope.THIS
-        target = f"run {submitted.run_number} of item {item.number}" if one_run else f"item {item.number}"
-        saved_words = submitted.receipt_words(action, words) if submitted.scope else words
-        recipient = prefix.recipient if item.state is the_list.ItemState.SCHEDULED else the_list.LegacyFeedbackRecipient.KEEPER
-        message = f"Studio: nate closed {target}." + (f"\n\n{words}" if words else "")
-        receipt = the_list.remove_receipt(item, request)
-        if receipt is not the_list.NoPageRequest.ABSENT:
-            message = receipt.words
-            trimmed = words.strip()
-            legacy_words = submitted.receipt_words(action, trimmed) if submitted.scope else trimmed
-            if legacy_words == receipt.form_words:
-                saved_words = legacy_words
-        notice = the_list.PageItemNotice(request, message, "remove", saved_words, recipient=recipient)
-        changed = the_list.close(keeper, identity, words or "Closed by nate on the Studio.", source=the_list.PAGE_SOURCE,
-                                 notice=notice, schedule_scope=submitted.scope, expected_schedule=expected)
-    elif action == "park":
+    if action == "park":
         if until != the_list.ParkUntilDelivered.DELIVERED and the_list.ISO_TIME.fullmatch(until) is None:
             raise question_record.AnswerRefused("choose Until delivered, a parking date, or a time with a UTC offset")
         zone = user_zone()
@@ -7696,6 +7729,13 @@ function bindFeedbackForm(form,view=tableView){
     data.set('schedule_words',schedule.words);
     if(schedule.repeat!==undefined) data.set('repeat',schedule.repeat);
    }
+   const beginDeliveredClose=action==='remove' && view===tableView && inlineHost?.beginDeliveredClose;
+   const deliveredClose=beginDeliveredClose && beginDeliveredClose();
+   if(beginDeliveredClose && !deliveredClose) return;
+   if(deliveredClose){
+    data.set('clear_delivered','1');
+    data.set('delivered_key',key);
+   }
    let repair;
    if(rejectsRepair){
     data.set('words',submittedWords);
@@ -7747,7 +7787,7 @@ function bindFeedbackForm(form,view=tableView){
    const trackFocus=event=>{if(event.target!==document.body) focusChoice=event.target;};
    if(hadFocus) document.addEventListener('focusin',trackFocus);
    let saved=false,refused=false,retried=false,stale=false,focusParkedAfterClose=false,focusDraft=false,nextForm;
-   let removeConfirmedClosed=false;
+   let removeConfirmedClosed=false,deliveredCleared=false,deliveredClearFailure='';
    let refreshQuestionUpdate=false,linkedAnswerChanged=false;
    let refreshRefusal=false;
    let refreshListToken=false;
@@ -7885,7 +7925,7 @@ function bindFeedbackForm(form,view=tableView){
      if(!latestRequest()) return;
      return outcome.result;
     }
-    const options={method:'POST',body:data};
+    const options={method:'POST',body:data,undoText:deliveredClose?.undoText};
     if(saveAttempt) options.headers={[reviewSaveAttemptHeader]:saveAttempt};
     const requestTimeoutSeconds=listRequestSeconds();
     const response=await (action==='works' || usesWords || heldSave
@@ -7961,6 +8001,8 @@ function bindFeedbackForm(form,view=tableView){
     }
     if(!latestRequest()) return;
     saved=true;
+    deliveredCleared=result.delivered_cleared===true;
+    deliveredClearFailure=result.delivered_clear_failure;
     if(action==='remove' && result.detail_unavailable){
      const current=await readSavedItem();
      if(!latestRequest()) return;
@@ -8159,6 +8201,7 @@ function bindFeedbackForm(form,view=tableView){
        view.showDraftCopy(drafts.get(key)?.words,nextForm.elements.words?.type==='textarea');
      }
     });
+    if(deliveredClose) await deliveredClose.finish(deliveredCleared,saved || !refused,deliveredClearFailure);
     if(!stale && focusUnpark && listOwnsFocus() &&
        (focusParkedAfterClose || document.activeElement===document.body || document.activeElement===unpark)){
      const currentUnpark=recordDetails(item).querySelector('[value="unpark"]:not([hidden])');

@@ -4316,7 +4316,9 @@ The chevron points down when the item is open and right when it is closed.
 Works, Close item, Not fixed, Mark read and Park hide the open item during Undo.
 The chevron shows the held item as collapsed and blocks clicks on its row.
 Undo restores the same open item and its draft.
-After the save, the row can open the item again.
+After a successful Close, Delivered clears the row only if the item is Closed.
+Closing one run keeps the row if the item stays Scheduled.
+After other actions save, the row can open the item again.
 Delivered keeps a closed Not fixed frame until delivery ends and shows a notice if delivery fails.
 The console frame keeps List and linked Review drafts if Clear lets Delivered reload.
 An open related item reads its own row and answers on refresh.
