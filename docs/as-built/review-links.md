@@ -3666,6 +3666,21 @@ An agent deletes an image with this command:
 ~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py delete --id ID
 ```
 
+Delete and replacement leave List items as they are.
+`images.py clean-links` counts links to deleted pictures. Add `--write` to update the List fields and existing Log entries.
+A link update keeps the item's unread state and Log entry count.
+A link uses the live replacement when one exists. Otherwise it becomes `(picture deleted)`.
+A retry matches the saved words when each submitted link stays the same or names a recorded replacement.
+The retry matches a deleted marker when cleanup finds no live replacement.
+The other words must match exactly.
+For JSON arrays, the retry compares each quoted string and preserves the text between strings.
+If the check cannot read the picture state it needs, the request stops before it changes the List.
+After a send succeeds, feedback completion keeps the latest words without reading the picture state.
+A fresh Ask joins an open question only when the words and recipient match exactly.
+An interrupted Ask requires the exact words in its saved preparation.
+`clean-links` continues past failed items and reports each failure at the end.
+The command exits with status 1 if any item fails.
+
 ### Placement disk POC page
 
 `/console/placement-disk.html` shows the placement disk proof of concept from Hanadocs.

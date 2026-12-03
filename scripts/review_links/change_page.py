@@ -58,7 +58,8 @@ from scripts.lib.user_zone import user_zone
 from scripts.production.production_doc import Refusal as Refusal, read_production
 from scripts.feature_log import feature_log
 from scripts.review_links.question_path import AnswerTime, NO_ANSWER_TIME, answer_log_id
-from scripts.review_links import (console_theme, delivery_stops, image_store, new_item_dialog, page_frame,
+from scripts.review_links.console_paths import CONSOLE_FOLDER as CONSOLE_FOLDER
+from scripts.review_links import (console_theme, delivery_stops, image_store, new_item_dialog, page_frame, picture_links,
                                   question_record, review_events, reply_tokens, review_link, staff_names)
 from scripts.review_links.question_record import AnswerRefused as AnswerRefused
 from scripts.review_links.review_items import (
@@ -70,7 +71,6 @@ MANIFEST = ".review-link-changes.json"
 PAGE_NAME = "changes.html"
 REBUILDS_NAME = "rebuilds.html"
 BROWSER_MANIFEST = ".review-link-browser.json"
-CONSOLE_FOLDER = "console"
 SEND_ERRORS = (OSError, RuntimeError, subprocess.SubprocessError)
 SENDER = Path(__file__).stem
 DELIVERY_PREFIX = ".review-link-delivery-"
@@ -2841,6 +2841,8 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
         raise
     except (change_review.ChangeReviewError, OSError) as error:
         cancel_preparation()
+        if isinstance(error.__cause__, picture_links.PictureWordsUnavailable):
+            raise question_record.AnswerRefused(str(error.__cause__)) from error
         if defer_verdict_cleanup:
             raise question_record.AnswerRefused("The answer could not be saved.") from error
         raise question_record.AnswerRefused(str(error).strip()) from error

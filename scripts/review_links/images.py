@@ -28,13 +28,13 @@ from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.user_zone import shown_time
 from scripts.production.delivery_state import QuestionSendState
 from scripts.production import new_item_answer, record_store, staff, the_list
-from scripts.review_links import pasted_image, staff_names
+from scripts.review_links import pasted_image, picture_links, staff_names
 from scripts.review_links import question_record
 from scripts.review_links import change_browser, change_page, console, image_store, page_frame, page_question, page_version
 from scripts.review_links import review_link, send_hold
 
-PAGE_NAME = "images.html"
-PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/{PAGE_NAME}"
+PAGE_NAME = picture_links.PAGE_NAME
+PAGE_PATH = picture_links.PAGE_PATH
 LOCK = image_store.LOCK
 SENDER = Path(__file__).stem
 # Each answer button and the first line of the message that it sends to the owner.
@@ -259,6 +259,23 @@ def _remove(directory: Path, saved: image_store.ImageAnswers) -> None:
         saved["list_keeper"] = the_list.image_list_keeper(saved["list_item"])
     image_store.write_answers(directory, saved)
     shutil.rmtree(directory / saved["id"])
+
+
+def _clean_links(root: Path, *, write: bool) -> the_list.PictureLinkCleanup:
+    directory = images_root(root)
+    needles = (picture_links.PAGE_LINK.encode(), picture_links.CONSOLE_LINK.encode())
+
+    def candidate(text: bytes) -> bool:
+        return any(needle in text for needle in needles)
+
+    def rewrite(text: str) -> picture_links.RewrittenPictureLinks:
+        return picture_links.rewrite(text, directory=directory)
+
+    return the_list.clean_picture_links(candidate, rewrite, write=write)
+
+
+def _count_word(count: int, word: str) -> str:
+    return f"{count} {word}" if count == 1 else f"{count} {word}s"
 
 
 def console_token(root: Path) -> str:
@@ -1546,6 +1563,8 @@ def main(arguments: list[str]) -> int:
     _ = add.add_argument("--list-item", help="the item in morty's List, such as L324")
     remove = actions.add_parser("delete", help="remove an image and its folder")
     _ = remove.add_argument("--id", required=True, help="the image id")
+    clean = actions.add_parser("clean-links", help="find links to deleted pictures in the List")
+    _ = clean.add_argument("--write", action="store_true", help="update the links")
     reply = actions.add_parser('answer', help='answer a question and return the image to the user')
     _ = reply.add_argument('--id', required=True, help='the image id')
     _ = reply.add_argument('--question', required=True, help='the question id, such as Q1')
@@ -1575,14 +1594,24 @@ def main(arguments: list[str]) -> int:
             origin = f"http://{review_link.link_host()}:{conf.read('review_links').whole('server_port')}"
             print(f"registered {record['id']}: "
                   + " ".join(f"{origin}{image_path(record, file)}" for _, file in shown_files(record)))
-            place = console.place_query("images", f"{PAGE_PATH}#image={record['id']}")
-            print(f"Image link: {origin}/{change_page.CONSOLE_FOLDER}/{place}")
+            print(f"Image link: {picture_links.console_link(origin, record['id'])}")
             for older in replaced:
                 print(f"replaced {older}: the same owner, List item and title")
         elif cast(str, args.action) == 'answer':
             answer_question(review_link.review_root().resolve(), cast(str, args.id), cast(str, args.question),
                             new_item_answer.checked_text(cast(str, args.text), cast(str, args.new_item)))
             print(f"answered {cast(str, args.id)} {cast(str, args.question)}")
+        elif cast(str, args.action) == "clean-links":
+            result = _clean_links(review_link.review_root().resolve(), write=cast(bool, args.write))
+            count = sum(len(row.deleted_pictures) for row in result.changes)
+            pictures = {identity for row in result.changes for identity in row.deleted_pictures}
+            print(f"{_count_word(count, 'link')} to {_count_word(len(pictures), 'deleted picture')}"
+                  + f" in {_count_word(len(result.changes), 'item')}")
+            for row in result.changes:
+                print(f"{row.item} ({row.keeper}): {_count_word(len(row.deleted_pictures), 'link')}")
+            for failure in result.failures:
+                print(f"images: {failure.message()}", file=sys.stderr)
+            return int(bool(result.failures))
         else:
             delete(review_link.review_root().resolve(), cast(str, args.id))
             print(f"deleted {cast(str, args.id)}")

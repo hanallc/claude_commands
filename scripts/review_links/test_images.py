@@ -31,11 +31,11 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send_result
 from scripts.notify import review
-from scripts.production import delivery_state, staff, the_list, unrouted_alert
+from scripts.production import delivery_state, goal, staff, the_list, unrouted_alert
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import change_page, console, image_store, images, list_page, page_frame, serve
-from scripts.review_links import question_record, send_hold
+from scripts.review_links import question_record, review_items, send_hold
 from scripts.review_links.server_test_support import started_review_server
 
 SEND_MESSAGE = change_page.send_message
@@ -981,16 +981,176 @@ class ImagesTests(ImagesFixture):
             self.assertIn(">Nov 15, 2026, 04:09<", images.card(record, "token", staff.snapshot(), 3))
 
     def test_delete_removes_the_image_at_once_and_sends_no_message(self) -> None:
+        keeper, _, item = self.list_item()
         record = self.register()
         kept = self.register("Kept shot")
+        before = the_list.update(keeper.id, item.id, {
+            "next_step": f"Check /console/images.html#image={record['id']}.",
+        }, source="nate")
         body = urlencode({"image": record["id"],
                           "token": images.request_token(images.console_token(self.root), record["id"])})
         self.submit(body)
+        self.assertEqual(the_list.load(keeper.id, item.id), before)
         self.assertFalse((self.root / image_store.IMAGES_FOLDER / record["id"]).exists())
         self.assertEqual(images.records(self.root), [kept])
         self.assertEqual(self.sent, [])
         with self.assertRaisesRegex(question_record.AnswerRefused, f"no image {record['id']}"):
             self.submit(body)
+
+    def test_clean_links_updates_item_fields_and_preserves_list_state(self) -> None:
+        keeper, producer, item = self.list_item()
+        record = self.register()
+        kept = self.register("Kept shot")
+        images.delete(self.root, record["id"])
+        deleted_link = ("http://other.example:8123/console/?page=images&at.images="
+                        + f"%2Fconsole%2Fimages.html%23image%3D{record['id']}")
+        kept_link = f"/console/images.html#image={kept['id']}"
+        full_link = f"https://pictures.example:7124/console/images.html#image={record['id']}"
+        full = the_list.add(keeper.id, f"Check {full_link}", owner=keeper.id, source="nate",
+                            changes={"producer": producer.id, "description": f"Check {full_link}"})
+        report = the_list.ListReport(the_list.ReportKind.VALIDATION, "review/C1", f"Check {full_link}",
+                                     validation_log=review_items.ValidationLogStart(1))
+        destination = the_list.file_report(keeper.id, report, "Check the change", owner=keeper.id,
+                                           producer=producer.id, unit="", source="nate")
+        report_item = f"L{destination.number}"
+        with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": producer.current_session, "CODEX_THREAD_ID": ""}),
+              redirect_stdout(StringIO())):
+            self.assertEqual(the_list.goal_main(["set", full.id, "--keeper", keeper.id]), 0)
+        before = the_list.update(keeper.id, item.id, {
+            "next_step": f"Compare {deleted_link} with {kept_link}.",
+        }, source="nate")
+        with redirect_stdout(StringIO()):
+            self.assertEqual(images.main(["clean-links", "--write"]), 0)
+        changed = the_list.load(keeper.id, item.id)
+        text = f"Compare (picture deleted) with {kept_link}."
+        self.assertEqual(changed.next_step, text)
+        update = changed.log[-1]
+        self.assertEqual(update.what, the_list.FieldChange("Updated", {"next_step": text}))
+        self.assertEqual(changed.log[:-1], before.log[:-1])
+        self.assertEqual((update.time, update.source), (before.log[-1].time, before.log[-1].source))
+        self.assertEqual((changed.unread_since, changed.updated, changed.marks),
+                         (before.unread_since, before.updated, before.marks))
+        with self.subTest(link="full page URL"):
+            changed_full = the_list.load(keeper.id, full.id)
+            self.assertEqual(changed_full.title, "Check (picture deleted)")
+            self.assertEqual(changed_full.description, "Check (picture deleted)")
+        with self.subTest(card="main goal"):
+            self.assertIn(f"Main goal: {full.id} Check (picture deleted)", goal.read_card(producer.id))
+        with self.subTest(link="report words used as Description"):
+            saved = the_list.load(keeper.id, report_item)
+            self.assertEqual(saved.description, "")
+            assert isinstance(saved.report, the_list.ListReport)
+            self.assertEqual(saved.report.words, "Check (picture deleted)")
+            self.assertEqual(the_list.item_description(saved), "Check (picture deleted)")
+
+        for case, retry_words, expected_words, log_start in (
+            ("retry after cleanup", report.words, "Check (picture deleted)", review_items.ValidationLogStart(2)),
+            ("change the report words", "Check the new result.", "Check the new result.",
+             review_items.ValidationLogStart(3)),
+        ):
+            with self.subTest(report=case):
+                retry = replace(report, words=retry_words, validation_log=log_start)
+                self.assertEqual(the_list.file_report(keeper.id, retry, "Check the change", owner=keeper.id,
+                                                      producer=producer.id, unit="", source="nate",
+                                                      retry=the_list.ReportRetry.UPDATE), destination)
+                saved = the_list.load(keeper.id, report_item)
+                self.assertEqual(saved.report, replace(report, words=expected_words, validation_log=log_start))
+
+    def test_clean_links_rewrites_text_in_saved_log_entries(self) -> None:
+        keeper, producer, item = self.list_item()
+        moment = datetime.now(UTC)
+        link = "http://example.test:8765/console/?page=images&at.images=%2Fconsole%2Fimages.html%23image%3Dabcdef123456"
+        words = f"Check {link} again."
+        cleaned = "Check (picture deleted) again."
+        ask = the_list.Ask("A1", the_list.AskKind.GO, words, words, self.owner_id(), False, moment,
+                           the_list.GoRequestDetails(producer.id, words, words))
+        cleaned_ask = replace(ask, what=cleaned, why=cleaned,
+                              details=the_list.GoRequestDetails(producer.id, cleaned, cleaned))
+        accepted = the_list.AskGiven(moment, "go-1")
+        withdrawn = the_list.AskWithdrawnState(moment)
+        answer = the_list.ReturnedAnswerId("exchange", "answer")
+        stamp = moment.isoformat()
+        archived = question_record.Question("Q1", stamp, words)
+        ask_fields = {"ask_id": "A1", "kind": "go", "what": words, "why": words, "target": self.owner_id(),
+                      "config": False, "opened": stamp, "closed": "", "go_id": "", "state": "open",
+                      "team": producer.id, "stops": words, "command": words}
+        given = {**ask_fields, "state": "given", "closed": stamp, "go_id": "go-1"}
+        rows: tuple[tuple[str, dict[str, object], the_list.LogContent], ...] = (
+            ("field change", {"action": "Updated", "fields": {"blocked_by": [[99, words]]}},
+             the_list.FieldChange("Updated", {"blocked_by": (the_list.ItemDependency(99, cleaned),)})),
+            ("page parking", {"action": "Parked", "fields": {"parked_until": stamp, "needs_me_sentence": words},
+                              "request": "park-1"},
+             the_list.PageParkingChange("Parked", {"parked_until": moment, "needs_me_sentence": cleaned}, "park-1")),
+            ("returned answer", {"action": "Returned answer", "source_key": "exchange", "exchange_id": "answer", "words": words},
+             the_list.ReturnedAnswer(answer, cleaned)),
+            ("ask opened", {"action": "Ask opened", "ask": ask_fields}, the_list.AskOpened(cleaned_ask)),
+            ("ask withdrawn", {"action": "Ask withdrawn", "reason": words,
+                               "ask": {**ask_fields, "state": "withdrawn", "closed": stamp, "withdrawn": True}},
+             the_list.AskWithdrawn(replace(cleaned_ask, status=withdrawn), cleaned)),
+            ("go given", {"action": "Go given", "ask": given}, the_list.GoGiven(replace(cleaned_ask, status=accepted))),
+            ("go state changed", {"action": "Go state changed",
+                                  "ask": {**given, "state": "done", "result": words, "result_at": stamp}},
+             the_list.GoStateChanged(replace(cleaned_ask, status=the_list.GoDone(moment, "go-1", cleaned, moment)))),
+            ("go not delivered", {"action": "Go not delivered", "ask": given, "recipient": producer.id},
+             the_list.GoNotDelivered(replace(cleaned_ask, status=accepted), producer.id)),
+            ("change verdict", {"note": "Does not work (multiline) for change: " + json.dumps("First line.\n" + words),
+                                "source": "nate via Review"}, the_list.ChangeVerdict("change", "First line.\n" + cleaned)),
+            ("image answer", {"note": words, "source": "nate via Images",
+                              "image_answer": {"key": "answer-1", "producer": producer.id}}, cleaned),
+            ("tags", {"note": "Tags: /console/images.html#image=abcdef123456"},
+             the_list.TagsChanged((the_list.Tag("(picture deleted)"),))),
+            ("closed question", {"action": "Question closed with item", "question": question_record.stored(archived)},
+             the_list.QuestionClosed(replace(archived, words=cleaned))),
+            ("old note", {"note": words}, cleaned),
+        )
+        rows_on_disk = ["- " + json.dumps({"time": stamp, "source": "nate", **event}) for _, event, _ in rows]
+        legacy = "Updated next_step: " + json.dumps("First line.\n" + link)
+        rows_on_disk.append("- " + json.dumps({"time": moment.isoformat(), "source": "nate", "note": legacy}))
+        for request, action in (("read-1", "read"), ("unpark-1", "unpark")):
+            receipt = {"request": request, "action": action, "words": words, "form_words": words}
+            if action == "unpark":
+                receipt["unpark_no_change"] = "no_active_parking"
+            rows_on_disk.append("- " + json.dumps({"time": stamp, "source": the_list.PAGE_SOURCE, "receipt": receipt}))
+        schedule_words = ["start-now", "all", 0, "Review the result.", None, "", "", "First line.\n" + link]
+        rows_on_disk.extend("- " + json.dumps({"time": stamp, "source": the_list.PAGE_SOURCE, "receipt": receipt})
+                            for receipt in ({"request": "schedule-1", "action": "park", "words": json.dumps(schedule_words)},
+                                            {"request": "question-1", "action": "question", "words": words, "question_id": "Q2"}))
+        path = the_list.folder(keeper.id) / f"{item.id}.md"
+        _ = path.write_text(path.read_text().rstrip("\n") + "\n" + "\n".join(rows_on_disk) + "\n")
+        feedback = the_list.PageFeedback("feedback-1", words, form_words=words)
+        _ = the_list.save_feedback(keeper.id, item.id, feedback)
+        with redirect_stdout(StringIO()):
+            self.assertEqual(images.main(["clean-links", "--write"]), 0)
+        saved = the_list.load(keeper.id, item.id)
+        log = saved.log
+        for index, (name, _, expected) in enumerate(rows, start=len(item.log)):
+            with self.subTest(event=name):
+                self.assertEqual(log[index].what, expected)
+        with self.subTest(event="old multiline field note"):
+            entry = log[len(item.log) + len(rows)].what
+            self.assertIsInstance(entry, the_list.FieldChange)
+            assert isinstance(entry, the_list.FieldChange)
+            self.assertEqual(entry.fields, {"next_step": "First line.\n(picture deleted)"})
+        receipts = log[len(item.log) + len(rows) + 1:][:4]
+        read_receipt, unpark_receipt, schedule_receipt, question_receipt = (entry.what for entry in receipts)
+        with self.subTest(event="page receipt"):
+            assert isinstance(read_receipt, the_list.PageRequest)
+            self.assertEqual((read_receipt.words, read_receipt.form_words), (cleaned, cleaned))
+        with self.subTest(event="unpark receipt"):
+            assert isinstance(unpark_receipt, the_list.UnparkNoChangeReceipt)
+            self.assertEqual((unpark_receipt.request.words, unpark_receipt.request.form_words), (cleaned, cleaned))
+        with self.subTest(event="schedule receipt"):
+            assert isinstance(schedule_receipt, the_list.PageRequest)
+            self.assertEqual(json.loads(schedule_receipt.words)[-1], "First line.\n(picture deleted)")
+        with self.subTest(event="question receipt"):
+            assert isinstance(question_receipt, the_list.QuestionRequestReceipt)
+            self.assertEqual(question_receipt.request.words, cleaned)
+        with self.subTest(event="page feedback"):
+            retried = the_list.save_feedback(keeper.id, item.id, feedback)
+            self.assertEqual((retried.words, retried.form_words), (cleaned, cleaned))
+            with self.assertRaisesRegex(the_list.ListError, "this request already has a different action or words"):
+                _ = the_list.save_feedback(keeper.id, item.id, replace(feedback, words="Check the report again."))
+            self.assertEqual(the_list.save_feedback(keeper.id, item.id, replace(feedback, words=cleaned)), retried)
 
     def test_a_new_copy_replaces_only_an_older_unanswered_copy(self) -> None:
         # List 823: two copies of one picture looked like an answered card that came back.
@@ -1004,8 +1164,12 @@ class ImagesTests(ImagesFixture):
         image_store.write_answers(directory, saved)
         other = self.register("Other cards")
         newer = self.register("Cards")
+        keeper, _, item = self.list_item()
+        before = the_list.update(keeper.id, item.id, {"evidence": f"See /console/images.html#image={older['id']}."},
+                                 source="nate")
         self.sent.clear()
         self.assertEqual(images.replace_older_copies(self.root, newer), (older["id"],))
+        self.assertEqual(the_list.load(keeper.id, item.id), before)
         self.assertEqual({record["id"] for record in images.records(self.root)},
                          {asked["id"], answering["id"], other["id"], newer["id"]})
         self.assertEqual(image_store.read_answers(directory, older["id"]).get("replaced_by"), newer["id"])
@@ -1015,6 +1179,99 @@ class ImagesTests(ImagesFixture):
             self.submit(body)
         self.assertEqual(self.sent, [])
         self.assertEqual(images.replace_older_copies(self.root, newer), ())
+
+    def test_clean_links_counts_stale_links_and_repairs_each_keeper_once(self) -> None:
+        keeper, _, item = self.list_item()
+        first, second = self.register("Cards"), self.register("Cards")
+        self.assertEqual(images.replace_older_copies(self.root, second), (first["id"],))
+        newest = self.register("Cards")
+        self.assertEqual(images.replace_older_copies(self.root, newest), (second["id"],))
+        missing_link = "/console/images.html#image=abcde1234567"
+        first_link = ("http://example.test:2468/console/?page=images&at.images="
+                      + f"%2Fconsole%2Fimages.html%23image%3D{first['id']}")
+        _ = the_list.update(keeper.id, item.id, {"next_step": f"Compare {first_link} with {missing_link}."}, source="nate")
+        other = fixture_member("producer", name="former-keeper")
+        _ = write_config_fixture(self.temporary / "config" / "console.conf", f"page.list.owner={other.id}\n")
+        older = the_list.add(other.id, "Keep this item", owner=other.id, source="nate", changes={})
+        _ = the_list.park(other.id, older.id, datetime.now(UTC) + timedelta(days=1),
+                          source="nate", note=f"Check {missing_link} again.")
+        paths = (the_list.folder(keeper.id) / f"{item.id}.md", the_list.folder(other.id) / f"{older.id}.md")
+        before = tuple(path.read_bytes() for path in paths)
+        expected = {f"{item.id} ({keeper.id}): 4 links", f"{older.id} ({other.id}): 1 link"}
+        for options in ([], ["--write"]):
+            with self.subTest(options=options), redirect_stdout(StringIO()) as output:
+                self.assertEqual(images.main(["clean-links", *options]), 0)
+                total, *rows = output.getvalue().splitlines()
+                self.assertEqual(total, "5 links to 2 deleted pictures in 2 items")
+                self.assertCountEqual(rows, expected)
+                if not options:
+                    self.assertEqual(tuple(path.read_bytes() for path in paths), before)
+        newest_link = first_link.removesuffix(first["id"]) + newest["id"]
+        self.assertEqual(the_list.load(keeper.id, item.id).next_step, f"Compare {newest_link} with (picture deleted).")
+        self.assertEqual(the_list.load(other.id, older.id).log[-1].what, "Check (picture deleted) again.")
+        after = tuple(path.read_bytes() for path in paths)
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(images.main(["clean-links", "--write"]), 0)
+        self.assertEqual(output.getvalue(), "0 links to 0 deleted pictures in 0 items\n")
+        self.assertEqual(tuple(path.read_bytes() for path in paths), after)
+        with self.subTest(link="bare page URL to a replaced picture"):
+            _ = the_list.update(keeper.id, item.id, {"evidence": f"See /console/images.html#image={first['id']}."},
+                                source="nate")
+            with redirect_stdout(StringIO()):
+                self.assertEqual(images.main(["clean-links", "--write"]), 0)
+            self.assertEqual(the_list.load(keeper.id, item.id).evidence, f"See /console/images.html#image={newest['id']}.")
+        full_link = "https://pictures.example:7124/console/images.html#image=abcdef123456"
+        _ = the_list.park(other.id, older.id, datetime.now(UTC) + timedelta(days=1), source="nate", note=full_link)
+        with self.subTest(link="full page URL"), redirect_stdout(StringIO()) as output:
+            self.assertEqual(images.main(["clean-links", "--write"]), 0)
+            self.assertEqual(output.getvalue().splitlines(),
+                             ["1 link to 1 deleted picture in 1 item", f"{older.id} ({other.id}): 1 link"])
+        report = the_list.ListReport(the_list.ReportKind.CHANGE, "review/C1", f"Check {full_link}")
+        filed = the_list.file_report(other.id, report, "Check the change", owner=other.id, producer=other.id,
+                                     unit="", source="nate")
+        report_item = f"L{filed.number}"
+        for options, expected_words in (([], report.words), (["--write"], "Check (picture deleted)")):
+            with self.subTest(link="report words only", options=options), redirect_stdout(StringIO()) as output:
+                self.assertEqual(images.main(["clean-links", *options]), 0)
+                self.assertEqual(output.getvalue().splitlines(),
+                                 ["1 link to 1 deleted picture in 1 item", f"{report_item} ({other.id}): 1 link"])
+                self.assertEqual(the_list.load(other.id, report_item).report, replace(report, words=expected_words))
+        _ = write_config_fixture(self.temporary / "config" / "the_list.conf", "max_tags=3\n")
+        tagged = the_list.add(other.id, "Old tags", owner=other.id, source="nate", changes={})
+        _ = the_list.park(other.id, tagged.id, datetime.now(UTC) + timedelta(days=1), source="nate", note=missing_link)
+        path = the_list.folder(other.id) / f"{tagged.id}.md"
+        legacy_tags = ("first", "second", "third", "fourth")
+        tag_line = "tags: " + json.dumps(json.dumps(legacy_tags))
+        _ = path.write_text(path.read_text().replace('tags: "[]"', tag_line, 1))
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(images.main(["clean-links", "--write"]), 0)
+        self.assertEqual(output.getvalue().splitlines(),
+                         ["1 link to 1 deleted picture in 1 item", f"{tagged.id} ({other.id}): 1 link"])
+        saved = the_list.load(other.id, tagged.id)
+        self.assertEqual(saved.log[-1].what, "(picture deleted)")
+        self.assertEqual(tuple(tag.text for tag in saved.tags), legacy_tags)
+
+    def test_clean_links_reports_a_failed_item_and_continues(self) -> None:
+        keeper, _, first = self.list_item()
+        item = the_list.add(keeper.id, "Damaged item", owner=keeper.id, source="nate", changes={})
+        last = the_list.add(keeper.id, "Last good item", owner=keeper.id, source="nate", changes={})
+        path = the_list.folder(keeper.id) / f"{item.id}.md"
+        picture = self.register()
+        identity = picture["id"]
+        damaged = f"Unreadable item with /console/images.html#image={identity}\n"
+        for good in (first, last):
+            _ = the_list.update(keeper.id, good.id, {"next_step": f"See /console/images.html#image={identity}"},
+                                source="nate")
+        _ = path.write_text(damaged)
+        shutil.rmtree(images.images_root(self.root) / identity)
+        with redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors:
+            self.assertEqual(images.main(["clean-links", "--write"]), 1)
+        self.assertIn("4 links to 1 deleted picture in 2 items", output.getvalue().splitlines())
+        self.assertIn(f"{item.id} ({keeper.id})", errors.getvalue())
+        self.assertEqual(images.records(self.root), [])
+        self.assertEqual(path.read_text(), damaged)
+        for good in (first, last):
+            self.assertEqual(the_list.load(keeper.id, good.id).next_step, "See (picture deleted)")
 
     def test_delete_refuses_a_wrong_token_or_unknown_image(self) -> None:
         record = self.register()
