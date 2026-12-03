@@ -4985,7 +4985,7 @@ class ReplyPublicationTests(unittest.TestCase):
             execution = execution_identity.ObservedExecution(execution_identity.CloudExecution(
                 "mac-linux", "fixture-boot", "fixture-machine", assignment.attempt))
             _ = fixture.server.handle_request(wire.ExecutionReport("guest-started", assignment, granted.claim, execution))
-            self.assertEqual(published_memory(sample), records.ConfirmedGuestMemory(**sample))
+            self.assertEqual(published_memory(sample), records.ConfirmedGuestMemory(assignment.attempt, 2 * GIB, now))
             for invalid in ({**sample, "attempt": "old"}, {**sample, "resident_bytes": True},
                             {**sample, "read_at": now + 60},
                             {**sample, "read_at": now - records.GUEST_MEMORY_MAX_AGE_SECONDS}):
