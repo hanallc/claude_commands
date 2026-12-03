@@ -2289,10 +2289,9 @@ class StaffTests(StaffCommandTestCase):
     def test_producer_clone_retries_after_a_registry_publish_failure(self) -> None:
         save = models_registry.save_registry
 
-        def fail_publication(path: Path, before: str, after: str, description: str, *, additive_catalog: bool = False,
-                             preserve_producer_rows: bool = False) -> models_registry.SavedRegistry:
-            saved = save(path, before, after, description, additive_catalog=additive_catalog,
-                         preserve_producer_rows=preserve_producer_rows)
+        def fail_publication(path: Path, before: str, after: str, description: str, *,
+                             additive_catalog: bool = False) -> models_registry.SavedRegistry:
+            saved = save(path, before, after, description, additive_catalog=additive_catalog)
             if description.startswith("morty-copy producer uses "):
                 return saved._replace(publication=models_registry.RegistryPublication.UNCONFIRMED,
                                       detail="registry publish failed")

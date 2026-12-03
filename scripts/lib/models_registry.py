@@ -448,6 +448,28 @@ def _fetch(repo: Path, branch: str) -> str:
     return _git(repo, "rev-parse", "--verify", f"{tracking}^{{commit}}")
 
 
+def fresh_registry_text(registry: Path) -> str:
+    """Read local edits and the latest shared rows for selection before a save."""
+    path = registry.resolve()
+    if path != DEFAULT_PATH.resolve() or os.environ.get("MODELS_CONFIG_PUBLISH") == "0":
+        return registry_text(path)
+    target = _publish_repository(path)
+    if not isinstance(target, SharedRegistry):
+        return registry_text(path)
+    repo = target.repository
+    branch = _git(repo, "symbolic-ref", "--short", "HEAD")
+    tip = _fetch(repo, branch)
+    with _publish_lock_path(target, path).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        head = _git(repo, "rev-parse", "HEAD")
+        local = registry_text(path)
+        if tip == head:
+            return local
+        committed = _git(repo, "show", f"{head}:{REGISTRY_PATH}") + "\n"
+        incoming = _git(repo, "show", f"{tip}:{REGISTRY_PATH}") + "\n"
+        return registry_rows.replay_pending(committed, local, incoming)
+
+
 def _fast_forward(repo: Path, path: Path, target: str, *, registry_already_shared: bool = False,
                   expected_head: str = "", replay_registry: waiting_rows.RegistryReplay = registry_rows.replay_pending) -> None:
     from scripts.lib import waiting_rows
@@ -619,34 +641,21 @@ class SavedRegistry(NamedTuple):
 
 
 def store_registry(registry: Path, before: str, after: str, description: str, *,
-                   additive_catalog: bool = False, preserve_producer_rows: bool = False) -> str:
+                   additive_catalog: bool = False) -> str:
     """Save the registry and report a publication failure to existing callers."""
-    saved = save_registry(registry, before, after, description, additive_catalog=additive_catalog,
-                          preserve_producer_rows=preserve_producer_rows)
+    saved = save_registry(registry, before, after, description, additive_catalog=additive_catalog)
     if saved.publication == RegistryPublication.UNCONFIRMED:
         raise OSError(f"the rows are live; main does not have them yet: {saved.detail}; the notes timer tries again")
     return saved.text
 
 
 def save_registry(registry: Path, before: str, after: str, description: str, *,
-                  additive_catalog: bool = False, preserve_producer_rows: bool = False) -> SavedRegistry:
+                  additive_catalog: bool = False) -> SavedRegistry:
     """Return the local save and the outcome of publication."""
     path = registry.resolve()
     changes = [row for row in registry_rows.changes(before, after)
                if not additive_catalog or row.section in ("codex.agents", "codex.families")]
     replay = registry_rows.replay_pending
-    if preserve_producer_rows:
-        keys = {(row.section, row.key) for row in changes}
-        if any(section != "producers" for section, _ in keys) or keys & registry_rows.values(before).keys():
-            raise ValueError("expected new producer rows")
-
-        def replay_preserving_producers(head: str, local: str, target: str) -> str:
-            existing = registry_rows.values(target)
-            pending = [row for row in registry_rows.changes(head, local)
-                       if (row.section, row.key) not in keys or (row.section, row.key) not in existing]
-            return registry_rows.replay(target, pending, False)
-
-        replay = replay_preserving_producers
     target = _publish_repository(path)
     lock_path = _publish_lock_path(target, path)
     with ExitStack() as locks:
@@ -657,9 +666,6 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
             journal = locks.enter_context(waiting_rows.locked_journal(waiting_rows.journal_path()))
             journal.restore(target.repository, "HEAD")
         latest = registry_text(path)
-        if preserve_producer_rows:
-            existing = registry_rows.values(latest)
-            changes = [row for row in changes if (row.section, row.key) not in existing]
         result = registry_rows.replay(latest, changes, additive_catalog) if changes else latest
         if changes and additive_catalog:
             replay = _catalog_replay(latest, result, changes)

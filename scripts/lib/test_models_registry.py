@@ -285,6 +285,27 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
         self.assertEqual(text, "account.claude1=#445566\n")
         self.assertEqual(pending, [])
 
+    def test_fresh_registry_read_combines_incoming_rows_and_local_edits(self) -> None:
+        before = "[producers]\nbrain=claude:fable:high\n"
+        registry = self.write(self.repo / "config/models.conf", before)
+        self.seed()
+        head = self.git("rev-parse", "HEAD").stdout.strip()
+        _ = self.write(registry, before + "morty=claude:opus:high\n")
+        _ = self.git("commit", "-qam", "Add a producer")
+        _ = self.git("push", "-q", "origin", "main")
+        _ = self.git("reset", "--hard", head)
+        _ = self.git("update-ref", "refs/remotes/origin/main", head)
+        local = before.replace("fable:high", "fable:medium")
+        _ = self.write(registry, local)
+        environment = {**self.environment, "MODELS_CONFIG_PUBLISH": "1"}
+        with patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", registry):
+            fresh = models_registry.fresh_registry_text(registry)
+        self.assertEqual(models_registry.parse_registry(fresh)["producers"], {
+            "brain": "claude:fable:medium", "morty": "claude:opus:high",
+        })
+        self.assertEqual(registry.read_text(), local)
+        self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), head)
+
     def test_registry_publication_finishes_a_failed_write_at_the_same_tip(self) -> None:
         before = "[fixture]\nmodel=old\nsecond=old\n"
         registry = self.write(self.repo / "config/models.conf", before)

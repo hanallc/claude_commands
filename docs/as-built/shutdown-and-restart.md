@@ -525,7 +525,8 @@ Each producer uses its own tab in the `producers` workspace of the shared herdr 
 `restart.producer_launch(row)` resumes `row.current_session` with the producer's configured settings.
 `restart.producer_resume(row, entry)` preserves saved launch options through `pane_record.configured_resume_arguments`.
 It takes the family, model, and effort from the current producer settings.
-`/set_model producers` saves the new model and effort in each eligible producer's row for the next restart.
+`/set_model producers` saves the model and effort in each producer's row for the next restart.
+`/set_model NAME` saves those settings for one producer.
 `pane_launch` reads `--effort` and `--autocompact` as options with a value.
 
 Claude launches use the auto-compact window for producer, showrunner, unit, or worker from `[compact_windows]` in `config/models.conf`.
