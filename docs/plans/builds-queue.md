@@ -3347,7 +3347,7 @@ Proof: the buildrules test checks rule 4 as a plain rule, and a real run that na
 2. It checks each rule on each result, in under one second. A rule the current code breaks is a named known break.
 3. Its rule 9 check fails on 07a02fb088 and passes on slotfix.
 
-### Phase gatedispatch — A gate that finds the Mac silent goes back to its other lines, not red  · status: todo
+### Phase gatedispatch — A gate that finds the Mac silent goes back to its other lines, not red  · status: dropped (bob, List 969 point 429, Dec 3)
 **From builds, 2026-11-22 11:29 EST (bob; item 191 gap 1(b) part ii).** Rules touched (version 2): 3, 5.
 
 1. Today a gate step placed on the Mac Linux guest falls back inside the gate to the cloud or natedev route when the guest attempt fails (`gate.py` `run_whole_gate`), or ends red. It then runs on a machine the queue did not assign, or not at all.
@@ -3369,7 +3369,7 @@ Proof: fixture tests, and a run that named natedev and the Mac, with the Mac sil
 
 Proof: fixture tests (reboot, gone process group, unrelated cargo, each queue kind under a block), and one real Mac reboot or stopped run.
 
-### Phase guestkeep — A guest run's Mac claim stays held until the guest end is proven  · status: todo
+### Phase guestkeep — A guest run's Mac claim stays held until the guest end is proven  · status: dropped (bob, List 969 point 429, Dec 3; List 2284 covers the guest end proof)
 **From builds and bob, 2026-11-22 12:25-12:28 EST (aws guest-claim ask; item 191).** Rules touched (version 2): 5, 7. One line item with 44fj and aws guest-claim; one joined tip, one proof, one hash.
 
 1. `scripts/build_queue/mac_run.py` `held()` makes a random `ClaimIdentity` and releases the Mac claim on every exit. At the guest unreachable bound the gate ends red, but the run has not proven its end (rule 7).
