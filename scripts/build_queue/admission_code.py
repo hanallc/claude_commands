@@ -1,10 +1,10 @@
 """Hash the admission sources without importing admission code."""
 from __future__ import annotations
 
-from collections.abc import Iterable
-import hashlib
 from pathlib import Path
 import sys
+
+from scripts.lib.code_version import source_version
 
 
 ADMISSION_CODE_PATHS = (
@@ -21,6 +21,7 @@ ADMISSION_CODE_PATHS = (
     "build_queue/scope_activity.py", "build_queue/queue_snapshot.py", "build_queue/progress_profile.py", "build_queue/snapshot_codec.py",
     "build_queue/memory_trace.py",
     "lib/suite_runners.py", "lib/build_steps.py", "lib/boot_identity.py", "lib/inotify.py", "lib/conf.py", "lib/atomic_file.py", "lib/test_phase.py",
+    "lib/code_version.py",
     "lint/build_shape.py", "buildlog/store.py", "buildlog/record.py", "buildlog/repository.py", "buildlog/parse.py",
 )
 
@@ -30,24 +31,13 @@ RELOAD_SOURCE_SUFFIX = ".py"
 
 def admission_code_version(scripts: Path | None = None) -> str:
     root = scripts if scripts is not None else Path(__file__).resolve().parents[1]
-    return _source_hash(root, ADMISSION_CODE_PATHS)
+    return source_version(root, ADMISSION_CODE_PATHS)
 
 
 def reload_source_version(root: Path) -> str:
     """Hash the Python source files that the watch can see."""
     paths = sorted(str(path.relative_to(root)) for path in root.rglob(f"*{RELOAD_SOURCE_SUFFIX}") if path.is_file())
-    return _source_hash(root, paths)
-
-
-def _source_hash(root: Path, paths: Iterable[str]) -> str:
-    digest = hashlib.sha256()
-    for relative in paths:
-        try:
-            content = (root / relative).read_bytes()
-        except OSError:
-            return ""
-        digest.update(relative.encode() + b"\0" + content + b"\0")
-    return digest.hexdigest()
+    return source_version(root, paths)
 
 
 if __name__ == "__main__":

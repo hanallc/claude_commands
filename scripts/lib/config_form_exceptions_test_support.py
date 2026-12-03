@@ -255,6 +255,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "scripts/lib/removal_guard.py", "LIST_NAME_TOKEN_BYTES",
         "Name each removal list file with a fixed-size random token.",
     ),
+    InternalLiteral(
+        "scripts/mac_test/floor_claims.py", "DIAGNOSTIC_FIELD_CHARS",
+        "Keep each displayed diagnostic field to a fixed length.",
+    ),
     ExternalLiteral(
         "scripts/message/postmaster.py", "MAX_SAFE_INTEGER",
         "JavaScript Number.MAX_SAFE_INTEGER limits exact integer exchange with the browser.",
