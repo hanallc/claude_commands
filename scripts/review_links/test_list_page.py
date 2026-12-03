@@ -676,11 +676,14 @@ if(example.search){
  }else check(!empty() && rows.every(row=>!row.hidden),'Clear search shows the items.');
 }
 if(example.filterOn){
+ const all=chip('owner','all'),owner=document.querySelector('#list-owner-type');
+ const tag=document.querySelector('#list-tag-search');
+ owner.value='builds';tag.value='keyboard';
  reset().click();
- // L1018: the Owner chips are in the Owner pop-up, so the Owner pill is the first filter.
- const all=chip('owner','all'),ownerPill=document.querySelector('#list-owner-type');
  check(!words.value && !blocked() && all.getAttribute('aria-pressed')==='true'
-  && document.activeElement===ownerPill,'Show all items resets the filters and focuses the first filter.');
+  && document.activeElement===owner,'Show all items resets the filters and focuses Owner.');
+ check(!owner.value && !tag.value && !owner.nextElementSibling.matches(':popover-open'),
+  'Show all items clears the filter text and keeps the Owner menu closed.');
  check(!empty() && rows.every(row=>!row.hidden),'Show all items reveals every row.');
 }
 ''')
@@ -2285,6 +2288,7 @@ window.fetch=()=>new Promise(resolve=>{
  option('review flow').click();
  check(visible()==='1,2,5' && pill('review flow') && !recordIsOpen(first),
        'A click filters the rows and adds a tag pill.');
+ check(option('keyboard').querySelector('b').textContent==='1','The count includes the selected tag filter.');
  type('kybd');
  press('Enter');
  check(visible()==='1' && pill('review flow') && pill('keyboard') && menu.matches(':popover-open') &&
@@ -2354,6 +2358,103 @@ window.fetch=()=>new Promise(resolve=>{
  check(visible()==='1' && count(firstOwner())==='1',
        'Search can still find the item and count it under its owner.');
 """.replace("NAME", json.dumps(OTHER.name)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_tab_clears_unselected_owner_text(self) -> None:
+        _ = self.add("Builds item", owner=OTHER.id)
+        _ = self.add("SDLC item", owner=OWNER.id)
+        page = self.root / "studio.html"
+        _ = page.write_bytes(self.render_card_fixture(self.root / "reviews", include_counts=False))
+        browser = self.chrome()
+        browser.navigate(page.as_uri())
+        self.assertIs(self.title_eval(browser, r"""
+(()=>{
+ const owner=document.querySelector('#list-owner-type');
+ owner.focus();
+ owner.value='builds';owner.dispatchEvent(new Event('input',{bubbles:true}));
+ return owner.nextElementSibling.matches(':popover-open') && pageHoldsInput();
+})()
+"""), True)
+        fields = {"key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9}
+        _ = browser.command("Input.dispatchKeyEvent", {**fields, "type": "rawKeyDown"}, browser.session)
+        _ = browser.command("Input.dispatchKeyEvent", {**fields, "type": "keyUp"}, browser.session)
+        self.assertIs(self.title_eval(browser, r"""
+(()=>{
+ const owner=document.querySelector('#list-owner-type');
+ return document.activeElement!==owner && owner.value==='' && !owner.nextElementSibling.matches(':popover-open') &&
+        !owner.previousElementSibling.querySelector('[data-value-pill]') && !pageHoldsInput() &&
+        document.querySelectorAll('[data-list-item]:not([hidden])').length===2;
+})()
+"""), True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_refresh_preserves_focused_filter_menu_state(self) -> None:
+        for number, owner, tags in (
+                (1, OTHER.id, ("alpha", "beta", "gamma")), (2, OWNER.id, ()),
+                (3, OTHER.id, ("balsa", "band", "basil")), (4, OTHER.id, ("cabin", "camel", "carpet")),
+                (5, OTHER.id, ("zebra",))):
+            item = self.add(f"Item {number}", owner=owner, number=number)
+            for tag in tags:
+                _ = the_list.add_tag(MORTY.id, item.id, the_list.Tag(tag), source="morty")
+        root = self.root / "reviews"
+        initial = self.render_card_fixture(root, include_counts=False).decode()
+        pages: list[str] = []
+        for title in ("New owner row title", "New tag row title"):
+            _ = the_list.update(MORTY.id, "L1", {"title": title}, source="morty")
+            pages.append(self.render_card_fixture(root, include_counts=False).decode())
+        added = self.add("Atlas item", owner=OTHER.id, number=6)
+        for tag in ("atlas", "avalanche"):
+            _ = the_list.add_tag(MORTY.id, added.id, the_list.Tag(tag), source="morty")
+        pages.append(self.render_card_fixture(root, include_counts=False).decode())
+        steps = r"""
+ const [ownerPage,tagPage,newChoicePage]=FRESH_PAGES;
+ const owner=()=>document.querySelector('#list-owner-type');
+ const tag=()=>document.querySelector('#list-tag-search');
+ const open=input=>input.nextElementSibling.matches(':popover-open');
+ const highlighted=input=>document.getElementById(input.getAttribute('aria-activedescendant'));
+ const press=(input,key)=>input.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+ const refreshPicker=async(markup,picker)=>{
+  const previous=picker();
+  refreshMarkup=markup;
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  await flush();
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  const current=picker();
+  check(current!==previous && document.activeElement===current,'The refresh restores focus to the new filter.');
+  return current;
+ };
+ owner().focus();
+ owner().nextElementSibling.querySelector('[data-value-option="staff:BUILDS_ID"]').click();
+ const newOwner=await refreshPicker(ownerPage,owner);
+ check(!open(newOwner) && newOwner.previousElementSibling.querySelector('[data-value-pill]'),
+       'The refresh keeps the Owner pill and the closed menu.');
+ tag().focus();
+ tag().value='a';tag().dispatchEvent(new Event('input',{bubbles:true}));
+ tag().setSelectionRange(0,1);
+ press(tag(),'Escape');
+ const newTag=await refreshPicker(tagPage,tag);
+ check(!open(newTag) && newTag.value==='a' && newTag.selectionStart===0 && newTag.selectionEnd===1,
+       'The refresh keeps the Tag menu closed and restores the typed text and selection.');
+ for(let step=0;step<9;step++) press(newTag,'ArrowDown');
+ const before=highlighted(newTag);
+ const oldMenu=newTag.nextElementSibling,oldScroll=oldMenu.scrollTop;
+ check(before?.dataset.valueOption==='gamma' && oldScroll>0,'The arrow keys highlight gamma in the scrolled menu.');
+ const index=choice=>[...choice.parentElement.children].indexOf(choice);
+ const withNewChoice=await refreshPicker(newChoicePage,tag);
+ const after=highlighted(withNewChoice);
+ check(open(withNewChoice) && after?.dataset.valueOption==='gamma' && index(after)===index(before)+2,
+       'The refresh keeps gamma highlighted after two choices enter above it.');
+ const menu=withNewChoice.nextElementSibling,box=menu.getBoundingClientRect();
+ const choice=after.getBoundingClientRect();
+ check(menu.scrollTop>oldScroll && choice.top>=box.top && choice.bottom<=box.bottom+1,
+       'The refresh scrolls the highlighted choice into view.');
+ press(withNewChoice,'Enter');
+ check(withNewChoice.previousElementSibling.querySelector('[data-value-pill="gamma"]') &&
+       [...document.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>row.dataset.number).join()==='1',
+       'Enter selects the choice highlighted before the refresh.');
+"""
+        steps = steps.replace("BUILDS_ID", str(OTHER.id)).replace("FRESH_PAGES", json.dumps(pages).replace("</", "<\\/"))
+        self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial, open_number=0)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_list_tag_counts_follow_the_other_filters(self) -> None:
@@ -8847,12 +8948,11 @@ window.fetch=async(_path,options={})=>{
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_list_refresh_preserves_the_open_row_when_the_page_fits(self) -> None:
         root = self.root / "reviews"
-        for number in range(1, 9):
-            _ = self.add(f"List item {number}", number=number)
+        items = [self.add(f"List item {number}", number=number) for number in range(1, 12)]
         before = self.render_card_fixture(root, include_counts=False).decode()
         # Item 941: All keeps a closed row, so the rows leave as deleted records.
-        for number in range(2, 9):
-            (the_list.folder(MORTY.id) / f"L{number}.md").unlink()
+        for item in items[1:]:
+            (the_list.folder(MORTY.id) / f"{item.id}.md").unlink()
         after = self.render_card_fixture(root, include_counts=False).decode()
         steps = r"""
  const scroller=document.scrollingElement;

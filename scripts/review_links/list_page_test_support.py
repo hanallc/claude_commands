@@ -1342,18 +1342,6 @@ async function studioUntil(condition,message){
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
 
-    def check_list_tag_editor(self, steps: str) -> None:
-        self.check_list_browser_actions(r'''
- const summary=()=>row().querySelector('.list-row');
- const editor=()=>row().querySelector('.list-row [data-tag-editor]');
- const input=()=>editor().querySelector('[data-tag-input]');
- const tags=()=>JSON.parse(row().dataset.tags ?? '[]');
- const type=text=>{input().value=text;input().dispatchEvent(new Event('input',{bubbles:true}));};
- const enter=text=>{type(text);input().dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));};
- await wait(()=>editor());
- input().focus();
-''' + steps, open_number=1)
-
     def check_list_browser_actions(self, steps: str, *, open_number: int) -> None:
         root = self.root / "reviews"
         config = self.root / "config" / "review_links.conf"

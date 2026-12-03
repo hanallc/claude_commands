@@ -3035,7 +3035,7 @@ The Studio menu entry uses `list_page.waiting_updates` for its New badge.
 The first news request moves the saved List seen set to Studio and keeps any unread updates.
 The Filter line follows the Producer picture tabs.
 The Owner and Tag filters share the same picker as the item tags.
-Focus a filter to open its menu.
+Click or tab to a filter to open its menu.
 Type letters to find choices with those letters in order.
 The menu marks the matching letters and shows the item count for each choice.
 Use the arrow keys to move the highlight.
@@ -3045,6 +3045,10 @@ The Owner picker keeps one owner.
 Select × on the owner pill to restore All.
 The Tag picker keeps each selected tag and opens the menu for the next tag.
 Escape, a click outside the menu, or Tab away closes the menu.
+When a filter loses focus, it clears the typed text.
+A refresh keeps the focused filter's text, menu state and highlighted choice.
+**Show all items** clears the filter text and focuses Owner with its menu closed.
+The Tag menu counts items that match all current filters.
 Search sits at the right of the picture tabs when the row has room, and the count line sits under Search.
 Search and the count line move below the tabs when the row has no room.
 The Top priority band follows these filters and scrolls with the page.
@@ -3055,7 +3059,7 @@ Each row shows the item type as one icon before the title (item 941).
 The Studio defines the type icons once. Rows and Type chips reference those SVG symbols.
 The page has one title editor template. Each editable row supplies its signed request when the row expands.
 Rows omit inactive flags when the browser uses absence as false. Rows omit empty request words.
-The Tags cell adds the tag group when the item has tags.
+The item tags appear below the title.
 `the_list.item_type` reads the type: the stored `item_type`, else the report kind, else a question.
 Only a record from before the type field can have none of these. It shows no icon until type-move gives it a type.
 A failed change is a Bug and a validation is a Task.

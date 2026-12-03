@@ -5111,10 +5111,9 @@ function listTagSelection(value){
 function listTags(item){return item?.dataset.tags ? JSON.parse(item.dataset.tags) : [];}
 function showListTagSelection(active,rows,matches){
  selectedTags=listTagSelection(active.filters.tag);
- const selection={...active,filters:{...active.filters,tag:''}};
  tagCatalog=new Set();tagCounts=new Map();
  for(const row of rows){
-  const tags=listTags(row),included=matches(row,selection);
+  const tags=listTags(row),included=matches(row,active);
   for(const tag of tags){
    tagCatalog.add(tag);
    if(included) tagCounts.set(tag,(tagCounts.get(tag) ?? 0)+1);
@@ -5193,7 +5192,7 @@ function drawValuePills(pills,choices){
   return pill;
  }));
 }
-function bindValuePicker(field,{label,id,mode,values,selected,change,create,writeText,keepOpen=false,refreshChoices=false,compareChoices}){
+function bindValuePicker(field,{label,id,mode,values,selected,change,create,writeText,keepOpen=false,filter=false,compareChoices}){
  const pills=field.querySelector('[data-value-pills]'),input=pills.nextElementSibling;
  const remove=value=>{
   const next=selected().filter(choice=>choice.value!==value);
@@ -5237,9 +5236,8 @@ function bindValuePicker(field,{label,id,mode,values,selected,change,create,writ
   active=index;
   if(scroll) current.scrollIntoView({block:'nearest'});
  };
- const suggest=(preserve=false)=>{
-  const previous=preserve ? options[active]?.choice.value : undefined;
-  const scroll=preserve ? menu.scrollTop : 0;
+ const menuState=()=>({highlighted:options[active].choice.value,scrollTop:menu.scrollTop});
+ const suggest=({highlighted,scrollTop=0}={})=>{
   const query=input.value.trim();
   const chosen=new Set(selected().map(choice=>choice.value));
   options=values().filter(choice=>!chosen.has(choice.value))
@@ -5270,14 +5268,14 @@ function bindValuePicker(field,{label,id,mode,values,selected,change,create,writ
   if(!shown()) menu.showPopover();
   activeValueChoices=menu;
   input.setAttribute('aria-expanded','true');
-  menu.scrollTop=scroll;
-  highlight(Math.max(0,options.findIndex(option=>option.choice.value===previous)));
   placeValueChoices(menu);
+  menu.scrollTop=scrollTop;
+  highlight(Math.max(0,options.findIndex(option=>option.choice.value===highlighted)),true);
  };
  const select=choice=>{
   const next=mode==='one' ? [choice] : [...selected(),choice];
   const query=input.value;
-  input.value='';writeText('');
+  input.value='';writeText?.('');
   hide();
   change(next,query);
   input.focus({preventScroll:true});
@@ -5294,9 +5292,20 @@ function bindValuePicker(field,{label,id,mode,values,selected,change,create,writ
   const option=event.target.closest('[data-value-option]');
   if(option && option!==menu.children[active]) highlight([...menu.children].indexOf(option));
  });
- input.addEventListener('input',()=>{writeText(input.value);suggest();});
- input.addEventListener('focus',()=>suggest());
- input.addEventListener('blur',hide);
+ input.addEventListener('input',()=>{writeText?.(input.value);suggest();});
+ const openChoices=()=>suggest();
+ input.addEventListener('focus',openChoices);
+ input.addEventListener('blur',()=>{
+  if(filter) input.value='';
+  hide();
+ });
+ input.openChoicesState=()=>shown() ? menuState() : null;
+ input.focusValuePicker=state=>{
+  input.removeEventListener('focus',openChoices);
+  input.focus({preventScroll:true});
+  input.addEventListener('focus',openChoices);
+  if(state) suggest(state);
+ };
  input.addEventListener('click',()=>{if(!shown()) suggest();else placeValueChoices(menu);});
  input.addEventListener('keyup',event=>{
   if(shown() && ['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) placeValueChoices(menu);
@@ -5325,12 +5334,11 @@ function bindValuePicker(field,{label,id,mode,values,selected,change,create,writ
   drawValuePills(pills,selected());
   if(textChanged && document.activeElement===input) suggest();
   else if(shown()){
-   if(refreshChoices) suggest(true);
+   if(filter) suggest(menuState());
    else placeValueChoices(menu);
   }
  };
 }
-const filterPickerWords={owner:'',tag:''};
 let drawOwnerFilter,drawTagFilter;
 const ownerButtons=()=>filterControl.buttons(filterControl.row(content,'owner'));
 function ownerPickerChoice(button){
@@ -5341,23 +5349,19 @@ function bindFilterPickers(){
  const owner=content.querySelector('[data-picker="owner"] .list-value-picker');
  const tags=content.querySelector('[data-picker="tag"] .list-value-picker');
  drawOwnerFilter=bindValuePicker(owner,{
-  label:'Filter by owner',id:'list-owner-type',mode:'one',refreshChoices:true,
+  label:'Filter by owner',id:'list-owner-type',mode:'one',filter:true,
   values:()=>ownerButtons().filter(button=>!button.hidden && button.dataset.filterValue!=='all').map(ownerPickerChoice),
   selected:()=>ownerButtons().filter(button=>button.dataset.filterValue!=='all' &&
    button.getAttribute('aria-pressed')==='true').map(ownerPickerChoice),
   change:([choice])=>ownerButtons().find(button=>button.dataset.filterValue===(choice?.value ?? 'all')).click(),
-  writeText:text=>{filterPickerWords.owner=text;},
  });
  drawTagFilter=bindValuePicker(tags,{
-  label:'Filter by tags',id:'list-tag-search',mode:'many',keepOpen:true,refreshChoices:true,
+  label:'Filter by tags',id:'list-tag-search',mode:'many',keepOpen:true,filter:true,
   compareChoices:(one,two)=>two.count-one.count,
   values:()=>[...tagCatalog].map(value=>({...tagChoice(value),count:tagCounts.get(value) ?? 0})),
   selected:()=>selectedTags.map(tagPill),
   change:choices=>setListTagSelection(choices.map(choice=>choice.value)),
-  writeText:text=>{filterPickerWords.tag=text;},
  });
- drawOwnerFilter(filterPickerWords.owner);
- drawTagFilter(filterPickerWords.tag);
 }
 const boundRowTagFields=new WeakSet();
 document.addEventListener('click',event=>{
@@ -5464,7 +5468,6 @@ function mountOpenTagEditor(item){
  showTagEditorStatus(key,editor);
  editor.drawTags();
 }
-// List 1088: the Tags cell of each row holds the tag field; it binds at its first focus.
 function updateListTags(item,tags){
  if(tags.length) item.dataset.tags=JSON.stringify(tags);
  else delete item.dataset.tags;
@@ -6818,7 +6821,14 @@ const tableView=createRecordTable({content:()=>content,
   ...activeChipLabels(root,'[data-filter-row] [aria-pressed="true"]:not([data-filter-value="all"])'),
   ...listTagSelection(filters.tag).map(tag=>'Tag: '+tag),
  ],
- firstFilter:root=>root.querySelector('#list-owner-type'),
+ focusFirstFilter:root=>{
+  const owner=root.querySelector('#list-owner-type'),tag=root.querySelector('#list-tag-search');
+  for(const input of [owner,tag]){
+   input.value='';
+   input.closeValueChoices();
+  }
+  owner.focusValuePicker();
+ },
  closeHiddenItem:changingFilters=>changingFilters || !saving,
  ownsFocus:listOwnsFocus,
  keepItemOnMissingLink:true,
@@ -8635,6 +8645,8 @@ function applyListSnapshot(fresh){
  const field=listOwnsFocus() && content.contains(document.activeElement) ? document.activeElement : null;
  const focus=field?.id,start=field?.selectionStart,end=field?.selectionEnd;
  const direction=field?.selectionDirection;
+ const picker=field?.matches('[data-picker] .list-value-picker input') ? field : null;
+ const pickerText=picker?.value,pickerChoices=picker?.openChoicesState();
  const reviewLink=field?.matches('[data-list-review-card],[data-list-linked-card]') ? reviewLinkPlace(field) : null;
  const topLink=field?.matches('[data-top-band] .list-top-link') ? field.getAttribute('href') : null;
  const action=field?.matches('button[name="action"]') ? field.value : '';
@@ -8674,6 +8686,7 @@ function applyListSnapshot(fresh){
  const tabScroll=controls.scrollTop;
  controls.replaceChildren(...nextTop.querySelector('[data-page-top-controls]').childNodes);
  nextTop.replaceWith(top);
+ picker?.blur();
  content.replaceWith(fresh);content=fresh;
  closedKeys=new Set(closedFilterRows(content).map(row=>row.key));
  closedPending=pendingClosedRows(content);
@@ -8699,9 +8712,18 @@ function applyListSnapshot(fresh){
  if(links && openItem?.dataset.key===resolveListKey(content,key)) presentReviewLinks(openItem,links);
  tableView.restoreLog();
  if(field?.isConnected) field.focus({preventScroll:true});
- else if(focus){const field=document.getElementById(focus);field?.focus({preventScroll:true});
-  if(typeof field?.setSelectionRange==='function' && typeof start==='number' && typeof end==='number')
-   field.setSelectionRange(start,end,direction);}
+ else if(focus){
+  const replacement=document.getElementById(focus);
+  if(picker){
+   replacement.value=pickerText;
+   replacement.setSelectionRange(start,end,direction);
+   replacement.focusValuePicker(pickerChoices);
+  }else{
+   replacement?.focus({preventScroll:true});
+   if(typeof replacement?.setSelectionRange==='function' && typeof start==='number' && typeof end==='number')
+    replacement.setSelectionRange(start,end,direction);
+  }
+ }
  if(reviewLink && !field?.isConnected) restoreReviewLink(reviewLink);
  if(topLink && !field.isConnected){
   const link=content.querySelector('.list-top-link[href="'+CSS.escape(topLink)+'"]');
