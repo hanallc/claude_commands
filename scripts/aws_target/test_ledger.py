@@ -25,7 +25,7 @@ from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitSco
 from scripts.aws_target.ledger_test_support import (
     AwsSettingsFixture, CostFixture, charge_readings, git_only, instant,
 )
-from scripts.buildlog import store
+from scripts.buildlog import aws_costs, store
 from scripts.lib import conf, process_stop
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_text_atomic
 
@@ -996,13 +996,16 @@ class LedgerTests(CostFixture):
         self.assertEqual(self.estimate(self.start + 3600).monthly.usd, Decimal("0.625"))
 
     def test_daily_spend_preserves_provisional_bill_state(self) -> None:
+        aws_state = self.root / 'aws'
+        self.book = ledger.CostLedger(aws_state)
         # One read settles each fixture bill, so the spend days show it as the bill.
         self.replace('cost_explorer_unchanged_reads', '1')
         self.inventory(self.start - 86400)
         self.observe(self.start - 86400, 'stopped')
+        self.observe(self.start - 60, 'stopped')
         reading = ledger.ChargeRead('2026-01-14', self.start, self.start - 86400, self.start,
             Decimal(1), Decimal(0), Decimal(0), (ledger.UsageTypeCost('storage', Decimal(1)),))
-        directory = self.state / 'charges'
+        directory = aws_state / 'charges'
         directory.mkdir()
         for provisional in (True, False):
             with self.subTest(provisional=provisional):
@@ -1024,6 +1027,7 @@ class LedgerTests(CostFixture):
         settings = config.read_settings(self.settings)
         cases = (('legacy', (), -10, Decimal('.20'), Decimal(0)),
                  ('recovered after midnight', ((10**10, -10, -9),), 10, Decimal('.20'), Decimal(0)),
+                 ('abandoned after transfer', ((10**10, -10, -9),), 10, Decimal('.20'), Decimal(0)),
                  ('parts on both days', ((5 * 10**9, -10, -9), (10**10, -5, 5)), 10, Decimal('.10'), Decimal('.10')))
         for timing, parts, settle_offset, billed, today in cases:
             with self.subTest(timing=timing):
@@ -1032,6 +1036,22 @@ class LedgerTests(CostFixture):
                     for end_byte, requested, finished in parts:
                         self.book.start_gpu_closure_copy_part(old_copy.identity, end_byte, self.start + requested)
                         self.book.finish_gpu_closure_copy_part(old_copy.identity, end_byte, self.start + finished)
+                if timing == 'abandoned after transfer':
+                    usage = (ledger.UsageTypeCost('USE2-EUC1-AWS-Out-Bytes', billed),)
+                    _ = (directory / '2026-01-14.json').write_text(json.dumps(ledger.charge_record(
+                        replace(reading, actual_usd=billed, usage_types=usage))))
+                    saved = self.book.path.read_bytes()
+                    now = self.start + 120
+                    with mock.patch.dict(os.environ, {'BUILD_TARGETS_STATE_DIR': str(self.root)}):
+                        page = {day['day']: day for day in aws_costs.read_saved_costs(now)['days']}
+                    self.assertEqual(page['2026-01-14']['amount_usd'], '0.20')
+                    self.assertEqual(page['2026-01-15']['amount_usd'], '0.00')
+                    cli = next(day for day in self.book.spend_days(settings, now) if day.day == '2026-01-15')
+                    transfer, = (row.usd for row in cli.groups if row.group == 'data transfer')
+                    self.assertEqual(transfer, Decimal('0.00'))
+                    pending, = self.book.read_snapshot().gpu_closure_copies
+                    self.assertIsInstance(pending.state, ledger.GpuClosureCopyPending)
+                    self.assertEqual(self.book.path.read_bytes(), saved)
                 original = self.book.complete_gpu_closure_copy(old_copy.identity, self.start + settle_offset)
                 _ = self.book.complete_gpu_closure_copy(old_copy.identity, self.start + 120)
                 copies = self.book.read_snapshot().gpu_closure_copies

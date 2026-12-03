@@ -676,8 +676,14 @@ def keep_run_inputs(folder: Path, manifest: dict[str, object]) -> bool:
     mode = nextest_request(manifest)
     if (isinstance(mode, HanaGpuRequest) and mode.quota_class is ledger.SpotQuotaClass.G_AND_VT
             and not isinstance(mode.region, Pinned)):
-        if 'ranked_offers' not in online or any(row['region'] != online.get('region')
-                                                for row in ledger.rows(online, 'ranked_offers')):
+        region = online.get('region')
+        if 'ranked_offers' not in online or not isinstance(region, str):
+            return True
+        offers = tuple(EligibleHanaGpuOffer.from_fields(row) for row in ledger.rows(online, 'ranked_offers'))
+        refused_regions = string_list(online.get('quota_refused_regions', []))
+        candidate = next_hana_gpu_offer(offers, excluded_regions=(region, *refused_regions),
+                                        refused_offers=saved_hana_gpu_refusals(online))
+        if isinstance(candidate, EligibleHanaGpuOffer):
             return True
     confirmation = online.get('confirmed_inputs')
     if confirmation is None or online.get('input_bucket_pending') or online.get('input_refresh_pending'):
@@ -2116,6 +2122,11 @@ class RefusedHanaGpuOffer:
                    ledger.text(fields, 'instance_type'), ledger.text(fields, 'code'))
 
 
+def saved_hana_gpu_refusals(online: dict[str, object]) -> list[RefusedHanaGpuOffer]:
+    rows = ledger.rows(online, 'refused_offers') if 'refused_offers' in online else ()
+    return [RefusedHanaGpuOffer.from_fields(row) for row in rows]
+
+
 @dataclass(frozen=True)
 class NoEligibleHanaGpuOffer:
     reason: str = 'No Hana GPU Spot offer fits the applied quota and price cap after current use'
@@ -2126,7 +2137,9 @@ def next_hana_gpu_offer(offers: Sequence[EligibleHanaGpuOffer], *, excluded_regi
                         fits_quota: Callable[[EligibleHanaGpuOffer], bool] = lambda _: True
                         ) -> EligibleHanaGpuOffer | NoEligibleHanaGpuOffer:
     refused_locations = {(offer.region, offer.zone, offer.instance_type) for offer in refused_offers}
-    return next((offer for offer in offers if offer.region not in excluded_regions
+    blocked_regions = set(excluded_regions)
+    blocked_regions.update(offer.region for offer in refused_offers if offer.code in SPOT_QUOTA_REFUSALS)
+    return next((offer for offer in offers if offer.region not in blocked_regions
                  and (offer.region, offer.zone, offer.instance_type) not in refused_locations
                  and fits_quota(offer)), NoEligibleHanaGpuOffer())
 
@@ -3176,8 +3189,7 @@ class GpuTrialWorker:
                 if (not isinstance(mode, HanaGpuRequest) or not error.first_attempt
                         or error.code not in HANA_GPU_OFFER_REFUSALS):
                     raise
-                refused_rows = ledger.rows(online, 'refused_offers') if 'refused_offers' in online else ()
-                refused_offers = [RefusedHanaGpuOffer.from_fields(row) for row in refused_rows]
+                refused_offers = saved_hana_gpu_refusals(online)
                 size, = string_list(online['types'])
                 refusal = RefusedHanaGpuOffer(ledger.text(online, 'region'), ledger.text(online, 'selected_zone'),
                                              size, error.code)

@@ -3202,15 +3202,19 @@ class CostLedger:
         state.gate_reservations = priced
         _correct_allowance_estimates(state, readings, now)
 
-    def priced_snapshot(self, now: int) -> LedgerEvidence:
-        """Read current bill prices without publishing ledger changes."""
+    def _reconciled_snapshot(self, now: int) -> LedgerEvidence:
         state = self.read_snapshot()
+        _ = self.reconcile_gpu_closure_copies(state, now)
+        return state
+
+    def priced_snapshot(self, now: int) -> LedgerEvidence:
+        """Reconcile and price the saved evidence without publishing changes."""
+        state = self._reconciled_snapshot(now)
         self.price_gates(state, self.read_bills(), now)
         return state
 
     def spend_days(self, settings: SpendingSettings, now: int) -> tuple[DailySpend, ...]:
-        state = self.read_snapshot()
-        _ = self.reconcile_gpu_closure_copies(state, now)
+        state = self._reconciled_snapshot(now)
         readings = self.read_bills()
         journal = GateSpendingReader(self.directory).read_launch_history()
         self.price_gates(state, readings, now, launch_index=journal.index)
@@ -3228,8 +3232,7 @@ class CostLedger:
     def accrued_cost(self, settings_path: Path, now: int, *,
                      window: Literal['day', 'month']) -> AccruedCost:
         """Return the admission guard's limit_count, equal to cost plus reserves."""
-        state = self.read_snapshot()
-        _ = self.reconcile_gpu_closure_copies(state, now)
+        state = self._reconciled_snapshot(now)
         settings = read_settings(settings_path)
         pricing_reads: list[ChargeRead] = []
         strict_reads: list[tuple[str, _ChargeReadHistory]] = []

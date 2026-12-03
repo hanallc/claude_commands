@@ -2982,17 +2982,44 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertNotIn('put-object', retry_events)
         self.assertNotIn('describe-spot-instance-requests', self.fake.events)
 
+        ohio, frankfurt = second, 'eu-central-1'
+        regions = ledger.rows(self.deployment, 'regions')
+        ohio_record = next(row for row in regions if row['region'] == ohio)
+        self.deployment['regions'] = [*regions, dict(ohio_record, region=frankfurt,
+                                                    subnets=[{'id': 'subnet-fixture', 'zone': frankfurt + 'a'}])]
+        self.fake.quotas[frankfurt] = self.fake.quotas[ohio]
+        self.fake.live_prices[frankfurt, size] = self.fake.live_prices[ohio, size]
+        self.fake.live_prices[ohio, size] = Decimal('.2')
+        _ = self.prepare_assigned_trial()
+        override_fixture_settings(conf.path('cloud_gate'), f'spot_candidate_regions={ohio} {frankfurt}\n')
+        for cleanup_mode, refusal in (('worker', 'MaxSpotInstanceCountExceeded'), ('--cleanup', 'InsufficientInstanceCapacity')):
+            with self.subTest(cleanup=cleanup_mode), tempfile.TemporaryDirectory(dir=trial.trial_root()) as directory:
+                folder = Path(directory)
+                _ = shutil.copytree(self.folder, folder, dirs_exist_ok=True)
+                manifest = dict(self.fake.manifest, trial=folder.name)
+                trial.write_json(folder / 'manifest.json', manifest)
+                requests_before = len(self.fake.launch_requests)
+                launch_errors = {
+                    (ohio, size): f'An error occurred ({refusal}) when calling the RunInstances operation: fixture',
+                    (frankfurt, size): self.fake.launch_errors[first, size],
+                }
+                with mock.patch.dict(self.fake.launch_errors, launch_errors), redirect_stdout(StringIO()):
+                    with self.assertRaisesRegex((AwsUnavailable, ValueError), 'MaxSpotInstanceCountExceeded'):
+                        if cleanup_mode == 'worker':
+                            self.worker.execute(folder, self.deployment)
+                        else:
+                            self.worker.run_trial(folder, self.deployment, manifest)
+                self.assertEqual([row[0] for row in self.fake.launch_requests[requests_before:]], [ohio, frankfurt])
+                if cleanup_mode == '--cleanup':
+                    cleanup = ['--cleanup', str(folder), '--directory', str(self.state), '--settings', str(self.settings)]
+                    with mock.patch.object(trial, 'AwsCli', return_value=self.worker.gates.api):
+                        self.assertEqual(trial.online_main(cleanup), 0)
+                self.assertEqual([entry.name for entry in folder.iterdir() if entry.name in trial.RUN_INPUT_NAMES], [])
+
         with self.subTest(case='The retry bucket fails setup'):
-            frankfurt = 'eu-central-1'
             override_fixture_settings(conf.path('cloud_gate'), f'spot_candidate_regions={first} {frankfurt}\n')
-            self.deployment['regions'] = [
-                dict(row, region=frankfurt, subnets=[{'id': 'subnet-fixture', 'zone': frankfurt + 'a'}])
-                if row['region'] == second else row for row in ledger.rows(self.deployment, 'regions')]
             trial.write_json(self.root / 'targets/aws/gate-deployment.json', self.deployment)
-            self.fake.quotas[frankfurt] = self.fake.quotas[second]
-            self.fake.live_prices[frankfurt, size] = self.fake.live_prices[second, size]
             second = frankfurt
-            _ = self.prepare_assigned_trial()
             self.fake.allow_regional_buckets = True
             cleanup = ['--cleanup', str(self.folder), '--directory', str(self.state), '--settings', str(self.settings)]
             save = cloud_gate.save
