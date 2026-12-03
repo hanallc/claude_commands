@@ -345,6 +345,7 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
         land = land_main.land
         peer_tip = ""
         advance_during_retry = False
+        peer_morty = "claude:fable:low"
 
         def advance_after_selection(path: Path) -> str:
             fresh = fresh_registry_text(path)
@@ -360,7 +361,8 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
                 advance_during_retry = False
                 peer = self.root / "peer"
                 _ = self.git("worktree", "add", "--detach", str(peer), commit)
-                _ = write_registry(peer / "config/models.conf", {"producers": {"brain": upstream}}, update=True)
+                _ = write_registry(peer / "config/models.conf", {"producers": {"brain": upstream, "morty": peer_morty}},
+                                   update=True)
                 _ = self.git("-C", str(peer), "commit", "-qam", "Change the producer after the push")
                 _ = self.git("-C", str(peer), "push", "-q", "origin", "HEAD:main")
                 raise OSError("The connection closed after the push")
@@ -397,6 +399,34 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
                     self.assertIn("brain: publication is deferred", errors.getvalue())
                 if scenario == "retry fetch":
                     self.assertFalse(advance_during_retry)
+                    self.assertEqual(models_registry.parse_registry(published)["producers"]["morty"], peer_morty)
+                    self.assertEqual(models_registry.parse_registry(registry.read_text())["producers"]["morty"], peer_morty)
+
+    def test_set_model_publishes_a_matching_local_default_without_producer_profiles(self) -> None:
+        from scripts.agents import set_model
+        from scripts.production import staff
+
+        wanted = "claude:fable:medium"
+        registry = write_registry(self.repo / "config/models.conf", {
+            "producers": ExactRows({}), "producer_defaults": {"model": wanted},
+        })
+        settings = Path(__file__).resolve().parents[2] / "config/set_model.conf"
+        _ = self.write(registry.parent / settings.name, settings.read_text())
+        self.seed()
+        _ = write_registry(registry, {"producer_defaults": {"model": "claude:fable:high"}}, update=True)
+        _ = self.git("commit", "-qam", "Change the shared producer default")
+        _ = self.git("push", "-q", "origin", "main")
+        _ = self.git("reset", "--hard", "HEAD^")
+        environment = {**self.environment, "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "1",
+                       "MODELS_CONFIG_TIER_ONLY": "1", "XDG_STATE_HOME": str(self.root / "state"),
+                       "CONF_DIR": str(registry.parent), "TMPDIR": str(self.root)}
+        with (patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", registry),
+              staff.supplied_snapshot(staff.StaffSnapshot(())), redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(set_model.run("producers", "fable", "medium"), 0)
+        self.assertEqual(output.getvalue(), "100 percent\n")
+        published = self.git("--git-dir", str(self.remote), "show", "main:config/models.conf").stdout
+        for text in (published, registry.read_text()):
+            self.assertEqual(models_registry.parse_registry(text)["producer_defaults"]["model"], wanted)
 
     def test_registry_publication_finishes_a_failed_write_at_the_same_tip(self) -> None:
         before = "[fixture]\nmodel=old\nsecond=old\n"

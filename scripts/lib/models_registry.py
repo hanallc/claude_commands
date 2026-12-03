@@ -547,7 +547,9 @@ def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_
         raise OSError(f"registry publication refused: HEAD has {len(foreign)} commits that are not on "
                       + f"origin/{branch}: {' '.join(foreign[:5])}")
     last_error = ""
-    for attempt in range(3):
+    push_limit = 3
+    # Allow one local replay when the last push was accepted.
+    for attempt in range(push_limit + 1):
         with waiting_rows.locked_journal(waiting_rows.journal_path()) as journal:
             journal.restore(repo, "HEAD")
             base = _git(repo, "rev-parse", "HEAD")
@@ -560,6 +562,8 @@ def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_
         previous = _git(repo, "show", f"{base}:{REGISTRY_PATH}") + "\n"
         if not registry_rows.changes(previous, contents):
             return False
+        if attempt == push_limit:
+            break
         commit = _registry_commit(repo, base, registry_rows.space_groups(contents), description)
         try:
             landed = land_main.land(repo, commit, branch)
@@ -574,12 +578,16 @@ def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_
             except OSError as retry_error:
                 last_error = str(retry_error)
                 break
-            # A later commit can change the assigned row after the push succeeds.
-            if shared and (edit_after_fetch is None or edit_after_fetch(remote_text) == remote_text):
-                return _reconcile_shared(repo, path, remote, base)
+            if shared:
+                # Reconcile published rows before applying the request again.
+                reconciled = _reconcile_shared(repo, path, remote, base)
+                if edit_after_fetch is None or edit_after_fetch(remote_text) == remote_text:
+                    return reconciled
+                continue
+            if attempt + 1 == push_limit:
+                break
             try:
-                if attempt < 2:
-                    _fast_forward(repo, path, remote, expected_head=base, replay_registry=replay_registry)
+                _fast_forward(repo, path, remote, expected_head=base, replay_registry=replay_registry)
             except OSError as retry_error:
                 last_error = f"retry fast-forward check failed: {retry_error}"
                 break
@@ -587,7 +595,7 @@ def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_
         if isinstance(landed.hook, land_main.HookFailed):
             print(land_main.hook_report(landed.hook), file=sys.stderr)
         return _reconcile_shared(repo, path, commit, base)
-    raise OSError(f"{path} is edited but not shared; publish failed after at most 3 tries: {last_error}")
+    raise OSError(f"{path} is edited but not shared; publish failed after at most {push_limit} tries: {last_error}")
 
 
 def _publish_lock_path(target: SharedRegistry | UnpublishedRegistry, path: Path) -> Path:
@@ -676,7 +684,7 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
             replay = _catalog_replay(latest, result, changes)
         changed = registry_rows.values(latest) != registry_rows.values(result)
         if changed:
-            if latest == before and not additive_catalog:
+            if latest == before and not additive_catalog and not assigned_rows:
                 result = registry_rows.space_groups(after)
             write_text_atomic(path, result)
     if not isinstance(target, SharedRegistry) or path != DEFAULT_PATH.resolve():

@@ -519,15 +519,18 @@ def _update_sessions(rows: list[staff.StaffRow], target: models_registry.LaunchS
                                         SessionState.NO_PANE), limit={"kind": "while link alive"})}
 
 
-def _save(path: Path, before: str, after: str, description: str) -> bool:
-    if registry_rows.values(before) == registry_rows.values(after):
+def _save(path: Path, before: str, after: str, description: str, *,
+          assigned_rows: tuple[registry_rows.RowChange, ...] = ()) -> bool:
+    if not assigned_rows and registry_rows.values(before) == registry_rows.values(after):
         return True
     try:
-        saved = models_registry.save_registry(path, before, after, description)
+        saved = models_registry.save_registry(path, before, after, description, assigned_rows=assigned_rows)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"role default: local save failed: {error}", file=sys.stderr)
         print("role default: publication skipped", file=sys.stderr)
         return False
+    if assigned_rows and saved.publication == models_registry.RegistryPublication.LOCAL_ONLY and not saved.changed:
+        return True
     local = "saved locally" if saved.changed else "local rows are current"
     print(f"role default: {local}", file=sys.stderr)
     detail = f": {saved.detail}" if saved.detail else ""
@@ -581,10 +584,22 @@ def _run_producers(path: Path, selection: Role | NamedProducer, rows: list[staff
         if name not in profiles and name in confirmed:
             registry_ok = _store_producer(name, profile, configuration, profiles) and registry_ok
 
+    requested = [(("producers", name), name) for name in names
+                 if (name in profiles and name not in refused) or name in confirmed]
+    value = profile.value()
     if isinstance(selection, Role):
         before = models_registry.registry_text(path)
-        change = _change("producer_defaults", "model", profile.value())
-        registry_ok = _save(path, before, registry_rows.replay(before, [change], False), description) and registry_ok
+        change = _change("producer_defaults", "model", value)
+        after = registry_rows.replay(before, [change], False)
+        registry_ok = _save(path, before, after, description, assigned_rows=(change,)) and registry_ok
+        requested.append(((change.section, change.key), "role default"))
+
+    local = registry_rows.values(models_registry.registry_text(path))
+    for address, label in requested:
+        current = local.get(address, "no value")
+        if current != value:
+            print(f"{label}: local registry holds {current}. Expected {value}.", file=sys.stderr)
+            registry_ok = False
     return _report_results(rows, results, registry_ok and not refused)
 
 

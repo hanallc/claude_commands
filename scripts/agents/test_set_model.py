@@ -470,6 +470,30 @@ class SetModelTests(unittest.TestCase):
                 })
         self.assertEqual(FakeHerdr.calls, [])
 
+    def test_producers_reports_an_earlier_profile_changed_by_a_later_save(self) -> None:
+        save = models_registry.save_registry
+        requested = "claude:fable:medium"
+        peer = "claude:opus:high"
+
+        def import_peer_profile(path: Path, before: str, after: str, description: str, *,
+                                assigned_rows: tuple[registry_rows.RowChange, ...] = ()) -> models_registry.SavedRegistry:
+            saved = save(path, before, after, description, assigned_rows=assigned_rows)
+            if any((row.section, row.key) == ("producers", "morty") for row in assigned_rows):
+                self.assertEqual(models_registry.parse_registry(saved.text)["producers"]["brain"], requested)
+                imported = registry_rows.replay(saved.text, [registry_rows.RowChange("producers", "brain", f"brain={peer}")],
+                                                False)
+                atomic_file.write_text_atomic(path, imported)
+                return saved._replace(text=imported)
+            return saved
+
+        with patch.object(models_registry, "save_registry", side_effect=import_peer_profile):
+            code, output, errors = self.invoke("producers", "fable", "medium")
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn(f"brain: local registry holds {peer}. Expected {requested}.", errors)
+        self.assertEqual(models_registry.parse_registry(self.registry.read_text())["producers"],
+                         {"brain": peer, "morty": requested})
+        self.assertEqual(models_registry.producer_defaults().value(), requested)
+
     def test_producer_restart_uses_the_new_model_and_effort(self) -> None:
         row = self.member("brain")
         identity = str(row.current_session)
