@@ -11896,7 +11896,7 @@ addEventListener('DOMContentLoaded', async () => {
     def test_question_state_rejects_ordinary_close_remove_and_update(self) -> None:
         keeper = self.configure_list_keeper()
         item = self.working_studio_question(keeper.id, keeper.id)
-        with self.assertRaisesRegex(the_list.ListError, "Only the asker can close this question"):
+        with self.assertRaisesRegex(the_list.ListError, r"A question from nate cannot be closed this way\."):
             _ = the_list.close(keeper.id, item.id, "Cancel the work.", source="fixture")
         with self.assertRaisesRegex(the_list.ListError, "You cannot set a question's state directly"):
             _ = the_list.update(keeper.id, item.id, {"state": the_list.ItemState.DELIVERED}, source="fixture")
