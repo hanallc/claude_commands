@@ -587,6 +587,9 @@ class MachineWatchTests(NotificationGuardedTestCase):
     def test_a_failed_machine_check_does_not_stop_the_other_machines(self) -> None:
         self.make_unusable("mac-linux")
         self.make_unusable("hana-aws")
+        directory = target_config.ssh_target_state_directory("aws")
+        directory.mkdir(parents=True, exist_ok=True)
+        _ = (directory / "cost-read-status.json").write_text("damaged status\n")
         broken = [OSError("fixture"), machine_watch.Outage(machine_watch.Unusable("x"), machine_watch.FIRST_SEEN),
                   machine_watch.USABLE, machine_watch.Outage(machine_watch.Unusable("y"), machine_watch.FIRST_SEEN)]
         # The Mac has its own reading, so the four results go to hana-aws, mac-linux, natedev and hana-gpu.
@@ -596,8 +599,25 @@ class MachineWatchTests(NotificationGuardedTestCase):
              mock.patch.object(mac_idle, "watch_once"), redirect_stderr(io.StringIO()) as errors:
             machine_watch.watch_once(self.paths, START)
         self.assertIn("hana-aws check failed: fixture", errors.getvalue())
+        self.assertIn("AWS cost read check failed: cost read status is unavailable", errors.getvalue())
         saved = sorted(path.stem for path in self.paths.state.glob("*.json"))
         self.assertEqual(saved, ["hana-gpu", "mac-linux"])
+
+    def test_cost_read_watch_reports_invalid_evidence(self) -> None:
+        directory = target_config.ssh_target_state_directory("aws")
+        with (mock.patch.object(machine_watch, "watch_machine"), mock.patch.object(mac_idle, "watch_once"),
+              redirect_stderr(io.StringIO()) as errors):
+            machine_watch.watch_once(self.paths, START)
+            self.assertEqual(errors.getvalue(), "")
+            directory.mkdir(parents=True, exist_ok=True)
+            _ = (directory / "cost-ledger.json").write_text("damaged ledger\n")
+            machine_watch.watch_once(self.paths, START)
+            self.assertIn("AWS cost read check failed: cost read status is unavailable: ledger evidence is unavailable",
+                          errors.getvalue())
+            _ = (directory / "cost-read-status.json").write_text('{"last_attempt_at":false}\n')
+            machine_watch.watch_once(self.paths, START)
+        self.assertIn("AWS cost read check failed: cost read status is unavailable: last_attempt_at", errors.getvalue())
+        self.assertEqual(self.commands, [])
 
     def test_minute_sample_runs_the_watch_on_natedev(self) -> None:
         _ = write_config_fixture(self.root / "config/build_admission.conf")

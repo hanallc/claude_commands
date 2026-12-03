@@ -42,6 +42,10 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(registry.setting_text(registry.Setting("holds", "absent_key", registry.Unit.COUNT), configs), "—")
         self.assertEqual(registry.setting_text(registry.Setting("absent_file", "key", registry.Unit.COUNT), configs), "—")
 
+    def test_cost_read_failure_repeats_once_per_streak(self) -> None:
+        alert = next(alert for alert in registry.alerts() if alert.number == 68)
+        self.assertEqual(registry.parts_text(alert.repeats, registry.Configs()), "Once per streak")
+
     def test_a_value_shows_in_its_largest_whole_unit(self) -> None:
         cases = ((registry.Unit.SECONDS, 90, "90 s"), (registry.Unit.SECONDS, 600, "10 min"),
                  (registry.Unit.SECONDS, 86400, "24 h"), (registry.Unit.MINUTES, 60, "60 min"),
