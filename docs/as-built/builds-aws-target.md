@@ -1208,7 +1208,9 @@ The watch must cover at least `cost_explorer_lookback_days=7`.
 The hourly account refresh makes one scheduled query each day.
 The setup probe reads the previous UTC day.
 A gate start and a trial reconcile the saved bills.
-The ledger saves the daily count before each request from a refresh or probe.
+The refresh validates settings before the first reservation.
+The ledger saves the daily count and request fee together before each request.
+Each fee uses the UTC day of the request, including when a read crosses midnight.
 Each page and retry uses one request from the shared count.
 The AWS CLI makes one attempt per call. The reader can retry one transient failure per page.
 The cap stops a paged read before the next request. The ledger keeps the last good bill.
@@ -1221,8 +1223,9 @@ The cap resets at 00:00 UTC.
 The count that reaches the cap also saves alert 25 as pending.
 A later tick retries a pending cap notice with the original UTC day key.
 A confirmed send marks the cap notice delivered.
-The ledger charges the configured fee for every attempt, including a failed attempt.
-The ledger records probe fees without saving a bill.
+An interrupted read keeps the fees for the requests it started.
+Reports use the request fees for new reads and keep the fees from older bills and probes.
+The setup probe saves its request fees without saving a bill.
 If AWS refuses the key, the account refresh tries to save the credential hold before it sends Cost Explorer notices.
 The account refresh uses the controller clock unless the caller supplies a refresh clock.
 If the hold write fails, the account refresh logs the write error and preserves the AWS error and fee.

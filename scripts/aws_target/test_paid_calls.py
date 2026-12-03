@@ -375,7 +375,8 @@ class PaidCallsTest(unittest.TestCase):
         (first, first_count), (retry, retry_count) = requests
         self.assertEqual(first, retry)
         self.assertEqual((first_count, retry_count), ([at], [at, at]))
-        self.assertEqual(book.read_snapshot().cost_explorer_probe_fees, [ledger.CostExplorerProbeFee(at, Decimal('0.02'))])
+        self.assertEqual(book.read_snapshot().cost_explorer_request_fees,
+                         [ledger.CostExplorerRequestFee(at, Decimal('0.01'))] * 2)
 
     def test_the_service_and_operation_follow_the_global_options(self) -> None:
         self.assertEqual(aws_service_operation(['aws', '--profile', 'p', '--region', 'r', 's3api', 'get-object', '--bucket', 'b']),

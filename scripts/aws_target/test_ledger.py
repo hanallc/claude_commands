@@ -2146,7 +2146,7 @@ class LedgerTests(CostFixture):
                         reply['NextPageToken'] = 'second' if not token else 'third'
                     return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
 
-                account = aws_target.AccountRefresh(self.settings, self.state)
+                account = aws_target.AccountRefresh(self.settings, self.state, clock=lambda: at)
                 api = aws_target.AwsCli('fixture', 'us-east-2', 5, execute)
                 with (mock.patch.object(ledger, 'send_read_limit_notice', return_value=True) as limit,
                       mock.patch.object(ledger, 'send_read_failure_notice', return_value=True)):
@@ -2168,6 +2168,111 @@ class LedgerTests(CostFixture):
                 self.assertEqual(sent, tokens)
                 self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [at] * len(tokens))
                 at += 86400
+
+    def test_refresh_uses_the_request_clock_at_utc_midnight(self) -> None:
+        self.costs({'paid_calls.cost_explorer.daily_limit': '1', 'cost_explorer_watch_days': '1',
+                    'cost_explorer_lookback_days': '1'})
+        midnight = self.start + 86400
+        now = midnight - 0.25
+        elapsed = 0.0
+        requests: list[int] = []
+
+        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            nonlocal now, elapsed
+            requests.extend(self.book.read_snapshot().cost_explorer_reads)
+            now += 0.5
+            elapsed += 0.5
+            return subprocess.CompletedProcess(arguments, 0, json.dumps({
+                **account_reply(arguments), 'NextPageToken': str(len(requests)),
+            }), '')
+
+        account = aws_target.AccountRefresh(self.settings, self.state, clock=lambda: now)
+        api = aws_target.AwsCli('fixture', 'us-east-2', 5, execute)
+        with (mock.patch.object(time, 'monotonic', side_effect=lambda: elapsed),
+              mock.patch.object(ledger, 'send_read_limit_notice', return_value=True),
+              mock.patch.object(ledger, 'send_read_failure_notice', return_value=True),
+              self.assertRaisesRegex(ledger.ChargeReadError, 'daily read limit')):
+            _ = account.refresh_charges(api, int(now))
+        self.assertEqual(requests, [midnight - 1, midnight])
+        self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [midnight])
+
+    def test_cost_explorer_charges_each_page_on_its_request_day(self) -> None:
+        self.costs({'cost_explorer_watch_days': '1', 'cost_explorer_lookback_days': '1',
+                    'cost_explorer_read_usd': '0.01', 'cost_explorer_interval_seconds': '86400'})
+        midnight = self.start + 2 * 86400
+        settings = config.read_settings(self.settings)
+        for source in ('refresh', 'probe'):
+            with self.subTest(source=source):
+                book = ledger.CostLedger(self.state / source)
+                inventory_at = midnight - 2 * 86400 + 120
+                book.record_inventory(ledger.ResourceInventory(inventory_at, (), 'fixture', builder_removed=True))
+                book.observe(ledger.InstanceObservation(inventory_at, 'stopped', 'fixture'))
+                now = midnight - 1
+
+                def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+                    nonlocal now
+                    reply = account_reply(arguments)
+                    if '--next-page-token' not in arguments:
+                        reply['NextPageToken'] = 'next'
+                        now = midnight
+                    return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
+
+                api = aws_target.AwsCli('fixture', 'us-east-2', 5, execute)
+                if source == 'refresh':
+                    account = aws_target.AccountRefresh(self.settings, book.directory, clock=lambda: now)
+                    _ = account.refresh_charges(api, now)
+                else:
+                    book.probe_charges(self.settings, lambda: now,
+                        lambda start, end, at, fee: aws_target.fetch_account_charges(api, start, end, at, fee))
+                costs = ledger.costs_from_evidence(book.read_snapshot(), settings, midnight + 1, current_window=False)
+                fees = [row for row in costs.intervals if row.kind == 'explorer' and row.usd
+                        and row.source != 'scheduled Cost Explorer read']
+                self.assertEqual([ledger.period_cost(fees, day, day + 86400)
+                                  for day in (midnight - 86400, midnight)], [Decimal('0.01'), Decimal('0.01')])
+
+    def test_interrupted_cost_explorer_retry_keeps_both_request_fees(self) -> None:
+        self.costs({'cost_explorer_read_usd': '0.01'})
+        at = self.start + 60
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        execute = mock.Mock(side_effect=[
+            subprocess.CompletedProcess[str]([], 255, '',
+                'An error occurred (InternalError) when calling the GetCostAndUsage operation: try again'),
+            SystemExit(2),
+        ])
+        account = aws_target.AccountRefresh(self.settings, self.state, clock=lambda: at)
+        api = aws_target.AwsCli('fixture', 'us-east-2', 5, execute)
+
+        with self.assertRaises(SystemExit):
+            _ = account.refresh_charges(api, at)
+
+        saved = ledger.CostLedger(self.state).read_snapshot()
+        self.assertEqual(saved.cost_explorer_reads, [at, at])
+        self.assertEqual(saved.cost_explorer_request_fees, [ledger.CostExplorerRequestFee(at, Decimal('0.01'))] * 2)
+        self.assertEqual(saved.charge_read_failures, [])
+        costs = ledger.costs_from_evidence(saved, config.read_settings(self.settings), at + 1)
+        self.assertEqual(ledger.period_cost([row for row in costs.intervals if row.kind == 'explorer'], at, at + 1),
+                         Decimal('0.02'))
+
+    def test_invalid_refresh_settings_do_not_reserve_a_request(self) -> None:
+        self.costs({'paid_calls.cost_explorer.daily_limit': '1', 'cost_explorer_read_usd': '0.01'})
+        at = self.start + 60
+        self.inventory(self.start)
+        execute = mock.Mock()
+        account = aws_target.AccountRefresh(self.settings, self.state, clock=lambda: at)
+        api = aws_target.AwsCli('fixture', 'us-east-2', 5, execute)
+
+        with (mock.patch.object(aws_target, 'read_settings', side_effect=config.SpendingConfigurationUnavailable(
+                  'Invalid request settings', ())),
+              mock.patch.object(ledger, 'send_read_limit_notice', return_value=True) as alert,
+              self.assertRaisesRegex(config.SpendingConfigurationUnavailable, 'Invalid request settings')):
+            _ = account.refresh_charges(api, at)
+
+        execute.assert_not_called()
+        alert.assert_not_called()
+        saved = self.book.read_snapshot()
+        self.assertEqual(saved.cost_explorer_reads, [])
+        self.assertEqual(saved.cost_explorer_request_fees, [])
 
     def test_the_read_limit_notice_names_the_count_the_limit_and_the_last_good_read(self) -> None:
         settings = config.read_settings(self.settings)
@@ -2388,7 +2493,7 @@ class LedgerTests(CostFixture):
         self.assertEqual(aws_target.refused_key_code(partial), 'InvalidClientTokenId')
 
     def test_account_refresh_saves_the_key_hold_before_either_notice(self) -> None:
-        self.costs({'paid_calls.cost_explorer.daily_limit': '1'})
+        self.costs({'paid_calls.cost_explorer.daily_limit': '1', 'cost_explorer_read_usd': '0.01'})
         at = self.start + 60
         refusal = aws_target.AwsUnavailable(
             'An error occurred (InvalidClientTokenId) when calling the GetCostAndUsage operation: key refused')
@@ -2397,15 +2502,20 @@ class LedgerTests(CostFixture):
         expected = key_refusal.KeyRefused('InvalidClientTokenId', at + 20, False)
         saved_holds: list[key_refusal.KeyRefused | key_refusal.NoKeyRefusal] = []
 
+        def fail_after_request(api: aws_target.AwsCli, *_arguments: object) -> tuple[ledger.ChargeRead, ...]:
+            _ = api.call('get-cost-and-usage', service='ce')
+            raise partial
+
         def interrupted_send(*_args: object, **_options: object) -> bool:
             saved_holds.append(key_refusal.read(self.state))
             self.assertEqual(self.book.read_snapshot().charge_read_failures,
-                             [ledger.ChargeReadFailure(at, str(refusal), Decimal('0.01'))])
+                             [ledger.ChargeReadFailure(at, str(refusal), Decimal('0.01'), Decimal('0.01'))])
             raise SystemExit(45)
 
         account = aws_target.AccountRefresh(self.settings, self.state, clock=lambda: at + 20)
-        api = aws_target.AwsCli('fixture', 'us-east-2', 30)
-        with (mock.patch.object(aws_target, 'fetch_account_charges', side_effect=partial) as fetch,
+        api = aws_target.AwsCli('fixture', 'us-east-2', 30,
+                                mock.Mock(return_value=subprocess.CompletedProcess([], 0, '{}', '')))
+        with (mock.patch.object(aws_target, 'fetch_account_charges', side_effect=fail_after_request) as fetch,
               mock.patch.object(ledger, 'send_read_failure_notice', side_effect=interrupted_send) as failure,
               mock.patch.object(ledger, 'send_read_limit_notice', side_effect=interrupted_send) as limit,
               self.assertRaises(SystemExit) as stopped):
@@ -2418,18 +2528,24 @@ class LedgerTests(CostFixture):
         self.assertEqual(key_refusal.read(self.state), expected)
 
     def test_a_failed_key_hold_write_preserves_the_aws_error_and_partial_fee(self) -> None:
+        self.costs({'cost_explorer_read_usd': '0.01'})
         at = self.start + 60
         code = 'InvalidClientTokenId'
         refusal = aws_target.AwsUnavailable(
             f'An error occurred ({code}) when calling the GetCostAndUsage operation: key refused')
         partial = ledger.ChargeReadError(str(refusal), Decimal('0.01'))
         partial.__cause__ = refusal
-        failure = ledger.ChargeReadFailure(at, str(refusal), Decimal('0.01'))
+        failure = ledger.ChargeReadFailure(at, str(refusal), Decimal('0.01'), Decimal('0.01'))
         account = aws_target.AccountRefresh(self.settings, self.state, clock=lambda: at + 20)
-        api = aws_target.AwsCli('fixture', 'us-east-2', 30)
+        api = aws_target.AwsCli('fixture', 'us-east-2', 30,
+                                mock.Mock(return_value=subprocess.CompletedProcess([], 0, '{}', '')))
         write = key_refusal.write
         expected = key_refusal.KeyRefused(code, at + 20, False)
         writes = 0
+
+        def fail_after_request(api: aws_target.AwsCli, *_arguments: object) -> tuple[ledger.ChargeRead, ...]:
+            _ = api.call('get-cost-and-usage', service='ce')
+            raise partial
 
         def write_hold(directory: Path, hold: key_refusal.KeyRefused) -> None:
             nonlocal writes
@@ -2446,7 +2562,7 @@ class LedgerTests(CostFixture):
             self.assertIs(caught.exception.__cause__, refusal)
             raise caught.exception
 
-        with (mock.patch.object(aws_target, 'fetch_account_charges', side_effect=partial) as fetch,
+        with (mock.patch.object(aws_target, 'fetch_account_charges', side_effect=fail_after_request) as fetch,
               mock.patch.object(ledger, 'send_read_failure_notice', return_value=True),
               mock.patch.object(key_refusal, 'write', side_effect=write_hold) as save,
               redirect_stderr(io.StringIO()) as stderr):

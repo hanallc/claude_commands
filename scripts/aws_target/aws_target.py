@@ -735,9 +735,9 @@ class AccountRefresh:
         _ = self.refresh_charges(api, now)
 
     def refresh_charges(self, api: AwsCli, now: int) -> measurement.ChargeRead | measurement.MeasurementUnavailable:
+        settings = read_settings(self.settings_path)
 
         def fetch(start: int, end: int) -> tuple[ledger.ChargeRead, ...]:
-            settings = read_settings(self.settings_path)
             try:
                 return fetch_account_charges(api, start, end, now, settings.cost_explorer_read_usd)
             except Exception as error:
@@ -746,7 +746,7 @@ class AccountRefresh:
                     _save_key_refusal(self.directory, code, int(self.clock()))
                 raise
 
-        return measurement.read_charges(self.settings_path, self.directory, now, fetch)
+        return ledger.CostLedger(self.directory).refresh_charges(settings, now, fetch, request_clock=self.clock)
 
 
 def refused_key_code(error: Exception) -> str:
