@@ -93,8 +93,8 @@ The quota check skips expiry pushes during silence or when the Alerts switch is 
 The check saves no attempt for those skips.
 Before sending, the check saves the attempt and its weekly reset under `claude_expiry`.
 A confirmed send failure removes the attempt so the next check can retry.
-An unconfirmed result keeps the attempt until its saved reset time.
-Changes to the forecast, scheduled coverage, or reported reset time leave the saved attempt in place until that time.
+An unconfirmed result keeps the attempt.
+A new weekly period starts when the reported reset is at least half a week after the reset saved with the last attempt.
 The expiry template needs a current approval and uses the approved text without live review.
 
 ## Preventive login reminders

@@ -103,6 +103,31 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.check(reset, reset=(reset + run_out.WEEK).isoformat())
         self.assertEqual(self.expiry_accounts(), ["claude2", "claude2"])
 
+    def test_later_reset_correction_does_not_allow_a_second_push(self) -> None:
+        saved_reset = datetime.fromisoformat(self.resets).replace(hour=12)
+        self.check(self.now, reset=saved_reset.isoformat())
+        self.assertEqual(self.expiry_accounts(), ["claude2"])
+
+        corrected_reset = saved_reset + timedelta(hours=1)
+        self.check(saved_reset + timedelta(minutes=5), reset=corrected_reset.isoformat(), rate=20)
+
+        self.assertEqual(self.expiry_accounts(), ["claude2"])
+
+    def test_early_refill_allows_a_push_before_the_saved_reset(self) -> None:
+        saved_reset = datetime.fromisoformat(self.resets).replace(hour=12)
+        self.check(self.now, reset=saved_reset.isoformat())
+        self.assertEqual(self.expiry_accounts(), ["claude2"])
+
+        refill = saved_reset - timedelta(hours=2)
+        check_at = refill + timedelta(hours=1, minutes=45)
+        readings = [json.dumps({"account": "claude2", "at": (refill + timedelta(minutes=15 * step)).isoformat(),
+                                "remaining": left})
+                    for step, left in enumerate((100, 85, 70, 55, 40, 30, 20, 10))]
+        _ = run_out.READINGS_LOG.write_text("\n".join(readings) + "\n", encoding="utf-8")
+        _ = self.alert([self.note("claude2.md", "active", "10", (refill + run_out.WEEK).isoformat())], check_at)
+
+        self.assertEqual(self.expiry_accounts(), ["claude2", "claude2"])
+
     def test_expiry_push_can_forecast_more_than_twelve_hours_ahead(self) -> None:
         self.check(self.now, left=10, rate=0.5)
 
@@ -374,6 +399,18 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
                 self.assertEqual(self.expiry_accounts(), [])
                 self.check(self.now + timedelta(hours=2), left=8)
                 self.assertEqual(self.expiry_accounts(), [])
+
+    def test_missing_sender_executable_releases_the_attempt(self) -> None:
+        missing_sender = self.root / "missing-sender"
+        with (mock.patch.object(quota_alert, "tell_user", new=support.REAL_TELL_USER),
+              mock.patch.object(push_texts, "user_send_argv", return_value=[str(missing_sender)])):
+            self.check(self.now)
+
+        with quota_alert.state_file() as state:
+            self.assertEqual(state.get("claude_expiry", {}), {})
+
+        self.check(self.now + timedelta(minutes=2))
+        self.assertEqual(self.expiry_accounts(), ["claude2"])
 
     def test_truncated_phone_response_keeps_the_attempt(self) -> None:
         failed = subprocess.CompletedProcess([], 3,

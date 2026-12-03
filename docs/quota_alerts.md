@@ -48,8 +48,8 @@ Its action is `Type /agents move <role> <account>`, and it has no body.
 The quota check skips the expiry push during silence or when the Alerts switch is off.
 The check saves no attempt for those skips.
 A confirmed send failure removes the attempt so the next check can retry.
-An unconfirmed result keeps the attempt until its saved reset time.
-A change to the reported reset time leaves the saved attempt in place until that time.
+An unconfirmed result keeps the attempt.
+A new weekly period starts when the reported reset is at least half a week after the reset saved with the last attempt.
 A missing reading or a forecast at or after the reset leaves the push available for a later check.
 The expiry template requires current approval before sending.
 

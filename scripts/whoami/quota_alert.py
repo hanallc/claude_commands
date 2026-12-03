@@ -1946,7 +1946,7 @@ def tell_user(push: RenderedPush) -> PushDelivery:
     except subprocess.TimeoutExpired as error:
         return PushUnconfirmed(str(error)) if needs_confirmation else PushFailed(str(error))
     except OSError as error:
-        return PushUnconfirmed(str(error)) if expiry else PushFailed(str(error))
+        return PushFailed(str(error))
     outcome = send_result.send_outcome(done.returncode, done.stdout)
     why = " ".join(failure_detail(done).split())
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
@@ -3099,6 +3099,7 @@ def _claude_expiry_threshold() -> ClaudeExpiryThreshold | NoClaudeExpiryThreshol
 
 
 WEEKLY_EMPTY_FORMAT = "%a %m-%d %H:%M %Z"
+MIN_NEW_WEEKLY_RESET_SHIFT = run_out.WEEK / 2
 
 
 @dataclass(frozen=True)
@@ -3175,13 +3176,13 @@ def _send_claude_expiry(note: AgentNote, readings: list[run_out.Reading],
         previous = attempts.get(label)
         if previous is not None:
             previous_reset = reset_time(previous["weekly_reset"])
-            if isinstance(previous_reset, note_file.KnownReset) and now < previous_reset.value:
+            if (isinstance(previous_reset, note_file.KnownReset)
+                    and reset.value - previous_reset.value < MIN_NEW_WEEKLY_RESET_SHIFT):
                 return []
         attempt = ClaudeExpiryAttempt(weekly_reset=reset.value.isoformat(),
                                       attempted_at=datetime.now(timezone.utc).isoformat())
         attempts[label] = attempt
     delivery = tell_user(push)
-    # For expiry pushes, PushFailed means the sender confirmed that it did not post.
     if isinstance(delivery, PushFailed):
         with state_file() as state:
             attempts = state.get("claude_expiry", {})
