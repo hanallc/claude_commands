@@ -251,6 +251,20 @@ An unreadable or invalid `regional-stack-digests.json` produces one warning and 
 CloudFormation deployment can take several minutes per changed region.
 For a home-only change, regional time goes to network and image preparation and stack status checks.
 
+### Retire the List 2209 gate regions
+
+1. Deploy the 11 retained regions with `deploy.py up --workload gates --approve-resources`.
+2. Run `deploy.py retire-gate-regions --approve-destroy` after the deploy and its probes pass.
+3. Refresh the plan identity with `deploy.py plan-identity --approve-resources`.
+4. Open AWS Organizations → **Policies** → **Service control policies** in the management account.
+5. Open `AdvancedModeRegionRestrictionSecurityControlPolicy` and choose **Edit policy**.
+6. Remove the retired regions from `RegionFloor` → `Condition.StringNotEquals["aws:RequestedRegion"]`.
+7. Choose **Save changes**.
+
+Keep `RegionFloor` in place until the retirement command passes and its storage reads are complete.
+The command reports account-owned snapshots, volumes, log groups, and general-purpose buckets.
+The regional stacks use public NixOS images. Leave those images in place.
+
 ## Foundation maintenance
 
 `prepare` validates the retained deployment inputs and records the foundation plan.
