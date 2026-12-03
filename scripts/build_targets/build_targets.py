@@ -1208,7 +1208,7 @@ def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: Su
         config = eligibility.read_connection_settings(target.settings)
     except conf.Unusable as error:
         print(f"build targets: {target.name}: cleanup settings unavailable: {error}", file=sys.stderr)
-        return
+        config = None
     owner = mac_test.CliArguments()
     owner.pid = args.pid
     for claim in claims:
@@ -1231,35 +1231,46 @@ def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: Su
             mirror = eligibility.KnownRepository(cleanup_scope.name, cleanup_scope.key)
             lease = copies.remote_lease(copies.RemoteMirror("", copies.SelectedRepository(mirror.name),
                 record["remote_host"], offload.remote_mirror(mirror, target.name, mirror_number), ""))
+        release = mac_test.CliArguments()
+        release.pid = args.pid
+        release.claim_id = record["claim_id"]
+        release.episode = record["episode"]
+        release.attempt = record["attempt"]
+        release.settings = str(target.settings)
+        return_claim = ("cleanup_previous_pid" in record and record["pid"] == args.pid
+                        and record["proc_start"] == start.start)
         with ExitStack() as cleanup:
             try:
-                cleanup.enter_context(lease)
-            except copies.BusyRemoteMirror:
-                continue
-            except (OSError, conf.Unusable, copies.CopyError) as error:
-                print(f"build targets: {target.name}: cleanup lease unavailable: {error}", file=sys.stderr)
-                continue
-            try:
+                if config is None:
+                    continue
+                try:
+                    cleanup.enter_context(lease)
+                except copies.BusyRemoteMirror:
+                    continue
+                except (OSError, conf.Unusable, copies.CopyError) as error:
+                    print(f"build targets: {target.name}: cleanup lease unavailable: {error}", file=sys.stderr)
+                    continue
                 with mac_test.locked(paths.lock):
                     if mac_test.read_run(claim.path) != record:
                         continue
                     attempt = mac_test.take_over_kept_claim(owner, claim, record, session=session)
                     if not isinstance(attempt, mac_test.ClaimFinished) or attempt.status != 13:
                         continue
+                    return_claim = True
                 checked = offload.check_leftovers(config, record["remote_host"], mirror, target.name, mirror_number,
                     saved_folder=saved_folder)
                 if isinstance(checked, offload.LeftoversEnded):
-                    release = mac_test.CliArguments()
-                    release.pid = args.pid
-                    release.claim_id = record["claim_id"]
-                    release.episode = record["episode"]
-                    release.attempt = record["attempt"]
-                    release.settings = str(target.settings)
-                    _ = mac_test.command_release(release, paths)
+                    return_claim = mac_test.command_release(release, paths) != 0
             except copies.BusyRemoteMirror:
-                continue
-            except (conf.Unusable, copies.CopyError) as error:
-                print(f"build targets: {target.name}: cleanup settings unavailable: {error}", file=sys.stderr)
+                pass
+            except (OSError, conf.Unusable, copies.CopyError) as error:
+                print(f"build targets: {target.name}: cleanup unavailable: {error}", file=sys.stderr)
+            finally:
+                if return_claim:
+                    with redirect_stdout(io.StringIO()):
+                        status = mac_test.command_give_back(release, paths)
+                    if status != 0:
+                        raise OSError(f"{target.name}: could not return kept claim {release.claim_id}")
 
 
 def publish_wait_reservation(args: CliArguments, target: SshTarget,

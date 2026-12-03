@@ -1610,8 +1610,9 @@ run_step() {
         local -x BUILDLOG_HOLD_WAIT_FILE="$VERIFY_WAIT_DIR/seconds"
     fi
     # A reservation for this call must not cover the next step's local waits.
-    if [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation" ]]; then
-        release_wait_claim
+    if [[ -n "${HOLD_WAIT_DIR:-}" && ( -s "$HOLD_WAIT_DIR/ssh-reservation" ||
+            -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ) ]]; then
+        release_wait_claim || return $?
     fi
     # The second attempt after a memory stop asks the queue for room and calm pressure (List 888).
     local attempt status started ended step_log monitor=0 LINT_REPAIR_REUSED_GRANT=0 RUN_MEMORY_KILL_RETRY=0
@@ -3272,7 +3273,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     trap - INT TERM HUP
     eval "$caller_traps"
     MAC_RUNNER_PID=""
-    release_wait_claim
+    release_wait_claim || return $?
 
     if result_text="$(verify_helper "$VERIFY_START_DIR/runner_result.py" \
         "$MAC_RESULT_FILE" "$runner_status" "$selected_is_mac")"; then
@@ -3699,13 +3700,25 @@ target_for_settings() {
 
 release_wait_claim() {
     [[ -n "${HOLD_WAIT_DIR:-}" ]] || return 0
-    local claim_id="" episode="" attempt="" claim_session="" target=""
+    local claim_id="" episode="" attempt="" claim_session="" target="" answer="" status=0
     if [[ -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then
-        IFS=$'\t' read -r claim_id episode attempt claim_session < "$HOLD_WAIT_DIR/ssh-reservation.identity"
-        if [[ -s "$HOLD_WAIT_DIR/ssh-reservation" ]]; then
-            IFS=$'\t' read -r target _ < "$HOLD_WAIT_DIR/ssh-reservation"
-            verify_helper "$MAC_TEST_SCRIPT" give-back --pid $$ --claim-id "$claim_id" \
-                --episode "$episode" --attempt "$attempt" --target "$target" >/dev/null 2>&1 || true
+        IFS=$'\t' read -r claim_id episode attempt claim_session < "$HOLD_WAIT_DIR/ssh-reservation.identity" || return $?
+        if [[ ! -s "$HOLD_WAIT_DIR/ssh-reservation" ]]; then
+            echo 'verify.sh: the saved reservation has no target for give-back' >&2
+            return 12
+        fi
+        IFS=$'\t' read -r target _ < "$HOLD_WAIT_DIR/ssh-reservation" || return $?
+        if [[ -z "$target" || -z "$claim_id" || -z "$episode" || -z "$attempt" ]]; then
+            echo 'verify.sh: the saved reservation has an incomplete claim identity' >&2
+            return 12
+        fi
+        answer="$(verify_helper "$MAC_TEST_SCRIPT" give-back --pid $$ --claim-id "$claim_id" \
+            --episode "$episode" --attempt "$attempt" --target "$target" 2>&1)" || status=$?
+        if (( status != 0 )) && ! {
+            (( status == 12 )) && [[ "$answer" == "cannot give back: process $$ holds no taken-over claim" ]];
+        }; then
+            printf 'verify.sh: Mac claim give-back failed: %s\n' "${answer:-exit $status}" >&2
+            return "$status"
         fi
         verify_helper "$BUILD_TARGETS_SCRIPT" release-wait --pid $$ --claim-id "$claim_id" \
             --episode "$episode" --attempt "$attempt" --session "$claim_session" >/dev/null 2>&1 || true
@@ -3719,7 +3732,7 @@ try_reserved_target() {
     [[ -n "${PLACEMENT_ASSIGNMENT_FILE:-}" && -s "$PLACEMENT_ASSIGNMENT_FILE" ]] || return 2
     [[ "${PLACEMENT_PROVIDER:-local}" != local ]] || return 2
     if [[ "$STEP_ASSIGNED_TARGET" != hana-gpu && ! -f "$MAC_RUNNER" ]]; then
-        release_wait_claim
+        release_wait_claim || return $?
         verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" claim-failed --assignment-file "$PLACEMENT_ASSIGNMENT_FILE" \
             --reason runner >/dev/null || return $?
         if [[ "$STEP_ASSIGNED_PLATFORM" == macos ]]; then
@@ -4162,7 +4175,9 @@ route_test() {
         collect_routing_wait
         if [[ "$MAC_ONLY" == 1 ]] && cache_lookup; then exit "$LOOKUP_STATUS"; fi
         if [[ "$PLACEMENT_PROVIDER" == local ]]; then
-            if [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then release_wait_claim; fi
+            if [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then
+                release_wait_claim || return $?
+            fi
             if [[ "${LINT_MAC_FIX:-0}" == 1 ]]; then
                 verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \
                     --pid "${PLACEMENT_OWNER_PID:-$$}" --reason "the Mac fix pass runs only on the Mac" >/dev/null || return $?
@@ -4240,7 +4255,9 @@ route_test() {
         fi
         local target_status=0
         try_reserved_target "$last_decline" || target_status=$?
-        if [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then release_wait_claim; fi
+        if [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then
+            release_wait_claim || return $?
+        fi
         (( target_status == 0 )) || return "$target_status"
         [[ "$MAC_PASSED" != 1 ]] || return 0
         if [[ "${LINT_MAC_FIX:-0}" == 1 && "${LAST_TARGET_REASON:-}" != busy && "${LAST_TARGET_REASON:-}" != blocked ]]; then
@@ -4620,7 +4637,19 @@ fi
 export BUILDLOG_HOLD_WAIT_FILE="$HOLD_WAIT_DIR/seconds"
 export BUILDLOG_HOLD_WAITER_FILE="$HOLD_WAIT_DIR/waiter"
 export BUILDLOG_CHECK_FAILED_FILE="$HOLD_WAIT_DIR/check-failed"
-trap 'hold_status=$?; interrupt_hold_wait; finish_hold_wait; release_wait_claim; remove_step_record; finish_verify_run "$hold_status"; finish_verify_script_pin; exit "$hold_status"' EXIT
+trap 'hold_status=$?
+    interrupt_hold_wait
+    if release_wait_claim; then
+        finish_hold_wait
+    else
+        release_status=$?
+        if (( hold_status == 0 )); then hold_status=$release_status; fi
+    fi
+    remove_step_record
+    finish_verify_run "$hold_status"
+    finish_verify_script_pin
+    exit "$hold_status"
+' EXIT
 hold_interrupted() {
     local signal_name=$1 code=$2
     # Ignore repeated signals while cleanup closes the hold record.
@@ -5422,7 +5451,13 @@ verify_cleanup() {
     note_event "${outcome}" "${RUN_STARTED}" $(( SECONDS - RUN_STARTED )) "" 0 "${code}" || true
     finish_hana_gpu_cost
     apply_placement_outcome
-    finish_hold_wait
+    local release_status=0
+    release_wait_claim || release_status=$?
+    if (( release_status == 0 )); then
+        finish_hold_wait
+    elif (( EXIT_STATUS == 0 )); then
+        EXIT_STATUS=$release_status
+    fi
     [[ -z "${MEM_KILL_FILE:-}" ]] || rm -f "$MEM_KILL_FILE"
     [[ -z "${MEM_KILL_FILE:-}" ]] || rm -f "${MEM_KILL_FILE}.stopped"
     if [[ "${ACTIVITY_ACTIVE}" -eq 1 ]]; then
@@ -5432,7 +5467,6 @@ verify_cleanup() {
         EXIT_STATUS=1
     fi
     [[ -z "${TOKEN_WAIT_FILE:-}" ]] || rm -f "$TOKEN_WAIT_FILE" "${TOKEN_WAIT_FILE}.given_back"
-    release_wait_claim
     if [[ -n "${PLACEMENT_EPISODE:-}" && "$PLACEMENT_OUTCOME" != unresolved ]]; then
         verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" --pid "${PLACEMENT_OWNER_PID:-$$}" \
             --reason "verify ended" >/dev/null 2>&1 || true

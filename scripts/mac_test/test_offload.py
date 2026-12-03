@@ -1333,7 +1333,8 @@ class BusyHolderTests(unittest.TestCase):
 
 @final
 class VerifyMirrorWaitTests(verify_mac_offload_test_support.VerifyMacOffloadFixture):
-    def test_verify_returns_the_kept_claim_before_continuing_locally(self) -> None:
+    def local_after_kept_claim(self, *, give_back_failure: bool, reserve_before_route: bool
+                               ) -> tuple[subprocess.CompletedProcess[str], claim_state.RunRecord, Path]:
         assignment = self.assigned_remote("mac", "nextest")
         path = Path(self.environment["MAC_TEST_STATE_DIR"]) / "run.json"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1344,21 +1345,73 @@ class VerifyMirrorWaitTests(verify_mac_offload_test_support.VerifyMacOffloadFixt
         }
         mac_test.write_json(path, previous)
         result = self.call_mac_functions(r'''
-status=0
-verify_helper "$BUILD_TARGETS_SCRIPT" reserve --assignment-file "$TEST_ASSIGNMENT" --pid $$ \
-    --repo-root "$PACKAGE_ROOT" --package sample --kind test --reservation-file "$HOLD_WAIT_DIR/ssh-reservation" \
-    --claim-identity-file "$HOLD_WAIT_DIR/ssh-reservation.identity" || status=$?
-printf 'Reserve status: %s\n' "$status"
-[[ "$status" == 13 ]]
-release_wait_claim
-printf 'Verify can continue locally\n'
-''', extra={"TEST_ASSIGNMENT": str(assignment), "VERIFY_MAC_TEST_SCRIPT": str(mac_test.__file__)})
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("Verify can continue locally", result.stdout)
+trap ':' EXIT
+check_routing_hold() { return 0; }
+collect_routing_wait() { :; }
+release_token() { :; }
+try_reserved_target() {
+    printf 'Mac attempt took over the claim\n'
+    grep -Eq "\"pid\":[[:space:]]*$$," "$TEST_CLAIM_PATH" || return 96
+    LAST_TARGET_REASON=busy
+}
+placement_once() {
+    if [[ "${PLACEMENT_PROVIDER:-}" == "" && "$TEST_RESERVE_FIRST" == 0 ]]; then
+        PLACEMENT_PROVIDER=ssh
+        PLACEMENT_ASSIGNMENT_FILE=$TEST_ASSIGNMENT
+        STEP_ASSIGNED_TARGET=mac STEP_ASSIGNED_PLATFORM=macos
+    else
+        if [[ "$TEST_RESERVE_FIRST" == 0 && -e "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then
+            printf 'The next placement still has the reservation\n'
+            return 97
+        fi
+        PLACEMENT_PROVIDER=local
+        STEP_ASSIGNED_TARGET=natedev STEP_ASSIGNED_PLATFORM=linux
+    fi
+}
+take_local_placement() {
+    printf 'Local work starts\n'
+    cat "$TEST_CLAIM_PATH"
+}
+if [[ "$TEST_GIVE_BACK_FAILURE" == 1 ]]; then
+    MAC_TEST_SCRIPT=$TEST_REFUSE_GIVE_BACK
+fi
+if [[ "$TEST_RESERVE_FIRST" == 1 ]]; then
+    status=0
+    verify_helper "$BUILD_TARGETS_SCRIPT" reserve --assignment-file "$TEST_ASSIGNMENT" --pid $$ \
+        --repo-root "$PACKAGE_ROOT" --package sample --kind test --reservation-file "$HOLD_WAIT_DIR/ssh-reservation" \
+        --claim-identity-file "$HOLD_WAIT_DIR/ssh-reservation.identity" || status=$?
+    printf 'Reserve status: %s\n' "$status"
+    [[ "$status" == 13 ]]
+fi
+route_test
+''', extra={"TEST_ASSIGNMENT": str(assignment), "VERIFY_MAC_TEST_SCRIPT": str(mac_test.__file__),
+            "TEST_CLAIM_PATH": str(path), "TEST_RESERVE_FIRST": str(int(reserve_before_route)),
+            "TEST_GIVE_BACK_FAILURE": str(int(give_back_failure)),
+            "TEST_REFUSE_GIVE_BACK": str(self.root / "refuse-give-back.py")})
         given = claim_state.read_run(path)
         assert not isinstance(given, claim_state.NoRun)
-        self.assertEqual((given["pid"], given["proc_start"]), (previous["pid"], previous["proc_start"]))
         self.assertEqual(claim_state.claim_identity(given), claim_state.claim_identity(previous))
+        return result, given, self.runner_state / "hold"
+
+    def test_verify_returns_the_kept_claim_before_continuing_locally(self) -> None:
+        result, given, hold = self.local_after_kept_claim(give_back_failure=False, reserve_before_route=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        _, marker, printed = result.stdout.partition("Local work starts\n")
+        self.assertTrue(marker, result.stdout)
+        at_start = cast(dict[str, object], json.loads(printed))
+        self.assertEqual((at_start["pid"], at_start["proc_start"]), (1073741824, "gone"))
+        self.assertEqual((given["pid"], given["proc_start"]), (1073741824, "gone"))
+        self.assertFalse((hold / "ssh-reservation.identity").exists())
+
+    def test_verify_refuses_local_work_when_give_back_fails(self) -> None:
+        _ = (self.root / "refuse-give-back.py").write_text(
+            "import sys\nprint('state unreadable: fixture', file=sys.stderr)\nraise SystemExit(12)\n")
+        result, given, hold = self.local_after_kept_claim(give_back_failure=True, reserve_before_route=True)
+        self.assertNotIn("Local work starts", result.stdout)
+        self.assertEqual(result.returncode, 12, result.stdout + result.stderr)
+        self.assertNotEqual(given["pid"], 1073741824)
+        self.assertTrue((hold / "ssh-reservation").exists())
+        self.assertTrue((hold / "ssh-reservation.identity").exists())
 
     def test_verify_refuses_the_mirror_descriptor_environment_variable(self) -> None:
         name = "COPIES_MIRROR_LEASE_FDS"

@@ -921,6 +921,48 @@ class StatusTests(IsolatedBuildTargetTest):
 
 
 class EligibleCommandTests(IsolatedBuildTargetTest):
+    def test_refused_cleanup_returns_the_exact_claim_when_cleanup_cannot_finish(self) -> None:
+        target = target_config.SshTarget("mac", "macos", self.settings)
+        args = build_targets.CliArguments()
+        args.repo_root, args.pid = str(self.root), 42
+        path = self.mac_state / "run.json"
+        paths = mac_test.StatePaths(self.mac_state, "mac", platform="macos")
+        record: claim_state.RemoteJobClaim = {
+            "claim_id": "claim", "episode": "episode", "attempt": "attempt", "submitting_session": "",
+            "remote_host": "test-mac", "pid": 41, "proc_start": "ended-owner",
+            "what": "check", "worktree": args.repo_root, "since": "2026-11-17T11:00:00+00:00",
+        }
+        connection = eligibility.SshConnectionSettings("test-mac", 1, 1, UNREACHABLE_WAIT_FIXTURE_SECONDS)
+
+        def start(pid: int) -> process_identity.ProcessStart:
+            return process_identity.Started("cleanup-owner") if pid == args.pid else process_identity.Gone()
+
+        for checked in (offload.LeftoversRemain(1), offload.LeftoversEnded(),
+                        copies.BusyRemoteMirror("fixture busy mirror"), OSError("fixture SSH error")):
+            with self.subTest(checked=checked):
+                mac_test.write_json(path, record)
+
+                def check(*_args: object, **_kwargs: object) -> offload.LeftoverCheckResult:
+                    taken, = mac_test.read_claims(paths)
+                    self.assertEqual(taken.record["pid"], args.pid)
+                    if isinstance(checked, (OSError, copies.BusyRemoteMirror)):
+                        raise checked
+                    return checked
+
+                with (mock.patch.object(mac_test, "state_paths", return_value=paths),
+                      mock.patch.object(mac_test, "target_claim_scope", return_value=mac_test.WHOLE_MAC),
+                      mock.patch.object(process_identity, "process_start", side_effect=start),
+                      mock.patch.object(eligibility, "read_connection_settings", return_value=connection),
+                      mock.patch.object(offload, "mac_cleanup_lease", return_value=nullcontext()),
+                      mock.patch.object(offload, "check_leftovers", side_effect=check),
+                      mock.patch.object(mac_test, "command_release", return_value=12),
+                      redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+                    build_targets.cleanup_refused_claims(target, args, session=WAITING_SESSION)
+
+                given, = mac_test.read_claims(paths)
+                self.assertEqual((given.record["pid"], given.record["proc_start"]), (41, "ended-owner"))
+                self.assertEqual(claim_state.claim_identity(given.record), claim_state.claim_identity(record))
+
     def test_refused_mac_cleanup_uses_the_exact_saved_checkout(self) -> None:
         target = target_config.SshTarget("mac", "macos", self.settings)
         args = build_targets.CliArguments()
@@ -939,6 +981,7 @@ class EligibleCommandTests(IsolatedBuildTargetTest):
               mock.patch.object(mac_test, "read_claims", return_value=(claim,)),
               mock.patch.object(mac_test, "read_run", return_value=record),
               mock.patch.object(mac_test, "take_over_kept_claim", return_value=mac_test.ClaimFinished(13, ())),
+              mock.patch.object(mac_test, "command_give_back", return_value=0),
               mock.patch.object(mac_test, "command_release") as release,
               mock.patch.object(process_identity, "process_start", return_value=process_identity.Started("cleanup-owner")),
               mock.patch.object(eligibility, "read_connection_settings", return_value=connection),

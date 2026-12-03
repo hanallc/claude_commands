@@ -3622,6 +3622,20 @@ fi
                 check.assert_not_called()
                 self.paths.claims.rmdir()
 
+    def test_returned_claim_without_saved_origin_releases_on_the_next_pass(self) -> None:
+        path, _ = self.saved_mirror_claim(mac_watch_origin=None, cleanup_pending=True,
+                                          cleanup_previous_pid=41, cleanup_previous_proc_start="ended-owner")
+        args = mac_test.CliArguments()
+        args.pid = os.getpid()
+        args.claim_id, args.episode, args.attempt = "fixture-claim", "fixture-episode", "fixture-attempt"
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(mac_test.command_give_back(args, self.paths), 0)
+        with self.watch_mirror(mac_test.MacIdle()) as check:
+            output = self.watch_once()
+            check.assert_called_once()
+        self.assertFalse(path.exists())
+        self.assertIn("the run left its mirror", output)
+
     def test_kept_mirror_claim_stays_while_the_start_fence_is_held(self) -> None:
         expired = mac_test.timestamp(self.now - timedelta(minutes=15))
         path, fence = self.saved_mirror_claim(idle_since=expired, work_idle_since=expired)
