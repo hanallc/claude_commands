@@ -1784,6 +1784,14 @@ class FakeGpuAws:
         self.objects[key] = json.dumps({'step': 'boot' if line is None else 'start failed',
                                         'at': int(self.now), 'line': line or ''}).encode()
 
+    def archive_result(self, attempt: str, size: int, minutes: float, upload_error: str) -> bytes:
+        trial_id = ledger.text(self.manifest, 'trial')
+        return json.dumps({'status': 'complete', 'nextest': {'attempt': attempt, 'exit_code': int(bool(upload_error)),
+            'stdout': '', 'stderr': '', 'commit': self.manifest['commit'], 'tree': self.manifest['tree'],
+            'archive': {'archive_bytes': size, 'archive_minutes': minutes,
+                        'archive_s3_key': f'requests/gpu-size-trial/{trial_id}/{attempt}/hana-tests.tar.zst',
+                        'archive_region': self.region, 'archive_upload_error': upload_error}}}).encode()
+
     def results(self, attempt: str, size: str) -> None:
         if 'hana_nextest' in self.manifest:
             if not self.lose_nextest_result:
@@ -2061,6 +2069,13 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                                '--instance-types', ','.join(types), '--', *arguments])
         return code, output.getvalue(), errors.getvalue()
 
+    def archive_cli(self, size: str) -> tuple[int, str, str]:
+        output, errors = StringIO(), StringIO()
+        with (self.hana_run_fixture((size,), (), step=trial.ArchiveStep()),
+              redirect_stdout(output), redirect_stderr(errors)):
+            code = trial.main(['archive', '--repo', str(self.root), '--commit', 'a' * 40, '--instance-types', size])
+        return code, output.getvalue(), errors.getvalue()
+
     @contextmanager
     def hana_run_fixture(self, types: tuple[str, ...], arguments: tuple[str, ...], *, region: PinValue = UNPINNED,
                          daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
@@ -2276,12 +2291,6 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         reclaimed = False
         before_upload: list[ledger.GateReservation] = []
 
-        def report(code: int, error: str) -> bytes:
-            return json.dumps({'status': 'complete', 'nextest': {'attempt': attempt, 'exit_code': code,
-                'stdout': '', 'stderr': '', 'commit': self.fake.manifest['commit'], 'tree': self.fake.manifest['tree'],
-                'archive': {'archive_bytes': size, 'archive_minutes': minutes, 'archive_s3_key': archive_key,
-                            'archive_region': self.fake.region, 'archive_upload_error': error}}}).encode()
-
         def launched(value: str) -> None:
             nonlocal archive_key, attempt
             attempt = value
@@ -2289,8 +2298,8 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             archive_key = f"requests/gpu-size-trial/{self.fake.manifest['trial']}/{attempt}/hana-tests.tar.zst"
             self.fake.objects[f'artifacts/gpu-size-trial/{attempt}/progress.json'] = json.dumps({
                 'step': 'archive multipart', 'at': int(self.fake.now), 'line': str(size)}).encode()
-            self.fake.objects[f'artifacts/gpu-size-trial/{attempt}/archive-build.json'] = report(
-                1, 'The archive upload did not finish')
+            self.fake.objects[f'artifacts/gpu-size-trial/{attempt}/archive-build.json'] = self.fake.archive_result(
+                attempt, size, minutes, 'The archive upload did not finish')
 
         def guest_reads_plan(key: str) -> None:
             if key != archive_key + '.upload.json':
@@ -2308,7 +2317,8 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 self.fake.instances[instance] = 'terminated'
                 self.fake.state_reason = {'Code': 'Server.SpotInstanceTermination', 'Message': 'Fixture reclaimed the box'}
             else:
-                self.fake.objects[f'artifacts/gpu-size-trial/{attempt}/finished.json'] = report(0, '')
+                self.fake.objects[f'artifacts/gpu-size-trial/{attempt}/finished.json'] = self.fake.archive_result(
+                    attempt, size, minutes, '')
 
         self.fake.on_launch = launched
         self.fake.on_put = guest_reads_plan
@@ -2316,12 +2326,9 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             (False, 0, ''), (True, 1, 'Spot reclaimed: Fixture reclaimed the box'),
         ):
             with self.subTest(reclaimed=reclaimed):
-                output, errors = StringIO(), StringIO()
-                with (self.hana_run_fixture((cpu,), (), step=trial.ArchiveStep()),
-                      redirect_stdout(output), redirect_stderr(errors)):
-                    code = trial.main(['archive', '--repo', str(self.root), '--commit', 'a' * 40, '--instance-types', cpu])
-                self.assertEqual(code, expected_status, errors.getvalue())
-                line, = output.getvalue().splitlines()
+                code, output, errors = self.archive_cli(cpu)
+                self.assertEqual(code, expected_status, errors)
+                line, = output.splitlines()
                 result = trial.mapping(cast(object, json.loads(line)))
                 self.assertEqual(
                     (result['archive_gb'], result['archive_minutes'], result['archive_s3_key'], result['archive_region']),
@@ -2336,6 +2343,9 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 else:
                     # The verified 5 GB object costs less than the 100 GiB reserve.
                     self.assertAlmostEqual(ledger.gate_allowance(booking).usd, Decimal('.080374'), places=5)
+                    # The fixture costs USD .080163697525 before the archive writes.
+                    write_cost = ledger.gate_allowance(booking).usd - Decimal('.080163697525')
+                    self.assertAlmostEqual(write_cost / Decimal('.000005'), Decimal(43), places=5)
 
     def test_hana_cargo_uses_the_standard_price_cap_and_saved_gate_deployment(self) -> None:
         cpu = 'c7a.4xlarge'
@@ -3252,23 +3262,39 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 raise InterruptedError('The fixture stops after saving the refusal')
 
         cases = (
-            ('saved offers', True, False, 0, False),
-            ('older trial with a refusal', False, False, 1, False),
-            ('older trial with a running box and a result', False, True, 0, False),
-            ('saved offers with a legacy allowance', True, False, 0, True),
+            ('saved offers', True, False, 0, False, False),
+            ('older trial with a refusal', False, False, 1, False, False),
+            ('older trial with a running box and a result', False, True, 0, False, False),
+            ('saved offers with a legacy allowance', True, False, 0, True, False),
+            ('collector stopped before download', True, True, 0, False, True),
         )
-        for name, saved_offers, running_box, offer_reads, legacy_allowance in cases:
+        for name, saved_offers, running_box, offer_reads, legacy_allowance, archive in cases:
             with self.subTest(case=name):
+                size = 'c7a.4xlarge' if archive else 'g6.2xlarge'
+                if archive:
+                    self.fake.quotas[region] = 16
+                    self.fake.live_prices[region, size] = Decimal('.15')
                 self.fake.objects.clear()
                 self.fake.quota_timeouts.clear()
                 self.fake.launch_errors = {} if running_box else {(region, size, zone_a): refusal}
                 request_start = len(self.fake.launch_requests)
                 booking_start = len(self.book.read_snapshot().gate_reservations)
                 uploads = self.fake.events.count('put-object')
+                archive_bytes, archive_minutes = 3_111_111_111, 12.75
+
+                def publish_build(attempt: str) -> None:
+                    self.fake.objects[f'artifacts/gpu-size-trial/{attempt}/archive-build.json'] = self.fake.archive_result(
+                        attempt, archive_bytes, archive_minutes, 'The archive upload did not finish')
 
                 def restart(folder: Path, deployment: dict[str, object]) -> None:
                     manifest = trial.read_json(folder / 'manifest.json')
-                    if running_box:
+                    if archive:
+                        with (mock.patch.object(self.fake, 'lose_nextest_result', True),
+                              mock.patch.object(self.fake, 'on_launch', new=publish_build),
+                              mock.patch.object(self.fake, 'result_list_error', 'AccessDenied'),
+                              self.assertRaisesRegex(AwsUnavailable, 'AccessDenied')):
+                            self.worker.run_trial(folder, deployment, manifest)
+                    elif running_box:
                         with (mock.patch.object(self.fake, 'unconfirmed', True),
                               mock.patch.object(self.worker, 'finish_nextest',
                                   side_effect=InterruptedError('The fixture stops before saving the receipt')),
@@ -3307,11 +3333,23 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                     self.assertNotIn('get-service-quota:' + refused_region, retry_events)
                     if running_box:
                         self.assertFalse(any(event.startswith('get-service-quota:') for event in retry_events))
+                    if archive:
+                        self.assertEqual(retry_events.count('get-object:archive-build.json'), 1)
 
                 with mock.patch.object(self.worker, 'execute', new=restart):
-                    code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
+                    if archive:
+                        code, output, errors = self.archive_cli(size)
+                    else:
+                        code, output, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
 
-                self.assertEqual(code, 0, errors)
+                self.assertEqual(code, 1 if archive else 0, errors)
+                if archive:
+                    self.assertTrue(output, errors)
+                    result = trial.mapping(cast(object, json.loads(output)))
+                    self.assertEqual((result['archive_bytes'], result['archive_minutes']),
+                                     (archive_bytes, archive_minutes))
+                    self.assertEqual(result['archive_upload_error'],
+                                     'The archive has no final upload result after the worker restarted')
                 requests = [request[:3] for request in self.fake.launch_requests[request_start:]]
                 bookings = self.book.read_snapshot().gate_reservations[booking_start:]
                 if running_box:
@@ -3510,23 +3548,21 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertEqual(self.fake.launches, [])
         self.assertEqual(self.book.read_snapshot().gate_reservations, [])
 
-        with self.subTest(archive='cross-region multipart reserve'):
-            cpu = 'c7a.4xlarge'
-            remote = 'us-east-2'
-            self.fake.quotas = {remote: 16}
-            self.fake.live_prices = {(remote, cpu): Decimal('.15')}
-            self.deployment['instance_types'] = [cpu]
-            trial.write_json(self.root / 'targets/aws/gate-deployment.json', self.deployment)
-            # The cost fits this cap only if the guard omits at least one archive cost.
-            override_fixture_settings(conf.path('cloud_gate'), 'gpu_size_trial_limit_usd=3.388')
-            output, errors = StringIO(), StringIO()
-            with (self.hana_run_fixture((cpu,), (), step=trial.ArchiveStep()),
-                  redirect_stdout(output), redirect_stderr(errors)):
-                code = trial.main(['archive', '--repo', str(self.root), '--commit', 'a' * 40, '--instance-types', cpu])
-            self.assertEqual((code, output.getvalue()), (1, ''))
-            self.assertIn('gpu_size_trial_limit_usd', errors.getvalue())
-            self.assertEqual(self.fake.launches, [])
-            self.assertEqual(self.book.read_snapshot().gate_reservations, [])
+        cpu = 'c7a.4xlarge'
+        remote = 'us-east-2'
+        self.fake.quotas = {remote: 16}
+        self.fake.live_prices = {(remote, cpu): Decimal('.15')}
+        self.deployment['instance_types'] = [cpu]
+        trial.write_json(self.root / 'targets/aws/gate-deployment.json', self.deployment)
+        # The second limit detects one missing multipart write.
+        for limit in ('3.388', '3.389906'):
+            with self.subTest(archive='cross-region multipart reserve', limit=limit):
+                override_fixture_settings(conf.path('cloud_gate'), 'gpu_size_trial_limit_usd=' + limit)
+                code, output, errors = self.archive_cli(cpu)
+                self.assertEqual((code, output), (1, ''))
+                self.assertIn('gpu_size_trial_limit_usd', errors)
+                self.assertEqual(self.fake.launches, [])
+                self.assertEqual(self.book.read_snapshot().gate_reservations, [])
 
     def test_launch_only_settles_documented_first_attempt_refusals(self) -> None:
         size = 'g6.2xlarge'

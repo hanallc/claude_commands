@@ -1662,6 +1662,10 @@ def upload_hana_archive(path: Path, size: int, links: dict[str, object]) -> None
         raise ValueError('The stored archive size differs from the local archive size')
 
 
+def archive_part_count(size: int) -> int:
+    return (size + ARCHIVE_PART_BYTES - 1) // ARCHIVE_PART_BYTES
+
+
 def upload_hana_archive_parts(path: Path, size: int, links: dict[str, object], deadline: float) -> None:
     progress = path.with_name('progress.json')
     write_json(progress, {'step': ARCHIVE_MULTIPART_STEP, 'at': int(time.time()), 'line': str(size)})
@@ -1677,7 +1681,7 @@ def upload_hana_archive_parts(path: Path, size: int, links: dict[str, object], d
     part_file = path.with_name('archive.part')
     try:
         parts = string_list(plan['parts'])
-        if len(parts) != (size + ARCHIVE_PART_BYTES - 1) // ARCHIVE_PART_BYTES:
+        if len(parts) != archive_part_count(size):
             raise ValueError('The archive multipart plan has the wrong number of parts')
         completed = ElementTree.Element('CompleteMultipartUpload')
         with path.open('rb') as archive:
@@ -1908,7 +1912,7 @@ def guest_program(*, require_hardware_vulkan: bool = True) -> str:
     definitions = (mapping, read_json, write_json, open_regular_input, digest, checked, hardware_vulkan, trial_environment,
                    _trial_entry, remove_trial_folder, archive_arguments, junit_config, no_publish, measure_machine, string_list,
                    verify_hana_nextest, upload_gpu_progress, read_test_environment, archive_transfer,
-                   upload_hana_archive_parts, upload_hana_archive, wait_for_archive, run_hana_nextest)
+                   archive_part_count, upload_hana_archive_parts, upload_hana_archive, wait_for_archive, run_hana_nextest)
     return ('from __future__ import annotations\n'
             + 'from pathlib import Path\nfrom collections.abc import Callable, Generator, Mapping, Sequence\n'
             + 'from contextlib import contextmanager, suppress\nfrom xml.etree import ElementTree\n'
@@ -2260,8 +2264,9 @@ class ArchiveAllowance:
     write_usd: Decimal
 
     def for_size(self, size: int) -> Decimal:
-        # Count the build report, the object PUT, or the multipart writes.
-        writes = 2 if size <= ARCHIVE_SINGLE_PUT_BYTES else 4 + (size + ARCHIVE_PART_BYTES - 1) // ARCHIVE_PART_BYTES
+        # Count the build report and the object PUT for a single PUT.
+        # For multipart, count the report, link request, upload creation, plan, and completion.
+        writes = 2 if size <= ARCHIVE_SINGLE_PUT_BYTES else 5 + archive_part_count(size)
         return (self.box_usd + self.storage_usd_per_gib * size / 1024**3
                 + self.transfer_usd_per_gb * size / 10**9 + self.write_usd * writes)
 
@@ -2824,7 +2829,7 @@ class GpuTrialWorker:
             path = Path(directory) / 'upload.json'
             try:
                 size_bytes = int(size)
-                part_count = (size_bytes + ARCHIVE_PART_BYTES - 1) // ARCHIVE_PART_BYTES
+                part_count = archive_part_count(size_bytes)
                 if size_bytes <= ARCHIVE_SINGLE_PUT_BYTES or part_count > 10_000:
                     raise ValueError('The archive size is outside the multipart limits')
                 credentials = gpu_signing_key(api)
@@ -3262,6 +3267,13 @@ class GpuTrialWorker:
                         raise cloud_gate.AwsServiceFailure('run-instances', code, first_attempt=True)
                 if not self.cleanup(folder):
                     raise ValueError('The previous GPU box termination remains unconfirmed')
+                if (isinstance(mode, HanaGpuRequest) and isinstance(mode.step, ArchiveStep)
+                        and not (box / 'finished.json').is_file()):
+                    prefix = GPU_TRIAL_ARTIFACT_PREFIX + attempt
+                    bucket = ledger.text(online, 'bucket')
+                    if not self.download_result(bucket, prefix + '/finished.json', box / 'finished.json'):
+                        _ = self.recover_archive_build(box, bucket, prefix,
+                            'The archive has no final upload result after the worker restarted')
                 self.finish_nextest(folder, box, size, attempt, manifest)
                 return
             maximum = conf.decimal(str(price))
