@@ -20,7 +20,7 @@ from typing import TextIO, cast, override
 from unittest import mock
 
 from scripts.agents import worker_lifecycle
-from scripts.mac_test import eligibility, offload
+from scripts.mac_test import claim_state, eligibility, offload
 from scripts.lib import conf, free_space, test_hang_guard
 from scripts.lint import sweep
 from scripts.mac_test.offload_test_commands import write_shell
@@ -95,14 +95,72 @@ class FloorSweepTests(unittest.TestCase):
             return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
 
         settings = eligibility.probe_settings(conf.read(self.settings))
+        old, new, absent = (offload.MacClaimProbe(name, offload.SavedOffloadFolder(self.root / (name + ".folder")))
+                            for name in ("old", "new", "absent"))
         with mock.patch.object(self.controller, "capture", side_effect=capture) as command:
-            snapshot = offload.probe_mac_host(self.controller, settings, "mac", ("old", "new", "absent"))
+            snapshot = offload.probe_mac_host(self.controller, settings, "mac", (old, new, absent))
         self.assertEqual(snapshot, offload.MacHostProbeSnapshot(offload.ProbeSnapshot(164, "fixture-mac"), {
-            "old": offload.MacMirrorProcess(41, "fixture-start-41"),
-            "new": offload.MacMirrorProcess(42, "fixture-start-42"),
+            old: offload.MacMirrorProcess(41, "fixture-start-41"),
+            new: offload.MacMirrorProcess(42, "fixture-start-42"),
+            absent: offload.MacClaimIdle(),
         }))
         self.assertEqual(scans.read_text().splitlines(), ["scan"])
         command.assert_called_once()
+
+    def test_host_probe_finds_a_process_in_the_saved_fixed_checkout(self) -> None:
+        _ = write_config_fixture(self.settings, "host=fixture-mac\nmirror_root=~/fixture-mirrors\n")
+        identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
+        folder = offload.fixed_folder_record(identity, "mac", "hana")
+        record = self.root / folder.path
+        record.parent.mkdir(parents=True)
+        checkout = self.root / "fixed builds + (output)" / "hana"
+        _ = record.write_text(f"{checkout}\n")
+        commands = (
+            f"export HOME={shlex.quote(str(self.root))}\n"
+            + "osascript() { printf '176093659136\n'; }\n"
+            + "hostname() { printf 'fixture-mac\n'; }\n"
+            + "pgrep() { return 1; }\n"
+            + f"lsof() {{ printf 'p41\\nn%s\\n' {shlex.quote(str(checkout))}; }}\n"
+            + "ps() { printf 'fixture-start-41\\n'; }\n"
+        )
+
+        def capture(arguments: list[str], _deadline: offload.CommandDeadline) -> offload.CommandOutput:
+            result = subprocess.run(["/bin/sh", "-c", commands + arguments[-1]],
+                                    capture_output=True, text=True, timeout=5, check=False)
+            return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
+
+        settings = eligibility.probe_settings(conf.read(self.settings))
+        claim = offload.MacClaimProbe("hana", folder)
+        with mock.patch.object(self.controller, "capture", side_effect=capture) as command:
+            snapshot = offload.probe_mac_host(self.controller, settings, "mac", (claim,))
+        assert isinstance(snapshot, offload.MacHostProbeSnapshot), snapshot
+        self.assertEqual(snapshot.claims, {claim: offload.MacMirrorProcess(41, "fixture-start-41")})
+        command.assert_called_once()
+
+    def test_host_probe_reports_no_idle_claim_after_a_scan_failure(self) -> None:
+        _ = write_config_fixture(self.settings, "host=fixture-mac\nmirror_root=~/fixture-mirrors\n")
+        settings = eligibility.probe_settings(conf.read(self.settings))
+        record = self.root / "hana.folder"
+        claim = offload.MacClaimProbe("hana", offload.SavedOffloadFolder(record))
+        commands = (
+            "osascript() { printf '176093659136\\n'; }\n"
+            + "hostname() { printf 'fixture-mac\\n'; }\n"
+            + "pgrep() { return 1; }\n"
+            + "lsof() { printf 'p41\\nn/home/fixture/fixture-mirrors/hana\\n'; }\n"
+            + "ps() { printf 'fixture-start-41\\n'; }\n"
+        )
+
+        def capture(arguments: list[str], _deadline: offload.CommandDeadline) -> offload.CommandOutput:
+            result = subprocess.run(["/bin/sh", "-c", commands + failure + arguments[-1]],
+                                    capture_output=True, text=True, timeout=5, check=False)
+            return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
+
+        for failure in ("lsof() { return 1; }\n", "pgrep() { return 2; }\n", "ps() { return 1; }\n", ""):
+            with self.subTest(failure=failure), mock.patch.object(self.controller, "capture", side_effect=capture):
+                if not failure:
+                    _ = record.write_text("relative/path\n")
+                snapshot = offload.probe_mac_host(self.controller, settings, "mac", (claim,))
+                self.assertEqual(snapshot, offload.MacHostProbeSnapshot(offload.ProbeSnapshot(164, "fixture-mac"), {}))
 
     def test_two_callers_share_one_sweep_and_both_read_after_it(self) -> None:
         entered = threading.Event()

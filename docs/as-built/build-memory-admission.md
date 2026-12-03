@@ -137,7 +137,10 @@ A claim directory or file read failure makes the provider evidence unavailable.
 The queue preserves the command status, ends the startup hold, and closes the assignment.
 A Mac claim whose holder and submitting owner ended can free its assignment while the claim stays for cleanup.
 For a kept claim with a pending start, the queue requires fresh provider evidence for the exact claim.
-It checks that both processes ended and that the Mac probe shows no work for that claim.
+Both the holder and the submitting owner must end.
+The Mac probe must complete the process scan for the exact claim and find no work.
+The scan checks the legacy mirror and the checkout in the claim's saved folder record.
+If the process scan fails or does not run, the assignment stays current.
 The next eligible step for the scope takes the claim and checks the exact pending start and leftovers before launch.
 The service watches each claim holder, so its end wakes the service loop.
 A settled decline requires provider evidence at or after the report time.

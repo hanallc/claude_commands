@@ -3608,25 +3608,46 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 self.assertEqual(evidence.eligibility, placement.AllowedHost())
             self.assertEqual(fixture.probe.call_count, 1)
 
-    def test_mac_cycle_observes_work_in_a_kept_cleanup_claim(self) -> None:
+    def test_mac_cycle_observes_fixed_checkout_work_in_a_kept_cleanup_claim(self) -> None:
         from scripts.mac_test import claim_state, mac_test, offload
 
         def configure_probe(fixture: MacBackoffTestFixture) -> Callable[[Sequence[str]], offload.CommandOutput]:
             paths = claim_state.state_paths(fixture.key.destination.target)
             request = fixture.admission.server.host_requests[fixture.key]
             key = "https://fixture.invalid/team/hana"
+            mirror = claim_state.MacMirrorIdentity(key, "hana", "hana.json", "hana").for_remote_claim()
             record: claim_state.RemoteJobClaim = {
                 "claim_id": "kept", "episode": "previous", "attempt": "previous-attempt",
                 "submitting_session": "", "pid": request.owner.pid, "proc_start": "ended",
                 "remote_host": fixture.key.destination.host, "what": "check", "cleanup_pending": True,
                 "worktree": str(fixture.admission.root / "hana"), "since": "2026-11-17T11:00:00+00:00",
                 "repo_name": "hana", "repo_key": key,
-                "mac_repository": claim_state.MacMirrorIdentity(key, "hana", "hana.json", "hana").record(),
+                "mac_repository": mirror.record(),
             }
             paths.claims.mkdir(parents=True, exist_ok=True)
             mac_test.write_json(paths.claims / "hana.json", record)
-            return lambda _arguments: offload.CommandOutput(0,
-                "free_gib=60\nhost=fixture-mac\nrc=0\nmirror_process=0\t41\tkept-start\n", "")
+            folder = offload.fixed_folder_record(claim_state.claim_identity(record), fixture.key.destination.target,
+                                                 mirror.fence_scope_key())
+            home = fixture.admission.root
+            saved = home / folder.path
+            saved.parent.mkdir(parents=True)
+            checkout = home / "fixed checkout" / "hana"
+            _ = saved.write_text(f"{checkout}\n")
+            commands = (
+                f"export HOME={shlex.quote(str(home))}\n"
+                + "osascript() { printf '176093659136\\n'; }\n"
+                + "hostname() { printf 'fixture-mac\\n'; }\n"
+                + "pgrep() { return 1; }\n"
+                + f"lsof() {{ printf 'p41\\nn%s\\n' {shlex.quote(str(checkout))}; }}\n"
+                + "ps() { printf 'kept-start\\n'; }\n"
+            )
+
+            def capture(arguments: Sequence[str]) -> offload.CommandOutput:
+                result = subprocess.run(["/bin/sh", "-c", commands + arguments[-1]], capture_output=True,
+                                        text=True, timeout=5, check=False)
+                return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
+
+            return capture
 
         with self.mac_cycle_fixture(keys=1, configure_probe=configure_probe) as (fixture, keys):
             server = fixture.admission.server

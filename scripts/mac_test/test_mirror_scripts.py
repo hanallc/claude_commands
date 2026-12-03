@@ -83,7 +83,8 @@ class MirrorScriptTests(unittest.TestCase):
               mock.patch.object(controller, "capture", return_value=reply) as capture):
             _ = offload.probe_mac_host(
                 controller, eligibility.probe_settings(self.settings), "mac",
-                tuple(repository.name for repository in self.repositories),
+                tuple(offload.MacClaimProbe(repository.name, offload.SavedOffloadFolder(Path("fixture.folder")))
+                      for repository in self.repositories),
             )
         arguments = cast(Sequence[str], capture.call_args.args[0])
         return arguments[-1]

@@ -7628,7 +7628,7 @@ class MacOrderTests(unittest.TestCase):
 
     @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
     def test_kept_mac_start_closes_and_hands_cleanup_to_the_next_hana_step(self) -> None:
-        for blocker in ("none", "holder", "owner", "Mac process"):
+        for blocker in ("none", "holder", "owner", "Mac process", "scan unavailable", "scan missing"):
             with self.subTest(blocker=blocker), PlacementFixture() as fixture:
                 older, younger, assignment, claim = self.consumed_hana_pair(fixture)
                 server = fixture.server
@@ -7658,13 +7658,16 @@ class MacOrderTests(unittest.TestCase):
                     waiters.append(own_waiter.episode)
                 fixture.clock.advance(1)
                 owner = placement.CleanupOwner.LIVE if blocker == "holder" else placement.CleanupOwner.ENDED
-                execution = (execution_identity.ObservedExecution(execution_identity.ProcessExecution(
-                    claim.target, "", 123, "start")) if blocker == "Mac process" else
-                    execution_identity.ExecutionEvidenceUnavailable("the exact start remains pending", fixture.clock.now()))
+                execution: execution_identity.ExecutionEvidence = execution_identity.ExecutionNotStarted()
+                if blocker == "Mac process":
+                    execution = execution_identity.ObservedExecution(execution_identity.ProcessExecution(
+                        claim.target, "", 123, "start"))
+                elif blocker == "scan unavailable":
+                    execution = execution_identity.ExecutionEvidenceUnavailable("the process scan failed", fixture.clock.now())
                 for request in (older, younger):
                     evidence = replace(publish_candidate(fixture, request),
                         cleanup_claims=(placement.RetainedCleanupClaim(claim, "cleanup pending", owner),),
-                        executions=((claim, execution),))
+                        executions=() if blocker == "scan missing" else ((claim, execution),))
                     fixture.provider_evidence[evidence.key] = evidence
                     server.publish_host_evidence(evidence)
                 _ = fixture.run_pass()
