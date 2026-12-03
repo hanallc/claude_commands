@@ -242,9 +242,9 @@ def show_aliases() -> dict[str, dict[str, ListChip]]:
 SHOW_ALIASES = show_aliases()
 
 
-def reply_chip(item: the_list.ListItem, *, open_question: bool, unread_answer: bool, parked: bool) -> ListChip | None:
+def reply_chip(*, open_question: bool, open_followup: bool, unread_answer: bool, parked: bool) -> ListChip | None:
     """Find the Show chip for a question from nate or its unread reply."""
-    if unread_answer and (parked or not the_list.has_open_followup(item)):
+    if unread_answer and (parked or not open_followup):
         return ListChip.ANSWERED
     return ListChip.ANSWERING if open_question and not parked else None
 
@@ -2688,7 +2688,8 @@ OPEN_TAG_EDITOR_TEMPLATE = '<template id="list-open-tag-editor"><div data-open-t
 
 def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime, index: int, secret: str,
               reviews: ReviewDisplay, *, owner_cell: str, owner_sort: str, search_text: SearchText, parked: bool,
-              open_question: bool, asked_after_park: bool = False, open_ask: bool, visibility: the_list.WaitingForAnswer | the_list.QuestionAttention,
+              open_question: bool, open_followup: bool, asked_after_park: bool = False, open_ask: bool,
+              visibility: the_list.WaitingForAnswer | the_list.QuestionAttention,
               unread_answers: frozenset[the_list.UnreadAnswerId],
               schedule: DisplayedSchedule, mark: TopPriorityMark,
               hidden: bool = False, linked_records: Mapping[tuple[Path, int], ListRecord], links: ListLinks,
@@ -2714,14 +2715,14 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     parking = (the_list.ParkUntilDelivered.DELIVERED.value
                if item.parked_until is the_list.ParkUntilDelivered.DELIVERED else str(parked).lower())
     key = entry.key
-    open_followup = the_list.has_open_followup(item)
+    reply = reply_chip(open_question=open_question, open_followup=open_followup,
+                       unread_answer=bool(unread_answers), parked=parked and not asked_after_park)
     attributes = {
         "key": key, "number": str(item.number), "owner": str(item.owner), "producer": item.producer,
         "item-type": type_value(the_list.item_type(item)),
         "state": item.state.value, "marks": json.dumps(the_list.ordered_marks(item.marks)),
         "unread": str(unread).lower(), "parked": parking, "waiting-for-answer": str(waiting).lower(),
-        "open-question": str(open_question).lower(), "reply-chip": reply_chip(item,
-            open_question=open_question, unread_answer=bool(unread_answers), parked=parked and not asked_after_park) or "",
+        "open-question": str(open_question).lower(), "reply-chip": reply or "",
         "unread-delivery": str(the_list.unread_delivery(item)).lower(),
         "unread-answer": str(bool(unread_answers)).lower(),
         "title": search_text.title, "owner-name": search_text.owner,
@@ -3010,6 +3011,7 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     members = staff.snapshot()
     open_ask = bool(the_list.answerable_asks(item, members))
     asked_after_park = parked and the_list.asked_after_park(item)
+    open_followup = the_list.has_open_followup(item)
     saved: SavedActionState = {"unread": str(isinstance(unread, datetime)).lower(),
                                "unread_sort": unread.timestamp() if isinstance(unread, datetime) else 0,
                                "item_state": item.state.value,
@@ -3018,9 +3020,10 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
                                "check_html": check_row_html(item, local_today, parked=parked or scheduled),
                                "waiting_for_answer": str(waiting).lower(),
                                "open_question": str(open_question).lower(),
-                               "reply_chip": reply_chip(item, open_question=open_question, unread_answer=bool(unread_answers),
+                               "reply_chip": reply_chip(open_question=open_question, open_followup=open_followup,
+                                                        unread_answer=bool(unread_answers),
                                                         parked=parked and not asked_after_park) or "",
-                               "open_followup": str(the_list.has_open_followup(item)).lower(),
+                               "open_followup": str(open_followup).lower(),
                                "asked_after_park": str(asked_after_park).lower(),
                                "open_ask": str(open_ask).lower(),
                                "unread_delivery": str(the_list.unread_delivery(item)).lower(),
@@ -4192,7 +4195,8 @@ def closed_row(entry: ListRecord, index: int, *, names: staff_names.StaffNames, 
     owner_cell, owner_sort, _ = owner_display(entry.item.owner)
     return item_rows(
         entry, names, today, CLOSED_ROW_ORDER + index, secret, {}, owner_cell=owner_cell, owner_sort=owner_sort,
-        search_text=closed_search_text(entry, owner_display), parked=False, open_question=False, open_ask=False,
+        search_text=closed_search_text(entry, owner_display), parked=False,
+        open_question=False, open_followup=False, open_ask=False,
         visibility=the_list.QuestionAttention(), unread_answers=frozenset(), schedule=the_list.NoSchedule.UNSET,
         mark=TopPriorityMark.HIDDEN, hidden=True,
         linked_records=linked_records, links=links, chip=ListChip.CLOSED)
@@ -4318,11 +4322,15 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         unread_answers = list_answer_ids(entry.item, change_keys)
         open_ask = bool(the_list.answerable_asks(entry.item, members))
         asked_after_park = parked and the_list.asked_after_park(entry.item)
-        chip = reply_chip(entry.item, open_question=open_question, unread_answer=bool(unread_answers),
-                          parked=parked and not asked_after_park) or list_chip(
-                         entry.item.state, parked=parked and not asked_after_park,
-                         unread_answer=bool(unread_answers) or change_unread is not None, open_ask=open_ask,
-                         question=is_question(entry.item), marks=entry.item.marks)
+        open_followup = the_list.has_open_followup(entry.item)
+        chip = reply_chip(
+            open_question=open_question, open_followup=open_followup, unread_answer=bool(unread_answers),
+            parked=parked and not asked_after_park,
+        ) or list_chip(
+            entry.item.state, parked=parked and not asked_after_park,
+            unread_answer=bool(unread_answers) or change_unread is not None, open_ask=open_ask,
+            question=is_question(entry.item), marks=entry.item.marks,
+        )
         owner_cell, owner_sort, owner_search = owner_display(entry.item.owner)
         search_text = SearchText(owner_search, normalize_search_text(entry.item.title),
                                  normalize_search_text(request_search_words(entry.item)))
@@ -4346,7 +4354,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             deferred_links = True
         row = item_rows(entry, names, today, index, secret, row_reviews, owner_cell=owner_cell, owner_sort=owner_sort,
                         search_text=search_text, parked=parked, asked_after_park=asked_after_park,
-                        open_question=open_question, open_ask=open_ask, visibility=visibility,
+                        open_question=open_question, open_followup=open_followup, open_ask=open_ask, visibility=visibility,
                         unread_answers=unread_answers, schedule=schedule, mark=mark,
                         hidden=not (visible or linked), linked_records=linked_records,
                         links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS),
