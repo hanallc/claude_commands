@@ -1136,7 +1136,10 @@ The provider remains the physical release authority.
 
 A completed command remains terminal under the caller policy.
 A settled prelaunch refusal can produce a new attempt with the original queue position.
-Busy, blocked, and disk outcomes use normal polling.
+After a busy refusal, the queue requests a fresh reading of the assigned Mac at once.
+The queue marks an older free reading as busy.
+A newer free reading permits placement. A busy reading keeps the wait.
+Blocked and disk outcomes use normal polling.
 Other temporary Mac outcomes delay that target for `remote_decline_wait_seconds` (180 seconds).
 Permanent declines remove only that target from further retries.
 

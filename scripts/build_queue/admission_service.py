@@ -7091,7 +7091,8 @@ done
             _ = self._host_evidence_reader(key, self.last_usable_configuration.waiting_pass_seconds)
         return placement.EvidenceNeeded(reason)
 
-    def _candidate_eligibility(self, request: wire.PlacementRequest, keys: PlacementEvidenceKeys
+    def _candidate_eligibility(self, request: wire.PlacementRequest, keys: PlacementEvidenceKeys,
+                               mac_busy_refusals: Mapping[str, float] | None = None
                                ) -> tuple[tuple[placement.CandidateEligibility, ...], placement.ResourceHolder,
                                           dict[placement.PlacementDestination, placement.ResourceHolder]]:
         result: list[placement.CandidateEligibility] = []
@@ -7127,6 +7128,13 @@ done
                 if (isinstance(retry, RetryAfterAvailability) and isinstance(evidence, placement.FreshHostEvidence)
                         and isinstance(permitted, placement.AllowedHost) and evidence.observed_at <= retry.declined_at):
                     permitted = self._wait_for_new_host_evidence(evidence.key, "provider availability predates the decline")
+                if (destination.provider == "mac" and mac_busy_refusals is not None
+                        and (refused_at := mac_busy_refusals.get(destination.host)) is not None
+                        and not isinstance(evidence, placement.EvidenceNeeded) and evidence.observed_at <= refused_at):
+                    if isinstance(evidence, placement.FreshHostEvidence):
+                        _ = self._wait_for_new_host_evidence(evidence.key, "the Mac reading predates the busy refusal")
+                    if isinstance(permitted, (placement.AllowedHost, placement.EvidenceNeeded)):
+                        permitted = placement.TemporaryExclusion("busy")
                 if (is_mac_linux_guest(destination) and isinstance(retry, RetryAfterAvailability)
                         and retry.reason == MAC_LINUX_NO_ANSWER and isinstance(permitted, placement.EvidenceNeeded)):
                     permitted = placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER)
@@ -7268,13 +7276,21 @@ done
         # Keep the current holder label without retaining local process evidence.
         self.local_hold_holders.clear()
         self.provider_hold_holders.clear()
+        mac_busy_refusals: dict[str, float] = {}
         for saved in self.assignments.values():
-            if saved.assignment.destination.provider == "local":
+            destination = saved.assignment.destination
+            if destination.provider == "local":
                 continue
+            report = saved.terminal_report
+            if (destination.provider == "mac" and saved.state == placement.ClosedAssignment("busy")
+                    and isinstance(report, placement.TerminalAttemptReport)
+                    and isinstance(report.outcome, placement.PrelaunchRefused) and report.outcome.reason == "busy"):
+                host = destination.host
+                mac_busy_refusals[host] = max(mac_busy_refusals.get(host, report.received_at), report.received_at)
             submitted = self.placement_requests.get(saved.assignment.episode)
             if submitted is not None and (submitted.episode in self.current_assignments
                     or self._placement_waiting(submitted)):
-                _ = self._request_host_evidence(submitted, saved.assignment.destination, keys)
+                _ = self._request_host_evidence(submitted, destination, keys)
         prepared: set[str] = set()
         for request in tuple(self.placement_requests.values()):
             if self.placement_requests.get(request.episode) is not request:
@@ -7294,7 +7310,7 @@ done
                 request, key, saved, remote_start_hold_seconds)
             if not pending_remote and not self._placement_waiting(request):
                 continue
-            candidates, local_holder, provider_holders = self._candidate_eligibility(request, keys)
+            candidates, local_holder, provider_holders = self._candidate_eligibility(request, keys, mac_busy_refusals)
             self.placement_eligibility[request.episode] = candidates
             self.local_hold_holders[request.episode] = local_holder
             self.provider_hold_holders[request.episode] = provider_holders
@@ -8258,6 +8274,12 @@ done
         worker = self.host_targets.get((destination.provider, destination.target))
         if worker is not None:
             worker.forget_dispatch(key)
+            report = saved.terminal_report
+            if (current and destination.provider == "mac" and reason == "busy"
+                    and isinstance(report, placement.TerminalAttemptReport)
+                    and isinstance(report.outcome, placement.PrelaunchRefused) and report.outcome.reason == "busy"):
+                # Keep the refresh due when a probe started before the refusal.
+                worker.expedite_all()
         if current and request is not None and self._placement_waiting(request):
             self._save_place(request, self._placement_row(request))
         self._prune_host_evidence()
