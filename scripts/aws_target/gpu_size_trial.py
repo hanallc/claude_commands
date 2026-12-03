@@ -688,7 +688,16 @@ def keep_comparison_inputs(folder: Path, mode: HanaGpuRequest | GpuSizeCompariso
     if online.exists():
         record = read_json(online)
         # Older workers saved the bucket when they began the upload step.
-        return record.get('uploaded') is not True and record.get('upload_started', 'bucket' in record) is False
+        if record.get('uploaded') is True or record.get('upload_started', 'bucket' in record) is not False:
+            return False
+        payload = folder / 'payload.tar'
+        try:
+            mode_at_payload = payload.lstat().st_mode
+        except FileNotFoundError:
+            return True
+        reason = f'run input cleanup refused: {payload}: {payload_removal_problem(mode_at_payload)}'
+        report_kept_run_inputs(folder, reason)
+        raise ValueError(reason)
     error = folder / 'run-error.json'
     return error.is_file() and read_json(error).get('reason') == EARLIER_GPU_BOOKING_OPEN
 
@@ -740,6 +749,12 @@ def is_cached_closure(folder: Path, status: os.stat_result) -> bool:
         return False
 
 
+def payload_removal_problem(file_mode: int) -> str:
+    if stat.S_ISREG(file_mode):
+        return 'no ownership evidence for the payload file'
+    return 'expected a regular file without links'
+
+
 def remove_run_inputs(folder: Path, at: float, identity: ValidatedManifestIdentity) -> None:
     folder = host_trial_folder(folder)
     refused: list[str] = []
@@ -751,12 +766,12 @@ def remove_run_inputs(folder: Path, at: float, identity: ValidatedManifestIdenti
             if name == 'cargo-home':
                 if not stat.S_ISDIR(mode):
                     raise ValueError('expected an owned directory without links')
+            elif name == 'payload.tar':
+                raise ValueError(payload_removal_problem(mode))
             elif not stat.S_ISREG(mode):
                 raise ValueError('expected a regular file without links')
             elif name == 'closure.export' and status.st_nlink > 1 and not is_cached_closure(folder, status):
                 raise ValueError('expected a regular file without links or a link to the cached closure')
-            elif name == 'payload.tar':
-                raise ValueError('no ownership evidence for the payload file')
         except FileNotFoundError:
             continue
         except (OSError, RuntimeError, ValueError) as error:
