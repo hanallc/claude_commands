@@ -1630,6 +1630,8 @@ A progress record stores the initiator, cause, target, start time, and member or
 Each member result keeps the requested account. An unknown account shows as moving in the Now line.
 A move stops all its members before it starts any of them.
 The writer marks each member **stopped** when its stop ends, and **moved** when it is live on the target (List 1078).
+A member stays **moved** if the move proved it live and a later check reports unknown liveness.
+Proof of an early exit still records a failure.
 The bar shows moved, stopped and stopping members.
 The count line shows "1 starts" or "N start" while stopped members wait to start.
 One Now line names the members that stop; a second names the stopped members that start on the target.

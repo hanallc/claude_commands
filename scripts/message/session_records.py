@@ -121,6 +121,13 @@ class RegistryRecordGone:
 
 
 @dataclass(frozen=True)
+class RegistryFileReadFailed:
+    """An I/O error prevented reading the registry file."""
+
+    reason: str
+
+
+@dataclass(frozen=True)
 class OtherSessionRecord:
     """The incomplete record identifies a different live session."""
 
@@ -180,7 +187,7 @@ def _read_paths(paths: Iterable[Path], policy: SessionRetryPolicy | Literal["sin
                 raise RegistryReadExpired(RegistryRead(tuple(entries), tuple(unreadable)))
             observation = _read_observation(path, dependencies=dependencies, for_session=for_session,
                                             deadline=process_deadline)
-            if isinstance(observation, UnreadableSessionRecord):
+            if isinstance(observation, (UnreadableSessionRecord, RegistryFileReadFailed)):
                 unreadable[path] = None
             else:
                 _ = unreadable.pop(path, None)
@@ -266,8 +273,9 @@ def _other_session(path: Path, raw: object, session_id: str, deadline: float) ->
 
 def _read_observation(path: Path, *, dependencies: Callable[[Path], None] | None = None,
                       for_session: str | None = None, deadline: float = math.inf,
-                      ) -> RegistryObservation | UnreadableSessionRecord | RegistryRecordGone | OtherSessionRecord:
+                      ) -> RegistryObservation | UnreadableSessionRecord | RegistryRecordGone | RegistryFileReadFailed | OtherSessionRecord:
     """Read one record and check whether an incomplete record can belong to the session."""
+    failure: UnreadableSessionRecord | RegistryFileReadFailed = UnreadableSessionRecord.FOUND
     try:
         if dependencies is not None:
             dependencies(path)
@@ -279,11 +287,13 @@ def _read_observation(path: Path, *, dependencies: Callable[[Path], None] | None
             return OtherSessionRecord()
     except FileNotFoundError:
         return RegistryRecordGone()
-    except (OSError, ValueError, TypeError):
+    except OSError as error:
+        failure = RegistryFileReadFailed(str(error))
+    except (ValueError, TypeError):
         pass
     if time.monotonic() < deadline and path.stem.isdigit() and _process_gone(int(path.stem)):
         return RegistryRecordGone()
-    return UnreadableSessionRecord.FOUND
+    return failure
 
 
 def _process_gone(pid: int) -> bool:
@@ -480,35 +490,41 @@ def session_liveness_once(session_id: str, *, registry_deadline: float = math.in
 def session_liveness_at_process(session_id: str, process: LiveSessionProcess, *, deadline: float
                                 ) -> LiveSessionProcess | SessionNotLive | SessionLivenessUnknown:
     """Check the registry file for the process that started the selected session."""
-    path = sessions_dir() / f"{process.pid}.json"
-    unreadable = SessionLivenessUnknown(registry_unreadable_reason((path,)), (path,))
-    if time.monotonic() >= deadline:
-        return unreadable
-    observation = _read_observation(path, deadline=deadline)
-    if isinstance(process.started, str):
-        current = process_liveness(process.pid, process.started, deadline=deadline)
-        if isinstance(current, SessionNotLive):
-            return current
-        if isinstance(current, SessionLivenessUnknown):
-            return unreadable
-    elif isinstance(observation, RegistryRecordGone) and time.monotonic() < deadline and _process_gone(process.pid):
-        return SessionNotLive() if time.monotonic() < deadline else unreadable
-    if isinstance(observation, RegistryObservation):
+    pid = process.pid
+    path = sessions_dir() / f"{pid}.json"
+    process_deadline = deadline if deadline == math.inf else deadline + retry_policy().registry_delay_seconds
+    elapsed = SessionLivenessUnknown(f"process identity read deadline passed for pid {pid}")
+    with process_identity.limit_process_reads(process_deadline):
+        observation = _read_observation(path, deadline=process_deadline)
+        if isinstance(process.started, str):
+            current = process_liveness(pid, process.started, deadline=process_deadline)
+            if not isinstance(current, LiveSessionProcess):
+                return current
+        elif time.monotonic() < process_deadline and _process_gone(pid):
+            return SessionNotLive()
+        if isinstance(observation, RegistryRecordGone):
+            return SessionLivenessUnknown(f"session registry file is missing: {path}")
+        if isinstance(observation, RegistryFileReadFailed):
+            return SessionLivenessUnknown(f"session registry read failed: {path}: {observation.reason}", (path,))
+        if not isinstance(observation, RegistryObservation):
+            return SessionLivenessUnknown(registry_unreadable_reason((path,)), (path,))
         record = observation.record
-        if record["pid"] != process.pid:
-            return unreadable
+        if record["pid"] != pid:
+            return SessionLivenessUnknown(f"session registry PID does not match pid {pid}: {path}")
+        if record["sessionId"] != session_id:
+            return SessionLivenessUnknown(f"session registry identifies another session: {path}")
         started = record.get("procStart") or UnverifiedSessionStart()
         if isinstance(process.started, str) and isinstance(started, str) and started != process.started:
-            return unreadable
-        if isinstance(process.started, str) and started == process.started:
-            running = time.monotonic() < deadline and not headless(record)
-        else:
-            running = running_session(record, deadline=deadline)
-        if running and time.monotonic() < deadline:
-            if record["sessionId"] != session_id:
-                return SessionNotLive()
-            return LiveSessionProcess(process.pid, started)
-    return unreadable
+            return SessionLivenessUnknown(f"session registry process start does not match pid {pid}: {path}")
+        if time.monotonic() >= process_deadline:
+            return elapsed
+        running = (not headless(record) if isinstance(process.started, str) and started == process.started
+                   else running_session(record, deadline=process_deadline))
+        if time.monotonic() >= process_deadline:
+            return elapsed
+        if running:
+            return LiveSessionProcess(pid, started)
+        return SessionLivenessUnknown(f"session registry does not prove a live session for pid {pid}: {path}")
 
 
 def session_processes(session_id: str) -> SessionProcesses | SessionLivenessUnknown:
