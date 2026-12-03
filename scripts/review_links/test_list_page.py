@@ -38,8 +38,8 @@ from scripts.production import (change_review, change_routing, delivery_state, i
                                 session_pane, session_staff, staff, the_list, unrouted_alert, update_registration)
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.update_registration import QuestionStaff
-from scripts.review_links import (console, delivered_page, go_ledger, image_store, list_page, org_chart, page_frame, picture_links,
-                                  serve, settings_page, staff_names, studio_page, version_notice)
+from scripts.review_links import (console, go_ledger, image_store, list_page, org_chart, page_frame, picture_links,
+                                  serve, settings_page, staff_names, studio_page)
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
 from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions
 from scripts.review_links.browser_test_support import Chrome, assert_status_states, firefox_probe_results
@@ -696,7 +696,7 @@ if(example.filterOn){
 
     def test_script_version_includes_the_schedule_templates(self) -> None:
         self.assertEqual(list_page.SCRIPT_VERSION, page_version.script_version(
-            change_page.DOCUMENT_ASSETS, list_page.STYLE, studio_page.STYLE, list_page.INLINE_ITEM_STYLE,
+            change_page.DOCUMENT_ASSETS, list_page.STYLE, studio_page.STYLE,
             list_page.DIALOGS, list_page.SCHEDULE_TEMPLATES, list_page.SCRIPT))
 
     def test_studio_shows_list_rows_and_one_set_of_producer_tabs(self) -> None:
@@ -5350,10 +5350,8 @@ window.fetch=()=>new Promise(resolve=>{
                                               review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
         self.assertNotIn('class="list-field-state"', detail)
         self.assertNotIn('class="list-field-eta"', detail)
-        delivery = version_notice.Change(item.number, entry.key, item.title)
-        with patch.object(version_notice, "read", return_value=version_notice.Notice(changes=(delivery,))):
-            page = delivered_page.render_item(root, entry.key, status=status, review_records={}).decode()
-        row = page.split(f'data-key="{entry.key}"', 1)[1].split('</tbody>', 1)[0]
+        page = list_page.render(root, include_counts=False, status=status, review_records={}).decode()
+        row = page.split(f'data-key="{entry.key}"', 1)[1].split('</tr>', 1)[0]
         state = row.split('data-label="State">', 1)[1].split('</td>', 1)[0]
         self.assertEqual(re.findall(r'<span class="list-state [^"]+">([^<]+)</span>', state), ["Paused"])
         saved = the_list.load(MORTY.id, item.id)
