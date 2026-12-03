@@ -853,7 +853,8 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
         word, status = 'declined', gpu_size_trial.NEXTEST_INFRASTRUCTURE_EXIT
         if service_started:
             evidence = execution_identity.ExecutionEvidenceUnavailable(result.reason, time.time())
-            outcome = (placement.AttemptDeclined(result.reason) if settled
+            outcome = (placement.AttemptDeclined(result.reason)
+                       if settled or result.reason.startswith(gpu_size_trial.SPOT_RECLAIMED_PREFIX)
                        else placement.AttemptOutcomeUnavailable(result.reason))
             if not settled:
                 dispatch = placement.DispatchPathPending(result.reason)
