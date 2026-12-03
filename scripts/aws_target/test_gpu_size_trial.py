@@ -18,6 +18,7 @@ import shlex
 import shutil
 import signal
 from random import Random
+import re
 import subprocess
 import sys
 import tempfile
@@ -1478,6 +1479,7 @@ class FakeGpuAws:
         self.objects: dict[str, bytes] = {}
         self.expirations: dict[str, str] = {}
         self.put_keys: list[str] = []
+        self.on_put: Callable[[str], None] | None = None
         self.session_token = ''
         self.instances: dict[str, str] = {}
         self.launch_requests: list[tuple[str, str, str, str]] = []
@@ -1562,6 +1564,8 @@ class FakeGpuAws:
             key = arguments[arguments.index('--key') + 1]
             self.objects[key] = Path(arguments[arguments.index('--body') + 1]).read_bytes()
             self.put_keys.append(key)
+            if self.on_put is not None:
+                self.on_put(key)
             reply = {}
         elif operation == 'head-object':
             key = arguments[arguments.index('--key') + 1]
@@ -3890,6 +3894,82 @@ sys.exit(status)
         self.assertGreater(ledger.instant(trial.read_json(self.folder / 'boxes' / last / 'request.json'), 'stop_at'), expiry_at)
         locks = self.state / 'gpu-size-trial' / 'uploads'
         self.assertEqual([str(path.relative_to(locks)) for path in locks.rglob('*.lock')], ['controller.lock'])
+
+    def upload_before_comparison_resume(self) -> None:
+        artifacts = self.worker.artifacts
+
+        def interrupt_after_upload(folder: Path, online: dict[str, object]) -> None:
+            artifacts(folder, online)
+            raise KeyboardInterrupt('fixture stops after upload')
+
+        with (mock.patch.object(self.worker, 'artifacts', new=interrupt_after_upload),
+              self.assertRaises(KeyboardInterrupt)):
+            self.worker.run_trial(self.folder, self.deployment, trial.read_json(self.folder / 'manifest.json'))
+
+    def test_resumed_comparison_refuses_trial_inputs_that_expire_before_the_box_stops(self) -> None:
+        self.upload_before_comparison_resume()
+        prefix = trial.GPU_TRIAL_REQUEST_PREFIX + self.folder.name + '/'
+        expiry = format_datetime(datetime.fromtimestamp(self.fake.now + 60, UTC), usegmt=True)
+        manifest = trial.read_json(self.folder / 'manifest.json')
+        for name in ('payload.tar', 'manifest.json', 'hana-tests.tar.zst'):
+            with self.subTest(name=name):
+                self.fake.expirations[prefix + name] = f'expiry-date="{expiry}", rule-id="GateArtifacts"'
+                with self.assertRaisesRegex(ValueError, re.escape(name) + ' expires before the box can stop'):
+                    self.worker.run_trial(self.folder, self.deployment, manifest)
+                self.assertEqual(self.book.read_snapshot().gate_reservations, [])
+                self.assertEqual(self.fake.launches, [])
+                del self.fake.expirations[prefix + name]
+
+    def test_comparison_booking_uses_the_time_after_a_slow_refresh(self) -> None:
+        self.upload_before_comparison_resume()
+        self.fake.now += 2 * 3600
+        source = self.folder / 'source.tar'
+        source_key = trial.gpu_shared_input_key(source.name, trial.digest(source))
+        del self.fake.objects[source_key]
+        ready_times: list[int] = []
+        bookings: list[ledger.GateReservation] = []
+
+        def upload_time(key: str) -> None:
+            if key == source_key:
+                self.fake.now += 20 * 60
+                ready_times.append(int(self.fake.now))
+
+        def capture_booking(attempt: str) -> None:
+            bookings.append(next(row for row in self.book.read_snapshot().gate_reservations if row.attempt == attempt))
+
+        self.fake.on_put = upload_time
+        self.fake.on_launch = capture_booking
+        self.execute()
+
+        ready, = ready_times
+        first, *_ = bookings
+        self.assertEqual(first.at, ready)
+        self.assertEqual(first.expires - first.at, trial.settings().lifetime_minutes * 60)
+        request = trial.read_json(self.folder / 'boxes' / first.instance_type / 'request.json')
+        self.assertEqual(ledger.instant(request, 'stop_at'), first.expires - 300)
+
+    def test_comparison_refresh_refuses_changed_bytes_before_upload(self) -> None:
+        self.upload_before_comparison_resume()
+        self.fake.now += 2 * 3600
+        manifest = trial.read_json(self.folder / 'manifest.json')
+        uploads = self.fake.put_keys.copy()
+        names = ('source.tar', 'closure.export')
+        keys = [trial.gpu_shared_input_key(name, trial.digest(self.folder / name)) for name in names]
+        for key in keys:
+            del self.fake.objects[key]
+        for name in names:
+            with self.subTest(name=name):
+                path = self.folder / name
+                original = path.read_bytes()
+                _ = path.write_bytes(b'changed fixture input')
+                try:
+                    with self.assertRaisesRegex(ValueError, re.escape(name) + ' differs from its saved SHA-256'):
+                        self.worker.run_trial(self.folder, self.deployment, manifest)
+                    self.assertEqual(self.fake.put_keys, uploads)
+                    self.assertTrue(self.fake.objects.keys().isdisjoint(keys))
+                    self.assertEqual(self.book.read_snapshot().gate_reservations, [])
+                finally:
+                    _ = path.write_bytes(original)
 
     def test_comparison_reads_result_and_archives_once_more_at_the_deadline(self) -> None:
         size = self.fake.types[0]
