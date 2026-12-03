@@ -337,6 +337,7 @@ class FastTrackTests(MergeCheckpointFixture):
             "scripts/sample/check_probe.py": CHECK_PROBE,
             "scripts/sample/note.txt": "before\n",
             "scripts/production/add_unit.py": "VALUE = 'staff writer'\n",
+            "scripts/production/staff.py": "VALUE = 'staff'\n",
             "scripts/sample/bridge.py": "from scripts.production.add_unit import VALUE\n",
             **{f"folder/file{number}.txt": "before\n" for number in range(6)},
             "scripts/sample/test_item.py": DIRECT_TEST,
@@ -386,8 +387,8 @@ class FastTrackTests(MergeCheckpointFixture):
         self.settings = {
             "max_changed_lines": 100, "max_files": 10, "check_time_limit_seconds": 30,
             "max_push_attempts": 2, "fetch_lock_attempts": 3, "fetch_lock_wait_seconds": 0,
-            "refused_paths": ["scripts/production/add_unit.py", "scripts/production/gate.py", "scripts/agents/*.py",
-                              "private-hooks/", "**/staff.json"],
+            "refused_paths": ["scripts/production/add_unit.py", "scripts/production/gate.py",
+                              "scripts/production/staff.py", "scripts/agents/*.py", "private-hooks/", "**/staff.json"],
         }
         self.save_config()
         self.executable(self.bin / "basedpyright", TYPE_TOOL)
@@ -720,14 +721,18 @@ owner.verify=verify
         self.save_config()
         self.assert_refused(self.fast_track("folder"), "folder/file0.txt")
 
-    def test_python_imports_of_refused_repo_modules_are_refused_transitively(self) -> None:
-        for source in ("from scripts.production.add_unit import VALUE\n",
-                       "from .bridge import VALUE\n",
-                       "from scripts.production import add_unit\n",
-                       "import scripts.production.add_unit\n"):
+    def test_python_imports_of_refused_repo_modules_are_accepted(self) -> None:
+        sources = ("from scripts.production.add_unit import VALUE\n",
+                   "from .bridge import VALUE\n",
+                   "from scripts.production import add_unit\n",
+                   "import scripts.production.add_unit\n")
+        for index, source in enumerate(sources):
             with self.subTest(source=source):
-                self.write(self.unit, "scripts/sample/entry.py", source)
-                self.assert_refused(self.fast_track("scripts/sample/entry.py"), "scripts/production/add_unit.py")
+                path = f"scripts/sample/entry{index}.py"
+                self.write(self.unit, path, source)
+                result = self.fast_track(path)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.git("show", f"main:{path}", cwd=self.origin), source.strip())
         self.assertEqual(self.observations("types"), [])
 
     def test_agents_cannot_bypass_the_staff_writer_refusal(self) -> None:
@@ -1293,7 +1298,7 @@ owner.verify=verify
 
     def test_sensitive_paths_are_refused_before_any_check(self) -> None:
         paths = (
-            "scripts/production/add_unit.py", "scripts/production/gate.py",
+            "scripts/production/add_unit.py", "scripts/production/gate.py", "scripts/production/staff.py",
             "scripts/agents/fixture.py", "private-hooks/nested/check.py", "state/private/staff.json",
         )
         for path in paths:
