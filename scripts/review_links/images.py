@@ -64,10 +64,6 @@ class AnswerNotSent(Exception):
     """The server could not save or send the answer."""
 
 
-class ImageLinksNotUpdated(OSError):
-    """The picture is deleted, but the List links could not be updated."""
-
-
 @dataclass(frozen=True)
 class ImageAnswerSent:
     draft_confirmed: bool = False
@@ -231,7 +227,6 @@ def delete(root: Path, identity: str) -> None:
             raise ValueError(f"no image {identity}")
         record = image_store.read_record(folder)
         _remove(directory, _image_answers(directory, record))
-    _update_removed_links(root, (identity,))
 
 
 def replace_older_copies(root: Path, record: image_store.ImageRecord) -> tuple[str, ...]:
@@ -243,22 +238,18 @@ def replace_older_copies(root: Path, record: image_store.ImageRecord) -> tuple[s
     replaced: list[str] = []
     if not directory.is_dir():
         return ()
-    try:
-        with file_lock.exclusive(directory / LOCK):
-            for older in records(root):
-                if (older["id"] == record["id"] or older["owner"] != record["owner"]
-                        or older.get("list_item") != record.get("list_item") or older["title"] != record["title"]
-                        or "feedback_at" in older or older.get("questions")):
-                    continue
-                saved = _image_answers(directory, older)
-                if saved["attempts"]:
-                    continue
-                saved["replaced_by"] = record["id"]
-                _remove(directory, saved)
-                replaced.append(older["id"])
-    finally:
-        if replaced:
-            _update_removed_links(root, tuple(replaced))
+    with file_lock.exclusive(directory / LOCK):
+        for older in records(root):
+            if (older["id"] == record["id"] or older["owner"] != record["owner"]
+                    or older.get("list_item") != record.get("list_item") or older["title"] != record["title"]
+                    or "feedback_at" in older or older.get("questions")):
+                continue
+            saved = _image_answers(directory, older)
+            if saved["attempts"]:
+                continue
+            saved["replaced_by"] = record["id"]
+            _remove(directory, saved)
+            replaced.append(older["id"])
     return tuple(replaced)
 
 
@@ -270,27 +261,17 @@ def _remove(directory: Path, saved: image_store.ImageAnswers) -> None:
     shutil.rmtree(directory / saved["id"])
 
 
-def _clean_links(root: Path, *, write: bool, removed: tuple[str, ...] = ()) -> the_list.PictureLinkCleanup:
+def _clean_links(root: Path, *, write: bool) -> the_list.PictureLinkCleanup:
     directory = images_root(root)
-    needles = tuple(value.encode() for value in (removed or (picture_links.PAGE_LINK, picture_links.CONSOLE_LINK)))
+    needles = (picture_links.PAGE_LINK.encode(), picture_links.CONSOLE_LINK.encode())
 
     def candidate(text: bytes) -> bool:
         return any(needle in text for needle in needles)
 
     def rewrite(text: str) -> picture_links.RewrittenPictureLinks:
-        return picture_links.rewrite(text, directory=directory, removed=removed)
+        return picture_links.rewrite(text, directory=directory)
 
     return the_list.clean_picture_links(candidate, rewrite, write=write)
-
-
-def _update_removed_links(root: Path, removed: tuple[str, ...]) -> None:
-    try:
-        result = _clean_links(root, write=True, removed=removed)
-    except (OSError, ValueError, staff.StaffRefused) as error:
-        raise ImageLinksNotUpdated(f"Deleted the picture. Could not update its List links: {error}") from error
-    if result.failures:
-        details = " | ".join(row.message() for row in result.failures)
-        raise ImageLinksNotUpdated(f"Deleted the picture. Could not update its List links: {details}")
 
 
 def _count_word(count: int, word: str) -> str:
@@ -784,8 +765,6 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus
                            shown_producer=producer, shown_recipients=shown_recipients, shown_receiver=shown_receiver)
     try:
         delete(root, identity)
-    except ImageLinksNotUpdated as error:
-        raise AnswerNotSent(str(error)) from error
     except ValueError as error:
         raise question_record.AnswerRefused(str(error)) from error
     return change_page.NoMessageDelivery()

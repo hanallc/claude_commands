@@ -10484,6 +10484,8 @@ addEventListener('DOMContentLoaded', async () => {
                 words = f'Check {images.PAGE_PATH}#image={identity}.'
                 _ = the_list.file_change_verdict_report(item.id, key, words, title=item.title)
                 images.delete(case.root, identity)
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(images.main(['clean-links', '--write']), 0)
                 answers, = directory.glob(f'*{identity}.json')
                 saved_answers = answers.read_bytes()
                 answers.unlink()

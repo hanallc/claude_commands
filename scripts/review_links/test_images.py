@@ -35,7 +35,7 @@ from scripts.production import delivery_state, goal, staff, the_list, unrouted_a
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import change_page, console, image_store, images, list_page, page_frame, serve
-from scripts.review_links import question_record, send_hold
+from scripts.review_links import question_record, review_items, send_hold
 from scripts.review_links.server_test_support import started_review_server
 
 SEND_MESSAGE = change_page.send_message
@@ -981,24 +981,46 @@ class ImagesTests(ImagesFixture):
             self.assertIn(">Nov 15, 2026, 04:09<", images.card(record, "token", staff.snapshot(), 3))
 
     def test_delete_removes_the_image_at_once_and_sends_no_message(self) -> None:
+        keeper, _, item = self.list_item()
+        record = self.register()
+        kept = self.register("Kept shot")
+        before = the_list.update(keeper.id, item.id, {
+            "next_step": f"Check /console/images.html#image={record['id']}.",
+        }, source="nate")
+        body = urlencode({"image": record["id"],
+                          "token": images.request_token(images.console_token(self.root), record["id"])})
+        self.submit(body)
+        self.assertEqual(the_list.load(keeper.id, item.id), before)
+        self.assertFalse((self.root / image_store.IMAGES_FOLDER / record["id"]).exists())
+        self.assertEqual(images.records(self.root), [kept])
+        self.assertEqual(self.sent, [])
+        with self.assertRaisesRegex(question_record.AnswerRefused, f"no image {record['id']}"):
+            self.submit(body)
+
+    def test_clean_links_updates_item_fields_and_preserves_list_state(self) -> None:
         keeper, producer, item = self.list_item()
         record = self.register()
         kept = self.register("Kept shot")
+        images.delete(self.root, record["id"])
         deleted_link = ("http://other.example:8123/console/?page=images&at.images="
                         + f"%2Fconsole%2Fimages.html%23image%3D{record['id']}")
         kept_link = f"/console/images.html#image={kept['id']}"
         full_link = f"https://pictures.example:7124/console/images.html#image={record['id']}"
         full = the_list.add(keeper.id, f"Check {full_link}", owner=keeper.id, source="nate",
-                            changes={"producer": producer.id})
+                            changes={"producer": producer.id, "description": f"Check {full_link}"})
+        report = the_list.ListReport(the_list.ReportKind.VALIDATION, "review/C1", f"Check {full_link}",
+                                     validation_log=review_items.ValidationLogStart(1))
+        destination = the_list.file_report(keeper.id, report, "Check the change", owner=keeper.id,
+                                           producer=producer.id, unit="", source="nate")
+        report_item = f"L{destination.number}"
         with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": producer.current_session, "CODEX_THREAD_ID": ""}),
               redirect_stdout(StringIO())):
             self.assertEqual(the_list.goal_main(["set", full.id, "--keeper", keeper.id]), 0)
         before = the_list.update(keeper.id, item.id, {
             "next_step": f"Compare {deleted_link} with {kept_link}.",
         }, source="nate")
-        body = urlencode({"image": record["id"],
-                          "token": images.request_token(images.console_token(self.root), record["id"])})
-        self.submit(body)
+        with redirect_stdout(StringIO()):
+            self.assertEqual(images.main(["clean-links", "--write"]), 0)
         changed = the_list.load(keeper.id, item.id)
         text = f"Compare (picture deleted) with {kept_link}."
         self.assertEqual(changed.next_step, text)
@@ -1008,15 +1030,31 @@ class ImagesTests(ImagesFixture):
         self.assertEqual((update.time, update.source), (before.log[-1].time, before.log[-1].source))
         self.assertEqual((changed.unread_since, changed.updated, changed.marks),
                          (before.unread_since, before.updated, before.marks))
-        self.assertFalse((self.root / image_store.IMAGES_FOLDER / record["id"]).exists())
-        self.assertEqual(images.records(self.root), [kept])
-        self.assertEqual(self.sent, [])
-        with self.assertRaisesRegex(question_record.AnswerRefused, f"no image {record['id']}"):
-            self.submit(body)
         with self.subTest(link="full page URL"):
-            self.assertEqual(the_list.load(keeper.id, full.id).title, "Check (picture deleted)")
+            changed_full = the_list.load(keeper.id, full.id)
+            self.assertEqual(changed_full.title, "Check (picture deleted)")
+            self.assertEqual(changed_full.description, "Check (picture deleted)")
         with self.subTest(card="main goal"):
             self.assertIn(f"Main goal: {full.id} Check (picture deleted)", goal.read_card(producer.id))
+        with self.subTest(link="report words used as Description"):
+            saved = the_list.load(keeper.id, report_item)
+            self.assertEqual(saved.description, "")
+            assert isinstance(saved.report, the_list.ListReport)
+            self.assertEqual(saved.report.words, "Check (picture deleted)")
+            self.assertEqual(the_list.item_description(saved), "Check (picture deleted)")
+
+        for case, retry_words, expected_words, log_start in (
+            ("retry after cleanup", report.words, "Check (picture deleted)", review_items.ValidationLogStart(2)),
+            ("change the report words", "Check the new result.", "Check the new result.",
+             review_items.ValidationLogStart(3)),
+        ):
+            with self.subTest(report=case):
+                retry = replace(report, words=retry_words, validation_log=log_start)
+                self.assertEqual(the_list.file_report(keeper.id, retry, "Check the change", owner=keeper.id,
+                                                      producer=producer.id, unit="", source="nate",
+                                                      retry=the_list.ReportRetry.UPDATE), destination)
+                saved = the_list.load(keeper.id, report_item)
+                self.assertEqual(saved.report, replace(report, words=expected_words, validation_log=log_start))
 
     def test_clean_links_rewrites_text_in_saved_log_entries(self) -> None:
         keeper, producer, item = self.list_item()
@@ -1127,11 +1165,11 @@ class ImagesTests(ImagesFixture):
         other = self.register("Other cards")
         newer = self.register("Cards")
         keeper, _, item = self.list_item()
-        _ = the_list.update(keeper.id, item.id, {"evidence": f"See /console/images.html#image={older['id']}."},
-                            source="nate")
+        before = the_list.update(keeper.id, item.id, {"evidence": f"See /console/images.html#image={older['id']}."},
+                                 source="nate")
         self.sent.clear()
         self.assertEqual(images.replace_older_copies(self.root, newer), (older["id"],))
-        self.assertEqual(the_list.load(keeper.id, item.id).evidence, f"See /console/images.html#image={newer['id']}.")
+        self.assertEqual(the_list.load(keeper.id, item.id), before)
         self.assertEqual({record["id"] for record in images.records(self.root)},
                          {asked["id"], answering["id"], other["id"], newer["id"]})
         self.assertEqual(image_store.read_answers(directory, older["id"]).get("replaced_by"), newer["id"])
@@ -1176,12 +1214,28 @@ class ImagesTests(ImagesFixture):
             self.assertEqual(images.main(["clean-links", "--write"]), 0)
         self.assertEqual(output.getvalue(), "0 links to 0 deleted pictures in 0 items\n")
         self.assertEqual(tuple(path.read_bytes() for path in paths), after)
+        with self.subTest(link="bare page URL to a replaced picture"):
+            _ = the_list.update(keeper.id, item.id, {"evidence": f"See /console/images.html#image={first['id']}."},
+                                source="nate")
+            with redirect_stdout(StringIO()):
+                self.assertEqual(images.main(["clean-links", "--write"]), 0)
+            self.assertEqual(the_list.load(keeper.id, item.id).evidence, f"See /console/images.html#image={newest['id']}.")
         full_link = "https://pictures.example:7124/console/images.html#image=abcdef123456"
         _ = the_list.park(other.id, older.id, datetime.now(UTC) + timedelta(days=1), source="nate", note=full_link)
         with self.subTest(link="full page URL"), redirect_stdout(StringIO()) as output:
             self.assertEqual(images.main(["clean-links", "--write"]), 0)
             self.assertEqual(output.getvalue().splitlines(),
                              ["1 link to 1 deleted picture in 1 item", f"{older.id} ({other.id}): 1 link"])
+        report = the_list.ListReport(the_list.ReportKind.CHANGE, "review/C1", f"Check {full_link}")
+        filed = the_list.file_report(other.id, report, "Check the change", owner=other.id, producer=other.id,
+                                     unit="", source="nate")
+        report_item = f"L{filed.number}"
+        for options, expected_words in (([], report.words), (["--write"], "Check (picture deleted)")):
+            with self.subTest(link="report words only", options=options), redirect_stdout(StringIO()) as output:
+                self.assertEqual(images.main(["clean-links", *options]), 0)
+                self.assertEqual(output.getvalue().splitlines(),
+                                 ["1 link to 1 deleted picture in 1 item", f"{report_item} ({other.id}): 1 link"])
+                self.assertEqual(the_list.load(other.id, report_item).report, replace(report, words=expected_words))
         _ = write_config_fixture(self.temporary / "config" / "the_list.conf", "max_tags=3\n")
         tagged = the_list.add(other.id, "Old tags", owner=other.id, source="nate", changes={})
         _ = the_list.park(other.id, tagged.id, datetime.now(UTC) + timedelta(days=1), source="nate", note=missing_link)
@@ -1197,39 +1251,27 @@ class ImagesTests(ImagesFixture):
         self.assertEqual(saved.log[-1].what, "(picture deleted)")
         self.assertEqual(tuple(tag.text for tag in saved.tags), legacy_tags)
 
-    def test_delete_reports_list_cleanup_failure_after_removing_the_picture(self) -> None:
+    def test_clean_links_reports_a_failed_item_and_continues(self) -> None:
         keeper, _, first = self.list_item()
         item = the_list.add(keeper.id, "Damaged item", owner=keeper.id, source="nate", changes={})
         last = the_list.add(keeper.id, "Last good item", owner=keeper.id, source="nate", changes={})
         path = the_list.folder(keeper.id) / f"{item.id}.md"
-        for entry_point in ("CLI", "page", "sweep"):
-            with self.subTest(entry_point=entry_point):
-                picture = self.register()
-                identity = picture["id"]
-                damaged = f"Unreadable item with /console/images.html#image={identity}\n"
-                for good in (first, last):
-                    _ = the_list.update(keeper.id, good.id, {"next_step": f"See /console/images.html#image={identity}"},
-                                        source="nate")
-                _ = path.write_text(damaged)
-                if entry_point == "CLI":
-                    with redirect_stderr(StringIO()) as errors:
-                        self.assertEqual(images.main(["delete", "--id", identity]), 1)
-                    self.assertIn("Deleted the picture. Could not update its List links", errors.getvalue())
-                    self.assertIn(f"{item.id} ({keeper.id})", errors.getvalue())
-                elif entry_point == "page":
-                    token = images.request_token(images.console_token(self.root), identity)
-                    with self.assertRaisesRegex(images.AnswerNotSent, "Deleted the picture. Could not update its List links"):
-                        self.submit(urlencode({"image": identity, "token": token}))
-                else:
-                    shutil.rmtree(images.images_root(self.root) / identity)
-                    with redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors:
-                        self.assertEqual(images.main(["clean-links", "--write"]), 1)
-                    self.assertIn("4 links to 1 deleted picture in 2 items", output.getvalue().splitlines())
-                    self.assertIn(f"{item.id} ({keeper.id})", errors.getvalue())
-                self.assertEqual(images.records(self.root), [])
-                self.assertEqual(path.read_text(), damaged)
-                for good in (first, last):
-                    self.assertEqual(the_list.load(keeper.id, good.id).next_step, "See (picture deleted)")
+        picture = self.register()
+        identity = picture["id"]
+        damaged = f"Unreadable item with /console/images.html#image={identity}\n"
+        for good in (first, last):
+            _ = the_list.update(keeper.id, good.id, {"next_step": f"See /console/images.html#image={identity}"},
+                                source="nate")
+        _ = path.write_text(damaged)
+        shutil.rmtree(images.images_root(self.root) / identity)
+        with redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors:
+            self.assertEqual(images.main(["clean-links", "--write"]), 1)
+        self.assertIn("4 links to 1 deleted picture in 2 items", output.getvalue().splitlines())
+        self.assertIn(f"{item.id} ({keeper.id})", errors.getvalue())
+        self.assertEqual(images.records(self.root), [])
+        self.assertEqual(path.read_text(), damaged)
+        for good in (first, last):
+            self.assertEqual(the_list.load(keeper.id, good.id).next_step, "See (picture deleted)")
 
     def test_delete_refuses_a_wrong_token_or_unknown_image(self) -> None:
         record = self.register()

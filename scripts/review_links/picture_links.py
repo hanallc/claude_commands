@@ -67,14 +67,12 @@ class RewrittenPictureLinks:
     deleted_pictures: tuple[str, ...]
 
 
-def rewrite(text: str, *, directory: Path, removed: tuple[str, ...] = ()) -> RewrittenPictureLinks:
+def rewrite(text: str, *, directory: Path) -> RewrittenPictureLinks:
     """Use live replacement links or mark deleted pictures in the text."""
     pictures: list[str] = []
 
     def resolve(match: re.Match[str]) -> str:
         identity = match["identity"]
-        if removed and identity not in removed:
-            return match[0]
         destination = image_store.picture_link_destination(directory, identity)
         if isinstance(destination, image_store.LivePicture) and destination.identity == identity:
             return match[0]

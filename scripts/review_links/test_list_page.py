@@ -6938,6 +6938,11 @@ window.fetch=(url,options)=>{
 
     def test_remove_retry_uses_the_saved_list_page_notice(self) -> None:
         root = self.root / "reviews"
+
+        def sweep() -> None:
+            with patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}), redirect_stdout(io.StringIO()):
+                self.assertEqual(images.main(["clean-links", "--write"]), 0)
+
         item = self.add("Remove the duplicate")
         fields = self.fields(item, "remove", words="Keep the original.")
         message = f"List page: nate removed item {item.number}."
@@ -6958,8 +6963,7 @@ window.fetch=(url,options)=>{
             notice = the_list.PageItemNotice(fields["request"], words, "remove", words)
             _ = the_list.close(MORTY.id, item.id, "Removed by nate on the List page.",
                                source=the_list.PAGE_SOURCE, notice=notice)
-            with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}), redirect_stdout(io.StringIO())):
-                self.assertEqual(images.main(["clean-links", "--write"]), 0)
+            sweep()
             saved = the_list.load(MORTY.id, item.id)
             _ = list_page.submit(root, urlencode(fields))
             self.assertEqual(the_list.load(MORTY.id, item.id), saved)
@@ -6981,9 +6985,7 @@ window.fetch=(url,options)=>{
             with self.subTest(retry="delete only the second picture", separator=separator):
                 first, second = self.register_picture_links("First picture", "Second picture")
                 first_id, second_id = (link.split("=")[-1] for link in (first, second))
-                if separator:
-                    images.delete(root, first_id)
-                else:
+                if not separator:
                     second = "https://example.invalid" + second
                 item = self.add("Remove the picture report")
                 words = f"Check {first}{separator}{second}"
@@ -6992,6 +6994,9 @@ window.fetch=(url,options)=>{
                 _ = the_list.close(MORTY.id, item.id, "Removed by nate on the List page.",
                                    source=the_list.PAGE_SOURCE, notice=notice)
                 images.delete(root, second_id)
+                sweep()
+                if separator:
+                    images.delete(root, first_id)
                 saved = the_list.load(MORTY.id, item.id)
                 receipt = the_list.remove_receipt(saved, fields["request"])
                 assert isinstance(receipt, the_list.PageFeedback)
@@ -7011,8 +7016,9 @@ window.fetch=(url,options)=>{
                                source=the_list.PAGE_SOURCE, notice=notice)
             record = image_store.read_record(directory / intermediate_id)
             self.assertEqual(images.replace_older_copies(root, record), (original.split("=")[-1],))
+            sweep()
             newest, = self.register_picture_links("Picture")
-            # Simulate a replacement that stops before the List cleanup.
+            # Record the next replacement after the sweep.
             answers = image_store.new_answers(record)
             answers["replaced_by"] = newest.split("=")[-1]
             image_store.write_answers(directory, answers)
@@ -7036,6 +7042,7 @@ window.fetch=(url,options)=>{
                                    source=the_list.PAGE_SOURCE, notice=notice)
                 for link in (first, second):
                     images.delete(root, link.split("=")[-1])
+                sweep()
                 saved = the_list.load(MORTY.id, item.id)
                 receipt = the_list.remove_receipt(saved, fields["request"])
                 assert isinstance(receipt, the_list.PageFeedback)
@@ -7064,12 +7071,12 @@ window.fetch=(url,options)=>{
                     answers["replaced_by"] = "invalid"
                     image_store.write_answers(directory, answers)
                     shutil.rmtree(directory / old_id)
-                    with redirect_stdout(io.StringIO()):
-                        self.assertEqual(images.main(["clean-links", "--write"]), 0)
+                    sweep()
                     expected = "Check (picture deleted)"
                 else:
                     newer = image_store.read_record(directory / new_id)
                     self.assertEqual(images.replace_older_copies(root, newer), (old_id,))
+                    sweep()
                     image_store.write_answers(directory, image_store.new_answers(newer))
                     answer_file, = directory.glob(f"*{new_id}.json")
                     answer_file.unlink()
@@ -7093,6 +7100,7 @@ window.fetch=(url,options)=>{
                 closing_words = 'Removed by nate on the List page.'
                 _ = the_list.close(MORTY.id, item.id, closing_words, source=the_list.PAGE_SOURCE, notice=notice)
                 images.delete(root, identity)
+                sweep()
                 saved = the_list.load(MORTY.id, item.id)
                 answers, = images.images_root(root).glob(f'*{identity}.json')
                 answers.unlink()
