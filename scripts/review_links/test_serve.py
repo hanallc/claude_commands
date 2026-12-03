@@ -7969,7 +7969,8 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertIn('>Nov 26 16:34</time>', second)
             self.assertIn('data-delivered-mark role="img" aria-label="New">', first)
             self.assertIn('data-delivered-mark role="img" aria-label="New" hidden>', second)
-            self.assertIn('2 delivered items · <span data-delivered-new>1 new</span>', form)
+            self.assertIn('<span data-delivered-total>2</span> delivered items · <span data-delivered-new>1 new</span>',
+                          form)
             header = form.partition("</header>")[0]
             self.assertEqual(re.findall(r'data-delivered-count="([^"]+)" role="img" aria-label="([^"]+)"', header),
                              [("bug", "Bug: 1"), ("enhancement", "Enhancement: 1")])
@@ -8304,15 +8305,25 @@ addEventListener('DOMContentLoaded', async () => {
   check(page.querySelectorAll('[data-delivered-key]').length===3 && row(),'A refused Clear keeps all rows.');
  }
  token().value=savedToken;
- clear().click();
  const undo=()=>document.querySelector('[data-send-undo]:not([hidden]) button');
- await until(undo,'Clear did not show Undo.');
- check(failure.hidden,'An accepted Clear removes the previous error.');
- check(counts()==='bug:1,enhancement:1,task:1','The counts stay the same during Undo.');
- undo().click();
- await until(()=>!undo() && clear() && !clear().disabled,'Undo did not keep the row.');
- check(counts()==='bug:1,enhancement:1,task:1','Undo keeps the counts.');
- check(expanded()==='true' && !item().hidden,'The item stays open until Clear completes.');
+ const rows=()=>[...page.querySelectorAll('[data-delivered-key]')];
+ const shown=element=>Boolean(element?.getClientRects().length);
+ for(const [label,select,hiddenCount] of [
+  ['Clear',clear,1],['Clear all',()=>page.querySelector('[name="clear"][value="all"]'),3],
+ ]){
+  select().click();
+  await until(undo,label+' did not show Undo.');
+  check(!shown(item()) && rows().filter(entry=>!shown(entry)).length===hiddenCount,
+   label+' hides the selected rows and the open item during Undo.');
+  check(failure.hidden,'An accepted '+label+' removes the previous error.');
+  check(counts()==='bug:1,enhancement:1,task:1','The counts stay the same during Undo.');
+  undo().click();
+  await until(()=>!undo() && rows().every(shown) && shown(item()) && !clear().disabled,
+   'Undo '+label+' did not restore the rows and open item.');
+  check(counts()==='bug:1,enhancement:1,task:1','Undo '+label+' keeps the counts.');
+  check(expanded()==='true' && item().contentDocument===child,
+   'Undo '+label+' restores the same open item.');
+ }
  clear().click();
  await until(()=>!row(),'The confirmed Clear did not remove the row.');
  check(!page.querySelector('iframe.delivered-item'),'Clear removes the open item with its row.');
@@ -8326,12 +8337,162 @@ addEventListener('DOMContentLoaded', async () => {
  document.querySelector('[data-page="delivered"]').click();
  await until(()=>counts()==='enhancement:1','The refresh did not update the type counts.');
  page.querySelector('[data-delivered] [value="all"]').click();
- await until(()=>page.querySelector('.delivered-empty')?.textContent==='No delivered items.','Clear all did not empty Delivered.');
+ await until(()=>page.querySelector('.delivered-empty:not([hidden])'),'Clear all did not empty Delivered.');
  check(typeCounts().length===0,'Clear all removes the type counts.');
  check(frame.contentDocument===page,'The clears did not reload Delivered.');
 """), undo_seconds=2, console_page="delivered")
         self.assertEqual(version_notice.read(root).changes,
                          tuple(replace(change, cleared=True) for change in notice.changes))
+
+    def delivered_repair_fixture(self, keeper: staff.StaffRow) -> the_list.ListItem:
+        native = investigation.file(keeper.id, "Repair for Undo", "The menu hides a choice.",
+                                    waiting_why="Check the menu.")
+        report = the_list.ListReport(the_list.ReportKind.BUG, review_items.investigation_record_key(native),
+                                     native.question)
+        target = the_list.file_report(keeper.id, report, native.title, owner=keeper.id, producer=keeper.id,
+                                     unit="", source="nate", state=the_list.ItemState.WORKING)
+        return the_list.deliver(keeper.id, f"L{target.number}", the_list.DeliveryFacts(
+            "Open the menu", "The console", "The choice is visible"), source="morty").item
+
+    def publish_delivered_fixture(self, keeper: staff.StaffRow, status: change_page.DeliveryStatus,
+                                  *items: the_list.ListItem) -> None:
+        notice = version_notice.read(status.root)
+        changes = tuple(version_notice.Change(item.number, f"{keeper.id}/{item.id}", item.title) for item in items)
+        path = status.root / version_notice.FILE
+        atomic_file.write_text_atomic(path, json.dumps(asdict(replace(notice, changes=(*notice.changes, *changes)))))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
+    def test_browser_delivered_restores_the_open_item_after_action_undo(self) -> None:
+        def publish_items(keeper: staff.StaffRow, status: change_page.DeliveryStatus) -> None:
+            item = self.delivered_repair_fixture(keeper)
+            schedule = the_list.ScheduledRun(datetime.now(timezone.utc) + timedelta(days=2), "Read the report.")
+            scheduled = the_list.add(keeper.id, "Schedule for Undo", owner=keeper.id, source="nate",
+                                     changes={"state": the_list.ItemState.SCHEDULED, "schedule": schedule})
+            self.publish_delivered_fixture(keeper, status, item, scheduled)
+
+        _ = self.check_console_browser(console_probe(br"""
+ const page=document.querySelector('iframe[data-console-page="delivered"]');
+ const row=number=>page.contentDocument.querySelector('[name="clear"][value="'+number+'"]')?.closest('li');
+ const shown=element=>Boolean(element?.getClientRects().length);
+ const undo=()=>document.querySelector('[data-send-undo]:not([hidden]) button');
+ await until(()=>row(504),'Delivered did not show item 504.');
+ await step('Publish two more items.');
+ const doc=page.contentDocument;
+ doc.dispatchEvent(new doc.defaultView.Event('visibilitychange'));
+ const findRow=title=>[...doc.querySelectorAll('.delivered-title')].find(e=>e.textContent===title)?.closest('li');
+ await until(()=>findRow('Repair for Undo') && findRow('Schedule for Undo'),'Delivered did not show the added items.');
+ const open=async(entry,selector='[data-feedback-form] [name="words"]')=>{
+  entry.querySelector('[data-delivered-toggle]').click();
+  const card=entry.querySelector('iframe.delivered-item');
+  const words=()=>card.contentDocument.querySelector('[data-detail]:not([hidden]) '+selector);
+  await until(words,entry.textContent.trim()+' did not show its words box.');
+  const field=words();
+  field.value='Keep the draft.';
+  field.dispatchEvent(new field.ownerDocument.defaultView.Event('input',{bubbles:true}));
+  return {card,words};
+ };
+ const verify=async({card,words},label,selector,{park=false,checkToggle=false}={})=>{
+  const child=card.contentDocument;
+  const form=()=>words()?.form;
+  const button=()=>form()?.querySelector(selector+':enabled');
+  await until(button,label+' was not available.');
+  if(park) form().querySelector('[data-later-toggle]').click();
+  button().click();
+  await until(undo,label+' did not show Undo.');
+  check(!shown(card) && card.isConnected,label+' hides the open item during Undo.');
+  const row=card.parentElement,toggle=row.querySelector('[data-delivered-toggle]');
+  if(checkToggle){
+   check(toggle.getAttribute('aria-expanded')==='false' && toggle.getAttribute('aria-disabled')==='true',
+    'The chevron reports a held item as collapsed and unavailable.');
+   toggle.click();
+   check(!card.hidden,'Clicking the held chevron leaves the item open for Undo.');
+   row.querySelector('.delivered-title').click();
+   check(!card.hidden,'Clicking the held row leaves the item open for Undo.');
+  }
+  undo().click();
+  await until(()=>!undo() && shown(card) && button(),'Undo '+label+' did not restore the open item.');
+  check(card.contentDocument===child && words().value==='Keep the draft.',
+   'Undo '+label+' keeps the open item and its draft.');
+  if(checkToggle){
+   const restored=row.querySelector('[data-delivered-toggle]');
+   check(restored.getAttribute('aria-expanded')==='true' && !restored.hasAttribute('aria-disabled'),
+    'Undo restores the open chevron.');
+  }
+ };
+ const verdict=await open(findRow('Repair for Undo'));
+ await verify(verdict,'Works','[value="works"]');
+ await verify(verdict,'Not fixed','[value="not works"]');
+ const item=await open(row(499));
+ await verify(item,'Close item','[value="remove"]');
+ await verify(item,'Mark read','[value="read"]',{checkToggle:true});
+ await verify(item,'Park','[data-later-preset="soon"]',{park:true});
+ await verify(item,'Park until delivered','[data-later-preset="delivered"]',{park:true});
+ const scheduled=await open(findRow('Schedule for Undo'));
+ await verify(scheduled,'Start now','[value="start-now"]');
+ await verify(scheduled,'Remove schedule','[value="unpark"]');
+ const scheduleForm=scheduled.words().form;
+ scheduleForm.querySelector('[data-later-toggle]').click();
+ const instruction=scheduleForm.querySelector('[data-schedule-words]');
+ instruction.value='Read the new report.';
+ instruction.dispatchEvent(new instruction.ownerDocument.defaultView.Event('input',{bubbles:true}));
+ await verify(scheduled,'Save schedule','.later-save [value="park"]');
+ const questionRow=()=>[...doc.querySelectorAll('.delivered-title')]
+  .find(title=>title.textContent.startsWith('Which layout'))?.closest('li');
+ await until(questionRow,'Delivered did not show the question.');
+ const question=await open(questionRow(),'[data-studio-question-card] [name="feedback"]');
+ await verify(question,'Answer','[value="answer"]');
+ await verify(question,'Later','[data-later-preset="soon"]',{park:true});
+"""), undo_seconds=3, console_page="delivered", delivered_question=True,
+            on_step={"Publish two more items.": publish_items})
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
+    def test_browser_delivered_reports_a_failed_not_fixed_send_after_closing(self) -> None:
+        release = threading.Event()
+
+        def publish_repair(keeper: staff.StaffRow, status: change_page.DeliveryStatus) -> None:
+            self.publish_delivered_fixture(keeper, status, self.delivered_repair_fixture(keeper))
+
+        def fail_delivery(delivery: list_page.RepairFeedbackDelivery) -> change_page.FailedDelivery:
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS), "The probe did not release delivery.")
+            path = the_list.folder(delivery.keeper) / f"{delivery.identity}.md"
+            return change_page.FailedDelivery(delivery.request, path, delivery.identity, "The owner is offline.")
+
+        def release_delivery(_keeper: staff.StaffRow, _status: change_page.DeliveryStatus) -> None:
+            release.set()
+
+        with patch.object(self.server, "deliver_repair", side_effect=fail_delivery):
+            try:
+                _ = self.check_console_browser(console_probe(br"""
+ const frame=document.querySelector('iframe[data-console-page="delivered"]');
+ await until(()=>frame?.contentDocument.querySelector('[data-delivered-key]'),'Delivered did not load its rows.');
+ const page=frame.contentDocument,win=page.defaultView;
+ await step('Publish the repair.');
+ page.dispatchEvent(new win.Event('visibilitychange'));
+ const row=()=>[...page.querySelectorAll('.delivered-title')]
+  .find(title=>title.textContent==='Repair for Undo')?.closest('li');
+ await until(row,'Delivered did not show the repair.');
+ const toggle=()=>row().querySelector('[data-delivered-toggle]');
+ toggle().click();
+ const card=row().querySelector('.delivered-item');
+ const button=()=>card.contentDocument?.querySelector('[data-detail]:not([hidden]) [value="not works"]');
+ await until(button,'The repair did not show Not fixed.');
+ check(button().form.elements.words.value==='','The repair has no draft to keep its frame open.');
+ button().click();
+ const undo=()=>document.querySelector('[data-send-undo]:not([hidden]) button');
+ await until(undo,'Not fixed did not show Undo.');
+ await until(()=>card.hidden && !undo(),'Not fixed did not close the item while delivery was pending.');
+ check(toggle().getAttribute('aria-expanded')==='false' && card.isConnected && card.contentDocument.listItemHasWork(),
+  'The closed frame stays connected until the delivery result arrives.');
+ await step('Release the failed delivery.');
+ const failure=page.querySelector('#delivered-failure');
+ await until(()=>!failure.hidden && failure.textContent.includes('Delivery failed: The owner is offline.'),
+  'Delivered did not show the failure from the closed item.');
+ await until(()=>!card.isConnected,'Delivered did not release the frame after the delivery result.');
+"""), undo_seconds=2, console_page="delivered", on_step={
+                    "Publish the repair.": publish_repair, "Release the failed delivery.": release_delivery,
+                })
+            finally:
+                release.set()
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
     def test_browser_delivered_keeps_drafts_and_undo_and_reopens_saved_items(self) -> None:
@@ -8390,7 +8551,8 @@ addEventListener('DOMContentLoaded', async () => {
  check(linked?.textContent.startsWith('#499'),'The item has a link to item 499.');
  linked.click();
  const dialog=child.querySelector('[data-list-review-dialog]');
- await until(()=>dialog.open && dialog.querySelector('[data-number="499"] [data-feedback-form] textarea[name="words"]'),
+ await until(()=>dialog.open &&
+  dialog.querySelector('[data-list-linked-overlay] [data-number="499"] [data-feedback-form] textarea[name="words"]'),
   'The linked item did not open in the shared List dialog.');
  dialog.querySelector('.list-review-close').click();
  check(!dialog.open && words(),'Closing the linked item returns to the original words box.');
@@ -8490,12 +8652,12 @@ addEventListener('DOMContentLoaded', async () => {
   'Tell did not save the words in the item.');
  words().form.querySelector('[data-later-toggle]').click();
  words().form.querySelector('[data-later-preset="soon"]').click();
- await until(()=>!expanded(),'Park did not collapse the row.');
+ await until(()=>!item() && !expanded(),'Park did not close the item after Undo.');
  toggle().click();
  await until(()=>action('unpark')?.getClientRects().length,'Reopening the row did not show the saved Park.');
  write('Close from Delivered.');
  action('remove').click();
- await until(()=>!expanded(),'Close item did not collapse the row.');
+ await until(()=>!item() && !expanded(),'Close item did not close the item after Undo.');
  toggle().click();
  await until(()=>panel()?.closest('[data-list-item]')?.dataset.state==='Closed' &&
   panel().textContent.includes('Close from Delivered.'),'Reopening the row did not show the closed item.');
@@ -8509,6 +8671,15 @@ addEventListener('DOMContentLoaded', async () => {
  field.value=draftText;
  field.dispatchEvent(new field.ownerDocument.defaultView.Event('input',{bubbles:true}));
  await checkReloadHold('The draft holds the script reload before Clear.');
+ toggle().click();
+ await until(panel,'The closed item did not reopen before Clear.');
+ row(504).querySelector('[name="clear"]').click();
+ await until(()=>!row(504) && !toggle(499).disabled,
+  'The confirmed Clear did not remove the row while the reload was held.');
+ check(frame.contentDocument===delivered && reloadHeld(),'The other draft still holds the script reload.');
+ check(delivered.querySelector('[data-delivered-total]').textContent==='2','Clear updates the total during the hold.');
+ toggle(499).click();
+ await until(()=>otherWords()?.value===draftText,'Clearing another item did not preserve the draft.');
  row(499).querySelector('[name="clear"]').click();
  await until(()=>frame.contentDocument!==delivered && !row(499),'Clear did not release the script reload hold.');
  check(frame.listDrafts.get(draftKey)?.words===draftText,'Clear keeps the draft in the shared map.');
@@ -8525,6 +8696,87 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(saved.closing_words, "Close from Delivered.")
         self.assertEqual([cast(str, sent.args[2]) for sent in send.call_args_list],
                          [f"{tell.origin}: nate's words for item 504\n{tell.words}", park.words, close.words])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
+    def test_browser_delivered_restores_review_drafts_and_refreshes_related_answers(self) -> None:
+        def answer_related(keeper: staff.StaffRow, status: change_page.DeliveryStatus) -> None:
+            with (patch.object(the_list.ListQuestionRouting, "_available", return_value=True),
+                  patch.object(change_page, "send_question", return_value=question_outcome()),
+                  patch.object(staff, "caller_identity", return_value=keeper.current_session),
+                  redirect_stdout(StringIO())):
+                question = the_list.PageRequest(uuid4().hex, "question", "Which check passed?")
+                change_page.deliver(the_list.ask_question(keeper.id, "L499", question, status), status)
+                self.assertEqual(the_list.main(["answer", "L499", "--question", "Q1",
+                                                "--text", "The related item passed."]), 0)
+
+        def deliver_again(_keeper: staff.StaffRow, status: change_page.DeliveryStatus) -> None:
+            notice = version_notice.read(status.root)
+            change = next(change for change in notice.changes if change.number == 504)
+            self.assertTrue(change.cleared)
+            changes = tuple(replace(row, cleared=False) if row == change else row for row in notice.changes)
+            updated = replace(notice, revision="c" * 40, changes=changes)
+            atomic_file.write_text_atomic(status.root / version_notice.FILE, json.dumps(asdict(updated)))
+
+        _ = self.check_console_browser(console_probe(br"""
+ const frame=document.querySelector('iframe[data-console-page="delivered"]');
+ const row=number=>frame.contentDocument.querySelector('[name="clear"][value="'+number+'"]')?.closest('li');
+ const toggle=(number=504)=>row(number)?.querySelector('[data-delivered-toggle]');
+ const item=()=>row(504)?.querySelector('.delivered-item:not([hidden])')?.contentDocument;
+ const panel=()=>item()?.querySelector('[data-detail]:not([hidden]) .list-panel');
+ const dialog=()=>item()?.querySelector('[data-list-review-dialog]');
+ const related=()=>dialog()?.querySelector('[data-number="499"] [data-detail] .list-panel');
+ const reviewLink=()=>panel()?.querySelector('[data-list-review-links] [data-list-review-card]');
+ const feedback=()=>dialog()?.querySelector('iframe')?.contentDocument.querySelector('textarea[name="feedback"]');
+ const refresh=page=>page.dispatchEvent(new page.defaultView.Event('visibilitychange'));
+
+ await until(()=>frame.contentDocument.readyState==='complete' && toggle(),'Delivered did not show item 504.');
+ toggle().click();
+ const relatedLink=()=>panel()?.querySelector('[data-linked-items] a[data-list-linked-card]');
+ await until(relatedLink,'Item 504 did not show its related item.');
+ relatedLink().click();
+ await until(related,'The related item did not open.');
+ check(!related().textContent.includes('The related item passed.'),'The related item starts without the answer.');
+ await step('Save the related answer.');
+ refresh(item());
+ await until(()=>related()?.textContent.includes('The related item passed.'),
+  'The open related item did not refresh with its answer.');
+ dialog().querySelector('.list-review-close').click();
+
+ await until(reviewLink,'The item did not show its linked Review.');
+ reviewLink().click();
+ await until(feedback,'The linked Review did not show its feedback box.');
+ const text='Keep this Review draft after Clear.';
+ const field=feedback();
+ field.value=text;
+ field.dispatchEvent(new field.ownerDocument.defaultView.Event('input',{bubbles:true}));
+ dialog().querySelector('.list-review-close').click();
+
+ const before=frame.contentDocument,win=before.defaultView,fetchPage=win.fetch.bind(win);
+ win.fetch=async(url,options)=>{
+  const response=await fetchPage(url,options);
+  if(url!==before.location.pathname || options?.method || !response.ok) return response;
+  const next=new win.DOMParser().parseFromString(await response.text(),'text/html');
+  next.querySelector('[data-page-status]').dataset.scriptVersion='new-fixture-script';
+  return new win.Response(next.documentElement.outerHTML);
+ };
+ refresh(before);
+ await until(()=>frame.contentDocument!==before || win.eval('Boolean(pageReloadHeld)'),
+  'Delivered did not check the new script version.');
+ check(frame.contentDocument===before,'The linked Review draft holds the script reload.');
+ row(504).querySelector('[name="clear"]').click();
+ await until(()=>frame.contentDocument!==before && frame.contentDocument.readyState==='complete' &&
+  toggle(499) && !row(504),'Clear did not allow Delivered to reload.');
+
+ await step('Deliver item 504 again.');
+ refresh(frame.contentDocument);
+ await until(()=>toggle(),'The delivered item did not return.');
+ toggle().click();
+ await until(reviewLink,'The reopened item did not show its linked Review.');
+ reviewLink().click();
+ await until(()=>feedback()?.value===text,'The linked Review draft did not survive Clear and reload.');
+"""), undo_seconds=1, console_page="delivered", on_step={
+            "Save the related answer.": answer_related, "Deliver item 504 again.": deliver_again,
+        })
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
     def test_browser_studio_tell_saves_in_a_filtered_row(self) -> None:
@@ -8812,10 +9064,21 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(operations, ["register", "read exit", "close"])
 
     def check_console_browser(self, probe: bytes, *, undo_seconds: int | None = None,
-                              console_page: str = "studio", show_closed: bool = False) -> tuple[version_notice.Notice, Path]:
+                              console_page: str = "studio", show_closed: bool = False,
+                              delivered_question: bool = False, on_step: Mapping[str, Callable[[staff.StaffRow, change_page.DeliveryStatus], None]] | None = None
+                              ) -> tuple[version_notice.Notice, Path]:
         self.server.verified_tailscale_address = "127.0.0.1"
         case = self.review_fixture(changes=1)
         keeper = fixture_member("producer", name="morty")
+        changes: list[version_notice.Change] = []
+        if delivered_question:
+            key = case.question()
+            source = review_page.build_snapshot(case.root).records[key].source
+            assert isinstance(source, review_items.QuestionSource)
+            answer_sources.file_saved_question(source.record, staff.snapshot())
+            question, = (item for item in the_list.records(keeper.id)
+                         if any(exchange.source_key == key for exchange in item.filed_exchanges))
+            changes.append(version_notice.Change(question.number, f"{keeper.id}/{question.id}", question.title))
         linked_review = review_items.investigation_record_key(case.investigation()) if console_page == "delivered" else None
         cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)
@@ -8826,7 +9089,6 @@ addEventListener('DOMContentLoaded', async () => {
         if undo_seconds is not None:
             _ = write_config_fixture(conf.path("review_links"), f"undo_seconds={undo_seconds}\n")
         change = next(item for item in cache.get().records.values() if item.type == review_items.ReviewType.CHANGE)
-        changes: list[version_notice.Change] = []
         for number, title in (
             (493, "Umbrella items show their linked items and state."),
             (499, "The Review window shows its List item number."),
@@ -8888,6 +9150,8 @@ addEventListener('DOMContentLoaded', async () => {
                     payload = self.rfile.read(int(self.headers["Content-Length"]))
                     if self.path == "/console-step":
                         step = payload.decode("utf-8")
+                        if on_step is not None and step in on_step:
+                            on_step[step](keeper, case.status)
                     else:
                         results.put(cast(list[str], json.loads(payload)))
                     self.json_response(200, {})
