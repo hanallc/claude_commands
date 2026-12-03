@@ -13,6 +13,7 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
+import errno
 from functools import partial
 from importlib import import_module
 import fcntl
@@ -90,6 +91,7 @@ from scripts.mac_test.eligibility import (
 )
 from scripts.lib import build_folders
 from scripts.lib import free_space
+from scripts.lib.mac_process_executable import MacProcessExecutable
 
 
 # Version the mirrored repository's development shell exports on the Mac.
@@ -3563,8 +3565,6 @@ def mac_mirror_selector_script(scope: MirrorScope, fixed: HeldOffloadFolder | Re
             command_pattern = f"{mirror}/"
         file_pattern = f"^n.*/{mirror}(/|$)"
     file_scope = "" if include_open_files else " -d cwd"
-    # The open-file scan reads each process's first txt record, which names its executable.
-    file_fields = "pfn" if include_open_files else "pn"
     return (
         f"mirror_command_pattern={shlex.quote(command_pattern)}\n"
         + f"mirror_file_pattern={shlex.quote(file_pattern)}\n"
@@ -3583,15 +3583,9 @@ def mac_mirror_selector_script(scope: MirrorScope, fixed: HeldOffloadFolder | Re
     fi
 '''
         # -n and -P skip host and port name lookups; with them a full Mac scan takes 21 s, not under 1 s.
-        + f'    file_records=$(lsof -n -P -a -u "$(id -u)"{file_scope} -F{file_fields}) || return 1\n'
-        # Apple system processes, such as the Spotlight indexer, run from /System/ and read new checkout
-        # files, but never change them. A holder with no txt record still counts.
-        + r'''    file_pids=$(printf '%s\n' "$file_records" | awk -v pattern="$mirror_file_pattern" '
-        /^p/ { pid = substr($0, 2); fd = ""; next }
-        /^f/ { fd = substr($0, 2); next }
-        fd == "txt" && !(pid in executable) { executable[pid] = substr($0, 2) }
-        $0 ~ pattern && !(pid in held) { held[pid] = 1; order[++count] = pid }
-        END { for (i = 1; i <= count; i++) if (index(executable[order[i]], "/System/") != 1) print order[i] }') || return 1
+        + f'    file_records=$(lsof -n -P -a -u "$(id -u)"{file_scope} -Fpn) || return 1\n'
+        + r'''\
+    file_pids=$(printf '%s\n' "$file_records" | awk -v pattern="$mirror_file_pattern" '/^p/ { pid = substr($0, 2) } $0 ~ pattern { print pid }') || return 1
     printf '%s\n%s\n' "$command_pids" "$file_pids" | awk '/^[0-9]+$/ && !seen[$0]++ { print }'
 }
 '''
@@ -3667,17 +3661,59 @@ def fixed_folder_selector_script(checkout: Path, *, include_open_files: bool) ->
             raise BlockingIOError(f"{checkout}: the clearance scan does not support {platform}")
 
 
+def _mac_open_file_holders_remain(output: str) -> bool:
+    """Keep command matches and open-file holders with unverified executables."""
+    pids = output.splitlines()
+    if not pids:
+        return False
+    if "command-match" in pids:
+        return True
+    try:
+        executable = MacProcessExecutable()
+    except (AttributeError, OSError):
+        return True
+    for text in pids:
+        if not text.isascii() or not text.isdecimal():
+            return True
+        try:
+            pid = int(text)
+            if pid <= 0 or not executable(pid).startswith("/System/"):
+                return True
+        except ValueError:
+            return True
+        except OSError as error:
+            if error.errno not in (errno.ESRCH, errno.ENOENT):
+                return True
+    return False
+
+
+def _scan_fixed_folder_clearance(checkout: Path) -> LeftoverCheckResult:
+    selector = fixed_folder_selector_script(checkout, include_open_files=True)
+    if HOST_PLATFORM == "darwin":
+        checks = ('select_leftovers || exit "$?"\n'
+                  + 'if [ -n "$command_pids" ]; then printf "command-match\\n"; fi\n')
+    else:
+        checks = SELECT_LEFTOVERS + COUNT_LEFTOVERS
+    result = capture_fixed_folder_scan(["sh", "-c", selector + "\n" + checks])
+    if result.status or result.stderr:
+        return LeftoverCheckFailed(result.stderr)
+    if HOST_PLATFORM == "darwin":
+        if _mac_open_file_holders_remain(result.stdout):
+            return LeftoversRemain(UnresolvedLeftoverCount())
+        return LeftoversEnded()
+    parsed = parse_leftover_check(result.stdout)
+    return LeftoverCheckFailed("") if isinstance(parsed, LeftoverCheckFailed) else parsed
+
+
 def check_fixed_folder_clearance(checkout: Path) -> None:
     """Check open files while the caller holds the folder and fence locks."""
-    selector = fixed_folder_selector_script(checkout, include_open_files=True)
-    command = ["sh", "-c", selector + "\n" + SELECT_LEFTOVERS + COUNT_LEFTOVERS]
     try:
-        result = capture_fixed_folder_scan(command)
+        result = _scan_fixed_folder_clearance(checkout)
     except subprocess.TimeoutExpired as error:
         raise BlockingIOError(f"{checkout}: the clearance scan timed out") from error
-    if result.status or result.stderr or not isinstance(parse_leftover_check(result.stdout), LeftoversEnded):
-        detail = result.stderr.strip() or "the checkout can still have work"
-        raise BlockingIOError(f"{checkout}: {detail}")
+    if not isinstance(result, LeftoversEnded):
+        detail = result.reason.strip() if isinstance(result, LeftoverCheckFailed) else ""
+        raise BlockingIOError(f"{checkout}: {detail or 'the checkout can still have work'}")
 
 
 def clear_fixed_folder_record(record: SavedOffloadFolder, *, fence_checked: bool = False) -> None:
@@ -3720,32 +3756,28 @@ def recover_fixed_offload_folder(record: SavedOffloadFolder, checks: str, *,
     with ExitStack() as locks:
         lease = locks.enter_context(build_folders.fixed_folder_cleanup_lease(folder.path, record.path))
         fence = record.path.with_suffix(".lock")
+        output = "leftovers=0\nrc=0\n"
         if isinstance(recovery, ReclaimIdleFixedFolder):
             if not isinstance(lease, build_folders.HeldFixedFolderCleanup):
                 raise BlockingIOError(f"{record.path}: the keep file changed")
             _ = locks.enter_context(retire_fixed_offload_fence(fence))
-        output = "leftovers=0\nrc=0\n"
-        if isinstance(lease, build_folders.HeldFixedFolderCleanup):
-            selector = fixed_folder_selector_script(
-                folder.path, include_open_files=isinstance(recovery, ReclaimIdleFixedFolder))
+            try:
+                clearance = _scan_fixed_folder_clearance(folder.path)
+            except subprocess.TimeoutExpired as error:
+                raise BlockingIOError(f"{record.path}: the saved attempt scan timed out") from error
+            if not isinstance(clearance, LeftoversEnded):
+                if isinstance(clearance, LeftoverCheckFailed) and clearance.reason:
+                    print(clearance.reason, file=sys.stderr, end="", flush=True)
+                raise BlockingIOError(f"{record.path}: the saved attempt can still have work")
+        elif isinstance(lease, build_folders.HeldFixedFolderCleanup):
+            selector = fixed_folder_selector_script(folder.path, include_open_files=False)
             command = ["sh", "-c", selector + "\n" + checks]
-            if isinstance(recovery, ReclaimIdleFixedFolder):
-                try:
-                    result = capture_fixed_folder_scan(command)
-                except subprocess.TimeoutExpired as error:
-                    raise BlockingIOError(f"{record.path}: the saved attempt scan timed out") from error
-            else:
-                raw = subprocess.run(command, stdout=subprocess.PIPE,
-                                     check=False, pass_fds=build_folders.held_build_folder_descriptors())
-                result = CommandOutput(raw.returncode, raw.stdout.decode(errors="replace"), "")
-            output = result.stdout
-            if result.status or result.stderr or not isinstance(parse_leftover_check(output), LeftoversEnded):
-                if isinstance(recovery, ReclaimIdleFixedFolder):
-                    if result.stderr:
-                        print(result.stderr, file=sys.stderr, end="", flush=True)
-                    raise BlockingIOError(f"{record.path}: the saved attempt can still have work")
+            raw = subprocess.run(command, stdout=subprocess.PIPE,
+                                 check=False, pass_fds=build_folders.held_build_folder_descriptors())
+            output = raw.stdout.decode(errors="replace")
+            if raw.returncode or not isinstance(parse_leftover_check(output), LeftoversEnded):
                 print(output, end="", flush=True)
-                return result.status
+                return raw.returncode
         if recovery is not SavedFolderRecovery.OBSERVE:
             if recovery is SavedFolderRecovery.CLEAR:
                 _ = locks.enter_context(retire_fixed_offload_fence(fence))

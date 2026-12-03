@@ -1689,29 +1689,56 @@ class FixedFolderRouteTests(unittest.TestCase):
         script = offload.mac_mirror_selector_script(eligibility.KnownRepository("hana"),
                                                     offload.RecordedOffloadCheckout(self.checkout),
                                                     include_open_files=True)
-        self.assertIn('file_records=$(lsof -n -P -a -u "$(id -u)" -Fpfn) || return 1', script)
+        self.assertIn('file_records=$(lsof -n -P -a -u "$(id -u)" -Fpn) || return 1', script)
 
-    def test_mac_clearance_scan_ignores_apple_system_readers(self) -> None:
-        # Dec 3: after a Mac restart, the Spotlight indexer read new checkout files, and each check kept the Mac busy.
-        tools = self.root / "scan-tools"
-        tools.mkdir()
-        write_stdlib_tool(tools / "pgrep", "raise SystemExit(1)\n")
-        held = f"f3\nn{self.checkout}/crates/hana/src/main.rs\n"
-        cache = "ftxt\nn/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e\n"
-        records = {
-            "indexer": f"p71\nftxt\nn/System/Library/Frameworks/CoreServices.framework/Support/mdworker_shared\n{cache}{held}{held}",
-            "test run": f"p72\nftxt\nn/Users/fixture/.cargo/bin/cargo-nextest\n{cache}{held}",
-            "no executable record": f"p73\n{held}",
-        }
-        script = offload.mac_mirror_selector_script(eligibility.KnownRepository("hana"),
-                                                    offload.RecordedOffloadCheckout(self.checkout), include_open_files=True)
-        for holders, expected in ((("indexer",), 0), (("indexer", "test run", "no executable record"), 2)):
-            with self.subTest(holders=holders):
-                write_stdlib_tool(tools / "lsof", f"print({''.join(records[name] for name in holders)!r}, end='')\n")
-                result = subprocess.run(["sh", "-c", script + "\n" + offload.SELECT_LEFTOVERS + offload.COUNT_LEFTOVERS],
-                                        capture_output=True, text=True, check=False,
-                                        env={**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"]})
-                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, f"leftovers={expected}\nrc=0\n", ""))
+    def test_mac_clearance_uses_kernel_executable_for_open_file_holders(self) -> None:
+        _ = self.enterContext(mock.patch.object(offload, "HOST_PLATFORM", "darwin"))
+        tools = self.root / "selectors"
+        indexer = "/System/Library/Frameworks/CoreServices.framework/Support/mdworker_shared"
+        normal = "/Users/fixture/.cargo/bin/cargo-nextest"
+        identity = claim_state.ClaimIdentity("old", "episode", "attempt")
+        for case, paths, command_match, held in (
+            ("indexer", {71: indexer}, False, False),
+            ("mixed", {71: indexer, 72: normal}, False, True),
+            ("lookup-refused", {73: errno.EACCES}, False, True),
+            ("gone", {74: errno.ESRCH, 75: errno.ENOENT}, False, False),
+            ("command-match", {71: indexer}, True, True),
+        ):
+            with self.subTest(case=case):
+                state = offload.fixed_folder_record(identity, "mac", case).path
+                record = Path.home() / state
+                with mock.patch.object(sys, "stdin", io.StringIO("+")), redirect_stdout(io.StringIO()):
+                    self.assertEqual(mac_queue_worker.hold_offload_folder("mac", "hana", "demo", state), 1)
+                records = "".join(f"p{pid}\nn/System/Library/dyld\nn{self.checkout}/source.rs\n" for pid in paths)
+                write_stdlib_tool(tools / "lsof", f"print({records!r}, end='')\n")
+                write_stdlib_tool(tools / "pgrep", "print(71)\n" if command_match else "raise SystemExit(1)\n")
+
+                def executable(pid: int) -> str:
+                    path = paths[pid]
+                    if isinstance(path, int):
+                        raise OSError(path, os.strerror(path))
+                    return path
+
+                read_executable = mock.Mock(side_effect=executable)
+                with mock.patch.object(offload, "MacProcessExecutable", return_value=read_executable):
+                    if held:
+                        with self.assertRaisesRegex(BlockingIOError, "the checkout can still have work"):
+                            offload.check_fixed_folder_clearance(self.checkout)
+                        with self.assertRaisesRegex(BlockingIOError, "the saved attempt can still have work"):
+                            _ = offload.recover_idle_fixed_offload_folder(self.checkout, "mac")
+                    else:
+                        offload.check_fixed_folder_clearance(self.checkout)
+                        self.assertTrue(offload.recover_idle_fixed_offload_folder(self.checkout, "mac"))
+                if command_match:
+                    read_executable.assert_not_called()
+                else:
+                    self.assertEqual(read_executable.call_args_list, [mock.call(pid) for pid in paths] * 2)
+                self.assertEqual(record.exists(), held)
+                self.assertEqual(build_folders.copy_keep_file(self.checkout).exists(), held)
+                if held:
+                    write_stdlib_tool(tools / "lsof", "raise SystemExit(0)\n")
+                    write_stdlib_tool(tools / "pgrep", "raise SystemExit(1)\n")
+                    offload.clear_fixed_folder_record(offload.SavedOffloadFolder(record))
 
     def test_stale_fixed_folder_keeps_a_checkout_with_an_open_file(self) -> None:
         _ = self.enterContext(mock.patch.object(offload, "HOST_PLATFORM", "darwin"))
