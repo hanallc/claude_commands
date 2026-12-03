@@ -4221,6 +4221,34 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(image_store.read_record(directory / picture["id"]).get("list_item"), "L1")
         self.assertEqual(image_store.read_answers(directory, removed["id"]).get("list_item"), "L2")
 
+    def test_backfill_restore_uses_saved_answers_after_interrupted_picture_deletion(self) -> None:
+        args, backup = self._backfill_setup()
+        self.assertEqual(run(*args, "--write", *backup)[::2], (0, ""))
+        root = self.path.parent / "review-links"
+        shot = self.path.parent / "fixture.png"
+        _ = shot.write_bytes(b"private picture")
+        directory = images.images_root(root)
+        with mock.patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}):
+            picture = images.register(shot, "Check the panel", staff.StaffId(DEMO_ID), "List 1", list_item="L1")
+            picture_folder = directory / picture["id"]
+            (picture_folder / image_store.RECORD).unlink()
+            saved = (self.path, Path(backup[-1]) / "publication.json",
+                     *(the_list.folder(KEEPER_ID) / f"L{number}.md" for number in (1, 2)))
+            before = {path: path.read_bytes() for path in saved}
+
+            status, output, error = run(*args, "--restore", backup[-1])
+            self.assertEqual((status, output), (1, ""))
+            self.assertIn(image_store.RECORD, error)
+            self.assertEqual({path: path.read_bytes() for path in saved}, before)
+
+            image_store.write_answers(directory, image_store.new_answers(picture))
+            self.assertTrue(picture_folder.is_dir())
+            status, output, error = run(*args, "--restore", backup[-1])
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("Removed 1 new items. Kept 1 edited or referenced new items.", output)
+        self.assertEqual(the_list.load(KEEPER_ID, "L1").reviews, ())
+        self.assertTrue(all(not row.get("Item") for row in change_review.review_rows(self.path)))
+
     def test_backfill_restore_checks_references_before_changing_either_side(self) -> None:
         args, backup = self._backfill_setup()
         self.assertEqual(run(*args, "--write", *backup)[::2], (0, ""))

@@ -7079,15 +7079,23 @@ def _picture_referenced_numbers() -> set[int]:
     except FileNotFoundError:
         return set()
     numbers: set[int] = set()
+    missing_records: dict[str, FileNotFoundError] = {}
     for entry in entries:
         if image_store.IDENTITY.fullmatch(entry.name) and not entry.is_symlink() and entry.is_dir():
-            record = image_store.read_record(entry)
+            try:
+                record = image_store.read_record(entry)
+            except FileNotFoundError as error:
+                missing_records[entry.name] = error
+                continue
             if "list_item" in record:
                 numbers.add(int(record["list_item"][1:]))
     for identity in image_store.deleted_answer_ids(folder):
         answers = image_store.read_answers(folder, identity)
         if "list_item" in answers:
             numbers.add(int(answers["list_item"][1:]))
+        _ = missing_records.pop(identity, None)
+    if missing_records:
+        raise next(iter(missing_records.values()))
     return numbers
 
 
