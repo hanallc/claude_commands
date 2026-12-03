@@ -549,6 +549,23 @@ body:not(:has(#review-new-item)) .walk-table .row-action { display: none; }
 .walk.beside :is(.wrow.wait-first, .walk-chart .queue-head)::before { width: calc(100% + var(--details)); }
 /* The table never moves under the chart: a pane too narrow for both scrolls the step chart sideways, never down. */
 .walk-scroll { overflow-x: auto; overflow-y: hidden; }
+.walk-scroll:has(> .walk.fits-width) { overflow: clip; --running-header-top: var(--page-top-height, 0px); }
+.walk-table:has(.running-header-held) { z-index: 2; }
+.walk-table thead.running-header-sticky {
+  position: sticky;
+  top: var(--running-header-top);
+  z-index: 2;
+  background: var(--card);
+}
+/* The card clips the band at both edges as the table moves. */
+.walk.fits-width .running-header-held th.place::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline: -100vw;
+  z-index: -1;
+  background: var(--card);
+}
 /* The table is measured at its own width, not cut to the walk. */
 .walk.measuring .walk-table, .walk.measuring .walk-table table { max-width: none; }
 /* Narrow the column gaps to keep the chart beside the table. */
@@ -853,7 +870,7 @@ small .aws-point { cursor: help; }
     <div id="kill-results" role="status" aria-live="polite"></div>
     <div class="walk-head"><span class="section-head" id="walk-title" data-tip="walkhead">Running, in start order</span><div class="walk-tokens num" data-tip="tokens"><span>Tokens</span><dl id="walk-tokens"></dl></div></div>
     <div class="bump-notices wait-note" id="bump-notices" role="status" hidden></div>
-    <div class="walk-scroll"><div class="walk" id="walk"></div></div>
+    <div class="walk-scroll" data-page-top-offset><div class="walk" id="walk"></div></div>
     <div class="queue-feedback" id="queue-feedback" hidden>
       <span id="queue-status" role="status"></span><button type="button" id="queue-action" hidden>Undo</button>
     </div>
@@ -4477,7 +4494,7 @@ function fitWalkDetails(reading) {
   // The measure passes write on the chart and the table; :root gets each final value once.
   const chart = walk.querySelector(".walk-chart");
   // Measure the table in the page flow, at the page width.
-  walk.classList.remove("beside", "tight");
+  walk.classList.remove("beside", "tight", "fits-width");
   walk.style.minWidth = "";
   walk.classList.add("measuring");
   const capFraction = capEnd(reading);
@@ -4629,7 +4646,50 @@ function fitWalkDetails(reading) {
     row.style.minHeight = `${heights[index]}px`;
     metadata.style.height = `${heights[index]}px`;
   });
+  const scroll = walk.parentElement;
+  walk.classList.toggle("fits-width", scroll.scrollWidth <= scroll.clientWidth);
 }
+
+let runningHeader = {kind: "in-flow"};
+function measureRunningHeader() {
+  const walk = $("walk");
+  const scroll = walk.parentElement;
+  const table = walk.querySelector(".walk-table table");
+  if (!table) return;
+  const header = table.tHead;
+  const inset = parseFloat(getComputedStyle(scroll).getPropertyValue("--page-top-height")) || 0;
+  const start = scroll.getBoundingClientRect().top;
+  const waiting = table.querySelector(".queue-head");
+  const runningEnd = waiting ? waiting.getBoundingClientRect().top : table.getBoundingClientRect().bottom;
+  runningHeader = {kind: "in-flow"};
+  if (walk.classList.contains("fits-width") && runningEnd - start > document.documentElement.clientHeight - inset) {
+    const height = header.offsetHeight;
+    runningHeader = {kind: "sticky", header, inset, heldFrom: scrollY + start - inset,
+      releaseFrom: scrollY + runningEnd - inset - height, releaseEnd: scrollY + runningEnd - inset};
+  }
+  header.classList.toggle("running-header-sticky", runningHeader.kind === "sticky");
+  if (runningHeader.kind === "sticky") {
+    updateRunningHeader();
+  } else {
+    header.classList.remove("running-header-held");
+    header.style.top = "";
+  }
+}
+
+function updateRunningHeader() {
+  if (runningHeader.kind !== "sticky") return;
+  const {header, inset, heldFrom, releaseFrom, releaseEnd} = runningHeader;
+  const scroll = scrollY;
+  const held = scroll > heldFrom && scroll < releaseEnd;
+  if (header.classList.contains("running-header-held") !== held) header.classList.toggle("running-header-held", held);
+  const top = scroll >= releaseEnd ? "auto" : scroll > releaseFrom ? `${inset + releaseFrom - scroll}px` : "";
+  if (header.style.top !== top) header.style.top = top;
+}
+window.addEventListener("scroll", updateRunningHeader, {passive:true});
+window.addEventListener("page-top-resize", measureRunningHeader);
+const runningHeaderResize = new ResizeObserver(measureRunningHeader);
+for (const area of document.querySelectorAll("main > .card:has(~ .running-card), .running-card > :has(~ .walk-scroll), .walk-scroll"))
+  runningHeaderResize.observe(area);
 
 function fitQueueEmphasis() {
   const walk = $("walk");
@@ -4892,6 +4952,7 @@ function fitLabels(before = beginCapUpdate()) {
   if (reading) placeMemoryBars(reading);
   fitQueueEmphasis();
   fitWaitNotes();
+  measureRunningHeader();
   const line = $("walk").querySelector(".walk-bud");
   if (line) cutCapLine(line, line.getBoundingClientRect());
   fitAxisLabels();

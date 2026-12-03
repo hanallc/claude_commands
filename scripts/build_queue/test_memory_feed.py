@@ -8748,6 +8748,8 @@ def write_browser_fixture(folder: Path) -> None:
         for name, page in pages.items():
             report = reports.get(name, default_report)
             cast(dict[str, object], page).update(report_version=report.version, report=cast(object, json.loads(report.text)))
+        _, running_header_remote = fixture.unitless_gpu_and_scaler_pages()
+        pages["running_header_remote"] = json.loads(memory_feed.page_json(running_header_remote))
         _ = (folder / "fixtures.json").write_text(json.dumps(pages))
     finally:
         _ = fixture.doCleanups()

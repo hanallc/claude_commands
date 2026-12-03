@@ -27,6 +27,7 @@
 // Use <output-folder> --tip-design for the six dark tooltip captures.
 // Use <output-folder> --running-tip to capture the running step tooltip and its row.
 // Use <output-folder> --running-card-shots to capture the Running card, GPU tooltip, and preparation row.
+// Use <output-folder> --running-header-shot to capture the held Running header.
 // Use --handler-tip after the output folder to capture the handler tooltip.
 // Use <output-folder> --aws-cost-shots to capture the approved AWS costs example.
 // Add a folder with live memory.json, report.json, and memory_live.html for the Day images.
@@ -95,6 +96,7 @@ const queueRowsProof = previousPage === '--queue-rows';
 const guestTipProof = previousPage === '--guest-tip';
 const runningTipProof = previousPage === '--running-tip';
 const runningCardShots = previousPage === '--running-card-shots';
+const runningHeaderShot = previousPage === '--running-header-shot';
 const guestMemoryProof = previousPage === '--guest-memory';
 const standingProof = previousPage === '--standing-orders';
 const handlerTipProof = previousPage === '--handler-tip';
@@ -110,7 +112,7 @@ const killProof = killShot || killVerifyShot || killControlProof || killBothShot
   || killEveryRow;
 const focusedProof = stepCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueConflictProof
   || queueRowsProof || guestTipProof || guestMemoryProof || runningTipProof || runningCardShots || standingProof || handlerTipProof
-  || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof || capMotionProof;
+  || runningHeaderShot || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof || capMotionProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 // nate, 11-30 (List 919): the Moved column is removed from both tables.
@@ -119,6 +121,212 @@ const runningHeaders = ['Stage','Done','Dur','Step','Machine','Machine','Cost','
 const queuedHeaders = ['#','Done','Waiting','Step','Machine'];
 // The Machine header shows an icon; its name is the aria-label.
 const headerName = "cell => cell.getAttribute('aria-label') || cell.textContent";
+
+function tallRunningReading(readings, waiters) {
+  const base = readings.aws_costs;
+  const local = base.walk.find(row => row.queued && !row.ci && typeof row.used === 'number');
+  const mac = readings.mac_three.walk.find(row => row.kind === 'mac-build');
+  const guest = readings.guest_gate.walk.find(row => row.guest_run);
+  const scaler = readings.running_header_remote.walk.find(row => row.machine === 'claude-aws');
+  const gpu = readings.running_header_remote.walk.find(row => row.machine === 'hana-gpu');
+  assert.ok(local && mac && guest && scaler && gpu);
+  const runs = [
+    [local, 'report', 'test all', 68, 83],
+    [scaler, 'linus', 'test all', 61, 72],
+    [mac, 'hana', 'test affected', 53, 90],
+    [local, 'handler', 'test affected', 47, 75],
+    [guest, 'builds', 'test all', 42, 64],
+    [scaler, 'builds', 'test affected', 37, 62],
+    [local, 'panes', 'check', 34, 85, 'building'],
+    [gpu, 'builds', 'hana · test', 30, 58.3],
+    [mac, 'hana', 'test all', 25, 38],
+    [scaler, 'linus', 'test affected', 21, 53],
+    [local, 'report', 'test affected', 18, 69],
+    [guest, 'builds', 'test affected', 14, 49],
+    [scaler, 'builds', 'test all', 11, 26, 'building'],
+    [local, 'handler', 'check', 7, 63, 'building'],
+    [scaler, 'linus', 'test affected', 4, 12, 'building'],
+  ];
+  const walk = runs.map(([template, owner, step, minutes, percent, phase = 'testing'], index) => {
+    const key = 'running-header-' + index;
+    const seconds = minutes * 60;
+    const row = {...template,key,run_key:key,name:owner + ': ' + step,unit:'',showrunner:owner,
+      title:{unit:'',step},started_at:base.read_at - seconds,kill_ref:''};
+    if (Number.isInteger(row.pid)) row.pid = 4100 + index;
+    if (template === mac) return {...row,row_owner:owner,row_step:step};
+    row.progress = {kind:'RowProgress',phase,unit:'tests',done:Math.round(percent),total:100,percent};
+    if (template === local) {
+      const used = 1 + index % 5 / 4;
+      return {...row,machine:'natedev',machine_name:'natedev',used,reserved:3,counted:used + 3,vcpus:16,
+        cpu_share:{now:43 + index,average:38 + index}};
+    }
+    if (template === guest) return row;
+    const isGpu = template === gpu;
+    const region = isGpu ? 'eu-west-3' : 'us-east-2';
+    return {...row,machine_name:isGpu ? 'g6.2xlarge' : 'c7a.4xlarge',vcpus:isGpu ? 8 : 16,
+      launch:{launch_id:region + ':' + key,elapsed_seconds:seconds},
+      spot_price:{usd_per_hour:isGpu ? '0.1917' : '0.1343',source:'saved Spot price',zone:region + 'a'}};
+  });
+  return {...base,walk,waiters,held_places:[],outside_queue:readings.outside_queue.outside_queue,
+    report_version:'running-header-proof',fresh_until:base.read_at + 60};
+}
+
+async function checkRunningHeader(navigate, evaluate, call, shotPath) {
+  await call('Emulation.setEmulatedMedia', {features:[
+    {name:'prefers-color-scheme',value:'dark'}, {name:'prefers-reduced-motion',value:'no-preference'},
+  ]});
+  await call('Emulation.setDeviceMetricsOverride', {width:1440,height:600,deviceScaleFactor:1,mobile:false});
+  await navigate('memory_live.html');
+  const proof = async function (position) {
+    document.querySelector('.legend-box').open = false;
+    const paint = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    if (position === 'cap') {
+      const {cap, room, ram, read_at} = proofData;
+      const change = -8;
+      const bytes = change * 1024**3;
+      renderReading({...proofData, cap:cap + change, room:room + change, read_at:read_at + 1,
+        ram:{...ram, cap_bytes:ram.cap_bytes + bytes, room_bytes:ram.room_bytes + bytes}});
+    } else if (position === 'short') {
+      renderReading({...proofData, walk:[proofData.walk[7]]});
+    }
+    const scroll = document.querySelector('.walk-scroll');
+    const table = scroll.querySelector('table');
+    const header = table.tHead;
+    const rows = [...table.tBodies[0].rows].filter(row => row.dataset.tip?.startsWith('row:'));
+    const gpu = rows.find(row => row.dataset.tip === 'row:running-header-7');
+    const nextRow = rows[5];
+    const frame = document.querySelector('.page-top');
+    const waiting = table.querySelector('tr.queue-head');
+    const band = () => getComputedStyle(header.querySelector('th.place'), '::before');
+    const height = header.getBoundingClientRect().height;
+    const tableMotion = table.parentElement.getAnimations().find(animation => !(animation instanceof CSSTransition));
+    if (position === 'held') {
+      const inset = parseFloat(getComputedStyle(header).top);
+      scrollTo(0, scrollY + nextRow.getBoundingClientRect().top - inset - height);
+      await paint();
+      fitLabels();
+    } else if (position === 'cap') {
+      if (!tableMotion) throw new Error('The cap change did not move the table.');
+      tableMotion.pause();
+      tableMotion.currentTime = 150;
+    } else if (position === 'short') {
+      scrollTo(0, scrollY + scroll.getBoundingClientRect().top - frame.getBoundingClientRect().bottom + height + 8);
+    } else if (position === 'release') {
+      scrollTo(0, scrollY + waiting.getBoundingClientRect().top - frame.getBoundingClientRect().bottom - height / 2);
+    } else if (position === 'waiting') {
+      scrollTo(0, scrollY + waiting.getBoundingClientRect().top - frame.getBoundingClientRect().bottom);
+    } else if (position === 'past') {
+      scrollTo(0, scrollY + table.getBoundingClientRect().bottom + 12);
+    }
+    await paint();
+    const box = header.getBoundingClientRect();
+    const area = scroll.getBoundingClientRect();
+    const middle = box.y + box.height / 2;
+    return {
+      width:innerWidth, dark:matchMedia('(prefers-color-scheme: dark)').matches,
+      rows:rows.length, tableHeight:table.getBoundingClientRect().height,
+      headerTop:box.top, headerBottom:box.bottom, headerHeight:box.height,
+      firstRowBottom:rows[0].getBoundingClientRect().bottom, nextRowTop:nextRow?.getBoundingClientRect().top,
+      tableBottom:table.getBoundingClientRect().bottom, frameBottom:frame.getBoundingClientRect().bottom,
+      waitingTop:waiting?.getBoundingClientRect().top,
+      runningHeight:(waiting?.getBoundingClientRect().top ?? table.getBoundingClientRect().bottom) - area.top,
+      viewHeight:innerHeight - frame.getBoundingClientRect().bottom,
+      tableTransform:getComputedStyle(table.parentElement).transform,
+      headerContainerType:getComputedStyle(header).containerType,
+      background:getComputedStyle(scroll.closest('.card')).backgroundColor,
+      bandContent:band().content, bandHeight:parseFloat(band().height), bandBackground:band().backgroundColor,
+      covered:[area.left + 1, box.left - 1, box.x + box.width / 2, area.right - 1].map(x =>
+        document.elementFromPoint(x, middle)?.closest('thead') === header),
+      gpu:['duration','machine-label','run-cost'].map(name => gpu.querySelector('.' + name).textContent),
+    };
+  };
+  const inspect = position => evaluate('(' + proof.toString() + ')(' + JSON.stringify(position) + ')');
+  const quietScroll = () => evaluate(`(async () => {
+    const walk = document.querySelector('#walk');
+    const header = walk.querySelector('thead');
+    const waiting = walk.querySelector('.walk-table .queue-head');
+    const computedStyle = window.getComputedStyle;
+    const bounds = Element.prototype.getBoundingClientRect;
+    let reads = 0;
+    window.getComputedStyle = function (element, ...args) {
+      if (element === header || element === waiting) reads++;
+      return computedStyle.call(this, element, ...args);
+    };
+    Element.prototype.getBoundingClientRect = function () {
+      if (this === header || this === waiting) reads++;
+      return bounds.call(this);
+    };
+    let writes = 0;
+    const observer = new MutationObserver(records => { writes += records.length; });
+    for (const element of [walk, header]) observer.observe(element, {attributes:true});
+    const start = scrollY;
+    try {
+      scrollBy(0, start ? -4 : 4);
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return {moved:scrollY !== start, reads, writes};
+    } finally {
+      observer.disconnect();
+      window.getComputedStyle = computedStyle;
+      Element.prototype.getBoundingClientRect = bounds;
+    }
+  })()`);
+  const start = await inspect('start');
+  assert.equal(start.width, 1440);
+  assert.ok(start.dark && start.tableHeight > 600 && start.headerTop > start.frameBottom, JSON.stringify(start));
+  assert.equal(start.rows, 15);
+  assert.equal(start.bandContent, 'none');
+  assert.deepEqual(start.gpu, ['30m','g6.2xlarge','$0.10']);
+  if (!shotPath) assert.deepEqual(await quietScroll(), {moved:true, reads:0, writes:0});
+  const held = await inspect('held');
+  assert.ok(Math.abs(held.headerTop - held.frameBottom) <= 1 && held.firstRowBottom < 0, JSON.stringify(held));
+  assert.ok(Math.abs(held.nextRowTop - held.headerBottom) <= 1 && held.tableBottom > held.headerBottom, JSON.stringify(held));
+  assert.deepEqual(held.covered, [true,true,true,true], JSON.stringify(held));
+  assert.equal(held.bandHeight, held.headerHeight);
+  assert.equal(held.bandBackground, start.background);
+  if (shotPath) {
+    const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:false});
+    await writeFile(shotPath, Buffer.from(shot.data, 'base64'));
+  } else {
+    await evaluate(`(() => {
+      const style = document.createElement('style');
+      style.id = 'running-header-no-scroll-state';
+      style.textContent = '#walk thead { container-type: normal !important; }';
+      document.head.append(style);
+    })()`);
+    const fallback = await inspect('fallback');
+    assert.equal(fallback.headerContainerType, 'normal');
+    assert.equal(fallback.headerTop, held.headerTop);
+    assert.deepEqual(fallback.covered, [true,true,true,true], JSON.stringify(fallback));
+    assert.equal(fallback.bandBackground, start.background);
+    await evaluate(`document.querySelector('#running-header-no-scroll-state').remove()`);
+    const animated = await inspect('cap');
+    assert.notEqual(animated.tableTransform, 'none');
+    assert.notEqual(animated.tableTransform, 'matrix(1, 0, 0, 1, 0, 0)');
+    assert.ok(Math.abs(animated.headerTop - animated.frameBottom) <= 1, JSON.stringify(animated));
+    assert.deepEqual(animated.covered, [true,true,true,true], JSON.stringify(animated));
+    await evaluate(`Promise.all(document.getAnimations().map(animation => {
+      animation.finish();
+      return animation.finished;
+    }))`);
+    const release = await inspect('release');
+    assert.ok(release.headerTop < release.frameBottom && Math.abs(release.headerBottom - release.waitingTop) <= 1,
+      JSON.stringify(release));
+    const waiting = await inspect('waiting');
+    assert.ok(Math.abs(waiting.waitingTop - waiting.frameBottom) <= 1
+      && waiting.headerBottom <= waiting.waitingTop + 1 && waiting.tableBottom > waiting.frameBottom,
+    JSON.stringify(waiting));
+  }
+  const past = await inspect('past');
+  assert.ok(past.headerBottom <= past.tableBottom && past.tableBottom < 0, JSON.stringify(past));
+  if (!shotPath) {
+    assert.deepEqual(await quietScroll(), {moved:true, reads:0, writes:0});
+    const short = await inspect('short');
+    assert.equal(short.rows, 1);
+    assert.ok(short.runningHeight < short.viewHeight && short.headerBottom < short.frameBottom
+      && short.tableBottom > short.frameBottom, JSON.stringify(short));
+    assert.equal(short.bandContent, 'none');
+  }
+}
 
 function waitForMoveHandle(evaluate, rowId) {
   return evaluate(`new Promise((resolve, reject) => {
@@ -721,7 +929,8 @@ async function checkCapMotion(openReading, evaluate, call, desktopWidth) {
   return checks;
 }
 
-const folder = callerFolder && !runningCardShots ? resolve(callerFolder) : await mkdtemp(join(tmpdir(), 'memory-page-proof-'));
+const folder = callerFolder && !runningCardShots && !runningHeaderShot ? resolve(callerFolder)
+  : await mkdtemp(join(tmpdir(), 'memory-page-proof-'));
 try {
   await mkdir(folder, {recursive:true});
   // PAGE_PROOF_FIXTURE names a folder with the fixture files built before; the proof copies them.
@@ -1119,7 +1328,8 @@ try {
       reading = {...reading, move_line, waiters:reading.waiters.map(row =>
         row.move ? {...row, place:places.get(row.move.row_id)} : row), held_places};
     }
-    res.end(isData ? JSON.stringify(reading) : isReport ? JSON.stringify(awsCostShots ? servedReading.report : base.report)
+    const report = awsCostShots || reading.report_version === 'running-header-proof' ? reading.report : base.report;
+    res.end(isData ? JSON.stringify(reading) : isReport ? JSON.stringify(report)
       : req.url === '/before.html' ? beforePage : req.url === '/swap-before.html' ? swapBeforePage : page);
   });
   try {
@@ -1266,6 +1476,18 @@ try {
           fitLabels();
           })()`);
         };
+        if (runningHeaderShot || !focusedProof) {
+          servedReading = tallRunningReading(readings, runningHeaderShot ? [] : readings.spacing.waiters);
+          const shotPath = runningHeaderShot ? join(resolve(callerFolder), 'header-held.png') : null;
+          if (shotPath) await mkdir(dirname(shotPath), {recursive:true});
+          await checkRunningHeader(navigate, evaluate, call, shotPath);
+          if (shotPath) {
+            console.log(JSON.stringify({pass:true,proof:'Running header',path:shotPath}));
+            break browserProof;
+          }
+          servedReading = base;
+          await call('Emulation.setDeviceMetricsOverride', {width:desktopWidth,height:1200,deviceScaleFactor:1,mobile:false});
+        }
         if (capMotionProof || gateMode && !focusedProof) {
           const openReading = async mode => {
             servedReading = mode === 'no-cap' ? readings.old_cap : mode === 'render-error' ? {...base, build_limits:{}} : base;
@@ -6926,5 +7148,5 @@ try {
     server.closeAllConnections();
   }
 } finally {
-  if (!callerFolder || runningCardShots) await rm(folder,{recursive:true,force:true});
+  if (!callerFolder || runningCardShots || runningHeaderShot) await rm(folder,{recursive:true,force:true});
 }
