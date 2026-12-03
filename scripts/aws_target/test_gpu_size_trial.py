@@ -4284,6 +4284,7 @@ sys.exit(status)
 
     def test_upload_creation_keeps_an_existing_directory_or_link_at_the_payload_path(self) -> None:
         payload = self.folder / 'payload.tar'
+        online: dict[str, object] = {'bucket': 'fixture-bucket', 'bucket_region': self.fake.region}
         payload.mkdir()
         kept = payload / 'artifact'
         _ = kept.write_bytes(b'fixture payload directory')
@@ -4291,12 +4292,12 @@ sys.exit(status)
         _ = destination.write_bytes(b'fixture payload destination')
         with mock.patch.object(self.worker, 'upload') as upload:
             with self.assertRaises(FileExistsError):
-                self.worker.artifacts(self.folder, {})
+                self.worker.artifacts(self.folder, online)
             self.assertEqual(kept.read_bytes(), b'fixture payload directory')
             _ = payload.rename(self.folder / 'saved-payload')
             payload.symlink_to(destination)
             with self.assertRaises(FileExistsError):
-                self.worker.artifacts(self.folder, {})
+                self.worker.artifacts(self.folder, online)
             upload.assert_not_called()
         self.assertEqual(payload.readlink(), destination)
         self.assertEqual(destination.read_bytes(), b'fixture payload destination')
@@ -4578,7 +4579,8 @@ sys.exit(status)
             self.fake.pause(seconds - 4)
 
         with mock.patch.object(self.worker.gates, 'pause', side_effect=publish) as pause:
-            self.worker.collect(self.folder, box, request, {'bucket': 'fixture-bucket'}, 10)
+            self.worker.collect(self.folder, box, request,
+                                {'bucket': 'fixture-bucket', 'bucket_region': self.fake.region}, 10)
 
         self.assertEqual(trial.read_json(box / 'result.json')['status'], 'complete')
         pause.assert_called_once_with(7)
