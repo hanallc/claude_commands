@@ -1210,9 +1210,10 @@ The setup probe reads the previous UTC day.
 A gate start and a trial reconcile the saved bills.
 The refresh validates settings before the first reservation.
 The ledger saves the daily count and request fee together before each request.
-Each fee uses the UTC day of the request, including when a read crosses midnight.
+Each fee uses the UTC day of its reservation.
 Each page and retry uses one request from the shared count.
 The AWS CLI makes one attempt per call. The reader can retry one transient failure per page.
+If the CLI fails to start, the ledger releases that request's slot and fee.
 The cap stops a paged read before the next request. The ledger keeps the last good bill.
 A refresh saves the returned bill before it saves the reconciliation.
 If reconciliation fails, the next refresh recovers the saved bill before it checks the schedule.
@@ -1224,7 +1225,7 @@ The count that reaches the cap also saves alert 25 as pending.
 A later tick retries a pending cap notice with the original UTC day key.
 A confirmed send marks the cap notice delivered.
 An interrupted read keeps the fees for the requests it started.
-Reports use the request fees for new reads and keep the fees from older bills and probes.
+Reports use saved request fees and keep the fees from older bills and probes.
 The setup probe saves its request fees without saving a bill.
 If AWS refuses the key, the account refresh tries to save the credential hold before it sends Cost Explorer notices.
 The account refresh uses the controller clock unless the caller supplies a refresh clock.

@@ -1620,15 +1620,8 @@ def _charge_window(state: LedgerEvidence, now: int, window_start: int
     return window_start, [r for r in state.reconciliations if r.period_end > window_start and r.period_start < now]
 
 
-def _explorer_charges(state: LedgerEvidence, settings: SpendingSettings, window_start: int, pricing_end: int,
-                      inventory_at: int, readings: Sequence[CostReconciliation]) -> Iterator[ChargedInterval]:
-    interval = settings.cost_explorer_interval_seconds
-    # The next scheduled read follows the last read, good or failed.
-    last_read = state.last_cost_read_at()
-    origin = last_read + interval if last_read else inventory_at
-    first_read = origin + max(0, (window_start - origin + interval - 1) // interval) * interval
-    for at in range(first_read, pricing_end, interval):
-        yield ChargedInterval(at, at, settings.cost_explorer_read_usd, "scheduled Cost Explorer read", "explorer")
+def _explorer_charges(state: LedgerEvidence, window_start: int, pricing_end: int,
+                      readings: Sequence[CostReconciliation]) -> Iterator[ChargedInterval]:
     if state.charge_refresh_at:
         for reading in readings:
             legacy_fee = reading.query_usd - reading.request_fees_usd
@@ -1746,7 +1739,7 @@ def _charges(state: LedgerEvidence, settings: SpendingSettings, now: int, *,
         else:
             for left, right in _days(max(charge.start, window_start), charge.end, settings.accounting_zone):
                 intervals.append(replace(charge, start=left, end=right, usd=_overlap(charge, left, right)))
-    intervals.extend(_explorer_charges(state, settings, window_start, pricing_end, inventories[0].at, relevant_readings))
+    intervals.extend(_explorer_charges(state, window_start, pricing_end, relevant_readings))
     established_reconciliations: list[CostReconciliation] = []
     for reading in relevant_readings:
         if reading.period_end <= reading.period_start:
@@ -3889,6 +3882,14 @@ class CostLedger:
         first_reserved = first_request is not FirstCostExplorerRequest.RESERVE_AT_SEND
         first_fee_saved = first_request is FirstCostExplorerRequest.FEE_RESERVED
 
+        def release_reservation(state: LedgerEvidence, at: int, *, fee_saved: bool) -> None:
+            state.cost_explorer_reads.remove(at)
+            if fee_saved:
+                state.cost_explorer_request_fees.remove(CostExplorerRequestFee(at, settings.cost_explorer_read_usd))
+            day_start = at - at % 86400
+            if state.charge_read_limit_notices.get(day_start) == ChargeReadLimitPending(at, settings.cost_explorer_daily_limit):
+                del state.charge_read_limit_notices[day_start]
+
         def reserve_attempt(first: bool) -> None:
             nonlocal attempt_at, pending_limits
             with self._locked() as state:
@@ -3898,13 +3899,7 @@ class CostLedger:
                 if moving_reservation and first_fee_saved and attempt_at == now:
                     return
                 if moving_reservation:
-                    day_start = now - now % 86400
-                    state.cost_explorer_reads.remove(now)
-                    if first_fee_saved:
-                        state.cost_explorer_request_fees.remove(CostExplorerRequestFee(now, settings.cost_explorer_read_usd))
-                    notice = state.charge_read_limit_notices.get(day_start)
-                    if notice == ChargeReadLimitPending(now, settings.cost_explorer_daily_limit):
-                        del state.charge_read_limit_notices[day_start]
+                    release_reservation(state, now, fee_saved=first_fee_saved)
                 allowed = self._count_read(state, settings, attempt_at, charge_request=True)
                 if moving_reservation and not allowed:
                     self._publish(state)
@@ -3922,8 +3917,20 @@ class CostLedger:
                     readings = fetch()
                 except Exception as error:
                     if attempts.count or first_reserved and not isinstance(error, CostExplorerDailyLimit):
-                        request_fees_usd = settings.cost_explorer_read_usd * (attempts.count or int(first_fee_saved))
+                        paid_requests = attempts.count or int(first_fee_saved)
                         try:
+                            cli_error = error.__cause__ if isinstance(error, ChargeReadError) else error
+                            # subprocess names the executable in errors from process startup.
+                            if (attempts.count and isinstance(cli_error, OSError)
+                                    and cast(object, cli_error.filename) == 'aws'):
+                                with self._locked() as state:
+                                    release_reservation(state, attempt_at, fee_saved=True)
+                                    self._publish(state)
+                                    _ = self._write_cost_read_status(state)
+                                    pending_limits = tuple(cap for cap in state.charge_read_limit_notices.values()
+                                                           if isinstance(cap, ChargeReadLimitPending))
+                                paid_requests -= 1
+                            request_fees_usd = settings.cost_explorer_read_usd * paid_requests
                             self._record_read_failure(settings, now, last_good, error, request_fees_usd=request_fees_usd)
                         except Exception as record_error:
                             print(f'aws_target: Cost Explorer failure accounting failed ({type(record_error).__name__})',
@@ -4344,7 +4351,7 @@ class _GatePricing:
         start, reconciliations = _charge_window(state, now, 0)
         if any(row.period_end <= row.period_start for row in reconciliations):
             raise LedgerUnavailable("invalid Cost Explorer period")
-        explorer = tuple(_explorer_charges(state, settings, start, now, inventory_at, reconciliations))
+        explorer = tuple(_explorer_charges(state, start, now, reconciliations))
         key = _ClosedBuilderUsage(state.observations, state.prices, tuple(state.compute_requests),
                                   inventory_at, start, settings, self.bill_key[0])
         saved = self.builder

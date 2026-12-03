@@ -425,6 +425,8 @@ class LedgerTests(CostFixture):
             ))
         now = end + 2 * 86400 + 7200
         with self.book.transaction() as evidence:
+            evidence.cost_explorer_request_fees.extend(
+                ledger.CostExplorerRequestFee(at, Decimal('.01')) for at in range(end, now, 86400))
             evidence.gate_reservations.append(ledger.GateReservation(
                 'completed', end, end + 86400, Decimal(2), Decimal(0),
                 state=ledger.GateTerminated(end + 86400, 'fixture'), region='us-east-2'))
@@ -1713,6 +1715,9 @@ class LedgerTests(CostFixture):
         now = end + 2 * 86400
         self.inventory(start)
         self.observe(start, 'stopped')
+        with self.book.transaction() as state:
+            state.cost_explorer_request_fees.extend(
+                ledger.CostExplorerRequestFee(at, Decimal('.01')) for at in range(start, now, 86400))
         opened = ledger.GateReservation('open', start, now + 3600, Decimal(0), Decimal(3), region='us-east-2')
         self.assertIsInstance(self.book.reserve_gate(self.settings, opened), ledger.GateReserved)
         bill = ledger.ChargeRead('2026-01-15', now, start, end, Decimal(2), Decimal(0), Decimal(0))
@@ -1738,6 +1743,8 @@ class LedgerTests(CostFixture):
         self.observe(second + 3 * 3600, 'stopped')
         self.observe(third, 'running')
         with self.book.transaction() as state:
+            state.cost_explorer_request_fees.extend(
+                ledger.CostExplorerRequestFee(at, Decimal('.01')) for at in (first, second, third))
             state.gate_reservations.append(ledger.GateReservation(
                 'future', now + 3600, now + 7200, Decimal(1), Decimal(0), region='us-east-2'))
         counted_bill = ledger.ChargeRead('2026-01-01', now, first, second, Decimal(2), Decimal(0), Decimal(0))
@@ -2225,8 +2232,7 @@ class LedgerTests(CostFixture):
                     book.probe_charges(self.settings, lambda: now,
                         lambda start, end, at, fee: aws_target.fetch_account_charges(api, start, end, at, fee))
                 costs = ledger.costs_from_evidence(book.read_snapshot(), settings, midnight + 1, current_window=False)
-                fees = [row for row in costs.intervals if row.kind == 'explorer' and row.usd
-                        and row.source != 'scheduled Cost Explorer read']
+                fees = [row for row in costs.intervals if row.kind == 'explorer' and row.usd]
                 self.assertEqual([ledger.period_cost(fees, day, day + 86400)
                                   for day in (midnight - 86400, midnight)], [Decimal('0.01'), Decimal('0.01')])
 
@@ -2251,7 +2257,7 @@ class LedgerTests(CostFixture):
         self.assertEqual(saved.cost_explorer_request_fees, [ledger.CostExplorerRequestFee(at, Decimal('0.01'))] * 2)
         self.assertEqual(saved.charge_read_failures, [])
         costs = ledger.costs_from_evidence(saved, config.read_settings(self.settings), at + 1)
-        self.assertEqual(ledger.period_cost([row for row in costs.intervals if row.kind == 'explorer'], at, at + 1),
+        self.assertEqual(ledger.period_cost([row for row in costs.intervals if row.kind == 'explorer'], self.start, at + 1),
                          Decimal('0.02'))
 
     def test_invalid_refresh_settings_do_not_reserve_a_request(self) -> None:
@@ -3167,12 +3173,15 @@ class LedgerTests(CostFixture):
         self.assertIsInstance(self.guard(now), ledger.SpendingRefused)
         self.assertEqual(self.notices, [first])
 
-    def test_scheduled_cost_explorer_reads_are_charged_once(self) -> None:
+    def test_saved_cost_explorer_fees_are_charged_once(self) -> None:
         self.replace("cost_explorer_read_usd", "0.01")
         self.replace("cost_explorer_interval_seconds", "3600")
         self.inventory(self.start)
         self.observe(self.start, "stopped")
         now = self.start + 7200
+        with self.book.transaction() as state:
+            state.cost_explorer_request_fees.extend(
+                ledger.CostExplorerRequestFee(at, Decimal('.01')) for at in (self.start, self.start + 3600))
         first = self.estimate(now)
         self.book = ledger.CostLedger(self.state)
         self.assertEqual(self.estimate(now), first)
@@ -3184,6 +3193,8 @@ class LedgerTests(CostFixture):
         self.write_complete_bill_fixture(ledger.ChargeRead(prior_day, self.start, self.start - 86400, self.start,
             Decimal('30.85'), Decimal(0), Decimal(0),
             (ledger.UsageTypeCost('USE1-APIRequest', Decimal('30.84'), Decimal(3084), 'Requests'),)))
+        with self.book.transaction() as state:
+            state.cost_explorer_request_fees.append(ledger.CostExplorerRequestFee(now + 1, Decimal('.01')))
         reader = ledger.GateSpendingReader(self.state)
         for at, expected in ((now, ''), (now + 1, 'daily_limit')):
             with self.subTest(at=at):

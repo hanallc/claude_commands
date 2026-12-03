@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from scripts.aws_target import aws_cli, aws_target, ledger, paid_calls, retained
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, aws_error_code, aws_service_operation, execute_command
-from scripts.aws_target.ledger_test_support import install_cost_settings, override_fixture_settings
+from scripts.aws_target.ledger_test_support import account_reply, install_cost_settings, override_fixture_settings
 
 DAY = 1768521600  # 2026-01-16 00:00 UTC
 
@@ -377,6 +377,56 @@ class PaidCallsTest(unittest.TestCase):
         self.assertEqual((first_count, retry_count), ([at], [at, at]))
         self.assertEqual(book.read_snapshot().cost_explorer_request_fees,
                          [ledger.CostExplorerRequestFee(at, Decimal('0.01'))] * 2)
+
+    def test_cost_explorer_releases_the_reservation_if_the_cli_does_not_start(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        settings = folder / 'aws_target.conf'
+        install_cost_settings(settings)
+        at = DAY + 60
+        for path in ('refresh', 'probe', 'retry', 'next page'):
+            with self.subTest(path=path):
+                sent = int(path in ('retry', 'next page'))
+                override_fixture_settings(settings, f'cost_explorer_read_usd=0.01\npaid_calls.cost_explorer.daily_limit={sent + 1}')
+                book = ledger.CostLedger(folder / path)
+                account = aws_target.AccountRefresh(settings, book.directory, clock=lambda: at)
+                calls = 0
+
+                def start_cli(arguments: Sequence[str], *, capture_output: bool, text: bool,
+                              timeout: float, check: bool,
+                              env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+                    nonlocal calls
+                    calls += 1
+                    if path == 'retry' and calls == 1:
+                        return subprocess.CompletedProcess(arguments, 255, '',
+                            'An error occurred (InternalError) when calling the GetCostAndUsage operation: try again')
+                    if path == 'next page' and calls == 1:
+                        reply = {**account_reply(arguments), 'NextPageToken': 'next'}
+                        return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
+                    return execute_command(arguments, capture_output=capture_output, text=text, timeout=timeout,
+                                           check=check, env=dict(env or {}, PATH=str(folder)))
+
+                api = AwsCli('fixture', 'us-east-2', 5, start_cli)
+                with (mock.patch.object(ledger, 'send_read_limit_notice', return_value=True) as notice,
+                      mock.patch.object(ledger, 'send_read_failure_notice', return_value=True),
+                      mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(folder / path / 'xdg')})):
+                    with self.assertRaises(ledger.ChargeReadError if path == 'next page' else FileNotFoundError):
+                        if path == 'probe':
+                            book.probe_charges(settings, lambda: at, lambda start, end, now, fee:
+                                aws_target.fetch_account_charges(api, start, end, now, fee))
+                        else:
+                            _ = account.refresh_charges(api, at)
+                    saved = book.read_snapshot()
+                    self.assertEqual(saved.cost_explorer_reads, [at] * sent)
+                    self.assertEqual(saved.cost_explorer_request_fees,
+                                     [ledger.CostExplorerRequestFee(at, Decimal('0.01'))] * sent)
+                    failure, = saved.charge_read_failures
+                    self.assertEqual(failure.query_usd, Decimal('0.01') * sent)
+                    self.assertEqual(saved.charge_read_limit_notices, {})
+                    notice.assert_not_called()
+                    retry = mock.Mock(return_value=())
+                    book.probe_charges(settings, lambda: at + 1, retry)
+                    retry.assert_called_once()
+                    notice.assert_called_once()
 
     def test_the_service_and_operation_follow_the_global_options(self) -> None:
         self.assertEqual(aws_service_operation(['aws', '--profile', 'p', '--region', 'r', 's3api', 'get-object', '--bucket', 'b']),
