@@ -3628,7 +3628,10 @@ For a confirmed send, the line says **got it**.
 For a pause hold, the line says **held while paused; gets your words after resume**.
 For a receiver who still needs a send, the line says **not sent yet**.
 The message service delivers the held words after resume.
-Mockups uses the saved handoff result on each read.
+Mockups checks the matching pause receipt on each read while delivery is held.
+The receipt must confirm the file that contains the answer.
+After confirmation, Mockups saves the receiver as confirmed.
+A removed picture leaves the page when all its answers reach their receivers.
 Delete saves the picture reference, title, and look-for points before it removes the picture folder.
 The server deletes the folder under `images/.review-link-images.lock`.
 An open card can still send an answer after deletion.
@@ -3644,7 +3647,14 @@ The retry control leaves the page when delivery or a pause hold accounts for eac
 The browser keeps editable drafts separate from saved answer attempts.
 Each edit saves the draft in the tab.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.
-The Mockups snapshot omits pictures with active sends and pictures with a saved verdict.
+The Mockups snapshot omits pictures with active sends.
+A saved verdict closes the picture's editor.
+A closed picture with a pause handoff shows the saved words and each receiver's delivery status.
+A new question can reopen the editor or hide the card while the owner answers.
+A background worker checks local and peer pause receipts.
+An accepted continuation or follow-up must contain the saved message.
+For older holds, the worker can match the saved message using the send log.
+The next snapshot shows any delivery that the worker confirms.
 The snapshot confirms matching drafts from saved deliveries, even after the hold result expires.
 Mockups rejects snapshots older than the newest one it has seen.
 After an Approved or Send Feedback answer times out, the tab hides that picture until a snapshot acknowledges the request ID.
@@ -3657,16 +3667,21 @@ Mockups and Review check the script version before the snapshot sequence so a ro
 A refresh or reload restores drafts to their live picture forms.
 An earlier answer leaves the words for the current round in the editor.
 If a card fails to render, the tab keeps its draft for the next good refresh.
-The tab discards drafts when the snapshot shows that a picture is removed or its answer is complete.
+If a picture closes, is removed, or is replaced, the tab keeps unmatched words in a notice outside the picture list.
+The notice also keeps a send error for the draft.
+The user can select the words or discard the draft.
 A complete registration read identifies removed pictures without saved answer records.
-The tab clears these drafts from memory and session storage without sending a request.
-The tab shows saved answers for removed pictures when delivery still needs a retry or uses a pause hold.
+For a removed picture, the tab can request proof for its draft with the picture's signed token.
+The snapshot includes closed draft tokens for current pictures, visible removed cards, and requested drafts.
+The tab shows saved answers for removed pictures while delivery needs a retry or a pause receipt.
 The card list keeps its width when it has no pictures.
 If draft storage fails, the page keeps the drafts in memory and blocks automatic reloads.
 While one request is active for a picture, its submit buttons are disabled.
 The buttons remain disabled until response handling and card removal finish.
 Other pictures can accept a request during this time.
-A confirmed send or Retry clears its matching draft if the draft has the same revision.
+A confirmed send clears the draft if its revision still matches the submitted words.
+Retry submits only its saved attempt.
+A snapshot can clear a matching draft when it proves delivery or shows the saved words on a removed card.
 A refresh keeps each Retry error with its saved attempt.
 The linked answer stays in the List log if delivery fails or the owner deletes the image.
 A timeout shows **No answer in N s. The save can still finish.**

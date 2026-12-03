@@ -493,6 +493,39 @@ def _pause_once_key(key: str) -> str:
 
 
 @dataclass(frozen=True)
+class LocalPauseHold:
+    """This machine holds the message."""
+
+
+@dataclass(frozen=True)
+class PeerPauseHold:
+    """The named peer holds the message."""
+
+    alias: str
+
+
+@dataclass(frozen=True)
+class UnknownPauseLocation:
+    """The saved answer does not name the machine."""
+
+
+type PauseLocation = LocalPauseHold | PeerPauseHold | UnknownPauseLocation
+
+
+@dataclass(frozen=True)
+class PauseReviewDelivery:
+    recipient: str
+    key: str
+
+    def marker(self) -> str:
+        return "pause-review-delivery:" + json.dumps([self.recipient, self.key])
+
+    def path(self) -> Path:
+        digest = hashlib.sha256(self.marker().encode()).hexdigest()
+        return _pause_root() / "review-delivery" / digest
+
+
+@dataclass(frozen=True)
 class PauseHeldMessage:
     message: ReviewMessage
     receipt: str
@@ -579,6 +612,15 @@ class DirectorPauseHold(PauseFiles):
             _ = _file_once(self.path, tuple(replace(item.message, key=item.receipt) for item in messages),
                            _release_header(at))
 
+    def keep_review_delivery(self, message: ReviewMessage, at: float) -> None:
+        delivery = PauseReviewDelivery(self.identity, message.key)
+        path = delivery.path()
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_text_atomic(path, self.continuation_key, new_file_mode=0o600)
+        held = (PauseHeldMessage.incoming(message) if message.once_per_key
+                else PauseHeldMessage(message, delivery.marker()))
+        self.keep((held,), at)
+
     def continuation_notice(self) -> str:
         if not self.sealed_path.exists():
             self.restore_legacy()
@@ -617,6 +659,154 @@ def director_pause(row: StaffRow, *, directory: Path) -> DirectorPauseHold | NoD
 def continuation_accepted(key: str, directory: Path) -> bool:
     state = cast(dict[str, dict[str, object]], read_message_keys(directory)).get(key, {})
     return bool(state.get("once_accepted") or state.get("once_confirmed"))
+
+
+def released_pause_reviews(deliveries: set[PauseReviewDelivery], directory: Path) -> set[PauseReviewDelivery]:
+    """Confirm reviews that an accepted pause file contains."""
+    if not deliveries:
+        return set()
+    tracked: dict[PauseReviewDelivery, str] = {}
+    for delivery in deliveries:
+        try:
+            tracked[delivery] = delivery.path().read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+    state = read_message_keys(directory)
+    keys = cast(dict[str, object], state) if isinstance(state, dict) else {}
+    contents: dict[Path, str] = {}
+    released: set[PauseReviewDelivery] = set()
+    for delivery, continuation in tracked.items():
+        digest = hashlib.sha256(continuation.encode()).hexdigest()
+        for key, suffix in ((continuation, ".closed.md"), ("pause-followup:" + continuation, ".next.md")):
+            entry = keys.get(key)
+            if not isinstance(entry, dict):
+                continue
+            receipt = cast(dict[str, object], entry)
+            if not (receipt.get("once_accepted") or receipt.get("once_confirmed")):
+                continue
+            path = _pause_root() / (digest + suffix)
+            if path not in contents:
+                try:
+                    contents[path] = path.read_text(encoding="utf-8")
+                except (OSError, UnicodeError):
+                    contents[path] = ""
+            if any(_key_marker(marker) in contents[path]
+                   for marker in (delivery.marker(), _pause_once_key(delivery.key))):
+                released.add(delivery)
+                break
+    released.update(_released_legacy_reviews(deliveries - tracked.keys(), directory, keys))
+    return released
+
+
+@dataclass(frozen=True)
+class LegacyPauseMessage:
+    file: str
+    sent: str
+    text: str
+    native_id: str
+
+
+def _released_legacy_reviews(deliveries: set[PauseReviewDelivery], directory: Path,
+                             keys: dict[str, object]) -> set[PauseReviewDelivery]:
+    """Match old holds to an accepted continuation with their send log entry."""
+    if not deliveries:
+        return set()
+    recipients = {delivery.recipient for delivery in deliveries}
+    files: dict[str, list[tuple[Path, datetime]]] = {}
+    for key, entry in keys.items():
+        if not isinstance(entry, dict):
+            continue
+        receipt = cast(dict[str, object], entry)
+        if not (receipt.get("once_accepted") or receipt.get("once_confirmed")):
+            continue
+        continuation = key.removeprefix("pause-followup:")
+        prefix, _, reference = continuation.partition(":")
+        recipient, _, since = reference.partition(":")
+        if prefix != "agents-resume" or recipient not in recipients:
+            continue
+        try:
+            paused_at = datetime.fromisoformat(since)
+            if paused_at.tzinfo is None:
+                continue
+        except ValueError:
+            continue
+        suffix = ".closed.md" if key == continuation else ".next.md"
+        digest = hashlib.sha256(continuation.encode()).hexdigest()
+        files.setdefault(recipient, []).append((_pause_root() / (digest + suffix), paused_at))
+    if not files:
+        return set()
+    messages: dict[str, set[LegacyPauseMessage]] = {
+        delivery.key: set() for delivery in deliveries if delivery.recipient in files
+    }
+    hold_names = {PauseFiles(cast("StaffId", recipient), "").path.name for recipient in files}
+    matching_keys: dict[LegacyPauseMessage, set[str]] = {}
+    try:
+        with (directory / "log.jsonl").open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                try:
+                    row = cast(object, json.loads(line))
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                fields = cast(dict[str, object], row)
+                key = fields.get("key")
+                if not isinstance(key, str) or not key.startswith("review:") or fields.get("outcome") != "kept":
+                    continue
+                message = _legacy_pause_message(fields)
+                if message is None or message.file not in hold_names:
+                    continue
+                matching_keys.setdefault(message, set()).add(key)
+                if key in messages:
+                    messages[key].add(message)
+    except OSError:
+        pass
+    released: set[PauseReviewDelivery] = set()
+    for delivery in deliveries:
+        if delivery.recipient not in files:
+            continue
+        hold = PauseFiles(cast("StaffId", delivery.recipient), "").path.name
+        for path, paused_at in files[delivery.recipient]:
+            try:
+                written_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+                contents = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                continue
+            if (_key_marker(_pause_once_key(delivery.key)) in contents
+                    or any(_legacy_message_in_pause(message, paused_at, written_at, contents)
+                           for message in messages[delivery.key]
+                           if message.file == hold and len(matching_keys[message]) == 1)):
+                released.add(delivery)
+                break
+    return released
+
+
+def _legacy_pause_message(row: dict[str, object]) -> LegacyPauseMessage | None:
+    detail, sent, text, native_id = (row.get(field) for field in ("detail", "time", "text", "sender_native_id"))
+    if not (isinstance(detail, str) and isinstance(sent, str) and isinstance(text, str)
+            and isinstance(native_id, str)):
+        return None
+    member, _, path = detail.partition("; held in ")
+    if member.endswith(" is paused") and path:
+        return LegacyPauseMessage(Path(path).name, sent, text, native_id)
+    return None
+
+
+def _legacy_message_in_pause(message: LegacyPauseMessage, paused_at: datetime,
+                             written_at: datetime, contents: str) -> bool:
+    try:
+        sent_at = datetime.fromisoformat(message.sent)
+    except ValueError:
+        return False
+    if sent_at.tzinfo is None or not paused_at <= sent_at <= written_at:
+        return False
+    header = "\n" + _release_header(sent_at.timestamp()) + " ("
+    preview = message.text if message.text.startswith(URGENT_PREFIX) else f"{URGENT_PREFIX} {message.text}"
+    body = "\n".join("   " + line for line in quote_sender_lines(preview).splitlines())
+    expected = f"\n   Sender native id: {message.native_id}\n{body}"
+    separator = "\n" + RELEASED_AT
+    return any((separator + section).startswith(header) and section.rstrip("\n").endswith(expected)
+               for section in ("\n" + contents).split(separator)[1:])
 
 
 def _zone_time(at: datetime, form: str, *, unreadable: str) -> str:
