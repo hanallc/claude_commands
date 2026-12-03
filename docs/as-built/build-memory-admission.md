@@ -353,6 +353,8 @@ The charts draw again at the measured width, so their text keeps its size. The c
 The Free label sets a floor for the chart label column, so a change to the waiting rows does not move the table columns.
 The tooltip has no `Program memory` line; `Past run` starts the chart group.
 The tooltip fits the visible viewport when it opens, its content changes, or the window changes size.
+The Running tooltip uses space above, below, or beside the rows when the viewport has room.
+Machine names in the tooltip use its foreground color.
 The tooltip clips content that exceeds the available height and lets clicks reach the rows beneath it.
 The guest reads the gate process tree's RSS every five seconds.
 The guest sends a sample on the reply pipe when the pipe can accept it immediately.
@@ -390,11 +392,13 @@ One run has one box, so the box memory is the memory of the run (List 864).
 
 The queue keeps the route, job and target on each remote step.
 Without a recorded job, the queue uses the Verify verb or the request kind, in that order.
-While an SSH claim holder does local preparation, Running shows the local step once.
+While an SSH claim holder does local preparation, Running shows one row with the repository and remote job.
+The Machine cell shows the local machine icon and an arrow to the assigned target.
+The Kill action uses the local build reservation.
 After the local reservation ends, Running shows the remote assignment and hides the same run’s held slot.
 The slot still counts toward the memory totals. Launch permission alone gives no proof that the remote worker started.
 The feed uses the recorded session when the run has no unit. The step name can stand alone when the owner is unknown.
-The local Step cell keeps the current step name. A remote Step cell can show the repository and job.
+Other local rows show the current step name. A remote row can show the repository and job.
 The Machine cell shows the execution host.
 Without a memory sample, the chart shows the Stage word when available.
 For a remote row with no sample or Stage word, the chart and tooltip show **no memory reading**.
@@ -2976,13 +2980,16 @@ The Step width calculation excludes waiting names.
 Waiting step names wrap inside that width.
 A hyphenated word stays together and ends in an ellipsis if it exceeds the available width.
 The row tooltip shows the full name.
-A legend under the table shows `Legend:`, then each of the six icons with its name.
-The machine colors apply to SVG symbols and machine names throughout the page.
+A legend under the table shows each target icon with its name.
+AWS uses a cloud icon. The `claude-aws` icon adds a Linux badge.
+The machine colors apply to SVG symbols and to machine names outside the tooltip.
 Emoji use their own colors.
 The `.machine` rules in `memory_live.html` are the one machine color map. `config/memory_feed.conf` sets the colors for `natedev`, `mac`, and `aws`.
 `mac-linux` is the Linux guest on the Mac, so it uses the `mac` color. `hana-aws` and `hana-gpu` are AWS boxes, so they use the `aws` color.
 Every match in the map ignores case, so the hover words `Mac` and `AWS` match their machines.
-The queued heading row has no bar. When the walk has room to the right of the table, the table moves right until the heading shows in full. The label column does not get wider for the heading. The `--queue-heading-gap` CSS property holds the gap between the heading and the table, and `fitWalkDetails` reads it. With no room, the heading ends in an ellipsis and its hover gives the full text.
+The queued heading has space for its text and count. If the Free bar would cover them, it sits below them in the same header.
+The bar keeps the chart scale. The table moves right when there is room for more heading text.
+When space is limited, the heading text ends in an ellipsis. The count stays visible and the tooltip shows the full heading.
 A `Step` cell with a recorded command has the tooltip key `call:<row key>` (List 1093).
 The feed sends the command in parts as `command`: `program`, `verb`, `packages`, `options` and `lists`.
 `memory_feed.command_parts` makes the parts. `--filter`, `--module` and `--skip` values, and the values of a repeated flag, go to `lists`.
@@ -2996,8 +3003,10 @@ The running row tooltip has no `Uses`, `+ Build reserved` or `= In queue cap` li
 The stage line of a row tooltip ends with the share done, such as `Building 830 of 843 units · 98.5%`. There is no separate `Done` line.
 `Step` shows the feed's `title.step`, which uses the build step names from `config/build_steps.conf`.
 The hover shows the starting session under `Caller` and the running row's detail under `Detail`.
+An assigned remote step with a repository, a recorded job, and no unit shows the repository and job in its title.
+Guest gate, scaler, and Mac placements use their own title rules.
 The first line of the name, the progress bar, and the first line of each column share one center line.
-The showrunner and memory amounts stay below that line.
+The showrunner and memory amounts stay below that line. Memory values use a 13 px font.
 The first column shows `building` or `testing` from the recorded progress counter.
 A natedev row shows the stage `waiting` while its nextest step waits for test tokens; its `Done` cell shows `—`.
 The row tooltip gives the full reason, `Waiting for jobserver tokens`.

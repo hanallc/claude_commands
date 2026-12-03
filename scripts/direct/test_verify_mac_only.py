@@ -92,7 +92,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
         assert git is not None
         output = self.root / "parser-results"
         output.mkdir(exist_ok=True)
-        commands = ["set -u", shell_functions(VERIFY, "parse_routing_arguments")]
+        commands = ["set -u", shell_functions(VERIFY, "verify_option_takes_value", "parse_routing_arguments")]
         for index, arguments in enumerate(cases):
             commands.append(
                 f"( CMD={shlex.quote(arguments[0])}; VERIFY_CALL_ENVIRONMENT=(); "

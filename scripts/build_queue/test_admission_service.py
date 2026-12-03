@@ -8553,6 +8553,7 @@ class RoomAndSlotTests(unittest.TestCase):
             self.assertEqual(running.step, "build")
 
     def test_remote_verify_job_keeps_its_place_and_local_preparation_has_one_row(self) -> None:
+        from scripts.build_queue import kill_action
         from scripts.build_queue.placement_test_support import placement_request
         from scripts.build_targets.target_config import PinnedTarget
 
@@ -8582,10 +8583,20 @@ class RoomAndSlotTests(unittest.TestCase):
             server.current_assignments[request.episode] = key
 
             with self.subTest(phase="local preparation"):
+                before, = (step for step in preparing.reading.view.running if step.pid == prep.owner.pid)
+                reservation, = (row for row in preparing.reading.explanation.decided_from.reservations
+                                if row["pid"] == prep.owner.pid)
+                stop = kill_action.candidate(before, reservation, "natedev")
+                self.assertIsInstance(stop, kill_action.KillCandidate)
                 reading = server._placement_reading(preparing.reading)  # pyright: ignore[reportPrivateUsage]
-                places = [(step.step, step.assignment_host) for step in reading.view.running
-                          if step.pid == prep.owner.pid or step.assignment_host == destination.host]
-                self.assertEqual(places, [("build", "")])
+                local, = (step for step in reading.view.running
+                          if step.pid == prep.owner.pid or step.assignment_host == destination.host)
+                self.assertEqual((local.step, local.assignment_host), ("build", ""))
+                self.assertEqual((local.project, local.what, local.route, local.assignment_target),
+                                 ("hana", "hana · test", route, destination.target))
+                self.assertEqual(local.job, before.job)
+                self.assertIn(local, [entry.step for entry in reading.explanation.running])
+                self.assertEqual(kill_action.candidate(local, reservation, "natedev"), stop)
 
             with self.subTest(phase="remote execution"):
                 evidence = execution_identity.ProcessExecution(destination.host, "fixture-boot", 710002, "fixture-start")

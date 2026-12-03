@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, override
 
 from scripts.alerts import switch
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, command_daily_limit
-from scripts.aws_target.gate_pin import NO_PIN, GatePin, command_pin
+from scripts.aws_target.gate_pin import NO_PIN, UNPINNED, GatePin, PinValue, Pinned, command_pin
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue import snapshot_codec as codec
@@ -74,7 +74,7 @@ from scripts.buildlog import repository, store
 from scripts.lib import test_phase
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER, MAC_LINUX_START_UNCONFIRMED
-from scripts.lib.build_steps import gate_job_from_process
+from scripts.lib.build_steps import StepNames, gate_job_from_process, read_step_names
 
 from scripts.build_queue.scope_activity import (
     IdleService, LiveBuildRun, NoLiveBuildRun, NotServiceSlice, RunningServiceJob, WaitingServiceJob, UnmatchedServiceJob,
@@ -2255,11 +2255,40 @@ def repeated_refusal(previous: placement.HostEvidence | None, evidence: placemen
             and replace(previous, observed_at=evidence.observed_at) == evidence)
 
 
+def is_hana_gpu_destination(destination: placement.PlacementDestination) -> bool:
+    return destination.provider == "ssh" and destination.target == "hana-gpu"
+
+
+def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: int,
+                      evidence: placement.HostEvidence | placement.EvidenceNeeded) -> placement.HostEligibility:
+    """Count grants before claim creation and keep slots for claims with pending cleanup."""
+    claims = dict(grants)
+    if isinstance(evidence, placement.FreshHostEvidence):
+        for claim in (*evidence.claims, *evidence.cleanup_claims):
+            _ = claims.setdefault(claim.reference.claim_id, UNPINNED)
+    if isinstance(evidence, placement.HanaGpuHostEvidence):
+        claims.update(evidence.claim_regions)
+    if len(claims) >= slots:
+        return placement.TemporaryExclusion("busy")
+    if not isinstance(region, Pinned):
+        return placement.AllowedHost()
+
+    try:
+        settings = replace(_provider_configuration().read("cloud_gate"), repository_allowed=True)
+        region_limit = settings.whole("hana_gpu_runs_per_region")
+    except (OSError, conf.Unusable) as error:
+        return placement.EvidenceNeeded(str(error))
+    if sum(held == region for held in claims.values()) >= region_limit:
+        return placement.TemporaryExclusion("busy")
+    return placement.AllowedHost()
+
+
 def same_remote_resource(first: placement.PlacementDestination, second: placement.PlacementDestination) -> bool:
-    """Return whether two remote destinations share one target and an overlapping scope."""
+    """Check if the queue must grant these destinations one at a time."""
     from scripts.mac_test.mac_test import scopes_overlap
 
     return (first.provider == second.provider and first.target == second.target
+            and not is_hana_gpu_destination(first)
             and scopes_overlap(first.scope, second.scope, mac=first.provider == "mac"))
 
 
@@ -5124,7 +5153,12 @@ class AdmissionServer:
     def _placement_reading(self, reading: records.QueueRead) -> records.QueueRead:
         reading = self._local_placement_reading(self._placement_wait_reading(reading))
         remote: list[records.RunningStep] = []
-        local_owners = {(row["pid"], row["start_time"]) for row in reading.explanation.decided_from.reservations}
+        local_indices = (index for index, entry in enumerate(reading.explanation.running)
+                         if gate.running_has_reservation(entry.step))
+        local_owners = {(row["pid"], row["start_time"]): index for row, index in
+                        zip(reading.explanation.decided_from.reservations, local_indices, strict=True)}
+        preparations: dict[int, records.RunningStep] = {}
+        preparation_names = None
         # The build runs whose current step runs on another machine (List 718).
         remote_runs: set[tuple[int, str]] = set()
         now = self.clock.now()
@@ -5155,11 +5189,6 @@ class AdmissionServer:
                 continue
             guest = assignment.destination.target == "mac-linux"
             holder = saved.holder
-            # The local preparation reserves memory under the same process that holds the remote claim.
-            if (assignment.destination.provider == "ssh" and not guest
-                    and isinstance(holder, placement.ClaimHolderIdentity) and holder.host == self.host
-                    and (holder.pid, holder.start_time) in local_owners):
-                continue
             identity = self._placement_identity(request)
             job = identity.job
             kind = request.constraints.command_kind
@@ -5168,6 +5197,25 @@ class AdmissionServer:
                     job = StepJob(identity.verify.verb)
                 elif isinstance(kind, str):
                     job = StepJob(kind)
+            project = gate.step_project(request.profile.repo)
+            # The process that holds the remote claim also reserves memory for local preparation.
+            if (assignment.destination.provider == "ssh" and not guest
+                    and isinstance(holder, placement.ClaimHolderIdentity) and holder.host == self.host
+                    and (index := local_owners.get((holder.pid, holder.start_time))) is not None):
+                if current:
+                    local_step = reading.view.running[index]
+                    title = local_step.what
+                    if project and isinstance(job, StepJob):
+                        if preparation_names is None:
+                            try:
+                                preparation_names = read_step_names()
+                            except conf.Unusable:
+                                preparation_names = StepNames({})
+                        title = f"{project} · {preparation_names.shown(job.step)}"
+                    # Kill uses the local job from the reservation.
+                    preparations[index] = replace(local_step, project=project, route=request.route,
+                                                  assignment_target=assignment.destination.target, what=title)
+                continue
             permission = saved.permission
             consumed = (current and self.current_assignments.get(assignment.episode) == key
                         and isinstance(permission, placement.PermissionConsumed))
@@ -5202,7 +5250,7 @@ class AdmissionServer:
             remote.append(records.RunningStep(identity.session_id, identity.name, identity.step or request.profile.step,
                 identity.folder or request.profile.worktree, 0, records.RemoteMemoryUnavailable("remote memory is unavailable"),
                 pid=pid, started_at=consumed_at,
-                unit=identity.unit, project=gate.step_project(request.profile.repo), execution=evidence,
+                unit=identity.unit, project=project, execution=evidence,
                 assignment_host=assignment.destination.host, verify=identity.verify,
                 assignment_target=assignment.destination.target,
                 placement_candidates=saved.placement_candidates or self._placement_candidate_reading(request),
@@ -5214,7 +5262,7 @@ class AdmissionServer:
                         or guest and consumed and assignment.episode in self.bumps.moves) else "",
                 what=identity.what,
                 owner_run=(_live_run(request.run) if isinstance(request.run, wire.RunIdentity) else NoLiveBuildRun())))
-        if not remote:
+        if not remote and not preparations:
             return reading
 
         def elsewhere(step: records.RunningStep) -> bool:
@@ -5224,8 +5272,10 @@ class AdmissionServer:
 
         explained = tuple(records.ExplainedRunningStep(step, records.AdmissionTimeNotRecorded(), 0, 0, 0,
             owner=records.execution_group(step, str(index))) for index, step in enumerate(remote))
-        local = tuple(step for step in reading.view.running if not elsewhere(step))
-        local_explained = tuple(entry for entry in reading.explanation.running if not elsewhere(entry.step))
+        local = tuple(preparations.get(index, step) for index, step in enumerate(reading.view.running)
+                      if not elsewhere(step))
+        local_explained = tuple(replace(entry, step=preparations[index]) if index in preparations else entry
+                                for index, entry in enumerate(reading.explanation.running) if not elsewhere(entry.step))
         return replace(reading, view=replace(reading.view, running=(*local, *remote)),
             explanation=replace(reading.explanation, running=(*local_explained, *explained)))
 
@@ -6996,6 +7046,8 @@ done
         """
         from scripts.mac_test.mac_test import scopes_overlap
 
+        if is_hana_gpu_destination(destination):
+            return allowed
         retained = tuple((attempt.provider, report.received_at) for attempt in self.assignments.values()
             for report in (attempt.terminal_report,)
             if isinstance(attempt.state, placement.ClosedAssignment)
@@ -7704,6 +7756,14 @@ done
             if (saved := self.assignments.get(key)) is not None
             and saved.assignment.destination.provider == "mac"
             and isinstance(self._assignment_state(saved, keys), placement.CurrentAssignment)]
+        gpu_grants: dict[str, PinValue] = {}
+        for episode, attempt_key in self.current_assignments.items():
+            saved = self.assignments.get(attempt_key)
+            if (saved is not None and isinstance(saved.state, placement.CurrentAssignment)
+                    and is_hana_gpu_destination(saved.assignment.destination)):
+                submitted = self.placement_requests.get(episode)
+                gpu_grants[placement.assigned_claim_reference(saved.assignment).claim_id] = (
+                    submitted.constraints.hana_gpu_region if submitted is not None else UNPINNED)
         removed: set[str] = set()
         pending_remote_starts = set(inputs.pending_remote_starts)
         cargo_folders = dict(inputs.cargo_folders)
@@ -7789,6 +7849,17 @@ done
                         and not self._mac_assignment_allows_handoff(saved, destination.scope, request.purpose, keys)
                         for saved in open_mac_assignments):
                     continue
+                hana_gpu = is_hana_gpu_destination(destination)
+                if hana_gpu:
+                    gpu_key = self.placement_host_keys.get((request.episode, destination))
+                    capacity = hana_gpu_capacity(request.constraints.hana_gpu_region, gpu_grants, policy.gpu_tests.slots,
+                        self.host_evidence(gpu_key) if gpu_key is not None else
+                        placement.EvidenceNeeded(placement.TARGET_READING_UNAVAILABLE))
+                    if not isinstance(capacity, placement.AllowedHost):
+                        self.placement_eligibility[request.episode] = tuple(
+                            replace(item, eligibility=capacity) if item.destination == destination else item
+                            for item in self.placement_eligibility[request.episode])
+                        continue
                 key = self.placement_host_keys.get((request.episode, destination)) if mac else None
                 floor = self._mac_key_floor(key) if key is not None else None
                 with self.mac_recovery_lock if mac else nullcontext():
@@ -7800,6 +7871,8 @@ done
                             for item in self.placement_eligibility[request.episode])
                         continue
                     assignment = self._new_assignment(request, destination, remote_start_hold_seconds)
+                if hana_gpu:
+                    gpu_grants[placement.assigned_claim_reference(assignment).claim_id] = request.constraints.hana_gpu_region
                 taken.append(destination)
                 if isinstance(request.purpose, placement.SpeculativeCopy):
                     held_copy_destinations.append(candidate.destination)

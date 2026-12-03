@@ -1864,7 +1864,7 @@ process.stdout.write($("leftover-rows").innerHTML);
               mock.patch.object(time, "time", return_value=now)):
             return memory_feed.reading()
 
-    def test_unitless_gpu_and_scaler_runs_show_once_in_running(self) -> None:
+    def unitless_gpu_and_scaler_pages(self) -> tuple[memory_feed.MemoryPage, memory_feed.MemoryPage]:
         # Run 10 from the Dec 2 21:46 EST view. Omit the approval text from the Verify call.
         now = 1796265980.1695676
         memory = admission_records.RemoteMemoryUnavailable("remote memory is unavailable")
@@ -1910,6 +1910,16 @@ process.stdout.write($("leftover-rows").innerHTML);
         with mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(now, ())):
             page = memory_feed.reading()
 
+        job_step = replace(gpu, job=StepJob("test"), route=target_config.PinnedTarget("hana-gpu"), assignment_target="hana-gpu")
+        with_job = replace(reading, view=replace(reading.view, running=(linus, job_step)),
+            explanation=replace(reading.explanation, running=(explained[0], replace(explained[1], step=job_step))))
+        reply = wire.encode_reply(wire.ViewReply(with_job))
+        queue_snapshot.write_view_snapshot(directory, now, now, reply.encode())
+        with mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(now, ())):
+            return page, memory_feed.reading()
+
+    def test_unitless_gpu_and_scaler_runs_show_once_in_running(self) -> None:
+        page, with_job = self.unitless_gpu_and_scaler_pages()
         payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
         tips, table = self.render_assignment_table(payload)
         showrunner, = (row for row in page["walk"] if row.get("machine") == "claude-aws")
@@ -1925,18 +1935,42 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertIn("Memory  no memory reading", hover)
         self.assertNotIn("Targets", hover)
 
-        job_step = replace(gpu, job=StepJob("test"), route=target_config.PinnedTarget("hana-gpu"), assignment_target="hana-gpu")
-        with_job = replace(reading, view=replace(reading.view, running=(linus, job_step)),
-            explanation=replace(reading.explanation, running=(explained[0], replace(explained[1], step=job_step))))
-        reply = wire.encode_reply(wire.ViewReply(with_job))
-        queue_snapshot.write_view_snapshot(directory, now, now, reply.encode())
-        with mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(now, ())):
-            page = memory_feed.reading()
+        page = with_job
         row, = (row for row in page["walk"] if row.get("machine") == "hana-gpu")
         payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
-        _tips, table = self.render_assignment_table(payload)
+        tips, table = self.render_assignment_table(payload)
         self.assertEqual(table.count(f'data-tip="row:{row.get("key")}" tabindex="0"'), 1)
         self.assertIn('<span class="cell-text">hana · test</span>', table)
+        hover = tips["walk"][page["walk"].index(row)]
+        self.assertEqual(hover[0], "hana · test  running 39m")
+        self.assertEqual([line for line in "\n".join(hover).splitlines() if "builds" in line], ["Caller  builds"])
+
+    def gpu_preparation_page(self) -> memory_feed.MemoryPage:
+        base = reservation_reading(project="hana")
+        local, = base.view.running
+        entry, = base.explanation.running
+        step = replace(local, step="build", session_name="builds", what="hana · test",
+            route=target_config.PinnedTarget("hana-gpu"), assignment_target="hana-gpu",
+            started_at=base.explanation.now - 90)
+        reading = replace(base, view=replace(base.view, running=(step,)),
+            explanation=replace(base.explanation, running=(replace(entry, step=step),)))
+        now = reading.explanation.now
+        directory = self.root / "buildlog" / "admission"
+        publish_fixture_view(directory, reading, now)
+        with (mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(now, ())),
+              mock.patch.object(memory_feed, "host_name", return_value="natedev")):
+            return memory_feed.reading()
+
+    def test_local_gpu_preparation_shows_the_remote_job_and_destination(self) -> None:
+        page = self.gpu_preparation_page()
+        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+        _tips, table = self.render_assignment_table(payload)
+        self.assertIn('<span class="cell-text">hana · test</span>', table)
+        self.assertIn('→ <span class="machine" data-machine="hana-gpu">hana-gpu</span>', table)
+        self.assertIn('class="machine machine-icon run" data-machine="natedev"', table)
+        row, = page["walk"]
+        self.assertTrue(row.get("kill_ref"))
+        self.assertEqual(len(re.findall(r'<tr[^>]* data-tip="row:[^"]+"', table)), 1)
 
     def test_remote_gpu_row_replaces_its_released_preparation_hold(self) -> None:
         with AdmissionFixture() as fixture:
@@ -5495,6 +5529,11 @@ const refresh = createPageRefresh(tick);
             (("verify", "final", "sample", "--local", "creates a Linux install"),
              {"program": "verify", "verb": "final", "packages": ["sample"],
               "options": [("--local", "creates a Linux install")], "lists": []}),
+            (("verify", "example", "--target", "hana-gpu", "--box-type", "g4dn.2xlarge", "--region", "eu-south-1",
+              "--outside-daily-limit", "Nate approved this run"),
+             {"program": "verify", "verb": "example", "packages": [],
+              "options": [("--target", "hana-gpu"), ("--box-type", "g4dn.2xlarge"), ("--region", "eu-south-1"),
+                          ("--outside-daily-limit", "Nate approved this run")], "lists": []}),
         )
         for words, expected in cases:
             with self.subTest(words=words):

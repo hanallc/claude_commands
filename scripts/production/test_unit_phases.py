@@ -2753,10 +2753,10 @@ class UnitPhasesTests(unittest.TestCase):
         self.assertIn("**second** — idle", resumed)
         self.assertNotIn("The unit is paused", resumed)
         for activity, hold, expected, detached in (("busy", "", "busy", False), ("shell", "", "busy", False),
-                ("busy", "pause", "paused", False), ("busy", "exit", "exited", False),
+                ("busy", "pause", "paused", False), ("busy", "exit", "busy", False),
                 ("idle", "", "busy", True), ("busy", "", "busy", True),
                 ("starting", "", "busy", False), ("starting", "", "busy", True),
-                ("starting", "pause", "paused", True), ("starting", "exit", "exited", True)):
+                ("starting", "pause", "paused", True), ("starting", "exit", "busy", True)):
             with self.subTest(activity=activity, hold=hold):
                 _ = staff.resume(first.id)
                 if hold == "pause":
