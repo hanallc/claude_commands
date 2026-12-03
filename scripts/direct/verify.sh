@@ -397,9 +397,10 @@ parse_routing_arguments() {
 }
 
 
+# The queue reads this case pattern to find the options that take a value.
 verify_option_takes_value() {
     case "$1" in
-        --tree|--test|--name|--run-ignored|--features|--filter|--bin|--example|--target|--env|--fetch|--mac|--local)
+        --tree|--test|--name|--run-ignored|--features|--filter|--bin|--example|--target|--env|--fetch|--mac|--local|--box-type|--region|--outside-daily-limit)
             return 0 ;;
         *) return 1 ;;
     esac
@@ -435,10 +436,13 @@ parse_command_arguments() {
                 fi
                 ignored_only=1
                 COMMAND_ARGS+=("$1" "$2"); shift 2 ;;
-            --features|--filter|--bin|--example|--target|--env|--fetch|--mac|--local)
-                [[ $# -ge 2 ]] || { command_help "$CMD" >&2; exit 2; }
-                COMMAND_ARGS+=("$1" "$2"); shift 2 ;;
-            --*) COMMAND_ARGS+=("$1"); shift ;;
+            --*)
+                if verify_option_takes_value "$1"; then
+                    [[ $# -ge 2 ]] || { command_help "$CMD" >&2; exit 2; }
+                    COMMAND_ARGS+=("$1" "$2"); shift 2
+                else
+                    COMMAND_ARGS+=("$1"); shift
+                fi ;;
             *)
                 [[ -z "$VERIFY_PACKAGE" ]] || { command_help "$CMD" >&2; exit 2; }
                 VERIFY_PACKAGE=$1; shift ;;

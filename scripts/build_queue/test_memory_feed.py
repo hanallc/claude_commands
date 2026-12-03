@@ -5418,6 +5418,11 @@ const refresh = createPageRefresh(tick);
             (("verify", "final", "sample", "--local", "creates a Linux install"),
              {"program": "verify", "verb": "final", "packages": ["sample"],
               "options": [("--local", "creates a Linux install")], "lists": []}),
+            (("verify", "example", "--target", "hana-gpu", "--box-type", "g4dn.2xlarge", "--region", "eu-south-1",
+              "--outside-daily-limit", "Nate approved this run"),
+             {"program": "verify", "verb": "example", "packages": [],
+              "options": [("--target", "hana-gpu"), ("--box-type", "g4dn.2xlarge"), ("--region", "eu-south-1"),
+                          ("--outside-daily-limit", "Nate approved this run")], "lists": []}),
         )
         for words, expected in cases:
             with self.subTest(words=words):
