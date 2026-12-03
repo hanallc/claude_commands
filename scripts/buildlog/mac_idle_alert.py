@@ -62,7 +62,7 @@ class SavedAlert(TypedDict):
     since: float
     changed: float
     waiting: int
-    cause: Literal["blocked", "claim_idle", "free", "disk", ""]
+    cause: Literal["blocked", "claim_idle", "free", "disk", "mirror_busy", ""]
     holder: str
     detail: str
     until: float
@@ -99,7 +99,7 @@ def read_alert(path: Path) -> SavedAlert | NoSavedAlert | UnreadableAlert:
             return UnreadableAlert(f"invalid {field}")
     if row.get("state") not in ("busy", "idle", "unreachable", "unreadable"):
         return UnreadableAlert("invalid state")
-    if row.get("cause") not in ("blocked", "claim_idle", "free", "disk", ""):
+    if row.get("cause") not in ("blocked", "claim_idle", "free", "disk", "mirror_busy", ""):
         return UnreadableAlert("invalid cause")
     waiting = row.get("waiting")
     if type(waiting) is not int or waiting < 0:
@@ -122,6 +122,10 @@ def clock_text(at: float, zone: ZoneInfo, *, include_zone: bool = False) -> str:
         return datetime.fromtimestamp(at, zone).strftime("%H:%M %Z" if include_zone else "%H:%M")
     except (OSError, OverflowError, ValueError):
         return "unknown time"
+
+
+def mirror_busy_text(repository: str, until: float, zone: ZoneInfo) -> str:
+    return f"busy (mirror-busy backoff for {display_field(repository)}) until {clock_text(until, zone)}"
 
 
 class BlockText(Enum):
@@ -166,6 +170,10 @@ def alert_line(path: Path, now: float, zone: ZoneInfo, *, block: BlockText = Blo
     admission_error = saved.get("admission_error", "")
     query_reason = f"admission query failed: {display_field(admission_error)}" if admission_error else ""
     quiet = f"MAC IDLE WATCH: {query_reason}." if query_reason else None
+    if saved["cause"] == "mirror_busy":
+        if saved["until"] <= now or (live_agrees is not None and not live_agrees(saved)):
+            return quiet
+        return f"MAC IDLE WATCH: {mirror_busy_text(saved['detail'], saved['until'], zone)}."
     if saved["state"] == "busy" or saved["waiting"] == 0:
         return quiet
     waiting = saved["waiting"]

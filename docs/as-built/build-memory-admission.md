@@ -1920,6 +1920,9 @@ GPU slot waits use the same shape with a `_gpu_slot` field.
 Repository run limits use `max_runs.<machine>.<repository>` in `build_admission.conf`.
 An absent key sets no repository run limit.
 A value of zero holds new runs on that machine.
+A run limit holds only candidates on that machine.
+When another machine can take the step, placement uses its usual checks and reports its wait cause.
+A step behind the head keeps that order while its local run limit is full.
 `max_runs.natedev.hana` permits one Hana Verify run at a time on natedev.
 `max_runs.natedev.cargo-liner` permits one cargo-liner Verify run at a time on natedev.
 Verify asks for placement first and takes no slot before it.

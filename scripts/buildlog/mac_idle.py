@@ -32,7 +32,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 if TYPE_CHECKING:
     from scripts.build_queue import admission_records
     from scripts.direct import step_record
-    from scripts.mac_test import mac_test
+    from scripts.mac_test import eligibility, mac_test
     from scripts.buildlog import mac_idle_alert
     from zoneinfo import ZoneInfo
     from scripts.message.unit_labels import UnitLabels
@@ -349,7 +349,7 @@ def fresh_work_on_host(paths: MacIdlePaths, claims: tuple[mac_test.HeldClaim, ..
 
 
 def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
-             ) -> NatedevJobOnMac | IdleMac | MacUnreachable | MacStateUnreadable:
+             ) -> NatedevJobOnMac | IdleMac | MacUnreachable | MacStateUnreadable | eligibility.MirrorBusyBackoff:
     """Read saved work before checking claim owners. Do not contact the Mac."""
     from scripts.mac_test import eligibility, mac_test
 
@@ -383,6 +383,9 @@ def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
         if until > now:
             return MacUnreachable(until)
         if failed_at is None:
+            mirror_busy = eligibility.active_mirror_busy(paths.mac_state, now)
+            if mirror_busy is not None:
+                return mirror_busy
             if not isinstance(block, mac_test.NoMacBlock):
                 return IdleReservation("blocked", block.holder, block.reason, block.delivery, live)
             if live:
@@ -407,7 +410,11 @@ def live_state_agrees(saved: mac_idle_alert.SavedAlert, now: float) -> bool:
     The saved reading can be one sample old. In that time a block can end or a claim can start work.
     The live read uses only local files and never contacts the Mac.
     """
+    from scripts.mac_test import eligibility
+
     live = mac_work(watch_paths(), now)
+    if saved["cause"] == "mirror_busy":
+        return live == eligibility.MirrorBusyBackoff(saved["detail"], saved["until"])
     if saved["state"] == "unreachable":
         return isinstance(live, MacUnreachable)
     if saved["cause"] in ("blocked", "claim_idle"):
@@ -509,7 +516,7 @@ def calls_past_wait_limit(paths: MacIdlePaths, calls: tuple[VerifyCall, ...], no
 
 def watch_once(paths: MacIdlePaths, now: float) -> None:
     """Save the one idle reading, notify its outage and repair free-Mac waits."""
-    from scripts.mac_test import mac_test
+    from scripts.mac_test import eligibility, mac_test
 
     paths.state.mkdir(parents=True, exist_ok=True)
     with (paths.state / "watch.lock").open("a+") as lock:
@@ -529,7 +536,10 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
             "waiting": len(calls), "cause": "", "holder": "", "detail": "", "until": 0.0,
             "messaged": False}
         kept: mac_idle_alert.SavedAlert | None = None
-        if isinstance(reading, NatedevJobOnMac):
+        if isinstance(reading, eligibility.MirrorBusyBackoff):
+            idle_file.unlink(missing_ok=True)
+            saved["cause"], saved["detail"], saved["until"] = "mirror_busy", reading.repository, reading.until
+        elif isinstance(reading, NatedevJobOnMac):
             idle_file.unlink(missing_ok=True)
         else:
             idle = read_record(idle_file)
@@ -570,7 +580,7 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
                         label = labels.get(reading.delivery.name)
                         saved["holder"] = label.session if label is not None else reading.holder
                     write_record(idle_file, {"since": since, "owner": owner})
-        if any(call.local_reason == "disk" for call in calls):
+        if saved["cause"] != "mirror_busy" and any(call.local_reason == "disk" for call in calls):
             # Disk is the cause only when no other step waits for the free Mac.
             if saved["cause"] == "free" and all(call.local_reason == "disk" for call in calls):
                 saved["cause"] = "disk"

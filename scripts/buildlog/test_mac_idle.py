@@ -417,6 +417,22 @@ done
 
         self.assertEqual(mac_idle.mac_work(self.paths, 1240), mac_idle.FreeMac(0))
 
+    def test_active_mirror_busy_backoff_suppresses_the_idle_alert(self) -> None:
+        mac_idle.watch_once(self.paths, 1240)
+        zone = ZoneInfo("UTC")
+        self.assertIn("MAC IDLE", mac_idle.view_alert_line(1240, zone) or "")
+        _ = eligibility.mirror_busy_path("fixture/hana").write_text("1500")
+        self.assertIsNone(mac_idle.view_alert_line(1240, zone))
+
+        with mock.patch.object(mac_idle, "notify_outage") as notify:
+            mac_idle.watch_once(self.paths, 1240)
+            notify.assert_not_called()
+        line = mac_idle.view_alert_line(1240, zone)
+        self.assertEqual(line, "MAC IDLE WATCH: busy (mirror-busy backoff for fixture/hana) until 00:25.")
+        self.assertFalse((self.paths.state / "idle.json").exists())
+        self.assertIsNone(mac_idle.view_alert_line(1500, zone))
+        self.assertEqual(mac_idle.mac_work(self.paths, 1500), mac_idle.FreeMac())
+
     def test_running_mac_ci_takes_precedence_over_a_failed_probe_after_backoff(self) -> None:
         _ = (self.paths.mac_state / "failed_probe").write_text("failed\n")
         _ = (self.paths.mac_state / "unreachable_until").write_text("1180\n")

@@ -13390,6 +13390,62 @@ class VerifyRunSlotTests(unittest.TestCase):
             self.assertEqual(slot.repository, "fixture")
             self.assertEqual(slot.use, service.PendingVerifyGrants(frozenset({local.grant.reservation})))
 
+    def test_mac_can_take_a_run_held_by_its_natedev_limit(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
+
+        with PlacementFixture() as fixture:
+            self.configure(fixture, 1)
+            first = self.verify_step(fixture)
+            fixture.release(self.grant(fixture, first).grant)
+            fixture.allow_next_start()
+            peer = self.verify_step(fixture)
+            mac, = placement_request(fixture).constraints.candidates
+            mac_request = replace(peer, constraints=replace(peer.constraints, candidates=(mac,)))
+            _ = publish_candidate(fixture, mac_request, placement.TemporaryExclusion("busy"))
+            peer = replace(peer, constraints=replace(peer.constraints, candidates=(*peer.constraints.candidates, mac)))
+            reply, = fixture.connect(peer).replies()
+            self.assertIsInstance(reply, wire.PlacementWait)
+            assert isinstance(reply, wire.PlacementWait)
+            self.assertEqual(reply.wait, wire.PlacementResourceWait(
+                mac.destination.target, "busy", placement.ResourceHolderUnknown()))
+
+            fixture.clock.advance(1)
+            _ = publish_candidate(fixture, mac_request)
+            reply, = fixture.connect(peer).replies()
+            self.assertIsInstance(reply, wire.Assignment)
+            assert isinstance(reply, wire.Assignment)
+            self.assertEqual(reply.assignment.destination, mac.destination)
+            self.assertNotIn(peer.episode, fixture.server.reservations)
+            self.assertEqual(len(fixture.server.verify_run_slots), 1)
+
+    def test_a_run_behind_the_head_does_not_pass_it_on_the_mac(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
+
+        with PlacementFixture() as fixture:
+            self.configure(fixture, 1)
+            first = self.verify_step(fixture)
+            fixture.release(self.grant(fixture, first).grant)
+            fixture.allow_next_start()
+            head = self.verify_step(fixture)
+            reply, = fixture.connect(head).replies()
+            assert isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.Wait)
+            reason = reply.wait.reason
+            self.assertEqual(reason.cause if isinstance(reason, records.HeadAdmissionStatus) else reason,
+                             records.RunLimitWait(1, 1, "fixture", fixture.server.host))
+
+            fixture.clock.advance(1)
+            peer = self.verify_step(fixture)
+            mac, = placement_request(fixture).constraints.candidates
+            _ = publish_candidate(fixture, replace(peer, constraints=replace(peer.constraints, candidates=(mac,))))
+            peer = replace(peer, constraints=replace(peer.constraints, candidates=(*peer.constraints.candidates, mac)))
+            reply, = fixture.connect(peer).replies()
+            self.assertIsInstance(reply, wire.PlacementWait)
+            assert isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.Wait)
+            reason = reply.wait.reason
+            self.assertIsInstance(reason.cause if isinstance(reason, records.HeadAdmissionStatus) else reason,
+                                  records.BehindHead)
+            self.assertNotIn(peer.episode, fixture.server.current_assignments)
+
     def test_returned_local_grant_releases_only_an_unused_run_slot(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
 

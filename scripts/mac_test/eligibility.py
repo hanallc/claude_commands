@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Literal, NewType, Protocol, cast
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from scripts.build_targets import target_config
 from scripts.buildlog import repository, store
@@ -411,12 +411,31 @@ def mirror_busy_path(repository: str, target: str = "mac") -> Path:
     return state_directory(target) / f"mirror-busy-{quote(repository, safe='')}.until"
 
 
-def read_mirror_busy(now: float, repository: str, target: str = "mac") -> BackoffState:
+def mirror_busy_until(path: Path, now: float) -> float | None:
     try:
-        until = float(mirror_busy_path(repository, target).read_text(encoding="utf-8"))
+        until = float(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return NO_BACKOFF
-    return ACTIVE_BACKOFF if math.isfinite(until) and until > now else NO_BACKOFF
+        return None
+    return until if math.isfinite(until) and until > now else None
+
+
+def read_mirror_busy(now: float, repository: str, target: str = "mac") -> BackoffState:
+    until = mirror_busy_until(mirror_busy_path(repository, target), now)
+    return ACTIVE_BACKOFF if until is not None else NO_BACKOFF
+
+
+@dataclass(frozen=True)
+class MirrorBusyBackoff:
+    repository: str
+    until: float
+
+
+def active_mirror_busy(directory: Path, now: float) -> MirrorBusyBackoff | None:
+    """Read the active mirror backoff with the latest end time."""
+    return max((MirrorBusyBackoff(unquote(path.name[len("mirror-busy-"):-len(".until")]), until)
+                for path in directory.glob("mirror-busy-*.until")
+                if (until := mirror_busy_until(path, now)) is not None),
+               key=lambda backoff: (backoff.until, backoff.repository), default=None)
 
 
 @dataclass(frozen=True)
