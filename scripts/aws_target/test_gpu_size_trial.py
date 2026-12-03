@@ -1975,10 +1975,14 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         other_price = '0.30'
         latest_price = '0.260000'
         save = cloud_gate.save
+        failed_write = False
 
         def save_launch(path: Path, fields: dict[str, object]) -> None:
-            if (case in ('report write fails', 'describe time write fails') and path.name == 'launch.json'
-                    and 'launched_at' in fields):
+            nonlocal failed_write
+            if path.name == 'launch.json' and 'launched_at' in fields and (
+                    case in ('report write fails', 'describe time write fails')
+                    or case == 'describe time write retries' and not failed_write):
+                failed_write = True
                 raise OSError('The fixture could not write the launch report')
             save(path, fields)
 
@@ -1997,9 +2001,11 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             ('unreadable launch time and no price for the launched zone', region + 'c', ''),
             ('report write fails', zone, ''),
             ('describe time write fails', zone, price),
+            ('describe time write retries', zone, price),
         )
         for case, launched_zone, launched_price in cases:
             with self.subTest(case=case):
+                failed_write = False
                 self.fake.zone_prices[region, size] = {region + 'a': Decimal(other_price), zone: Decimal(price)}
                 self.fake.subnet_zones['subnet-' + zone] = launched_zone
                 instance = f'i-fixture-{len(self.fake.launches) + 1}'
@@ -2015,6 +2021,8 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                     self.fake.described_launch_times = [None, aws_time]
                 if case == 'describe time write fails':
                     self.fake.described_launch_times = [aws_time]
+                if case == 'describe time write retries':
+                    self.fake.described_launch_times = [aws_time, aws_time]
                 if case == 'unreadable launch time and no price for the launched zone':
                     self.fake.launch_time = 'invalid AWS timestamp'
                 start = len(self.fake.events)
@@ -2029,7 +2037,8 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 expected: dict[str, object] = {'region': region, 'zone': launched_zone}
                 if case != 'report write fails':
                     expected['instance'] = instance
-                if case in ('AWS launch time', 'first describe has the launch time', 'later describe has the launch time'):
+                if case in ('AWS launch time', 'first describe has the launch time', 'later describe has the launch time',
+                            'describe time write retries'):
                     expected['launched_at'] = launched_at
                 if launched_price:
                     expected['spot_price'] = {'usd_per_hour': launched_price, 'zone': launched_zone}

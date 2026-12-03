@@ -9,7 +9,7 @@ import argparse
 import inspect
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, ExitStack, redirect_stdout, suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
@@ -2053,12 +2053,16 @@ class GpuLaunchTimeRecorder:
                 for instance in ledger.rows(group, 'Instances'):
                     if instance.get('InstanceId') != pending.instance:
                         continue
-                    launched_at = gpu_launch_timestamp(instance.get('LaunchTime'))
-                    if launched_at != 'unreported':
+                    if 'launched_at' not in pending.report:
+                        launched_at = gpu_launch_timestamp(instance.get('LaunchTime'))
+                        if launched_at == 'unreported':
+                            continue
+                        pending = replace(pending, report=dict(pending.report, launched_at=launched_at))
+                        self.pending = pending
+                    with suppress(OSError):
+                        cloud_gate.save(pending.path, pending.report)
                         self.pending = 'idle'
-                        with suppress(OSError):
-                            cloud_gate.save(pending.path, dict(pending.report, launched_at=launched_at))
-                        return
+                    return
 
 
 def online_gpu_attempt_id(online: dict[str, object], size: str) -> str:
