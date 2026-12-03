@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from scripts.review_links.browser_test_support import assert_status_states
 from scripts.build_queue import admission_records, admission_service, execution_identity, limits_view, placement, queue_evidence, queue_wait
-from scripts.build_queue.remote_use import BoxCpu, CpuNotReported, NOT_READ
+from scripts.build_queue.remote_use import BoxCpu, CpuNotReported, NOT_READ, PidNotReported, RemoteUse, UnknownUse
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue.test_queue_view import with_converted_executions
 
@@ -78,7 +78,7 @@ from scripts.production.gate import SuiteMode
 from scripts.review_links import staff_names
 from scripts.lint import memory_admit as gate
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
-from scripts.mac_test.claim_state import RepositoryScope
+from scripts.mac_test.claim_state import WHOLE_MAC, RepositoryScope
 from scripts.message.session_send_test_support import forbid_real_sender
 
 
@@ -1864,34 +1864,79 @@ process.stdout.write($("leftover-rows").innerHTML);
               mock.patch.object(time, "time", return_value=now)):
             return memory_feed.reading()
 
-    def test_unitless_ssh_run_without_memory_shows_in_running(self) -> None:
-        now = captured_reading().explanation.now
-        candidates = (placement.CandidateEligibility(placement.PlacementDestination(
-            "ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana")), placement.AllowedHost()),)
-        step = admission_records.RunningStep("fixture-gpu", "builds", "nextest", "/fixture/hana/gpu", 0,
-            admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
-            pid=admission_records.PidNotRecorded(), project="hana", started_at=now - 30,
-            assignment_host="hana-gpu", placement_candidates=candidates,
-            execution=execution_identity.ExecutionEvidenceUnavailable("execution evidence is unavailable", now),
-            remote_use=NOT_READ, route=admission_records.DIRECT_CARGO, job=GATE_JOB_NOT_RECORDED)
-        reading = captured_reading(running=(step,))
+    def test_unitless_gpu_and_scaler_runs_show_once_in_running(self) -> None:
+        # Run 10 from the Dec 2 21:46 EST view. Omit the approval text from the Verify call.
+        now = 1796265980.1695676
+        memory = admission_records.RemoteMemoryUnavailable("remote memory is unavailable")
+        gpu_destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu",
+            RepositoryScope("hana", "https://github.com/hanallc/hana"), slot=1)
+        gpu = admission_records.RunningStep("51505394-82db-43d3-a528-136f4ee38d7a", "builds", "nextest",
+            "/home/natepiano/worktrees/hana/chana/gpu", 0, memory,
+            pid=admission_records.PidNotRecorded(), project="hana", started_at=1796263642.4159706,
+            assignment_host="hana-gpu", placement_candidates=(
+                placement.CandidateEligibility(gpu_destination, placement.AllowedHost()),),
+            execution=execution_identity.ExecutionEvidenceUnavailable("execution evidence is unavailable", 1796265980.176653),
+            remote_use=NOT_READ, route=admission_records.DIRECT_CARGO, job=GATE_JOB_NOT_RECORDED,
+            verify=admission_records.VerifyCall("test",
+                "verify test hana_mimesis_tools --test shader_variants --target hana-gpu", 1, 1),
+            owner_run=LiveBuildRun(3360211, "156495709", 0.0))
+
+        # The Dec 2 18:02 EST view records the Linus showrunner with an empty unit.
+        scaler = placement.PlacementDestination("scaler", "claude-aws", "claude-aws", WHOLE_MAC)
+        linus = admission_records.RunningStep("96b016bf-87cf-4a19-af7a-77425852c2e2", "linus", "gate",
+            "/session/natedev/copies-source/source", 0, memory,
+            pid=admission_records.PidNotRecorded(), started_at=1796252513.3196673,
+            assignment_host="claude-aws", assignment_target="claude-aws", placement_candidates=(
+                placement.CandidateEligibility(scaler, placement.AllowedHost()),),
+            gate_targets=placement.GateTargets(("claude-aws", "mac-linux", "natedev"), ()),
+            execution=execution_identity.ExecutionEvidenceUnavailable("execution evidence is unavailable", 1796252532.6684144),
+            remote_use=RemoteUse(16, UnknownUse(), PidNotReported(), 1796252530.0055342, "eu-south-2"),
+            route=target_config.ANY_ELIGIBLE_TARGET, job=StepJob("test-all"), what="test all",
+            owner_run=LiveBuildRun(1666484, "155285787", 0.0))
+
+        base = captured_reading()
+        explained = (
+            admission_records.ExplainedRunningStep(linus, admission_records.AdmissionTimeNotRecorded(),
+                0, 0, 0, owner="('claude-aws', '9')"),
+            admission_records.ExplainedRunningStep(gpu, admission_records.AdmissionTimeNotRecorded(),
+                0, 0, 0, owner="('hana-gpu', '0')"),
+        )
+        reading = replace(base, view=replace(base.view, now=now, running=(linus, gpu)),
+                          explanation=replace(base.explanation, now=now, running=explained))
         directory = self.root / "buildlog" / "admission"
         directory.mkdir(parents=True)
         reply = wire.encode_reply(wire.ViewReply(reading))
         queue_snapshot.write_view_snapshot(directory, now, now, reply.encode())
         with mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(now, ())):
             page = memory_feed.reading()
+
+        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+        tips, table = self.render_assignment_table(payload)
+        showrunner, = (row for row in page["walk"] if row.get("machine") == "claude-aws")
+        self.assertEqual((showrunner["unit"], showrunner["name"]), ("", "linus: test all"))
+        self.assertEqual(table.count(f'data-tip="row:{showrunner.get("key")}" tabindex="0"'), 1)
         row, = (row for row in page["walk"] if row.get("machine") == "hana-gpu")
         self.assertEqual((row["unit"], row["name"]), ("", "builds: nextest"))
         self.assertEqual(row.get("counted"), 0.0)
-        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
-        tips, table = self.render_assignment_table(payload)
         self.assertEqual(table.count(f'data-tip="row:{row.get("key")}" tabindex="0"'), 1)
         self.assertIn('class="machine machine-icon run" data-machine="hana-gpu"', table)
         self.assertIn('<div class="amounts">no memory reading</div>', table)
         hover = "\n".join(tips["walk"][page["walk"].index(row)])
         self.assertIn("Memory  no memory reading", hover)
         self.assertNotIn("Targets", hover)
+
+        job_step = replace(gpu, job=StepJob("test"), route=target_config.PinnedTarget("hana-gpu"), assignment_target="hana-gpu")
+        with_job = replace(reading, view=replace(reading.view, running=(linus, job_step)),
+            explanation=replace(reading.explanation, running=(explained[0], replace(explained[1], step=job_step))))
+        reply = wire.encode_reply(wire.ViewReply(with_job))
+        queue_snapshot.write_view_snapshot(directory, now, now, reply.encode())
+        with mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(now, ())):
+            page = memory_feed.reading()
+        row, = (row for row in page["walk"] if row.get("machine") == "hana-gpu")
+        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+        _tips, table = self.render_assignment_table(payload)
+        self.assertEqual(table.count(f'data-tip="row:{row.get("key")}" tabindex="0"'), 1)
+        self.assertIn('<span class="cell-text">hana · test</span>', table)
 
     def test_scaler_run_shows_as_a_running_row_on_its_target(self) -> None:
         base = captured_reading()
@@ -1924,6 +1969,8 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertIn("Runs on  claude-aws", text)
         self.assertIn("Targets  claude-aws only", text)
         self.assertNotIn("unavailable", text.splitlines()[0])
+        self.assertIn("Memory  no memory reading", text)
+        self.assertIn('<div class="amounts">no memory reading</div>', table)
 
     def test_remote_rows_show_the_reported_vcpus_memory_use_pid_and_aws_region(self) -> None:
         from scripts.build_queue import remote_use
@@ -2173,6 +2220,9 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertIn("Targets  natedev or mac-linux or hana-aws", text)
         self.assertNotIn("Guest attempt", text)
         self.assertNotIn("guest-attempt", text)
+        for guest in (row, unconfirmed):
+            self.assertIn("Memory  no memory reading", "\n".join(tips["walk"][page["walk"].index(guest)]))
+        self.assertEqual(table.count('<div class="amounts">no memory reading</div>'), 2)
 
         from scripts.build_queue import mac_run
         from scripts.build_queue.placement_test_support import (

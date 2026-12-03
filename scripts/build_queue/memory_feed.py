@@ -1032,7 +1032,7 @@ class MachineRun(TypedDict):
 
 
 class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField):
-    remote_run: NotRequired[Literal[True]]
+    assignment_target: NotRequired[str]
     run_key: NotRequired[str]
     machine_runs: NotRequired[list[MachineRun]]
     kill_ref: NotRequired[str]
@@ -1112,6 +1112,8 @@ def job_notes(job: StepJobReading, names: StepNames, *, step: str = "",
         described = StepJob(verb if verb == "cargo" else f"cargo-{verb}" if verb else kind)
 
     about = names.about(described)
+    if not about and isinstance(verify, admission_records.VerifyCall) and described.step == verify.verb:
+        about = names.about(StepJob(f"verify-{verify.verb}"))
     if not about and described.step != fallback:
         about = names.about(StepJob(fallback))
     if not about:
@@ -4183,6 +4185,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 guest_labels = replace(identity, unit=step.unit or identity.unit)
                 owner = replace(owner, labels=guest_labels, unit=staff_unit(guest_labels))
                 shown_step = replace(shown_step, step=job_step(job, step.step), unit=guest_labels.unit)
+            elif scaler is None and not step.mac_placement and step.assignment_target and step.project and isinstance(job, StepJob):
+                shown_step = replace(shown_step, what=f"{step.project} · {names.shown(job.step)}")
             named = local_step_name(shown_step, owner, names, labels, "",
                                     job if guest_gate or step.gate_targets is not None else NotGateStep())
             if isinstance(named, NoNamedStep):
@@ -4256,7 +4260,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row["guest_unconfirmed"] = "starting" if published.written_at < deadline else "not confirmed"
             elif not step.mac_placement and (step.started_at > 0
                     or isinstance(step.execution, execution_identity.ObservedExecution)):
-                remote_row["remote_run"] = True
+                remote_row["assignment_target"] = step.assignment_target or step.assignment_host
             if reference := gate_kill_reference(step):
                 remote_row["kill_ref"] = reference
             walk.append(remote_row)

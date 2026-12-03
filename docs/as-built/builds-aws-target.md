@@ -2214,6 +2214,9 @@ Run the pilot from the Hana checkout.
 ```
 
 The queue offers one Linux slot for the package and test pairs in `hana_gpu_selections`.
+The queue records the Verify job and the pinned target on the remote step.
+Running shows the local preparation step on natedev while it has a reservation.
+After preparation releases the reservation, Running shows the repository, job and GPU machine.
 `verify.sh test --target hana-gpu` omits the implicit workspace dev features.
 `--box-type <type>` keeps one type of `hana_gpu_instance_types`; a type outside the granted list is refused before launch.
 `--region <region>` searches only that region; a region outside `gate-deployment.json` is refused before launch.

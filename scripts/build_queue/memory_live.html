@@ -2059,7 +2059,8 @@ function macRow(row) {
 }
 function ciRow(row) { return row.ci || !!row.ci_label; }
 // The queue supplies these rows for remote runs. The Mac reader supplies native Mac rows.
-function placedRow(row) { return !!row.guest_run || !!row.guest_unconfirmed || !!row.scaler_run || !!row.remote_run; }
+function placedRow(row) { return !!row.guest_run || !!row.guest_unconfirmed || !!row.scaler_run || !!row.assignment_target; }
+const MISSING_MEMORY_LABEL = "no memory reading";
 const STEP_TABLE_HEADERS = {machine: "Machine", duration: "Dur", waiting: "Waiting"};
 // nate, 12-01 (List 1080): the Machine header is a server icon; its title and label keep the word.
 const SERVER_ICON = '<svg aria-hidden="true" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/>' +
@@ -2076,12 +2077,6 @@ function stageText(row) {
   if (macRow(row)) return ["MacTesting", "MacTestingCounter"].includes(row.stage?.kind) ? "testing" : row.stage?.kind === "MacBuilding" ? "building" : "—";
   return row.progress?.kind === "RowProgress" ? row.progress.phase ?? (placedRow(row) ? "testing" : "—")
     : row.progress?.kind === "TokenWaitProgress" ? "waiting" : "—";
-}
-// An ordinary remote row names the missing reading. Other rows use their Stage word when it exists.
-function unsampledState(row) {
-  if (row.remote_run) return "no memory reading";
-  const stage = stageText(row);
-  return stage === "—" ? "" : stage;
 }
 function donePercent(row) {
   const progress = row.progress;
@@ -2188,6 +2183,7 @@ function stepTooltip(key, data) {
     ? `${verify.step} (${verify.position} of ${verify.total})` : verify.step)] : [];
   const unavailable = row.kind === 'mac-unavailable' || (!waiting && !recorded(row.used) && (row.used || row.program_memory))
     || (waiting && row.kind !== 'cloud' && row.head_room?.unavailable);
+  const missingMemory = !waiting && row.kind !== 'mac-unavailable' && !recorded(row.used);
   const placed = placedRow(row);
   const folderFields = waiting ? [] : runFolderFields(row.run_folder);
   const machine = macRow(row) ? 'Mac' : row.kind === 'cloud' ? 'AWS' : row.machine || 'natedev';
@@ -2218,7 +2214,7 @@ function stepTooltip(key, data) {
   if (unavailable) return [...rows, ...ownerFields(row), ...detailFields, ...stepFields, ...unavailableLocation,
     ...(!waiting && !placed && hasGateReasons(row) ? [machineField('Runs on', machine)] : []),
     ...namedTargets, ...runningReasons,
-    ...(row.remote_run ? [field('Memory', unsampledState(row))] : []),
+    ...(missingMemory ? [field('Memory', MISSING_MEMORY_LABEL)] : []),
     ...(waiting && (namesGuest || hasGateReasons(row)) ? routeFields(row) : []),
     ...groupRows(row.guest_run ? [field('In queue cap', 'no')] : [])];
   if (group) return [...rows, field('Started by', 'not the queue'),
@@ -2244,6 +2240,7 @@ function stepTooltip(key, data) {
       rows.push(...groupRows([field('Needs', data.waitReadings.get(row).need.text)]));
   } else {
     rows.push(...(placed ? placedFields : runningLocation), ...namedTargets, ...runningReasons);
+    if (missingMemory) rows.push(field('Memory', MISSING_MEMORY_LABEL));
     if (row.kind === 'cloud') {
       if (row.location) rows.push(field('Where', row.location));
       if (row.stage === undefined && row.activity) rows.push(field('Status', row.activity));
@@ -2470,9 +2467,9 @@ function rowMemory(tip, note = "") {
   return `<div class="row-memory" data-tip="${tip}"><div class="track" data-tip="${tip}"></div>` +
     `<div class="amounts">${esc(note)}</div></div>`;
 }
-function cloudStatus(row, tip) {
+function cloudStatus(row, tip, memoryNote = '') {
   // nate, List 930: a run outside the daily limit says so on its row; the tooltip gives his words.
-  const status = [row.chart_status ?? row.status, row.outside_daily_limit ? 'outside the daily limit' : '']
+  const status = [row.chart_status ?? row.status, row.outside_daily_limit ? 'outside the daily limit' : '', memoryNote]
     .filter(Boolean).join(' · ');
   return `<div class="row-memory cloud-status" data-tip="${tip}"><div class="track" data-tip="${tip}"></div><div class="amounts">${esc(status)}` +
     (row.stale ? `${status ? " · " : ""}<span class="cap">no update for ${esc(row.late_age)}</span>` : "") + `</div></div>`;
@@ -4100,9 +4097,9 @@ function renderWalk(d) {
     cells(stageText(r), labels, r.started_at ? ago(r.started_at, d.read_at) : r.state || "",
       r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.tokens, r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref,
       cpuShareText(r.cpu_share), runningRowLook(r, d.read_at));
-    const memoryNote = r.remote_run && !recorded(r.used) ? unsampledState(r) : "";
+    const memoryNote = !recorded(r.used) && r.kind !== "mac-unavailable" ? MISSING_MEMORY_LABEL : "";
     return `<div class="wrow${r.kind === "cloud" ? " cloud-work" : ""}" data-tip="row:${r.key}" data-run="${r.key}" data-motion-key="${r.run_key ?? r.key}">${rowLabel(labels)}` +
-      (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`, memoryNote)) + `</div>`;
+      (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`, memoryNote) : rowMemory(`row:${r.key}`, memoryNote)) + `</div>`;
   });
   const notices = $("bump-notices");
   const bumpLines = d.bump_notices || [];
@@ -4544,7 +4541,7 @@ function placeMemoryBars(d) {
     if (run.kind !== "cloud") {
       placeAmounts(row, amounts);
       if (run.kind === "mac-unavailable") row.querySelector(".amounts").textContent = run.status;
-      else if (!recorded(run.used)) row.querySelector(".amounts").textContent = unsampledState(run);
+      else if (!recorded(run.used)) row.querySelector(".amounts").textContent = MISSING_MEMORY_LABEL;
     }
   }
   // List 1092: the Free amount ends FREE_LABEL_INSET px before the end of its bar.

@@ -388,13 +388,17 @@ The view leaves that place out of Waiting, so the run shows one time, in Running
 The Machine cell shows the cloud icon with a small Tux badge.
 One run has one box, so the box memory is the memory of the run (List 864).
 
-Running also shows a remote run when the queue records its start time or observes its execution.
+The queue keeps the route, job and target on each remote step.
+If a placement request supplies a Verify call without a job, the queue records the Verify verb as the job.
+While an SSH claim holder does local preparation, Running shows the local step once.
+After the local reservation ends, Running shows the remote assignment. Launch permission alone gives no proof that the remote worker started.
 The feed uses the recorded session when the run has no unit. The step name can stand alone when the owner is unknown.
-The Machine cell shows the execution host. The chart shows **no memory reading** when the run has no memory sample.
+The Step cell can show the repository and job. The Machine cell shows the execution host.
+The chart and tooltip show **no memory reading** when a Running row has no memory sample.
 The AWS gate writes the newest box `memory_used_bytes` from each pushed log into the run's remote use record.
 The feed puts that value in `used` and its time in `read_at`.
 The record also keeps the box CPU: the newest `cpu_busy_percent` and the mean of all samples. The feed puts them in `cpu_share` (List 1024).
-The memory column shows the used bar in the same form as a Mac or guest row. Before the first log push, it shows the row's Stage word, or nothing when the stage is unknown.
+The memory column shows the used bar in the same form as a Mac or guest row.
 The tooltip shows `Runs on`, `Targets`, Reading age and In queue cap `no`. The row memory bar shows the use (List 1086).
 The admission service reads the module counter of a consumed scaler assignment from its placement request sidecar.
 The AWS gate worker writes that counter. Stage and Done show it. Without a counter, they show `—`.

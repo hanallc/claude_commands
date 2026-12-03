@@ -1522,6 +1522,7 @@ try {
               machine:machine.dataset.machine,
               icons:[...machine.querySelectorAll('use')].map(use => use.getAttribute('href')),
               vcpus:table.querySelector('.vcpus')?.textContent ?? null,
+              stage:table.querySelector('.place').textContent,
               text:row.querySelector('.amounts').textContent,
               memory:row.querySelector('.seg-remote, .seg-used')?.classList[1] || null,
               progress:!!row.querySelector('.row-progress')};
@@ -1572,10 +1573,9 @@ try {
             fitLabels();
             return ${memoryCells};
           })()`);
-          // List 913: a row with no memory sample shows its Stage word, or nothing; no row says unavailable.
-          // The local natest row has no Stage, so its memory column is empty.
-          assert.deepEqual(unavailable.map(({text,memory}) => [text,memory]),
-            [['',null],['testing',null],['building',null]]);
+          // Stage and the missing memory label occupy separate cells.
+          assert.deepEqual(unavailable.map(({text,memory,stage}) => [text,memory,stage]),
+            [['no memory reading',null,'—'],['no memory reading',null,'testing'],['no memory reading',null,'building']]);
           assert.ok(!(await evaluate("document.querySelector('#walk').innerText")).includes('unavailable'),
             'A Builds row says unavailable.');
           const unavailableGuest = await evaluate(`(() => {
@@ -1589,8 +1589,9 @@ try {
             const {text,memory} = (${rowCells})('row',1);
             return {text,memory,fields};
           })()`);
-          assert.equal(unavailableGuest.text, 'testing');
+          assert.equal(unavailableGuest.text, 'no memory reading');
           assert.equal(unavailableGuest.memory, null);
+          assert.equal(unavailableGuest.fields.Memory, 'no memory reading');
           assert.equal(unavailableGuest.fields['In queue cap'], 'no');
           assert.equal(unavailableGuest.fields.Uses, undefined);
           const unavailableAws = await evaluate(`(() => {
@@ -1599,20 +1600,22 @@ try {
             fitLabels();
             return (${rowCells})('row',3);
           })()`);
-          assert.deepEqual([unavailableAws.text, unavailableAws.memory], ['testing', null]);
+          assert.deepEqual([unavailableAws.text, unavailableAws.memory, unavailableAws.stage],
+            ['no memory reading', null, 'testing']);
           assert.notEqual(unavailableAws.text, 'Used unavailable');
           if (guestMemoryProof) {
-            // List 913: the same card with no memory samples shows the Stage words.
+            // Save the same card with the missing memory labels.
             const unsampled = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip});
             await writeFile(join(folder, 'unsampled-dark.png'), Buffer.from(unsampled.data,'base64'));
           }
-          // With no known state, the memory column is empty.
+          // The chart names the missing sample even when Stage is unknown.
           const unknownAws = await evaluate(`(() => {
             delete latest.walk[3].progress;
+            renderWalk(latest);
             fitLabels();
             return (${rowCells})('row',3);
           })()`);
-          assert.deepEqual([unknownAws.text, unknownAws.memory], ['', null]);
+          assert.deepEqual([unknownAws.text, unknownAws.memory, unknownAws.stage], ['no memory reading', null, '—']);
           await call('Emulation.setDeviceMetricsOverride', {width:800,height:1100,deviceScaleFactor:1,mobile:false});
           const compactBadges = await evaluate(`(() => {
             fitLabels();
@@ -4360,7 +4363,8 @@ try {
                   chartHeight:chart.getBoundingClientRect().height,rowHeight:row.getBoundingClientRect().height};
               })()`);
               assert.equal(detailProof.stage,stage,'The AWS Stage differs.');
-              assert.equal(detailProof.text,'1 failed module · no update for 2m','The AWS detail text differs.');
+              assert.equal(detailProof.text,'1 failed module · no memory reading · no update for 2m','The AWS detail text differs.');
+              assert.equal(detailProof.fields.Memory,'no memory reading');
               assert.equal(detailProof.fields.Where,location || undefined,'The AWS tooltip location differs.');
               const stageLabel=stage[0].toUpperCase()+stage.slice(1);
               assert.equal(detailProof.fields[stageLabel],'7 of 12 modules · 58.3%','The AWS tooltip module count differs.');
@@ -4441,7 +4445,7 @@ try {
             assert.equal(cloudProof.vcpus,'32');
             assert.ok(!/\brunning\b/.test(cloudProof.running),'The cloud row repeats the running state.');
             assert.equal(cloudProof.stage,'testing');
-            assert.equal(cloudProof.amounts,`${failed} · no update for ${lateAge}`,'The AWS detail text differs.');
+            assert.equal(cloudProof.amounts,`${failed} · no memory reading · no update for ${lateAge}`,'The AWS detail text differs.');
             assert.equal(cloudProof.moduleCount,modules,'The AWS tooltip module count differs.');
             assert.ok(cloudProof.progressInTrack,'The cloud progress line is absent from the track.');
             assert.ok(Math.abs(cloudProof.progressWidth-cloudProof.progressTrackWidth*cloudRow.progress.percent/100)<1,
