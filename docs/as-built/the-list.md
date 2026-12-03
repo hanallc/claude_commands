@@ -11,7 +11,7 @@ The owner update counts links to the same folder once.
 It reads and saves the item with the physical folder's keeper.
 When no keeper's List folder is the physical folder, it keeps the keeper whose link it followed.
 The owner cannot select a folder with `--keeper`.
-An owner update preserves the unread state and the unread entry.
+An owner update marks the item unread and adds its log entry to the unread updates.
 The List sends no message for this update.
 The item producer can also update the other fields that `the_list.py update` permits for producers.
 Morty can update any item with its full set of update fields.

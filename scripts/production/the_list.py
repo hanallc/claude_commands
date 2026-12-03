@@ -1262,7 +1262,7 @@ class FieldChange:
 
 @dataclass(frozen=True)
 class OwnerUpdateChange(FieldChange):
-    """Record an owner's update outside the unread log."""
+    """Record an update from the item's owner."""
 
     action: Literal["Updated"]
 
@@ -5205,7 +5205,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                                  and isinstance(item.question_kind, QuestionItemKind)
                                  and bool(unread_answer_ids(item)))
             closed_link_change = item.state is ItemState.CLOSED and isinstance(event, ReviewLinksChanged)
-            preserve_unread = (tags_only or type_only or closed_link_change or isinstance(event, OwnerUpdateChange)
+            preserve_unread = (tags_only or type_only or closed_link_change
                                or keep_reply_update and not stays_unread)
             unread_since = (item.unread_since if preserve_unread
                             else moment if stays_unread else NoTimestamp.UNSET)
@@ -7813,7 +7813,7 @@ _NO_LINKED_CHANGES: frozenset[str] = frozenset()
 
 def _update_log(item: ListItem, linked_changes: frozenset[str] = _NO_LINKED_CHANGES
                 ) -> list[tuple[int, str, str | dict[str, object], str]]:
-    log = tuple(entry for entry in item.log if not isinstance(entry.what, (TagsChanged, OwnerUpdateChange))
+    log = tuple(entry for entry in item.log if not isinstance(entry.what, TagsChanged)
                 and not (isinstance(entry.what, ReturnedAnswer) and entry.what.identity.source_key in linked_changes))
     return [(index, entry.time.isoformat(), _unread_log_content(entry.what), entry.source) for index, entry in enumerate(log)
             if not (_own_page_entry(entry) or _is_tell_move(log, index))]
@@ -7856,7 +7856,7 @@ def _unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> G
                 or isinstance(content, FieldChange) and content.action == "Closed"):
             return
         park_receipt = include_park_receipts and isinstance(content, PageRequest) and content.action == "park"
-        if park_receipt or not (isinstance(content, (TagsChanged, OwnerUpdateChange)) or _own_page_entry(change)
+        if park_receipt or not (isinstance(content, TagsChanged) or _own_page_entry(change)
                                 or _is_tell_move(item.log, index)):
             yield change
         if isinstance(content, Reopened) or content == "Reopened":

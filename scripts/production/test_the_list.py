@@ -2913,11 +2913,15 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
     def test_unit_and_showrunner_update_their_own_items_without_a_message(self) -> None:
         cases = ((RUNNER, "unread", MORTY.id, False, False), (OWNER, "unread", MORTY.id, False, False),
-                 (RUNNER, "read", MORTY.id, False, False), (RUNNER, "unread", BOB.id, False, False),
+                 (RUNNER, "read", MORTY.id, False, False), (OTHER, "read", MORTY.id, False, False),
+                 (RUNNER, "unread", BOB.id, False, False),
                  (RUNNER, "unread", BOB.id, True, False), (RUNNER, "unread", BOB.id, True, True))
-        for owner, unread_state, keeper, folder_alias, missing_producer in cases:
-            with self.subTest(owner=owner.name, unread_state=unread_state, keeper=keeper, folder_alias=folder_alias,
+        unread_changes = cast(Callable[[the_list.ListItem], Generator[the_list.ItemChange]],
+                              getattr(the_list, "_unread_changes"))
+        for caller, unread_state, keeper, folder_alias, missing_producer in cases:
+            with self.subTest(caller=caller.name, unread_state=unread_state, keeper=keeper, folder_alias=folder_alias,
                               missing_producer=missing_producer):
+                owner = RUNNER if caller == OTHER else caller
                 item = self.add(changes={"owner": owner.id, "producer": OTHER.id})
                 path = the_list.folder(keeper) / f"{item.id}.md"
                 if keeper != MORTY.id:
@@ -2938,12 +2942,11 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     self.assertEqual(item.producer, keeper)
                 if unread_state == "read":
                     item = the_list.mark_read(keeper, item.id, source="nate")
-                target = the_list.unread_update(item)
                 updated = START + timedelta(minutes=1)
                 # Return the alias last so the lookup must select the physical keeper.
                 order = (patch.object(the_list, "_list_folder_keepers", return_value=iter((keeper, OTHER.id)))
                          if missing_producer else nullcontext())
-                with (order, patch.dict(os.environ, {"CODEX_THREAD_ID": owner.current_session}),
+                with (order, patch.dict(os.environ, {"CODEX_THREAD_ID": caller.current_session}),
                       patch.object(the_list, "now", return_value=updated),
                       patch.object(session_send, "send_argv") as send):
                     self.assertEqual(self.command("update", "--id", item.id, "--latest-status", "The plan is ready.",
@@ -2952,13 +2955,18 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 saved = the_list.load(keeper, item.id)
                 if missing_producer:
                     self.assertIn(f'producer: "{keeper}"\n', path.read_text(encoding="utf-8"))
-                self.assertEqual(the_list.unread_update(saved), target)
-                entry = the_list.ItemChange(updated, the_list.OwnerUpdateChange("Updated", {
+                event = the_list.FieldChange if caller == OTHER else the_list.OwnerUpdateChange
+                entry = the_list.ItemChange(updated, event("Updated", {
                     "latest_status": "The plan is ready.", "next_step": "Review the plan.",
                     "eta": the_list.EtaStatus.PAUSED,
-                }), owner.name)
+                }), caller.name)
+                self.assertEqual(saved.unread_since, updated)
+                self.assertEqual(next(unread_changes(saved), None), entry)
+                self.assertNotEqual(the_list.question_update_fingerprint(saved, frozenset()),
+                                    the_list.question_update_fingerprint(item, frozenset()))
                 self.assertEqual(saved, replace(item, latest_status="The plan is ready.", next_step="Review the plan.",
-                                                eta=the_list.EtaStatus.PAUSED, updated=updated, log=(*item.log, entry)))
+                                                eta=the_list.EtaStatus.PAUSED, updated=updated, unread_since=updated,
+                                                log=(*item.log, entry)))
         self.assertEqual(self.notices, [])
 
     def test_owner_update_through_a_folder_link_saves_the_linked_folder(self) -> None:
@@ -2977,6 +2985,14 @@ the_list.fire_scheduled(timedelta(minutes=2))
                              (0, "", ""))
         self.assertEqual(the_list.load(MORTY.id, item.id).latest_status, "The plan is ready.")
         self.assertEqual(other.read_bytes(), before)
+        legacy = staff.StaffId("legacy")
+        copy_list_item(item.id, source_keeper=legacy, destination_keeper=BOB.id)
+        configured.unlink()
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):
+            self.assertEqual(self.command("update", "--id", item.id, "--latest-status", "The checks are ready."),
+                             (1, "", f"the_list: More than one List folder holds {item.id}.\n"))
+        self.assertEqual(other.read_bytes(), before)
+        self.assertEqual(the_list.load(BOB.id, item.id), the_list.load(legacy, item.id))
 
     def test_producer_can_set_working_but_cannot_set_closed(self) -> None:
         item = self.add(changes={"producer": OTHER.id})
@@ -3139,6 +3155,23 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                      (1, "", "the_list: An owner can use only --latest-status, --next-step and --eta. "
                                              + f"The List refuses {refused}.\n"))
                     self.assertEqual(the_list.load(MORTY.id, item.id), item)
+        working = self.add(changes={"producer": OTHER.id, "state": the_list.ItemState.WORKING,
+                                    "eta": date(2026, 11, 20)})
+        closed = the_list.close(MORTY.id, item.id, "Stop tracking.", source="nate")
+        limit = LIST_TEXT_LIMITS["max_chars.latest_status"]
+        owner_refusals = (
+            (working, "--eta", "Paused", "A Working item needs an owner and an ETA. Set --owner and --eta."),
+            (working, "--latest-status", "x" * (limit + 1),
+             f"--latest-status limit is {limit} characters. write it for nate: two short sentences"),
+            (working, "--next-step", "Read /tmp/proof.txt.", "Revise the list field draft. omit-file-path: /tmp/proof.txt"),
+            (closed, "--next-step", "Check it.", f"{closed.id}: reopen the Closed item before changing it"),
+        )
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):
+            for saved, option, value, reason in owner_refusals:
+                with self.subTest(option=option, reason=reason):
+                    self.assertEqual(self.command("update", "--id", saved.id, option, value),
+                                     (1, "", f"the_list: {reason}\n"))
+                    self.assertEqual(the_list.load(MORTY.id, saved.id), saved)
         self.assertEqual(self.notices, [])
 
     def test_producer_update_rejects_an_invalid_owner(self) -> None:
