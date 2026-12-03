@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Thread
+import time
 import tomllib
 from typing import BinaryIO, Literal, cast, final, override
 import unittest
@@ -906,14 +907,18 @@ elif name == 'cargo':
         changed = ('/nix/store/' + 'c' * 32 + '-fixture-c',)
         public = '/nix/store/' + 'd' * 32 + '-public'
         other_public = '/nix/store/' + 'f' * 32 + '-other-public'
-        public_answers = {'/' + 'd' * 32 + '.narinfo', '/' + 'f' * 32 + '.narinfo'}
+        signature = 'Sig: cache.nixos.org-1:' + base64.b64encode(bytes(64)).decode() + '\n'
+        public_request, other_request = ('/' + char * 32 + '.narinfo' for char in 'df')
+        public_answers = {public_request: f'StorePath: {public}\n{signature}',
+                          other_request: f'StorePath: {other_public}\n{signature}'}
         queries: list[str] = []
 
         class NarinfoHandler(BaseHTTPRequestHandler):
-            def do_HEAD(self) -> None:
+            def do_GET(self) -> None:
                 queries.append(self.path)
                 self.send_response(200 if self.path in public_answers else 404)
                 self.end_headers()
+                _ = self.wfile.write(public_answers.get(self.path, '').encode())
 
         server = self.enterContext(HTTPServer(('127.0.0.1', 0), NarinfoHandler))
         serves = Thread(target=server.serve_forever)
@@ -931,9 +936,8 @@ elif name == 'cargo':
             self.assertEqual(trial.cache_closure_export(second, 'nix-store', second_paths.export_paths, {}), checksum)
             self.assertEqual(first_paths.public_paths, (public,))
             self.assertEqual(second_paths.public_paths, (public, other_public))
-            self.assertCountEqual(queries, [
-                '/' + 'a' * 32 + '.narinfo', '/' + 'b' * 32 + '.narinfo', *public_answers,
-            ])
+            private_requests = ['/' + 'a' * 32 + '.narinfo', '/' + 'b' * 32 + '.narinfo']
+            self.assertCountEqual(queries, [*private_requests, *private_requests, *public_answers])
             export.assert_called_once()
             assert export.call_args is not None
             self.assertEqual(export.call_args.args, (['nix-store', '--export', *sorted(roots)],))
@@ -951,6 +955,20 @@ elif name == 'cargo':
             self.assertEqual(shared.stat().st_nlink, 1)
             _ = trial.cache_closure_export(third, 'nix-store', changed, {})
             self.assertEqual(export.call_count, 2)
+            answer_file = cache / trial.NARINFO_CACHE
+            saved = trial.read_json(answer_file)
+            self.assertCountEqual(saved, [public, other_public])
+            expired = max(ledger.instant(saved, path) for path in saved) + 86400
+            public_answers[public_request] = f'StorePath: {other_public}\n{signature}'
+            public_answers[other_request] = f'StorePath: {other_public}\n' + signature.replace('cache.nixos.org', 'fixture')
+            queries.clear()
+            with mock.patch.object(time, 'time', return_value=expired):
+                for path in (public, other_public):
+                    with self.subTest(path=path):
+                        classified = trial.classify_closure_paths(third, (path,))
+                        self.assertEqual(classified.export_paths, (path,))
+                self.assertEqual(trial.read_json(answer_file), {})
+            self.assertCountEqual(queries, public_answers)
         self.assertEqual(trial.digest(shared), checksum)
         self.assertTrue((third / 'closure.export').samefile(cache / trial.closure_root_key(changed) / 'closure.export'))
 
@@ -1565,7 +1583,9 @@ elif name == 'cargo':
         self.assertEqual([command for command in commands if command[-1] == '--summary'], [
             (nix, 'develop', '--no-write-lock-file', '.#default', '-c',
              '/nix/store/fixture-vulkan-tools/bin/vulkaninfo', '--summary')] * 3)
-        for name, value in trial.mapping(manifest['sha256']).items():
+        hashes = trial.mapping(manifest['sha256'])
+        self.assertEqual(hashes['closure.json'], trial.digest(folder / 'closure.json'))
+        for name, value in hashes.items():
             self.assertEqual(trial.digest(folder / name), value)
         self.assertFalse((folder / 'cargo-home/credentials.toml').exists())
         self.assertEqual((folder / 'cargo-home/registry/dependency').read_text(), 'fresh source')
@@ -1876,14 +1896,16 @@ class FakeGpuAws:
                 return subprocess.CompletedProcess(arguments, 1, '', error)
             if any(state != 'terminated' for state in self.instances.values()):
                 raise AssertionError('The next box started before confirmed termination')
-            if 'hana_nextest' in self.manifest and not self.silent_nextest_box:
+            nextest = 'hana_nextest' in self.manifest
+            if (nextest and not self.silent_nextest_box) or (not nextest and self.nextest_start_failure is not None):
                 self.report_progress(attempt)
             self.on_launch(attempt)
             self.launches.append(launch)
             self.events[-1] += ':' + size
             instance = 'i-fixture-' + str(len(self.launches))
             self.instances[instance] = 'running'
-            self.results(attempt, size)
+            if nextest or self.nextest_start_failure is None:
+                self.results(attempt, size)
             launched: dict[str, object] = {'InstanceId': instance, 'InstanceType': size,
                                           'Placement': {'AvailabilityZone': zone}}
             if self.launch_time is not None:
@@ -3241,7 +3263,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         online: dict[str, object] = {'trial': 'a' * 32, 'bucket': 'fixture-gate-artifacts-' + 'b' * 30,
                                      'bucket_region': self.worker.gates.api.region,
                                      'closure_by_sha256': True, 'cargo_home_sha256': 'c' * 64,
-                                     'payload_sha256': 'd' * 64}
+                                     'payload_sha256': 'd' * 64, 'public_paths_sha256': 'f' * 64}
         start = int(self.fake.now)
         request: dict[str, object] = {'attempt': 'e' * 64, 'instance_type': 'g6.2xlarge', 'started': start,
                                      'expires': start + 3600}
@@ -3689,10 +3711,11 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         folder = trial.trial_root() / ledger.text(self.fake.manifest, 'trial')
         self.assertEqual(trial.read_json(folder / 'inputs-removed.json'), {'at': started + 60})
 
-    def test_nextest_terminates_a_box_at_the_next_poll_after_start_fails(self) -> None:
+    def test_box_start_failure_ends_the_run_at_the_next_poll(self) -> None:
         size = 'g6.2xlarge'
         self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
         self.fake.lose_nextest_result = True
+        comparison_manifest = trial.read_json(self.folder / 'manifest.json')
         for line in ('Download GPU payload failed', ''):
             with self.subTest(line=line):
                 self.fake.nextest_start_failure = None
@@ -3717,6 +3740,24 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 assert isinstance(booking.state, ledger.GateTerminated)
                 self.assertEqual(booking.state.at, started + 70)
                 self.assertEqual(set(self.fake.instances.values()), {'terminated'})
+        with self.subTest(run='comparison'):
+            self.fake.manifest = comparison_manifest
+            self.fake.nextest_start_failure = 'error: public store path unavailable'
+            start = len(self.fake.launches)
+            started = int(self.fake.now)
+            size = self.fake.types[0]
+            self.fake.live_prices[(self.fake.region, size)] = Decimal('.44')
+            reason = 'The GPU box start script failed at 0 min after launch (error: public store path unavailable)'
+            for command in ('run', 'resume'):
+                with self.subTest(command=command):
+                    with self.assertRaisesRegex(ValueError, re.escape(reason)):
+                        self.execute()
+                    self.assertEqual([launch['InstanceType'] for launch in self.fake.launches[start:]], [size])
+            box = self.folder / 'boxes' / size
+            self.assertEqual(trial.read_json(box / 'outcome.json'), {'status': 'start failed', 'reason': reason})
+            booking = self.book.read_snapshot().gate_reservations[-1]
+            assert isinstance(booking.state, ledger.GateTerminated)
+            self.assertEqual(booking.state.at, started + self.fake.launch_seconds)
 
     def test_nextest_counts_a_successful_retry_as_the_original_test(self) -> None:
         size = 'g6.2xlarge'
@@ -3827,21 +3868,21 @@ elif name == 'sha256sum':
         status = subprocess.run([os.environ['FIXTURE_SHA256SUM'], *args], input=checksum, text=True).returncode
 elif name == 'tar':
     status = subprocess.run([os.environ['FIXTURE_TAR'], *args]).returncode
+    if failure in ('closure.json', 'public-paths') and args[1].endswith('/payload.tar'):
+        changed = Path(args[-1]) / failure
+        changed.write_bytes(changed.read_bytes().splitlines(keepends=True)[0])
 elif name == 'nix':
     paths = json.loads(os.environ['FIXTURE_PUBLIC_PATHS'])
     assert args[:5] == ['--extra-experimental-features', 'nix-command', 'copy', '--from', 'https://cache.nixos.org']
     assert args[5:11] == ['--option', 'trusted-public-keys', os.environ['FIXTURE_PUBLIC_KEY'],
                           '--option', 'require-sigs', 'true']
     assert args[11:] == ['--', *paths]
-    status = int(failure == 'substitute')
-elif name == 'nix-store':
     if failure == 'substitute':
-        paths = json.loads(os.environ['FIXTURE_PUBLIC_PATHS'])
-        assert args == ['--check-validity', '--print-invalid', *paths]
-        print(paths[-1])
-        event = 'check public paths'
-    else:
-        assert args == ['--import'] and sys.stdin.buffer.read() == b'fixture closure.export'
+        print(f'copying {paths[0]}', file=sys.stderr)
+        print(f'error: substitute for {paths[-1]} is unavailable', file=sys.stderr)
+        status = 1
+elif name == 'nix-store':
+    assert args == ['--import'] and sys.stdin.buffer.read() == b'fixture closure.export'
 elif name == 'reboot' and failure == 'reboot':
     status = 77
 with Path(os.environ['FIXTURE_BOOT_LOG']).open('a') as log:
@@ -3866,6 +3907,7 @@ sys.exit(status)
         self.assertEqual(result.returncode, 0, result.stderr + (boot_log.read_text() if boot_log.is_file() else ''))
         self.assertEqual(commands.read_text().splitlines(), [
             'systemd-run', 'progress boot', 'download payload.tar', 'check payload.tar', 'tar',
+            'check closure.json', 'check public-paths',
             'download source.tar', 'check source.tar', 'download cargo-home.tar', 'check cargo-home.tar', 'tar',
             'download closure.export', 'check closure.export', 'nix', 'progress import', 'nix-store',
             'progress reboot', 'switch-to-configuration', 'reboot',
@@ -3879,10 +3921,11 @@ sys.exit(status)
         self.assertEqual(int(str(links['progress_seconds'])), progress_seconds)
 
         checksum_failure = 'Checksum "payload" failed at \\fixture'
+        substitute_output = (f'copying {public_paths[0]}', f'error: substitute for {public_paths[-1]} is unavailable')
         for failure, status, step, line in (('payload', 1, 'start failed', 'Download GPU payload failed'),
                 ('checksum', 23, 'start failed', checksum_failure),
                 ('checksum-bytes', 23, 'start failed', 'Checksum failed at fixture'),
-                ('substitute', 1, 'start failed', 'GPU public substitute failed for ' + public_paths[-1]),
+                ('substitute', 1, 'start failed', ' '.join(substitute_output)),
                 ('reboot', 77, 'reboot', '')):
             with self.subTest(failure=failure):
                 failed_root = self.root / f'guest-{failure}'
@@ -3899,12 +3942,13 @@ sys.exit(status)
                 else:
                     self.assertEqual(events[-1], 'progress start failed')
                 if failure == 'substitute':
-                    self.assertEqual(events[-3:], ['nix', 'check public paths', 'progress start failed'])
+                    self.assertEqual(events[-2:], ['nix', 'progress start failed'])
                     self.assertNotIn('nix-store', events)
+                    self.assertIn('\n'.join(substitute_output) + '\n', (failed_root / 'boot.log').read_text())
                 progress = trial.read_json(failed_root / 'progress.json')
                 self.assertEqual((progress['step'], progress['line']), (step, line))
 
-        for artifact in ('payload.tar', 'source.tar', 'cargo-home.tar', 'closure.export'):
+        for artifact in ('payload.tar', 'source.tar', 'cargo-home.tar', 'closure.export', 'closure.json', 'public-paths'):
             with self.subTest(corrupt=artifact):
                 failed_root = self.root / f'corrupt-{artifact}'
                 failed_commands = self.root / f'boot-commands-{artifact}'
@@ -3912,8 +3956,10 @@ sys.exit(status)
                     capture_output=True, text=True, timeout=5, env={**environment,
                         'FIXTURE_BOOT_LOG': str(failed_commands), 'FIXTURE_BOOT_FAILURE': artifact})
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertEqual(failed_commands.read_text().splitlines()[-2:],
-                                 ['check ' + artifact, 'progress start failed'])
+                events = failed_commands.read_text().splitlines()
+                self.assertEqual(events[-2:], ['check ' + artifact, 'progress start failed'])
+                self.assertNotIn('nix', events)
+                self.assertNotIn('nix-store', events)
 
         for call in curl_calls.read_text().splitlines():
             args = cast(list[str], json.loads(call))
@@ -4301,6 +4347,12 @@ sys.exit(status)
             upload.assert_not_called()
         self.assertEqual(payload.readlink(), destination)
         self.assertEqual(destination.read_bytes(), b'fixture payload destination')
+        closure = self.folder / 'closure.json'
+        trial.write_json(closure, {'roots': ['/nix/store/fixture-system'],
+                                   'public_paths': ['/nix/store/' + 'a' * 32 + '-public']})
+        with self.assertRaisesRegex(ValueError, r'closure\.json differs from its saved SHA-256'):
+            self.worker.artifacts(self.folder, online)
+        self.assertEqual(self.fake.put_keys, [])
 
     def test_worker_keeps_a_replacement_payload(self) -> None:
         payload = self.folder / 'payload.tar'
@@ -4436,7 +4488,7 @@ sys.exit(status)
         rows = self.book.read_snapshot().gate_reservations
         self.assertTrue(all(isinstance(row.state, ledger.GateTerminated) for row in rows))
         self.assertTrue(all(row.mode == 'gpu-size-trial' for row in rows))
-        self.assertEqual([f'{row.allowance_usd:.9f}' for row in rows], ['0.027081667'] * len(self.fake.types))
+        self.assertEqual([f'{row.allowance_usd:.9f}' for row in rows], ['0.028886667'] * len(self.fake.types))
         for size, launched_at, booking in zip((first, second), launch_times, rows, strict=True):
             self.assertTrue((self.folder / 'machines' / size / '2/samples/test.json').exists())
             launch_record = trial.read_json(self.folder / 'boxes' / size / 'launch.json')
@@ -4604,7 +4656,7 @@ sys.exit(status)
         booked_seconds = limits.lifetime_minutes * 60
         extra = trial.gpu_box_extra_cost(settings, conf.read(self.settings), self.fake.region,
             root_gib=settings.whole('gpu_size_trial_root_gib'), booked_seconds=booked_seconds,
-            poll_window_seconds=booked_seconds, poll_seconds=settings.whole('gpu_size_trial_result_poll_s'), keys_per_check=3)
+            poll_window_seconds=booked_seconds, poll_seconds=settings.whole('gpu_size_trial_result_poll_s'), keys_per_check=4)
         next_cost = limits.spot_max_usd_per_hour[first] * limits.lifetime_minutes / 60 + extra
         remaining = limits.limit_usd - next_cost / 2
         reservation = ledger.GateReservation('older-attempt', int(self.fake.now), int(self.fake.now) + 3600,

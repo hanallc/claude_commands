@@ -18,7 +18,7 @@ from email.utils import parsedate_to_datetime
 import fcntl
 from functools import cache
 import hashlib
-from http.client import HTTPResponse
+from http.client import HTTPException, HTTPResponse
 from io import BytesIO
 import json
 import math
@@ -37,7 +37,7 @@ import tomllib
 from typing import cast, final, Literal
 from urllib.error import HTTPError
 from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.request import urlopen
 from uuid import uuid4
 
 from scripts.aws_target import cloud_gate, ledger, run_cost, s3_presign
@@ -104,6 +104,8 @@ CLOSURE_CACHE = '.closure-cache'
 PUBLIC_NIX_CACHE = 'https://cache.nixos.org'
 PUBLIC_NIX_KEY = 'cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY='
 NARINFO_CACHE = 'narinfo.json'
+NARINFO_MAX_AGE_SECONDS = 86400
+NARINFO_MAX_BYTES = 64 * 1024
 STORE_PATH_PATTERN = r'/nix/store/([0-9abcdfghijklmnpqrsvwxyz]{32})-[A-Za-z0-9+._?=-]+'
 GPU_TRIAL_ARTIFACT_PREFIX = 'artifacts/gpu-size-trial/'
 GPU_TRIAL_REQUEST_PREFIX = 'requests/gpu-size-trial/'
@@ -984,19 +986,21 @@ def public_narinfo_exists(path: str) -> bool:
     match = re.fullmatch(STORE_PATH_PATTERN, path)
     if match is None:
         raise ValueError(f'Invalid GPU closure store path: {path}')
-    request = Request(f'{PUBLIC_NIX_CACHE}/{match[1]}.narinfo', method='HEAD')
     try:
-        with cast(HTTPResponse, urlopen(request, timeout=15)) as response:
+        with cast(HTTPResponse, urlopen(f'{PUBLIC_NIX_CACHE}/{match[1]}.narinfo', timeout=15)) as response:
             if response.status != 200:
-                raise ValueError(f'Public Nix cache returned HTTP {response.status} for {path}')
+                return False
+            document = response.read(NARINFO_MAX_BYTES + 1)
     except HTTPError as error:
         error.close()
-        if error.code == 404:
-            return False
-        raise ValueError(f'Public Nix cache returned HTTP {error.code} for {path}') from error
-    except OSError as error:
-        raise ValueError(f'Cannot check the public Nix cache for {path}: {error}') from error
-    return True
+        return False
+    except (OSError, HTTPException):
+        return False
+    if len(document) > NARINFO_MAX_BYTES:
+        return False
+    lines = document.splitlines()
+    return ([line for line in lines if line.startswith(b'StorePath:')] == [b'StorePath: ' + path.encode()]
+            and any(re.fullmatch(rb'Sig: cache\.nixos\.org-1:[A-Za-z0-9+/]{86}==', line) for line in lines))
 
 
 @dataclass(frozen=True)
@@ -1010,27 +1014,29 @@ def classify_closure_paths(folder: Path, paths: Sequence[str]) -> GpuClosurePath
     cache = closure_cache_directory(folder)
     answer_file = cache / NARINFO_CACHE
 
-    def read_answers() -> dict[str, bool]:
+    def read_answers(now: int) -> dict[str, int]:
         try:
             saved = read_json(answer_file)
-        except FileNotFoundError:
+        except (FileNotFoundError, ValueError):
             return {}
-        if any(type(value) is not bool for value in saved.values()):
-            raise ValueError('The GPU narinfo cache has an invalid answer')
-        return cast(dict[str, bool], saved)
+        return {path: value for path, value in saved.items()
+                if type(value) is int and 0 <= now - value < NARINFO_MAX_AGE_SECONDS}
 
     ordered = sorted(set(paths))
+    checked_at = int(time.time())
     with control_lock(cache):
-        answers = read_answers()
+        answers = read_answers(checked_at)
     missing = [path for path in ordered if path not in answers]
     if missing:
         with ThreadPoolExecutor(max_workers=16) as queries:
-            fresh = dict(zip(missing, queries.map(public_narinfo_exists, missing), strict=True))
+            fresh = {path: checked_at for path, public in zip(missing, queries.map(public_narinfo_exists, missing),
+                                                              strict=True) if public}
+        answers.update(fresh)
         with control_lock(cache):
-            answers = {**read_answers(), **fresh}
-            write_text_atomic(answer_file, json.dumps(answers, sort_keys=True) + '\n', new_file_mode=0o600)
-    return GpuClosurePaths(tuple(path for path in ordered if answers[path]),
-                           tuple(path for path in ordered if not answers[path]))
+            saved = {**fresh, **read_answers(int(time.time()))}
+            write_text_atomic(answer_file, json.dumps(saved, sort_keys=True) + '\n', new_file_mode=0o600)
+    return GpuClosurePaths(tuple(path for path in ordered if path in answers),
+                           tuple(path for path in ordered if path not in answers))
 
 
 def cache_closure_export(folder: Path, nix_store: str, export_paths: Sequence[str],
@@ -1262,7 +1268,7 @@ def prepare_worker_locked(folder: Path) -> None:
     cache_dependencies(folder, source, environment)
     environment['CARGO_HOME'] = str(folder / 'cargo-home')
     prefix = [tools['nix'], 'develop', '--no-write-lock-file', '.#default', '-c']
-    inputs = ['source.tar', 'runtime.env', 'gpu-trial.nix']
+    inputs = ['source.tar', 'runtime.env', 'gpu-trial.nix', 'closure.json']
     if isinstance(mode, HanaGpuRequest):
         system = build_system(folder, source, environment, toolchain, hana_nextest=True,
                               with_nvidia=mode.quota_class is not ledger.SpotQuotaClass.STANDARD)
@@ -1832,13 +1838,19 @@ def gpu_user_data(links: dict[str, str], system: str, toolchain: str, expires: i
         return shlex.join(('download', filename, label, links[link + '_sha256'])) + ' ' + shell_value(links[link]) + '\n'
 
     inputs = download('payload', 'payload.tar', 'payload') + 'tar -xf "$root/payload.tar" -C "$root"\n'
+    if 'closure_json_sha256' in links:
+        inputs += shlex.join(('check_input', 'closure.json', links['closure_json_sha256'])) + '\n'
+    if 'public_paths_sha256' in links:
+        inputs += shlex.join(('check_input', 'public-paths', links['public_paths_sha256'])) + '\n'
+    else:
+        inputs += '[ ! -e "$root/public-paths" ] || { echo "GPU public paths have no checksum"; exit 1; }\n'
     if 'source' in links:
         inputs += (download('source', 'source.tar', 'source') + download('cargo_home', 'cargo-home.tar', 'Cargo home')
                    + 'tar -xf "$root/cargo-home.tar" -C "$root"\n')
     inputs += download('closure', 'closure.export', 'closure')
     guest_links = {key: value for key, value in links.items() if key not in (
         'payload', 'payload_sha256', 'closure', 'closure_sha256', 'source', 'source_sha256',
-        'cargo_home', 'cargo_home_sha256')}
+        'cargo_home', 'cargo_home_sha256', 'closure_json_sha256', 'public_paths_sha256')}
     script = f'''#!/bin/sh
 set -eu
 export PATH=/run/current-system/sw/bin:$PATH
@@ -1855,23 +1867,30 @@ exec >> "$root/boot.log" 2>&1
 token_query={shlex.quote(token_query)}
 progress_url={shell_value(links['progress'])}
 progress() {{
-    line=$(printf '%s' "${{2-}}" | LC_ALL=C tr -cd '[:print:]' |
-        cut -c 1-200 | sed 's/[\\\\"]/\\\\&/g') || line=
+    line=$(printf '%s' "${{2-}}" | tr '\\n' ' ' | LC_ALL=C tr -cd '[:print:]' |
+        cut -c "1-${{3:-200}}" | sed 's/[\\\\"]/\\\\&/g') || line=
     printf '{{"step":"%s","at":%s,"line":"%s"}}\\n' "$1" "$(date +%s)" "$line" > "$root/progress.json" || return 0
     curl --fail --silent {retries} --max-time {GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS} -T "$root/progress.json" "$progress_url" || true
 }}
 report_start_failure() {{
     status=$1
     if [ "$status" -ne 0 ]; then
-        last=$(awk '/[^[:space:]]/ {{line=$0}} END {{print line}}' "$root/boot.log") || last=
-        progress 'start failed' "$last" || true
+        if [ -n "${{substitute_error-}}" ]; then
+            progress 'start failed' "$(printf '%s' "$substitute_error" | tail -c 2000)" 2000 || true
+        else
+            last=$(awk '/[^[:space:]]/ {{line=$0}} END {{print line}}' "$root/boot.log") || last=
+            progress 'start failed' "$last" || true
+        fi
     fi
     exit "$status"
+}}
+check_input() {{
+    printf '%s  %s\\n' "$2" "$root/$1" | sha256sum -c -
 }}
 download() {{
     curl --fail --silent {retries} --max-time {download_timeout} "$4" -o "$root/$1" 2>/dev/null ||
         {{ echo "Download GPU $2 failed"; exit 1; }}
-    printf '%s  %s\\n' "$3" "$root/$1" | sha256sum -c -
+    check_input "$1" "$3"
 }}
 substitute_public_paths() {{
     set --
@@ -1880,11 +1899,13 @@ substitute_public_paths() {{
     done < "$root/public-paths"
     [ "$#" -gt 0 ] || return 0
     if ! nix --extra-experimental-features nix-command copy --from {PUBLIC_NIX_CACHE} \\
-        --option trusted-public-keys {PUBLIC_NIX_KEY} --option require-sigs true -- "$@" >/dev/null 2>&1; then
-        missing=$(nix-store --check-validity --print-invalid "$@" 2>/dev/null | head -n 1)
-        printf 'GPU public substitute failed for %s\\n' "${{missing:-$1}}"
+        --option trusted-public-keys {PUBLIC_NIX_KEY} --option require-sigs true -- "$@" > "$root/substitute.log" 2>&1; then
+        substitute_error=$(tail -n 10 "$root/substitute.log")
+        echo 'GPU public substitute failed'
+        printf '%s\\n' "$substitute_error"
         return 1
     fi
+    rm -f "$root/substitute.log"
 }}
 trap 'report_start_failure "$?"' EXIT
 boot=$(date +%s)
@@ -2705,12 +2726,21 @@ class GpuTrialWorker:
             return
         bucket = gpu_input_bucket(online)
         payload = folder / 'payload.tar'
-        payload_names = ['runtime.env', 'gpu-trial.nix', 'closure.json', 'request.json', 'guest.py']
-        closure = read_json(folder / 'closure.json')
+        payload_names = ['runtime.env', 'gpu-trial.nix', 'request.json', 'guest.py']
+        manifest = read_json(folder / 'manifest.json')
+        hashes = mapping(manifest['sha256'])
+        with (open_regular_input(folder / 'closure.json') as descriptor,
+              os.fdopen(descriptor, 'rb', closefd=False) as record):
+            closure_bytes = record.read()
+        if 'closure.json' in hashes and hashlib.sha256(closure_bytes).hexdigest() != hashes['closure.json']:
+            raise ValueError('The GPU trial input closure.json differs from its saved SHA-256')
+        closure = mapping(cast(object, json.loads(closure_bytes)))
+        if 'public_paths' in closure and 'closure.json' not in hashes:
+            raise ValueError('The GPU closure has no saved SHA-256. Prepare the trial again.')
         public_paths = string_list(closure.get('public_paths', []))
         if any(re.fullmatch(STORE_PATH_PATTERN, path) is None for path in public_paths):
             raise ValueError('The GPU closure has an invalid public store path')
-        manifest = read_json(folder / 'manifest.json')
+        public_bytes = ''.join(path + '\n' for path in public_paths).encode()
         mode = nextest_request(manifest)
         standard_spot = isinstance(mode, HanaGpuRequest) and mode.quota_class is ledger.SpotQuotaClass.STANDARD
         _ = (folder / 'guest.py').write_text(guest_program(require_hardware_vulkan=not standard_spot))
@@ -2726,16 +2756,17 @@ class GpuTrialWorker:
                     cargo = staging / 'cargo-home.tar'
                     archive_cargo_home(folder / 'cargo-home', cargo)
                     cargo_hash = digest(cargo)
-                    hashes = mapping(manifest['sha256'])
                     hashes['cargo-home.tar'] = cargo_hash
                     # Keep the prepared manifest identity for local input cleanup.
                     write_json(staging / 'manifest.json', manifest)
                     with tarfile.open(fileobj=stream, mode='w') as archive:
                         for name in payload_names:
                             archive.add(folder / name, arcname=name)
-                        if public_paths:
-                            contents = ''.join(path + '\n' for path in public_paths).encode()
-                            member = tarfile.TarInfo('public-paths')
+                        members = {'closure.json': closure_bytes}
+                        if public_bytes:
+                            members['public-paths'] = public_bytes
+                        for name, contents in members.items():
+                            member = tarfile.TarInfo(name)
                             member.size = len(contents)
                             archive.addfile(member, BytesIO(contents))
                         archive.add(staging / 'manifest.json', arcname='manifest.json')
@@ -2758,6 +2789,10 @@ class GpuTrialWorker:
                     online.update(uploaded=True, bundle_sizes=bundle_sizes,
                                   closure_by_sha256=True, cargo_home_sha256=cargo_hash,
                                   payload_sha256=digest(payload), shared_inputs_valid_through=last_stop_at)
+                    if public_bytes:
+                        online['public_paths_sha256'] = hashlib.sha256(public_bytes).hexdigest()
+                    else:
+                        _ = online.pop('public_paths_sha256', None)
                     save_online_trial(folder / 'online.json', online)
             finally:
                 _ = host_trial_folder(folder)
@@ -2822,6 +2857,10 @@ class GpuTrialWorker:
                  'progress_seconds': str(cloud_gate.settings().whole('gpu_size_trial.progress_seconds')),
                  'payload_sha256': str(online['payload_sha256']), 'closure_sha256': closure_hash,
                  'instance_type': str(request['instance_type']), 'started': str(request['started'])}
+        if 'closure.json' in hashes:
+            links['closure_json_sha256'] = ledger.text(hashes, 'closure.json')
+        if 'public_paths_sha256' in online:
+            links['public_paths_sha256'] = ledger.text(online, 'public_paths_sha256')
         if 'cargo_home_sha256' in online:
             source_hash = ledger.text(hashes, 'source.tar')
             cargo_hash = ledger.text(online, 'cargo_home_sha256')
@@ -2874,9 +2913,12 @@ class GpuTrialWorker:
     def recover_comparison_box(self, folder: Path, box: Path, trial_id: str, booking: ledger.GateReservation) -> bool:
         outcome_path = box / 'outcome.json'
         if outcome_path.exists():
+            outcome = read_json(outcome_path)
             if ledger.gate_is_open(booking) and not self.cleanup(folder):
                 cloud_gate.save(folder / 'online-result.json', {'trial': trial_id, 'status': 'cleanup pending'})
                 return False
+            if outcome.get('status') == 'start failed':
+                raise ValueError(ledger.text(outcome, 'reason'))
             return True
         result_path = box / 'result.json'
         if isinstance(booking.state, (ledger.GateLaunchPending, ledger.GateAbsent)) and result_path.is_file():
@@ -2908,12 +2950,19 @@ class GpuTrialWorker:
 
     def collect(self, folder: Path, box: Path, request: dict[str, object], online: dict[str, object],
                 poll_seconds: int) -> None:
-        prefix = 'artifacts/gpu-size-trial/' + str(request['attempt'])
+        prefix = GPU_TRIAL_ARTIFACT_PREFIX + ledger.text(request, 'attempt')
         bucket = gpu_result_bucket(online).name
         stop_at = ledger.instant(request, 'stop_at')
         while True:
             final_check = self.gates.clock() >= stop_at
             finished = self.download_result(bucket, prefix + '/finished.json', box / 'finished.json')
+            if not finished:
+                progress = self.read_gpu_progress(bucket, prefix + '/progress.json', box / 'progress.json')
+                if isinstance(progress, GpuProgressRecord) and progress.step == 'start failed':
+                    started = ledger.instant(request, 'started')
+                    reason = f'The GPU box start script failed {progress.launch_offset(started)}'
+                    cloud_gate.save(box / 'outcome.json', {'status': 'start failed', 'reason': reason})
+                    raise ValueError(reason)
             for number in (1, 2):
                 local = box / ('result-' + str(number) + '.tar.gz')
                 temporary = local.with_suffix('.partial')
@@ -2937,8 +2986,8 @@ class GpuTrialWorker:
         cloud_gate.save(box / 'result.json', read_json(box / 'finished.json') if finished
                         else {'status': 'incomplete', 'reason': 'The box reached its early stop time'})
 
-    def read_nextest_progress(self, bucket: str, key: str,
-                              path: Path) -> NoGpuProgress | GpuProgressRecord | GpuProgressReadFailure:
+    def read_gpu_progress(self, bucket: str, key: str,
+                          path: Path) -> NoGpuProgress | GpuProgressRecord | GpuProgressReadFailure:
         try:
             if not self.download_result(bucket, key, path):
                 return NoGpuProgress()
@@ -2986,16 +3035,19 @@ class GpuTrialWorker:
         boot_minutes = cloud_gate.settings().whole('gpu_size_trial.boot_report_minutes')
         boot_deadline = started + boot_minutes * 60
         boot_report_pending = True
+        result_key, result_path = prefix + '/finished.json', box / 'finished.json'
         while True:
             poll_time = self.gates.clock()
-            progress = self.read_nextest_progress(bucket, prefix + '/progress.json', box / 'progress.json')
-            if self.read_nextest_result(api, instance, bucket, prefix + '/finished.json', box / 'finished.json'):
+            progress = self.read_gpu_progress(bucket, prefix + '/progress.json', box / 'progress.json')
+            if isinstance(progress, GpuProgressRecord) and progress.step == 'start failed':
+                if self.download_result(bucket, result_key, result_path):
+                    return
+                raise ValueError(f'The Hana GPU box start script failed {progress.launch_offset(started)}; '
+                                 + 'the worker ended it early')
+            if self.read_nextest_result(api, instance, bucket, result_key, result_path):
                 return
             if poll_time >= stop_at:
                 break
-            if isinstance(progress, GpuProgressRecord) and progress.step == 'start failed':
-                raise ValueError(f'The Hana GPU box start script failed {progress.launch_offset(started)}; '
-                                 + 'the worker ended it early')
             if isinstance(progress, (GpuProgressRecord, MalformedGpuProgress)):
                 boot_report_pending = False
             if boot_report_pending and poll_time >= boot_deadline and isinstance(progress, NoGpuProgress):
@@ -3333,7 +3385,7 @@ class GpuTrialWorker:
             request: dict[str, object] = {'attempt': attempt, 'trial': online['trial'], 'mode': 'gpu-size-trial',
                 'commit': manifest['commit'], 'instance_type': size, 'started': now, 'expires': expires, 'stop_at': stop_at}
             poll_window_seconds, keys_per_check = (
-                (stop_at - now, 2) if isinstance(mode, HanaGpuRequest) else (booked_seconds, 3))
+                (stop_at - now, 2) if isinstance(mode, HanaGpuRequest) else (booked_seconds, 4))
             extra_cost = gpu_box_extra_cost(gate_settings, account, region, root_gib=root_gib, booked_seconds=booked_seconds,
                 poll_window_seconds=poll_window_seconds, poll_seconds=poll_seconds, keys_per_check=keys_per_check)
             reservation = ledger.GateReservation(attempt, now, reservation_expires, maximum, extra_cost,

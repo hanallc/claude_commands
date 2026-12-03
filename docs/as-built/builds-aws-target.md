@@ -1875,15 +1875,20 @@ Setup prints one result per operation and one advice line per error kind.
 Setup directs the user to check the grant for authorization failures or repeat setup for transient failures.
 The probe creates no EC2 instance. The pilot still checks capacity and guest boot.
 
-Preparation checks each closure path's narinfo at `cache.nixos.org`.
-It saves each public cache answer under its store path for later prepares.
-The export contains the paths absent from the public cache.
+Preparation requests each closure path's narinfo from `cache.nixos.org`.
+It accepts a narinfo only when `StorePath` matches and the reply carries the NixOS cache signature.
+It saves successful answers for one day.
+The export contains every path without an accepted answer.
 The export keeps the Rust overlay, NVIDIA driver, and NVIDIA kernel modules when the public cache lacks them.
 The measured rebuild times and regional read estimates favor importing all three parts.
 The export cache uses those paths as its key.
 The bucket uses the export's SHA-256 as its key.
 Each box substitutes the public paths with the NixOS cache signing key.
-A failed substitute ends bootstrap and reports an unavailable store path.
+The prepared manifest records the checksum of `closure.json`.
+The worker checks those bytes before it creates the public path list for upload.
+The box checks both files before it substitutes any path.
+A failed substitute ends bootstrap and prints the last Nix output lines.
+Both run kinds report the failed start and request box termination on the next poll.
 The box imports the private export, activates the prepared system, and reboots once.
 The worker uploads the payload, source, and Cargo home to the box's regional bucket.
 The bucket name is `cloud-claude-gate-<DeploymentId>-<region>`.
