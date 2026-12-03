@@ -1111,7 +1111,9 @@ def target_claim_scope(paths: StatePaths, worktree: str) -> ClaimScope:
 
 def claim_files(paths: StatePaths) -> tuple[Path, ...]:
     try:
-        repository_files = sorted(paths.claims.glob("*.json"))
+        repository_files = sorted(path for path in paths.claims.iterdir() if path.name.endswith(".json"))
+    except FileNotFoundError:
+        repository_files = []
     except OSError as error:
         raise ClaimStateUnreadable(paths.claims, error) from error
     return (paths.run, *repository_files)

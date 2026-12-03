@@ -6099,13 +6099,15 @@ class AdmissionServer:
         return self._read_host_evidence(key)
 
     def _read_host_evidence(self, key: placement.HostEvidenceKey) -> placement.HostEvidence:
-        """Limit an unusable setting to the affected target."""
+        """Report unavailable settings or claims for the affected target."""
+        from scripts.mac_test.claim_state import ClaimStateUnreadable
+
         if self.closing.is_set():
             return placement.HostEvidenceUnavailable(key, self.clock.now(), "The service is closing.")
         with conf.report_key_changes():
             try:
                 return self._read_target_evidence(key)
-            except conf.Unusable as error:
+            except (conf.Unusable, ClaimStateUnreadable) as error:
                 return placement.HostEvidenceUnavailable(key, self.clock.now(), str(error))
 
     def _begin_mac_backoff_probe(self, target: str) -> bool:

@@ -133,6 +133,7 @@ A pending dispatch report usually keeps the placement current after an empty pro
 A completed Mac attempt with a pending dispatch path can settle while its submitting owner stays live.
 The queue requires consumed permission, confirmed holder exit, and an absent pending-start marker.
 Fresh provider evidence must start after the report and omit the exact claim from both active and cleanup claims.
+A claim directory or file read failure makes the provider evidence unavailable.
 The queue preserves the command status, ends the startup hold, and closes the assignment.
 A Mac claim whose holder and submitting owner ended frees its placement at once, even when the Mac keeps the claim.
 The next claim for the scope takes the kept claim over and checks for leftovers.

@@ -11,9 +11,9 @@ from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun, Sco
 
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, admission_configuration_fixture, admission_policy_fixture, fake_memory_readings, write_pressure_reading
 
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 import hashlib
@@ -1590,6 +1590,42 @@ class PlacementStatusTests(unittest.TestCase):
             fixture.server.publish_host_evidence(fresh)
             check_current()
             pending.unlink()
+
+            paths = claim_state.state_paths(assignment.destination.target)
+            paths.claims.mkdir(parents=True, exist_ok=True)
+            claim_file = paths.claims / "hana.json"
+            write_text_atomic(claim_file, json.dumps({
+                "claim_id": claim.claim_id, "episode": claim.episode, "attempt": claim.attempt,
+                "pid": holder.pid, "proc_start": holder.start_time, "remote_host": assignment.destination.host,
+                "submitting_session": claim_state.session_id(assignment.session), "repo_name": "hana",
+                "since": datetime.now(UTC).isoformat(), "what": "completed test", "worktree": str(fixture.root),
+            }))
+            scandir = os.scandir
+
+            def scan_claims(path: str | Path) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
+                if Path(path) == paths.claims:
+                    raise PermissionError(f"cannot list {paths.claims}")
+                return scandir(path)
+
+            fixture.server.host_probe = fixture.read_host_evidence
+            fixture.server.host_requests[fresh.key] = request
+            worker = fixture.server.host_targets[("mac", assignment.destination.target)]
+            assert isinstance(worker, ManualEvidenceWorker)
+            with mock.patch.object(offload, "probe_mac_host", return_value=offload.MacHostProbeSnapshot(
+                offload.ProbeSnapshot(100, assignment.destination.host), {})):
+                with mock.patch.object(os, "scandir", side_effect=scan_claims):
+                    worker.probe_mac(fresh.key)
+                    check_current()
+                    evidence = worker.evidence(fresh.key)
+                    assert isinstance(evidence, placement.HostEvidenceUnavailable), evidence
+                    self.assertIn("cannot list", evidence.reason)
+                claim_file.unlink()
+                worker.probe_mac(fresh.key)
+                evidence = worker.evidence(fresh.key)
+                assert isinstance(evidence, placement.FreshHostEvidence), evidence
+                self.assertEqual(evidence.claims, ())
+                self.assertEqual(evidence.cleanup_claims, ())
+
             status = self.read_only_status(fixture, assignment)
             assert isinstance(status, status_wire.KnownPlacementStatus)
             self.assertEqual(status.state, placement.ClosedAssignment("provider claim released"))
