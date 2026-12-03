@@ -349,10 +349,13 @@ The page shows the guest attempt name and `cleanup unconfirmed` above Running wh
 This also applies when the start report is missing.
 The queue releases the slot after it settles the attempt with end proof.
 The existing outage rule can also close the attempt after a full outage and a confirmed coordinator exit.
-Before launch permission, the gate saves the managed QEMU PID and start time if it can confirm them for the recorded guest.
-The arm request checks that process before and after SSH.
-If a different machine ID answers, recovery checks the recorded Mac route and asks the Mac VM manager for proof.
-Recovery requires the saved QEMU process to have ended and launchd to own the only current QEMU process.
+Before launch permission, the gate saves the physical Mac's hardware UUID and the managed QEMU PID and start time.
+It saves these values when the managed process serves the recorded guest.
+The arm request checks the Mac UUID and checks the process before and after SSH.
+If a different machine ID answers, recovery checks the recorded Mac route and hardware UUID.
+Launchd must own the only current QEMU process, and the saved process must have ended.
+If the launch record has a Mac UUID and no process identity, the current QEMU must start after the recorded launch time.
+Retirement proof requires a recorded Mac UUID.
 The guest on the current process's loopback port must report a different machine ID.
 The manager and process must stay the same during this check.
 The end proof journal records retirement as a proven end, including when recovery has only the launch record.
