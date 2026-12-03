@@ -36,6 +36,7 @@
 // Use --kill-cell with a comma-separated cell list (A1,B2) to check each Kill cell in one browser.
 // The verdict names each cell with pass or its error.
 // Use --kill-both-shot with an output PNG path for the full Builds page.
+// Use --kill-remote-shot with an output PNG path to capture the Running rows.
 // Set SWAP_BEFORE_PAGE to compare the swap tooltip with the previous page.
 import assert from 'node:assert/strict';
 import {gunzipSync} from 'node:zlib';
@@ -105,7 +106,8 @@ const killCellProof = previousPage === '--kill-cell' ? comparison.split(',') : u
 const killStripProof = previousPage === '--kill-strip';
 const killBothShot = previousPage === '--kill-both-shot';
 // List 1010: each running row kind shows Kill when its run has a stop route.
-const killEveryRow = previousPage === '--kill-every-row';
+const killRemoteShot = previousPage === '--kill-remote-shot';
+const killEveryRow = previousPage === '--kill-every-row' || killRemoteShot;
 const killProof = killShot || killVerifyShot || killControlProof || killBothShot || killCellProof || killStripProof
   || killEveryRow;
 const focusedProof = stepCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueConflictProof
@@ -907,6 +909,13 @@ try {
   const everyRowOffers = Object.fromEntries([['f'.repeat(64), 'test affected'], ['9'.repeat(64), 'test all']]
     .map(([reference, step]) => [reference, {handle:'a'.repeat(64), pid:3785160, started_by:'aws, a unit director',
       recipient_name:'aws', step, message:killMessage(step, 3785160)}]));
+  if (killEveryRow) {
+    for (const row of readings.remote_verify_kill.walk.filter(row => row.kill_ref)) {
+      const pid = row.machine === 'mac' ? 101 : 102;
+      everyRowOffers[row.kill_ref] = {handle:'a'.repeat(64), pid, started_by:row.unit,
+        recipient_name:row.unit, step:'verify.sh', message:killMessage('verify.sh', pid)};
+    }
+  }
   const researchOffer = {handle:'e'.repeat(64),pid:2637799,started_by:'test, a worker of research',
     recipient_name:'test',step:'nextest',
     message:killMessage('nextest', 2637799)};
@@ -1510,24 +1519,30 @@ try {
           const real = JSON.parse(await readFile(join(repo, 'scripts/build_queue/builds_page_real_rows.json'), 'utf8'));
           const aws = real.walk.find(row => row.queued && row.title.step === 'test affected');
           const guest = readings.guest_gate.walk.find(row => row.guest_run);
-          const mac = readings.mac_three.walk.find(row => row.kind === 'mac-build');
-          assert.ok(local && aws && guest && mac, 'The fixture needs a Verify, an AWS test run, a guest test run and a Mac row.');
-          // The feed gives each row with a stop route its Kill reference; the Mac route comes with verify's mac_kill.py.
+          const remote = readings.remote_verify_kill;
+          const gpu = remote.walk.find(row => row.machine === 'hana-gpu');
+          const mac = remote.walk.find(row => row.kind === 'mac-build');
+          const ciLinux = remote.walk.find(row => row.machine === 'natedev' && row.ci_label);
+          const ciMac = readings.step_ci.walk.find(row => row.kind === 'mac-build' && row.ci_label);
+          assert.ok(local && aws && guest && gpu && mac && ciLinux && ciMac, 'The fixture needs each run type.');
           const rows = [
             {...local, key:'every-verify', kill_ref:killRef, started_at:fixtureTime - 660},
-            {...aws, key:'every-aws', kill_ref:'f'.repeat(64), started_at:fixtureTime - 180},
+            {...aws, key:'every-aws', machine_name:aws.machine, kill_ref:'f'.repeat(64), started_at:fixtureTime - 180},
             // The feed names a guest row by its job, never "gate" (List 834).
             {...guest, key:'every-guest', kill_ref:'9'.repeat(64), started_at:fixtureTime - 120,
               name:'queue: test all', unit:'queue', showrunner:'builds', title:{unit:'queue',step:'test all'},
               name_parts:[{kind:'text',text:'queue: test all'}]},
-            {...mac, key:'every-mac', kill_ref:undefined, started_at:fixtureTime - 60},
+            {...gpu, key:'every-gpu', machine_name:'g6.2xlarge', started_at:fixtureTime - 100},
+            {...mac, key:'every-mac', started_at:fixtureTime - 60},
+            {...ciLinux, key:'every-ci-linux', started_at:fixtureTime - 55},
+            {...ciMac, key:'every-ci-mac', started_at:fixtureTime - 45},
           ];
           // A test command below the AWS test run shares its Kill reference, so both rows stop one run.
           const below = readings.outside_queue?.outside_queue?.find(row => row.pid === 8102);
           assert.ok(below, 'The fixture needs an outside test command.');
           const outsideBelow = {...below, command:'unittest', kill_ref:'f'.repeat(64)};
           servedReading = {...base, walk:rows, waiters:[], held_places:[], outside_queue:[outsideBelow],
-            staff_names:{...real.staff_names, ...reading.staff_names}};
+            staff_names:{...real.staff_names, ...reading.staff_names, ...remote.staff_names}};
           await call('Emulation.setDeviceMetricsOverride',{width:1440,height:1200,deviceScaleFactor:1,mobile:false});
           await navigate('memory_live.html');
           const result = await evaluate(`(async () => {
@@ -1537,22 +1552,23 @@ try {
               ...[...document.querySelectorAll('#outside-queue [data-kill-ref]')].map(row => [
                 'outside:' + row.dataset.killRef.slice(0, 4), row.querySelector('.kill-run')?.getAttribute('aria-label') ?? null])];
           })()`);
+          assert.deepEqual(result, [
+            ['row:every-verify', 'Kill this run'], ['row:every-aws', 'Kill this run'],
+            ['row:every-guest', 'Kill this run'], ['row:every-gpu', 'Kill this run'],
+            ['row:every-mac', 'Kill this run'], ['row:every-ci-linux', null],
+            ['row:every-ci-mac', null], ['outside:ffff', 'Kill this run']]);
           if (comparison) {
-            // An optional dark desktop shot of the Running table and the outside table for the change review.
             const clip = await evaluate(`(() => {
               const top = document.querySelector('#walk').getBoundingClientRect();
-              const bottom = document.querySelector('#outside-queue').getBoundingClientRect();
+              const rows = document.querySelectorAll('#walk tr[data-tip^="row:every-"]');
+              const bottom = (${killRemoteShot} ? rows[rows.length - 1] : document.querySelector('#outside-queue'))
+                .getBoundingClientRect();
               return {x:top.left+scrollX,y:top.top+scrollY,width:Math.max(top.width,bottom.width),
                 height:bottom.bottom-top.top,scale:1};
             })()`);
             const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip});
             await writeFile(resolve(comparison),Buffer.from(shot.data,'base64'));
           }
-          assert.deepEqual(result, [
-            ['row:every-verify', 'Kill this run'], ['row:every-aws', 'Kill this run'],
-            ['row:every-guest', 'Kill this run'],
-            // Expected gap until List 1010 row m: the Mac row has no stop route yet.
-            ['row:every-mac', null], ['outside:ffff', 'Kill this run']]);
           console.log(JSON.stringify({pass:true, rows:result}));
           break browserProof;
         }

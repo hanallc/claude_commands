@@ -1165,6 +1165,42 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         self.assertIn('"verify.sh"', saved.message)
         deliver.assert_called_once()
 
+    def test_remote_verify_kill_stops_its_copies_run(self) -> None:
+        caller = staff.StaffRow(staff.StaffId("stable-id"), "unit", "report", staff.StaffRoot(),
+                                current_session=staff.StaffId("session"))
+        for machine in ("hana-gpu", "mac"):
+            with self.subTest(machine=machine):
+                copies = self.gate_run("verify.sh", detached=machine == "mac")
+                processes = memory_admit.process_table(kill_action.PROC)
+                child, = (pid for pid, process in processes.items()
+                          if process.parent == copies.pid and kill_action.program(pid, processes) == "verify.sh")
+                run = LiveBuildRun(child, processes[child].start, 0)
+                start = captured_reading().explanation.now - 30
+                step = replace(self.gate_step(run), step="nextest", job=StepJob("test"),
+                               assignment_target=machine, assignment_host=machine, started_at=start,
+                               mac_placement="episode/attempt" if machine == "mac" else "",
+                               verify=VerifyCall("test", "verify test hana", 1, 1))
+                reading = captured_reading(running=(step,))
+                actions = kill_action.KillActions(self.root)
+                with (patch.object(admission_client, "view", return_value=reading),
+                      patch.object(store, "host_name", return_value="natedev"),
+                      patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((caller,))),
+                      patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as deliver):
+                    offers, _ = actions.options(15)
+                    self.assertEqual(len(offers), 1)
+                    reference, = offers
+                    offer = offers[reference]
+                    self.assertEqual((offer["pid"], offer["recipient_name"]), (copies.pid, "report"))
+                    result = actions.stop(reference, offer["handle"], "")
+                    assert not isinstance(result, kill_action.NoStopRoute)
+                    self.assertEqual(result["stop"], kill_action.StopState.STOPPING)
+                    self.assertEqual(copies.wait(TEST_HANG_GUARD_SECS), 143)
+                    actions._recover((reference,))  # pyright: ignore[reportPrivateUsage]
+                    deliver.assert_called_once()
+                    saved = actions._read(reference)  # pyright: ignore[reportPrivateUsage]
+                    self.assertEqual((saved.result["stop"], saved.result["delivery"]),
+                                     (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
+
     def test_a_verify_call_outside_copies_has_no_copies_route(self) -> None:
         run = kill_action.KillCandidate(43, "103", 43, "103", "session", "nextest", "1")
         table = {40: memory_admit.ProcessIdentity(1, "100"), 41: memory_admit.ProcessIdentity(40, "101"),
@@ -1423,16 +1459,16 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
               patch.object(kill_action, "in_detached_scope", return_value=False),
               patch.object(kill_action, "detached_record", return_value=kill_action.NoDetachedRecord()),
               patch.object(kill_action, "resolved_target", return_value=kill_action.NoStopRoute())):
-            target = kill_action.between_steps_target(run, "session", members, table)
+            target = kill_action.verify_owner_target(run, "session", members, table)
             self.assertEqual(target, expected)
             # The step row below the same verify.sh has the same reference, so the row keeps one Kill.
             step = kill_action.KillCandidate(43, "103", 43, "103", "session", "nextest", "1")
             table[43] = memory_admit.ProcessIdentity(42, "103")
             programs[43] = "cargo"
             self.assertEqual(kill_action.queued_target(step, members, table), expected)
-            self.assertIsInstance(kill_action.between_steps_target(run, "", members, table), kill_action.NoStopRoute)
+            self.assertIsInstance(kill_action.verify_owner_target(run, "", members, table), kill_action.NoStopRoute)
             programs[42] = "copies.py"
-            self.assertIsInstance(kill_action.between_steps_target(run, "session", members, table),
+            self.assertIsInstance(kill_action.verify_owner_target(run, "session", members, table),
                                   kill_action.NoStopRoute)
         self.assertEqual(kill_action.staff_session(members, "unit"), "session")
         self.assertEqual(kill_action.staff_session(members, "other"), "")

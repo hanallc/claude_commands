@@ -882,17 +882,24 @@ def staff_session(members: staff.StaffSnapshot, staff_id: str) -> str:
     return row.current_session if row is not None and row.current_session else ""
 
 
-def between_steps_target(run: LiveBuildRun, session: str, members: staff.StaffSnapshot,
-                         processes: dict[int, memory_admit.ProcessIdentity],
-                         ) -> KillTarget | GateKillTarget | TreeKillTarget | NoStopRoute:
-    """A Verify call between its steps keeps the Kill of its steps (List 1010 row f).
-
-    Its verify.sh holds no queue place now, so the route starts from that verify.sh itself.
-    """
+def verify_owner_target(run: LiveBuildRun, session: str, members: staff.StaffSnapshot,
+                        processes: dict[int, memory_admit.ProcessIdentity],
+                        ) -> KillTarget | GateKillTarget | TreeKillTarget | NoStopRoute:
+    """Find the stop route from verify.sh when the call has no local step holder."""
     if not session or program(run.pid, processes) != "verify.sh":
         return NoStopRoute()
     return queued_target(KillCandidate(run.pid, run.start_time, run.pid, run.start_time, session, "verify.sh", ""),
                          members, processes)
+
+
+def remote_verify_owner(step: admission_records.RunningStep, machine: str) -> tuple[LiveBuildRun, str] | None:
+    """Use the local Verify owner that stops its Mac or Hana GPU step on TERM."""
+    if (machine == "natedev" and step.started_at > 0 and step.assignment_target in ("hana-gpu", "mac")
+            and isinstance(step.measured, admission_records.RemoteMemoryUnavailable)
+            and isinstance(step.verify, admission_records.VerifyCall)
+            and isinstance(step.owner_run, LiveBuildRun) and not step.ci_runner and step.session_id):
+        return step.owner_run, step.session_id
+    return None
 
 
 def queued_target(run: KillCandidate, members: staff.StaffSnapshot, processes: dict[int, memory_admit.ProcessIdentity],
@@ -950,8 +957,10 @@ def live_targets() -> dict[str, KillTarget | GateKillTarget | TreeKillTarget]:
     steps = (entry.step for entry in explanation.running if memory_admit.running_has_reservation(entry.step))
     candidates = [run for step, reservation in zip(steps, explanation.decided_from.reservations, strict=True)
                   if isinstance(run := candidate(step, reservation, machine), KillCandidate)]
+    verify_owners = [owner for entry in explanation.running
+                     if (owner := remote_verify_owner(entry.step, machine)) is not None]
     between = between_steps_runs(explanation)
-    if not candidates and not between:
+    if not candidates and not between and not verify_owners:
         return {}
     members = staff.snapshot()
     counts = Counter(run.reference for run in candidates)
@@ -963,8 +972,9 @@ def live_targets() -> dict[str, KillTarget | GateKillTarget | TreeKillTarget]:
         target = queued_target(run, members, processes)
         if not isinstance(target, NoStopRoute):
             result[target.candidate.reference] = target
-    for build_run, staff_id in between:
-        target = between_steps_target(build_run, staff_session(members, staff_id), members, processes)
+    verify_owners.extend((run, staff_session(members, staff_id)) for run, staff_id in between)
+    for build_run, session in dict.fromkeys(verify_owners):
+        target = verify_owner_target(build_run, session, members, processes)
         if not isinstance(target, NoStopRoute):
             _ = result.setdefault(target.candidate.reference, target)
     return result
@@ -1577,7 +1587,7 @@ class KillActions:
                 if current_tree is None or self.handle(current_tree, kill_number) != handle:
                     return NoStopRoute()
             if isinstance(target, GateKillTarget):
-                # A Verify call under copies.py comes from the queued rows; a test run comes from the test run rows.
+                # Use the same source that offered the route.
                 current_gate = (live_gate_targets() if target.route.program == "gate.py" else live_targets()).get(reference)
                 if current_gate is None or self.handle(current_gate, kill_number) != handle:
                     return NoStopRoute()

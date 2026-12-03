@@ -4370,18 +4370,22 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             return ""
         return "" if isinstance(target, kill_action.NoStopRoute) else target.candidate.reference
 
-    def between_steps_kill_reference(run: LiveBuildRun, session: str) -> str:
-        """A Verify call between its steps keeps the Kill of its steps (List 1010 row f)."""
+    def verify_owner_kill_reference(run: LiveBuildRun, session: str) -> str:
+        """Use the Verify owner when the step has no local holder."""
         nonlocal processes
         if machine != "natedev":
             return ""
         try:
             if processes is None:
                 processes = gate.process_table(PROC)
-            target = kill_action.between_steps_target(run, session, members.members, processes)
+            target = kill_action.verify_owner_target(run, session, members.members, processes)
         except (OSError, ValueError):
             return ""
         return "" if isinstance(target, kill_action.NoStopRoute) else target.candidate.reference
+
+    def remote_verify_kill_reference(step: admission_records.RunningStep) -> str:
+        owner = kill_action.remote_verify_owner(step, machine)
+        return verify_owner_kill_reference(*owner) if owner is not None else ""
 
     def gate_kill_reference(step: admission_records.RunningStep) -> str:
         """A test run row gets Kill when its copies.py run has a checked gate.py child (List 1010)."""
@@ -4543,7 +4547,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         elif (isinstance(held := held_slots.get(hold.memory.owner), admission_records.BetweenStepsSlot)
               and isinstance(held.identity, admission_records.EndedStepFacts)
               and isinstance(held.identity.staff_id, str)
-              and (reference := between_steps_kill_reference(
+              and (reference := verify_owner_kill_reference(
                   held.run, kill_action.staff_session(members.members, held.identity.staff_id)))):
             walk[-1]["kill_ref"] = reference
         if step is None:
@@ -4687,7 +4691,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 elif (remote_row["machine"] in HANA_CPU_MACHINES
                       or remote_row["assignment_target"] in HANA_CPU_MACHINES):
                     remote_row = {**remote_row, **aws_prices.hana_cpu(step)}
-            if reference := gate_kill_reference(step):
+            if reference := gate_kill_reference(step) or remote_verify_kill_reference(step):
                 remote_row["kill_ref"] = reference
             if (remote_row.get("guest_run") or remote_row.get("guest_unconfirmed")
                     or remote_row.get("scaler_run") or remote_row.get("assignment_target")):
@@ -4884,6 +4888,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                                    source_folder=source.folder if source is not None else "",
                                    verify_source_missing=verify_source_missing,
                                    tooltip_owner=members.placement_tooltip_owner(placed) if placed is not None else None)
+            if (placed is not None and build.origin is not queue_view.MacBuildOrigin.CI
+                    and (reference := remote_verify_kill_reference(placed))):
+                mac_row["kill_ref"] = reference
             work_rows.append(mac_row)
             if placed is not None:
                 replace_hold_with_remote_row(placed.owner_run, mac_row)
