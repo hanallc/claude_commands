@@ -13,6 +13,7 @@ import re
 import os
 import shutil
 import subprocess
+import time
 from typing import cast, override
 import unittest
 from unittest import mock
@@ -20,7 +21,7 @@ from unittest import mock
 from scripts.aws_target import aws_page, cloud_gate, console_help, ledger, ledger_test_support, quota_requests, run_cost, spot_table
 from scripts.aws_target import spend as aws_spend
 from scripts.aws_target.aws_cli import AwsCli
-from scripts.lib import conf
+from scripts.lib import conf, conf_reads
 from scripts.review_links import page_frame, record_table
 from scripts.review_links.browser_test_support import chrome_page_dom
 
@@ -267,15 +268,32 @@ class AwsPageLaunchStateTests(PageCostFixture):
         _ = conf.path('aws_page').write_text(f'output_folder={folder}\n')
         leaf = folder / aws_page.PAGE_NAME
         size = 'g6.4xlarge'
+        stamp = self.now
+        read_log = self.root / 'page-config-reads.log'
+        _ = (self.state / 'spot-prices.json').write_text(json.dumps({
+            'regions': [{'region': 'us-east-1', 'read_at': stamp, 'standard_vcpus': '64', 'gpu_vcpus': '32'}],
+            'prices': [{'region': 'us-east-1', 'zone': 'us-east-1a', 'instance_type': 'g6.2xlarge',
+                        'usd_per_hour': '0.16', 'read_at': stamp}],
+        }))
         output = StringIO()
         with (redirect_stdout(output),
+              mock.patch.object(time, 'time', return_value=stamp),
               mock.patch.object(target_config, 'ssh_target_state_directory', return_value=self.state),
               mock.patch.object(AwsCli, 'call', side_effect=AssertionError('The page must use saved readings'))):
             self.assertEqual(aws_page.main(['publish', '--quiet']), 0)
             self.assertNotIn(size, leaf.read_text())
             ledger_test_support.text_setting(conf.path('cloud_gate'), 'hana_gpu_instance_types', size)
-            self.assertEqual(aws_page.main(['publish', '--quiet']), 0)
+            with conf_reads.record_reads(read_log):
+                self.assertEqual(aws_page.main(['publish', '--quiet']), 0)
             self.assertIn(size, leaf.read_text())
+            tables = spot_table.spot_tables(self.state, stamp, settings_path=self.settings)
+            self.assertEqual(tables.prices[1].rows, (('us-east-1', '0.1600', 'price not read yet'),))
+            self.assertEqual(tables.prices[1].not_sold, frozenset())
+            self.assertTrue('price not read yet' in leaf.read_text())
+        registry = conf.repository_root() / 'config/live_settings.conf'
+        readers = conf.read(registry).words('readers')
+        page_stems = {pair.removesuffix(':aws-page') for pair in readers if pair.endswith(':aws-page')}
+        self.assertEqual(set(read_log.read_text().splitlines()) - page_stems, set())
         self.assertEqual(output.getvalue(), '')
 
 

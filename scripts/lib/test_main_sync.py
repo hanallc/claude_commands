@@ -85,12 +85,43 @@ class MainSyncTests(unittest.TestCase):
 
         with unittest.mock.patch.dict(os.environ, {"CONF_DIR": str(self.checkout / "config")}):
             (self.writer / "config").mkdir()
-            for name, stems in (("config/cloud_gate.conf", ["cloud_gate"]), ("plain-file", [])):
-                with self.subTest(name=name), unittest.mock.patch.object(live_settings, "start_readers") as start:
+            _ = (self.writer / "config/live_settings.conf").write_text("readers=cloud_gate:aws-page cloud_gate:quota\n")
+            _ = git(self.writer, "add", "config/live_settings.conf")
+            for name, readers, retry in (("config/cloud_gate.conf", ["aws-page", "quota"], True),
+                                         ("plain-file", [], False)):
+                launches: list[str] = []
+                fail_reader = retry
+                revisions: list[str] = []
+
+                def launch(reader: str) -> None:
+                    nonlocal fail_reader
+                    launches.append(reader)
+                    revisions.append(git(self.checkout, "rev-parse", "HEAD"))
+                    if fail_reader and reader == "quota":
+                        fail_reader = False
+                        raise OSError("fixture start failure")
+
+                with (self.subTest(name=name),
+                      unittest.mock.patch.object(live_settings, "launch_reader", create=True, side_effect=launch),
+                      unittest.mock.patch.object(live_settings, "start_readers")):
                     tip = self.commit(name)
                     self.assertEqual(main_sync.sync(self.checkout).state, main_sync.ADVANCED)
                     self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), tip)
-                    self.assertEqual(start.call_args_list, [unittest.mock.call(stem) for stem in stems])
+                    self.assertEqual(launches, readers)
+                    self.assertEqual(main_sync.sync(self.checkout).state, main_sync.CURRENT)
+                    self.assertEqual(launches, [*readers, *readers[-1:]] if retry else readers)
+                    self.assertEqual(revisions, [tip] * len(launches))
+
+            with (self.subTest(case="config diff fails"),
+                  unittest.mock.patch.object(live_settings, "changed_config_stems", create=True,
+                                             side_effect=OSError("fixture diff timeout")),
+                  unittest.mock.patch.object(live_settings, "start_readers")):
+                before = git(self.checkout, "rev-parse", "HEAD")
+                tip = self.commit("config/change.conf")
+                self.assertEqual(main_sync.sync(self.checkout).state, "ff-failed")
+                self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), before)
+            self.assertEqual(main_sync.sync(self.checkout).state, main_sync.ADVANCED)
+            self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), tip)
 
         _ = (self.writer / "a").write_text("updated a")
         _ = git(self.writer, "add", "a")

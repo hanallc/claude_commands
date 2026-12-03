@@ -167,10 +167,13 @@ def spot_tables(directory: Path, now: int, *, settings_path: Path | None = None,
     readings = {ledger.text(row, 'region'): row for row in ledger.rows(document, 'regions')} if 'regions' in document else {}
     failures = {row.region: row for row in snapshot_failures(document)}
     minimum: dict[tuple[str, str], Decimal] = {}
+    types_at_read: dict[int, set[str]] = {}
     for row in ledger.rows(document, 'prices'):
         key = ledger.text(row, 'region'), ledger.text(row, 'instance_type')
         price = conf.decimal(ledger.text(row, 'usd_per_hour'))
         minimum[key] = min(minimum.get(key, price), price)
+        if 'read_at' in row:
+            types_at_read.setdefault(ledger.instant(row, 'read_at'), set()).add(key[1])
     reads: list[RegionRead] = []
     max_age = configuration.whole('price_max_age_seconds')
     for region in regions:
@@ -180,8 +183,10 @@ def spot_tables(directory: Path, now: int, *, settings_path: Path | None = None,
         stale = age is not None and (age < 0 or age > max_age)
         reads.append(RegionRead(region, age, stale, failure, now - failure.at if failure else 0))
     notes = {read.region: read.note for read in reads}
-    not_sold = frozenset((region, size) for region in regions for size in (*standard, *gpu)
-                         if (region, size) not in minimum and not notes[region])
+    # One snapshot requests the same types in every region.
+    not_sold = frozenset((region, size) for region in regions if not notes[region]
+                         for size in types_at_read.get(ledger.instant(readings[region], 'read_at'), ())
+                         if (region, size) not in minimum)
     days = configuration.whole('run_cost_days')
     home = configuration.text('region')
     settlement = run_cost.read_bill_settlement_policy(configuration)
@@ -205,7 +210,9 @@ def price_table(sizes: tuple[str, ...], regions: tuple[str, ...], minimum: Mappi
     def cell(region: str, size: str) -> str:
         price = minimum.get((region, size))
         note = notes[region]
-        return f'{price:.4f}' + (f' [{note}]' if note else '') if price is not None else note or NOT_SOLD
+        if price is not None:
+            return f'{price:.4f}' + (f' [{note}]' if note else '')
+        return NOT_SOLD if (region, size) in not_sold else note or 'price not read yet'
 
     return region_type_table(sizes, regions, minimum, cell, not_sold)
 

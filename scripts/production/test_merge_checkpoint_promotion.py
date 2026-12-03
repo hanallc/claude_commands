@@ -26,7 +26,7 @@ from scripts.agents import pane_record
 from zoneinfo import ZoneInfo
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lib import land_main, main_publish
+from scripts.lib import land_main, live_settings, main_publish
 from scripts.message import sessions
 
 from scripts.production.merge_checkpoint import promote, request_from
@@ -127,6 +127,25 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 approval=promotion.CollectedCi(self.doc), label="fixture", local_only=True)
         self.assertEqual(result, promotion.PublishedMain(tip))
         self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=self.origin), tip)
+
+        with self.subTest(change="live configuration"):
+            self.write(self.checkout, "config/live_settings.conf", "readers=user_zone:aws-page\n")
+            self.write(self.checkout, "config/user_zone.conf", "zone=UTC\n")
+            _ = self.git("add", "config", cwd=self.checkout)
+            _ = self.git("commit", "-m", "Change the zone", cwd=self.checkout)
+            _ = self.git("push", "origin", "production", cwd=self.checkout)
+            target = self.git("rev-parse", "HEAD", cwd=self.checkout)
+            _ = self.git("fetch", "origin", "production", cwd=self.promote)
+
+            def launch(reader: str) -> None:
+                self.assertEqual(reader, "aws-page")
+                self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), target)
+                self.assertEqual((self.promote / "config/user_zone.conf").read_text(), "zone=UTC\n")
+
+            with (mock.patch.dict(os.environ, {**self.env, "CONF_DIR": str(self.promote / "config")}, clear=True),
+                  mock.patch.object(live_settings, "launch_reader", create=True, side_effect=launch) as start):
+                promotion.ApprovedPromotion(target).install(self.promote, tip)
+            start.assert_called_once_with("aws-page")
 
     def test_standard_promotion_holds_a_tip_with_a_workflow_and_no_ci_record(self) -> None:
         workflow = ".github/workflows/ci.yml"

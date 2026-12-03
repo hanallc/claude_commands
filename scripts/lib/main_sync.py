@@ -242,8 +242,6 @@ def sync(checkout: Path) -> Outcome:
             if tracked.returncode:
                 return Outcome("fetch-failed", _first_line(tracked))
             outcome = _advance(checkout, move, pending)
-        if outcome.state == ADVANCED:
-            _start_changed_readers(checkout, move)
         return outcome
     except waiting_rows.Diverged:
         return Outcome("diverged", f"{checkout} main holds commits not on origin/main, so it cannot fast-forward")
@@ -255,33 +253,16 @@ def sync(checkout: Path) -> Outcome:
 
 def _advance(checkout: Path, move: waiting_rows.CheckoutMove, pending: waiting_rows.LockedJournal) -> Outcome:
     if move.head == move.tip:
+        live_settings.retry_live_readers(checkout)
         return Outcome(CURRENT, move.head[:8])
     blocking_details: list[str] = []
     waiting = set(waiting_rows.waiting_files(checkout)) | waiting_rows.pending_files(checkout, pending).keys()
     interrupted = _finish_interrupted_update(checkout, move, blocking_details, waiting)
     if blocking_details:
         return Outcome("dirty", f"{checkout} has local changes that block the update ({', '.join(blocking_details)})")
-    waiting_rows.apply_move(checkout, waiting_rows.check_move(checkout, move, pending), pending)
+    live_settings.apply_live_move(checkout, move, pending)
     suffix = "; finished an interrupted update" if interrupted else ""
     return Outcome(ADVANCED, f"{move.head[:8]}..{move.tip[:8]}{suffix}")
-
-
-def _start_changed_readers(checkout: Path, move: waiting_rows.CheckoutMove) -> None:
-    """Start the readers after the checkout and waiting rows are ready."""
-    try:
-        if (checkout / "config").resolve() != conf.directory().resolve():
-            return
-        changed = _git(checkout, "diff", "--name-only", "--no-renames", "-z",
-                       move.head, move.tip, "--", ":(glob)config/*.conf")
-        if changed.returncode:
-            print(f"main sync: cannot list changed settings: {_first_line(changed)}", file=sys.stderr)
-            return
-        stems = tuple(Path(name).stem for name in changed.stdout.split("\0") if name)
-        if stems:
-            for line in live_settings.start_readers(*stems):
-                print(line)
-    except (OSError, ValueError) as error:
-        print(f"main sync: cannot start config readers: {error}", file=sys.stderr)
 
 
 def state_dir() -> Path:
