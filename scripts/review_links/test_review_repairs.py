@@ -603,13 +603,23 @@ window.fetch=(url,options)=>options?.method==='POST' ? nativeFetch(url,options) 
         _ = self.case.investigation(False)
         setup = '''<script>const nativeFetch=fetch;window.setInterval=()=>0;
 window.fetch=(url,options={})=>nativeFetch(options.method==='POST'?'/action':'/fresh'+new URL(url,location.href).search,options);
+let afterRefresh;
+const observeReviewRefresh=load=>async(supersede,current,pauseForTyping)=>{
+ const complete=afterRefresh;
+ const facts=await load(supersede,current,pauseForTyping);
+ if(facts && current()) complete?.();
+ return facts;
+};
 </script>'''
         probe = r'''
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
- const nextView=()=>new Promise(resolve=>document.querySelector('[data-review]').addEventListener('review-refreshed',resolve,{once:true}));
- const refresh=async()=>{const loaded=nextView();dispatchEvent(new MessageEvent('message',{
-  source:parent,origin:location.origin,data:'console-shown'}));await loaded;};
+ const refresh=async()=>{
+  // Only a refresh that starts after this point can finish the check.
+  const loaded=new Promise(resolve=>{afterRefresh=resolve;});
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  await loaded;afterRefresh=null;
+ };
  const show=async value=>{
   const chip=reviewChip('show',value);
   if(chip.getAttribute('aria-pressed')==='true') return;
@@ -681,9 +691,13 @@ window.fetch=(url,options={})=>nativeFetch(options.method==='POST'?'/action':'/f
 })();'''
         probe = probe.replace('UNIT_OWNER', json.dumps(str(ready.owner))).replace(
             'UNIT_NAME', json.dumps(review_items.name(ready.owner, staff.snapshot())))
+        refresh_binding = 'createPageRefresh(refresh,()=>content.dataset.refreshSeconds)'
+        refresh_hook = 'createPageRefresh(observeReviewRefresh(refresh),()=>content.dataset.refreshSeconds)'
         for width in (1440, 390):
             with self.subTest(width=width):
                 markup = review_page.render(self.case.root).decode().replace('<head>', '<head>'+setup, 1)
+                self.assertIn(refresh_binding, markup)
+                markup = markup.replace(refresh_binding, refresh_hook, 1)
                 self.assertEqual(self.browser(markup, probe, width=width), [])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
