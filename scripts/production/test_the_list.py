@@ -454,11 +454,18 @@ class TheListTests(unittest.TestCase):
         too_large = (r"\Athe_list: The description must leave room for an edit in the List page's "
                      rf"{the_list.LIST_POST_MAX_BYTES:,}-byte form limit\.\n\Z")
         cases = (
-            ("empty", "  \n ", r"\Athe_list: Write a description before you save it\.\n\Z"),
-            ("encoded text", "界" * 12_000, too_large),
+            ("empty", "  \n ", r"\Athe_list: Write a description before you save it\.\n\Z", False),
+            ("encoded text", "界" * 12_000, too_large, False),
+            ("longer encoded alias", "é" * 16_620, too_large, True),
         )
-        for label, description, refusal in cases:
+        for label, description, refusal, use_alias in cases:
             with self.subTest(description=label):
+                if use_alias:
+                    alias = staff.StaffId("0" + "é" * 12)
+                    alias_folder = the_list.folder(alias)
+                    alias_folder.parent.mkdir()
+                    alias_folder.symlink_to(path.parent, target_is_directory=True)
+                    self.assertEqual([entry.keeper for entry in list_page.records()], [alias])
                 code, output, errors = self.command("update", "--id", item.id, "--description", description,
                                                     "--source", "morty")
                 self.assertEqual((code, output), (1, ""))
@@ -2894,6 +2901,14 @@ the_list.fire_scheduled(timedelta(minutes=2))
             "latest_status": "The plan is ready.", "next_step": "Review the plan.", "eta": the_list.EtaStatus.NO_TIME_YET,
             "title": "Publish the plan", "done_when": "The plan is public.",
             "description": "Publish the complete plan."}))
+        item = self.add(changes={"producer": OTHER.id})
+        description = "Publish the plan.\n\nInclude the dates."
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
+            self.assertEqual(self.command("update", "--id", item.id, "--description", f" {description} ",
+                                          "--source", "morty"), (0, "", ""))
+        entry = the_list.ItemChange(START, the_list.FieldChange("Updated", {"description": description}), OTHER.name)
+        self.assertEqual(the_list.load(MORTY.id, item.id),
+                         replace(item, description=description, log=(*item.log, entry)))
         self.assertEqual(self.notices, [])
 
     def test_unit_and_showrunner_update_their_own_items_without_a_message(self) -> None:
@@ -5637,6 +5652,16 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIn("Refused options: --producer", errors)
         self.assertEqual(the_list.load(BOB.id, item.id), item)
         self.assertEqual(self.notices, [])
+
+    def test_update_help_describes_keeper_rules_for_each_caller(self) -> None:
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as result:
+            _ = the_list.main(["update", "--help"])
+        self.assertEqual(result.exception.code, 0)
+        help_text = " ".join(output.getvalue().split())
+        self.assertIn("Producers and Morty must supply --keeper for a legacy item.", help_text)
+        self.assertIn("Owner updates refuse --keeper. They try a unique legacy folder "
+                      + "if the item is absent from the configured List folder.", help_text)
 
     def test_update_without_keeper_edits_mortys_item(self) -> None:
         # bob's own legacy folder holds a copy with the same number, and update still edits morty's item.

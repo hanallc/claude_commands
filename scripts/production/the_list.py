@@ -35,7 +35,7 @@ from tempfile import TemporaryFile
 from time import monotonic
 from typing import IO, TYPE_CHECKING, ClassVar, Literal, NewType, TypedDict, cast
 from unicodedata import category
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, quote_plus, urlencode, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from scripts.agents import remote, worker_lifecycle
@@ -9201,8 +9201,14 @@ OWNER_REFUSAL = "owner must name a showrunner, unit or producer staff id"
 
 
 def _check_cli_description_size(keeper: staff.StaffId, identity: str, description: str) -> None:
+    physical = list_folder_identity(keeper)
+    aliases = (path.parent.name for path in record_store.state_root().glob("*/list")
+               if record_store.folder_identity(path) == physical)
+    # Studio can use another keeper for the same List folder.
+    longest_keeper = max(chain((keeper,), aliases),
+                         key=lambda candidate: len(quote_plus(candidate, safe="*").replace("~", "%7E")))
     words = json.dumps([description, "x"], ensure_ascii=False, separators=(",", ":"))
-    body = urlencode({"keeper": keeper, "id": identity, "request": "0" * 32 + "." + "0" * 32,
+    body = urlencode({"keeper": longest_keeper, "id": identity, "request": "0" * 32 + "." + "0" * 32,
                       "token": "0" * 64, "action": "edit-description", "words": words, "until": ""})
     # Count the bytes that URLSearchParams sends for a tilde or an asterisk.
     size = len(body) + 2 * (body.count("~") - body.count("%2A"))
@@ -9570,10 +9576,13 @@ def _parser(prog: str) -> argparse.ArgumentParser:
                                      help="use exact keys to remove links from a Closed item" if name == "unlink" else None)
         elif name not in ("add", "list", "clean-evidence"):
             _ = command.add_argument("--id", required=True)
-        if name in ("update", "deliver", "not-fixed"):
-            default_keeper = (" (defaults to the configured List folder, then a unique legacy folder)"
-                              if name == "update" else " (defaults to morty's)")
-            _ = command.add_argument("--keeper", type=staff.StaffId, help=_KEEPER_HELP + default_keeper)
+        if name == "update":
+            _ = command.add_argument("--keeper", type=staff.StaffId, help=_KEEPER_HELP
+                                     + ". Producers and Morty must supply --keeper for a legacy item. "
+                                     + "Owner updates refuse --keeper. They try a unique legacy folder "
+                                     + "if the item is absent from the configured List folder.")
+        elif name in ("deliver", "not-fixed"):
+            _ = command.add_argument("--keeper", type=staff.StaffId, help=_KEEPER_HELP + " (defaults to morty's)")
         if name == "not-fixed":
             _ = command.add_argument("--words", required=True, help="nate's words, quoted as he said them")
             _ = command.add_argument("--reason", required=True,
