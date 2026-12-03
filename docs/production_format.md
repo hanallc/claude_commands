@@ -249,6 +249,10 @@ Read that document at the start of the run and after every compaction.
 Your staff row gives your name and worktree. Git in that worktree gives the branch.
 The untracked `.unit.toml` in your worktree gives your plan, port and short duty names. Responsibilities do not limit changed paths.
 
+Set the latest status, next step and ETA of your unit's own List item with this command.
+`the_list.py update --id L<n> --latest-status "<status>" --next-step "<step>" --eta "<time>"`
+Send the producer no message for this update.
+
 A turn with nothing for the user replies with just "—": never "No update for
 you." or the like (user, 2026-10-14).
 

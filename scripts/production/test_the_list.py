@@ -2826,10 +2826,29 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual((saved.latest_status, saved.next_step, saved.eta),
                          ("The plan is ready.", "Review the plan.", the_list.EtaStatus.DELIVERED))
         self.assertEqual((saved.title, saved.done_when), ("Publish the plan", "The plan is public."))
+        self.assertEqual((saved.producer, saved.owner), (OTHER.id, RUNNER.id))
         self.assertEqual([entry.source for entry in saved.log], ["nate", "dwight", "dwight"])
         self.assertEqual(saved.log[-2].what, the_list.FieldChange("Updated", {
             "latest_status": "The plan is ready.", "next_step": "Review the plan.", "eta": the_list.EtaStatus.NO_TIME_YET,
             "title": "Publish the plan", "done_when": "The plan is public."}))
+        self.assertEqual(self.notices, [])
+
+    def test_unit_and_showrunner_update_their_own_items_without_a_message(self) -> None:
+        for owner in (RUNNER, OWNER):
+            with self.subTest(owner=owner.name):
+                item = self.add(changes={"owner": owner.id, "producer": OTHER.id})
+                with (patch.dict(os.environ, {"CODEX_THREAD_ID": owner.current_session}),
+                      patch.object(session_send, "send_argv") as send):
+                    self.assertEqual(self.command("update", "--id", item.id, "--latest-status", "The plan is ready.",
+                                                  "--next-step", "Review the plan.", "--eta", "Paused"), (0, "", ""))
+                send.assert_not_called()
+                saved = the_list.load(MORTY.id, item.id)
+                entry = the_list.ItemChange(START, the_list.FieldChange("Updated", {
+                    "latest_status": "The plan is ready.", "next_step": "Review the plan.",
+                    "eta": the_list.EtaStatus.PAUSED,
+                }), owner.name)
+                self.assertEqual(saved, replace(item, latest_status="The plan is ready.", next_step="Review the plan.",
+                                                eta=the_list.EtaStatus.PAUSED, log=(*item.log, entry)))
         self.assertEqual(self.notices, [])
 
     def test_producer_can_set_working_but_cannot_set_closed(self) -> None:
@@ -2963,7 +2982,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     self.assertEqual(saved.unit, value)
                     self.assertEqual(saved.log[-1].what, the_list.FieldChange("Updated", {"unit": value}))
 
-    def test_producer_cannot_update_other_fields(self) -> None:
+    def test_update_refuses_fields_outside_the_callers_scope(self) -> None:
         item = self.add(changes={"producer": OTHER.id})
         fields = (("--producer", BOB.id), ("--producer", "invalid producer"), ("--requested-by", "nate"))
         with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
@@ -2975,6 +2994,20 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                   + "--next-step, --eta, --state, --next-check, --owner, --related-to, --blocked-by, "
                                   + "--evidence, --add-evidence, --needs-me-sentence, --item-type, --mark, --clear-mark.", error)
                     self.assertIn(f"Refused options: {field}", error)
+                    self.assertEqual(the_list.load(MORTY.id, item.id), item)
+        owner_fields = (
+            (("--title", "New title"), "--title"),
+            (("--state", "Working", "--owner", OWNER.id), "--owner, --state"),
+            (("--related-to",), "--related-to"),
+            (("--add-evidence", "First line.\nSecond line.", "--scope", "all"), "--add-evidence, --scope"),
+            (("--source", "nate 13:00", "--keeper", MORTY.id), "--keeper, --source"),
+        )
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):
+            for options, refused in owner_fields:
+                with self.subTest(options=options):
+                    self.assertEqual(self.command("update", "--id", item.id, "--eta", "Paused", *options),
+                                     (1, "", "the_list: An owner can use only --latest-status, --next-step and --eta. "
+                                             + f"The List refuses {refused}.\n"))
                     self.assertEqual(the_list.load(MORTY.id, item.id), item)
         self.assertEqual(self.notices, [])
 
@@ -6146,6 +6179,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertEqual(self.command("list"), (1, "", "the_list: the current session has no staff row\n"))
         with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):
             self.assertEqual(self.command("list"), (1, "", "the_list: the current session must be a producer\n"))
+        unit_item = self.add(changes={"owner": OWNER.id})
+        for caller, foreign_item in ((OWNER, item), (RUNNER, unit_item)):
+            with self.subTest(caller=caller.name), patch.dict(os.environ, {"CODEX_THREAD_ID": caller.current_session}):
+                self.assertEqual(self.command("update", "--id", foreign_item.id, "--latest-status", "The plan is ready."),
+                                 (1, "", f"the_list: {foreign_item.id} belongs to another owner. "
+                                         + "An owner can change only its own items.\n"))
+                self.assertEqual(the_list.load(MORTY.id, foreign_item.id), foreign_item)
 
     def test_shared_records_preserve_investigation_format_and_separate_folders(self) -> None:
         investigation_item = investigation.file(MORTY.id, "Find the cause", "Why?\n\n## Answer\n\nKeep this text.", waiting_why='The owner must complete the investigation.')

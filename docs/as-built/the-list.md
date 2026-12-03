@@ -3,6 +3,12 @@
 The List tracks work that needs more than one action.
 Each item has a number, owner, producer, and state.
 The owner is a showrunner, a unit or a producer (List 1114).
+A unit or showrunner can use `the_list.py update` on its own item (List 1674).
+It can change only the latest status, next step and ETA.
+The List checks the saved owner under the write lock and names the caller in the log.
+The List sends no message for this update.
+The item producer can also update the other fields that `the_list.py update` permits for producers.
+Morty can update any item with its full set of update fields.
 The List commands save the unit name when `add` or `update` receives a known unit staff ID.
 The List keeps any other unit text as written.
 Studio and List show the staff name for a stored unit ID when the staff snapshot has that row.

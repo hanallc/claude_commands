@@ -1190,6 +1190,11 @@ class AllItems(StrEnum):
 
 
 @dataclass(frozen=True)
+class ListOwnerUpdateCaller:
+    member: staff.StaffRow
+
+
+@dataclass(frozen=True)
 class SavedEdit:
     before: ListItem
     item: ListItem
@@ -5084,7 +5089,7 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
             what: ListEvent | Callable[[ListItem], ListEvent], source: str, *,
             unread: bool | Callable[[ListItem], bool] = True,
             page_action: PageItemNotice | PageRequest | NoPageRequest = NoPageRequest.ABSENT,
-            assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED,
+            assigned_to: staff.StaffId | AllItems | ListOwnerUpdateCaller = AllItems.INCLUDED,
             question_move: QuestionMove = QuestionMove.OTHER,
             action_words: str = "",
             follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None = None,
@@ -5105,7 +5110,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                    what: ListEvent | Callable[[ListItem], ListEvent], source: str, *,
                    unread: bool | Callable[[ListItem], bool],
                    page_action: PageItemNotice | PageRequest | NoPageRequest,
-                   assigned_to: staff.StaffId | AllItems,
+                   assigned_to: staff.StaffId | AllItems | ListOwnerUpdateCaller,
                    question_move: QuestionMove,
                    action_words: str,
                    follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None,
@@ -5117,7 +5122,10 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             item = load(keeper, identity)
         else:
             fields, body = store.read(identity)
-            if staff_id(fields.get("producer", keeper), "producer") != assigned_to:
+            if isinstance(assigned_to, ListOwnerUpdateCaller):
+                if fields.get("owner") != assigned_to.member.id:
+                    raise ListError(f"{identity} belongs to another owner. An owner can change only its own items.")
+            elif staff_id(fields.get("producer", keeper), "producer") != assigned_to:
                 raise ListError(f"{identity} is assigned to another producer. "
                                 + "A producer can change only its own items.")
             item = _read_item(store, identity, fields, body)
@@ -6711,6 +6719,13 @@ def _check_producer_update_fields(fields: Iterable[str]) -> None:
                         + f"Refused options: {', '.join(refused)}")
 
 
+def _check_owner_update_fields(fields: Iterable[str]) -> None:
+    refused = sorted("--" + field.replace("_", "-") for field in set(fields) - {"latest_status", "next_step", "eta"})
+    if refused:
+        raise ListError("An owner can use only --latest-status, --next-step and --eta. "
+                        + f"The List refuses {', '.join(refused)}.")
+
+
 def _append_evidence(evidence: str, line: str) -> str:
     separator = "\n" if evidence and not evidence.endswith("\n") else ""
     return evidence + separator + line
@@ -6775,13 +6790,17 @@ def log_field_changes(item: ListItem, *, include_tags: bool = False) -> Generato
 
 def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, source: str,
             schedule_edits: ScheduleChanges, add_evidence: str = "",
-            assigned_to: staff.StaffRow | AllItems = AllItems.INCLUDED,
+            assigned_to: staff.StaffRow | AllItems | ListOwnerUpdateCaller = AllItems.INCLUDED,
             schedule_scope: ScheduleScope = ScheduleScope.UNSPECIFIED,
             say_schedule: bool = False, page_edit: PageRequest | NoPageRequest = NoPageRequest.ABSENT,
             delivery: DeliveryRule = DeliveryRule.FREE, state_rules: StateRules = StateRules.FREE,
             mark_edit: MarkEdit = NO_MARK_EDIT, members: staff.StaffSnapshot | None = None) -> ListEdit:
-    scope: staff.StaffId | AllItems = AllItems.INCLUDED
-    if assigned_to is not AllItems.INCLUDED:
+    scope: staff.StaffId | AllItems | ListOwnerUpdateCaller = AllItems.INCLUDED
+    if isinstance(assigned_to, ListOwnerUpdateCaller):
+        _check_owner_update_fields(changes)
+        source = assigned_to.member.name
+        scope = assigned_to
+    elif assigned_to is not AllItems.INCLUDED:
         _check_producer_update_fields(changes)
         if assigned_to.kind != "producer":
             raise ListError("the assigned producer has no producer staff row")
@@ -9359,6 +9378,31 @@ def _cli_open_ask(args: argparse.Namespace, record: staff.StaffSnapshot, keeper:
     print(f"{identity} {opened.ask_id}")
 
 
+def _check_cli_source_and_evidence(source: str | None, add_evidence: str | None) -> None:
+    if source is not None and source_without_clock(source) != source:
+        raise ListError("Omit the clock time from --source because the tool adds the time.")
+    if add_evidence is not None:
+        _line(add_evidence, "evidence to add")
+
+
+def _cli_list_keeper(record: staff.StaffSnapshot) -> staff.StaffRow:
+    keeper = record_store.list_keeper(conf.read_or_repository("console"), record)
+    if keeper is None:
+        raise ListError("The List keeper is unavailable.")
+    return keeper
+
+
+def _cli_owner_update(args: argparse.Namespace, record: staff.StaffSnapshot, caller: ListOwnerUpdateCaller) -> None:
+    options = cast(dict[str, object], vars(args))
+    _check_owner_update_fields(key for key, value in options.items()
+                               if key not in {"command", "id"} and value is not None
+                               and value is not ScheduleScope.UNSPECIFIED)
+    identity = _cli_item_id(cast(str, args.id))
+    keeper = _cli_list_keeper(record)
+    _ = _update(keeper.id, identity, _cli_changes(args, record, None), source=caller.member.name, assigned_to=caller,
+                schedule_edits={}, delivery=DeliveryRule.FIXED, state_rules=StateRules.MODEL, members=record)
+
+
 def main(argv: list[str] | None = None) -> int:
     from scripts.review_links import page_question
 
@@ -9369,11 +9413,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("use --review or --review-key")
     try:
         source = cast(str | None, getattr(args, "source", None))
-        if source is not None and source_without_clock(source) != source:
-            raise ListError("Omit the clock time from --source because the tool adds the time.")
         add_evidence = cast(str | None, getattr(args, "add_evidence", None))
-        if add_evidence is not None:
-            _line(add_evidence, "evidence to add")
+        if name != "update":
+            _check_cli_source_and_evidence(source, add_evidence)
         if name == "confirm" and sys.platform == "darwin":
             return _confirm_on_natedev(cast(str, args.id), cast(str, args.run))
         if name == "fire-scheduled":
@@ -9407,6 +9449,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if name in ("queue", "move", "start"):
             return _cli_queue(args, record, caller)
+        if name == "update":
+            if caller.kind in ("showrunner", "unit"):
+                _cli_owner_update(args, record, ListOwnerUpdateCaller(caller))
+                return 0
+            _check_cli_source_and_evidence(source, add_evidence)
         if caller.kind != "producer" and name not in ("ask", "close", "go-result", "go-close-in-tab"):
             raise ListError("the current session must be a producer")
         if name == "answer":
@@ -9422,9 +9469,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"answered {identity} {question}")
             return 0
         morty = producer_id(record, "morty")
-        list_keeper = record_store.list_keeper(conf.read_or_repository("console"), record)
-        if list_keeper is None:
-            raise ListError("The List keeper is unavailable.")
+        list_keeper = _cli_list_keeper(record)
         keeper = list_keeper.id
         if name == "ask":
             kind = AskKind(cast(str, args.kind))
