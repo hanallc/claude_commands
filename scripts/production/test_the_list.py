@@ -5141,6 +5141,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
              {"start": "2026-03-08T02:30:00-08:00[America/Los_Angeles]", "do": "Check the figures."}),
             ("parked_until", START.replace(tzinfo=None), START.replace(tzinfo=None).isoformat()),
             ("closing_words", " ", " "),
+            ("closer_name", None, "first\nsecond"),
             ("needs_me_sentence", "first\nsecond", "first\nsecond"),
             ("item_type", "Unknown", "Unknown"),
             ("work_group", "first\nsecond", "first\nsecond"),
@@ -5150,28 +5151,35 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual({field for field, _, _ in cases}, set(the_list.LogFields.__annotations__))
         for field, native, stored in cases:
             action = {"parked_until": "Parked", "closing_words": "Closed"}.get(field, "Updated")
-            with self.subTest(field=field, value=stored, path="item"):
-                if action == "Parked":
-                    assert isinstance(native, datetime)
-                    with self.assertRaises(the_list.ListError):
-                        _ = the_list.park(MORTY.id, item.id, native, source="nate")
-                elif action == "Closed":
-                    assert isinstance(native, str)
-                    with self.assertRaises(the_list.ListError):
-                        _ = the_list.close(MORTY.id, item.id, native, source="nate")
-                elif isinstance(native, the_list.ScheduledRun):
-                    with self.assertRaisesRegex(the_list.ListError, "start does not exist"):
-                        _ = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.SCHEDULED, "schedule": native},
-                                            source="morty")
-                else:
-                    changes = cast(the_list.ItemChanges, cast(object, {field: native}))
-                    with self.assertRaises(the_list.ListError):
-                        _ = the_list.update(MORTY.id, item.id, changes, source="morty")
+            fields = {field: stored}
+            if field == "closer_name":
+                action = "Closed"
+                fields = {"closing_words": "Done.", "closer_name": stored}
+            else:
+                with self.subTest(field=field, value=stored, path="item"):
+                    if action == "Parked":
+                        assert isinstance(native, datetime)
+                        with self.assertRaises(the_list.ListError):
+                            _ = the_list.park(MORTY.id, item.id, native, source="nate")
+                    elif action == "Closed":
+                        assert isinstance(native, str)
+                        with self.assertRaises(the_list.ListError):
+                            _ = the_list.close(MORTY.id, item.id, native, source="nate")
+                    elif isinstance(native, the_list.ScheduledRun):
+                        with self.assertRaisesRegex(the_list.ListError, "start does not exist"):
+                            _ = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.SCHEDULED, "schedule": native},
+                                                source="morty")
+                    else:
+                        changes = cast(the_list.ItemChanges, cast(object, {field: native}))
+                        with self.assertRaises(the_list.ListError):
+                            _ = the_list.update(MORTY.id, item.id, changes, source="morty")
             with self.subTest(field=field, value=stored, path="log"):
-                row = {"time": START.isoformat(), "source": "morty", "action": action, "fields": {field: stored}}
+                row = {"time": START.isoformat(), "source": "morty", "action": action, "fields": fields}
                 _ = path.write_text(before.removesuffix("\n") + "\n- " + json.dumps(row) + "\n")
                 try:
-                    with self.assertRaises(the_list.ListError):
+                    refusal = (self.assertRaisesRegex(the_list.ListError, r"\bcloser_name must have one nonempty line\Z")
+                               if field == "closer_name" else self.assertRaises(the_list.ListError))
+                    with refusal:
                         _ = the_list.load(MORTY.id, item.id)
                 finally:
                     _ = path.write_text(before)
