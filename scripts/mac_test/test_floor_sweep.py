@@ -171,7 +171,9 @@ class FloorSweepTests(unittest.TestCase):
                 if not failure:
                     _ = record.write_text("relative/path\n")
                 snapshot = offload.probe_mac_host(self.controller, settings, "mac", (claim,))
-                self.assertEqual(snapshot, offload.MacHostProbeSnapshot(offload.ProbeSnapshot(164, "fixture-mac"), {}))
+                expected: dict[offload.MacClaimProbe, offload.MacMirrorProcess | offload.MacClaimIdle] = (
+                    {} if failure else {claim: offload.MacMirrorProcess(41, "fixture-start-41")})
+                self.assertEqual(snapshot, offload.MacHostProbeSnapshot(offload.ProbeSnapshot(164, "fixture-mac"), expected))
 
     def test_two_callers_share_one_sweep_and_both_read_after_it(self) -> None:
         entered = threading.Event()

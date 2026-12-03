@@ -2835,18 +2835,19 @@ def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSe
             selector = mac_mirror_selector_script(KnownRepository(claim.mirror), NO_FIXED_OFFLOAD_FOLDER,
                                                   mirror_root=root, include_open_files=True)
             folder = remote_home_path(str(claim.folder.path))
-            # Capture diagnostics for this claim. Send process results to stdout.
-            # The scan returns zero only if both checkouts have no process.
-            script.extend(("(", "scan_errors=$(", "{", selector, 'legacy_pids=$(select_leftovers) || exit 1',
+            # Keep process results from either checkout. An idle result needs two clean scans.
+            script.extend(("(", "scan_errors=$(", "{", selector, 'scan_status=0',
+                'legacy_pids=$(select_leftovers) || scan_status=1',
+                'fixed_pids=$(',
                 f'fixed_pattern=$(python3 -I -S -c {pattern} {folder}) || exit 1',
-                'fixed_pids=""',
                 'if [ -n "$fixed_pattern" ]; then',
                 f'mirror_command_pattern="$fixed_pattern"{command_end}',
                 'mirror_file_pattern="^n$fixed_pattern(/|$)"',
-                'fixed_pids=$(select_leftovers) || exit 1',
+                'select_leftovers',
                 'fi',
+                ') || scan_status=1',
                 'if [ -z "$legacy_pids$fixed_pids" ]; then',
-                'exit 0',
+                'exit "$scan_status"',
                 'fi',
                 '''for pid in $(printf '%s\\n%s\\n' "$legacy_pids" "$fixed_pids"); do''',
                 'start=$(ps -p "$pid" -o lstart=) || continue',
