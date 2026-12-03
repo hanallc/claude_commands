@@ -797,7 +797,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
     import time
 
     from scripts.aws_target import gpu_size_trial
-    from scripts.aws_target.gate_pin import Pinned
+    from scripts.aws_target.gate_pin import BOX_TYPE_FLAG, Pinned
     from scripts.build_queue import admission_client, admission_protocol as wire, placement
     from scripts.build_targets import target_config
     from scripts.buildlog import store, treekey
@@ -859,6 +859,8 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
     claimed = False
     source_changed = False
     try:
+        if isinstance(pin.box_type, Pinned) and 'final' in (kind, os.environ.get('BUILDLOG_VERIFY_VERB')):
+            raise ValueError(f'Hana final cannot use {BOX_TYPE_FLAG} because check and nextest need different box types')
         sizes = pinned_gpu_types(check_step(), pin)
         request = gpu_request(kind, command, sizes, pin, daily_limit)
         if isinstance(request.step, gpu_size_trial.NextestStep):

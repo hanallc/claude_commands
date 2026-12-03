@@ -101,6 +101,8 @@ GPU_SHARED_INPUTS = {'closure.export': ('closure', '.export'),
                      'cargo-home.tar': ('cargo-home', '.tar')}
 SPOT_USAGE_FILTERS = ('Name=instance-lifecycle,Values=spot', 'Name=instance-state-name,Values=pending,running')
 GPU_SPOT_FILTERS = (*SPOT_USAGE_FILTERS, 'Name=instance-type,Values=g*.*,vt*.*')
+# The letters in the Standard quota name identify these numbered families.
+STANDARD_SPOT_TYPE = re.compile(r'(?:[acdhimrtz]|im|is)[0-9][^.]*\.[^.]+')
 
 
 @dataclass(frozen=True)
@@ -160,6 +162,8 @@ class HanaGpuRequest:
                 raise ValueError('The Hana GPU box runs only cargo ' + ', '.join(HANA_CARGO_VERBS))
             if self.test_environment:
                 raise ValueError('The Hana GPU test environment requires a nextest step')
+        elif self.quota_class is not ledger.SpotQuotaClass.G_AND_VT:
+            raise ValueError('Hana nextest requires GPU instance types')
         elif not self.arguments:
             raise ValueError('Supply nextest arguments')
         else:
@@ -2181,19 +2185,25 @@ class GpuTrialWorker:
         if instances.get('NextToken'):
             raise ValueError(f'The regional {pool} Spot usage is incomplete')
 
-        sizes: dict[str, str] = {}
+        usage: dict[str, int] = {}
         for reservation in ledger.rows(instances, 'Reservations'):
             for instance in ledger.rows(reservation, 'Instances'):
                 size = ledger.text(instance, 'InstanceType')
-                if gpu or ledger.spot_quota_class(size) is not ledger.SpotQuotaClass.G_AND_VT:
-                    sizes[ledger.text(instance, 'InstanceId')] = size
-        used = 0
-        for size in sizes.values():
-            vcpus = largest_gate_vcpus((size,))
-            if not vcpus:
-                raise ValueError(f'The regional {pool} Spot usage has a type with an unknown vCPU count')
-            used += vcpus
-        return max(Decimal(0), quota - used)
+                if gpu:
+                    vcpus = largest_gate_vcpus((size,))
+                elif STANDARD_SPOT_TYPE.fullmatch(size):
+                    cpu = mapping(instance.get('CpuOptions', {}))
+                    cores = cpu.get('CoreCount')
+                    threads = cpu.get('ThreadsPerCore')
+                    if type(cores) is not int or type(threads) is not int or cores <= 0 or threads <= 0:
+                        raise ValueError(f'The regional standard Spot usage has no valid CPU options for {size}')
+                    vcpus = cores * threads
+                else:
+                    continue
+                if not vcpus:
+                    raise ValueError(f'The regional {pool} Spot usage has a type with an unknown vCPU count')
+                usage[ledger.text(instance, 'InstanceId')] = vcpus
+        return max(Decimal(0), quota - sum(usage.values()))
 
     def earlier_gpu_bookings(self, trial_id: str, *, legacy_only: bool = False) -> tuple[ledger.GateReservation, ...]:
         directory = self.gates.book.directory

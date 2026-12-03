@@ -2239,6 +2239,7 @@ After a failed read, the feed tries again on the next reading.
 - `final` runs `cargo check` on a standard Spot box. If that step passes, it runs `cargo nextest run` on a GPU Spot box.
 
 The standard guest uses the Standard Spot quota. It omits the NVIDIA drivers and the hardware Vulkan check.
+The worker counts pending and running Standard Spot instances using the core and thread counts from EC2.
 The GPU guest uses the G and VT Spot quota.
 
 `build` prints no binary path because the box ends with the step.
@@ -2254,6 +2255,7 @@ The guest adds `--locked` and `--offline`. It sets `RUSTDOCFLAGS=-D warnings` fo
 The box refuses repair flags and path overrides such as `--manifest-path`, `--config` and `--target-dir`.
 
 - `--box-type <type>` selects a granted type for the step. Standard types come from `hana_cpu_spot_max_usd_per_hour`. GPU types come from `hana_gpu_instance_types`.
+- `final` refuses `--box-type` before either step starts because the steps require different types.
 - `--region <region>` limits the search to one region in `gate-deployment.json`.
 - `--outside-daily-limit "<nate's words>"` excludes the booking from `daily_limit_usd`. The month and trial caps still count the booking.
 

@@ -864,6 +864,15 @@ class HanaGpuPlacementTests(CostFixture):
         self.assertEqual(adapter.pinned_gpu_types(('g4dn.2xlarge', 'g6.2xlarge'), NO_PIN), ('g4dn.2xlarge', 'g6.2xlarge'))
         with self.assertRaisesRegex(ValueError, r'--box-type g5\.xlarge is not a granted Hana GPU type \(g4dn\.2xlarge, g6\.2xlarge\)'):
             _ = adapter.pinned_gpu_types(('g4dn.2xlarge', 'g6.2xlarge'), gate_pin('g5.xlarge', ''))
+        for pin in ('c7a.4xlarge', 'g6.2xlarge'):
+            with self.subTest(final_pin=pin), mock.patch.dict(os.environ, {'BUILDLOG_VERIFY_VERB': 'final'}):
+                requests.clear()
+                status, stdout, stderr, report = self.run_fake_gpu(0, pin=gate_pin(pin, ''), requests=requests,
+                    kind='check', command=('cargo', 'check', '--workspace', '--all-targets'))
+                self.assertEqual((status, stdout, requests), (75, '', []))
+                self.assertIn('Hana final cannot use --box-type', stderr)
+                self.assertEqual(report.evidence, execution_identity.ExecutionNotStarted())
+                self.assertEqual(report.path, placement.DispatchPathSettled())
 
     def test_a_cargo_kind_sends_its_judgment_to_a_standard_spot_box(self) -> None:
         from scripts.aws_target import gpu_size_trial
