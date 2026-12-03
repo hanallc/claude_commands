@@ -308,7 +308,7 @@ def mac_linux_target(registry: conf.ConfigRead) -> target_config.SshTarget:
 
 
 def mac_linux_enabled(registry: conf.ConfigRead) -> bool:
-    return registry.value(f"enabled.{MAC_LINUX_TARGET}", conf.on_off, recover_invalid=False)
+    return target_config.enabled_lane_limit(registry, MAC_LINUX_TARGET, "claude_commands") != 0
 
 
 def ssh_target_state_directory(target: str) -> Path:
@@ -337,13 +337,13 @@ def connection_settings(config: conf.ConfigRead) -> SshConnectionSettings:
                                  config.number("leftover_timeout_s"), unreachable_wait_seconds())
 
 
-def read_config(path: Path | DefaultMacSettings = DEFAULT_MAC_SETTINGS) -> OffloadConfig:
+def read_config(path: Path | DefaultMacSettings = DEFAULT_MAC_SETTINGS, *, target: str = "mac") -> OffloadConfig:
     config = read_target_settings(path)
     values = config.values()
     values["mirror_busy_backoff_s"] = str(conf.read("mac_test").number("mirror_busy_backoff_s"))
     values["abandoned_session_minutes"] = str(conf.read("mac_test").whole("abandoned_session_minutes"))
     return OffloadConfig(
-        enabled=config.text("offload") == "on",
+        enabled=target_config.target_enabled(conf.read("build_targets"), target),
         connection=connection_settings(config),
         probe_timeout_s=config.number("probe_timeout_s"),
         unreachable_backoff_s=config.number("unreachable_backoff_s"),
@@ -502,21 +502,18 @@ def has_linux_only(repo_root: Path, package: str, excluded: set[str]) -> bool:
 
 
 def linux_only_packages(config: OffloadConfig | conf.ConfigRead,
-                        repository: KnownRepository) -> set[str] | IneligibleMacStep:
+                        repository: KnownRepository) -> set[str]:
     """Read the packages named in the repository's linux_only setting."""
     key = f"linux_only.{repository.name}"
-    missing = IneligibleMacStep("repo")
-    values = (config.values.get(key, missing) if isinstance(config, OffloadConfig)
-              else config.value(key, str, default=missing, allow_blank=True))
-    return values if isinstance(values, IneligibleMacStep) else comma_values(values)
+    values = (config.values.get(key, "") if isinstance(config, OffloadConfig)
+              else config.value(key, str, default="", allow_blank=True))
+    return comma_values(values)
 
 
 def linux_only_policy(config: OffloadConfig | conf.ConfigRead, repository: KnownRepository, repo_root: Path,
                       package: str, kind: str) -> KnownRepository | IneligibleMacStep:
     """Apply the repository's linux_only setting."""
     excluded = linux_only_packages(config, repository)
-    if isinstance(excluded, IneligibleMacStep):
-        return excluded
     if not linux_only_applies(kind):
         return repository
     try:
@@ -565,8 +562,8 @@ def mac_step_eligibility(config: OffloadConfig | conf.ConfigRead, repo_root: Pat
     platform = configured_ssh_target(target).platform if target else "macos"
     if not target_config.uses_legacy_mac_layout(platform):
         return IneligibleMacStep(LINUX_SSH_OFFLOAD_REFUSED)
-    enabled = config.enabled if isinstance(config, OffloadConfig) else config.value("offload", conf.on_off)
-    if not enabled:
+    registry = conf.read("build_targets")
+    if not target_config.target_enabled(registry, target or "mac"):
         return IneligibleMacStep("off")
     # A late import: most importers of this module never ask about a Mac step.
     from scripts.mac_test import claim_state
@@ -576,6 +573,8 @@ def mac_step_eligibility(config: OffloadConfig | conf.ConfigRead, repo_root: Pat
     if isinstance(mac_repository, claim_state.WholeMacScope):
         return IneligibleMacStep("repo")
     repository = KnownRepository(mac_repository.mirror_name, mac_repository.key)
+    if target_config.lane_limit(registry, target or "mac", repository.name) == 0:
+        return IneligibleMacStep("repo")
     policy = linux_only_policy(config, repository, repo_root, package, kind or verb_kind(verb))
     if isinstance(policy, IneligibleMacStep):
         return policy

@@ -189,7 +189,7 @@ if output_size:
         _ = registry.write_text(registry.read_text().replace("platform.spare=linux", "platform.spare=macos"))
         settings = self.root / "spare.conf"
         settings.unlink()
-        _ = write_config_fixture(settings, "offload=on\nhost=fake-spare\nlinux_only.case=\nlinux_only.hana=\n",
+        _ = write_config_fixture(settings, "host=fake-spare\nlinux_only.case=\nlinux_only.hana=\n",
                                  template="mac_test")
 
 

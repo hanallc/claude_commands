@@ -5586,7 +5586,7 @@ def main() -> int:
         return write_result(declined(eligibility.LINUX_SSH_OFFLOAD_REFUSED, time.monotonic()),
                             request.result, request.last_decline, request.verb, request.target, fetch=request.fetch)
     config: OffloadConfig | hana.HanaControlTransport = (transport if isinstance(transport, hana.HanaControlTransport)
-        else eligibility.read_config(Path(settings)) if settings else eligibility.read_config())
+        else eligibility.read_config(Path(settings), target=target.name) if settings else eligibility.read_config())
     if isinstance(request.placement, AssignedOffloadRequest):
         request = replace(request, slot=request.placement.assignment.destination.slot or 1)
     controller = ProcessController()

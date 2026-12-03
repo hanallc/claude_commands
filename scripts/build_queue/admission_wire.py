@@ -466,13 +466,15 @@ class ReservedCloudSlot:
 class CloudSlotWait:
     """The queued cloud row states whether it holds a slot."""
     used: int
-    slots: int
+    slots: int | None
     state: WaitingForCloudSlot | ReservedCloudSlot = field(default_factory=WaitingForCloudSlot)
 
     @property
     def text(self) -> str:
         if isinstance(self.state, ReservedCloudSlot):
             return "waits for launch"
+        if self.slots is None:
+            return "waits for its cloud group"
         return f"waits for a cloud slot: {self.used} of {self.slots} in use"
 
 

@@ -37,9 +37,7 @@ def uses_parent_reservation(command: tuple[str, ...]) -> bool:
 
 def scaler_gate_exclusion(registry: conf.ConfigRead, target: target_config.ScalerTarget) -> str:
     """Read the reason when a scaler switch is off."""
-    if not registry.value(f"enabled.{target.name}", conf.on_off, default=True, recover_invalid=False):
-        return "off"
-    if not conf.read(target.settings).value("enabled", conf.on_off, default=False, recover_invalid=False):
+    if target_config.enabled_lane_limit(registry, target.name, "claude_commands") == 0:
         return placement.CLOUD_GATE_OFF_REASON
     return ""
 
@@ -117,9 +115,7 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...]) -> placemen
         kind = gate_target_kind(target.name)
         if kind is None:
             continue
-        enabled = registry.value(f"enabled.{target.name}", conf.on_off,
-                                 default=kind != "mac-linux", recover_invalid=False)
-        if not enabled:
+        if target_config.enabled_lane_limit(registry, target.name, "claude_commands") == 0:
             reasons[kind] = "off"
             continue
         fixed = builder(repo_root, "", "final", command, NoOwningSession(),

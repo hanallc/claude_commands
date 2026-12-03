@@ -240,7 +240,7 @@ def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE, daily_limit: DailyL
     """
     try:
         values = settings()
-        switch = aws_switch(values)
+        switch = aws_switch("claude-aws")
         if not isinstance(switch, AwsOn):
             return Unavailable(cloud_gate_off_reason(switch))
         directory = target_config.ssh_target_state_directory('aws')
@@ -1281,9 +1281,14 @@ class GateWorker:
         """Read the live switches before a worker sends a launch."""
         if request.get('task') == 'paired':
             return AwsOn()
-        switch = aws_switch(settings())
+        switch = aws_switch("claude-aws")
         if not isinstance(switch, AwsOn):
             return CloudDeclined(cloud_gate_off_reason(switch), 'aws_closed')
+        try:
+            if target_config.lane_limit(conf.read("build_targets"), "claude-aws", "claude_commands") == 0:
+                return CloudDeclined(placement.CLOUD_GATE_OFF_REASON, 'aws_closed')
+        except conf.Unusable as error:
+            return CloudDeclined(str(error), 'aws_closed')
         if isinstance(self.dispatch, gate_dispatch.GateDispatchRecord):
             from scripts.build_targets.gate_targets import configured_scaler_gate
 
@@ -2610,7 +2615,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
               service: Callable[[Sequence[str]], int], attempt: CloudAttempt,
               selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
               type_dirs: Sequence[str] = ()) -> CloudDeclined | CloudCompleted:
-    switch = aws_switch(settings())
+    switch = aws_switch("claude-aws")
     if not isinstance(switch, AwsOn):
         reason = cloud_gate_off_reason(switch)
         end_open_gates(attempt.directory, service)
@@ -2735,7 +2740,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                             reservation.status = 0
                             return CloudDeclined(f'The box failure retry limit is reached: {last_box_failure}', 'aws_closed')
                         # A retry launches a new box, so it reads the switch again.
-                        switch = aws_switch(settings())
+                        switch = aws_switch("claude-aws")
                         if not isinstance(switch, AwsOn):
                             reservation.status = 0
                             return CloudDeclined(cloud_gate_off_reason(switch), 'aws_closed')

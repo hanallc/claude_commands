@@ -626,12 +626,12 @@ Omit the inner `--repo` option or use `--repo .` or `--repo '{tree}'` to select 
 `gate-step` replaces `{tree}` with the prepared checkout path before validation and launch.
 The early check resolves only the named module paths in the snapshot.
 A standalone named run on natedev waits for the build hold to clear and takes one local admission reservation.
-A named run on natedev uses the build hold exemption for the unit in `max_runs.exempt_unit`.
+A named run on natedev uses the build hold exemption for the unit in `lanes.exempt_unit`.
 A named run on natedev uses a live ancestor's reservation when they share the admission queue or CPU pool.
 It reads the reservation from the state folder in the grant and checks that release has not started.
 The child runs one module at a time and takes no additional CPU slot.
 The Builds page shows the run while it holds the reservation.
-The reservation counts as one run under `max_runs.natedev.claude_commands`.
+The reservation counts as one run under `lanes.natedev.claude_commands`.
 Modules share the CPU slots and use the memory governor.
 A failed module can run once more alone.
 A named run on natedev has no time limit.

@@ -1928,7 +1928,7 @@ class MemoryPage(TypedDict):
     mac_idle_alert: str
     targets: list[target_availability.TargetRow]
     cloud_slots_used: int
-    cloud_slots: int
+    cloud_slots: int | None
     tokens: TokenPool | TokenPoolUnavailable
     # Empty when the Tokens column holds counts; otherwise why the counts are unknown.
     token_counts: str
@@ -5156,7 +5156,7 @@ def main(argv: Sequence[str]) -> int:
     report_version = ""
     next_report_at = 0.0
     limit_refresh = limits_view.LimitsRefresh(configuration.report_refresh_seconds, configuration.token_dump_seconds)
-    mac_refresh = limits_view.MacRefresh(configuration.report_refresh_seconds, configuration.interval_seconds)
+    mac_refresh = limits_view.MacRefresh(configuration.interval_seconds)
 
     def limit_source(reading: admission_records.QueueRead) -> limits_view.Background:
         wall = time.time()
@@ -5165,7 +5165,7 @@ def main(argv: Sequence[str]) -> int:
         return limit_refresh.current(reading, time.monotonic(), wall)
 
     def mac_source(snapshots: target_availability.Snapshots) -> limits_view.MacReading | None:
-        return mac_refresh.current(snapshots, time.monotonic(), time.time(), once=args.once)
+        return mac_refresh.current(snapshots, time.monotonic(), once=args.once)
 
     next_mac_at = 0.0
     holders: TokenHolders | TokenHoldersUnknown = NO_TOKEN_DUMP_YET

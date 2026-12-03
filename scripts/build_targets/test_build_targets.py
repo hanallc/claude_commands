@@ -822,7 +822,8 @@ class StatusTests(IsolatedBuildTargetTest):
     def test_command_uses_config_order_and_recorded_hold(self) -> None:
         config = self.write_config(
             "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
-            + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
+            + "enabled.natedev=on\nlanes.natedev.hana=unlimited\n"
+            + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\nenabled.mac=on\n"
         )
         self.write_block()
         with mock.patch.dict(os.environ, {"CONF_DIR": str(Path(config).parent)}):
@@ -983,6 +984,7 @@ class EligibleCommandTests(IsolatedBuildTargetTest):
                                         ("", ["--local", "Linux filesystem required"], "Linux filesystem required")):
             with self.subTest(reason=reason):
                 _ = write_config_fixture(self.settings, settings, template="mac_test")
+                _ = write_config_fixture(config, f"lanes.mac.hana={0 if reason == 'repo' else 1}\n")
                 if "linux_only.hana=" not in settings:
                     _ = self.settings.write_text("\n".join(line for line in self.settings.read_text().splitlines()
                         if not line.startswith("linux_only.hana=")) + "\n")
@@ -998,12 +1000,18 @@ class EligibleCommandTests(IsolatedBuildTargetTest):
 
 class StepKindEligibilityTests(IsolatedBuildTargetTest):
     @override
+    def write_config(self, content: str, name: str = "build_targets.conf") -> Path:
+        path = self.root / name
+        _ = write_config_fixture(path, content)
+        return path
+
+    @override
     def setUp(self) -> None:
         super().setUp()
         config = self.write_config(
             "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
             + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
-        _ = write_config_fixture(self.settings, "offload=on\nlinux_only.hana=linux-part\nfree_floor_gib=60\n", template="mac_test")
+        _ = write_config_fixture(self.settings, "linux_only.hana=linux-part\nfree_floor_gib=60\n", template="mac_test")
         _ = (self.root / "Cargo.toml").write_text('[workspace]\nmembers=["crates/*"]\nexclude=["crates/excluded"]\n')
         for directory, name in (("portable", "portable"), ("excluded", "linux-part")):
             member = self.root / "crates" / directory
@@ -1072,10 +1080,10 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
 
     def test_kind_table_keeps_target_order_settings_and_each_mac_decision(self) -> None:
         other_settings = self.settings.with_name("other.conf")
-        _ = write_config_fixture(other_settings, "offload=off\nlinux_only.hana=\n", template="mac_test")
+        _ = write_config_fixture(other_settings, "linux_only.hana=\n", template="mac_test")
         _ = self.write_config(
             "targets=natedev,other,mac\nkind.natedev=local\nplatform.natedev=linux\n"
-            + "kind.other=ssh\nplatform.other=macos\nsettings.other=other.conf\n"
+            + "kind.other=ssh\nplatform.other=macos\nsettings.other=other.conf\nenabled.other=off\n"
             + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE)
         self.assertEqual(self.kind_output("check"),
                          "any_target\nnatedev\teligible\t-\t-\t-\n"
@@ -1128,7 +1136,7 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
                                          placement.AllowedHost() if allowed else placement.FixedExclusion("linux_only"))
 
     def test_constraints_list_the_mac_targets_that_need_a_natedev_followup(self) -> None:
-        _ = write_config_fixture(self.settings, "offload=on\nlinux_only.cargo-liner=cargo-tonnage\n", template="mac_test")
+        _ = write_config_fixture(self.settings, "linux_only.cargo-liner=cargo-tonnage\n", template="mac_test")
         _ = (self.root / "Cargo.toml").write_text('[workspace]\nmembers=["crates/*"]\n')
         _ = (self.root / "crates/excluded/Cargo.toml").write_text('[package]\nname="cargo-tonnage"\nversion="0.1.0"\n')
         mirror = fixture_mac_mirror(self.root, "cargo-liner", "https://fixture.invalid/cargo-liner")
@@ -1238,7 +1246,8 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
         self.assertEqual(self.kind_answer("check", free_gib=59), "any_target\n")
         offload.write_backoff(time.time() + 60)
         self.assertEqual(self.kind_answer("doc"), "any_target\n")
-        _ = write_config_fixture(self.settings, "offload=off\nlinux_only.hana=\n", template="mac_test")
+        _ = write_config_fixture(self.settings, "linux_only.hana=\n", template="mac_test")
+        _ = write_config_fixture(self.settings.with_name("build_targets.conf"), "enabled.mac=off\n")
         self.assertEqual(self.kind_answer("lint"), "any_target\n")
 
     def test_temporary_mac_exclusions_keep_the_leave_route_available(self) -> None:

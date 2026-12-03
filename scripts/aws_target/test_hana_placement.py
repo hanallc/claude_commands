@@ -35,7 +35,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.file_lock import LockAvailability, probe_existing_exclusive
 from scripts.mac_test import claim_state, eligibility, mac_test
 from scripts.build_hold.owning_session import OwningSession
-from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
 
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -69,7 +69,7 @@ class HanaPlacementTests(CostFixture):
         _ = self.workload.write_text(self.workload.read_text()
             + f'execution_transport=hana-control\nrepository_identity={KEY}\nkinds=check,lint\n'
             + f'# whole: 1..5\npreview_max_age_s={PREVIEW_SECONDS}\n'
-            + '# whole: 1..1\nmax_steps=1\n')
+            )
         self.clock = TestClock()
         book = ledger.CostLedger(self.state)
         book.record_inventory(ledger.ResourceInventory(self.clock.now, (), 'private inventory', True))
@@ -674,13 +674,13 @@ class HanaGpuPlacementTests(CostFixture):
         self.trials = self.root / 'trials'
         gpu_target = target_config.SshTarget('hana-gpu', 'linux', self.gpu_settings)
         _ = self.gpu_settings.write_text(
-            'enabled=on\nexecution_transport=hana-gpu\nhana_gpu_route_enabled=on\n'
+            'execution_transport=hana-gpu\n'
             + f'hana_gpu_repository={KEY}\nhana_gpu_instance_types=g4dn.2xlarge g6.2xlarge\n'
             + '# range: 1..60\napi_timeout_s=30\n')
         self.account_dir.mkdir(parents=True)
         self.grants = self.account_dir / 'gate-deployment.json'
         _ = self.grants.write_text(json.dumps({'gpu_instance_types': ['g4dn.2xlarge', 'g6.2xlarge']}))
-        _ = (self.root / 'build_targets.conf').write_text(
+        _ = write_config_fixture(self.root / 'build_targets.conf',
             'targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n'
             + 'pinned_targets=hana-gpu\nkind.hana-gpu=ssh\nplatform.hana-gpu=linux\n'
             + f'settings.hana-gpu={gpu_target.settings}\n' + UNREACHABLE_WAIT_FIXTURE)
@@ -744,7 +744,7 @@ class HanaGpuPlacementTests(CostFixture):
         _ = self.grants.write_text(json.dumps({'gpu_instance_types': ['g6.2xlarge']}))
         self.assertEqual(self.candidate().eligibility, placement.FixedExclusion(adapter.GPU_SETUP_REQUIRED))
         _ = self.grants.write_text(grants)
-        _ = self.gpu_settings.write_text(self.gpu_settings.read_text().replace('hana_gpu_route_enabled=on', 'hana_gpu_route_enabled=off'))
+        _ = write_config_fixture(self.root / 'build_targets.conf', 'enabled.hana-gpu=off\n')
         self.assertEqual(self.candidate().eligibility, placement.FixedExclusion(adapter.GPU_SETUP_REQUIRED))
 
     def run_fake_gpu(self, code: int | str, *, confirm_cleanup: bool = True, refuse_start: bool = False,

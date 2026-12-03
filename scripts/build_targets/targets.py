@@ -13,6 +13,7 @@ from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from scripts.build_targets import target_config
 from scripts.build_targets.target_config import (
     AnyEligibleTarget as AnyEligibleTarget,
     LocalRequired as LocalRequired,
@@ -175,8 +176,24 @@ def target_eligibility(
     """Keep configured order while excluding Mac targets the test cannot use."""
     configured = read_targets()
     if all(target.platform == "linux" for target in configured):
-        return tuple(EligibleTarget(target) for target in configured)
+        return tuple(local_lane_eligibility(target, repo_root) if isinstance(target, LocalTarget)
+                     else EligibleTarget(target) for target in configured)
     return mac_policy_eligibility(repo_root, package, routing, configured)
+
+
+def local_lane_eligibility(target: LocalTarget, repo_root: Path) -> EligibleTarget | ExcludedTarget:
+    """Report whether the local switch and repository lane permit new work."""
+    from scripts.lib import conf
+    from scripts.mac_test import eligibility
+
+    registry = conf.read("build_targets")
+    if not target_config.target_enabled(registry, target.name):
+        return ExcludedTarget(target, "off")
+    repository = eligibility.repository_identity(repo_root)
+    if isinstance(repository, eligibility.KnownRepository) and target_config.lane_limit(
+            registry, target.name, repository.policy_name) == 0:
+        return ExcludedTarget(target, "repo")
+    return EligibleTarget(target)
 
 
 def mac_policy_eligibility(
@@ -184,18 +201,25 @@ def mac_policy_eligibility(
 ) -> tuple[EligibleTarget | ExcludedTarget, ...]:
     """Read repository policy when a configured target uses macOS."""
     from scripts.mac_test import eligibility
+    from scripts.lib import conf
 
     results: list[EligibleTarget | ExcludedTarget] = []
     repository = eligibility.repository_identity(repo_root)
+    registry = conf.read("build_targets")
     for target in configured:
-        if target.platform == "linux":
+        if isinstance(target, LocalTarget):
+            results.append(local_lane_eligibility(target, repo_root))
+        elif target.platform == "linux":
             results.append(EligibleTarget(target))
         elif isinstance(routing, LocalRequired):
             results.append(ExcludedTarget(target, routing.reason))
-        elif isinstance(repository, eligibility.UnknownRepository):
+        elif not target_config.target_enabled(registry, target.name):
+            results.append(ExcludedTarget(target, "off"))
+        elif (isinstance(repository, eligibility.UnknownRepository)
+              or target_config.lane_limit(registry, target.name, repository.name) == 0):
             results.append(ExcludedTarget(target, "repo"))
         else:
-            config = eligibility.read_target_settings(target.settings) if isinstance(target, SshTarget) else eligibility.read_target_settings()
+            config = eligibility.read_target_settings(target.settings)
             policy = eligibility.linux_only_policy(config, repository, repo_root, package, kind="")
             results.append(ExcludedTarget(target, policy.reason) if isinstance(policy, eligibility.IneligibleMacStep)
                            else EligibleTarget(target))

@@ -770,7 +770,7 @@ class OffloadSettingsTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.settings = self.root / "mac_test.conf"
         _ = write_config_fixture(self.settings,
-            "offload=on\nhost=mac\nmirror_root=~/.local/state/mac-test/test-mirror\n"
+            "host=mac\nmirror_root=~/.local/state/mac-test/test-mirror\n"
             + "linux_only.cargo-liner=\nmac_budget_gib=24\nconnect_timeout_s=6\n"
             + "probe_timeout_s=15\nleftover_timeout_s=10\nunreachable_backoff_s=300\nfree_floor_gib=100\n")
         _ = write_config_fixture(self.root / "build_targets.conf", "platform.mac=macos\nunreachable_wait_seconds=45\n")
@@ -870,7 +870,7 @@ class OffloadSettingsTests(unittest.TestCase):
                                      ("linux.conf", "target_budget_gib")):
             with self.subTest(settings=filename):
                 settings = self.root / filename
-                _ = write_config_fixture(settings, "offload=on\nhost=other-mac\nconnect_timeout_s=2\nprobe_timeout_s=3\n"
+                _ = write_config_fixture(settings, "host=other-mac\nconnect_timeout_s=2\nprobe_timeout_s=3\n"
                     + f"unreachable_backoff_s=4\nfree_floor_gib=5\n{budget_key}=6\n"
                     + "mac_budget_gib.hana=7\nlinux_only.hana=local-package\nmirror_busy_backoff_s=91\n", template="mac_test")
                 config = eligibility.read_config(settings)
@@ -975,7 +975,7 @@ class OffloadSettingsTests(unittest.TestCase):
         self.assertIn("free_floor_gib", warning.getvalue())
         # An explicit new file with no good revision cannot recover.
         unknown = self.root / "uncommitted.conf"
-        _ = unknown.write_text("offload=on\n")
+        _ = unknown.write_text("")
         with redirect_stderr(io.StringIO()), self.assertRaises(conf.Unusable):
             _ = eligibility.read_config(unknown)
 
@@ -1113,7 +1113,7 @@ class OffloadSettingsTests(unittest.TestCase):
         from scripts.build_queue import admission_records as records, admission_service
         from scripts.build_hold.owning_session import NoOwningSession
 
-        _ = write_config_fixture(self.settings, "offload=on\nlinux_only.hana=\nprobe_timeout_s=2.5\n", template="mac_test")
+        _ = write_config_fixture(self.settings, "linux_only.hana=\nprobe_timeout_s=2.5\n", template="mac_test")
         with mock.patch.object(admission_service, "loaded_git_revision", return_value="fixture"):
             fixture = self.enterContext(AdmissionFixture(root=self.root))
         start = records.process_start_time(os.getpid())
@@ -2905,12 +2905,12 @@ select.select([], [], [], 2)
         self.assertIn("build_target_directory=/remote/cargo output\n", self.result_path.read_text())
 
     def test_configuration_declines_before_claiming(self) -> None:
-        self.config["offload"] = "off"
+        self.mac_enabled: str = "off"
         self.sync_config()
         self.assert_declined(self.command(), "off")
         self.assertEqual(self.events(), [])
 
-        self.config["offload"] = "on"
+        self.mac_enabled = "on"
         _ = self.config.pop("linux_only.hana")
         self.sync_config()
         self.assert_declined(self.command(), "repo")
@@ -3024,7 +3024,7 @@ select.select([], [], [], 2)
         _ = registry.write_text(
             f"targets=builder\nkind.builder=ssh\nplatform.builder=linux\nsettings.builder={self.root / 'linux.conf'}\n"
             + UNREACHABLE_WAIT_FIXTURE)
-        _ = write_config_fixture(self.root / "linux.conf", "offload=on\nkinds=test\n", template="mac_test")
+        _ = write_config_fixture(self.root / "linux.conf", "kinds=test\n", template="mac_test")
 
         with mock.patch.object(admission_client, "request_placement") as place:
             result = self.command(runner_options=("--target", "builder"), direct_placement=True)
@@ -3041,10 +3041,10 @@ select.select([], [], [], 2)
         values = {**self.config, "host": "alternate-mac", "mac_budget_gib.hana": "8"}
         _ = write_config_fixture(alternate, "".join(f"{key}={value}\n" for key, value in values.items()),
                                  template="mac_test")
-        self.config["offload"] = "off"
+        self.mac_enabled = "off"
         self.sync_config()
         linux_settings = self.root / "linux.conf"
-        _ = write_config_fixture(linux_settings, "offload=on\nhost=fixture-linux\nkinds=test\n", template="mac_test")
+        _ = write_config_fixture(linux_settings, "host=fixture-linux\nkinds=test\n", template="mac_test")
         registry = Path(self.environment["CONF_DIR"]) / "build_targets.conf"
         _ = registry.write_text("targets=mac,builder\nkind.mac=ssh\nplatform.mac=macos\n"
             + f"settings.mac={alternate}\nkind.builder=ssh\nplatform.builder=linux\nsettings.builder={linux_settings}\n"
@@ -4067,7 +4067,7 @@ select.select([], [], [], 2)
         self.assertNotIn(FILTER, remote_words)
 
     def test_unwritable_result_destination_returns_internal_error(self) -> None:
-        self.config["offload"] = "off"
+        self.mac_enabled = "off"
         self.sync_config()
         self.result_path: Path = self.root / "missing" / "result"
         result = self.command()

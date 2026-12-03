@@ -5675,8 +5675,7 @@ const refresh = createPageRefresh(tick);
 
         with PlacementFixture() as fixture:
             fixture.configure(slot_gap_seconds=60)
-            config = fixture.root / "build_admission.conf"
-            _ = config.write_text(config.read_text() + f"\nmax_runs.{conf.host_key_name(fixture.server.host)}.fixture=0\nmax_runs.exempt_unit=natemerge\n")
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.fixture=0\n")
             _ = fixture.run_pass()
             fixture.clock.advance(1)
             step = placement_request(fixture)

@@ -1098,7 +1098,14 @@ def gate_repository_name(step: str, repository_name: str, worktree: str) -> str:
 def profile_repository_name(profile: records.StepProfile | records.ProgramProfile) -> str:
     """Get the repository name used by the run limits."""
     if isinstance(profile.repository, records.RepositoryIdentity):
-        return profile.repository.name or profile.repo
+        identity = profile.repository
+        if identity.key.startswith(repository.MANIFEST_IDENTITY_PREFIX):
+            return ""
+        if Path(identity.key).is_absolute():
+            named = gate_worktree_repository_name(identity.key)
+            if isinstance(named, str):
+                return target_config.lane_repository_name(named)
+        return target_config.lane_repository_name(identity.name or profile.repo)
     if isinstance(profile, records.ProgramProfile):
         return gate_repository_name(profile.step, profile.repo, profile.worktree)
     return profile.repo
@@ -2263,7 +2270,7 @@ def hana_gpu_region_busy_reason(region: Pinned) -> str:
     return f"Hana GPU region {region.value} is busy"
 
 
-def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: int,
+def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: int | None,
                       evidence: placement.HostEvidence | placement.EvidenceNeeded, *,
                       earlier_grant_ids: Iterable[str] = ()) -> placement.HostEligibility:
     """Exclude earlier grants and count every provider claim."""
@@ -2276,7 +2283,7 @@ def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: i
             _ = claims.setdefault(claim_id, grants.get(claim_id, UNPINNED))
     if isinstance(evidence, placement.HanaGpuHostEvidence):
         claims.update(evidence.claim_regions)
-    if len(claims) >= slots:
+    if slots is not None and len(claims) >= slots:
         return placement.TemporaryExclusion("busy")
     if not isinstance(region, Pinned):
         return placement.AllowedHost()
@@ -3132,7 +3139,7 @@ class AdmissionServer:
         self.config_watch: int = -1
         self.config_parent: Path = self.config_path.parent
         self.config_parent_identity: tuple[int, int] = (-1, -1)
-        self.config_event_name: str = ""
+        self.config_event_names: frozenset[str] = frozenset()
         self.next_config_watch_retry: float = float("inf")
         self._arm_config_watch()
         self.epoll.register(self.config_events, select.EPOLLIN)
@@ -4979,7 +4986,7 @@ class AdmissionServer:
             ordered.append((order, waiting))
         return sorted(ordered, key=lambda entry: entry[0]), group_orders
 
-    def _cloud_groups(self, waiting_cloud: Iterable[WaitingAdmission], slots: int
+    def _cloud_groups(self, waiting_cloud: Iterable[WaitingAdmission], slots: int | None
                       ) -> dict[str, list[WaitingAdmission]]:
         groups: dict[str, list[WaitingAdmission]] = {}
         for waiting in waiting_cloud:
@@ -4999,7 +5006,7 @@ class AdmissionServer:
             reason = ""
             if not owner_may_be_live(self.proc.owner_start(coordinator.pid), coordinator.start_time):
                 reason = "cloud group coordinator no longer exists"
-            elif group.size > slots:
+            elif slots is not None and group.size > slots:
                 reason = f"cloud group needs {group.size} slots but only {slots} are configured"
             elif len(members) > group.size:
                 reason = "cloud group has more members than slots"
@@ -5024,8 +5031,11 @@ class AdmissionServer:
         return legacy + placed
 
     def _cloud_slots_full(self) -> bool:
-        return (not isinstance(self.configuration, gate.UsableAdmissionConfiguration)
-                or self._cloud_slots_used() >= self.configuration.cloud_gate_slots)
+        configuration = self.configuration
+        if not isinstance(configuration, gate.UsableAdmissionConfiguration):
+            return True
+        limit = configuration.cloud_gate_slots
+        return limit is not None and self._cloud_slots_used() >= limit
 
     def _cloud_pass(self, inputs: records.QueueInputs, configuration: gate.UsableAdmissionConfiguration,
                     waiting_cloud: list[tuple[CloudQueueOrder, WaitingAdmission]],
@@ -5049,7 +5059,8 @@ class AdmissionServer:
             members = groups[group.key] if isinstance(group, status_wire.CloudGroup) else [waiting]
             size = group.size if isinstance(group, status_wire.CloudGroup) else 1
             if not blocked:
-                if (disconnected is None or order < disconnected) and len(members) == size and used + size <= slots:
+                if ((disconnected is None or order < disconnected) and len(members) == size
+                        and (slots is None or used + size <= slots)):
                     self._admit(members, config, configuration.peak_history_share_percent,
                                 cargo_folder=placement.NoCargoFolder(), verify_slots={})
                     used += size
@@ -6229,7 +6240,8 @@ class AdmissionServer:
         configuration = settings.configuration
         outage = self.mac_outages.get(name)
         awaiting_answer = outage is not None and not outage.recovery_observed
-        if not configuration.value("offload", conf.on_off) and not mirrors and not awaiting_answer:
+        if (not target_config.target_enabled(_provider_configuration().read("build_targets"), name)
+                and not mirrors and not awaiting_answer):
             return _MacHostExcluded("off")
         recover = self._begin_mac_backoff_probe(name)
         try:
@@ -7149,6 +7161,11 @@ done
                     elif (after_outage is None and isinstance(permitted, placement.AllowedHost)
                           and isinstance(evidence, placement.FreshHostEvidence)):
                         permitted = self._wait_for_new_host_evidence(evidence.key, "the target reading predates the outage")
+                try:
+                    if lane_reason := self._lane_exclusion(request, destination):
+                        permitted = placement.TemporaryExclusion(lane_reason)
+                except conf.Unusable as error:
+                    permitted = placement.EvidenceNeeded(str(error))
             if is_mac_linux_guest(destination):
                 pair = (request.episode, destination)
                 if isinstance(permitted, placement.EvidenceNeeded):
@@ -7169,6 +7186,26 @@ done
                          if candidate.destination.provider == "local"),
                         placement.FixedExclusion("no local candidate"))
         return placement.FixedExclusion("local admission is unavailable")
+
+    def _lane_exclusion(self, request: wire.PlacementRequest, destination: placement.PlacementDestination) -> str:
+        """Check the current switch and lane before new work uses a target."""
+        from scripts.mac_test.claim_state import RepositoryScope
+
+        registry = _provider_configuration().read("build_targets")
+        if not target_config.target_enabled(registry, destination.target):
+            return "mac_linux_off" if is_mac_linux_guest(destination) else "off"
+        if destination.provider == "local":
+            name = profile_repository_name(request.profile)
+        elif destination.provider == "scaler" or is_mac_linux_guest(destination):
+            name = "claude_commands"
+        elif isinstance(destination.scope, RepositoryScope):
+            name = destination.scope.name
+        else:
+            name = ""
+        if name and name != "unknown" and not Path(name).is_absolute():
+            if target_config.lane_limit(registry, destination.target, name) == 0:
+                return "mac_linux_off" if is_mac_linux_guest(destination) else "repo"
+        return ""
 
     def _can_hold_local_place(self, request: wire.PlacementRequest) -> bool:
         selection, route = request.constraints.selection, request.route
@@ -7876,7 +7913,9 @@ done
                     gpu_key = self.placement_host_keys.get((request.episode, destination))
                     evidence = (self.host_evidence(gpu_key) if gpu_key is not None else
                         placement.EvidenceNeeded(placement.TARGET_READING_UNAVAILABLE))
-                    capacity = hana_gpu_capacity(request.constraints.hana_gpu_region, gpu_grants, policy.gpu_tests.slots,
+                    slots = self.configuration.hana_gpu_slots if isinstance(
+                        self.configuration, gate.UsableAdmissionConfiguration) else 0
+                    capacity = hana_gpu_capacity(request.constraints.hana_gpu_region, gpu_grants, slots,
                         evidence, earlier_grant_ids=self._earlier_hana_gpu_grant_ids(request, evidence))
                     if not isinstance(capacity, placement.AllowedHost):
                         self.placement_eligibility[request.episode] = tuple(
@@ -8120,6 +8159,11 @@ done
             return self._placement_status(assignment, "assignment owner or source is no longer valid")
         reference = request.claim
         destination = assignment.destination
+        try:
+            if lane_reason := self._lane_exclusion(submitted, destination):
+                return self._placement_status(assignment, lane_reason)
+        except conf.Unusable as error:
+            return self._placement_status(assignment, str(error))
         if (not reference.claim_id or reference.episode != assignment.episode or reference.attempt != assignment.attempt
                 or reference.provider != destination.provider or reference.target != destination.target
                 or reference.scope != destination.scope):
@@ -10123,7 +10167,8 @@ done
             self.config_watch = watch
             self.config_parent = parent
             self.config_parent_identity = identity.st_dev, identity.st_ino
-            self.config_event_name = self.config_path.relative_to(parent).parts[0]
+            paths = (self.config_path, conf.path("build_targets"))
+            self.config_event_names = frozenset(path.relative_to(parent).parts[0] for path in paths)
             self.next_config_watch_retry = float("inf")
             if old >= 0 and old != watch:
                 inotify.remove_watch(self.config_events, old)
@@ -10150,7 +10195,8 @@ done
             if event.mask & inotify.IN_Q_OVERFLOW:
                 changed = True
             elif event.watch == self.config_watch:
-                changed |= bool(event.mask & inotify.WATCH_REMOVED) or not event.name or event.name == self.config_event_name
+                changed |= (bool(event.mask & inotify.WATCH_REMOVED) or not event.name
+                            or event.name in self.config_event_names)
                 if event.mask & inotify.WATCH_REMOVED:
                     inotify.remove_watch(self.config_events, self.config_watch)
                     self.config_watch = -1

@@ -383,7 +383,7 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
         self.assert_fetch_wire("not_run", "lost", "cleanup_unconfirmed")
         self.assertFalse((self.stub_directory / "pull-started").exists())
         self.assert_claim_is_kept()
-        self.config["offload"] = "off"
+        self.mac_enabled: str = "off"
         self.sync_config()
         self.clear_events()
         answer = self.command(

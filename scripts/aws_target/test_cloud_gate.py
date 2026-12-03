@@ -329,7 +329,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
               mock.patch.dict(os.environ, {'HOME': str(self.root)}),
               mock.patch.object(store, 'host_name', return_value=fixture.server.host)):
             fixture.clock.epoch = self.now
-            fixture.configure(cloud_gate_slots=1)
+            fixture.configure_cloud_lanes(1)
             assignment, binding, sidecar = assigned_cloud_fixture(fixture, self.book, ('gate.py', '--tests-only'))
             claim = binding.claim
             self.assertEqual(binding.account_settings, self.settings)
@@ -659,10 +659,10 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
               mock.patch.object(cloud_gate, 'account_settings_path', return_value=self.settings),
               mock.patch.object(time, 'time', return_value=self.now),
               mock.patch.object(cloud_gate, 'AwsCli', side_effect=AssertionError('Availability uses local files'))):
-            path = self.root / 'cloud_gate.conf'
-            override_fixture_settings(path, 'enabled=off')
+            path = self.root / 'build_targets.conf'
+            override_fixture_settings(path, 'enabled.claude-aws=off')
             self.assertIn('off', self.unavailable_reason())
-            override_fixture_settings(path, 'enabled=on')
+            override_fixture_settings(path, 'enabled.claude-aws=on')
             self.assertIn('image or stack is absent', self.unavailable_reason())
             regional = {**ledger.rows(self.deployment, 'regions')[0], 'region': region, 'image': 'fixture-image'}
             cloud_gate.save(deployment, {**self.deployment, 'regions': [regional]})
@@ -833,8 +833,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         override_fixture_settings(self.root / "test_times.conf", "slowest.claude_commands.runs=3\ngate_failure_log_kib=4")
         # The fixture keeps two sizes, so the shipped type list can change without these cases.
         override_fixture_settings(self.root / 'cloud_gate.conf',
-            '# one of: on, off\nenabled=on\n'
-            + 'instance_types.default=m7a.8xlarge m7a.4xlarge\nspot_max_usd_per_hour=0.8\n'
+            'instance_types.default=m7a.8xlarge m7a.4xlarge\nspot_max_usd_per_hour=0.8\n'
             + 'attempt_allowance_usd=0.02\nlaunch_reply_tries=2\n')
         self.now = float(instant('2026-01-15T01:00:00+00:00'))
         self.book = ledger.CostLedger(self.state)
@@ -2669,7 +2668,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 folder = self.root / switch
                 folder.mkdir()
                 _ = write_config_fixture(registry, 'enabled.claude-aws=on\n')
-                self.configure_gate('enabled=on\n')
+                self.configure_targets('enabled.claude-aws=on\n')
                 request = {**self.request, 'attempt': folder.name, 'source_key': '', 'placement_claim': claim.claim_id}
                 cloud_gate.save(folder / 'request.json', request)
                 path = registry if '.' in switch else self.root / 'cloud_gate.conf'
@@ -2693,7 +2692,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         registry = self.root / 'build_targets.conf'
         _ = write_config_fixture(registry, 'targets=natedev,claude-aws\nkind.claude-aws=scaler\n'
             + 'settings.claude-aws=cloud_gate.conf\nenabled.claude-aws=on\n')
-        self.configure_gate('enabled=on\n')
+        self.configure_targets('enabled.claude-aws=on\n')
         claim = placement.ProviderClaimReference('scaler', 'claude-aws', WHOLE_MAC, 'claim', 'episode', 'attempt')
         journal = gate_dispatch.GateDispatchJournal(self.root / 'journal.json')
         binding = gate_dispatch.GateDispatchBinding(claim, journal.path, self.book.directory, registry, self.settings)
@@ -5878,7 +5877,7 @@ print('200', end='')
         _ = self.settings.write_text(self.settings.read_text().replace('region=us-east-1', 'region=us-east-2'))
         _ = write_config_fixture(self.root / 'gate.conf')
         override_fixture_settings(self.root / 'cloud_gate.conf',
-            '# one of: on, off\nenabled=on\ncredential_file=~/.config/aws-build/credentials\n')
+            'credential_file=~/.config/aws-build/credentials\n')
         self.repo = self.root / 'repo'
         folder = self.repo / 'scripts/fixture'
         folder.mkdir(parents=True)
@@ -6179,7 +6178,7 @@ print('200', end='')
             if limit_after_first:
                 self.costs({'daily_limit_usd': '0'})
             if switch_off_after_first:
-                self.configure_gate('enabled=off')
+                self.configure_targets('enabled.claude-aws=off')
             if len(folders) == crash_after:
                 crashed = True
                 raise SystemExit('fixture controller crash')
@@ -6380,14 +6379,14 @@ print('200', end='')
                 self.assertEqual(len(fakes[0].launches), 1)
                 self.assertIsInstance(outcome, cloud_gate.CloudDeclined)
                 assert isinstance(outcome, cloud_gate.CloudDeclined)
-                self.assertTrue(outcome.reason.endswith('cloud gates are off (cloud_gate.conf enabled=off)'))
+                self.assertTrue(outcome.reason.endswith('cloud gates are off (check the switch and lane in build_targets.conf)'))
 
     def off_route_with_gate(self, start: str, service: mock.Mock) -> cloud_gate.CloudDeclined | cloud_gate.CloudCompleted:
         self.configure_disabled_gate_with_worker(start)
         return self.off_route(service)
 
     def configure_disabled_gate_with_worker(self, start: str) -> None:
-        self.configure_gate('enabled=off')
+        self.configure_targets('enabled.claude-aws=off')
         book = ledger.CostLedger(self.state)
         book.record_inventory(ledger.ResourceInventory(int(time.time()), (), 'fixture', builder_removed=True))
         self.assertIsInstance(book.reserve_gate(self.settings, ledger.GateReservation(
@@ -6404,7 +6403,7 @@ print('200', end='')
         assert isinstance(identity, Started)
         service = mock.Mock(return_value=0)
         outcome = self.off_route_with_gate(identity.start, service)
-        self.assertEqual(outcome, cloud_gate.CloudDeclined('cloud gates are off (cloud_gate.conf enabled=off)', 'aws_closed'))
+        self.assertEqual(outcome, cloud_gate.CloudDeclined('cloud gates are off (check the switch and lane in build_targets.conf)', 'aws_closed'))
         service.assert_not_called()
 
     def test_switch_off_keeps_its_reason_when_the_reconcile_start_fails(self) -> None:
@@ -6415,14 +6414,14 @@ print('200', end='')
                                    side_effect=ledger.LedgerUnavailable('fixture ledger fault')):
                 outcomes.append(self.off_route(mock.Mock(return_value=0)))
         refused.assert_called_once()
-        self.assertEqual(outcomes, [cloud_gate.CloudDeclined('cloud gates are off (cloud_gate.conf enabled=off)', 'aws_closed')] * 2)
+        self.assertEqual(outcomes, [cloud_gate.CloudDeclined('cloud gates are off (check the switch and lane in build_targets.conf)', 'aws_closed')] * 2)
         self.assertEqual(error.getvalue().splitlines(), ['The cloud gate reconcile did not start: fixture service refusal',
                                                          'The cloud gate reconcile did not start: fixture ledger fault'])
 
     def test_switch_off_runs_only_the_reconcile_step_for_an_open_gate(self) -> None:
         service = mock.Mock(return_value=0)
         outcome = self.off_route_with_gate('dead-worker-start', service)
-        self.assertEqual(outcome, cloud_gate.CloudDeclined('cloud gates are off (cloud_gate.conf enabled=off)', 'aws_closed'))
+        self.assertEqual(outcome, cloud_gate.CloudDeclined('cloud gates are off (check the switch and lane in build_targets.conf)', 'aws_closed'))
         service.assert_called_once()
         command = cast(list[str], service.call_args.args[0])
         self.assertEqual(command[command.index('-m') + 1:command.index('-m') + 3], ['scripts.aws_target.cloud_gate', '--reconcile'])
@@ -6439,7 +6438,7 @@ print('200', end='')
             outcome = cloud_gate.run(self.repo, mode=gate.SuiteMode.GATE, full=False, module_time_limit_s=1800)
             self.assertNotIn('XDG_RUNTIME_DIR', os.environ)
 
-        self.assertEqual(outcome, cloud_gate.CloudDeclined('cloud gates are off (cloud_gate.conf enabled=off)', 'aws_closed'))
+        self.assertEqual(outcome, cloud_gate.CloudDeclined('cloud gates are off (check the switch and lane in build_targets.conf)', 'aws_closed'))
         start.assert_called_once()
         command = cast(list[str], start.call_args.args[0])
         self.assertEqual(command[:2], ['systemd-run', '--user'])
@@ -7662,7 +7661,7 @@ print('200', end='')
         service.assert_not_called()
 
     def test_disabled_cloud_gate_skips_deployment_and_aws(self) -> None:
-        _ = (self.root / 'cloud_gate.conf').write_text('# one of: on, off\nenabled=off\n')
+        _ = write_config_fixture(self.root / 'build_targets.conf', 'enabled.claude-aws=off\n')
         fake = FakeGateAws()
         api = AwsCli('fixture', 'us-east-2', 1, fake)
         service = mock.Mock(side_effect=AssertionError('A disabled cloud gate must not start a service'))
@@ -7671,7 +7670,7 @@ print('200', end='')
               mock.patch.object(cloud_gate, 'gate_deployment') as deployment):
             outcome = cloud_gate.run(self.repo, mode=gate.SuiteMode.TARGETED, full=False,
                                      module_time_limit_s=1800, service=service)
-        reason = 'cloud gates are off (cloud_gate.conf enabled=off)'
+        reason = 'cloud gates are off (check the switch and lane in build_targets.conf)'
         self.assertEqual(outcome, cloud_gate.CloudDeclined(reason, 'aws_closed'))
         lock.assert_not_called()
         deployment.assert_not_called()
@@ -7687,7 +7686,7 @@ print('200', end='')
                                        service=service, attempt=cloud_gate.CloudAttempt(self.state, mode))
         self.assertIsInstance(outcome, cloud_gate.CloudDeclined)
         assert isinstance(outcome, cloud_gate.CloudDeclined)
-        self.assertIn("cloud_gate.conf: enabled='invalid':", outcome.reason)
+        self.assertIn("build_targets.conf: enabled.claude-aws='invalid':", outcome.reason)
         service.assert_not_called()
 
     def test_fallback_row_write_error_keeps_the_original_fallback(self) -> None:

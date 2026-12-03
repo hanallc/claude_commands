@@ -356,7 +356,7 @@ raise SystemExit(15)
         registry = self.root / "build_targets.conf"
         _ = registry.write_text(registry.read_text().replace("settings.linux=linux_target.conf", "settings.linux=hana_aws.conf"))
         _ = write_config_fixture(settings,
-            "enabled=on\nexecution_transport=hana-control\nhost=fake-hana\n"
+            "execution_transport=hana-control\nhost=fake-hana\n"
             + "repository_identity=https://example.com/team/hana\nkinds=check,lint\n", template="hana_aws")
         helper = self.root / "hana-targets.py"
         self.write_executable(helper, r'''
@@ -403,12 +403,12 @@ raise SystemExit(75)
                 self.assertEqual(self.local_runs(), [])
 
     def configure_hana_gpu(self) -> None:
-        _ = (self.root / "build_targets.conf").write_text(
+        _ = write_config_fixture(self.root / "build_targets.conf",
             "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
             + "pinned_targets=hana-gpu\nkind.hana-gpu=ssh\nplatform.hana-gpu=linux\n"
             + "settings.hana-gpu=cloud_gate.conf\n" + UNREACHABLE_WAIT_FIXTURE)
         _ = (self.root / "cloud_gate.conf").write_text(
-            "enabled=on\nexecution_transport=hana-gpu\nhana_gpu_route_enabled=on\n"
+            "execution_transport=hana-gpu\n"
             + "hana_gpu_repository=https://example.com/team/hana\n"
             + "hana_gpu_instance_types=g6.2xlarge\n"
             + "# range: 1..60\napi_timeout_s=3\n")

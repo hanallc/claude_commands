@@ -7956,7 +7956,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         state.mkdir(exist_ok=True)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"MAC_TEST_STATE_DIR": str(state)})))
         mac_test_conf, build_targets_conf = self.root / "config/mac_test.conf", self.root / "config/build_targets.conf"
-        _ = write_config_fixture(mac_test_conf, "offload=on\n")
+        _ = write_config_fixture(mac_test_conf)
         _ = write_config_fixture(build_targets_conf, "enabled.mac=on\n")
         (state / "block.json").unlink(missing_ok=True)
         return state, mac_test_conf, build_targets_conf
@@ -7983,10 +7983,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         sent.assert_not_called()
 
     def test_mac_locked_push_waits_for_a_mac_in_use(self) -> None:
-        for name, offload, enabled, blocked in (("block", "on", "on", True), ("offload", "off", "on", False),
-                                                ("enabled", "on", "off", False)):
-            state, mac_test_conf, build_targets_conf = self.mac_in_use()
-            _ = write_config_fixture(mac_test_conf, f"offload={offload}\n")
+        for name, enabled, blocked in (("block", "on", True), ("enabled", "off", False)):
+            state, _, build_targets_conf = self.mac_in_use()
             _ = write_config_fixture(build_targets_conf, f"enabled.mac={enabled}\n")
             if blocked:
                 self.write_mac_block(state, "nate")
@@ -7999,42 +7997,37 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         def corrupt_block(state: Path, _mac_test_conf: Path, _build_targets_conf: Path) -> None:
             _ = (state / "block.json").write_text("{not json")
 
-        def unusable_offload(_state: Path, mac_test_conf: Path, _build_targets_conf: Path) -> None:
-            _ = write_config_fixture(mac_test_conf, "offload=maybe\n")
-
         def unusable_enabled(_state: Path, _mac_test_conf: Path, build_targets_conf: Path) -> None:
             _ = write_config_fixture(build_targets_conf, "enabled.mac=maybe\n")
 
-        def missing_settings_with_no_committed_copy(_state: Path, mac_test_conf: Path,
-                                                    _build_targets_conf: Path) -> None:
-            # CONF_DIR is not a Git checkout, so conf finds no committed copy.
-            # The offload read fails, so the Mac counts as in use.
-            mac_test_conf.unlink()
+        def missing_settings_with_no_committed_copy(_state: Path, _mac_test_conf: Path,
+                                                    build_targets_conf: Path) -> None:
+            build_targets_conf.unlink()
 
-        for fault in (corrupt_block, unusable_offload, unusable_enabled, missing_settings_with_no_committed_copy):
+        for fault in (corrupt_block, unusable_enabled, missing_settings_with_no_committed_copy):
             fault(*self.mac_in_use())
             with self.subTest(fault=fault.__name__):
                 self.assert_mac_locked_sent()
 
-    def test_mac_locked_push_reads_the_committed_offload_when_the_live_value_is_missing(self) -> None:
-        _, mac_test_conf, _ = self.mac_in_use()
-        _ = write_config_fixture(mac_test_conf, "offload=off\n")
+    def test_mac_locked_push_reads_the_committed_switch_when_the_live_value_is_missing(self) -> None:
+        _, _, build_targets_conf = self.mac_in_use()
+        _ = write_config_fixture(build_targets_conf, "enabled.mac=off\n")
         # CONF_DIR is a Git checkout here, so conf reads the committed copy.
-        for arguments in (("init", "-q"), ("add", mac_test_conf.name), ("commit", "-qm", "committed settings")):
-            _ = subprocess.run(["git", "-C", str(mac_test_conf.parent), "-c", "user.name=Send test",
+        for arguments in (("init", "-q"), ("add", build_targets_conf.name), ("commit", "-qm", "committed settings")):
+            _ = subprocess.run(["git", "-C", str(build_targets_conf.parent), "-c", "user.name=Send test",
                                 "-c", "user.email=send@example.invalid", "-c", "commit.gpgsign=false", *arguments],
                                check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS,
                                env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
 
         def missing_key() -> None:
-            _ = mac_test_conf.write_text("# The live file has no offload key.\n")
+            _ = build_targets_conf.write_text("# The live file has no switch.\n")
 
-        for fault in (missing_key, mac_test_conf.unlink):
+        for fault in (missing_key, build_targets_conf.unlink):
             fault()
             with self.subTest(fault=fault.__name__):
                 code, output, sent = self.mac_locked_main()
                 self.assertEqual(code, 0)
-                self.assertIn("SKIPPED: the Mac is off on purpose (offload=off)", output)
+                self.assertIn("SKIPPED: the Mac is off on purpose (enabled.mac=off)", output)
                 sent.assert_not_called()
 
     def test_mac_locked_block_holder_still_pushes_and_another_sender_does_not(self) -> None:
@@ -8044,8 +8037,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assert_mac_locked_not_sent("nate")
 
     def test_mac_locked_forward_to_natedev_asks_only_on_the_delivering_host(self) -> None:
-        _, mac_test_conf, _ = self.mac_in_use()
-        _ = write_config_fixture(mac_test_conf, "offload=off\n")
+        _, _, build_targets_conf = self.mac_in_use()
+        _ = write_config_fixture(build_targets_conf, "enabled.mac=off\n")
         code, output, sent = self.mac_locked_main("hana", "--machine", "natedev")
         self.assertEqual(code, 0)
         self.assertIn("SENT: to the user", output)
@@ -8055,8 +8048,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assert_mac_locked_not_sent()
 
     def test_mac_locked_skip_on_natedev_is_a_confirmed_skip_on_the_mac(self) -> None:
-        _, mac_test_conf, _ = self.mac_in_use()
-        _ = write_config_fixture(mac_test_conf, "offload=off\n")
+        _, _, build_targets_conf = self.mac_in_use()
+        _ = write_config_fixture(build_targets_conf, "enabled.mac=off\n")
         code, output, _ = self.mac_locked_main()
         options = send.parse(["--machine", "natedev", "--to", "user", "--text-id", "mac.locked",
                               "--value", "sender=hana", "--value", "waiting=One unit's phase waits for 2 shots",
@@ -8066,10 +8059,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             result = send.remote(message, "natedev", options)
         self.assertEqual(result.outcome, "skipped")
         self.assertIsInstance(result.failure, send.NoFailedPush)
-        self.assertIn("the Mac is off on purpose (offload=off)", result.detail)
+        self.assertIn("the Mac is off on purpose (enabled.mac=off)", result.detail)
 
     def test_a_sent_mac_locked_push_stops_when_the_user_turns_the_mac_off(self) -> None:
-        _, mac_test_conf, _ = self.mac_in_use()
+        _, _, build_targets_conf = self.mac_in_use()
         code, _, sent = self.mac_locked_main(clears_when="exit 1")
         self.assertEqual(code, 0)
         options = cast(send.Options, sent.call_args.args[0])
@@ -8088,7 +8081,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         with mock.patch.object(send, "run") as channel:
             self.assertEqual(self.clear_check(sent_at + timedelta(minutes=1)), (0, [f"kept: {name}: its check exits 1"]))
         channel.assert_not_called()
-        _ = write_config_fixture(mac_test_conf, "offload=off\n")
+        _ = write_config_fixture(build_targets_conf, "enabled.mac=off\n")
         with (mock.patch.object(send, "run", return_value=(0, "pushover: cancelled 1\n", "")),
               mock.patch.object(silence, "drop", return_value=0)):
             code, lines = self.clear_check(sent_at + timedelta(minutes=2))

@@ -132,7 +132,7 @@ class RepositoryClaimTests(unittest.TestCase):
         self.common = {}
         self.dead = set()
         settings = (
-            "offload=on\nci_repo=\nblock_hours=4\nblock_max_hours=48\n"
+            "ci_repo=\nblock_hours=4\nblock_max_hours=48\n"
             "mirror_root=~/.local/state/mac-test/test-mirror\n"
             "block_warn_minutes=15\ngh_timeout_s=1\nclaim_idle_minutes=15\n"
             "claim_poll_seconds=60\nconnect_timeout_s=1\nprobe_timeout_s=1\n"

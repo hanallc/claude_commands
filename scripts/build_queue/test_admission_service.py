@@ -122,8 +122,8 @@ class PlacementStatusTests(unittest.TestCase):
         from scripts.mac_test.claim_state import RepositoryScope
 
         with PlacementFixture() as fixture:
-            write_memory_config(fixture.root / "build_admission.conf", gpu_test_slots="4")
-            _ = (fixture.root / "build_targets.conf").write_text(
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.hana-gpu.hana=4\n")
+            _ = write_config_fixture(fixture.root / "build_targets.conf",
                 "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
                 + "pinned_targets=hana-gpu\nkind.hana-gpu=ssh\nplatform.hana-gpu=linux\n"
                 + "settings.hana-gpu=cloud_gate.conf\n# whole: 1..\nunreachable_wait_seconds=600\n")
@@ -3116,7 +3116,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
         with AdmissionFixture() as fixture:
             settings = fixture.root / "linux.conf"
             _ = write_config_fixture(settings, "probe_timeout_s=1\n", template="mac_test")
-            _ = (fixture.root / "build_targets.conf").write_text(
+            _ = write_config_fixture(fixture.root / "build_targets.conf",
                 "targets=linux\nkind.linux=ssh\nplatform.linux=linux\nsettings.linux=linux.conf\n"
                 + UNREACHABLE_WAIT_FIXTURE)
             request = placement_request(fixture)
@@ -3311,7 +3311,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
         with AdmissionFixture() as fixture:
             settings = fixture.root / "mac_test.conf"
             _ = write_config_fixture(settings,
-                f"offload=on\nhost=fixture-mac\nlinux_only.hana=\nprobe_timeout_s={probe_timeout}\nfree_floor_gib=60\n")
+                f"host=fixture-mac\nlinux_only.hana=\nprobe_timeout_s={probe_timeout}\nfree_floor_gib=60\n")
             target = target_config.SshTarget("mac", "macos", settings)
             request = placement_request(fixture)
             destination = request.constraints.candidates[0].destination
@@ -3690,7 +3690,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 self.assertFalse(recovery.is_alive())
 
             settings = fixture.admission.root / "mac-low-floor.conf"
-            _ = write_config_fixture(settings, "offload=on\nhost=fixture-mac\nlinux_only.hana=\nfree_floor_gib=40\n",
+            _ = write_config_fixture(settings, "host=fixture-mac\nlinux_only.hana=\nfree_floor_gib=40\n",
                                      template="mac_test")
             low_floor = replace(fixture.other_key(), settings=placement.ExplicitProviderSettings(settings))
             server.host_requests[low_floor] = server.host_requests[fixture.other_key()]
@@ -4126,7 +4126,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
 
         with AdmissionFixture() as fixture:
             settings = fixture.root / "mac_test.conf"
-            _ = write_config_fixture(settings, "offload=on\n", template="mac_test")
+            _ = write_config_fixture(settings, "", template="mac_test")
             target = target_config.SshTarget("mac", "macos", settings)
             paths = claim_state.StatePaths(fixture.root / "claims")
             paths.directory.mkdir()
@@ -4244,7 +4244,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                         "for": "private test", "release_eta": "unknown",
                         "keep": [] if key == "second" and holds == "blocking-second" else keep,
                     }))
-                _ = (fixture.root / "build_targets.conf").write_text(
+                _ = write_config_fixture(fixture.root / "build_targets.conf",
                     "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
                     + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
                 write_process(fixture.proc.path, os.getpid(), start="1")
@@ -4384,7 +4384,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 "holder": "fixture", "since": "2026-11-13T12:00:00+00:00", "for": "private drain",
                 "release_eta": "unknown", "keep": [{"pid": 110, "start_time": "1100"}],
             }))
-            _ = (fixture.root / "build_targets.conf").write_text(
+            _ = write_config_fixture(fixture.root / "build_targets.conf",
                 "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
                 + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
             for pid, parent in ((110, 1), (111, 110), (120, 1), (121, 120)):
@@ -7309,7 +7309,7 @@ class PlacementRestartTests(unittest.TestCase):
 
         for version in (1, 2):
             with self.subTest(version=version), PlacementFixture() as fixture:
-                fixture.configure(cloud_gate_slots=1)
+                fixture.configure_cloud_lanes(1)
                 fixture.free(0)
                 blocker = replace(fixture.request(), place=wire.CloudPlace("aws"))
                 _ = only_admitted(fixture.server.handle_request(blocker))
@@ -7376,13 +7376,15 @@ class CloudAdmissionTests(unittest.TestCase):
         from scripts.aws_target import ledger
         from scripts.build_queue.placement_test_support import PlacementFixture, aws_gate_request, read_aws_gate_evidence
 
-        for cause in ("off", "slots", "daily", "absent", "ready"):
+        for cause in ("off", "zero", "slots", "daily", "absent", "ready"):
             with self.subTest(cause=cause), PlacementFixture() as fixture:
-                fixture.configure(cloud_gate_slots=16)
+                fixture.configure_cloud_lanes(16)
                 if cause == "slots":
                     for _ in range(16):
                         _ = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
                 request = aws_gate_request(fixture, enabled=cause != "off", daily_room=cause != "daily")
+                if cause == "zero":
+                    fixture.configure_cloud_lanes(0)
                 targets = placement.GateTargets(("claude-aws",), (("natedev", placement.GATE_CALLER_EXCLUSION),
                     ("mac-linux", placement.GATE_CALLER_EXCLUSION)), caller_supplied=True)
                 request = replace(request, identity=replace(request.identity, gate_targets=targets))
@@ -7456,10 +7458,11 @@ class CloudAdmissionTests(unittest.TestCase):
     def test_cloud_and_memory_settings_share_the_checked_pass_and_failure_path(self) -> None:
         from scripts.build_queue import cloud_progress
 
-        for key in ("cloud_gate_slots", "cloud_gate_stale_pushes", "safety_gib", "peak_history_share_percent"):
+        for key in ("lanes.claude-aws.claude_commands", "cloud_gate_stale_pushes", "safety_gib", "peak_history_share_percent"):
             with self.subTest(key=key), AdmissionFixture() as fixture:
                 config_path = fixture.root / "build_admission.conf"
-                write_memory_config(config_path, cloud_gate_slots="1", cloud_gate_stale_pushes="3")
+                fixture.configure_cloud_lanes(1)
+                write_memory_config(config_path, cloud_gate_stale_pushes="3")
                 sidecar = fixture.root / "cloud.cgroup"
                 _ = sidecar.write_text("")
                 request = replace(self.cloud_request(fixture), sidecar=str(sidecar))
@@ -7487,7 +7490,10 @@ class CloudAdmissionTests(unittest.TestCase):
 
                 def change_after_check() -> gate.UsableAdmissionConfiguration | gate.UnusableAdmissionConfiguration:
                     configuration = read_configuration()
-                    write_memory_config(config_path, **{key: "invalid"})
+                    if key.startswith("lanes."):
+                        _ = write_config_fixture(fixture.root / "build_targets.conf", f"{key}=invalid\n")
+                    else:
+                        write_memory_config(config_path, **{key: "invalid"})
                     return configuration
 
                 with mock.patch.object(gate, "read_admission_configuration", side_effect=change_after_check):
@@ -7553,7 +7559,7 @@ class CloudAdmissionTests(unittest.TestCase):
 
     def test_bad_admission_settings_hold_admission_and_keep_the_service_available(self) -> None:
         for key, invalid_values, repaired_value in (
-            ("cloud_gate_slots", ("bad", "0"), "9"),
+            ("lanes.claude-aws.claude_commands", ("bad", "-1"), "9"),
             ("cloud_gate_stale_pushes", ("bad", "0"), "3"),
             ("peak_history_share_percent", ("bad", "70"), "10"),
         ):
@@ -7561,7 +7567,10 @@ class CloudAdmissionTests(unittest.TestCase):
                 with self.subTest(key=key, value=value), AdmissionFixture() as fixture:
                     grant = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
                     config = fixture.root / "build_admission.conf"
-                    write_memory_config(config, **{key: value})
+                    if key.startswith("lanes."):
+                        _ = write_config_fixture(fixture.root / "build_targets.conf", f"{key}={value}\n")
+                    else:
+                        write_memory_config(config, **{key: value})
                     fixture.server.next_pass = fixture.clock.monotonic()
                     fixture.server.run_once(0)
                     self.assertIsInstance(fixture.server.configuration, gate.UnusableAdmissionConfiguration)
@@ -7571,7 +7580,10 @@ class CloudAdmissionTests(unittest.TestCase):
                     self.assertIn(key, reply.reason)
                     fixture.release(grant)
                     self.assertFalse(fixture.server.reservations)
-                    write_memory_config(config, **{key: repaired_value})
+                    if key.startswith("lanes."):
+                        _ = write_config_fixture(fixture.root / "build_targets.conf", f"{key}={repaired_value}\n")
+                    else:
+                        write_memory_config(config, **{key: repaired_value})
                     fixture.server.run_once(0)
                     self.assertIsInstance(fixture.server.configuration, gate.UsableAdmissionConfiguration)
                     self.assertIsInstance(fixture.connect(wire.ViewRequest()).replies()[0], wire.ViewReply)
@@ -7598,7 +7610,7 @@ class CloudAdmissionTests(unittest.TestCase):
 
     def test_cloud_grants_a_later_ranked_unit_before_an_earlier_unranked_unit(self) -> None:
         with AdmissionFixture() as fixture:
-            fixture.configure(cloud_gate_slots=1)
+            fixture.configure_cloud_lanes(1)
             blocker = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
             older = replace(self.cloud_request(fixture), since=fixture.clock.now() - 30)
             ranked = self.cloud_request(fixture)
@@ -7616,7 +7628,7 @@ class CloudAdmissionTests(unittest.TestCase):
 
     def test_cloud_keeps_time_order_for_two_waits_of_the_same_rank(self) -> None:
         with AdmissionFixture() as fixture:
-            fixture.configure(cloud_gate_slots=1)
+            fixture.configure_cloud_lanes(1)
             _ = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
             newer = self.cloud_request(fixture)
             older = replace(self.cloud_request(fixture), since=fixture.clock.now() - 30)
@@ -7628,7 +7640,7 @@ class CloudAdmissionTests(unittest.TestCase):
 
     def test_cloud_keeps_time_order_without_saved_priority(self) -> None:
         with AdmissionFixture() as fixture:
-            fixture.configure(cloud_gate_slots=1)
+            fixture.configure_cloud_lanes(1)
             blocker = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
             newer = self.cloud_request(fixture)
             older = replace(self.cloud_request(fixture), since=fixture.clock.now() - 30)
@@ -7641,7 +7653,7 @@ class CloudAdmissionTests(unittest.TestCase):
 
     def test_cloud_and_natedev_rank_the_same_units_in_the_same_order(self) -> None:
         with AdmissionFixture() as fixture:
-            fixture.configure(cloud_gate_slots=1)
+            fixture.configure_cloud_lanes(1)
             _ = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
             fixture.free(0)
             fixture.hold_starts()
@@ -7662,7 +7674,7 @@ class CloudAdmissionTests(unittest.TestCase):
 
     def test_disconnected_cloud_group_keeps_its_unit_rank_after_restart(self) -> None:
         with AdmissionFixture() as fixture:
-            fixture.configure(cloud_gate_slots=2)
+            fixture.configure_cloud_lanes(2)
             group = self.cloud_group(fixture, "trial", 2)
             first = self.cloud_request(fixture, group=group)
             first = replace(first, identity=replace(first.identity, unit="urgent"))
@@ -7678,7 +7690,7 @@ class CloudAdmissionTests(unittest.TestCase):
     def test_cloud_group_keeps_its_roster_unit_after_restart(self) -> None:
         for label_at_registration in (True, False):
             with self.subTest(label_at_registration=label_at_registration), AdmissionFixture() as fixture:
-                fixture.configure(cloud_gate_slots=2)
+                fixture.configure_cloud_lanes(2)
                 group = self.cloud_group(fixture, "trial", 2)
                 first = self.cloud_request(fixture, group=group)
                 roster = {first.identity.session_id: UnitLabels("first", unit="urgent")}
@@ -7706,7 +7718,7 @@ class CloudAdmissionTests(unittest.TestCase):
         )
 
         with PlacementFixture() as fixture:
-            fixture.configure(cloud_gate_slots=1)
+            fixture.configure_cloud_lanes(1)
             remote = placement_request(fixture)
             _ = publish_candidate(fixture, remote)
             assignment = assignment_for(fixture, remote)
@@ -7743,7 +7755,7 @@ class CloudAdmissionTests(unittest.TestCase):
 
     def test_cloud_group_precedes_an_earlier_submission_at_the_same_time(self) -> None:
         with AdmissionFixture() as fixture:
-            fixture.configure(cloud_gate_slots=1)
+            fixture.configure_cloud_lanes(1)
             blocker = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
             single = self.cloud_request(fixture)
             self.assertIsInstance(fixture.server.handle_request(single)[0], wire.Wait)
@@ -7760,7 +7772,7 @@ class CloudAdmissionTests(unittest.TestCase):
         from scripts.build_queue import cloud_progress
 
         with AdmissionFixture() as fixture:
-            fixture.configure(cloud_gate_slots=3)
+            fixture.configure_cloud_lanes(3)
             blocker = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
             group = self.cloud_group(fixture, "trial", 3)
             requests = [replace(self.cloud_request(fixture, group=group), sidecar=str(fixture.root / f"{i}.cgroup"))
@@ -7836,7 +7848,7 @@ class CloudAdmissionTests(unittest.TestCase):
 
     def test_cloud_group_refuses_if_it_is_larger_than_the_limit(self) -> None:
         with AdmissionFixture() as fixture:
-            fixture.configure(cloud_gate_slots=2)
+            fixture.configure_cloud_lanes(2)
             waiting = self.cloud_request(fixture, group=self.cloud_group(fixture, "blocked", 2))
             self.assertIsInstance(fixture.server.handle_request(waiting)[0], wire.Wait)
             too_large = self.cloud_request(fixture, group=self.cloud_group(fixture, "too-large", 3))
@@ -7848,7 +7860,7 @@ class CloudAdmissionTests(unittest.TestCase):
     def test_cloud_group_keeps_order_during_reconnect_and_restart(self) -> None:
         for restart in (False, True):
             with self.subTest(restart=restart), AdmissionFixture() as fixture:
-                fixture.configure(cloud_gate_slots=2)
+                fixture.configure_cloud_lanes(2)
                 group = self.cloud_group(fixture, "first", 2)
                 first = self.cloud_request(fixture, group=group)
                 peer = fixture.connect(first)
@@ -7877,7 +7889,7 @@ class CloudAdmissionTests(unittest.TestCase):
 
     def test_dead_cloud_member_is_dropped_and_dead_coordinator_refuses_the_group(self) -> None:
         with AdmissionFixture() as fixture:
-            fixture.configure(cloud_gate_slots=3)
+            fixture.configure_cloud_lanes(3)
             blocker = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
             group = self.cloud_group(fixture, "trial", 3)
             first, second, dead = (self.cloud_request(fixture, group=group) for _ in range(3))
@@ -7957,7 +7969,7 @@ class CloudAdmissionTests(unittest.TestCase):
     def test_tenth_cloud_gate_waits_and_starts_after_a_release(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.free(0)
-            fixture.configure(cloud_gate_slots=9)
+            fixture.configure_cloud_lanes(9)
             requests = [self.cloud_request(fixture) for _ in range(11)]
             grants = [only_admitted(fixture.server.handle_request(request)) for request in requests[:9]]
             for request in requests[9:]:
@@ -7977,21 +7989,38 @@ class CloudAdmissionTests(unittest.TestCase):
 
     def test_cloud_slot_limit_reads_configuration_at_use(self) -> None:
         with AdmissionFixture() as fixture:
-            config = fixture.root / "build_admission.conf"
-            write_memory_config(config, cloud_gate_slots="1")
+            fixture.configure_cloud_lanes(1)
             _ = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
             waiting = self.cloud_request(fixture)
             reply, = fixture.server.handle_request(waiting)
             assert isinstance(reply, wire.Wait)
             self.assertIn("1 of 1", reply.text)
-            write_memory_config(config, cloud_gate_slots="2")
+            fixture.configure_cloud_lanes(2)
             _ = fixture.run_pass()
             self.assertIn(waiting.episode, fixture.server.reservations)
             self.assertEqual(len(fixture.server.reservations), 2)
 
+    def test_cloud_lane_reload_admits_a_waiter_and_preserves_an_active_claim(self) -> None:
+        with AdmissionFixture() as fixture:
+            grant = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
+            registry = fixture.root / "build_targets.conf"
+            _ = write_config_fixture(registry, "enabled.claude-aws=off\n")
+            fixture.server.run_once(0)
+            waiting = self.cloud_request(fixture)
+            self.assertIsInstance(fixture.server.handle_request(waiting)[0], wire.Wait)
+            self.assertIn(waiting.episode, fixture.server.waiters)
+            fixture.release(grant)
+            self.assertFalse(fixture.server.reservations)
+            _ = write_config_fixture(registry, "enabled.claude-aws=on\nlanes.claude-aws.claude_commands=unlimited\n")
+            fixture.server.run_once(0)
+            self.assertIn(waiting.episode, fixture.server.reservations)
+            reading = self.reading(fixture)
+            assert isinstance(reading, wire.CloudQueueRead)
+            self.assertIsNone(reading.cloud_slots)
+
     def test_dead_route_releases_the_cloud_slot_while_its_child_lives(self) -> None:
         with AdmissionFixture() as fixture:
-            write_memory_config(fixture.root / "build_admission.conf", cloud_gate_slots="1")
+            fixture.configure_cloud_lanes(1)
             route = fixture.run_owner()
             running = self.cloud_request(fixture, run=route)
             _ = only_admitted(fixture.server.handle_request(running))
@@ -8006,7 +8035,7 @@ class CloudAdmissionTests(unittest.TestCase):
 
     def test_dead_cloud_owner_releases_its_slot(self) -> None:
         with AdmissionFixture() as fixture:
-            write_memory_config(fixture.root / "build_admission.conf", cloud_gate_slots="1")
+            fixture.configure_cloud_lanes(1)
             running = self.cloud_request(fixture)
             _ = only_admitted(fixture.server.handle_request(running))
             waiting = self.cloud_request(fixture)
@@ -8018,7 +8047,7 @@ class CloudAdmissionTests(unittest.TestCase):
 
     def test_waiting_cloud_gate_does_not_block_a_local_step(self) -> None:
         with AdmissionFixture() as fixture:
-            write_memory_config(fixture.root / "build_admission.conf", cloud_gate_slots="1")
+            fixture.configure_cloud_lanes(1)
             _ = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
             cloud_waiter = self.cloud_request(fixture)
             self.assertIsInstance(fixture.server.handle_request(cloud_waiter)[0], wire.Wait)
@@ -13213,9 +13242,17 @@ class VerifyRunSlotTests(unittest.TestCase):
 
     def configure(self, fixture: AdmissionFixture, maximum: int) -> None:
         fixture.configure(slot_gap_seconds=60)
-        config = fixture.root / "build_admission.conf"
-        _ = config.write_text(config.read_text() +
-            f"\nmax_runs.{conf.host_key_name(fixture.server.host)}.fixture={maximum}\nmax_runs.exempt_unit=natemerge\n")
+        _ = write_config_fixture(fixture.root / "build_targets.conf", f"lanes.natedev.fixture={maximum}\n")
+
+    def test_zero_lane_and_disabled_target_hold_exempt_admission(self) -> None:
+        for setting in ("lanes.natedev.fixture=0", "enabled.natedev=off"):
+            with self.subTest(setting=setting), AdmissionFixture() as fixture:
+                _ = write_config_fixture(fixture.root / "build_targets.conf", setting + "\n")
+                request = fixture.request(step="gate")
+                request = replace(request, identity=replace(request.identity, unit="natemerge"))
+                reply, = fixture.server.handle_request(request)
+                self.assertIsInstance(reply, wire.Wait)
+                self.assertNotIn(request.episode, fixture.server.reservations)
 
     def verify_step(self, fixture: AdmissionFixture, *, unit: str = "", episode: str = "",
                     owner: wire.Owner | None = None) -> wire.PlacementRequest:

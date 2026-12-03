@@ -6954,20 +6954,18 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
         write_memory_config(self.config, **changes)
 
     def test_repository_run_limits_follow_live_configuration(self) -> None:
-        original = self.config.read_text()
+        registry = self.config.with_name("build_targets.conf")
         for limit in (0, 2, 3):
-            _ = self.config.write_text(original + f"\n# whole: 1..\nmax_runs.natedev.claude_commands={limit}\n"
-                                       + "# whole: 1..\nmax_runs.mac.other.repo=4\nmax_runs.exempt_unit=natemerge\n")
+            _ = write_config_fixture(registry,
+                f"lanes.natedev.claude_commands={limit}\nlanes.natedev.hana=unlimited\nlanes.exempt_unit=natemerge\n")
             runs = admission_records.read_memory_config().policy.repository_runs
             self.assertEqual(runs.for_step("natedev", "claude_commands", "gate"),
                              admission_records.RepositoryRunLimit(limit))
-            self.assertEqual(runs.for_step("mac", "other.repo", "test-affected"),
-                             admission_records.RepositoryRunLimit(4))
             self.assertEqual(runs.for_repository("natedev", "claude_commands"),
                              admission_records.RepositoryRunLimit(limit))
             self.assertEqual(runs.for_repository("natedev", "hana"), admission_records.NoRepositoryRunLimit())
             self.assertEqual(runs.for_step("natedev", "claude_commands", "check"),
-                             admission_records.NoRepositoryRunLimit())
+                             admission_records.RepositoryRunLimit(0) if limit == 0 else admission_records.NoRepositoryRunLimit())
             self.assertEqual(runs.exempt_unit, "natemerge")
 
     def test_missing_or_invalid_test_margin_uses_the_fallback_and_valid_margin_freezes(self) -> None:

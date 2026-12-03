@@ -425,7 +425,9 @@ class MacTestCommandTests(NotificationGuardedTestCase):
         _ = path.write_text("#!/usr/bin/env python3\n" + source, encoding="utf-8")
         path.chmod(0o755)
 
-    def write_config(self, **changes: str | None) -> None:
+    def write_config(self, *, mac_enabled: str | None = None, **changes: str | None) -> None:
+        if mac_enabled is not None:
+            _ = write_config_fixture(self.config_path.with_name("build_targets.conf"), f"enabled.mac={mac_enabled}\n")
         values: dict[str, str] = {
             "ci_repo": "hanallc/hana",
             "ci_variable": "MACOS_CI",
@@ -992,7 +994,7 @@ finally:
                 self.assertFalse((self.state_directory / "run.json").exists())
 
     def test_a_memory_wait_reservation_cannot_transfer_after_another_session_blocks_the_mac(self) -> None:
-        self.write_config(offload="on")
+        self.write_config(mac_enabled="on")
         waiter = self.start_child()
         runner = self.start_child()
         claimed = self.command("claim", "--pid", str(waiter.pid),
@@ -1008,7 +1010,7 @@ finally:
         self.assertEqual(self.run_state(), before)
 
     def test_free_now_reads_past_own_block_to_free_or_busy(self) -> None:
-        self.write_config(offload="on")
+        self.write_config(mac_enabled="on")
         _ = self.write_block(session=fixture_runtime_id("session-a"), free_message={"kind": "not_needed"})
         environment = self.unit_environment(fixture_runtime_id("session-a"))
         self.assert_command(self.command("free-now", environment=environment), 0, "free\n")
@@ -1234,9 +1236,9 @@ finally:
         self.assertEqual(path.read_bytes(), before)
 
     def test_free_now_answers_from_local_state_alone(self) -> None:
-        self.write_config(offload="off")
+        self.write_config(mac_enabled="off")
         self.assert_command(self.command("free-now"), 1, "off\n")
-        self.write_config(offload="on")
+        self.write_config(mac_enabled="on")
         self.assert_command(self.command("free-now"), 0, "free\n")
 
         owner = self.start_child()
@@ -1261,9 +1263,9 @@ finally:
         self.assert_command(self.command("free-now"), 1, "state\n")
         (self.state_directory / "block.json").unlink()
 
-        settings = self.root / "off.conf"
-        _ = write_config_fixture(settings, "offload=off\n", template="mac_test")
-        self.assert_command(self.command("free-now", "--settings", str(settings)), 1, "off\n")
+        settings = self.root / "other.conf"
+        _ = write_config_fixture(settings, template="mac_test")
+        self.assert_command(self.command("free-now", "--settings", str(settings)), 0, "free\n")
         self.assert_command(self.command("free-now"), 0, "free\n")
         self.assertEqual(self.logged_arguments("gh"), [])
 
@@ -1378,7 +1380,7 @@ finally:
     def test_free_now_answers_for_the_named_repository(self) -> None:
         hana, liner = self.repository("hana"), self.repository("cargo-liner")
         (hana / "crates").mkdir()
-        self.write_config(offload="on")
+        self.write_config(mac_enabled="on")
         path = self.state_directory / "mirror-busy-hana.until"
         path.parent.mkdir(parents=True, exist_ok=True)
         for value, answer in ((str(time.time() + 120), "busy"), (str(time.time() - 1), "free"),
@@ -1414,7 +1416,7 @@ finally:
 
     def test_copy_claim_record_status_and_free_now(self) -> None:
         hana = self.repository("hana")
-        self.write_config(offload="on", ci_repo="")
+        self.write_config(mac_enabled="on", ci_repo="")
         owner = self.start_child()
         self.assert_command(self.copy_claim(owner.pid, hana), 0, "claimed\n")
         record = self.repository_claim("hana")
@@ -1517,7 +1519,7 @@ finally:
 
     def test_machine_wide_record_holds_every_repository_with_a_known_worktree(self) -> None:
         hana, liner = self.repository("hana"), self.repository("cargo-liner")
-        self.write_config(offload="on")
+        self.write_config(mac_enabled="on")
         owner, other = self.start_child(), self.start_child()
         record = self.write_machine_wide_record(owner.pid, hana)
         legacy = self.state_directory / "run.json"
@@ -1535,7 +1537,7 @@ finally:
 
     def test_machine_wide_record_outside_any_repository_holds_every_repository(self) -> None:
         hana, liner = self.repository("hana"), self.repository("cargo-liner")
-        self.write_config(offload="on")
+        self.write_config(mac_enabled="on")
         owner, other = self.start_child(), self.start_child()
         record = self.write_machine_wide_record(owner.pid, self.root / "elsewhere")
         legacy = self.state_directory / "run.json"
@@ -4676,8 +4678,8 @@ class MachineOffOnPurposeTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "CONF_DIR": str(self.root), "MAC_TEST_STATE_DIR": str(state),
             "BUILD_TARGETS_STATE_DIR": str(self.root / "targets"), "BUILD_HOLD_DIR": str(self.root / "holds")})))
-        _ = write_config_fixture(self.root / "mac_test.conf", "offload=off\n")
-        _ = write_config_fixture(self.root / "build_targets.conf")
+        _ = write_config_fixture(self.root / "mac_test.conf")
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=off\n")
         _ = write_config_fixture(self.root / "hana_aws.conf")
         since = datetime.fromtimestamp(1000, timezone.utc)
         mac_test.write_block(state / "block.json", mac_test.ActiveMacBlock(
@@ -4712,10 +4714,10 @@ class MachineOffOnPurposeTests(unittest.TestCase):
         self.assertIs(mac_test.machine_off_on_purpose("natedev"), mac_test.MACHINE_IN_USE)
 
     def test_the_gpu_route_switch_turns_off_only_the_gpu_target(self) -> None:
-        cloud_gate_conf = self.root / "cloud_gate.conf"
+        registry = self.root / "build_targets.conf"
         for value, expected in (("on", mac_test.MACHINE_IN_USE), ("bad", mac_test.MACHINE_IN_USE),
-                                ("off", mac_test.OffOnPurpose("hana_gpu_route_enabled=off"))):
-            _ = write_config_fixture(cloud_gate_conf, f"hana_gpu_route_enabled={value}\n")
+                                ("off", mac_test.OffOnPurpose("enabled.hana-gpu=off"))):
+            _ = write_config_fixture(registry, f"enabled.hana-gpu={value}\n")
             with self.subTest(value=value):
                 self.assertEqual(mac_test.machine_off_on_purpose("hana-gpu"), expected)
                 self.assertIs(mac_test.machine_off_on_purpose("hana-aws"), mac_test.MACHINE_IN_USE)
@@ -4725,22 +4727,17 @@ class MachineOffOnPurposeTests(unittest.TestCase):
             return mac_test.main()
 
     def test_off_on_purpose_exits_0_for_each_off_signal_and_1_in_use(self) -> None:
-        mac_test_conf, build_targets_conf = self.root / "mac_test.conf", self.root / "build_targets.conf"
-        _ = write_config_fixture(mac_test_conf, "offload=on\n")
-        # The block alone: it counts for every session but its holder.
+        registry = self.root / "build_targets.conf"
+        _ = write_config_fixture(registry, "enabled.mac=on\n")
         self.assertEqual(self.off_on_purpose(), 0)
         self.assertEqual(self.off_on_purpose("--asking", "nate"), 0)
         self.assertEqual(self.off_on_purpose("--asking", "hana"), 1)
         (self.root / "mac-state/block.json").unlink()
         self.assertEqual(self.off_on_purpose(), 1)
-        for name, settings, path in (("offload", "offload=off\n", mac_test_conf),
-                                     ("enabled", "enabled.mac=off\n", build_targets_conf)):
-            _ = write_config_fixture(path, settings)
-            with self.subTest(signal=name):
-                self.assertEqual(self.off_on_purpose("--asking", "hana"), 0)
-            _ = write_config_fixture(path, settings.replace("=off", "=on"))
-            with self.subTest(signal=name, state="in use"):
-                self.assertEqual(self.off_on_purpose("--asking", "hana"), 1)
+        _ = write_config_fixture(registry, "enabled.mac=off\n")
+        self.assertEqual(self.off_on_purpose("--asking", "hana"), 0)
+        _ = write_config_fixture(registry, "enabled.mac=on\n")
+        self.assertEqual(self.off_on_purpose("--asking", "hana"), 1)
 
 
 if __name__ == "__main__":

@@ -10,18 +10,17 @@ import json
 from zoneinfo import ZoneInfo
 
 from scripts.lib import conf
-from scripts.build_queue.placement import CLOUD_GATE_OFF_REASON
 from scripts.build_targets import target_config
 
 
 @dataclass(frozen=True)
 class AwsOn:
-    """A named machine has enabled=on."""
+    """Each named target has an on switch."""
 
 
 @dataclass(frozen=True)
 class AwsOff:
-    """Each named machine has enabled=off."""
+    """A named target has an off switch."""
 
 
 @dataclass(frozen=True)
@@ -33,15 +32,13 @@ class AwsSwitchUnusable:
 type AwsSwitch = AwsOn | AwsOff | AwsSwitchUnusable
 
 
-def aws_switch(*machines: conf.ConfigRead) -> AwsSwitch:
-    """Answer whether this process may call AWS for any machine whose settings it names.
-
-    The enabled key of cloud_gate.conf switches the cloud gate box, and that of hana_aws.conf switches the Hana box.
-    An invalid live value counts as off, and a missing key or a missing live file takes the committed value."""
+def aws_switch(*targets: str) -> AwsSwitch:
+    """Check the current switch of each named AWS target."""
+    registry = conf.read("build_targets")
     unusable: list[str] = []
-    for settings in machines:
+    for target in targets:
         try:
-            if settings.value('enabled', conf.on_off, recover_invalid=False):
+            if target_config.target_enabled(registry, target):
                 return AwsOn()
         except conf.Unusable as error:
             unusable.append(str(error))
@@ -50,7 +47,7 @@ def aws_switch(*machines: conf.ConfigRead) -> AwsSwitch:
 
 def cloud_gate_off_reason(switch: AwsOff | AwsSwitchUnusable) -> str:
     """Name why the cloud gate routes make no AWS call."""
-    return switch.reason if isinstance(switch, AwsSwitchUnusable) else CLOUD_GATE_OFF_REASON
+    return switch.reason if isinstance(switch, AwsSwitchUnusable) else target_config.CLOUD_GATE_OFF_REASON
 
 
 def gate_regions(home: str, configuration: conf.ConfigRead | None = None) -> tuple[str, ...]:

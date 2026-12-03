@@ -87,7 +87,6 @@ class HanaSourceTests(unittest.TestCase):
         configuration = config_dir / 'hana_aws.conf'
         _ = configuration.write_text("""\
 host=aws-hana
-enabled=on
 # whole: 1..60
 guard_grace_seconds=60
 # whole: 1..60

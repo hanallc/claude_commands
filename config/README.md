@@ -462,9 +462,9 @@ The Hana guest reads its execution settings from these sources:
 ## aws_target.conf
 
 This file defines the AWS SSH builder target.
-`offload=off` disables builder routing and controller actions unless the external activation record overrides it.
+`enabled.mac=off` in `build_targets.conf` disables new Mac work.
 `build_targets.conf` lists the active SSH targets.
-Cloud gates use `cloud_gate.conf` and `gate-deployment.json`; they do not depend on `offload`.
+Cloud gates use `enabled.claude-aws` in `build_targets.conf`.
 
 `host=aws-build` names the Tailscale SSH host. `region` selects the AWS region.
 The controller reads the instance ID from `deployment.json`.
@@ -514,7 +514,7 @@ The spending guard requires usable live spending settings through `ConfigRead.or
 A missing or malformed live limit refuses spending, even when committed history supplies a usable value.
 The guard compares the counted cost with `daily_limit_usd` and `monthly_limit_usd` directly. The count includes the fixed costs of the day and the reserve of the run that starts.
 Equality refuses deployment, starts and new admission. `limit_action=drain` rejects new work.
-`offload=off` disables ordinary builder accounting and controller AWS calls when no external activation record overrides it.
+The AWS controller uses the AWS target switches in `build_targets.conf`.
 Cloud gates still read account charges and enforce the spending caps.
 
 `accounting_zone` selects day and month boundaries, including clock changes.
@@ -707,6 +707,16 @@ Another worktree of the same repository can take over a lost run.
 The configured platform selects the mirror layout.
 
 ## build_targets.conf
+
+`enabled.<target>` controls new work on one target.
+`lanes.<target>.<repository>` sets the concurrent run limit.
+A missing lane or zero disables new work for that repository.
+The value `unlimited` permits any count.
+The native Mac, Mac Linux, and Hana AWS lanes accept zero or one.
+The Mac Linux lane and native Mac lane use separate claims.
+`lanes.natedev.hana.gpu_tests` limits the local Hana test steps.
+`lanes.exempt_unit` permits one unit to exceed a positive local run limit.
+Active claims can report completion after a switch or a lane turns off.
 
 `targets` lists active targets in routing order. The AWS target remains inactive before the user gate.
 Each SSH target names its platform and settings file.
@@ -1000,14 +1010,14 @@ The paired trial replaces the size/start trials.
 The setup checks compare plain tool commands on both hosts.
 These stages need no other source repository.
 `deploy.py up` stores routing activation in `~/.local/state/build-targets/aws/routing.json`.
-The controller and sender use this record before the tracked `offload` value.
+The controller and sender read this record for activation.
 The command edits no tracked file.
 
 ### Cloud gate regions
 
-`cloud_gate.conf` uses `enabled=on` for cloud gates.
-With `enabled=off`, gate jobs and targeted tests without a placement assignment run on natedev.
-`enabled=off` also refuses the pinned `hana-gpu` route and stops the hourly placement-score reads.
+`enabled.claude-aws` in `build_targets.conf` controls cloud gates.
+With the scaler off, eligible gate jobs and targeted tests can use natedev.
+`enabled.hana-gpu` controls the pinned Hana GPU route.
 `hana_gpu_repository` sets the repository that can use `--target hana-gpu`.
 The route accepts workspace tests and tests selected by package, target, or name.
 `cloud_gate.conf` sets `regions` to all 19 regions of `spot_candidate_regions`.
@@ -1022,7 +1032,7 @@ After all regions refuse, a normal gate can use natedev.
 All regions use the same daily and monthly spend caps.
 
 `hana_gpu_runs_per_region` limits concurrent Hana GPU runs in each region. The default is one.
-`gpu_test_slots` in `build_admission.conf` limits the total Hana GPU claims.
+`lanes.hana-gpu.hana` in `build_targets.conf` limits all Hana work on that target.
 The queue applies the regional limit to Hana GPU runs with `--region`.
 `hana_gpu_spot_max_usd_per_hour` caps the Spot price at 0.25 USD per hour for each Hana GPU type.
 

@@ -385,13 +385,13 @@ A free Mac, an idle claim or a disk exclusion with waiting steps sends no phone 
 The machine watch sends one message to bob and the builds showrunner 600 s after it first sees the waiting steps.
 A block sends no phone push.
 These states keep the message to builds.
-A Mac that the user turned off sends no phone push: a Mac block, `offload=off` or `enabled.mac=off`.
+A Mac that the user turned off sends no phone push: a Mac block, `enabled.mac=off`.
 `mac_test.machine_off_on_purpose` holds this one rule for every outage notice and takes any target name.
 Each target reads `enabled.<machine>` in `build_targets.conf`.
 The local target also reads the `/build:hold` holds in force. An unreadable hold state counts as in use.
-An SSH target also reads its block and one switch in its settings file: `offload` for a macOS target, `enabled` for another target.
+An SSH target also reads its block.
 Only an explicit `off` counts. A missing `enabled.<machine>` key, an unusable value or an unreadable record counts as in use.
-A missing live settings file or a missing switch key reads the committed file, as the router does, so the committed `offload` value counts.
+If the live target settings file is missing, the reader uses the committed file.
 If both the live and committed settings lack the switch, the settings check counts the target as in use without a warning.
 A block is a lease that a showrunner gives to one session. It does not count when its holder asks.
 `mac.locked` in `send.py` asks with its `sender=` value, so the block holder still reaches the user.
@@ -801,7 +801,7 @@ A new block writes one `hold_event` `began`; record removal in `expire_block` or
 `fetch_retention_days` sets the retention period for completed and partial fetch folders (default 14 days).
 Both values use the existing configuration reader.
 
-`offload=on` enables runs on `host=mac`. The probe requires `free_floor_gib=100`. The floor sweep targets `sweep_floor_gib=150`. The default output budget is `mac_budget_gib=24`, and `mac_budget_gib.hana=56` is the hana budget. The floor sweep requires a `cull_idle_hours` value of at least 48.
+`enabled.mac=on` in `build_targets.conf` enables the Mac. The probe requires `free_floor_gib=100`. The floor sweep targets `sweep_floor_gib=150`. The default output budget is `mac_budget_gib=24`, and `mac_budget_gib.hana=56` is the hana budget. The floor sweep requires a `cull_idle_hours` value of at least 48.
 
 Each repository needs a `linux_only.<repo>` key to use the Mac. An empty value sends all supported packages to the Mac. `linux_only.hana=hana_video,hana_clerestory` names two Linux-only packages. `mac_skip.hana=test(world_panel_words_match_drawn_pixels)` skips one test on the Mac.
 

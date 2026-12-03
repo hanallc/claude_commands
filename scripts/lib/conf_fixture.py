@@ -117,8 +117,6 @@ TEST_CONFIG_DEFAULTS = {
         "source_settle_seconds=2\n"
         "ci_label=hana CI · {runner} · {job}\n"
         "ci_memory_slice=hana-ci.slice\n"
-        "gpu_test_repositories=hana\n"
-        "max_runs.exempt_unit=natemerge\n"
         "program_probe_arguments.rust-analyzer=--version --help -V -h\n"
     ),
     "build_folders.conf": (
@@ -254,6 +252,28 @@ TEST_CONFIG_DEFAULTS = {
         "kind.mac-linux=ssh\n"
         "platform.mac-linux=linux\n"
         "settings.mac-linux=mac_linux.conf\n"
+        "enabled.natedev=on\n"
+        "enabled.mac=on\n"
+        "enabled.claude-aws=on\n"
+        "enabled.hana-aws=on\n"
+        "enabled.hana-gpu=on\n"
+        "lanes.natedev.claude_commands=unlimited\n"
+        "lanes.natedev.hana=unlimited\n"
+        "lanes.natedev.cargo-liner=unlimited\n"
+        "lanes.natedev.fixture=unlimited\n"
+        "lanes.natedev.case=unlimited\n"
+        "lanes.natedev.hana.gpu_tests=1\n"
+        "lanes.claude-aws.claude_commands=9\n"
+        "lanes.hana-aws.hana=1\n"
+        "lanes.hana-gpu.hana=1\n"
+        "lanes.mac.hana=1\n"
+        "lanes.mac.bevy_brp=1\n"
+        "lanes.mac.cargo-liner=1\n"
+        "lanes.mac.claude_commands=1\n"
+        "lanes.mac.fixture=1\n"
+        "lanes.mac.case=1\n"
+        "lanes.mac-linux.claude_commands=1\n"
+        "lanes.exempt_unit=natemerge\n"
         "enabled.mac-linux=on\n"
         "kind.hana-aws=ssh\n"
         "platform.hana-aws=linux\n"
@@ -281,9 +301,7 @@ TEST_CONFIG_DEFAULTS = {
         "lists_directory=~/rust/hanadocs/change-review\n"
     ),
     "cloud_gate.conf": (
-        "enabled=on\n"
         "execution_transport=hana-gpu\n"
-        "hana_gpu_route_enabled=on\n"
         "gpu_setup_dry_run_retry_timeout_s=30\n"
         "gpu_setup_dry_run_retry_interval_s=5\n"
         "spot_price_live_read_timeout_s=3\n"
@@ -455,7 +473,6 @@ TEST_CONFIG_DEFAULTS = {
         "live_state_checks=scripts.build_queue.admission_service\n"
     ),
     "hana_aws.conf": (
-        "enabled=on\n"
         "host=aws-hana\n"
         "execution_transport=hana-control\n"
         "kinds=check,lint\n"
@@ -552,7 +569,6 @@ TEST_CONFIG_DEFAULTS = {
         "ssh.hops=mac linux-guest\n"
     ),
     "mac_test.conf": (
-        "offload=on\n"
         "host=mac\n"
         "ci_repo=hanallc/hana\n"
         "ci_variable=MACOS_CI\n"

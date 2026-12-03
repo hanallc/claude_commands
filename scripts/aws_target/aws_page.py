@@ -777,7 +777,7 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
         saved_amounts = None
     data = page_data(tables, spend, now, placement, launch_records=gate_pricing.launch_records,
                      limit_notes=limit_notes, late_bill=late_bill_data(watched),
-                     gate_switch=aws_config.aws_switch(values),
+                     gate_switch=aws_config.aws_switch("claude-aws"),
                      saved_amounts=saved_amounts)
     comparisons = run_cost.gate_comparisons(directory, now, values, configuration, gate_pricing=gate_pricing)
     gate_time_price = table_data(gate_time_price_table(comparisons))

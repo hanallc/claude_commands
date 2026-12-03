@@ -148,7 +148,7 @@ elif "--no-run" not in sys.argv:
                 paths = mac_test.StatePaths(root / "provider")
                 paths.directory.mkdir()
                 (root / "mac_test.conf").touch()
-                _ = (root / "build_targets.conf").write_text(
+                _ = write_config_fixture(root / "build_targets.conf",
                     "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE,
                     encoding="utf-8",
                 )
@@ -320,12 +320,12 @@ elif "--no-run" not in sys.argv:
                         "MAC_TEST_STATE_DIR": str(root / ".local/state/mac-test"),
                         "BUILD_TARGETS_STATE_DIR": str(root / ".local/state/build-targets"),
                     }
-                    _ = (root / "build_targets.conf").write_text(
+                    _ = write_config_fixture(root / "build_targets.conf",
                         "targets=mac,linux\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
                         + "kind.linux=ssh\nplatform.linux=linux\nsettings.linux=linux_target.conf\n" + UNREACHABLE_WAIT_FIXTURE)
                     settings = root / ("mac_test.conf" if target == "mac" else "linux_target.conf")
                     for name in ("mac_test.conf", "linux_target.conf"):
-                        _ = write_config_fixture(root / name, "offload=on\nhost=private-host\n", template="mac_test")
+                        _ = write_config_fixture(root / name, "host=private-host\n", template="mac_test")
                     identity = claim_state.ClaimIdentity("cleanup-claim", "cleanup-episode", "cleanup-attempt")
                     prepared = self.run_fence_command(offload.prepare_start_fence_command(identity, target),
                                                       root, environment, "the cleanup fence to open")

@@ -1151,11 +1151,9 @@ folder_state_dir={home / '.local/state/folder-sweep'}
 sweep_max_tree_depth=3
 """)
         _ = write_config_fixture(configuration / "build_steps.conf", "names.integrate=integrate\n")
+        _ = write_config_fixture(configuration / "build_targets.conf",
+            "lanes.claude-aws.claude_commands=16\nlanes.natedev.hana.gpu_tests=2\n")
         _ = (configuration / "build_admission.conf").write_text("""\
-# whole: 1..
-cloud_gate_slots=16
-# whole: 1..
-gpu_test_slots=2
 # whole: 0..100
 agent_swap_share_percent=20
 # whole: 0..50

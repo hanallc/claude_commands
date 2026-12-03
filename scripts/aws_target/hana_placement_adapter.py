@@ -38,7 +38,7 @@ def read_execution_transport(target: SshTarget) -> ExecutionTransport:
 
 def read_settings(configuration: conf.ConfigRead) -> HanaRouteSettings:
     """Read the workload without reading credentials or deployment records."""
-    from scripts.aws_target.config import AwsOn, aws_switch
+    from scripts.build_targets import target_config
     from scripts.buildlog.repository import remote_identity
     from scripts.lib import conf
 
@@ -55,16 +55,16 @@ def read_settings(configuration: conf.ConfigRead) -> HanaRouteSettings:
             raise ValueError('Hana permits only check and lint judgments')
         return cast('tuple[placement.CommandKind, ...]', kinds)
 
-    if not isinstance(aws_switch(configuration), AwsOn):
+    registry = conf.read("build_targets")
+    try:
+        enabled = target_config.target_enabled(registry, "hana-aws")
+    except conf.Unusable:
+        return DisabledHanaRoute()
+    maximum = target_config.lane_limit(registry, "hana-aws", "hana") if enabled else 0
+    if maximum != 1:
         return DisabledHanaRoute()
     key = configuration.value('repository_identity', repository_key)
     kinds = configuration.value('kinds', permitted_kinds)
-    def single_step(value: str) -> int:
-        if conf.positive_whole(value) != 1:
-            raise ValueError('Hana requires one step')
-        return 1
-
-    maximum = configuration.value('max_steps', single_step)
     floor = configuration.value('free_floor_gib', conf.positive_whole)
     return EnabledHanaRoute(key, kinds, maximum, floor)
 
@@ -558,18 +558,14 @@ def gpu_cargo_command(kind: str, command: tuple[str, ...]) -> GpuCargoCommand | 
 
 def gpu_setup(transport: HanaGpuNextestTransport, *, configuration: conf.ConfigRead | None = None
               ) -> tuple[str, ...] | HanaStepRefused:
-    """Read the cloud gate switch, the enabled route and the saved gate grants without calling AWS."""
-    from scripts.aws_target.config import AwsOn, aws_switch, cloud_gate_off_reason
+    """Read the Hana GPU lane and the saved gate grants without calling AWS."""
     from scripts.build_targets.target_config import ssh_target_state_directory
     from scripts.mac_test import claim_state
     from scripts.lib import conf
 
     settings = conf.read(transport.settings) if configuration is None else configuration
-    switch = aws_switch(settings)
-    if not isinstance(switch, AwsOn):
-        return HanaStepRefused(cloud_gate_off_reason(switch))
     try:
-        if settings.text('hana_gpu_route_enabled') != 'on':
+        if gpu_claim_limit() == 0:
             return HanaStepRefused(GPU_SETUP_REQUIRED)
         sizes = tuple(settings.words('hana_gpu_instance_types'))
         record = claim_state.read_json_object(ssh_target_state_directory('aws') / 'gate-deployment.json')
@@ -664,10 +660,11 @@ def gpu_claim_pending(target: str, claim_id: str) -> bool:
     return any(held.record['claim_id'] == claim_id for held in claim_state.read_claims(claim_state.state_paths(target)))
 
 
-def gpu_claim_limit() -> int:
+def gpu_claim_limit() -> int | None:
+    from scripts.build_targets import target_config
     from scripts.lib import conf
 
-    return conf.read_or_repository('build_admission', missing_keys_from_repository=True).whole('gpu_test_slots')
+    return target_config.enabled_lane_limit(conf.read("build_targets"), "hana-gpu", "hana")
 
 
 def read_gpu_evidence(transport: HanaGpuNextestTransport, key: placement.HostEvidenceKey,
@@ -854,7 +851,8 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
                 raise ValueError('This Hana GPU claim already exists')
             if record['gpu_region'] and record['gpu_region'] in gpu_size_trial.full_gpu_regions(claims, claim_id):
                 raise ValueError(f"The Hana GPU region {record['gpu_region']} is busy")
-            if len(claims) >= gpu_claim_limit():
+            limit = gpu_claim_limit()
+            if limit is not None and len(claims) >= limit:
                 raise ValueError('All Hana GPU claims are in use')
             if any('gpu_region' not in held.record for held in claims):
                 raise ValueError('An earlier Hana GPU claim has no saved region')

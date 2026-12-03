@@ -1,0 +1,44 @@
+"""Test the lane settings used by build targets."""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from scripts.build_targets import target_config
+from scripts.lib import conf
+
+
+class LaneConfigurationTests(unittest.TestCase):
+    def test_lane_values(self) -> None:
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "build_targets.conf"
+            _ = path.write_text(
+                "lanes.natedev.disabled=0\n"
+                + "lanes.natedev.unlimited=unlimited\n"
+                + "lanes.natedev.hana=1\n"
+                + "lanes.natedev.hana.gpu_tests=4\n"
+                + "lanes.mac.hana=2\n"
+                + "lanes.mac-linux.claude_commands=unlimited\n"
+                + "lanes.hana-aws.hana=2\n")
+            registry = conf.read(path)
+            for repository, expected in (("missing", 0), ("disabled", 0), ("unlimited", None), ("hana", 1)):
+                with self.subTest(repository=repository):
+                    self.assertEqual(target_config.lane_limit(registry, "natedev", repository), expected)
+            self.assertEqual(target_config.lane_limit(registry, "natedev", "hana", gpu_tests=True), 4)
+            for target, repo in (("mac", "hana"), ("mac-linux", "claude_commands"), ("hana-aws", "hana")):
+                with self.subTest(target=target), self.assertRaisesRegex(conf.Unusable, "expected 0 or 1"):
+                    _ = target_config.lane_limit(registry, target, repo)
+
+    def test_native_mac_and_guest_use_independent_claude_lanes(self) -> None:
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "build_targets.conf"
+            _ = path.write_text("enabled.mac=off\nenabled.mac-linux=on\n"
+                                + "lanes.mac.claude_commands=1\nlanes.mac-linux.claude_commands=1\n")
+            registry = conf.read(path)
+            self.assertEqual(target_config.enabled_lane_limit(registry, "mac", ".claude"), 0)
+            self.assertEqual(target_config.enabled_lane_limit(registry, "mac-linux", "claude"), 1)
+            _ = path.write_text("enabled.mac=on\nenabled.mac-linux=on\n"
+                                + "lanes.mac.claude_commands=1\nlanes.mac-linux.claude_commands=0\n")
+            registry = conf.read(path)
+            self.assertEqual(target_config.enabled_lane_limit(registry, "mac", ".claude"), 1)
+            self.assertEqual(target_config.enabled_lane_limit(registry, "mac-linux", "claude"), 0)

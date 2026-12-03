@@ -125,7 +125,7 @@ sys.meta_path.insert(0, ObserveImports())
 print("placement image", flush=True)
 """)
         write_memory_config(root / "build_admission.conf")
-        _ = (root / "build_targets.conf").write_text(
+        _ = write_config_fixture(root / "build_targets.conf",
             "targets=mac-linux,natedev\nkind.mac-linux=ssh\nplatform.mac-linux=linux\n"
             + "settings.mac-linux=mac_linux.conf\nkind.natedev=local\nplatform.natedev=linux\n"
             + UNREACHABLE_WAIT_FIXTURE)
@@ -824,8 +824,8 @@ print("placement image", flush=True)
                     _ = subprocess.run(["git", "init", "-q", str(fixture.root)], capture_output=True, check=True)
                     _ = (fixture.root / "Cargo.toml").write_text('[package]\nname="sample"\nversion="0.1.0"\n')
                     _ = write_config_fixture(fixture.root / "mac_test.conf",
-                        f"offload=on\nlinux_only.{fixture.root.name}=\n", template="mac_test")
-                    _ = (fixture.root / "build_targets.conf").write_text(
+                        f"linux_only.{fixture.root.name}=\n", template="mac_test")
+                    _ = write_config_fixture(fixture.root / "build_targets.conf",
                         "targets=natedev,mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
                         + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
                 occupied = fixture.occupy_host()
@@ -1039,8 +1039,8 @@ print("placement image", flush=True)
                 _ = subprocess.run(["git", "init", "-q", str(fixture.root)], capture_output=True, check=True)
                 _ = (fixture.root / "Cargo.toml").write_text('[package]\nname="sample"\nversion="0.1.0"\n')
                 _ = write_config_fixture(fixture.root / "mac_test.conf",
-                    f"offload=on\nlinux_only.{fixture.root.name}=\n", template="mac_test")
-                _ = (fixture.root / "build_targets.conf").write_text(
+                    f"linux_only.{fixture.root.name}=\n", template="mac_test")
+                _ = write_config_fixture(fixture.root / "build_targets.conf",
                     "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
                     + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
                 request = fixture.request(step="check")
@@ -1104,8 +1104,8 @@ print("placement image", flush=True)
             _ = (fixture.root / "Cargo.toml").write_text('[package]\nname="sample"\nversion="0.1.0"\n')
             settings = fixture.root / "mac_test.conf"
             _ = write_config_fixture(settings,
-                f"offload=on\nlinux_only.{fixture.root.name}=\n", template="mac_test")
-            _ = (fixture.root / "build_targets.conf").write_text(
+                f"linux_only.{fixture.root.name}=\n", template="mac_test")
+            _ = write_config_fixture(fixture.root / "build_targets.conf",
                 "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
                 + UNREACHABLE_WAIT_FIXTURE)
             command = ["cargo", "nextest", "run"] if from_runner else ["cargo", "check"]
@@ -1260,8 +1260,8 @@ print("placement image", flush=True)
             _ = subprocess.run(["git", "init", "-q", str(fixture.root)], capture_output=True, check=True)
             _ = (fixture.root / "Cargo.toml").write_text('[package]\nname="sample"\nversion="0.1.0"\n')
             _ = write_config_fixture(fixture.root / "mac_test.conf",
-                f"offload=on\nlinux_only.{fixture.root.name}=\n", template="mac_test")
-            _ = (fixture.root / "build_targets.conf").write_text(
+                f"linux_only.{fixture.root.name}=\n", template="mac_test")
+            _ = write_config_fixture(fixture.root / "build_targets.conf",
                 "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
                 + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
             request = fixture.request(step="check")
@@ -1298,8 +1298,8 @@ print("placement image", flush=True)
             _ = subprocess.run(["git", "init", "-q", str(fixture.root)], capture_output=True, check=True)
             _ = (fixture.root / "Cargo.toml").write_text('[package]\nname="sample"\nversion="0.1.0"\n')
             _ = write_config_fixture(fixture.root / "mac_test.conf",
-                f"offload=on\nlinux_only.{fixture.root.name}=\n", template="mac_test")
-            _ = (fixture.root / "build_targets.conf").write_text(
+                f"linux_only.{fixture.root.name}=\n", template="mac_test")
+            _ = write_config_fixture(fixture.root / "build_targets.conf",
                 "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
                 + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
             request = fixture.request(step="check")
@@ -1330,8 +1330,8 @@ print("placement image", flush=True)
                 _ = subprocess.run(["git", "init", "-q", str(fixture.root)], capture_output=True, check=True)
                 _ = (fixture.root / "Cargo.toml").write_text('[package]\nname="sample"\nversion="0.1.0"\n')
                 _ = write_config_fixture(fixture.root / "mac_test.conf",
-                    f"offload=on\nlinux_only.{fixture.root.name}=\n", template="mac_test")
-                _ = (fixture.root / "build_targets.conf").write_text(
+                    f"linux_only.{fixture.root.name}=\n", template="mac_test")
+                _ = write_config_fixture(fixture.root / "build_targets.conf",
                     "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE)
                 request = fixture.request(step="check")
                 fixture.server.host_probe = lambda key: placement.HostEvidenceUnavailable(
@@ -1359,8 +1359,8 @@ print("placement image", flush=True)
         _ = subprocess.run(["git", "init", "-q", str(fixture.root)], capture_output=True, check=True)
         _ = (fixture.root / "Cargo.toml").write_text('[package]\nname="sample"\nversion="0.1.0"\n')
         _ = write_config_fixture(fixture.root / "mac_test.conf",
-            f"offload=on\nlinux_only.{fixture.root.name}=\n", template="mac_test")
-        _ = (fixture.root / "build_targets.conf").write_text(
+            f"linux_only.{fixture.root.name}=\n", template="mac_test")
+        _ = write_config_fixture(fixture.root / "build_targets.conf",
             "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE)
         fixture.server.host_probe = lambda key: placement.HostEvidenceUnavailable(
             key, fixture.clock.now(), "the test has not published provider evidence")

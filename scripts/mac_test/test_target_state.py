@@ -103,7 +103,7 @@ class IsolatedTargetState(unittest.TestCase):
         for name, hours in zip(TARGET_NAMES, (4, 1, 2), strict=True):
             settings = self.root / f"{name}.conf"
             _ = write_config_fixture(settings,
-                f"host=fake-{name}\noffload=on\nci_repo=\nblock_hours={hours}\n"
+                f"host=fake-{name}\nci_repo=\nblock_hours={hours}\n"
                 + "block_max_hours=48\nblock_warn_minutes=15\n"
                 + "gh_timeout_s=1\nclaim_idle_minutes=15\nclaim_poll_seconds=60\n"
                 + "connect_timeout_s=1\nprobe_timeout_s=1\nunreachable_backoff_s=30\n",
@@ -113,7 +113,8 @@ class IsolatedTargetState(unittest.TestCase):
             lines.extend((f"kind.{name}=ssh", f"platform.{name}={platform}",
                           f"settings.{name}={settings.name}"))
         lines.extend(("kind.natedev=local", "platform.natedev=linux"))
-        _ = self.config.write_text("\n".join(lines) + "\n" + UNREACHABLE_WAIT_FIXTURE, encoding="utf-8")
+        _ = write_config_fixture(self.config, "\n".join(lines) + "\n"
+                                 + "enabled.linux=on\nenabled.linux-two=on\n" + UNREACHABLE_WAIT_FIXTURE)
         _ = write_config_fixture(self.root / "mac_test.conf", "ci_repo=", template="mac_test")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **config_environment(self.root),
@@ -243,17 +244,16 @@ class TargetStateTests(IsolatedTargetState):
             self.assertEqual(state.holder, member.name)
             self.assertEqual(self.invoke_mac(["unblock", "--holder", member.id, "--target", "mac"]).returncode, 0)
 
-    def test_explicit_mac_free_now_reads_the_registry_offload_setting(self) -> None:
+    def test_mac_free_now_uses_one_switch_for_both_settings_paths(self) -> None:
         legacy = self.root / "mac_test.conf"
-        _ = write_config_fixture(legacy, "offload=on\nci_repo=", template="mac_test")
-        settings = self.root / "mac.conf"
-        _ = settings.write_text(settings.read_text().replace("offload=on", "offload=off"), encoding="utf-8")
+        _ = write_config_fixture(legacy, "ci_repo=", template="mac_test")
+        _ = write_config_fixture(self.config, "enabled.mac=off\n")
         arguments = ["free-now", "--repo-root", str(self.root)]
         with mock.patch.dict(os.environ, {"MAC_TEST_CONFIG": str(legacy)}):
             selected = self.invoke_mac([*arguments, "--target", "mac"])
             default = self.invoke_mac(arguments)
         self.assertEqual((selected.returncode, selected.stdout.strip()), (1, "off"))
-        self.assertEqual((default.returncode, default.stdout.strip()), (0, "free"))
+        self.assertEqual((default.returncode, default.stdout.strip()), (1, "off"))
 
     def test_macos_peer_accepts_ci_settings_and_linux_peer_refuses_them(self) -> None:
         settings = self.root / "linux-two.conf"

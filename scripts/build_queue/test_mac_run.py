@@ -76,10 +76,10 @@ class MacRunTests(unittest.TestCase):
         _ = subprocess.run(["git", "-C", str(self.checkout), "remote", "set-url", "origin",
                             ORIGIN], check=True)
         _ = (self.root / "machines.conf").write_text("mac.hosts=fixture-mac\n")
-        _ = (self.root / "build_targets.conf").write_text("targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
-                                                        + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
-                                                        + UNREACHABLE_WAIT_FIXTURE)
-        _ = (self.root / "mac_test.conf").write_text("offload=on\n")
+        _ = write_config_fixture(self.root / "build_targets.conf",
+            "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
+            + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE)
+        _ = write_config_fixture(self.root / "mac_test.conf", "host=fixture-mac\n")
         copies_config = self.root / "copies.conf"
         _ = copies_config.write_text("# range: 5e-324..\ngit_timeout_seconds=5\n")
         _ = write_config_fixture(self.root / "build_folders.conf",
@@ -909,9 +909,9 @@ sys.exit(71)
 
     def add_linux_target(self) -> None:
         targets = self.root / "build_targets.conf"
-        _ = targets.write_text(targets.read_text().replace("targets=natedev,mac", "targets=natedev,mac,linux")
-                               + "kind.linux=ssh\nplatform.linux=linux\nsettings.linux=linux.conf\n")
-        _ = (self.root / "linux.conf").write_text("offload=on\n")
+        _ = write_config_fixture(targets, "targets=natedev,mac,linux\nkind.linux=ssh\nplatform.linux=linux\n"
+                                 + "settings.linux=linux.conf\nenabled.linux=on\nlanes.linux.claude_commands=1\n")
+        _ = write_config_fixture(self.root / "linux.conf", "host=fixture-linux\n", template="mac_test")
 
     def test_release_wait_reports_damage_on_mac_and_linux(self) -> None:
         self.add_linux_target()
@@ -1742,7 +1742,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
         _ = subprocess.run(["git", "clone", "-q", "--separate-git-dir", str(metadata),
                             str(self.repo), str(separate)], check=True)
         target_settings = conf.ConfigRead(self.root / "mac_test.conf", self.root / "mac_test.conf",
-                                          conf.settings("offload=on\nlinux_only..claude=\nlinux_only.metadata=\n"), False)
+                                          conf.settings("linux_only..claude=\nlinux_only.metadata=\n"), False)
         with mock.patch.object(eligibility, "read_target_settings", return_value=target_settings):
             for checkout in (self.checkout, self.repo, separate):
                 with self.subTest(checkout=checkout.name), self.private_claims(f"history-{checkout.name}"):
@@ -1873,7 +1873,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
         config = eligibility.OffloadConfig(True, eligibility.SshConnectionSettings("fixture-mac", 1, 1, UNREACHABLE_WAIT_FIXTURE_SECONDS),
                                            1, 1, 1, "1", {"linux_only.checkout": ""})
         target_settings = conf.ConfigRead(self.root / "mac_test.conf", self.root / "mac_test.conf",
-                                          conf.settings("offload=on\nlinux_only.checkout=\n"), False)
+                                          conf.settings("linux_only.checkout=\n"), False)
         for assigned in (True, False):
             with self.subTest(assigned=assigned):
                 git = ["git", "-C", str(self.checkout), "remote", "set-url", "origin"]

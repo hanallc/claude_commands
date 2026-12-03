@@ -9,13 +9,13 @@ from typing import Literal
 from scripts.aws_target.gate_pin import UNPINNED, Pinned, Unpinned
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
+from scripts.build_targets.target_config import CLOUD_GATE_OFF_REASON as CLOUD_GATE_OFF_REASON
 from scripts.mac_test.claim_state import ClaimScope
 
 SubmittingSession = OwningSession | NoOwningSession
 
 GATE_MACHINES = ("natedev", "mac-linux", "aws")
 GATE_CALLER_EXCLUSION = "the run asks for it"
-CLOUD_GATE_OFF_REASON = "cloud gates are off (cloud_gate.conf enabled=off)"
 TARGET_READING_UNAVAILABLE = "the target reading is unavailable"
 
 

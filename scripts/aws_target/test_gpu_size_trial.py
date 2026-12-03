@@ -29,7 +29,7 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
-from scripts.aws_target import cloud_gate, gpu_size_trial as trial, ledger
+from scripts.aws_target import cloud_gate, gpu_size_trial as trial, hana_placement_adapter, ledger
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, largest_gate_vcpus
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
@@ -39,7 +39,7 @@ from scripts.aws_target.ledger_test_support import (
     CostFixture, install_aws_fixture_settings, override_fixture_settings,
 )
 from scripts.build_hold import build_hold
-from scripts.build_queue import admission_records, admission_wire, placement, step_estimator
+from scripts.build_queue import admission_records, admission_wire, step_estimator
 from scripts.build_queue.admission_client import AdmissionHoldCheck
 from scripts.build_queue.queue_place import RepositoryProgramRow
 from scripts.buildlog import repository
@@ -540,13 +540,13 @@ elif name == 'cargo':
 
     def test_nextest_cli_refuses_aws_off_before_preparation(self) -> None:
         install_gpu_route_fixture(self.root / 'targets', {'gpu_instance_types': ['g4dn.2xlarge', 'g6.2xlarge']})
-        _ = write_config_fixture(conf.path('cloud_gate'), 'enabled=off')
+        _ = write_config_fixture(conf.path('build_targets'), 'enabled.hana-gpu=off')
         errors = StringIO()
         with (mock.patch.object(trial, 'prepare_locked') as prepare, redirect_stderr(errors)):
             code = trial.main(['nextest', '--repo', str(self.root), '--commit', 'HEAD',
                                '--instance-types', 'g6.2xlarge', '--', '--test', 'shader_variants'])
         self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT)
-        self.assertIn(placement.CLOUD_GATE_OFF_REASON, errors.getvalue())
+        self.assertIn(hana_placement_adapter.GPU_SETUP_REQUIRED, errors.getvalue())
         prepare.assert_not_called()
 
     def test_environment_removes_software_overrides(self) -> None:

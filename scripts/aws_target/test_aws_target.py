@@ -467,7 +467,7 @@ class TurnOnPriceReadTests(CostFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
-        self.configure_gate('enabled=on\nspot_candidate_regions=us-east-1')
+        self.configure_gate('spot_candidate_regions=us-east-1')
         self.reads = []
         self.starts = []
         _ = self.enterContext(mock.patch.object(plan_identity, 'plan_credentials',

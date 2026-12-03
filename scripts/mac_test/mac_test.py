@@ -613,67 +613,23 @@ NO_ASKING_SESSION = NoAskingSession()
 
 def machine_off_on_purpose(target: str, asking_session: AskingSession | NoAskingSession = NO_ASKING_SESSION
                            ) -> OffOnPurpose | MachineInUse:
-    """The one rule for every machine notice and outage push: the user turned the named target off.
-
-    Each target reads enabled.<target>=off. The local target also reads the /build:hold holds in force. An SSH
-    target also reads the block in its own state folder and one switch in its settings file: offload=off for a
-    macOS target, and enabled=off for another target. Hana and the cloud gate keep their enabled key in their
-    settings files. A Hana GPU target also reads hana_gpu_route_enabled=off. A block is a lease that a showrunner
-    gives to one session, so it does not count when its holder asks. An unreadable record or setting proves
-    nothing, so the target counts as in use and a real outage still sends its notice.
-    """
-    enabled = f"enabled.{target}"
+    """Suppress the notice when the switch, a hold, or a block stops new work."""
     try:
-        # The gate refuses an unknown guest, but a missing key here counts as in use: an alert must not hide an outage.
-        if not conf.read("build_targets").value(enabled, conf.on_off, default=True, recover_invalid=False):
-            return OffOnPurpose(f"{enabled}=off")
+        with conf.diagnostics(report=False):
+            if not target_config.target_enabled(conf.read("build_targets"), target,
+                                                missing=conf.UseConfiguredValue.CURRENT):
+                return OffOnPurpose(f"enabled.{target}=off")
     except ConfigError:
         pass
     try:
-        configured = target_config.configured_ssh_target(target)
+        _ = target_config.configured_ssh_target(target)
     except ConfigError:
-        scaler = scaler_settings(target)
-        if isinstance(scaler, Path):
-            # The cloud gate has no block and no hold. Only its enabled switch turns it off (List 948).
-            return settings_switch_off(scaler, "enabled")
-        # The local target has no block and no settings switch. A hold in force turns it off.
         return local_hold(target)
     try:
         block = read_claim_block(StatePaths(target_config.ssh_target_state_directory(target), target))
         if not isinstance(block, NoMacBlock) and asking_session != AskingSession(block.holder):
             return OffOnPurpose(f"{block.holder} blocks it: {block.reason}")
     except StateReadError:
-        pass
-    switch = "offload" if target_config.uses_legacy_mac_layout(configured.platform) else "enabled"
-    switched = settings_switch_off(configured.settings, switch)
-    return switched if isinstance(switched, OffOnPurpose) else gpu_route_off(configured)
-
-
-@dataclass(frozen=True)
-class NotScaler:
-    """The registry names no scaler target with this name."""
-
-
-def scaler_settings(target: str) -> Path | NotScaler:
-    """Give the settings file of a scaler target. An unreadable registry names no scaler."""
-    try:
-        registered = target_config.read_registered_targets(selected=target, purpose=target_config.RegistryRead.PLACEMENT)
-    except ConfigError:
-        return NotScaler()
-    for found in registered:
-        if isinstance(found, target_config.ScalerTarget) and found.name == target:
-            return found.settings
-    return NotScaler()
-
-
-def settings_switch_off(settings: Path, switch: str) -> OffOnPurpose | MachineInUse:
-    """Read the live or committed switch without warnings and count only `off` as off on purpose."""
-    try:
-        with conf.diagnostics(report=False):
-            enabled = conf.read(settings).value(switch, conf.on_off, recover_invalid=False)
-        if not enabled:
-            return OffOnPurpose(f"{switch}=off")
-    except ConfigError:
         pass
     return MACHINE_IN_USE
 
@@ -692,22 +648,6 @@ def local_hold(target: str) -> OffOnPurpose | MachineInUse:
     if not holds.in_force:
         return MACHINE_IN_USE
     return OffOnPurpose("; ".join(f"{holder.name} holds it: {holder.purpose}" for holder in holds.in_force))
-
-
-def gpu_route_off(configured: target_config.SshTarget) -> OffOnPurpose | MachineInUse:
-    """The GPU route has its own switch, hana_gpu_route_enabled. Only "off" counts; another value is a setup fault."""
-    from scripts.aws_target import hana_placement
-    from scripts.build_targets.execution_transport import HanaGpuNextestTransport
-
-    switch = "hana_gpu_route_enabled"
-    try:
-        transport = hana_placement.read_execution_transport(configured)
-        if (isinstance(transport, HanaGpuNextestTransport)
-                and conf.read(transport.settings).value(switch, str, default="", recover_invalid=False) == "off"):
-            return OffOnPurpose(f"{switch}=off")
-    except (ConfigError, OSError, ValueError):
-        pass
-    return MACHINE_IN_USE
 
 
 def blocking_claim_block(paths: StatePaths, session: SubmittingSession) -> MacBlockState:
@@ -2345,6 +2285,14 @@ def claim_once(args: CliArguments, paths: StatePaths, scope: ClaimScope,
                     claim_state.save_wait_location(paths, identity,
                                                    claim_state.WaitReservationLocation.for_claim(claim.path, record))
                 return finished_claim(args, record, claim.path)
+    try:
+        registry = conf.read("build_targets")
+        target = "mac-linux" if mac_kind is MacClaimKind.GUEST else paths.target
+        if (not target_config.target_enabled(registry, target)
+                or isinstance(scope, RepositoryScope) and target_config.lane_limit(registry, target, scope.name) == 0):
+            return ClaimDenied(12, f"The {target} lane is off")
+    except ConfigError as error:
+        return ClaimDenied(12, str(error), to_stderr=True)
     if isinstance(replaces, _KeepOtherReservations) and (isinstance(args.remote, str) or reserve_wait):
         for claim in overlapping:
             record = claim.record
@@ -3060,7 +3008,6 @@ def free_now(
     from scripts.buildlog import repository
 
     guest = paths.platform == "macos" and mac_kind is MacClaimKind.GUEST
-    target_settings = configuration
     if paths.target == eligibility.MAC_LINUX_TARGET:
         if not eligibility.mac_linux_enabled(conf.read("build_targets")):
             return "off"
@@ -3068,11 +3015,11 @@ def free_now(
                                                    eligibility.ActiveBackoff):
             return "backoff"
     elif not guest:
-        if isinstance(target_settings, conf.UseConfiguredValue):
-            path = eligibility.config_path() if isinstance(settings, eligibility.DefaultMacSettings) else settings
-            target_settings = conf.read(path)
-        if not target_settings.value("offload", conf.on_off):
+        if not target_config.target_enabled(conf.read("build_targets"), paths.target):
             return "off"
+        target_settings = (eligibility.read_target_settings(settings)
+                           if isinstance(configuration, conf.UseConfiguredValue) else configuration)
+        _ = target_settings.text("host")
         if not recover_mac_backoff and isinstance(eligibility.read_backoff(time.time(), paths.target),
                                                    eligibility.ActiveBackoff):
             return "backoff"
@@ -3102,6 +3049,9 @@ def free_now(
         return "busy"
     repository_name = (None if guest else repository.repo_name(str(repo_root)) if paths.platform == "linux"
                        else scope.name if isinstance(scope, RepositoryScope) else None)
+    if repository_name is not None and target_config.lane_limit(
+            conf.read("build_targets"), paths.target, repository_name) == 0:
+        return "off"
     if repository_name is not None and isinstance(
             eligibility.read_mirror_busy(time.time(), repository_name, paths.target), eligibility.ActiveBackoff):
         return "busy"

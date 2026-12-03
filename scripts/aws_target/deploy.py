@@ -579,8 +579,8 @@ def _hana_setup_ownership(saved: dict[str, object]) -> HanaBoxOwnership:
     return HanaBoxOwnership.DIRECT
 
 
-def _print_hana_placement(workload: conf.ConfigRead) -> None:
-    state = 'enabled' if isinstance(aws_switch(workload), AwsOn) else 'disabled'
+def _print_hana_placement() -> None:
+    state = 'enabled' if isinstance(aws_switch("hana-aws"), AwsOn) else 'disabled'
     print(f'Hana placement is {state}. This command does not change it.')
 
 
@@ -814,18 +814,18 @@ class Deployment:
             return prepared
 
     @staticmethod
-    def _print_hana_setup(workload: conf.ConfigRead, limits: hana_spend.PermitSettings) -> None:
+    def _print_hana_setup(limits: hana_spend.PermitSettings) -> None:
         print(f'Hana plan: separate stack; {limits.instance_type}; persistent Spot; interruption stop')
         print(f'Hana plan: root {limits.root_gib} GiB; data {limits.data_gib} GiB; compute ceiling ${limits.spot_max_usd_per_hour}/hour')
         print('Hana resources: instance, retained data disk, launch template, security group, private control bucket, scaler policy')
-        _print_hana_placement(workload)
+        _print_hana_placement()
 
     def hana_setup(self, *, approve_resources: bool = False) -> bool:
         """Deploy one retained Spot box and confirm its stopped state before registration."""
         workload = conf.read_or_repository('hana_aws')
         limits = hana_spend.read_settings(workload)
         if not approve_resources and isinstance(self.mode, plan_run.ApprovedSetup):
-            self._print_hana_setup(workload, limits)
+            self._print_hana_setup(limits)
             return False
         if isinstance(self.mode, plan_run.PlanRun):
             return self._plan_hana_replacement(workload, limits)
@@ -836,7 +836,7 @@ class Deployment:
             if self._hana_root_replacement(workload, limits):
                 return True
             self._refuse_hana_replacement()
-            self._print_hana_setup(workload, limits)
+            self._print_hana_setup(limits)
             child = self._hana_output()
             path = self.directory / 'hana' / 'setup.json'
             saved = remote.read_record(path) if path.exists() else {}
@@ -1033,7 +1033,7 @@ class Deployment:
             hana_box.HanaController(self.directory, self.settings_path, conf.path('hana_aws'), provider,
                 clock=self.clock).register(identity)
             print('Hana setup complete. The box is stopped.')
-            _print_hana_placement(workload)
+            _print_hana_placement()
             return self._probe_hana_scaler(provider, identity)
 
     @contextmanager
@@ -1598,7 +1598,7 @@ class Deployment:
         workload = conf.read_or_repository('hana_aws')
         print(f'Hana image plan: {built.name}; {built.logical_bytes / 2**30:.1f} GiB; boot {built.boot_mode}')
         print('Hana image resources: one EBS snapshot and one registered image; no instance')
-        _print_hana_placement(workload)
+        _print_hana_placement()
         if not approve_resources:
             return False
         self._authorize(True)

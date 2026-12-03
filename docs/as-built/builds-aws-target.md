@@ -59,7 +59,7 @@ Two existing keys switch the two AWS machines:
 - `enabled` in `config/cloud_gate.conf` switches the cloud gate box.
   With `off`, the cloud worker refuses a new gate launch and the pinned `hana-gpu` step.
   The hourly job reads no placement scores.
-  The refusal gives the reason `cloud gates are off (cloud_gate.conf enabled=off)`.
+  The refusal gives the reason `cloud gates are off (check the switch and lane in build_targets.conf)`.
 - `enabled` in `config/hana_aws.conf` switches the Hana box.
   With `off`, placement and the controller give no claim and start no box, and the controller makes no AWS call for a box at rest.
 
@@ -74,13 +74,14 @@ An invalid live value counts as `off`, and a missing key or a missing live file 
 `hana_guest.read_settings()` also reads the Hana key, but only the image build (`hana_render.py`) uses that value, and it refuses an invalid live value.
 So no image holds a switch value that the user did not set, and the image files do not import `config.py`.
 
-With `enabled=off` in `hana_aws.conf`, the controller still observes and stops the box, unless `key_refused.json` holds the calls (see Hana lifecycle controller), when the lifecycle record shows that the box can run: a state other than `idle-stopped` or `unprovisioned`, a claim, a replacement stop duty, open Hana compute in the cost ledger, or an operation other than `observe`.
-With `enabled=off` in `cloud_gate.conf`, the gate route launches no new box, also for a retry after a Spot interruption or a box failure.
+With `enabled.hana-aws=off`, the controller can still observe and stop a box with an active claim or cleanup duty.
+A refused AWS key still blocks the API calls.
+With `enabled.claude-aws=off`, the gate route refuses new launches and retries.
 When a gate reservation is due for cleanup, the route starts only the reconcile step, which ends that box and launches no box.
 A reservation is due for cleanup when its worker is dead, or when it has no known worker and its time is up; `cleanup_due()` in `cloud_gate.py` holds this rule.
 A live gate worker ends its own box, and with no reservation due for cleanup the route makes no AWS call.
 An error when the route starts the reconcile step prints its own line, and the route still gives the off reason.
-With `enabled=off` in `cloud_gate.conf`, `gpu_setup()` refuses the pinned `hana-gpu` queue route, which `gpu_size_trial.py` serves.
+With `enabled.hana-gpu=off`, `gpu_setup()` refuses the pinned Hana GPU route.
 `deploy.py` reads the Hana key through `aws_switch()` only to print the placement state, and it refuses no command.
 `aws_trial.py`, a `gpu_size_trial.py` run by hand, and quota requests do not read the switch, because a person runs them.
 
@@ -408,7 +409,7 @@ While that record exists, each child makes no AWS call: no lifecycle step, no ch
 The hourly job also makes no AWS call while the record exists.
 The cloud gate route gives `key_refusal.REFUSED_REASON` without an AWS call.
 The record clears only after one child sees every AWS machine off and a later child sees one on.
-So a person sets `enabled=off` in both `cloud_gate.conf` and `hana_aws.conf`, keeps them off for at least one tick (about 10 s), then sets one to `on`.
+Set the AWS switches to `off` in `build_targets.conf`. After one controller tick, set one switch to `on`.
 An unusable `enabled` value does not count as off for this rule.
 An unreadable record holds the calls, as a refusal does.
 `scripts/aws_target/key_refusal.py` owns the record.
@@ -977,7 +978,7 @@ Prepared copies can run nightly suites and named modules on AWS.
 Promotion without tests uses natedev.
 When a passing AWS gate requests type checks, natedev runs those checks.
 A gate without an assignment runs its tests on natedev.
-An AWS assignment occupies one slot under `cloud_gate_slots`.
+An AWS assignment occupies one slot under `lanes.claude-aws.claude_commands`.
 The AWS limit of the Builds page counts these slots.
 The route checks `enabled` in `cloud_gate.conf` before it reads deployment state.
 The worker checks both switches before it sends a launch request.
@@ -1439,7 +1440,7 @@ The AWS page shows the same tables, published by `aws_page.publish`.
 The user renamed it from AWS prices to AWS on 2026-11-15, because it holds spend, prices and quotas.
 The published file stays `aws_prices.html`, so older links still open it.
 A launch alert above the Spend card shows only when AWS does not run the gates (user, 2026-11-30, List 928).
-It shows for a launch refusal, `enabled=off` and an invalid `enabled` value, with a red edge.
+It shows a red edge for a launch refusal, `enabled.claude-aws=off` or an invalid switch value.
 It does not show when launches work or when no launch is recorded.
 A Spend card at the top shows today, yesterday and the month to date, with the month forecast below them.
 Each card splits the cost inside the daily limit into Used, Fixed, Booked rest of running machines and Total (nate, List 1023, picture 58b35fc5f5fd).
@@ -1730,7 +1731,7 @@ Credential refusals print their message once and stop the command with a nonzero
 AWS failures still print the AWS error code and allow the next region's request.
 It uses `spot_quota_request_vcpus` from `cloud_gate.conf`.
 The configured request is 136 Standard Spot vCPUs per gate region.
-`cloud_gate_slots=16` in `build_admission.conf` limits concurrent cloud gates in the queue.
+`lanes.claude-aws.claude_commands=8` in `build_targets.conf` limits concurrent cloud gates.
 `slots=9` in `cloud_gate.conf` limits the module count for one paired trial.
 The same command requests G and VT Spot quota (`L-3819A6DF`) in each gate region from `regions`.
 A region in `spot_candidate_regions` only has no gate stack and gets no quota request.
@@ -2119,7 +2120,7 @@ The active `hana-aws` target accepts one assigned step at a time.
 The route accepts check and lint judgments for the normalized Hana repository.
 These judgments run direct `cargo check` or `cargo clippy` commands.
 The command policy rejects repairs, builds, nextest, final steps, path overrides, and unknown wrappers.
-`enabled=on` enables the route in `hana_aws.conf`.
+`enabled.hana-aws=on` enables the route in `build_targets.conf` when the Hana lane is open.
 The queue checks the Hana image and capacity before it assigns work.
 A pinned request uses only its requested target.
 
@@ -2207,7 +2208,7 @@ Run `deploy.py probe-status` to read the saved verdicts and record age without c
 The command shows verdicts only for a readable record that matches the current deployment.
 It checks the recorded regions and instance types against `gate-deployment.json`.
 
-After the GPU setup probe passes, set `hana_gpu_route_enabled=on` in `config/cloud_gate.conf`.
+After the GPU setup probe passes, set `enabled.hana-gpu=on` in `config/build_targets.conf`.
 The route checks the deployment record for every type in `hana_gpu_instance_types`.
 
 Run `verify.sh` with `--target hana-gpu` from the Hana checkout.

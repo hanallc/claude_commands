@@ -521,24 +521,24 @@ class AwsCombinedTableTests(PageCostFixture):
 """)
 
     def test_disabled_cloud_gates_replace_the_launch_status(self) -> None:
-        self.configure_gate('enabled=off')
+        self.configure_targets('enabled.claude-aws=off')
         self.run_browser_checks('', """
     const block = document.getElementById("launch-state");
     check(block.dataset.kind === "off" && !block.hidden, "Disabled cloud gate state shows");
     check(getComputedStyle(block).borderInlineStartWidth === "3px", "The off alert has the red edge");
-    check(block.innerText === "Cloud gates are off (cloud_gate.conf enabled=off). Gates run on natedev.",
+    check(block.innerText === "Cloud gates are off (check the switch and lane in build_targets.conf). Gates run on natedev.",
           "The disabled state explains where gates run");
 """, blocked=True)
 
     def test_invalid_cloud_gate_switch_keeps_the_other_page_blocks(self) -> None:
-        self.configure_gate('enabled=invalid')
+        self.configure_targets('enabled.claude-aws=invalid')
         at = ledger_test_support.instant('2026-01-15T11:59:00Z')
         with ledger.CostLedger(self.state).transaction() as evidence:
             evidence.observations.append(ledger.InstanceObservation(at, 'stopped', 'fixture'))
             evidence.inventories.append(ledger.ResourceInventory(at, (), 'fixture', builder_removed=True))
         self.run_browser_checks('?show=quota', """
     const block = document.getElementById("launch-state");
-    check(block.innerText === "cloud_gate.conf enabled is not valid. Gates run on natedev.",
+    check(block.innerText === "The cloud gate switch in build_targets.conf is invalid. Gates run on natedev.",
           "The invalid switch explains where gates run");
     check(getComputedStyle(block).borderInlineStartWidth === "3px", "The invalid alert has the red edge");
     check(document.querySelectorAll("#spend-tiles .tile").length === 3, "Spend still renders");

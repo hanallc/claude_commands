@@ -83,7 +83,7 @@ class HanaQueueTests(unittest.TestCase):
                             ('repository_identity', scope.key), ('kinds', 'check,lint')):
             text_setting(transport.settings, name, value)
         with transport.settings.open('a') as settings_file:
-            _ = settings_file.write('# whole: 1..\nmax_steps=1\n# whole: 1..5\npreview_max_age_s=2\n')
+            _ = settings_file.write('# whole: 1..5\npreview_max_age_s=2\n')
         request = replace(request, prerequisite=placement.TokenNotRequired(),
             profile=replace(request.profile, peak=records.ExpectedPeak(2 * 1024 ** 3, 'fallback', 0)))
         directory = fixture.root / 'hana-state'
@@ -619,8 +619,7 @@ class HanaQueueTests(unittest.TestCase):
             install_hana_spending_settings(target.settings)
             repo_key = 'https://github.com/hanallc/hana'
             with target.settings.open('a') as settings:
-                _ = settings.write(f'execution_transport=hana-control\nrepository_identity={repo_key}\nkinds=check,lint\n'
-                                   + '# whole: 1..\nmax_steps=1\n')
+                _ = settings.write(f'execution_transport=hana-control\nrepository_identity={repo_key}\nkinds=check,lint\n')
             original = placement_request(fixture)
             assert isinstance(original.profile, records.StepProfile)
             destination = placement.PlacementDestination('ssh', target.name, 'fixture-hana',
@@ -908,10 +907,10 @@ class HanaGpuQueueTests(unittest.TestCase):
                 PlacementFixture() as fixture):
             settings = fixture.root / 'cloud_gate.conf'
             repository = 'https://github.com/fixture/hana'
-            _ = settings.write_text('enabled=on\nexecution_transport=hana-gpu\nhana_gpu_route_enabled=on\n'
+            _ = settings.write_text('execution_transport=hana-gpu\n'
                 + f'hana_gpu_repository={repository}\nhana_gpu_instance_types=g6.2xlarge\n'
                 + '# range: 1..60\napi_timeout_s=30\n')
-            _ = (fixture.root / 'build_targets.conf').write_text(
+            _ = write_config_fixture(fixture.root / 'build_targets.conf',
                 'targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n'
                 + 'pinned_targets=hana-gpu\nkind.hana-gpu=ssh\nplatform.hana-gpu=linux\n'
                 + 'settings.hana-gpu=cloud_gate.conf\n' + UNREACHABLE_WAIT_FIXTURE)

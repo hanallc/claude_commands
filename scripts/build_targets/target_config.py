@@ -150,6 +150,55 @@ class ExcludedTarget:
 ConfigError = conf.Unusable
 
 
+LANE_EXEMPT_UNIT_KEY = "lanes.exempt_unit"
+SINGLE_LANE_TARGETS = frozenset({"mac", "mac-linux", "hana-aws"})
+CLOUD_GATE_OFF_REASON = "cloud gates are off (check the switch and lane in build_targets.conf)"
+
+
+def target_enabled(registry: conf.ConfigRead, target: str, *,
+                   missing: bool | conf.UseConfiguredValue = False) -> bool:
+    """Read the switch for new work on this target."""
+    return registry.value(f"enabled.{target}", conf.on_off, default=missing, recover_invalid=False)
+
+
+def lane_repository_name(repository: str) -> str:
+    """Use the same lane name for the Claude checkout and both aliases."""
+    name = repository.lower()
+    return "claude_commands" if name in {"claude", ".claude"} else name
+
+
+def lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, gpu_tests: bool = False) -> int | None:
+    """Read the lane count. Zero disables new work. None permits any count."""
+    key = f"lanes.{target}.{lane_repository_name(repository)}"
+    if gpu_tests:
+        key += ".gpu_tests"
+
+    def limit(raw: str) -> int | None:
+        if target in SINGLE_LANE_TARGETS and raw not in {"0", "1"}:
+            raise ValueError("expected 0 or 1")
+        if raw == "unlimited":
+            return None
+        if not raw.isascii() or not raw.isdecimal():
+            raise ValueError("expected 0, a positive integer, or unlimited")
+        return int(raw)
+
+    return registry.value(key, limit, default=0, recover_invalid=False)
+
+
+def repository_lanes(registry: conf.ConfigRead, target: str, *, gpu_tests: bool = False) -> dict[str, int | None]:
+    """Read the configured lane for each repository on the target."""
+    prefix = f"lanes.{target}."
+    names = (key.removeprefix(prefix) for key in registry.values() if key.startswith(prefix))
+    return {name.removesuffix(".gpu_tests"): lane_limit(registry, target, name.removesuffix(".gpu_tests"),
+                                                       gpu_tests=gpu_tests)
+            for name in names if name.endswith(".gpu_tests") == gpu_tests}
+
+
+def enabled_lane_limit(registry: conf.ConfigRead, target: str, repository: str) -> int | None:
+    """Return zero when the target switch denies new work."""
+    return lane_limit(registry, target, repository) if target_enabled(registry, target) else 0
+
+
 class LiveConfiguration(Enum):
     CURRENT = auto()
 

@@ -99,14 +99,13 @@ fi
 
 
 def write_mac_target_registry(directory: Path, settings_name: str, *, stall_timeout_seconds: int = 120) -> None:
-    _ = (directory / "build_targets.conf").write_text(
+    _ = write_config_fixture(directory / "build_targets.conf",
         "targets=mac\n"
         + "kind.mac=ssh\n"
         + "platform.mac=macos\n"
         + f"settings.mac={settings_name}\n"
         + UNREACHABLE_WAIT_LINES
         + stall_timeout_lines(stall_timeout_seconds),
-        encoding="utf-8",
     )
 
 
@@ -474,6 +473,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
         self.bin_directory: Path = Path()
         self.config_path: Path = Path()
         self.result_path: Path = Path()
+        self.mac_enabled: str = "on"
         self.environment: dict[str, str] = {}
         self.config: dict[str, str] = {}
         self.fixture: CommandFixture = {
@@ -542,7 +542,6 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
         self.config = {
             "mirror_root": "~/" + FIXTURE_MIRROR_ROOT,
             "mirror_busy_backoff_s": "120",
-            "offload": "on",
             "host": "mac",
             "connect_timeout_s": "6",
             "probe_timeout_s": "300",
@@ -709,6 +708,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
         write_python_tool(path, source)
 
     def sync_config(self) -> None:
+        _ = write_config_fixture(self.config_path.with_name("build_targets.conf"), f"enabled.mac={self.mac_enabled}\n")
         ready = self.config_path.with_suffix(".ready")
         _ = write_config_fixture(ready, "".join(f"{name}={value}\n" for name, value in self.config.items()), template="mac_test")
         lines = ready.read_text().splitlines()
