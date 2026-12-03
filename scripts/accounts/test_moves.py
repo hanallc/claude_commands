@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -36,7 +36,7 @@ from scripts.production import staff, session_staff
 from scripts.production.staff_test_support import (
     StaffTestCase, fixture_member, fixture_worker, fixture_runtime_id,
 )
-from scripts.agents import inventory, pane_record, stop_results, stop_resume
+from scripts.agents import inventory, pane_record, stop_results, stop_resume, worker_lifecycle
 from scripts.whoami import account, agent_accounts, note_file
 from scripts.whoami.account_test_support import create_claude_account, write_codex_auth
 
@@ -376,11 +376,16 @@ class MoveRegistryTests(unittest.TestCase):
 
     def test_a_move_waits_for_its_own_registry_write_past_the_short_retry_limit(self) -> None:
         path = self.directory / "456.json"
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "shutdown.conf")
         policy = session_records.retry_policy()
         move = cast(Callable[[str, str, str, str, float, herdr.Herdr, float], stop_resume.ResumeResult],
                     vars(stop_resume)["_resume_move"])
-        for written_at, confirming in (((2 * policy.registry_reads + 1) * policy.registry_delay_seconds, False),
-                                       (3.6, True)):
+        after_short_retries = (2 * policy.registry_reads + 1) * policy.registry_delay_seconds
+        iterdir = Path.iterdir
+        for written_at, confirming, deadline, scan_crosses_deadline in (
+                (after_short_retries, False, after_short_retries + 1, False),
+                (3.6, True, 4.6, False), (3.61, True, 3.625, False),
+                (3.61, False, 3.625, False), (3.61, False, 3.625, True)):
             now = 0.0
             _ = path.write_text("{")
 
@@ -390,27 +395,40 @@ class MoveRegistryTests(unittest.TestCase):
                 if now >= written_at:
                     _ = self.register(456, self.identity)
 
-            with (self.subTest(written_at=written_at, confirming=confirming),
+            def scan(directory: Path) -> Iterator[Path]:
+                if scan_crosses_deadline and directory == self.directory and now == 0.0:
+                    advance(deadline)
+                return iterdir(directory)
+
+            with (self.subTest(written_at=written_at, confirming=confirming, deadline=deadline,
+                               scan_crosses_deadline=scan_crosses_deadline),
                   patch.object(time, "monotonic", lambda: now),
                   patch.object(stop_resume, "monotonic", lambda: now),
                   patch.object(time, "sleep", advance),
+                  patch.object(Path, "iterdir", scan),
                   patch.object(account, "process_config_dir", return_value=account.ConfiguredClaudeFolder(
                       self.home / ".claude6"))):
                 if confirming:
                     resumed = stop_results.ClaudeUp(self.identity, "w1:p1", "claude6", pid=456)
+
+                    def check_stay(*_arguments: object) -> str:
+                        self.assertEqual(worker_lifecycle.effective_deadline(), deadline)
+                        return ""
+
                     with (patch.object(stop_resume, "resume", return_value=resumed),
-                          patch.object(stop_resume, "_check_stay", return_value="") as stay,
+                          patch.object(stop_resume, "_check_stay", side_effect=check_stay) as stay,
                           patch.object(stop_resume, "_early_exit") as early_exit,
                           patch.object(Path, "iterdir", side_effect=AssertionError("scanned unrelated records"))):
-                        observed = move(self.identity, "claude6", "", "move", now, herdr.Herdr("fixture"), written_at + 1)
+                        observed = move(self.identity, "claude6", "", "move", now, herdr.Herdr("fixture"), deadline)
                     stay.assert_called_once_with(self.identity, "w1:p1", "claude6", 456, "generation", "", "move")
                     early_exit.assert_not_called()
                 else:
-                    with operation_deadline.within(written_at + 1):
+                    with operation_deadline.within(deadline):
                         observed = stop_resume.running_on_account(self.identity, "w1:p1")
                 assert isinstance(observed, stop_results.ClaudeUp)
                 self.assertEqual((observed.session_id, observed.account, observed.pid), (self.identity, "claude6", 456))
                 self.assertGreaterEqual(now, written_at)
+                self.assertLessEqual(now, deadline)
 
     def test_the_registry_limits_mac_process_reads_to_the_remaining_deadline(self) -> None:
         other = self.directory / "123.json"
