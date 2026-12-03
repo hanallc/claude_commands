@@ -211,6 +211,17 @@ class GateTrialBudget:
 
 
 @dataclass(frozen=True)
+class NoGpuBundleTransfer:
+    """The booking has no recorded cross-region bundle transfer."""
+
+
+@dataclass(frozen=True)
+class GpuBundleTransfer:
+    size_bytes: int
+    usd: Decimal
+
+
+@dataclass(frozen=True)
 class GateReservation:
     attempt: str
     at: int
@@ -230,6 +241,7 @@ class GateReservation:
     placement_claim: str = ''
     cleanup: GateCleanupNotStarted | GateCleanupPending = GATE_CLEANUP_NOT_STARTED
     daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT
+    gpu_bundle_transfer: GpuBundleTransfer | NoGpuBundleTransfer = NoGpuBundleTransfer()
 
 
 def gate_booking(values: conf.ConfigRead, attempt: str, now: int, expires: int) -> GateReservation:
@@ -1122,11 +1134,15 @@ def text(row: dict[str, object], key: str) -> str:
     return value
 
 
-def instant(row: dict[str, object], key: str) -> int:
+def nonnegative_integer(row: dict[str, object], key: str, *, unit: str = '') -> int:
     value = row.get(key)
     if type(value) is not int or value < 0:
-        raise LedgerUnavailable(f"{key}: expected nonnegative integer seconds")
+        raise LedgerUnavailable(f"{key}: expected nonnegative integer{unit}")
     return value
+
+
+def instant(row: dict[str, object], key: str) -> int:
+    return nonnegative_integer(row, key, unit=' seconds')
 
 
 def rows(row: dict[str, object], key: str) -> tuple[dict[str, object], ...]:
@@ -1261,6 +1277,10 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
                 raise LedgerUnavailable('Invalid gate cleanup state')
             result_seen_at = instant(saved, 'result_seen_at') if 'result_seen_at' in saved else GATE_RESULT_NOT_RECEIVED
             cleanup = GateCleanupPending(GateCleanupTargets(text(saved, 'region'), instances), result_seen_at)
+        transfer: GpuBundleTransfer | NoGpuBundleTransfer = NoGpuBundleTransfer()
+        if 'gpu_bundle_transfer' in item:
+            saved = mapping(item['gpu_bundle_transfer'])
+            transfer = GpuBundleTransfer(nonnegative_integer(saved, 'size_bytes'), money(text(saved, 'usd')))
         reservation = GateReservation(
             attempt, instant(item, 'at'), instant(item, 'expires'),
             money(text(item, 'usd_per_hour')), money(text(item, 'allowance_usd')), gate_state,
@@ -1278,7 +1298,8 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
             GateTrialBudget(text(mapping(item['trial']), 'trial_id'), money(text(mapping(item['trial']), 'limit_usd')))
             if item.get('trial') else NoGateTrial(), int(str(item.get('root_gib', 0))),
             text(item, 'placement_claim') if 'placement_claim' in item else '', cleanup,
-            daily_limit_scope(text(item, OUTSIDE_DAILY_LIMIT)) if OUTSIDE_DAILY_LIMIT in item else COUNTED_IN_DAILY_LIMIT)
+            daily_limit_scope(text(item, OUTSIDE_DAILY_LIMIT)) if OUTSIDE_DAILY_LIMIT in item else COUNTED_IN_DAILY_LIMIT,
+            transfer)
         evidence.gate_reservations.append(reservation)
         if reuse is not None:
             reservations[attempt] = (signature, reservation)
@@ -1381,6 +1402,8 @@ def _encode(state: LedgerEvidence) -> dict[str, object]:
             {'attempt': r.attempt, 'at': r.at, 'expires': r.expires, 'usd_per_hour': str(r.usd_per_hour),
              'allowance_usd': str(r.allowance_usd), 'instance_type': r.instance_type, 'region': r.region,
              'mode': r.mode, 'root_gib': r.root_gib,
+             **({'gpu_bundle_transfer': {'size_bytes': r.gpu_bundle_transfer.size_bytes, 'usd': str(r.gpu_bundle_transfer.usd)}}
+                if isinstance(r.gpu_bundle_transfer, GpuBundleTransfer) else {}),
              **({'placement_claim': r.placement_claim} if r.placement_claim else {}),
              **({OUTSIDE_DAILY_LIMIT: r.daily_limit.words} if isinstance(r.daily_limit, OutsideDailyLimit) else {}),
              **({'cleanup': {
@@ -1572,6 +1595,8 @@ def _charges(state: LedgerEvidence, settings: SpendingSettings, now: int, *,
             allowance = gate_allowance(reservation)
             intervals.append(ChargedInterval(reservation.at, reservation.at, allowance.usd,
                                              'gate storage and transfer:' + reservation.attempt + ' (' + allowance.source + ')', 'fixed'))
+            if transfer := _gpu_bundle_charge(reservation):
+                intervals.append(transfer)
     for charge in hana_intervals(state, pricing_end, settings.box_minimum_seconds):
         if charge.start == charge.end:
             if charge.start >= window_start:
@@ -2233,14 +2258,23 @@ def day_compute_intervals(start: int, end: int, minimum_seconds: int, rate_for_d
     return tuple(intervals)
 
 
+def _gpu_bundle_charge(reservation: GateReservation) -> ChargedInterval | None:
+    transfer = reservation.gpu_bundle_transfer
+    if isinstance(transfer, GpuBundleTransfer) and isinstance(reservation.state, (GateRunning, GateTerminated)):
+        return ChargedInterval(reservation.at, reservation.at, transfer.usd,
+                               'GPU bundle transfer:' + reservation.attempt, 'fixed')
+    return None
+
+
 def trial_gate_cost(reservation: GateReservation, minimum_seconds: int) -> Decimal:
     """Keep the full maximum for open boxes and book confirmed box costs."""
     if isinstance(reservation.state, GateAbsent):
         return Decimal(0)
     if isinstance(reservation.state, GateTerminated):
         evidence = LedgerEvidence(gate_reservations=[reservation])
+        transfer = reservation.gpu_bundle_transfer
         return (sum((row.usd for row in gate_compute_intervals(evidence, reservation.state.at, minimum_seconds)), Decimal(0))
-                + gate_allowance(reservation).usd)
+                + gate_allowance(reservation).usd + (transfer.usd if isinstance(transfer, GpuBundleTransfer) else Decimal(0)))
     return (reservation.usd_per_hour * Decimal(max(minimum_seconds, reservation.expires - reservation.at))
             / Decimal(3600) + reservation.allowance_usd)
 
@@ -2413,9 +2447,12 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
         base_costs = tuple(row for row in base.intervals if row.kind not in ('explorer', 'instance'))
     compute_days: dict[int, list[tuple[GateReservation, ChargedInterval]]] = {}
     gate_days: dict[int, list[GateReservation]] = {}
+    transfer_days: dict[int, list[ChargedInterval]] = {}
     older_days: dict[int, list[ChargedInterval]] = {}
     for row in state.gate_reservations:
         gate_days.setdefault(row.at // 86400, []).append(row)
+        if row.at <= now and (transfer := _gpu_bundle_charge(row)):
+            transfer_days.setdefault(row.at // 86400, []).append(transfer)
         if isinstance(row.state, GateAbsent) or (row.at > now and not reserve):
             continue
         charges = (_gate_compute_charges(row, now, settings.box_minimum_seconds, reserve=reserve)
@@ -2464,6 +2501,7 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
         bill, newest = (bills.get(key), latest) if key not in estimate_days else (None, settled)
         day_index = start // 86400
         reservations = gate_days.get(day_index, ())
+        transfers = transfer_days.get(day_index, ())
         runs = sum(isinstance(row.state, (GateRunning, GateTerminated)) for row in reservations)
         outside = [row for row in reservations if isinstance(row.state, (GateRunning, GateTerminated))
                    and isinstance(row.daily_limit, OutsideDailyLimit)]
@@ -2493,8 +2531,15 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
                     if exposures is None:
                         exposures = tuple(state.run_exposures(settings.observation_max_age_seconds))
                     idle = _uses_idle_bill_carry(key, start, end, newest, saved_days, exposures)
+                # Replace carried GPU transfer with the recorded charge up to the carried amount.
+                previous_transfers = transfer_days.get(newest.period_start // 86400, ())
+                transfer_overlap = min(sum((row.usd for row in previous_transfers), Decimal(0)),
+                                       sum((row.usd for row in transfers), Decimal(0)))
                 for group in _carried_bill_groups(newest, idle=idle):
-                    groups[group.group] += group.usd
+                    amount = group.usd
+                    if group.group == 'data transfer' and amount > 0:
+                        amount = max(Decimal(0), amount - transfer_overlap)
+                    groups[group.group] += amount
                 include(ChargedInterval(start, end, sum(groups.values(), Decimal(0)), 'newest bill non-compute', 'fixed'))
             else:
                 groups['storage'] += period_cost(base_costs, start, end)
@@ -2509,6 +2554,9 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
                     groups[spend_group('SpotUsage:' + reservation.instance_type)] += _overlap(charge, start, end)
                     include(charge)
         if bill is None:
+            for transfer in transfers:
+                groups['data transfer'] += transfer.usd
+                include(transfer)
             for charge in hana:
                 groups['storage' if charge.kind == 'fixed' else 'kept-machine compute'] += _overlap(charge, start, end)
                 include(charge)

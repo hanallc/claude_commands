@@ -33,7 +33,7 @@ from uuid import uuid4
 from scripts.aws_target import cloud_gate, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_cli import AwsExecutor, aws_error_code, execute_command
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, largest_gate_vcpus, spot_quota
-from scripts.aws_target.config import SpendingSettings, gate_deployment, read_settings
+from scripts.aws_target.config import SpendingSettings, gate_deployment, money, read_settings
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
                                            daily_limit_scope)
 from scripts.aws_target.gate_box import BOX_CURL_RETRY
@@ -2030,6 +2030,8 @@ class GpuTrialWorker:
                 online['uploaded'] = True
                 online['closure_by_sha256'] = True
                 online['payload_sha256'] = digest(payload)
+                online['bundle_sizes'] = {'closure.export': (folder / 'closure.export').stat().st_size,
+                                          'payload.tar': os.fstat(stream.fileno()).st_size}
                 save_online_trial(folder / 'online.json', online)
             finally:
                 _ = host_trial_folder(folder)
@@ -2444,6 +2446,14 @@ class GpuTrialWorker:
             if stop_at <= now:
                 raise ValueError('The GPU trial lifetime is too short for the expiry schedule')
             account = conf.read(self.gates.settings_path)
+            transfer: ledger.GpuBundleTransfer | ledger.NoGpuBundleTransfer = ledger.NoGpuBundleTransfer()
+            if region != account.text('region') and 'bundle_sizes' in online:
+                sizes_bytes = mapping(online['bundle_sizes'])
+                size_bytes = (ledger.nonnegative_integer(sizes_bytes, 'closure.export')
+                              + ledger.nonnegative_integer(sizes_bytes, 'payload.tar'))
+                values = conf.read_or_repository('cloud_gate', missing_keys_from_repository=True)
+                rate = values.value('gpu_size_trial.transfer_usd_per_gb', money)
+                transfer = ledger.GpuBundleTransfer(size_bytes, Decimal(size_bytes) * rate / 10**9)
             root_gib = int(str(online['root_gib']))
             poll_seconds = gate_settings.whole('gpu_size_trial_result_poll_s')
             booked_seconds = reservation_expires - now
@@ -2456,7 +2466,8 @@ class GpuTrialWorker:
             reservation = ledger.GateReservation(attempt, now, reservation_expires, maximum, extra_cost,
                 instance_type=size, region=region, mode='gpu-size-trial', root_gib=root_gib,
                 trial=ledger.GateTrialBudget(str(online['trial']), conf.decimal(str(online['limit_usd']))),
-                daily_limit=mode.daily_limit if isinstance(mode, HanaGpuRequest) else COUNTED_IN_DAILY_LIMIT)
+                daily_limit=mode.daily_limit if isinstance(mode, HanaGpuRequest) else COUNTED_IN_DAILY_LIMIT,
+                gpu_bundle_transfer=transfer)
             if self.earlier_gpu_trial_open(trial_id):
                 raise ValueError(EARLIER_GPU_BOOKING_OPEN)
             cloud_gate.save(box / 'request.json', request)

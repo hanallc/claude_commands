@@ -2433,6 +2433,36 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         booking, = self.book.read_snapshot().gate_reservations
         self.assertEqual((booking.region, booking.daily_limit), (second, words))
 
+    def test_hana_books_the_uploaded_bundle_only_outside_the_home_region(self) -> None:
+        size = 'g6.2xlarge'
+        home = conf.read(self.settings).text('region')
+        remote = 'eu-south-2'
+        values = conf.path('cloud_gate')
+        override_fixture_settings(values, f'spot_candidate_regions={home} {remote}\n'
+            + '# range: 0..\ngpu_size_trial.transfer_usd_per_gb=0.02')
+        regions = ledger.rows(self.deployment, 'regions')
+        self.deployment['regions'] = [regions[0], dict(regions[1], region=remote,
+            subnets=[{'id': 'subnet-fixture', 'zone': remote + 'a'}])]
+        self.fake.quotas = {home: 8, remote: 8}
+        self.fake.live_prices = {(home, size): Decimal('.44'), (remote, size): Decimal('.44')}
+        closure = self.folder / 'closure.export'
+        closure_key = trial.gpu_closure_key(trial.digest(closure))
+
+        for region in (remote, home):
+            with self.subTest(region=region):
+                code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(region))
+                self.assertEqual(code, 0, errors)
+                trial_id = ledger.text(self.fake.manifest, 'trial')
+                booking = self.book.read_snapshot().gate_reservations[-1]
+                self.assertEqual(booking.region, region)
+                if region == remote:
+                    payload_key = trial.GPU_TRIAL_REQUEST_PREFIX + trial_id + '/payload.tar'
+                    size_bytes = len(self.fake.objects[closure_key]) + len(self.fake.objects[payload_key])
+                    self.assertEqual(booking.gpu_bundle_transfer,
+                                     ledger.GpuBundleTransfer(size_bytes, Decimal(size_bytes) * Decimal('0.00000000002')))
+                else:
+                    self.assertEqual(booking.gpu_bundle_transfer, ledger.NoGpuBundleTransfer())
+
     def test_hana_region_pin_takes_no_other_region(self) -> None:
         size = 'g6.2xlarge'
         first, second, _third = conf.read('cloud_gate').words('spot_candidate_regions')

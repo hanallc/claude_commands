@@ -766,28 +766,46 @@ class LedgerTests(CostFixture):
         self.observe(self.start, 'stopped')
         request = ledger.GateReservation('gpu-first', self.start, self.start + 3600, Decimal('.8'), Decimal('.052'),
             instance_type='g6.2xlarge', region='eu-south-2', mode='gpu-size-trial',
-            trial=ledger.GateTrialBudget('gpu-trial', Decimal(1)))
+            trial=ledger.GateTrialBudget('gpu-trial', Decimal(1)),
+            gpu_bundle_transfer=ledger.GpuBundleTransfer(9_750_000_000, Decimal('.195')))
         ledger.write_spot_prices(self.state, (ledger.RegionalSpotPrice(
             request.region, 'eu-south-2a', request.instance_type, Decimal('.32'), self.start),))
         self.assertIsInstance(self.book.reserve_gate(self.settings, request), ledger.GateReserved)
         self.book.resolve_gate(request.attempt, ledger.GateRunning('i-gpu'))
         open_box, = self.book.priced_snapshot(self.start + 900).gate_reservations
-        minimum = config.read_settings(self.settings).box_minimum_seconds
+        settings = config.read_settings(self.settings)
+        minimum = settings.box_minimum_seconds
         self.assertEqual(open_box.rate, ledger.cap_rate(Decimal('.8')))
         self.assertEqual(ledger.trial_gate_cost(open_box, minimum), Decimal('.852'))
 
-        self.book.resolve_gate(request.attempt, ledger.GateTerminated(self.start + 900, 'i-gpu'))
-        closed, = self.book.priced_snapshot(self.start + 900).gate_reservations
+        end = self.start + 900
+        self.book.resolve_gate(request.attempt, ledger.GateTerminated(end, 'i-gpu'))
+        closed, = self.book.priced_snapshot(end).gate_reservations
         self.assertEqual(closed.rate, ledger.BoxRate(Decimal('.32'), ledger.SAVED_SPOT_PRICE))
-        self.assertEqual(ledger.trial_gate_cost(closed, minimum), Decimal('.132'))
+        self.assertEqual(ledger.trial_gate_cost(closed, minimum), Decimal('.327'))
+        estimate = next(day for day in self.book.spend_days(settings, end) if day.day == '2026-01-15')
+        self.assertEqual(next(group.usd for group in estimate.groups if group.group == 'data transfer'), Decimal('.195'))
+        self.assertEqual(estimate.usd, Decimal('.327'))
+        self.assertEqual(spend.day_card(estimate, bill_so_far=False).fixed, Decimal('.247'))
 
         midnight = self.start + 86400
-        self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-15', midnight, self.start, midnight,
-            Decimal('.06'), Decimal(0), Decimal(0), (
-                ledger.UsageTypeCost('EUS2-SpotUsage:g6.2xlarge', Decimal('.06'), Decimal('.25'), 'Hrs'),)))
-        billed, = self.book.priced_snapshot(midnight).gate_reservations
+        bill = ledger.ChargeRead('2026-01-15', midnight, self.start, midnight, Decimal('.255'), Decimal(0), Decimal(0), (
+            ledger.UsageTypeCost('EUS2-SpotUsage:g6.2xlarge', Decimal('.06'), Decimal('.25'), 'Hrs'),
+            ledger.UsageTypeCost('USE2-EUS2-AWS-Out-Bytes', Decimal('.195'), Decimal('9.75'), 'GB')))
+        self.write_complete_bill_fixture(bill)
+        priced = self.book.priced_snapshot(midnight)
+        billed, = priced.gate_reservations
         self.assertEqual(billed.rate, ledger.BoxRate(Decimal('.24'), 'AWS bill 2026-01-15'))
-        self.assertEqual(ledger.trial_gate_cost(billed, minimum), Decimal('.112'))
+        self.assertEqual(ledger.trial_gate_cost(billed, minimum), Decimal('.307'))
+        settled = next(day for day in ledger.gate_spend_days(priced, settings, (bill,), midnight) if day.day == bill.day)
+        self.assertEqual(settled.usd, bill.actual_usd)
+
+        next_box = replace(request, attempt='gpu-second', at=midnight, expires=midnight + 3600,
+                           state=ledger.GateRunning('i-gpu-second'))
+        priced.gate_reservations.append(next_box)
+        next_day = ledger.gate_spend_days(priced, settings, (bill,), midnight + 900)[-1]
+        self.assertEqual(next_day.day, '2026-01-16')
+        self.assertEqual(next(group.usd for group in next_day.groups if group.group == 'data transfer'), Decimal('.195'))
 
     def test_gpu_trial_restart_cannot_increase_its_budget(self) -> None:
         self.inventory(self.start)
