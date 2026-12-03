@@ -2481,7 +2481,8 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertNotEqual(refused.attempt, launched.attempt)
         self.assertIsInstance(refused.state, ledger.GateAbsent)
         self.assertIsInstance(launched.state, ledger.GateTerminated)
-        self.assertEqual(self.fake.events.count('put-object'), 3)
+        self.assertEqual(self.fake.events.count('put-object'), 5)
+        self.assertNotIn('put-object', retry_events)
         self.assertNotIn('describe-spot-instance-requests', self.fake.events)
 
     def add_nextest_zone(self, zone: str) -> None:
