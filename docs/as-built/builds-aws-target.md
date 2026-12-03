@@ -1924,6 +1924,7 @@ Metadata, results, and logs remain for comparison.
 A restart uses the saved input bucket, hashes, and uploaded inputs when upload completed.
 The worker and stop cleanup retain local comparison inputs if a saved trial fails before its first upload attempt.
 They also retain the inputs while an earlier GPU booking prevents the comparison from starting.
+The worker records the attempt after local checks and immediately before it calls S3 to upload data or start a multipart copy.
 A failed upload requires a new preparation.
 
 Cleanup reports the last known states for each region with unconfirmed terminations.

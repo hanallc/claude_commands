@@ -2354,6 +2354,12 @@ def save_online_trial(path: Path, online: dict[str, object]) -> None:
     cloud_gate.save(path, online)
 
 
+def record_upload_attempt(path: Path, online: dict[str, object]) -> None:
+    if online.get('upload_started') is False:
+        save_online_trial(path, {**online, 'upload_started': True})
+        online['upload_started'] = True
+
+
 @dataclass(frozen=True)
 class NoGpuProgress:
     """S3 reports that the progress record is absent."""
@@ -2641,13 +2647,17 @@ class GpuTrialWorker:
                              json.dumps({'TagSet': [*tags, {'Key': 'Name', 'Value': 'cloud-claude-gate'}]}), service='s3api')
         return GpuTrialBucket(name, region)
 
-    def upload(self, bucket: GpuTrialBucket, key: str, path: Path, timeout_s: int) -> None:
+    def upload(self, bucket: GpuTrialBucket, key: str, path: Path, timeout_s: int, *,
+               before_upload: Callable[[], None] = lambda: None) -> None:
         api = self.gates.regional_api(bucket.region)
         if path.stat().st_size < 5 * 1024**3:
-            _ = api.call('put-object', '--bucket', bucket.name, '--key', key, '--body', str(path),
-                service='s3api', timeout_s=timeout_s)
+            service, operation = 's3api', 'put-object'
+            arguments = ('--bucket', bucket.name, '--key', key, '--body', str(path))
         else:
-            _ = api.call('cp', str(path), 's3://' + bucket.name + '/' + key, '--only-show-errors', service='s3', timeout_s=timeout_s)
+            service, operation = 's3', 'cp'
+            arguments = (str(path), 's3://' + bucket.name + '/' + key, '--only-show-errors')
+        before_upload()
+        _ = api.call(operation, *arguments, service=service, timeout_s=timeout_s)
 
     def input_availability(self, bucket: GpuTrialBucket, key: str, *,
                            verify_checksum: bool = False) -> GpuInputAvailable | GpuInputMissing:
@@ -2677,11 +2687,12 @@ class GpuTrialWorker:
         return evidence.expires_at
 
     def copy_regional_closure(self, origin: GpuTrialBucket, destination: GpuTrialBucket,
-                              entry: SharedGpuInput, size: int, owner: str, timeout_s: int) -> None:
+                              entry: SharedGpuInput, size: int, owner: str, timeout_s: int, *,
+                              before_upload: Callable[[], None]) -> None:
         parts = closure_copy_parts(entry, size)
         source = self.input_availability(origin, entry.key)
         if isinstance(source, GpuInputMissing):
-            self.upload(origin, entry.key, entry.path, timeout_s)
+            self.upload(origin, entry.key, entry.path, timeout_s, before_upload=before_upload)
             source = self.input_availability(origin, entry.key)
         if isinstance(source, GpuInputMissing) or source.metadata.get('ContentLength') != size:
             raise ValueError('The home GPU closure has a missing or incorrect size')
@@ -2690,12 +2701,13 @@ class GpuTrialWorker:
         location = ('--bucket', destination.name, '--key', entry.key)
         composite = hashlib.sha256(b''.join(part.sha256 for part in parts)).digest()
         checksum = base64.b64encode(composite).decode('ascii') + f'-{len(parts)}'
-        metadata = {'sha256': entry.checksum, 'multipart-sha256': checksum, 'copied-for': owner}
-        created = api.call('create-multipart-upload', *location, '--checksum-algorithm', 'SHA256',
-                           '--metadata', json.dumps(metadata), service='s3api')
-        upload = ('--upload-id', ledger.text(created, 'UploadId'))
+        metadata = json.dumps({'sha256': entry.checksum, 'multipart-sha256': checksum, 'copied-for': owner})
         copy_from = ('--copy-source', quote(origin.name + '/' + entry.key),
                      '--copy-source-if-match', ledger.text(source.metadata, 'ETag'))
+        before_upload()
+        created = api.call('create-multipart-upload', *location, '--checksum-algorithm', 'SHA256',
+                           '--metadata', metadata, service='s3api')
+        upload = ('--upload-id', ledger.text(created, 'UploadId'))
         completed: list[dict[str, object]] = []
         try:
             for number, part in enumerate(parts, 1):
@@ -2739,7 +2751,8 @@ class GpuTrialWorker:
                         if item.get('copied-for') != owner or bucket.name in copies:
                             continue
                     else:
-                        self.copy_regional_closure(origin, bucket, entry, size, owner, timeout_s)
+                        self.copy_regional_closure(origin, bucket, entry, size, owner, timeout_s,
+                            before_upload=partial(record_upload_attempt, folder / 'online.json', online))
                     copies[bucket.name] = {'size_bytes': size}
                     online['regional_closure_copies'] = copies
                     save_online_trial(folder / 'online.json', online)
@@ -2823,14 +2836,17 @@ class GpuTrialWorker:
                     last_stop_at = int(self.gates.clock()) + lifetime_s * len(string_list(online['types']))
                     inputs = [SharedGpuInput(name, cargo if name == cargo.name else folder / name,
                                              ledger.text(hashes, name)) for name in GPU_SHARED_INPUTS]
+                    before_upload = partial(record_upload_attempt, folder / 'online.json', online)
                     with self.verified_shared_uploads(folder, online, inputs, last_stop_at=last_stop_at,
                                                       timeout_s=lifetime_s) as uploads:
-                        self.upload(bucket, prefix + '/payload.tar', payload, lifetime_s)
+                        self.upload(bucket, prefix + '/payload.tar', payload, lifetime_s, before_upload=before_upload)
                         for key, path in uploads:
-                            self.upload(bucket, key, path, lifetime_s)
+                            self.upload(bucket, key, path, lifetime_s, before_upload=before_upload)
                     if comparison:
-                        self.upload(bucket, prefix + '/hana-tests.tar.zst', folder / 'hana-tests.tar.zst', lifetime_s)
-                    self.upload(bucket, prefix + '/manifest.json', staging / 'manifest.json', lifetime_s)
+                        self.upload(bucket, prefix + '/hana-tests.tar.zst', folder / 'hana-tests.tar.zst', lifetime_s,
+                                    before_upload=before_upload)
+                    self.upload(bucket, prefix + '/manifest.json', staging / 'manifest.json', lifetime_s,
+                                before_upload=before_upload)
                     bundle_sizes = {entry.name: entry.path.stat().st_size for entry in inputs}
                     bundle_sizes['payload.tar'] = os.fstat(stream.fileno()).st_size
                     online.update(uploaded=True, bundle_sizes=bundle_sizes,
@@ -3413,10 +3429,10 @@ class GpuTrialWorker:
                         bucket = self.prepare_input_bucket(home, ledger.text(online, 'deployment_id'), region) if gpu else home
                         online.update(bucket=bucket.name, bucket_region=bucket.region,
                                       result_bucket=home.name, result_bucket_region=home.region)
+                        if isinstance(mode, GpuSizeComparison):
+                            _ = online.setdefault('upload_started', False)
                 _ = online.setdefault('bucket_region', home.region)
                 self.gates.charges()
-                if isinstance(mode, GpuSizeComparison):
-                    online['upload_started'] = True
                 save_online_trial(path, online)
                 self.artifacts(folder, online)
                 inputs_ready = True

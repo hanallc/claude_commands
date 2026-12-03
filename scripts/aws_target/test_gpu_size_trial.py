@@ -1698,6 +1698,7 @@ class FakeGpuAws:
         self.missing: set[str] = set()
         self.expensive: set[str] = set()
         self.fail_price_read = False
+        self.refused_upload = ''
         self.live_prices: dict[tuple[str, str], Decimal] = {}
         self.zone_prices: dict[tuple[str, str], dict[str, Decimal]] = {}
         self.subnet_zones: dict[str, str] = {}
@@ -1738,6 +1739,7 @@ class FakeGpuAws:
         self.expirations: dict[str, str] = {}
         self.put_keys: list[str] = []
         self.on_put: Callable[[str], None] | None = None
+        self.on_put_path: Callable[[Path], None] | None = None
         self.session_token = ''
         self.instances: dict[str, str] = {}
         self.launch_requests: list[tuple[str, str, str, str]] = []
@@ -1794,6 +1796,10 @@ class FakeGpuAws:
         bucket = arguments[arguments.index('--bucket') + 1] if '--bucket' in arguments else ''
         objects = self.regional_objects.get(bucket, self.objects)
         self.events.append(operation)
+        if operation == self.refused_upload:
+            aws_operation = ''.join(part.capitalize() for part in operation.split('-'))
+            return subprocess.CompletedProcess(arguments, 1, '',
+                f'An error occurred (AccessDenied) when calling the {aws_operation} operation: fixture')
         reply: dict[str, object]
         if operation == 'get-service-quota':
             self.events[-1] += ':' + region
@@ -1852,7 +1858,10 @@ class FakeGpuAws:
             reply = {}
         elif operation == 'put-object':
             key = arguments[arguments.index('--key') + 1]
-            objects[key] = Path(arguments[arguments.index('--body') + 1]).read_bytes()
+            path = Path(arguments[arguments.index('--body') + 1])
+            if self.on_put_path is not None:
+                self.on_put_path(path)
+            objects[key] = path.read_bytes()
             self.put_keys.append(key)
             self.put_locations.append((region, bucket, key))
             if self.on_put is not None:
@@ -4405,14 +4414,14 @@ sys.exit(status)
         payload = self.folder / 'payload.tar'
         moved = self.folder / 'moved-payload'
 
-        def replace_payload(_bucket: str, _key: str, path: Path, _timeout: int) -> None:
+        def replace_payload(path: Path) -> None:
             self.assertEqual(path, payload)
             _ = path.rename(moved)
             _ = path.write_bytes(b'fixture replacement file')
             raise AwsUnavailable('fixture upload failed')
 
-        with (mock.patch.object(self.worker, 'upload', side_effect=replace_payload),
-              redirect_stderr(StringIO()) as output,
+        self.fake.on_put_path = replace_payload
+        with (redirect_stderr(StringIO()) as output,
               self.assertRaisesRegex(ValueError, 'no ownership evidence for the payload file')):
             self.execute()
         self.assertEqual(payload.read_bytes(), b'fixture replacement file')
@@ -4421,13 +4430,36 @@ sys.exit(status)
         self.assertFalse((self.folder / 'inputs-removed.json').exists())
 
     def test_upload_failure_removes_the_payload_and_requires_new_preparation(self) -> None:
-        with mock.patch.object(self.worker, 'upload', side_effect=AwsUnavailable('fixture upload failed')):
-            with self.assertRaisesRegex(AwsUnavailable, 'fixture upload failed'):
-                self.execute()
-        for name in trial.RUN_INPUT_NAMES:
-            self.assertFalse((self.folder / name).exists())
-        with self.assertRaisesRegex(ValueError, 'inputs were removed before upload'):
-            _ = trial.validate_prepared(self.folder)
+        cases = (('payload-put', 'put-object'), ('home-closure-put', 'put-object'),
+                 ('regional-copy', 'create-multipart-upload'))
+        for name, operation in cases:
+            with self.subTest(case=name):
+                folder = self.folder.with_name(name)
+                _ = shutil.copytree(self.folder, folder)
+                manifest_path = folder / 'manifest.json'
+                trial.write_json(manifest_path, {**trial.read_json(manifest_path), 'trial': folder.name})
+                if name != 'payload-put':
+                    remote = conf.read('cloud_gate').words('spot_candidate_regions')[1]
+                    self.fake.quotas = {remote: largest_gate_vcpus(self.fake.types)}
+                    self.fake.allow_regional_buckets = True
+                closure = folder / 'closure.export'
+                closure_key = trial.gpu_shared_input_key(closure.name, trial.digest(closure))
+                if name == 'regional-copy':
+                    self.fake.objects[closure_key] = closure.read_bytes()
+                event_start = len(self.fake.events)
+                self.fake.refused_upload = operation
+                with (redirect_stdout(StringIO()),
+                      self.assertRaisesRegex(AwsUnavailable, f'{operation}: AccessDenied')):
+                    self.worker.execute(folder, self.deployment)
+                uploads = {'put-object', 'cp', 'create-multipart-upload', 'upload-part-copy', 'complete-multipart-upload'}
+                self.assertEqual([event for event in self.fake.events[event_start:] if event in uploads], [operation])
+                for input_name in trial.RUN_INPUT_NAMES:
+                    self.assertFalse((folder / input_name).exists())
+                self.fake.refused_upload = ''
+                event_start = len(self.fake.events)
+                with self.assertRaisesRegex(ValueError, 'inputs were removed before upload'):
+                    self.worker.execute(folder, self.deployment)
+                self.assertEqual(self.fake.events[event_start:], [])
 
     def test_old_preparation_requires_the_nix_toolchain_fix(self) -> None:
         inputs = [self.folder / name for name in trial.RUN_INPUT_NAMES if name != 'payload.tar']
@@ -4883,7 +4915,10 @@ sys.exit(status)
 
     def test_comparison_can_retry_after_a_pre_upload_booking_refusal(self) -> None:
         cases = (('earlier-booking', trial.EARLIER_GPU_BOOKING_OPEN),
-                 ('price-read', 'describe-spot-price-history: InternalError'))
+                 ('price-read', 'describe-spot-price-history: InternalError'),
+                 ('guest-write', 'fixture guest write failed'), ('payload-stat', 'fixture payload stat failed'))
+        write_text = Path.write_text
+        stat_path = Path.stat
         for name, reason in cases:
             with self.subTest(case=name):
                 folder = self.folder.with_name(name)
@@ -4896,19 +4931,32 @@ sys.exit(status)
                     trial=ledger.GateTrialBudget('earlier-trial', Decimal('6')))
                 if name == 'earlier-booking':
                     self.assertIsInstance(self.book.reserve_gate(self.settings, earlier), ledger.GateReserved)
-                else:
+                elif name == 'price-read':
                     self.fake.fail_price_read = True
                 args = [str(folder), '--directory', str(self.state), '--settings', str(self.settings)]
                 inputs = [folder / path for path in trial.RUN_INPUT_NAMES if path != 'payload.tar']
                 event_start = len(self.fake.events)
                 launch_start = len(self.fake.launches)
 
+                def write_guest(path: Path, data: str, encoding: str | None = None, errors: str | None = None,
+                                newline: str | None = None) -> int:
+                    if name == 'guest-write' and path == folder / 'guest.py':
+                        raise OSError(reason)
+                    return write_text(path, data, encoding=encoding, errors=errors, newline=newline)
+
+                def stat_payload(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+                    if follow_symlinks and name == 'payload-stat' and path == folder / 'payload.tar':
+                        raise OSError(reason)
+                    return stat_path(path, follow_symlinks=follow_symlinks)
+
                 with (mock.patch.object(cloud_gate, 'GateWorker', return_value=self.worker.gates),
                       mock.patch.object(trial, 'gate_deployment', return_value=self.deployment),
                       redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors):
-                    self.assertEqual(trial.online_main(['--worker', *args]), 1)
+                    with (mock.patch.object(Path, 'write_text', new=write_guest),
+                          mock.patch.object(Path, 'stat', new=stat_payload)):
+                        self.assertEqual(trial.online_main(['--worker', *args]), 1)
                     self.assertIn(reason, errors.getvalue())
-                    self.assertEqual((folder / 'online.json').exists(), name == 'price-read')
+                    self.assertEqual((folder / 'online.json').exists(), name != 'earlier-booking')
                     self.assertFalse((folder / 'inputs-removed.json').exists())
                     self.assertTrue(all(path.exists() for path in inputs))
                     _ = trial.validate_prepared(folder)
@@ -4920,8 +4968,11 @@ sys.exit(status)
                         self.assertEqual(self.fake.events[event_start:], [])
                         self.book.resolve_gate(earlier.attempt, ledger.GateAbsent(int(self.fake.clock())))
                     else:
-                        self.assertNotIn('put-object', self.fake.events[event_start:])
+                        uploads = {'put-object', 'cp', 'create-multipart-upload', 'upload-part-copy',
+                                   'complete-multipart-upload'}
+                        self.assertTrue(uploads.isdisjoint(self.fake.events[event_start:]))
                         self.fake.fail_price_read = False
+                    self.assertEqual(self.fake.launches[launch_start:], [])
                     self.assertEqual(trial.online_main(['--worker', *args]), 0, errors.getvalue())
 
                 self.assertEqual([row['InstanceType'] for row in self.fake.launches[launch_start:]],
