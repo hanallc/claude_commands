@@ -168,12 +168,14 @@ GPU_SIZE_COMPARISON = GpuSizeComparison()
 HANA_CARGO_VERBS = ('check', 'build', 'doc', 'clippy')
 # The saved key of a cargo judgment in the Hana GPU request; its value is the cargo subcommand.
 HANA_CARGO = 'hana_cargo'
+HANA_GPU_TEST_MODE = 'gpu_test_mode'
 HANA_TEST_ENVIRONMENT = 'test_environment'
 
 
 @dataclass(frozen=True)
 class NextestStep:
     """The box runs cargo nextest; a pass needs evidence that each selected test passed."""
+    gpu_test_mode: Literal['all', 'only', 'none'] = 'all'
 
 
 @dataclass(frozen=True)
@@ -217,7 +219,9 @@ class HanaGpuRequest:
                 raise ValueError('The Hana GPU box runs only cargo ' + ', '.join(HANA_CARGO_VERBS))
             if self.test_environment:
                 raise ValueError('The Hana GPU test environment requires a nextest step')
-        elif self.quota_class is not ledger.SpotQuotaClass.G_AND_VT:
+        elif self.step.gpu_test_mode == 'none' and self.quota_class is not ledger.SpotQuotaClass.STANDARD:
+            raise ValueError('Hana nextest without GPU tests requires standard Spot instance types')
+        elif self.step.gpu_test_mode != 'none' and self.quota_class is not ledger.SpotQuotaClass.G_AND_VT:
             raise ValueError('Hana nextest requires GPU instance types')
         elif not self.arguments:
             raise ValueError('Supply nextest arguments')
@@ -230,11 +234,13 @@ class HanaGpuRequest:
         return ledger.spot_quota_class(self.instance_types[0])
 
     def fields(self) -> dict[str, object]:
-        """Give the saved fields of the request; an unpinned region, a counted run and nextest have no field."""
+        """Save the request and omit default fields."""
         return {'arguments': list(self.arguments), 'instance_types': list(self.instance_types),
                 **({REGION_PIN: self.region.value} if isinstance(self.region, Pinned) else {}),
                 **({OUTSIDE_DAILY_LIMIT: self.daily_limit.words} if isinstance(self.daily_limit, OutsideDailyLimit) else {}),
                 **({HANA_CARGO: self.step.verb} if isinstance(self.step, CargoStep) else {}),
+                **({HANA_GPU_TEST_MODE: self.step.gpu_test_mode}
+                   if isinstance(self.step, NextestStep) and self.step.gpu_test_mode != 'all' else {}),
                 **({HANA_ARCHIVE: True} if isinstance(self.step, ArchiveStep) else {}),
                 **({HANA_TEST_ENVIRONMENT: dict(self.test_environment)} if self.test_environment else {})}
 
@@ -351,18 +357,53 @@ def nextest_request(document: dict[str, object]) -> GpuSizeComparison | HanaGpuR
     if 'hana_nextest' not in document:
         return GPU_SIZE_COMPARISON
     request = mapping(document['hana_nextest'])
-    step: HanaGpuStep = NEXTEST_STEP
-    if HANA_CARGO in request:
-        step = CargoStep(str(request[HANA_CARGO]))
+    mode = request.get(HANA_GPU_TEST_MODE, 'all')
+    step: HanaGpuStep
     if HANA_ARCHIVE in request:
-        if request[HANA_ARCHIVE] is not True or HANA_CARGO in request:
+        if request[HANA_ARCHIVE] is not True or HANA_CARGO in request or HANA_GPU_TEST_MODE in request:
             raise ValueError('The Hana archive request has an invalid step')
         step = ArchiveStep()
+    elif HANA_CARGO in request:
+        if HANA_GPU_TEST_MODE in request:
+            raise ValueError('The Hana GPU test mode requires a nextest step')
+        step = CargoStep(str(request[HANA_CARGO]))
+    elif isinstance(mode, str) and (mode == 'all' or mode == 'only' or mode == 'none'):
+        step = NextestStep(mode)
+    else:
+        raise ValueError('The saved Hana GPU test mode is invalid')
     return HanaGpuRequest(string_list(request['arguments']), string_list(request['instance_types']),
                                  saved_pin(request).region,
                                  daily_limit_scope(str(request.get(OUTSIDE_DAILY_LIMIT, ''))),
                                  step,
                                  tuple(read_test_environment(request.get(HANA_TEST_ENVIRONMENT, {})).items()))
+
+
+def require_standard_nextest_filter(arguments: tuple[str, ...]) -> None:
+    config = conf.read('build_targets')
+    groups = config.origin('gpu_test_filter', str)
+    if not isinstance(groups, conf.UsableLiveValue) or not groups.value.strip():
+        raise ValueError(f'{config.source}: gpu_test_filter requires a value')
+
+    options = arguments[:arguments.index('--')] if '--' in arguments else arguments
+    filters: list[str] = []
+    for index, option in enumerate(options):
+        if option in ('-E', '--filterset'):
+            filters.append(options[index + 1] if index + 1 < len(options) else '')
+        elif option.startswith('--filterset='):
+            filters.append(option.removeprefix('--filterset='))
+        elif option.startswith('-E'):
+            filters.append(option[2:].removeprefix('='))
+        elif option.startswith('-') and not option.startswith('--') and 'E' in option:
+            # Refuse a filter option mixed with other short options.
+            filters.append('')
+
+    # Filtersets form a union. Require one expression in the form that Verify uses.
+    package = r'package\([\w-]+\)'
+    test = r'test\([A-Za-z0-9_:]+\)'
+    selection = rf'(?:{package} & )?(?:(?:{test}|\({test}(?: \| {test})+\)) & )?'
+    exclusion = re.escape(f'not ({groups.value})')
+    if len(filters) != 1 or not re.fullmatch(selection + exclusion, filters[0]):
+        raise ValueError('Hana nextest on standard Spot requires one filter that excludes the configured GPU groups')
 
 
 def check_nextest_pass(stdout: str, stderr: str, arguments: Sequence[str]) -> None:
@@ -3718,6 +3759,15 @@ class GpuTrialWorker:
         if not (is_archive and self.recover_archive_build(box, bucket, prefix, reason)):
             raise ValueError(reason)
 
+    def selected_hana_attempt_has_booking(self, folder: Path) -> bool:
+        try:
+            online = read_json(folder / 'online.json')
+        except FileNotFoundError:
+            return False
+        size, = string_list(online['types'])
+        attempt = online_gpu_attempt_id(online, size)
+        return any(row.attempt == attempt for row in self.gates.book.read_snapshot().gate_reservations)
+
     def execute(self, folder: Path, deployment: dict[str, object], *, assigned: bool = False) -> None:
         folder = host_trial_folder(folder)
         with held_trial(folder), ExitStack() as controller:
@@ -3729,7 +3779,11 @@ class GpuTrialWorker:
             regional = assigned and uses_regional_gpu_claim(trial_id)
             require_cleanup_trial(folder, trial_id)
             try:
-                if not regional and not has_terminal_trial_receipt(folder, mode):
+                work_pending = not has_terminal_trial_receipt(folder, mode)
+                if (work_pending and isinstance(mode, HanaGpuRequest) and isinstance(mode.step, NextestStep)
+                        and mode.step.gpu_test_mode == 'none' and not self.selected_hana_attempt_has_booking(folder)):
+                    require_standard_nextest_filter(mode.arguments)
+                if not regional and work_pending:
                     if (isinstance(mode, GpuSizeComparison) and (folder / 'online.json').is_file()
                             and self.open_trial_bookings(trial_id)):
                         with control_lock(lock_directory):
@@ -3883,6 +3937,8 @@ class GpuTrialWorker:
                 save_online_trial(path, online)
                 if 'stop_at' in online and self.gates.clock() >= ledger.instant(online, 'stop_at'):
                     raise ValueError('The GPU trial reached its stop time before launch') from error
+                if isinstance(mode.step, NextestStep) and mode.step.gpu_test_mode == 'none':
+                    require_standard_nextest_filter(mode.arguments)
                 if 'ranked_offers' not in online:
                     ranked = rank_trial_offers(mode, refused_regions)
                     if not isinstance(ranked, NoEligibleHanaGpuOffer):

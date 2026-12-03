@@ -2325,8 +2325,14 @@ The Machine cell shows `—` when the type is unknown.
 - `check`, `build` and `doc` run `cargo check`, `cargo build` and `cargo doc` on a standard Spot box.
 - `example` runs `cargo clippy` for the requested examples on a standard Spot box.
 - `lint` runs the clippy judgment on a standard Spot box. Mend, clippy repairs, rustfmt and Taplo run on natedev.
-- `test` runs `cargo nextest run` on a GPU Spot box. It accepts the whole workspace, a package, a test target, or test name filters.
-- `final` runs `cargo check` on a standard Spot box. If that step passes, it runs `cargo nextest run` on a GPU Spot box.
+- `test --gpu-tests none` runs tests outside the GPU groups on a standard Spot box. Plain `test` and `test --gpu-tests only` use a GPU Spot box.
+- `final` runs `cargo check` on a standard Spot box. If that step passes, its nextest step uses the same box type rules as `test`.
+
+The test step accepts the whole workspace, a package, a test target, or test name filters.
+Both box types use the same nextest profile, test environment, and pass checks.
+The pass check uses nextest events for each test and requires no JUnit file.
+Before launch, the worker requires one filter that excludes the GPU groups for `--gpu-tests none`.
+The worker and `verify.sh` read the GPU groups from `gpu_test_filter` in `build_targets.conf`.
 
 The standard guest uses the Standard Spot quota. It omits the NVIDIA drivers and the hardware Vulkan check.
 The worker counts pending and running Standard Spot instances by their default vCPUs.

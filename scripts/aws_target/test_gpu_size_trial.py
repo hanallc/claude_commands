@@ -66,6 +66,7 @@ NEXTEST_PASSED = (
     '{"type":"suite","event":"ok","passed":1}\n'
 )
 NEXTEST_PLAN = '    Starting 1 test across 1 binary\n'
+GPU_GROUP_FILTER = 'group(=gpu) | group(/^gpu-/)'
 
 
 def fake_tool_path(name: str, *, path: str | None = None) -> str:
@@ -77,7 +78,8 @@ def install_gpu_route_fixture(root: Path, deployment: dict[str, object]) -> None
     """Give the CLI private settings and saved AWS grants."""
     _ = write_config_fixture(conf.path('build_targets'),
         'targets=natedev\npinned_targets=hana-gpu\nkind.hana-gpu=ssh\n'
-        + 'platform.hana-gpu=linux\nsettings.hana-gpu=cloud_gate.conf')
+        + 'platform.hana-gpu=linux\nsettings.hana-gpu=cloud_gate.conf\n'
+        + f'gpu_test_filter={GPU_GROUP_FILTER}\n')
     (root / 'aws').mkdir(parents=True)
     trial.write_json(root / 'aws/gate-deployment.json', deployment)
 
@@ -244,11 +246,14 @@ elif name == 'cargo':
         _ = workspace.write_text('[workspace]\n')
         workflow = self.root / 'ci.yml'
         _ = workflow.write_text('env:\n  HANA_NEXTEST_VERSION: "0.9.143"\n')
+        nextest_config = self.root / 'nextest.toml'
+        _ = nextest_config.write_text('[profile.ci]\ndefault-filter = "all()"\nfail-fast = false\n')
         with tarfile.open(folder / 'source.tar', 'w') as archive:
             archive.add(workspace, arcname='Cargo.toml')
             archive.add(workflow, arcname='.github/workflows/ci.yml')
+            archive.add(nextest_config, arcname='.config/nextest.toml')
         arguments = ['--profile', 'ci', '--test', 'shader_variants', '-E', 'package(hana_mimesis_tools)']
-        manifest = {'commit': 'a' * 40, 'tree': 'b' * 40, 'nextest': 'cargo-nextest 0.9.143',
+        manifest: dict[str, object] = {'commit': 'a' * 40, 'tree': 'b' * 40, 'nextest': 'cargo-nextest 0.9.143',
                     'hana_nextest': {'arguments': arguments, 'instance_types': ['g6.2xlarge']},
                     'sha256': {'source.tar': trial.digest(folder / 'source.tar')}}
         trial.write_json(folder / 'manifest.json', manifest)
@@ -263,7 +268,7 @@ elif name == 'cargo':
 from pathlib import Path
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]
-progress_mode = os.environ.get('FIXTURE_PROGRESS_MODE')
+progress_mode = os.environ.get('FIXTURE_PROGRESS_MODE', '')
 archive_mode = os.environ.get('FIXTURE_ARCHIVE_MODE')
 
 def wait_for_progress(step, message):
@@ -279,6 +284,7 @@ def wait_for_progress(step, message):
     raise AssertionError(f'The guest did not upload {step} with {message}')
 
 if name == 'vulkaninfo':
+    assert not progress_mode.startswith('cpu '), 'The standard box must not probe Vulkan'
     print('deviceType = ' + os.environ['FIXTURE_VULKAN'])
 elif name == 'curl':
     destination = args[-1]
@@ -356,6 +362,12 @@ elif name == 'cargo':
                 wait_for_progress('build start', compile_line)
                 (target.parent / 'archive-build-ended').write_text(str(time.monotonic()))
             sys.exit(0)
+        if progress_mode in ('cpu pass', 'cpu incomplete'):
+            assert os.environ['HANA_FIXTURE_ENV'] == 'test value'
+            print(os.environ['FIXTURE_NEXTEST_PLAN'], end='', file=sys.stderr)
+            if progress_mode == 'cpu pass':
+                print(os.environ['FIXTURE_NEXTEST_PASSED'], end='')
+            sys.exit(0)
         if progress_mode in ('empty package', 'empty target'):
             policy = 'warn' if '--no-tests=warn' in args else args[args.index('--no-tests') + 1]
             print('warning: no tests to run', file=sys.stderr)
@@ -404,20 +416,30 @@ elif name == 'cargo':
                 ('0.9.143', hardware, '', 'split start'),
                 ('0.9.143', hardware, '', 'fail'),
                 ('0.9.143', hardware, '', 'empty package'),
-                ('0.9.143', hardware, '', 'empty target')):
+                ('0.9.143', hardware, '', 'empty target'),
+                ('0.9.143', 'PHYSICAL_DEVICE_TYPE_CPU', '', 'cpu pass'),
+                ('0.9.143', 'PHYSICAL_DEVICE_TYPE_CPU', '', 'cpu incomplete')):
             with self.subTest(version=version, device=device, progress=progress_mode):
                 finished.unlink(missing_ok=True)
                 progress.unlink(missing_ok=True)
                 manifest['nextest'] = 'cargo-nextest ' + version
                 selection = (['--workspace', '-E', 'package(hana_mimesis_tools)', '--no-tests=warn']
                              if progress_mode == 'empty package' else arguments)
-                manifest['hana_nextest'] = {'arguments': selection, 'instance_types': ['g6.2xlarge']}
+                standard = progress_mode.startswith('cpu ')
+                if standard:
+                    selection = [*arguments[:-1], f'{arguments[-1]} & not ({GPU_GROUP_FILTER})']
+                manifest['hana_nextest'] = ({'arguments': selection, 'instance_types': ['c7a.4xlarge'],
+                    'gpu_test_mode': 'none', 'test_environment': {'HANA_FIXTURE_ENV': 'test value'}} if standard else
+                    {'arguments': selection, 'instance_types': ['g6.2xlarge']})
                 trial.write_json(folder / 'manifest.json', manifest)
+                if standard:
+                    _ = guest.write_text(trial.guest_program(require_hardware_vulkan=False).replace(
+                        "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1))
                 result = subprocess.run([sys.executable, str(guest)], capture_output=True, text=True,
                     timeout=TEST_HANG_GUARD_SECS,
                                         env={**environment, 'FIXTURE_VULKAN': device,
                                              'FIXTURE_PROGRESS_MODE': progress_mode,
-                                             'FIXTURE_NEXTEST_VERSION': manifest['nextest']})
+                                             'FIXTURE_NEXTEST_VERSION': ledger.text(manifest, 'nextest')})
                 self.assertEqual(result.returncode, 0, result.stderr)
                 document = trial.read_json(finished)
                 if failure:
@@ -435,10 +457,15 @@ elif name == 'cargo':
                 if progress_mode == 'empty target':
                     with self.assertRaisesRegex(ValueError, 'Cargo nextest selected no tests'):
                         _ = trial.nextest_result(document, 'fixture-attempt', manifest)
+                elif progress_mode == 'cpu incomplete':
+                    with self.assertRaisesRegex(ValueError, 'does not confirm that all selected tests passed'):
+                        _ = trial.nextest_result(document, 'fixture-attempt', manifest)
                 else:
                     actual = trial.nextest_result(document, 'fixture-attempt', manifest)
                     if progress_mode == 'empty package':
                         expected = (0, '', 'warning: no tests to run\n')
+                    elif progress_mode == 'cpu pass':
+                        expected = (0, NEXTEST_PASSED, NEXTEST_PLAN)
                     elif records_progress:
                         extra_stderr = stderr_burst if progress_mode == 'split start' else ''
                         expected = (0, NEXTEST_PASSED, compile_line + '\n' + NEXTEST_PLAN + extra_stderr)
@@ -461,7 +488,7 @@ elif name == 'cargo':
                     self.assertEqual(cast(object, json.loads(call)),
                                      ['nextest', 'run', '--locked', '--offline', '--target-dir', str(folder / 'target'),
                                       '--no-tests', 'fail', '--color', 'never', '--message-format', 'libtest-json',
-                                      '--message-format-version', '0.1', *arguments])
+                                      '--message-format-version', '0.1', *selection])
         for size, require_vulkan, device in (
             ('g6.2xlarge', True, hardware),
             ('c7a.4xlarge', False, 'PHYSICAL_DEVICE_TYPE_CPU'),
@@ -603,8 +630,7 @@ elif name == 'cargo':
                 return 'b' * 40
             return 'fixture rust tools'
 
-        def prepare(request: trial.HanaGpuRequest, expected_nvidia: bool) -> None:
-            folder = trial.trial_root() / request.instance_types[0]
+        def prepare(folder: Path, request: trial.HanaGpuRequest, expected_nvidia: bool) -> None:
             workflow = folder / 'source/.github/workflows/ci.yml'
             workflow.parent.mkdir(parents=True)
             _ = workflow.write_text('env:\n  HANA_NEXTEST_VERSION: "0.9.143"\n')
@@ -634,12 +660,14 @@ elif name == 'cargo':
             self.assertEqual((manifest['toolchain'], manifest['nextest']), (toolchain, 'cargo-nextest 0.9.143'))
             self.assertEqual(trial.mapping(manifest['sha256'])['closure.export'], trial.digest(folder / 'closure.export'))
 
-        for request, expected_nvidia in (
-            (trial.HanaGpuRequest(('--test', 'shader_variants'), ('g6.2xlarge',)), True),
-            (trial.HanaGpuRequest(('--workspace',), ('c7a.4xlarge',), step=trial.CargoStep('check')), False),
+        for name, request, expected_nvidia in (
+            ('gpu-test', trial.HanaGpuRequest(('--test', 'shader_variants'), ('g6.2xlarge',)), True),
+            ('standard-check', trial.HanaGpuRequest(('--workspace',), ('c7a.4xlarge',), step=trial.CargoStep('check')), False),
+            ('standard-test', trial.HanaGpuRequest(('--workspace', '-E', f'not ({GPU_GROUP_FILTER})'),
+                                                   ('c7a.4xlarge',), step=trial.NextestStep('none')), False),
         ):
-            with self.subTest(instance_types=request.instance_types):
-                prepare(request, expected_nvidia)
+            with self.subTest(case=name):
+                prepare(trial.trial_root() / name, request, expected_nvidia)
 
     def test_nextest_cli_keeps_real_preparation_hold_progress_on_stderr(self) -> None:
         install_gpu_route_fixture(self.root / 'targets', {'gpu_instance_types': ['g6.2xlarge']})
@@ -2296,6 +2324,8 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.fake.manifest['hana_nextest'] = {'arguments': list(arguments), 'instance_types': list(types),
             **({REGION_PIN: region.value} if isinstance(region, Pinned) else {}),
             **({trial.HANA_CARGO: step.verb} if isinstance(step, trial.CargoStep) else {}),
+            **({'gpu_test_mode': step.gpu_test_mode}
+               if isinstance(step, trial.NextestStep) and step.gpu_test_mode != 'all' else {}),
             **({trial.HANA_ARCHIVE: True} if isinstance(step, trial.ArchiveStep) else {}),
             **({OUTSIDE_DAILY_LIMIT: daily_limit.words} if isinstance(daily_limit, OutsideDailyLimit) else {})}
         self.fake.manifest['sha256'] = {name: checksum for name, checksum in
@@ -2622,22 +2652,48 @@ print('\n200', end='')
                     observed_writes = len(archive_writes) + create_calls + plan_writes
                     self.assertAlmostEqual(write_cost / Decimal('.000005'), Decimal(observed_writes), places=5)
 
+    def test_worker_refuses_standard_nextest_without_the_gpu_exclusion(self) -> None:
+        groups = 'group(=fixture-gpu) | group(/^fixture-gpu-/)'
+        override_fixture_settings(conf.path('build_targets'), f'gpu_test_filter={groups}')
+        exclusion = f'not ({groups})'
+        for index, filters in enumerate((
+            (), ('-E', f'not ({GPU_GROUP_FILTER})'), ('-E', f'all() | package(hana) & {exclusion}'),
+            ('-E', exclusion, '--filterset=all()'), ('-E', exclusion, '-vEall()'), ('--', '-E', exclusion),
+        )):
+            with self.subTest(filters=filters):
+                folder = self.folder.with_name(f'unsafe-standard-{index}')
+                _ = shutil.copytree(self.folder, folder)
+                trial.write_json(folder / 'manifest.json', {**self.fake.manifest, 'trial': folder.name, 'tree': 'b' * 40,
+                    'hana_nextest': {'arguments': ['--workspace', *filters], 'instance_types': ['c7a.4xlarge'],
+                                     'gpu_test_mode': 'none'}})
+                reason = 'Hana nextest on standard Spot requires one filter that excludes the configured GPU groups'
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.worker.execute(folder, self.deployment)
+                self.assertEqual(self.fake.events, [])
+                self.assertEqual(trial.read_json(folder / 'run-error.json')['reason'], reason)
+
     def test_hana_cargo_uses_the_standard_price_cap_and_saved_gate_deployment(self) -> None:
         cpu = 'c7a.4xlarge'
         self.fake.live_prices[self.fake.region, cpu] = Decimal('.15')
         self.fake.quotas[self.fake.region] = 16
-        request = trial.HanaGpuRequest(('--workspace',), (cpu,), step=trial.CargoStep('check'))
-        for caps, grants, reason in (
-            ({'m7a.4xlarge': '.25'}, [cpu, 'm7a.4xlarge'], 'No Hana standard Spot price cap for ' + cpu),
-            ({cpu: '.25'}, [], 'Update the gate setup'),
-            ({cpu: '.25'}, [cpu], ''),
+        check = trial.CargoStep('check')
+        for caps, grants, reason, step in (
+            ({'m7a.4xlarge': '.25'}, [cpu, 'm7a.4xlarge'], 'No Hana standard Spot price cap for ' + cpu, check),
+            ({cpu: '.25'}, [], 'Update the gate setup', check),
+            ({cpu: '.25'}, [cpu], '', check),
+            ({cpu: '.25'}, [cpu], '', trial.NextestStep('none')),
         ):
-            with self.subTest(caps=caps, grants=grants):
+            with self.subTest(caps=caps, grants=grants, step=step):
+                arguments: tuple[str, ...] = ('--workspace',)
+                if isinstance(step, trial.NextestStep):
+                    arguments += ('-E', f'package(hana) & (test(draws) | test(renders)) & not ({GPU_GROUP_FILTER})')
+                request = trial.HanaGpuRequest(arguments, (cpu,), step=step)
                 override_fixture_settings(conf.path('cloud_gate'), 'hana_cpu_spot_max_usd_per_hour=' + json.dumps(caps))
                 trial.write_json(self.root / 'targets/aws/gate-deployment.json',
                                  {**self.deployment, 'instance_types': [cpu, 'm7a.4xlarge']})
                 self.deployment['instance_types'] = grants
                 start = len(self.fake.events)
+                quota_start = len(self.fake.quota_reads)
                 with self.hana_run_fixture(request.instance_types, request.arguments, step=request.step):
                     if reason:
                         with self.assertRaisesRegex(ValueError, reason):
@@ -2650,6 +2706,13 @@ print('\n200', end='')
                         self.assertEqual(launch['InstanceType'], cpu)
                         market = trial.mapping(launch['InstanceMarketOptions'])
                         self.assertEqual(trial.mapping(market['SpotOptions'])['MaxPrice'], '0.25')
+                        if isinstance(step, trial.NextestStep):
+                            self.assertEqual({code for _, code in self.fake.quota_reads[quota_start:]}, {'L-34B43A08'})
+                            key = f'requests/gpu-size-trial/{self.fake.manifest["trial"]}/payload.tar'
+                            with tarfile.open(fileobj=BytesIO(self.fake.objects[key])) as archive:
+                                guest = archive.extractfile('guest.py')
+                                assert guest is not None
+                                self.assertIn(b'REQUIRE_HARDWARE_VULKAN = False', guest.read())
 
     def test_nextest_refuses_empty_selection_and_incomplete_pass_evidence(self) -> None:
         size = 'g6.2xlarge'
@@ -3625,11 +3688,10 @@ print('\n200', end='')
                 self.assertEqual(self.fake.events.count('put-object') - uploads, 5)
 
     def test_hana_resumes_after_a_saved_capacity_refusal(self) -> None:
-        region, size = self.fake.region, 'g6.2xlarge'
+        region = self.fake.region
         refused_region, unavailable_region = conf.read('cloud_gate').words('spot_candidate_regions')[1:]
         zone_a, zone_b = region + 'a', region + 'b'
         self.add_nextest_zone(zone_b)
-        self.fake.zone_prices[region, size] = {zone_a: Decimal('.2'), zone_b: Decimal('.3')}
         refusal = 'An error occurred (InsufficientInstanceCapacity) when calling the RunInstances operation: fixture'
         save = cloud_gate.save
 
@@ -3639,19 +3701,23 @@ print('\n200', end='')
                 raise InterruptedError('The fixture stops after saving the refusal')
 
         cases = (
-            ('saved offers', True, False, 0, False, ''),
-            ('older trial with a refusal', False, False, 1, False, ''),
-            ('older trial with a running box and a result', False, True, 0, False, ''),
-            ('saved offers with a legacy allowance', True, False, 0, True, ''),
-            ('collector stopped before download', True, True, 0, False, 'missing'),
-            ('collector left a partial result', True, True, 0, False, 'partial'),
+            ('saved offers', True, False, 0, False, False, ''),
+            ('older trial with a refusal', False, False, 1, False, False, ''),
+            ('older trial with a running box and a result', False, True, 0, False, False, ''),
+            ('saved offers with a legacy allowance', True, False, 0, True, False, ''),
+            ('collector stopped before download', True, True, 0, False, False, 'missing'),
+            ('collector left a partial result', True, True, 0, False, False, 'partial'),
+            ('standard box with a saved result and changed GPU groups', True, True, 0, False, True, ''),
         )
-        for name, saved_offers, running_box, offer_reads, legacy_allowance, archive in cases:
+        for name, saved_offers, running_box, offer_reads, legacy_allowance, standard, archive in cases:
             with self.subTest(case=name):
-                size = 'c7a.4xlarge' if archive else 'g6.2xlarge'
-                if archive:
+                size = 'c7a.4xlarge' if standard or archive else 'g6.2xlarge'
+                if standard or archive:
                     self.fake.quotas[region] = 16
+                if archive:
                     self.fake.live_prices[region, size] = Decimal('.15')
+                else:
+                    self.fake.zone_prices[region, size] = {zone_a: Decimal('.2'), zone_b: Decimal('.3')}
                 self.fake.objects.clear()
                 self.fake.quota_timeouts.clear()
                 self.fake.launch_errors = {} if running_box else {(region, size, zone_a): refusal}
@@ -3718,6 +3784,8 @@ print('\n200', end='')
                         self.fake.quota_timeouts.add(refused_region)
                         if running_box:
                             self.fake.quota_timeouts.add(unavailable_region)
+                    if standard:
+                        override_fixture_settings(conf.path('build_targets'), 'gpu_test_filter=group(=new-gpu-group)')
                     event_start = len(self.fake.events)
                     trial.GpuTrialWorker(self.worker.gates, self.worker.launch_times).execute(folder, deployment)
                     retry_events = self.fake.events[event_start:]
@@ -3734,6 +3802,15 @@ print('\n200', end='')
                 with mock.patch.object(self.worker, 'execute', new=restart):
                     if archive:
                         code, output, errors = self.archive_cli(size)
+                    elif standard:
+                        step = trial.NextestStep('none')
+                        arguments = ('--workspace', '-E', f'not ({GPU_GROUP_FILTER})')
+                        request = trial.HanaGpuRequest(arguments, (size,), step=step)
+                        with (self.hana_run_fixture((size,), arguments, step=step),
+                              redirect_stdout(StringIO()), redirect_stderr(StringIO()) as diagnostics):
+                            nextest = trial.run_nextest(self.root, 'a' * 40, request)
+                        self.assertEqual(nextest.stdout, NEXTEST_PASSED)
+                        code, output, errors = nextest.exit_code, nextest.stdout, diagnostics.getvalue()
                     else:
                         code, output, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
 
