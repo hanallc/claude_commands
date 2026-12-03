@@ -2447,7 +2447,9 @@ class GpuTrialWorker:
                 raise ValueError('The GPU trial lifetime is too short for the expiry schedule')
             account = conf.read(self.gates.settings_path)
             transfer: ledger.GpuBundleTransfer | ledger.NoGpuBundleTransfer = ledger.NoGpuBundleTransfer()
-            if region != account.text('region') and 'bundle_sizes' in online:
+            if region != account.text('region'):
+                if 'bundle_sizes' not in online:
+                    raise ValueError('The uploaded GPU bundle has no saved sizes. Prepare a new trial for this region.')
                 sizes_bytes = mapping(online['bundle_sizes'])
                 size_bytes = (ledger.nonnegative_integer(sizes_bytes, 'closure.export')
                               + ledger.nonnegative_integer(sizes_bytes, 'payload.tar'))

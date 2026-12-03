@@ -2076,6 +2076,26 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         tags = ledger.rows(ledger.rows(launch, 'TagSpecifications')[0], 'Tags')
         self.assertIn({'Key': 'ExpiresAt', 'Value': str(stop_at)}, tags)
 
+    def test_legacy_upload_without_bundle_sizes_refuses_a_cross_region_launch(self) -> None:
+        _ = self.prepare_assigned_trial()
+        _, remote, _ = conf.read('cloud_gate').words('spot_candidate_regions')
+        size = 'g6.2xlarge'
+        self.fake.quotas = {remote: 8}
+        self.fake.live_prices = {(remote, size): Decimal('.44')}
+        with (mock.patch.object(self.book, 'reserve_gate', side_effect=InterruptedError('before booking')),
+              self.assertRaisesRegex(InterruptedError, 'before booking')):
+            self.worker.run_trial(self.folder, self.deployment, self.fake.manifest)
+        path = self.folder / 'online.json'
+        online = trial.read_json(path)
+        self.assertTrue(online['uploaded'])
+        del online['bundle_sizes']
+        trial.write_json(path, online)
+
+        with self.assertRaisesRegex(ValueError, 'The uploaded GPU bundle has no saved sizes'):
+            self.worker.run_trial(self.folder, self.deployment, self.fake.manifest)
+        self.assertEqual(self.book.read_snapshot().gate_reservations, [])
+        self.assertEqual(self.fake.launches, [])
+
     def test_hana_offer_checks_used_quota_and_rechecks_after_upload(self) -> None:
         size = 'g6.2xlarge'
         first, second, _third = conf.read('cloud_gate').words('spot_candidate_regions')

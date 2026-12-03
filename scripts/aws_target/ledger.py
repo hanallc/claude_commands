@@ -39,7 +39,7 @@ from scripts.aws_target.config import (
 
 InstanceState = Literal["pending", "running", "stopping", "stopped", "shutting-down", "terminated", "unknown"]
 SpendingPurpose = Literal["deployment", "start", "admission"]
-ChargeKind = Literal["instance", "fixed", "explorer", "reconciliation"]
+ChargeKind = Literal["instance", "fixed", "transfer", "explorer", "reconciliation"]
 
 LEDGER_VERSION = 2
 LAUNCH_JOURNAL_LOCK = "cloud-gate-launches.lock"
@@ -255,10 +255,14 @@ def gate_charge_source(attempt: str) -> str:
     return 'gate:' + attempt
 
 
+def gpu_bundle_charge_source(attempt: str) -> str:
+    return 'GPU bundle transfer:' + attempt
+
+
 def outside_daily_limit_sources(reservations: Sequence[GateReservation]) -> frozenset[str]:
     """Name the charge intervals of the runs that the daily limit does not count."""
-    return frozenset(gate_charge_source(row.attempt) for row in reservations
-                     if isinstance(row.daily_limit, OutsideDailyLimit))
+    return frozenset(source for row in reservations if isinstance(row.daily_limit, OutsideDailyLimit)
+                     for source in (gate_charge_source(row.attempt), gpu_bundle_charge_source(row.attempt)))
 
 
 def gate_is_open(reservation: GateReservation) -> bool:
@@ -1968,10 +1972,11 @@ class SpendGroupCost:
 
 @dataclass(frozen=True)
 class OutsideDailyLimitSpend:
-    """The gate runs of one day that nate put outside daily_limit_usd, their compute cost and his words."""
+    """The runs outside the daily limit, their costs, and the words that authorize them."""
     runs: int = 0
     usd: Decimal = Decimal(0)
     words: tuple[str, ...] = ()
+    transfer_usd: Decimal = Decimal(0)
 
 
 @dataclass(frozen=True)
@@ -1991,6 +1996,7 @@ class BillSoFar:
     """The AWS bill read of a day that shows the estimate because its bill has not settled."""
     usd: Decimal
     machine: Decimal
+    transfer_usd: Decimal = Decimal(0)
 
 
 @dataclass(frozen=True)
@@ -2262,7 +2268,7 @@ def _gpu_bundle_charge(reservation: GateReservation) -> ChargedInterval | None:
     transfer = reservation.gpu_bundle_transfer
     if isinstance(transfer, GpuBundleTransfer) and isinstance(reservation.state, (GateRunning, GateTerminated)):
         return ChargedInterval(reservation.at, reservation.at, transfer.usd,
-                               'GPU bundle transfer:' + reservation.attempt, 'fixed')
+                               gpu_bundle_charge_source(reservation.attempt), 'transfer')
     return None
 
 
@@ -2392,8 +2398,9 @@ def _spend_parts(state: LedgerEvidence, settings: SpendingSettings, readings: Se
         parts = SpendParts(machine, hana_storage.get(day.day, zero),
                            max(zero, inside_booked.get(day.day, zero) - inside.get(day.day, zero)),
                            max(zero, outside_booked.get(day.day, zero) - outside_used.get(day.day, zero)))
-        so_far = (BillSoFar(bill.actual_usd, _bill_machine(bill)) if bill is not None and day.day in estimate_days
-                  else None)
+        so_far = (BillSoFar(bill.actual_usd, _bill_machine(bill), sum(
+            (row.usd for row in bill.usage_types if spend_group(row.usage_type) == 'data transfer'), zero))
+            if bill is not None and day.day in estimate_days else None)
         shown.append(replace(day, parts=parts, bill_so_far=so_far))
     return tuple(shown)
 
@@ -2459,6 +2466,7 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
                    if memory is None else memory.gate_charges(row, now))
         for charge in charges:
             compute_days.setdefault(charge.start // 86400, []).append((row, charge))
+    transfer_totals = {day: sum((row.usd for row in transfers), Decimal(0)) for day, transfers in transfer_days.items()}
     for charge in older:
         older_days.setdefault(charge.start // 86400, []).append(charge)
     estimate_older_days: dict[int, list[ChargedInterval]] = {}
@@ -2505,10 +2513,12 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
         runs = sum(isinstance(row.state, (GateRunning, GateTerminated)) for row in reservations)
         outside = [row for row in reservations if isinstance(row.state, (GateRunning, GateTerminated))
                    and isinstance(row.daily_limit, OutsideDailyLimit)]
+        outside_transfers = {gpu_bundle_charge_source(row.attempt) for row in outside}
         outside_daily_limit = OutsideDailyLimitSpend(len(outside), sum(
             (_overlap(charge, start, end) for row, charge in compute_days.get(day_index, ())
              if isinstance(row.daily_limit, OutsideDailyLimit)), Decimal(0)),
-            tuple(dict.fromkeys(row.daily_limit.words for row in outside if isinstance(row.daily_limit, OutsideDailyLimit))))
+            tuple(dict.fromkeys(row.daily_limit.words for row in outside if isinstance(row.daily_limit, OutsideDailyLimit))),
+            sum((row.usd for row in transfers if row.source in outside_transfers), Decimal(0)))
         if bill is not None:
             kept_remaining = {key: period_cost(charges, start, end) for key, charges in hana_by_region.items()}
             for row in bill.usage_types:
@@ -2531,14 +2541,12 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
                     if exposures is None:
                         exposures = tuple(state.run_exposures(settings.observation_max_age_seconds))
                     idle = _uses_idle_bill_carry(key, start, end, newest, saved_days, exposures)
-                # Replace carried GPU transfer with the recorded charge up to the carried amount.
-                previous_transfers = transfer_days.get(newest.period_start // 86400, ())
-                transfer_overlap = min(sum((row.usd for row in previous_transfers), Decimal(0)),
-                                       sum((row.usd for row in transfers), Decimal(0)))
+                # Remove GPU bundles from carried costs. The current day includes its own bundles below.
+                previous_transfers = transfer_totals.get(newest.period_start // 86400, Decimal(0))
                 for group in _carried_bill_groups(newest, idle=idle):
                     amount = group.usd
                     if group.group == 'data transfer' and amount > 0:
-                        amount = max(Decimal(0), amount - transfer_overlap)
+                        amount = max(Decimal(0), amount - previous_transfers)
                     groups[group.group] += amount
                 include(ChargedInterval(start, end, sum(groups.values(), Decimal(0)), 'newest bill non-compute', 'fixed'))
             else:

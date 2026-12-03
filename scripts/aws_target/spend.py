@@ -57,13 +57,18 @@ NO_CARD_SPEND = CardSpend(Decimal(0), Decimal(0), Decimal(0), Decimal(0), Decima
 
 
 def day_card(day: ledger.DailySpend, *, bill_so_far: bool) -> CardSpend:
-    """Split one day; with bill_so_far, a day whose bill has not settled shows that bill read, not the estimate."""
-    total, machine = ((day.bill_so_far.usd, day.bill_so_far.machine) if bill_so_far and day.bill_so_far is not None
-                      else (day.usd, day.parts.machine))
+    """Use the selected bill or estimate for the day card."""
+    if bill_so_far and day.bill_so_far is not None:
+        total, machine, transfer = day.bill_so_far.usd, day.bill_so_far.machine, day.bill_so_far.transfer_usd
+    else:
+        total, machine = day.usd, day.parts.machine
+        transfer = next((group.usd for group in day.groups if group.group == 'data transfer'), Decimal(0))
     outside = min(day.outside_daily_limit.usd, machine)
     fixed = total - machine
+    outside_transfer = min(day.outside_daily_limit.transfer_usd, max(transfer, Decimal(0)), max(fixed, Decimal(0)))
+    fixed -= outside_transfer
     return CardSpend(machine - outside, fixed, min(day.parts.hana_storage, max(fixed, Decimal(0))), day.parts.booked,
-                     outside + day.parts.booked_outside)
+                     outside + outside_transfer + day.parts.booked_outside)
 
 
 def month_card(days: Sequence[ledger.DailySpend], today: date) -> CardSpend:

@@ -180,6 +180,7 @@ class Run:
     unit: str | None
     zone: str | None
     box: run_cost.FinishedGateRun
+    transfer_usd: Decimal
 
     @property
     def bill_key(self) -> run_cost.BilledKey:
@@ -238,12 +239,14 @@ def runs_by_day(state: ledger.LedgerEvidence, rows: Sequence[dict[str, object]],
         unit = recorded_unit(launch.get("unit")) or recorded_unit(identity.unit if identity else None) or None
         first = date.fromisoformat(bill_day(start))
         last = date.fromisoformat(bill_day(max(start, end - 1)))
+        transfer = reservation.gpu_bundle_transfer if reservation is not None else ledger.NoGpuBundleTransfer()
         for offset in range((last - first).days + 1):
             day = first + timedelta(days=offset)
             left, right = ledger.period_bounds(day, BILL_ZONE)
             seconds = max(0, min(end, right) - max(start, left))
+            transfer_usd = transfer.usd if offset == 0 and isinstance(transfer, ledger.GpuBundleTransfer) else Decimal(0)
             days[day.isoformat()].append(Run(attempt, start, job, unit, zone, run_cost.FinishedGateRun(
-                size, region, mode, day.isoformat(), Decimal(0), Decimal(seconds))))
+                size, region, mode, day.isoformat(), Decimal(0), Decimal(seconds)), transfer_usd))
     return days
 
 
@@ -411,7 +414,7 @@ def day_row(day: str, amount: Decimal | None, compute: Decimal, bill: ledger.Cha
     details: list[RunCost] = []
     total = previous = Decimal(0)
     for run in sorted(runs, key=lambda row: (row.start, row.attempt)):
-        total += costs.get(run.attempt, Decimal(0))
+        total += costs.get(run.attempt, Decimal(0)) + run.transfer_usd
         rounded = total.quantize(CENT)
         cost = rounded - previous
         previous = rounded
@@ -445,9 +448,9 @@ def day_row(day: str, amount: Decimal | None, compute: Decimal, bill: ledger.Cha
         {"unit": unit, "runs": len(by_unit[unit]),
          "cost_usd": usd(sum(by_unit[unit], Decimal(0)) + (idle if unit is None else 0))}
         for unit in sorted(by_unit, key=lambda name: (name is None, name or ""))]
-    rounded_compute = compute.quantize(CENT)
-    unrecorded_compute = rounded_compute - rounded_total
-    no_run = (amount.quantize(CENT) if amount is not None else Decimal(0)) - rounded_compute
+    attributed = (compute + sum((run.transfer_usd for run in runs), Decimal(0))).quantize(CENT)
+    unrecorded_compute = attributed - rounded_total
+    no_run = (amount.quantize(CENT) if amount is not None else Decimal(0)) - attributed
     state: Literal["estimate", "billed", "final", "none"]
     if bill is not None:
         state = "billed" if bill.provisional else "final"
