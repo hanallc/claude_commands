@@ -2163,11 +2163,11 @@ The scheduler sets Working at the start time.
 A question item has the type Question or comes from a saved question exchange (item 1037).
 The question and reply chips use the saved exchanges, asks, and answers (List 2235).
 
-1. Question holds an open question from an agent to nate or an ordinary item with an open Go or approval ask.
+1. Question holds items with an open question from an agent to nate or an open Go or approval ask.
 2. Answering holds items that wait for the producer's answer.
 3. Answered holds unread replies on open items and question items in the Answered or Delivered state.
 
-A question item with an open follow-up shows under Answering, because the producer has the next move.
+An open Go or approval ask takes priority over a question that waits for the producer's reply.
 On the Review page, a row that waits for a reply shows Answering. The State sort and search use that label.
 A closed item stays under Closed when a reply arrives. Open the item there to read the reply.
 A parked question item shows under Parked, unless it has an unread answer.
@@ -2925,7 +2925,7 @@ Closed items show no check text in the page or CLI.
 
 An ask names one change that waits for nate's go or approval (List item 232).
 A producer opens it with `the_list.py ask` ([The List: `the_list.py`](showrunner-automation.md#the-list-the_listpy)).
-An open ask whose target has a staff row puts an ordinary item in Question, also during an active park.
+An open ask whose target has a staff row puts the item in Question, also during an active park.
 An open ask whose target has no staff row shows no box and does not hold the item.
 `the_list.answerable_asks` supplies the asks for Question, the page boxes, Mark read and Go.
 Mark read on an item with an open ask that shows a box clears the unread state and keeps the state.

@@ -237,7 +237,7 @@ def list_chip(state: the_list.ItemState, *, parked: bool, unread_answer: bool = 
         return ListChip.CLOSED
     reply = the_list.reply_chip(
         parked=parked, question_state=state if question else the_list.NoQuestionItem.ORDINARY,
-        open_ask=open_ask and not question,
+        open_ask=open_ask,
         unread_answer=question and (unread_answer or the_list.ItemMark.NEW_ANSWER in marks),
     )
     if isinstance(reply, ListChip):
@@ -267,7 +267,7 @@ def item_reply_chip(item: the_list.ListItem, members: staff.StaffSnapshot, *, pa
         open_question=open_question, open_followup=the_list.has_open_followup(item), parked=parked,
         unread_answer=unread_answer or question and (
             unread_change or the_list.ItemMark.NEW_ANSWER in item.marks),
-        open_ask=not question and bool(the_list.answerable_asks(item, members)),
+        open_ask=bool(the_list.answerable_asks(item, members)),
         question_to_nate=the_list.has_open_question_to_nate(item),
         question_state=item.state if question else the_list.NoQuestionItem.ORDINARY,
     )
@@ -2613,8 +2613,9 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
     item = entry.item
     links = ListLinks.loaded(entry.keeper) if links is None else links
     if item.state is the_list.ItemState.CLOSED:
-        return closed_detail(entry, today, secret, names, unread_answers, progress, linked_items=linked_items,
-                             reviews={} if reviews is LinkedReviewRead.AFTER_RENDER else reviews, links=links)
+        return closed_detail(entry, today, secret, names, progress, linked_items=linked_items,
+                             reviews={} if reviews is LinkedReviewRead.AFTER_RENDER else reviews, links=links,
+                             change_read=change_read)
     waiting = isinstance(visibility, the_list.WaitingForAnswer) and not awaits_check(item)
     sections = review_links(item, reviews, today, change_keys=change_keys) + waiting_note(entry, names, hidden=not waiting)
     failed = visibility.failed if isinstance(visibility, the_list.QuestionAttention) else NO_FAILED_QUESTIONS
@@ -2638,15 +2639,16 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
 
 
 def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_names.StaffNames,
-                  unread_answers: frozenset[the_list.UnreadAnswerId], progress: ListProgress,
-                  *, reviews: ReviewRecords, linked_items: str = "", links: ListLinks | None = None) -> str:
+                  progress: ListProgress, *, reviews: ReviewRecords, linked_items: str = "",
+                  links: ListLinks | None = None, change_read: str = '') -> str:
     item = entry.item
     links = ListLinks.loaded(entry.keeper) if links is None else links
-    can_read = the_list.question_can_mark_read(item, unread_answers)
+    unread_answers = the_list.unread_answer_ids(item)
+    can_read = the_list.question_can_mark_read(item, unread_answers, shown_linked_answer=bool(change_read))
     sections = _report_review_details(item, reviews) + closed_note(item, names, today.tzinfo)
     if can_read:
         sections += panel_questions(item, today, unread_answers, answer_links=AnswerLinks(entry.keeper, links)) + waiting_feedback_form(
-            entry, secret, "", names.members, unread=True, mark=TopPriorityMark.HIDDEN)
+            entry, secret, "", names.members, unread=True, mark=TopPriorityMark.HIDDEN, change_read=change_read)
     return detail_panel(entry, sections, today, names, unread_answers if can_read else frozenset(), progress,
                         linked_items=linked_items, description=description_section(entry, secret), links=links)
 
@@ -3070,16 +3072,20 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     schedule = schedule_display(item)
     scheduled = not isinstance(schedule, the_list.NoSchedule)
     unread = item.unread_at
-    unread_answers = the_list.unread_answer_ids(item)
     reading = status if status is not None else change_page.DeliveryStatus(review_link.review_root())
     open_question = item.state != the_list.ItemState.CLOSED and the_list.has_open_question(item)
     visibility = (the_list.question_visibility(owner, item, reading) if open_question
                   else the_list.QuestionAttention())
     waiting = isinstance(visibility, the_list.WaitingForAnswer)
     members = staff.snapshot()
+    entry = ListRecord(owner, item)
+    changes = item_changes(entry, review_page.read_linked_changes(reading.root, set(item.reviews), members, zone=zone))
+    change_answers = changes.unread_answers()
+    unread_answers = list_answer_ids(item, changes.keys)
     asked_after_park = parked and the_list.asked_after_park(item)
     reply = item_reply_chip(item, members, parked=parked and not asked_after_park,
-                            unread_answer=bool(unread_answers), open_question=open_question)
+                            unread_answer=bool(unread_answers), open_question=open_question,
+                            unread_change=bool(change_answers))
     saved: SavedActionState = {"unread": str(isinstance(unread, datetime)).lower(),
                                "unread_sort": unread.timestamp() if isinstance(unread, datetime) else 0,
                                "item_state": item.state.value,
@@ -3093,7 +3099,9 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
                                "asked_after_park": str(asked_after_park).lower(),
                                "open_ask": str(bool(the_list.answerable_asks(item, members))).lower(),
                                "unread_delivery": str(the_list.unread_delivery(item)).lower(),
-                               "unread_answer": str(bool(unread_answers)).lower()}
+                               "unread_answer": str(bool(unread_answers)).lower(),
+                               "change_answer_time": max((answer.time.timestamp() for answer in change_answers.values()),
+                                                         default=0)}
     if include_top_band:
         saved["top_band_html"] = (
             top_item_band(ListRecord(owner, item), local_today, staff_names.StaffNames(members))
@@ -3148,25 +3156,16 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
             if review_records is not LinkedReviewRead.FROM_DISK:
                 reviews = review_records
     if read_closed:
-        saved["detail_html"] = closed_detail(ListRecord(owner, item), local_today, form_secret(reading.root),
-                                             names, unread_answers, progress, reviews=reviews)
+        saved["detail_html"] = closed_detail(entry, local_today, form_secret(reading.root),
+                                             names, progress, reviews=reviews, change_read=change_read_data(change_answers))
     if has_detail:
         secret = form_secret(reading.root)
-        entry = ListRecord(owner, item)
-        changes = item_changes(entry, review_page.read_linked_changes(reading.root, set(item.reviews), members, zone=zone))
         if linked_review_keys(item):
             saved['review_summary_html'] = review_summary(item, reviews, today, change_keys=changes.keys)
-        change_answers = changes.unread_answers()
-        detail_answers = list_answer_ids(item, changes.keys)
-        reply = item_reply_chip(item, members, parked=parked and not asked_after_park,
-                                unread_answer=bool(detail_answers), open_question=open_question,
-                                unread_change=bool(change_answers))
-        saved.update(reply_chip=reply.value, reply_pill=reply_pill(item, reply) or "")
-        saved['change_answer_time'] = max((answer.time.timestamp() for answer in change_answers.values()), default=0)
         changes_html = render_item_changes(item, changes, change_card_browser(reading.root) if changes.items else None,
                                            change_answers, members)
         body = details(entry, local_today, secret, reviews, names,
-                       visibility, detail_answers, parking_label=parked_until,
+                       visibility, unread_answers, parking_label=parked_until,
                        schedule=schedule, mark=top_priority_mark(top_priority, members, item), progress=progress,
                        routing=the_list.ListQuestionRouting(members), changes_html=changes_html, change_keys=changes.keys,
                        change_read=change_read_data(change_answers))

@@ -3752,6 +3752,66 @@ window.fetch=()=>new Promise(resolve=>{
  check(change(1).querySelector('.review-box-meta .list-state')?.textContent==='Done','Works closes the card.');
 """)
 
+    def test_returned_linked_change_answer_matches_the_render_and_poll(self) -> None:
+        item = self.add('Check the returned change answer')
+        _, page, status = self.linked_change_records(item)
+        with patch.object(change_review, '_commit'):
+            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+        item = the_list.load(MORTY.id, item.id)
+        answer, = the_list.unread_answer_ids(item)
+        assert isinstance(answer, the_list.ReturnedAnswerId)
+        self.assertEqual(answer.source_key, 'sdlc/C1')
+
+        markup = without_scripts(list_page.render(status.root, include_counts=False, status=status,
+                                                  query='show=answered').decode())
+        row = re.search(rf'<tbody data-list-item[^>]+data-number="{item.number}"[^>]*>', markup)
+        assert row is not None
+        self.assertNotIn(' hidden', row[0])
+        self.assertIn('data-unread-answer="false"', row[0])
+        self.assertIn('data-unread-change="true"', row[0])
+        self.assertIn('data-reply-chip=""', row[0])
+        stamp = re.search(r'data-change-answer-time="([^"]+)"', row[0])
+        assert stamp is not None
+
+        action = list_page.action_state(MORTY.id, item, status=status)
+        poll = list_page.saved_action_state(MORTY.id, item.id, status=status, include_detail=True)
+        for reply in (action, poll):
+            self.assertEqual(reply['unread_answer'], 'false')
+            self.assertEqual(reply['reply_chip'], '')
+            self.assertEqual(reply.get('change_answer_time'), float(stamp[1]))
+
+    def test_closed_question_keeps_mark_read_for_a_linked_change_answer(self) -> None:
+        prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, f'question/{OWNER.id}/checked.md',
+            'initial', list_exchange.Direction.QUESTION_TO_NATE, 'Which width?', NOW, OWNER.id, list_exchange.Nate.USER,
+            list_exchange.ExchangeAnswer('Use 800 pixels.', NOW, list_exchange.AnswerRead.NOT_TRACKED))
+        with the_list.lock_exchange_source(prompt.source_key) as source:
+            row = the_list.file_exchanges(source, (prompt,), prompt.question, linked=the_list.NextNumber.AVAILABLE,
+                                          owner=OWNER.id, members=staff.snapshot())
+        item = the_list.load(row.keeper, f'L{row.number}')
+        _, page, status = self.linked_change_records(item)
+        with patch.object(change_review, '_commit'):
+            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            closed = the_list.close(row.keeper, item.id, 'The width works.', source=OWNER.name,
+                                    assigned_to=the_list.ListCloseCaller(OWNER, False))
+            answer, = the_list.unread_answer_ids(closed)
+            assert isinstance(answer, the_list.ReturnedAnswerId)
+            self.assertEqual(answer.source_key, 'sdlc/C1')
+
+            entry = list_page.ListRecord(row.keeper, closed)
+            detail = list_page.render_item_detail(status.root, entry, status=status, review_records={}).decode()
+            self.assertIn('value="read">Mark read</button>', detail)
+            fields = self.rendered_list_read(closed, status)
+            self.assertIn('change_read', fields)
+            _, saved = list_page.save_action(status.root, urlencode(fields), status, include_detail=True)
+
+        read = the_list.load(row.keeper, item.id)
+        self.assertEqual(read.state, the_list.ItemState.CLOSED)
+        self.assertFalse(the_list.unread_answer_ids(read))
+        assert saved is not None
+        self.assertEqual(saved.get('change_answer_time'), 0)
+
     def test_mark_read_of_a_linked_change_answer_keeps_a_waiting_item(self) -> None:
         item = self.add('Read the change answer', marks=frozenset({the_list.ItemMark.NEEDS_ME}))
         _, page, status = self.linked_change_records(item)
@@ -9997,7 +10057,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                                        question=True, marks=marks)
 
         self.assertIs(chip(states.WORKING, marks=frozenset({the_list.ItemMark.NEEDS_ME})), chips.ANSWERING)
-        self.assertIs(chip(states.WORKING, open_ask=True), chips.ANSWERING)
+        self.assertIs(chip(states.WORKING, open_ask=True), chips.QUESTION)
         for state, marks in ((states.NEW, the_list.NO_ITEM_MARKS), (states.WORKING, the_list.NO_ITEM_MARKS),
                              (states.SCHEDULED, the_list.NO_ITEM_MARKS),
                              (states.WORKING, frozenset({the_list.ItemMark.BLOCKED})),
@@ -10011,6 +10071,27 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                 self.assertIs(chip(state), chips.ANSWERED)
         self.assertIs(chip(states.CLOSED), chips.CLOSED)
         self.assertIs(chip(states.CLOSED, unread_answer=True), chips.CLOSED)
+
+    def test_an_open_ask_puts_a_question_item_that_awaits_a_reply_under_question(self) -> None:
+        root = self.root / 'reviews'
+        status = change_page.DeliveryStatus(root)
+        item = self.add('Check the layout', item_type=the_list.ItemType.QUESTION)
+        _ = list_page.submit(root, urlencode(self.fields(item, 'question', words='Does the layout fit?')), status)
+        _ = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.APPROVAL, target=OWNER.id,
+                             what='Use the layout.', why='The layout needs approval.', config=False,
+                             requester=MORTY.id, source='morty')
+        saved = the_list.load(MORTY.id, item.id)
+        self.assertTrue(the_list.has_open_question(saved))
+
+        markup = without_scripts(list_page.render(root, include_counts=False, status=status,
+                                                  query='show=question').decode())
+        self.assertRegex(markup, r'data-filter-value="question"[^>]*data-filter-count="1"')
+        self.assertRegex(markup, r'data-filter-value="answering"[^>]*data-filter-count="0"')
+        row = re.search(rf'<tbody data-list-item[^>]+data-number="{item.number}"[^>]*>', markup)
+        assert row is not None
+        self.assertNotIn(' hidden', row[0])
+        self.assertIn('data-reply-chip="question"', row[0])
+        self.assertEqual(list_page.action_state(MORTY.id, saved, status=status)['reply_chip'], 'question')
 
     def test_the_show_row_shows_question_chips_where_a_question_can_be(self) -> None:
         # nate, List 1037: with another Type, the Show row still shows a question chip that holds an item.
