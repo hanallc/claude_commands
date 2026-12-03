@@ -1452,6 +1452,12 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": worker_id}):
             path = self.paused_message("impl", "The implementation checks passed.",
                                        "--key", "worker-result:phase-65", "--once-per-key")
+        key = "review:interrupted-after-pause-write"
+        words = "Keep the border."
+        review = local_options(["--to", "session:recipient", "--from", "images", "--text", words,
+                                "--key", key, "--once-per-key", "--review-delivery"])
+        stop_in_child(lambda: send.send(review), send, "record_once", when="before")
+        self.assertEqual(send.send(review), send.Result("skipped", send.ONCE_ACCEPTED))
         self.assertEqual(self.relayed, [])
         resume = self.resume_recipient(row)
         self.assertEqual(send.send(resume).outcome, "sent")
@@ -1460,6 +1466,9 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(self.continuation_file().read_bytes(), path.read_bytes())
         self.assertIn(f"Sender native id: codex:{worker_id}", path.read_text(encoding="utf-8"))
         self.assertEqual(path.read_text(encoding="utf-8").count("The implementation checks passed."), 1)
+        self.assertEqual(self.continuation_file().read_text(encoding="utf-8").count(words), 1)
+        delivery = review_hold.PauseReviewDelivery(row.id, key)
+        self.assertEqual(review_hold.released_pause_reviews({delivery}, send.STATE), {delivery})
 
     def test_urgent_message_waits_and_arrives_with_the_continuation(self) -> None:
         row = self.pause_recipient(keep_workers=True)
@@ -1469,6 +1478,25 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(len(self.relayed), 1)
         self.assertEqual(self.continuation_file().read_bytes(), path.read_bytes())
         self.assertIn("URGENT: Read the new review finding.", path.read_text(encoding="utf-8"))
+
+    def test_review_delivery_receipt_requires_the_pause_file_for_its_words(self) -> None:
+        row = self.pause_recipient(keep_workers=True)
+        key = "review:" + "a" * 64
+        delivery = review_hold.PauseReviewDelivery(row.id, key)
+        missing = review_hold.PauseReviewDelivery(row.id, "review:" + "b" * 64)
+        _ = self.paused_message("images", "Keep the title.", "--urgent", "--review-delivery",
+                            "--key", key, "--recipient-key", row.id, "--repeat-minutes", "60")
+        for phase in ("held", "failed", "accepted"):
+            expected: set[review_hold.PauseReviewDelivery] = {delivery} if phase == "accepted" else set()
+            with self.subTest(phase=phase):
+                if phase == "failed":
+                    self.outcome = send.Result("failed", "fixture refused the continuation")
+                    self.assertEqual(send.send(self.resume_recipient(row)).outcome, "failed")
+                if phase == "accepted":
+                    self.outcome = send.Result("sent", "fixture accepted the continuation")
+                    self.assertEqual(send.send(self.resume_recipient(row)).outcome, "sent")
+                self.assertEqual(review_hold.released_pause_reviews({delivery, missing}, send.STATE), expected)
+        self.assertIn("Keep the title.", self.continuation_file().read_text(encoding="utf-8"))
 
     def test_normal_messages_wait_in_both_pause_modes(self) -> None:
         for keep_workers in (False, True):
@@ -1536,10 +1564,13 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(self.paused_message("linus", "Report before receipt recovery."), path)
         late = send.send(review)
         self.assertEqual(late.outcome, "kept")
+        receipt = review_hold.PauseReviewDelivery(row.id, "review:after-seal")
         self.assertEqual(send.pending("session:recipient"), "")
         assert resume.key is not None
         send.record_once(resume.key)
+        self.assertEqual(review_hold.released_pause_reviews({receipt}, send.STATE), set())
         self.assertEqual(send.send(resume), send.Result("skipped", send.ONCE_ACCEPTED))
+        self.assertEqual(review_hold.released_pause_reviews({receipt}, send.STATE), {receipt})
         self.assertEqual(len(self.relayed), 2)
         stored = sealed.read_text(encoding="utf-8")
         self.assertEqual(stored.count("Report before the continuation."), 1)

@@ -2081,6 +2081,34 @@ def remote_once_receipt(destination: OnceRemoteDestination, key: str) -> bool:
             and result.header.detail == ONCE_ACCEPTED)
 
 
+def pause_review_deliveries(text: str) -> set[review_hold.PauseReviewDelivery]:
+    rows = cast(object, json.loads(text))
+    if not isinstance(rows, list):
+        raise ValueError("Expected a list of pause deliveries.")
+    deliveries: set[review_hold.PauseReviewDelivery] = set()
+    for row in cast(list[object], rows):
+        if (not isinstance(row, list) or len(cast(list[object], row)) != 2
+                or not all(isinstance(field, str) for field in cast(list[object], row))):
+            raise ValueError("Expected a receiver and a review key.")
+        recipient, key = cast(list[str], row)
+        deliveries.add(review_hold.PauseReviewDelivery(recipient, key))
+    return deliveries
+
+
+def released_pause_reviews_on(host: str, deliveries: set[review_hold.PauseReviewDelivery]
+                              ) -> set[review_hold.PauseReviewDelivery]:
+    peer = machine_routes.machine_alias(host)
+    if isinstance(peer, machine_routes.MachineNameRefused):
+        return set()
+    command = ["ssh", "-o", "BatchMode=yes", peer.alias, f"{REMOTE} pause-review-receipts"]
+    rows = json.dumps(sorted((delivery.recipient, delivery.key) for delivery in deliveries))
+    try:
+        code, output, _ = run(command, rows, conf.read("send").number("remote_transport_seconds"))
+        return deliveries & pause_review_deliveries(output) if code == 0 else set()
+    except (OSError, ValueError):
+        return set()
+
+
 def repeat_window_applies(message: Message) -> bool:
     return message.message_kind is not review_hold.SessionMessageKind.USER_ANNOUNCEMENT
 
@@ -7241,7 +7269,10 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                     saved = review_hold.ReviewMessage(display, started.timestamp(),
                         delivery_preview(text, urgent=options.urgent), sender_native_id(stamp),
                         key=key or "", key_recipient=stable.value, once_per_key=options.once_per_key)
-                    pause_hold.keep((review_hold.PauseHeldMessage.incoming(saved),), started.timestamp())
+                    if message.review_delivery and saved.key.startswith("review:"):
+                        pause_hold.keep_review_delivery(saved, started.timestamp())
+                    else:
+                        pause_hold.keep((review_hold.PauseHeldMessage.incoming(saved),), started.timestamp())
                     record_acceptance(replace(message, to=stable.value), started)
                     result = Result("kept", f"{director.name} is paused; held in {pause_hold.path}")
                     address = f"{CODEX_PREFIX if isinstance(route, (CodexPaneRecipient, CodexSessionRecipient))
@@ -7725,6 +7756,10 @@ def main(argv: list[str]) -> int:
                 return EXIT["skipped"]
             print("PENDING: no durable acceptance receipt")
             return EXIT["pending"]
+        case ["pause-review-receipts"]:
+            deliveries = pause_review_deliveries(sys.stdin.read())
+            released = review_hold.released_pause_reviews(deliveries, STATE)
+            print(json.dumps(sorted((delivery.recipient, delivery.key) for delivery in released)))
         case ["pending", *named] if len(named) <= 1:
             try:
                 _ = pending(named[0] if named else None, emit=True)

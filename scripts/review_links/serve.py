@@ -1969,11 +1969,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return self.studio_avatar(route.path.removeprefix(f"{studio_page.AVATAR_PATH}/"))
         if route.path == images.PAGE_PATH:
             try:
-                requested = parse_qs(route.query).get('after-answer', [])
+                fields = parse_qs(route.query)
+                requested = fields.get('after-answer', [])
                 with server.staff_read_scope():
                     content = images.render(
                         server.delivery_status, held_bodies=lambda: server.send_holds.active_bodies(images.PAGE_PATH),
-                        handled_answers=lambda sequence: server.handled_image_requests(requested, sequence))
+                        handled_answers=lambda sequence: server.handled_image_requests(requested, sequence),
+                        draft_references=tuple(fields.get('draft', ())), pause_receipts=server.image_pause_receipts)
             except (OSError, ValueError) as error:
                 print(f"review-links images: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>The Mockups page is not available.</p>"))
@@ -4720,10 +4722,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.browser_failure(503, "Could not save the picture change. Try again.", error)
             return
         if isinstance(delivery, images.ImageAnswerSent):
-            result: dict[str, object] = {"state": "done"}
-            if delivery.draft_confirmed:
-                result["draft_confirmed"] = True
-            self.json_response(200, result)
+            self.json_response(200, {"state": "done"})
             return
         if self.headers.get(send_hold.REPLAY_HEADER) == "1" and isinstance(delivery, change_page.MessageDelivery):
             outcome = self.deliver_review(server, delivery, report_outcome=True)
@@ -5217,6 +5216,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 self.root / send_hold.HOLD_FOLDER, replay, record_replay=self.review_attempts.record_hold_replay,
                 tracked_paths=frozenset((images.PAGE_PATH, kill_action.PATH, version_notice.PATH)))
         self._image_request_lock: threading.Lock = threading.Lock()
+        self.image_pause_receipts: images.ImagePauseReceipts = images.ImagePauseReceipts()
         self._image_request_receipts: deque[tuple[str, int]] = deque(maxlen=256)
         self._image_requests_started: deque[str] = deque(maxlen=256)
         with self.list_store_access(wait=True):

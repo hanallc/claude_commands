@@ -71,6 +71,7 @@ class ImageAnswer(TypedDict):
     recipients: list[str]
     confirmed: list[str]
     pause_holds: NotRequired[list[str]]
+    pause_hosts: NotRequired[dict[str, str]]
 
 
 class ImageAnswers(ImageReference):
@@ -178,6 +179,14 @@ def read_answers(directory: Path, identity: str) -> ImageAnswers:
             if any(recipient not in saved["recipients"] for recipient in holds):
                 raise ValueError(f"{identity}: invalid image answer pause hold")
             saved["pause_holds"] = holds
+        if "pause_hosts" in fields or isinstance(fields.get("pause_holds"), dict):
+            hosts = fields.get("pause_hosts", fields.get("pause_holds"))
+            if not isinstance(hosts, dict):
+                raise ValueError(f"{identity}: invalid image answer pause hosts")
+            saved["pause_hosts"] = {
+                receiver: host for receiver, host in cast(dict[str, object], hosts).items()
+                if receiver in saved.get("pause_holds", ()) and isinstance(host, str)
+            }
         if "words" in fields:
             words = fields["words"]
             if not isinstance(words, str):

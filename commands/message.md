@@ -6,6 +6,16 @@ description: Read agent message rules and delivery.
 
 ## Sending
 
+<TurnTraffic>
+nate approved List 1671–1673 on 2026-12-02 at 18:23 EST. He said, "i think all of the turn traffic is using our agents too fast".
+
+1. Only the showrunner sends a fact to a producer. A unit does not also send it to the producer.
+2. Reply only with a new fact, a question, or a refusal. Skip replies that only say "recorded", "accepted", "relayed", or "thanks".
+3. Skip messages about time changes under 30 minutes unless they affect a producer's top priority item.
+
+Send faults, blocks, and nate's own words at once.
+</TurnTraffic>
+
 - **Use `send.py` for peer messages.** Run `~/.claude/scripts/lib/py ~/.claude/scripts/message/send.py`.
   A `Remote Control` row is on another machine.
   The sender hook refuses native `SendMessage` to another session, including urgent messages.

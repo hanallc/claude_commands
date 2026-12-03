@@ -67,6 +67,7 @@
     "account.claude2": 15,
     "account.claude6": 24,
     "account.claude7": 46,
+    "role.producer": 81,
     "role.worker": 12
   },
   "style_reader": {

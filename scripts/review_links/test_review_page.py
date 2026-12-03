@@ -6036,15 +6036,16 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
                     self.send_header('Location', review_page.legacy_url(route.path, route.query))
                     self.end_headers()
                     return
+                pasted_preview = bool(image) and route.path == pasted_image.PATH
                 self.send_response(200)
-                self.send_header('Content-Type', 'image/svg+xml' if route.path == '/fixture-image.svg'
-                                 else 'text/html; charset=utf-8')
+                self.send_header('Content-Type', 'image/png' if pasted_preview else
+                                 'image/svg+xml' if route.path == '/fixture-image.svg' else 'text/html; charset=utf-8')
                 self.end_headers()
                 if route.path == '/' and not route.query:
                     body = frame
                 elif reload_page and route.path == '/reload':
                     body = reload_page
-                elif image and route.path == '/fixture-image.svg':
+                elif pasted_preview or (image and route.path == '/fixture-image.svg'):
                     body = image
                 elif legacy_pages is not None and route.path == '/console/review.html':
                     show = parse_qs(route.query).get('show', ['open'])[0]
@@ -13548,9 +13549,17 @@ window.fetch=async()=>({headers:new Headers(),ok:true,text:async()=>MARKUP});
   const summary=waitingRow();
   for(const [name, reason] of [['Review row',summary?.querySelector('.review-waiting-why')],
     ['Review card',card.contentDocument.querySelector('.review-waiting-why')]]){
+   const link=reason?.querySelector('a[data-image-zoom]');
    if(reason?.textContent.trim()!==WAITING_WORDS ||
-      reason.querySelector('a[data-image-zoom] img')?.getAttribute('src')!==IMAGE_URL)
+      link?.querySelector('img')?.getAttribute('src')!==IMAGE_URL)
     failures.push(name+' must show the Waiting reason and an image preview: '+reason?.textContent);
+   const zoom=reason?.ownerDocument.querySelector('[data-image-zoom-dialog]');
+   link?.querySelector('img')?.click();
+   const photo=zoom?.querySelector('img');
+   if(!zoom?.open || photo?.src!==link?.href)
+    failures.push(name+' must open the Waiting image in the shared zoom.');
+   else await photo.decode();
+   if(zoom?.open) zoom.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',cancelable:true}));
   }
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -13559,7 +13568,8 @@ window.fetch=async()=>({headers:new Headers(),ok:true,text:async()=>MARKUP});
             'WAITING_WORDS', json.dumps(waiting_words)).replace(
             'IMAGE_URL', json.dumps('/console/pasted-image?name=' + image_name))
         markup = browser_pages(snapshot, ('open',))['open'].replace('</body>', probe + '</body>')
-        self.assertEqual(self.firefox_probe_results(pasted_image.with_assets(markup.encode())), [[]])
+        page = page_frame.with_zoom(pasted_image.with_assets(markup.encode()))
+        self.assertEqual(self.firefox_probe_results(page, image=base64.b64decode(PNG)), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_review_uses_the_shared_status_with_the_real_loader(self) -> None:

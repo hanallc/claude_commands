@@ -121,15 +121,21 @@ class PastedImageTests(unittest.TestCase):
  const zoom = document.querySelector('[data-image-zoom-dialog]');
  const level = () => zoom?.querySelector('[data-image-zoom-level]').textContent;
  const press = key => zoom?.dispatchEvent(new KeyboardEvent('keydown', {key, bubbles: true, cancelable: true}));
- link?.click();
- check(zoom?.open && zoom.querySelector('img').src === link?.href && level() === 'Fit',
-       'a click opens the shared zoom at Fit');
- press('+');
- check(level() === '1.5×', 'the + key magnifies one step');
- press('-');
- check(level() === 'Fit', 'the - key makes it smaller');
- press('Escape');
- check(!zoom?.open && document.activeElement === link, 'Escape closes the zoom and returns focus to the preview');
+ const waiting = document.createElement('div');
+ waiting.innerHTML = window.pasteImageWords.render('Check the legend.\nImage: __CODE_PATH__', text => text);
+ document.body.append(waiting);
+ for (const [name, previewLink] of [['Editor', link], ['Waiting reason', waiting.querySelector('a')]]) {
+  previewLink?.click();
+  check(zoom?.open && zoom.querySelector('img').src === previewLink?.href && level() === 'Fit',
+        name + ': a click opens the shared zoom at Fit');
+  press('+');
+  check(level() === '1.5×', name + ': the + key magnifies one step');
+  press('-');
+  check(level() === 'Fit', name + ': the - key makes it smaller');
+  press('Escape');
+  check(!zoom?.open && document.activeElement === previewLink, name + ': Escape returns focus to the preview');
+ }
+ waiting.remove();
  paste(title, png);
  await new Promise(r => setTimeout(r, 50));
  check(title.value === '' && posts.length === 1, 'a box without the mark takes no image');

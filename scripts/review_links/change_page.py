@@ -40,7 +40,7 @@ from scripts.agents import remote
 from scripts.lib import build_folders, process_start
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.file_lock import LockResult
-from scripts.message import send_result
+from scripts.message import review_hold, send_result
 from scripts.production import change_review as change_review
 from scripts.production import investigation, proposal_issue, session_staff, unit_lookup, record_store
 from scripts.production.issues import Issue
@@ -2534,8 +2534,11 @@ class UnprovedDelivery:
     reason: str
 
 
+@dataclass(frozen=True)
 class WordsHeldWhilePaused(UnprovedDelivery):
     """The pause hold accepted the words."""
+
+    location: review_hold.PauseLocation
 
 
 type StaffSendResult = Literal["skipped", "pending"] | WordsHeldWhilePaused | None
@@ -2549,11 +2552,16 @@ def console_words_outcome(recipient: str, sender: str, message: str, key: str, r
         recipient, sender, message, *options, *review_send_options(key, recipient_key, urgent=True))
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
         header = outcome.header
-        detail = header.detail.partition(": ")[2] if header.detail.startswith("on ") else header.detail
+        detail = header.detail
+        location: review_hold.PauseLocation = review_hold.LocalPauseHold()
+        if detail.startswith("on "):
+            host, separator, detail = detail[3:].partition(": ")
+            location = (review_hold.PeerPauseHold(host) if host and separator
+                        else review_hold.UnknownPauseLocation())
         if header.outcome == "kept":
             member, _, path = detail.partition("; held in ")
             if member.endswith(" is paused") and path:
-                return WordsHeldWhilePaused("The message is still held."), error
+                return WordsHeldWhilePaused("The message is still held.", location), error
             return UnprovedDelivery("The message is still held."), error
         if header.outcome == "skipped":
             if " is already held for " in detail:
@@ -3090,7 +3098,7 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
                       pause: float, *, key: str,
                       skipped: set[staff.StaffId] | None = None,
                       pending_recipients: set[staff.StaffId] | None = None,
-                      paused_recipients: set[staff.StaffId] | None = None,
+                      paused_recipients: dict[staff.StaffId, review_hold.PauseLocation] | None = None,
                       errors: tuple[type[Exception], ...] = SEND_ERRORS,
                       confirm: bool = False) -> list[DeliveryFailure]:
     """Retry only failed sends. The sender keeps queued and unconfirmed sends."""
@@ -3104,7 +3112,7 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
             try:
                 result = send_to_staff(target, sender, message() if callable(message) else message, key=key)
                 if isinstance(result, WordsHeldWhilePaused) and paused_recipients is not None:
-                    paused_recipients.add(target)
+                    paused_recipients[target] = result.location
                 elif result == "pending" or isinstance(result, WordsHeldWhilePaused):
                     if confirm:
                         failures.append(UnconfirmedDelivery(target, "The sender has not confirmed delivery."))
