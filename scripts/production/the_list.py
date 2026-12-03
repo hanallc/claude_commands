@@ -1882,6 +1882,12 @@ def _log_line(value: str, name: str) -> None:
         raise ListError(f"{name} must have one nonempty line")
 
 
+def _validate_log_source(source: str) -> None:
+    _log_line(source, "source")
+    if " — " in source:
+        raise ListError("A log source cannot contain its separator.")
+
+
 _SOURCE_CLOCK = re.compile(r"(?:^|(?<=[\s,]))(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:[.,]\d+)?)?"
                            + r"(?: [A-Z]{2,6}|Z| ?[+-]\d{2}(?::?\d{2})?)?$")
 
@@ -2240,9 +2246,8 @@ def _validate(item: ListItem) -> None:
             _log_line(change.what, "log text")
         if isinstance(change.what, PageActivity):
             _validate_page_source(change.source)
-        _log_line(change.source, "source")
-        if " — " in change.source or change.time.utcoffset() is None:
-            raise ListError("a log source cannot contain its separator; its time must have a time zone")
+        _validate_log_source(change.source)
+        _validate_time(change.time)
 
 
 def _dependencies(value: object) -> tuple[ItemDependency, ...]:
@@ -7739,6 +7744,7 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
           schedule_scope: ScheduleScope = ScheduleScope.UNSPECIFIED,
           expected_schedule: ScheduleExpectation | UseCurrentSchedule = UseCurrentSchedule.AT_WRITE) -> ListItem:
     _validate_closing_words(words)
+    _validate_log_source(source)
     studio_remove = isinstance(notice, PageItemNotice) and notice.action == "remove"
 
     def save_close(action: CloseWithoutRunSkip | SkipScheduledQuestionRun = CloseWithoutRunSkip.ORDINARY) -> ListItem:
