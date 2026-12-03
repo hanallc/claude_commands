@@ -29,7 +29,7 @@ import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Callable, Generator
+from collections.abc import Buffer, Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -3953,6 +3953,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
               mock.patch.object(unit_lookup, "checked_conversation",
                                 return_value=unit_lookup.ProvedAbsentUnit())):
             result = self.send("--to", "staff:offline", "--key", "unproved", "--text", "Do not enqueue.")
+        self.assertIsInstance(result, send.RecipientNotReached)
         self.assertEqual(result.outcome, "failed")
         self.assertIn("registry is unreadable", result.detail)
         self.assertEqual(self.relayed, [])
@@ -3966,6 +3967,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                                 return_value=unit_lookup.UnknownUnit("cannot read pane evidence: ENOENT")) as check,
               mock.patch.object(send, "relay") as relay):
             result = self.send("--to", address, "--key", "race", "--text", "private body")
+        self.assertIsInstance(result, send.RecipientNotReached)
         self.assertEqual(result.outcome, "failed")
         check.assert_called_once()
         relay.assert_not_called()
@@ -4844,6 +4846,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             ("proxy", "fixture proxy error"),
             ("command", "fixture relay command error"),
             ("write", "fixture recipient write error"),
+            ("prefix-write", "fixture recipient write error"),
+            ("zero-byte-prefix", "fixture recipient write error"),
             ("exit-before-write", "once relay before the socket write"),
             ("exit-after-incomplete-frame", "once relay after an incomplete frame"),
             ("exit-after-final-write-marker", "once relay after saving the final write marker"),
@@ -4870,7 +4874,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         options = local_options(["--to", address, "--key", fault, "--timeout", "3",
                                  "--from", "fixture", "--summary", "Notice", "--text", f"Notice for {fault}"]
                                 + (["--review-delivery"] if review_rejection else [])
-                                + (["--once-per-key"] if stopped else ["--repeat-minutes", "30"]))
+                                + (["--once-per-key"] if stopped or fault in ("prefix-write", "zero-byte-prefix")
+                                   else ["--repeat-minutes", "30"]))
         transcript = self.root / f"{recipient}.jsonl"
         inbox = self.root / f"{recipient}.inbox"
         batch_key = review_hold.BatchRecipientKey(recipient)
@@ -4893,6 +4898,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
         accepted: list[bytes] = []
         accept, sendall = socket.socket.accept, socket.socket.sendall
+        send_chunk = socket.socket.send
+        prefix_started = False
 
         def fail_proxy_accept(connection: socket.socket) -> tuple[socket.socket, object]:
             if connection is listener:
@@ -4904,6 +4911,15 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 sendall(connection, data[:1], flags)
                 raise BrokenPipeError("fixture recipient write error")
             sendall(connection, data, flags)
+
+        def interrupt_prefix(connection: socket.socket, data: Buffer, flags: int = 0) -> int:
+            nonlocal prefix_started
+            if not isinstance(data, memoryview):
+                return send_chunk(connection, data, flags)
+            if fault == "zero-byte-prefix" or prefix_started:
+                raise BrokenPipeError("fixture recipient write error")
+            prefix_started = True
+            return send_chunk(connection, data[:1].tobytes(), flags)
 
         def launch(command: list[str], prompt: str, _timeout: float, _env: dict[str, str] | None,
                    _cwd: Path | None, *, fault: str = "") -> tuple[int | None, str, str]:
@@ -4940,7 +4956,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     return (None if fault else 0), stream(INIT, request_call, answer(OK)), ""
                 if fault not in ("empty-timeout", "accept"):
                     self.assertEqual(client.recv(1), b"")
-                if fault == "write":
+                if fault in ("write", "prefix-write"):
                     peer.settimeout(3)
                     self.assertEqual(peer.recv(1), wire[:1])
                 else:
@@ -4995,9 +5011,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                         self.assertEqual(send.read_queue(queue), [])
                         self.assertEqual(accepted, [])
                         return
-                    stop_in_child(lambda: send.send(options), socket.socket, "sendall", argument=1,
-                                  when="before" if fault == "exit-before-write" else "after",
-                                  matches=lambda data: isinstance(data, bytearray))
+                    stop_in_child(lambda: send.send(options), send.RelayRecipientWrite, "send_prefix",
+                                  when="before" if fault == "exit-before-write" else "after")
                     self.assertEqual(send.send(options).outcome, "sent", detail)
                     self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
                 self.assertEqual(len(accepted), 1)
@@ -5021,6 +5036,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                                                               side_effect=OSError("fixture proxy error")))
                 if fault == "write":
                     _ = faults.enter_context(mock.patch.object(socket.socket, "sendall", new=interrupt_recipient_write))
+                if fault in ("prefix-write", "zero-byte-prefix"):
+                    _ = faults.enter_context(mock.patch.object(socket.socket, "send", new=interrupt_prefix))
                 first = send.send(options)
             self.assertIn(detail, first.detail)
             initial_writes = 1 if review_rejection or fault in ("confirmed-timeout", "forwarded-timeout") else 0
@@ -5032,7 +5049,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     self.assertEqual(send.send(options).outcome, "skipped")
                 blocked.assert_not_called()
                 return
-            if fault in ("write", "forwarded-timeout"):
+            if fault in ("write", "prefix-write", "forwarded-timeout"):
                 self.assertIsInstance(first, send.UncertainRelayDelivery)
                 self.assertEqual(first.outcome, "failed")
                 self.assertEqual(send.read_queue(queue), [])
@@ -5045,6 +5062,10 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 blocked.assert_not_called()
                 return
             self.assertNotIsInstance(first, send.UncertainRelayDelivery)
+            if fault == "exit":
+                self.assertIsInstance(first, send.RecordedDeliveryAcceptance)
+            elif not review_rejection:
+                self.assertIsInstance(first, send.RecipientNotReached)
             if fault in ("setup", "submit"):
                 with listener.accept()[0] as closed:
                     closed.settimeout(3)
@@ -6637,6 +6658,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             return send.ConfirmedSocketMiss("queued", "ENOENT")
         with mock.patch.object(send, "relay", relay):
             result = send.send(local_options(["--to", address, "--from", "survey", "--text", "reply"]))
+        self.assertIsInstance(result, send.ConfirmedSocketMiss)
         self.assertEqual(result.outcome, "queued")
         self.assertIn("ENOENT", result.detail)
         self.assertEqual([path.name for path in (self.root / "queue").iterdir()], ["session-recipient.jsonl"])
@@ -9586,7 +9608,7 @@ class ReadRelayTests(ShutdownTestCase):
         events = stream(INIT, call("changed", target="session:first"), call(STAND_IN, "t2", target="session:second"))
         refused = send.RefusedRelayRequest("failed", "the relay tool call has no approval")
         for forward, expected in (
-            (send.RelayRequestNotForwarded(), send.Result("failed", "2 SendMessage calls")),
+            (send.RelayRequestNotForwarded(), send.RecipientNotReached("failed", "2 SendMessage calls")),
             (refused, refused),
             (send.RelayRequestInterrupted("write interrupted"),
              send.UncertainRelayDelivery("failed", "write interrupted; delivery unconfirmed")),
@@ -9630,7 +9652,7 @@ class ReadRelayTests(ShutdownTestCase):
         for forward, expected in (
             (send.RelayRequestForwarded("t3", "hello"),
              send.UncertainRelayDelivery("failed", "2 SendMessage calls; delivery unconfirmed")),
-            (send.RelayRequestNotForwarded(), send.Result("failed", "2 SendMessage calls")),
+            (send.RelayRequestNotForwarded(), send.RecipientNotReached("failed", "2 SendMessage calls")),
             (self.FORWARDED, send.UncertainRelayDelivery("failed", "matched two sessions; delivery unconfirmed")),
         ):
             with self.subTest(forward=forward):
