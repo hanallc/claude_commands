@@ -960,6 +960,25 @@ class ChangePageTests(unittest.TestCase):
         self.assertLess(indices.index(newest_ask), indices.index(first_ask))
         self.assertEqual(indices.index(late_answer), indices.index(first_ask) + 1)
 
+    def test_review_card_keeps_the_base_layout_for_on_time_answers(self) -> None:
+        key = self.file_user_question()
+        status = change_page.DeliveryStatus(self.root)
+        for words, answer in (("Which layout fits?", "The wide layout fits."),
+                              ("Who reviewed it?", "The owner reviewed it.")):
+            identifier, _ = self.ask_for_reply_recovery(key, status, words, record_reference=True)
+            with patch.object(answer_sources, "file_saved_question"):
+                self.assertTrue(change_page.answer_item(key, answer, identifier, status))
+
+        _ = change_page.console_folder(self.root)
+        snapshot = review_page.build_snapshot(self.root)
+        card = snapshot.body(key)
+        # The base card renders all log rows in reverse order.
+        with patch.object(review_page, "question_log_replies", return_value={}):
+            base_card = snapshot.body(key)
+        indices = [int(match[1]) for match in re.finditer(rb'data-log-index="(\d+)"', base_card)]
+        self.assertEqual(indices, list(reversed(range(len(snapshot.records[key].log)))))
+        self.assertEqual(card, base_card)
+
     def test_review_card_pairs_an_old_late_reply_from_the_saved_exchange(self) -> None:
         key = self.file_user_question()
         status = change_page.DeliveryStatus(self.root)
@@ -1213,6 +1232,37 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(status.slots(delivery.page, delivery.row).question,
                          change_page.OpenQuestion(latest, prompt, change_page.NoDelivery()))
         self.assertEqual(delivery.page.review_list.read_bytes(), before)
+
+    def test_legacy_reply_uses_the_earlier_slot_when_two_asks_have_the_same_words(self) -> None:
+        key = self.file_user_question()
+        status = change_page.DeliveryStatus(self.root)
+        words, answer = "Which layout fits?", "The wide layout fits."
+        earlier, _ = self.ask_for_reply_recovery(key, status, words)
+        latest, delivery = self.ask_for_reply_recovery(key, status, words)
+        slots = status.slots(delivery.page, delivery.row)
+        self.assertEqual(slots.earlier_questions[earlier], words)
+
+        self.assertTrue(change_page.answer_item(key, answer, earlier, status))
+        self.assertFalse(change_page.answer_item(key, answer, earlier, status))
+        record = update_registration.read_question_record(delivery.page.review_list)
+        self.assertEqual([(pair.get("question_id"), pair["reply"]) for pair in record.item.get("followups", [])],
+                         [(earlier, answer)])
+        self.assertIn("followup", record.item)
+        self.assertEqual(status.slots(delivery.page, delivery.row).question,
+                         change_page.OpenQuestion(latest, words, change_page.NoDelivery()))
+
+        current_answer = "The compact layout fits."
+        arguments = shlex.split(delivery.message.splitlines()[-1])[2:]
+        self.assertEqual(arguments[arguments.index("--question") + 1], latest)
+        arguments[arguments.index("--text") + 1] = current_answer
+        with patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)}):
+            self.assertEqual(change_page.main(arguments), 0)
+        record = update_registration.read_question_record(delivery.page.review_list)
+        self.assertEqual([(pair.get("question_id"), pair["reply"]) for pair in record.item.get("followups", [])],
+                         [(earlier, answer), (latest, current_answer)])
+        self.assertNotIn("followup", record.item)
+        self.assertEqual(status.slots(delivery.page, delivery.row).question,
+                         change_page.AnsweredQuestion(latest, words, current_answer))
 
     def test_legacy_reply_uses_the_current_command_when_two_asks_have_the_same_words(self) -> None:
         key = self.file_user_question()

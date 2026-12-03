@@ -920,7 +920,8 @@ The `answer-question` command rereads the selected Question file before draft re
 The command checks the record owner and the saved ID and refuses an unreadable target.
 A reply to an earlier Ask question keeps the latest question open.
 The native Question identifies the pending Ask if a stop advances the delivery slot before the Question save.
-The Review card places a tracked reply below its Ask by ID.
+The Review card shows on-time replies above their Asks in newest-first order.
+The card places a late reply below its Ask.
 For older replies, Review uses the saved exchange and any saved reply position.
 An older reply with an ID and no position goes after the other replies to its Ask.
 Review preserves the Ask words, including a first line that starts with `For:`.
@@ -930,6 +931,7 @@ A delayed message for a superseded Ask includes its original command and the sup
 A delayed message for a closed Question gives the closure notice and omits the reply command.
 A pending Studio delivery alert checks whether the Question is closed before it sends.
 For a closed Question, the alert gives the closure notice and omits the reply command.
+If the check cannot read the Question, Studio logs the error and continues with the next alert.
 If Studio cannot read the Question, it records the failure and keeps the Ask for retry.
 Review uses sent, queued and kept entries to recover an earlier Ask.
 A recorded Ask ID identifies the Ask even if other Asks have the same words.
@@ -937,6 +939,7 @@ For a legacy entry without a recorded ID, Review renders each saved Ask with the
 The comparison includes the Ask words, the command, and any delayed delivery notice. It normalizes whitespace.
 If no Ask matches, Review compares the original Ask text with the full message and then without the first routing line.
 If more than one Ask matches at one step, Review uses the current Ask when its ID and exact text match the delivery slot.
+If two legacy Asks have the same words, an earlier slot with the requested ID can identify the reply.
 Review refuses a legacy reply if it cannot identify one Ask.
 Review skips the write if that Ask already has the same answer, including a legacy answer without an ID.
 Ordinary reminders serve the owner's session; Review excludes them from items and counts.

@@ -1704,9 +1704,17 @@ def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str) -> str:
                        +html.escape(words)+' <small>— '+actor+'</small></span></li>')
     if not isinstance(item.source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
         return ''.join(reversed(rows.values()))
+    asks = change_page.native_asks(item.log)
+    display_copies = {copy.log_index for copy in item.followup_log_copies}
     replies: dict[int, list[str]] = {}
     for answer, ask in question_log_replies(item, item.source.record).items():
-        if ask in rows and answer in rows:
+        if ask not in rows or answer not in rows:
+            continue
+        if answer in display_copies:
+            late = any(index > ask and item.log[index].time <= item.log[answer].time for index in asks)
+        else:
+            late = any(ask < index < answer for index in asks)
+        if late:
             replies.setdefault(ask, []).append(rows.pop(answer))
     return ''.join(rows[index] + ''.join(replies.get(index, [])) for index in reversed(rows))
 

@@ -1666,7 +1666,12 @@ class DeliveryStatus:
                         self.journal_unrouted_studio_alert(path, alert)
                         retry = True
                         continue
-                    message = current_studio_alert_message(message, Path(saved["review_list"]))
+                    try:
+                        message = current_studio_alert_message(message, Path(saved["review_list"]))
+                    except OSError as error:
+                        print(f"review-links delivery alert {path.name}: {error}", file=sys.stderr)
+                        retry = True
+                        continue
                     studio = True
                 else:
                     recipients = (alert["recipient"],)
@@ -4191,7 +4196,7 @@ def native_asks(events: tuple[review_events.ReviewLog, ...]) -> dict[int, str]:
 
 
 def sent_native_question(record: update_registration.QuestionRecord, key: str, question_id: str,
-                         members: staff.StaffSnapshot, slot: OpenQuestion | AnsweredQuestion | NoQuestion
+                         members: staff.StaffSnapshot, slots: DeliverySlots
                          ) -> DeliveredNativeAsk | NoQuestion:
     """Recover an earlier Ask from its accepted Review message."""
     from scripts.message.review_hold import message_state_directory
@@ -4250,9 +4255,13 @@ def sent_native_question(record: update_registration.QuestionRecord, key: str, q
             raise question_record.AnswerRefused("The delivered question does not match any saved Ask.")
         if len(matches) > 1:
             latest = max(asks)
+            slot = slots.question
+            earlier = slots.earlier_questions.get(question_id)
             if (isinstance(slot, (OpenQuestion, AnsweredQuestion)) and slot.question_id == question_id
                     and latest in matches and slot.text == asks[latest]):
                 matches = [latest]
+            elif earlier is not None and any(asks[index].split() == earlier.split() for index in matches):
+                return NoQuestion()
             else:
                 raise question_record.AnswerRefused("The delivered question matches more than one saved Ask.")
     else:
@@ -4269,7 +4278,7 @@ def sent_native_question(record: update_registration.QuestionRecord, key: str, q
             if start < positions.get(str(index), -1) < end and exchange["followup"].split() == prompt.split():
                 saved_id = exchange.get("question_id", "")
                 if saved_id and saved_id != question_id:
-                    raise question_record.AnswerRefused("The matching Ask already has a reply under a different ID.")
+                    continue
                 return DeliveredNativeAsk(AnsweredQuestion(question_id, exchange["followup"], exchange["reply"]), start)
     superseded = "Superseded followup: " + " ".join(prompt.split())
     pending = record.item.get("followup")
@@ -4289,15 +4298,15 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
     from scripts.review_links.answer_sources import file_saved_question
 
     recovered_record: update_registration.QuestionRecord | None = None
-    recovered_slot: OpenQuestion | AnsweredQuestion | NoQuestion = NoQuestion()
+    recovered_slots: DeliverySlots | None = None
     recovered: DeliveredNativeAsk | NoQuestion = NoQuestion()
 
     def delivered_ask(current: update_registration.QuestionRecord, slots: DeliverySlots) -> DeliveredNativeAsk | NoQuestion:
-        nonlocal recovered_record, recovered_slot, recovered
-        if current != recovered_record or slots.question != recovered_slot:
-            recovered = sent_native_question(current, key, question_id, members, slots.question)
+        nonlocal recovered_record, recovered_slots, recovered
+        if current != recovered_record or slots != recovered_slots:
+            recovered = sent_native_question(current, key, question_id, members, slots)
             recovered_record = current
-            recovered_slot = slots.question
+            recovered_slots = slots
         return recovered
 
     def reply_target(current: update_registration.QuestionRecord, slots: DeliverySlots) -> OpenQuestion | AnsweredQuestion:
@@ -4353,7 +4362,7 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
             if position < 0 and len(candidates) > 1:
                 if latest_slot:
                     position = candidates[-1]
-                else:
+                elif question_id not in slots.earlier_questions:
                     raise question_record.AnswerRefused("The delivered question matches more than one saved Ask.")
             # A stopped save can advance the slot before it saves the native Ask.
             latest = (pending is not None and pending["text"].split() == question.text.split()

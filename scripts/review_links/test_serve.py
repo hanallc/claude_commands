@@ -12397,6 +12397,37 @@ addEventListener('DOMContentLoaded', async () => {
     def test_studio_alert_omits_the_command_after_the_question_closes(self) -> None:
         self.check_studio_ask_recovery("pending-alert")
 
+    def test_pending_studio_alert_with_a_missing_question_does_not_block_the_next_alert(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
+        delivery = self.save_studio_question_for_recovery(case, key, row, "question", "Does the wide layout fit?")
+        with (patch.object(change_page, "send_to_staff", return_value="pending"),
+              patch.object(change_page, "studio_alert_targets", return_value=())):
+            self.assertIsInstance(change_page.deliver_with_outcome(delivery, case.status), change_page.DeliveryUnconfirmed)
+        fields = case.status.closeout_fields(delivery.page, delivery.row)
+        first, = fields.get("pending_alerts", [])
+        self.assertIn("answer-question", first["message"])
+        team = fixture_member("showrunner", name="alert-team")
+        second = change_page.PendingDeliveryAlert(recipient=team.id, message="Another delivery failed.")
+        fields["pending_alerts"] = [first, second]
+        path = case.status.closeout_path(delivery.page, delivery.row)
+        case.status.write_closeout(path, fields)
+        source = delivery.page.review_list
+        moved = source.with_suffix(".moved")
+        _ = source.rename(moved)
+        try:
+            with (patch.object(change_page, "studio_alert_targets", return_value=(team.id,)),
+                  patch.object(change_page, "send_to_staff", return_value=None) as sent,
+                  redirect_stderr(StringIO()) as errors):
+                case.status.send_pending_alerts(path)
+            sent.assert_called_once_with(team.id, change_page.SENDER, second["message"], key="", purpose="alert")
+            lines = errors.getvalue().splitlines()
+            self.assertEqual(len(lines), 1, lines)
+            self.assertIn(source.name, lines[0])
+            self.assertEqual(case.status.closeout_fields(delivery.page, delivery.row).get("pending_alerts"), [first])
+        finally:
+            _ = moved.rename(source)
+
     def save_studio_question_for_recovery(self, case: test_review_page.ReviewPageTests, key: str,
                                           row: list_page.ListRecord, action: Literal["question", "answer"],
                                           words: str) -> change_page.MessageDelivery:
@@ -12514,10 +12545,12 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertIsInstance(change_page.deliver_with_outcome(first, case.status), change_page.DeliveryUnconfirmed)
         pending.assert_called_once()
         self.assertIn(first_id, cast(str, pending.call_args.args[2]).splitlines()[-1])
-        current = self.save_studio_question_for_recovery(case, key, row, "question", current_words)
         with patch.object(change_page, "send_to_staff", return_value=None) as sent:
-            self.assertIsInstance(change_page.deliver_with_outcome(current, case.status), change_page.DeliveryConfirmed)
-            if mode != "open":
+            current = first
+            if mode != "new-alert":
+                current = self.save_studio_question_for_recovery(case, key, row, "question", current_words)
+                self.assertIsInstance(change_page.deliver_with_outcome(current, case.status), change_page.DeliveryConfirmed)
+            if mode == "pending-alert":
                 final = self.save_studio_question_for_recovery(case, key, row, "answer", "Use the wide layout.")
                 self.assertIsInstance(change_page.deliver_with_outcome(final, case.status), change_page.DeliveryConfirmed)
                 self.assertEqual(update_registration.read_question_record(first.page.review_list).status, "closed")
@@ -12526,15 +12559,22 @@ addEventListener('DOMContentLoaded', async () => {
             sent.reset_mock()
             restarted = change_page.DeliveryStatus(case.status.root)
             if mode == "new-alert":
+                def close_during_send(_recipient: staff.StaffId, _sender: str, message: str, **_options: str) -> None:
+                    self.assertIn(first_words, message)
+                    self.assertEqual(message.splitlines()[-1], change_page.reply_command(key, first_id))
+                    record = update_registration.read_question_record(first.page.review_list)
+                    self.assertEqual(record.status, "open")
+                    update_registration.write_question_record(replace(record, status="closed"))
+                    raise RuntimeError("The owner is offline.")
+
                 with patch.object(change_page, "studio_alert_targets", return_value=()):
-                    sent.side_effect = RuntimeError("The owner is offline.")
+                    sent.side_effect = close_during_send
                     change_page.recover_question_answers(restarted)
                 sent.assert_called_once()
                 alert, = restarted.closeout_fields(first.page, first.row).get("pending_alerts", [])
-                for message in (alert["message"], cast(str, sent.call_args.args[2])):
-                    self.assertIn(first_words, message)
-                    self.assertIn("This question no longer accepts a reply.", message)
-                    self.assertNotIn("answer-question", message)
+                self.assertIn(first_words, alert["message"])
+                self.assertIn("This question no longer accepts a reply.", alert["message"])
+                self.assertNotIn("answer-question", alert["message"])
                 return
             if mode == "pending-alert":
                 team = fixture_member("showrunner", name="alert-team")
