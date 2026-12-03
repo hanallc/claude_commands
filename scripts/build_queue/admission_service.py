@@ -2577,6 +2577,15 @@ def is_mac_linux_guest(destination: placement.PlacementDestination) -> bool:
     return destination.provider == "ssh" and destination.target == "mac-linux"
 
 
+def _mac_busy_refused_at(destination: placement.PlacementDestination,
+                         report: placement.TerminalAttemptReport | placement.NoTerminalReport) -> float | None:
+    if (destination.provider == "mac" and isinstance(report, placement.TerminalAttemptReport)
+            and isinstance(report.outcome, (placement.PrelaunchRefused, placement.AttemptDeclined))
+            and report.outcome.reason == "busy"):
+        return report.received_at
+    return None
+
+
 def _placement_history_applies(saved: records.SavedPlacementAssignment, request: wire.PlacementRequest) -> bool:
     """Keep a cancelled guest's retry decision with its coordinator after settlement."""
     assignment = saved.assignment
@@ -7092,7 +7101,7 @@ done
         return placement.EvidenceNeeded(reason)
 
     def _candidate_eligibility(self, request: wire.PlacementRequest, keys: PlacementEvidenceKeys,
-                               mac_busy_refusals: Mapping[str, float] | None = None
+                               mac_busy_refusals: Mapping[str, float]
                                ) -> tuple[tuple[placement.CandidateEligibility, ...], placement.ResourceHolder,
                                           dict[placement.PlacementDestination, placement.ResourceHolder]]:
         result: list[placement.CandidateEligibility] = []
@@ -7128,7 +7137,7 @@ done
                 if (isinstance(retry, RetryAfterAvailability) and isinstance(evidence, placement.FreshHostEvidence)
                         and isinstance(permitted, placement.AllowedHost) and evidence.observed_at <= retry.declined_at):
                     permitted = self._wait_for_new_host_evidence(evidence.key, "provider availability predates the decline")
-                if (destination.provider == "mac" and mac_busy_refusals is not None
+                if (destination.provider == "mac"
                         and (refused_at := mac_busy_refusals.get(destination.host)) is not None
                         and not isinstance(evidence, placement.EvidenceNeeded) and evidence.observed_at <= refused_at):
                     if isinstance(evidence, placement.FreshHostEvidence):
@@ -7281,12 +7290,9 @@ done
             destination = saved.assignment.destination
             if destination.provider == "local":
                 continue
-            report = saved.terminal_report
-            if (destination.provider == "mac" and saved.state == placement.ClosedAssignment("busy")
-                    and isinstance(report, placement.TerminalAttemptReport)
-                    and isinstance(report.outcome, placement.PrelaunchRefused) and report.outcome.reason == "busy"):
+            if (refused_at := _mac_busy_refused_at(destination, saved.terminal_report)) is not None:
                 host = destination.host
-                mac_busy_refusals[host] = max(mac_busy_refusals.get(host, report.received_at), report.received_at)
+                mac_busy_refusals[host] = max(mac_busy_refusals.get(host, refused_at), refused_at)
             submitted = self.placement_requests.get(saved.assignment.episode)
             if submitted is not None and (submitted.episode in self.current_assignments
                     or self._placement_waiting(submitted)):
@@ -8253,6 +8259,16 @@ done
             return True
         return holder.pid in gate.process_tree({owner.pid: owner.start_time}, processes)
 
+    def _refresh_after_mac_busy_refusal(self, destination: placement.PlacementDestination,
+                                        report: placement.TerminalAttemptReport) -> None:
+        if _mac_busy_refused_at(destination, report) is None:
+            return
+        workers = {reader.worker for key, reader in self.host_readers.items()
+                   if key.destination.provider == "mac" and key.destination.host == destination.host}
+        for worker in workers:
+            # Keep the refresh due if a probe started before the refusal.
+            worker.expedite_all()
+
     def _close_placement(self, saved: records.SavedPlacementAssignment, reason: str,
                          retry: placement.RetryDecision, *, persist_change: bool = True) -> None:
         self._schedule_pass()
@@ -8274,12 +8290,6 @@ done
         worker = self.host_targets.get((destination.provider, destination.target))
         if worker is not None:
             worker.forget_dispatch(key)
-            report = saved.terminal_report
-            if (current and destination.provider == "mac" and reason == "busy"
-                    and isinstance(report, placement.TerminalAttemptReport)
-                    and isinstance(report.outcome, placement.PrelaunchRefused) and report.outcome.reason == "busy"):
-                # Keep the refresh due when a probe started before the refusal.
-                worker.expedite_all()
         if current and request is not None and self._placement_waiting(request):
             self._save_place(request, self._placement_row(request))
         self._prune_host_evidence()
@@ -8935,6 +8945,7 @@ done
                     self._record_caller_version(request, connection, persist_change=False)
                 terminal = placement.TerminalAttemptReport(placement.PrelaunchRefused(request.reason),
                     placement.DispatchPathPending('provider settlement remains pending'), self.clock.now())
+                self._refresh_after_mac_busy_refusal(assignment.destination, terminal)
                 retained = request.claim if isinstance(request.claim, placement.ProviderClaimReference) else saved.provider
                 refused = replace(saved, terminal_report=terminal, provider=retained,
                                   refusal_settings=request.refusal_settings)
@@ -9014,6 +9025,7 @@ done
                                                          self._decline_wait_seconds(), outcome.decline_kind)
                     self.assignments[key] = replace(saved, terminal_report=terminal, provider=request.claim,
                                                     retry=retry, aws_refusal=aws_refusal)
+                    self._refresh_after_mac_busy_refusal(assignment.destination, terminal)
                 elif previous.outcome == outcome:
                     terminal = (replace(previous, path=path)
                         if isinstance(path, placement.DispatchPathSettled) else previous)
