@@ -252,10 +252,12 @@ The closed list:
   <CICleanup/>, or the authorization round trip in <AuthorizationContract/>.
 - **decision** — a genuine user decision under <DecisionRouting/>. State the
   question being asked.
-- **blocked** — a hard stop this command defines: a structural check that blocks
-  checkpoint, a refused tool call, a launch failure that survived
-  <WorkerLaunchFailure/>'s retry. With no showrunner, alert the user to an auto-mode
-  refusal with `send.py --to user --text-id auto_mode.refused` and its `--value`s.
+- **blocked** — Stop for a structural checkpoint block, a refused action or
+  a launch failure after <WorkerLaunchFailure/>'s retry.
+  For form-only refusals (`a && b`, pipes, subshells), run plain, separate steps
+  that each pass the safety check (nate, 2026-12-03).
+  With no showrunner, report the action if auto mode refused it.
+  Use `send.py --to user --text-id auto_mode.refused` and its `--value`s.
   Read the send rule in `send.py --help`.
   If you have no showrunner, have the item's producer open the Go ask with
   `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
