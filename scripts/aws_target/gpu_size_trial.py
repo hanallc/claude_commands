@@ -563,6 +563,50 @@ def held_trial(folder: Path) -> Generator[None]:
         yield
 
 
+def _closed_trial_bookings() -> set[str]:
+    book = ledger.CostLedger(target_config.ssh_target_state_directory('aws'))
+    try:
+        reservations = book.read_snapshot().gate_reservations
+    except ledger.LedgerUnavailable:
+        return set()
+    booked: set[str] = set()
+    open_bookings: set[str] = set()
+    for row in reservations:
+        if isinstance(row.trial, ledger.GateTrialBudget):
+            booked.add(row.trial.trial_id)
+            if ledger.gate_is_open(row):
+                open_bookings.add(row.trial.trial_id)
+    return booked - open_bookings
+
+
+def _remove_finished_trial_inputs(folder: Path, closed_bookings: set[str]) -> bool:
+    if not closed_bookings or os.path.lexists(folder / 'inputs-removed.json'):
+        return False
+    try:
+        result = folder / 'online-result.json'
+        if os.path.lexists(result):
+            final = read_json(result)
+            if final.get('status') not in ('complete', 'budget stop'):
+                return False
+            trial_id = ledger.text(final, 'trial')
+        else:
+            if read_json(folder / 'run-error.json').get('status') != 'failed':
+                return False
+            trial_id = ledger.text(read_json(folder / 'manifest.json'), 'trial')
+        if trial_id not in closed_bookings:
+            return False
+        prepared = validate_prepared(folder, allow_removed_before_upload=True)
+        if prepared.identity.trial_id != trial_id:
+            return False
+        require_cleanup_trial(folder, trial_id)
+        if keep_comparison_inputs(folder, nextest_request(prepared.fields)):
+            return False
+        remove_run_inputs(folder, time.time(), prepared.identity)
+    except (OSError, KeyError, RuntimeError, ValueError):
+        return False
+    return True
+
+
 @contextmanager
 def new_trial(folder: Path, *, prune_previous: bool = True) -> Generator[None]:
     folder = host_trial_folder(folder)
@@ -571,21 +615,22 @@ def new_trial(folder: Path, *, prune_previous: bool = True) -> Generator[None]:
         with control_lock(root):
             if folder.exists() or folder.is_symlink():
                 raise FileExistsError('The new trial folder already exists: ' + str(folder))
-            # The existing option now reports previous trials for manual removal.
             if prune_previous:
                 previous_folders = [path for path in sorted(root.iterdir())
                                     if path.name not in ('.locks', CLOSURE_CACHE) and (path.is_dir() or path.is_symlink())]
+                closed_bookings: set[str] = _closed_trial_bookings() if previous_folders else set()
                 busy = False
                 for previous in previous_folders:
-                    print(f'kept for a manual removal list: {previous} (gpu_size_trial, earlier trial)', file=sys.stderr)
-                    if previous.is_symlink():
-                        continue
-                    _ = host_trial_folder(previous)
-                    try:
-                        with trial_lock(previous, exclusive=True):
+                    if not previous.is_symlink():
+                        try:
+                            with trial_lock(previous, exclusive=True):
+                                if _remove_finished_trial_inputs(previous, closed_bookings):
+                                    continue
+                        except BlockingIOError:
+                            busy = True
+                        except (OSError, RuntimeError, ValueError):
                             pass
-                    except BlockingIOError:
-                        busy = True
+                    print(f'kept for a manual removal list: {previous} (gpu_size_trial, earlier trial)', file=sys.stderr)
                 if busy:
                     raise ValueError('A GPU trial folder is held by a live run; finish that run before preparing another trial')
             _ = held.enter_context(trial_lock(folder))
@@ -942,19 +987,18 @@ def cache_closure_export(folder: Path, nix_store: str, roots: Sequence[str], env
                 raise ValueError('The closure cache entry has an invalid SHA-256 checksum')
             checksum = value[:-1].decode('ascii')
         os.link(entry / name, folder / name, follow_symlinks=False)
-        if create:
-            for previous in cache.iterdir():
-                if previous == entry or not re.fullmatch(r'[0-9a-f]{64}', previous.name):
-                    continue
-                if not stat.S_ISDIR(previous.lstat().st_mode):
-                    continue
-                try:
-                    status = (previous / name).lstat()
-                except FileNotFoundError:
-                    continue
-                if stat.S_ISREG(status.st_mode) and status.st_nlink == 1:
-                    _ = previous.rename(pending)
-                    remove_trial_folder(cache, pending)
+        for previous in cache.iterdir():
+            if previous == entry or not re.fullmatch(r'[0-9a-f]{64}', previous.name):
+                continue
+            if not stat.S_ISDIR(previous.lstat().st_mode):
+                continue
+            try:
+                status = (previous / name).lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(status.st_mode) and status.st_nlink == 1:
+                _ = previous.rename(pending)
+                remove_trial_folder(cache, pending)
     return checksum
 
 

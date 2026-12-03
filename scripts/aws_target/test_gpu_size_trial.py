@@ -2927,6 +2927,69 @@ sys.exit(status)
                 settled, = [row for row in self.book.read_snapshot().gate_reservations if row.attempt == latest]
                 self.assertIsInstance(settled.state, ledger.GateTerminated)
 
+    def test_prepare_sweeps_only_finished_trials_with_closed_bookings_then_prunes_the_cache(self) -> None:
+        root = trial.trial_root()
+        book = ledger.CostLedger(target_config.ssh_target_state_directory('aws'))
+        now = int(self.fake.clock())
+        book.record_inventory(ledger.ResourceInventory(now - 1, (), 'fixture', builder_removed=True))
+        old_roots = ('/nix/store/fixture-old',)
+        current_roots = ('/nix/store/fixture-current',)
+        preserved = ('open', 'unreadable', 'refused', 'pending', 'unbooked')
+        inputs = ('closure.export', 'source.tar', 'cargo-home')
+        next_folder = root / 'next'
+
+        def prepare(_repo: Path, _commit: str, folder: Path) -> None:
+            _ = trial.cache_closure_export(folder, 'nix-store', current_roots, {})
+
+        with mock.patch.object(subprocess, 'run', side_effect=write_fixture_closure) as export:
+            for name in ('closed', 'failed', *preserved):
+                folder = root / name
+                folder.mkdir()
+                roots = current_roots if name in preserved else old_roots
+                closure = trial.cache_closure_export(folder, 'nix-store', roots, {})
+                trial.write_json(folder / 'closure.json', {'roots': list(roots)})
+                _ = (folder / 'source.tar').write_bytes(b'fixture source')
+                (folder / 'cargo-home').mkdir()
+                trial.write_json(folder / 'manifest.json', {'trial': name, 'schema': 2, 'toolchain_source': 'nix',
+                    'state': 'prepared', 'sha256': {'closure.export': closure, 'source.tar': trial.digest(folder / 'source.tar')}})
+                result = folder / 'online-result.json'
+                if name == 'failed':
+                    trial.write_json(folder / 'run-error.json', {'status': 'failed', 'reason': 'fixture error'})
+                elif name == 'unreadable':
+                    _ = result.write_text('{broken')
+                else:
+                    trial.write_json(result, {'trial': name, 'status': 'cleanup pending' if name == 'pending' else 'complete'})
+                if name != 'unbooked':
+                    booking = ledger.GateReservation(name, now, now + 600, Decimal('.01'), Decimal(0), mode='gpu-size-trial',
+                        instance_type='g6.2xlarge', trial=ledger.GateTrialBudget(name, Decimal(6)))
+                    self.assertIsInstance(book.reserve_gate(self.settings, booking), ledger.GateReserved)
+                    book.resolve_gate(booking.attempt, ledger.GateAbsent(now))
+                    if name == 'open':
+                        self.assertIsInstance(book.reserve_gate(self.settings, replace(booking, attempt='still-open')),
+                                              ledger.GateReserved)
+            (root / 'refused/payload.tar').mkdir()
+            evidence = book.path.read_bytes()
+            with (mock.patch.object(trial, 'prepare_locked', new=prepare), mock.patch.object(trial, 'AwsCli') as aws,
+                  redirect_stderr(StringIO()) as errors):
+                with trial.trial_lock(root / 'closed'), self.assertRaisesRegex(ValueError, 'held by a live run'):
+                    trial.prepare(self.root, 'HEAD', next_folder)
+                self.assertTrue(all((root / 'closed' / name).exists() for name in inputs))
+                self.assertFalse((root / 'closed/inputs-removed.json').exists())
+                trial.prepare(self.root, 'HEAD', next_folder)
+                aws.assert_not_called()
+
+        self.assertEqual(evidence, book.path.read_bytes())
+        for name in ('closed', 'failed', *preserved):
+            with self.subTest(trial=name):
+                folder = root / name
+                self.assertTrue(all((folder / path).exists() == (name in preserved) for path in inputs))
+                self.assertEqual((folder / 'inputs-removed.json').is_file(), name not in preserved)
+        self.assertIn(f'kept for a manual removal list: {root / "refused/payload.tar"}', errors.getvalue())
+        cache = root / trial.CLOSURE_CACHE
+        self.assertFalse((cache / trial.closure_root_key(old_roots)).exists())
+        self.assertTrue((next_folder / 'closure.export').samefile(cache / trial.closure_root_key(current_roots) / 'closure.export'))
+        self.assertEqual(export.call_count, 2)
+
     def test_online_completion_keeps_results_and_removes_large_inputs(self) -> None:
         closure = self.folder / 'closure.export'
         closure.unlink()
