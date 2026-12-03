@@ -8,7 +8,6 @@ import tempfile
 from typing import NamedTuple
 import unittest
 from unittest.mock import patch
-from zoneinfo import ZoneInfo
 
 from scripts.build_queue import admission_records as records
 from scripts.production import staff
@@ -25,17 +24,6 @@ class MemoryLoanTests(unittest.TestCase):
         self.assertEqual(records.growth_loan_bytes(runs, 80), 2)
         self.assertEqual(records.growth_loan_bytes(runs, 100), 0)
         self.assertEqual(records.growth_loan_bytes(runs, 0), 15)
-
-
-class LandingWaitTextTests(unittest.TestCase):
-    def test_head_and_follower_display_the_landing_wait_reason(self) -> None:
-        reason = records.LandingWait()
-        decision = records.AdmissionDecision("hold", 1, 0, 0, 0)
-        head = records.HeadAdmissionStatus(decision, 1, 2, cause=reason)
-        text = "waits for natemerge's landing test"
-        self.assertEqual(records.reason_phrase(reason, ()), text)
-        self.assertEqual(records.reason_phrase(head, ()), text)
-        self.assertEqual(records.head_wait_text(head, ZoneInfo("UTC")), f"head: {text}")
 
 
 class ProcessStartTimeTests(unittest.TestCase):

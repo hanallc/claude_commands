@@ -2066,8 +2066,6 @@ def wait_why(reason: admission_records.WaitingStepReason) -> str:
             return "memory"
         case admission_records.HomeHeld():
             return "build hold"
-        case admission_records.LandingWait():
-            return "natemerge's landing test"
         case admission_records.ReadingUnavailable() | admission_records.PressureUnavailable():
             return "memory"
         case admission_records.ReadyForAdmission():

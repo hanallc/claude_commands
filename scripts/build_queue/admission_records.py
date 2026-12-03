@@ -1234,16 +1234,8 @@ class HomeHeld:
     purpose: str
 
 
-@dataclass(frozen=True)
-class LandingWait:
-    """Natemerge's landing test holds this step on natedev."""
-
-
-LANDING_WAIT_TEXT = "waits for natemerge's landing test"
-
-
 HeadCause = (MemoryPressure | PressureUnavailable | ReadingUnavailable | StartSpacingWait | NeedsMemory | EstimateExpired
-             | BehindHead | GpuSlotWait | RunLimitWait | ReadyForAdmission | BuildSpaceHold | LandingWait | placement.CargoFolderWait)
+             | BehindHead | GpuSlotWait | RunLimitWait | ReadyForAdmission | BuildSpaceHold | placement.CargoFolderWait)
 
 
 @dataclass(frozen=True)
@@ -1256,7 +1248,7 @@ class HeadAdmissionStatus:
 
 WaitReason = (StartSpacingWait | PressureUnavailable | EstimateExpired | NeedsMemory | BehindHead | GpuSlotWait
               | RunLimitWait | HeadAdmissionStatus | ReadyForAdmission | ReadingUnavailable | MemoryPressure | TokenWaitingWaiter
-              | HomeHeld | BuildSpaceHold | LandingWait | placement.CargoFolderWait)
+              | HomeHeld | BuildSpaceHold | placement.CargoFolderWait)
 
 
 class MachineChoiceWait(_FieldlessTag):
@@ -1289,8 +1281,6 @@ def run_limit_text(wait: RunLimitWait) -> str:
 
 def head_wait_text(reason: HeadAdmissionStatus, zone: ZoneInfo) -> str:
     cause = reason.cause
-    if isinstance(cause, LandingWait):
-        return "head: " + LANDING_WAIT_TEXT
     if isinstance(cause, (PressureUnavailable, ReadingUnavailable)):
         return "head: " + cause.reason
     if isinstance(cause, MemoryPressure):
@@ -1751,7 +1741,6 @@ class QueueInputs:
     verify_slot_requests: Mapping[str, str] = field(default_factory=dict[str, str], kw_only=True)
     placement_candidates: dict[str, tuple[placement.CandidateEligibility, ...]] = field(
         default_factory=dict[str, tuple[placement.CandidateEligibility, ...]], kw_only=True)
-    steps_held_for_landing: frozenset[str] = field(default=frozenset(), kw_only=True)
 
     def __post_init__(self) -> None:
         orders = {waiter_owner(row): (waiter_priority(row) if isinstance(row.get("order"), (PriorityUnit, NormalOrder))
@@ -2629,8 +2618,6 @@ def reason_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> 
             return held_text(reason)
         case MemoryPressure(attempt=RetryAfterMemoryStop()):
             return "retry after a memory stop: pressure not calm"
-        case LandingWait():
-            return LANDING_WAIT_TEXT
         case MemoryPressure():
             return "memory pressure"
         case PressureUnavailable():

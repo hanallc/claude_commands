@@ -4435,7 +4435,6 @@ const refresh = createPageRefresh(tick);
             (admission_records.PressureUnavailable("cannot read /private/proc/pressure/memory"), "/private/proc/pressure/memory", False),
             (admission_records.StartSpacingWait(200_010), "another step just started; the queue waits a few seconds between starts", False),
             (placement.CargoFolderWait(), placement.CARGO_FOLDER_WAIT_REASON, False),
-            (admission_records.LandingWait(), admission_records.LANDING_WAIT_TEXT, False),
             (admission_records.BehindHead("first", 1, "head-session"), "behind", False),
             (admission_records.BehindHead("compiler", 2, "second-session"), "behind #2 · compiler: nextest", True),
         )

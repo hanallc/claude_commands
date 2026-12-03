@@ -917,7 +917,6 @@ At 8 MiB, it retains the newest events from the last 14 days in less than 6 MiB.
 2. `left` records a cancelled waiter or a waiter whose owner is gone.
 3. `ended` records the reservation's end time, outcome, end kind, and sampled peak state.
 4. `token_gap` records when the step left for tokens and when it returned to the queue.
-5. `landing_pass` records when a landing test passed the head.
 
 `is_head` is true when the step was the first queued row in queue order.
 A token-waiting row is not a queued row.
@@ -2770,37 +2769,16 @@ The service imports old files once.
 A failed cleanup logs its path and retains its record.
 Each later finalization attempt uses the same guard, so other admissions continue.
 
-#### Landing test priority
+#### Landing test mark
 
 For a direct admission request, the service reads the PID from the socket credentials.
 For a placement request, it uses the verified coordinator process.
 The peer must be the request owner or one of its descendants.
 An ancestor of the peer must match a live land record by PID and process start time.
 The shared check reads the land process's session and checks its staff chain for the fixed staff ID of `natemerge`.
-A unit trial without a matching land record keeps its normal place.
+A unit trial without a matching land record has the ordinary test mark.
 The service checks the land proof on each admission pass.
 A waiting gate returns to ordinary status when its land proof ends.
-
-The first eligible test from each land can move ahead in the natedev memory queue.
-It must fit within the normal memory limits with all current claims in place.
-Promotion cannot return another waiter's continuation claim.
-A promoted test cannot start through `StartsAlone`.
-The service saves the land's PID and start time when it admits this test.
-A later request from the same land keeps its normal place.
-A landing test waits behind any waiter that reached the pass limit.
-Admission counts one pass for each waiter that the landing test moved ahead of.
-Admission also counts a pass for each earlier step that waits under the landing hold.
-This includes landing tests that start through `StartsAlone` in queue order.
-A step at the pass limit can start on natedev while the landing hold is active.
-The count uses the waiter's PID, process start time, and original queue arrival.
-The count stays with that wait through a reconnect.
-The service removes the count when the owner exits.
-
-Each landing order reads two keys from `config/build_admission.conf`.
-
-- `landing_merge_first` starts at `on`. Set it to `off` to use the normal order.
-- `landing_merge_max_passes` starts at `2` and accepts whole numbers from zero. Zero disables promotion.
-  With the landing hold on, a landing test can still start ahead of a held waiter.
 
 Run `scripts/lib/py -m scripts.production.landing_waits --since <time>` for the memory wait report.
 Use Unix seconds or an ISO 8601 time with a UTC offset.
@@ -2810,26 +2788,10 @@ For an unmarked `gate`, the report uses the staff chain of a matching current se
 Inferred landing tests appear in the row `Landing tests before (by session)`.
 The report excludes older sessions because the staff record retains only current sessions.
 
-#### Landing wait on natedev
-
-`claude_commands_natedev_waits_for_landing` holds other local steps for `claude_commands`.
-The hold starts when a verified landing test needs or holds a local reservation.
-The hold ends when the test releases its reservation or no longer needs a local place.
-An AWS run does not hold local steps.
-The queue applies the local hold when another request takes the last AWS slot.
-Every AWS grant invalidates the local placement preview.
-The queue keeps the waiter in its original place and shows the reason in Builds.
-The placement preview applies landing priority before it checks whether natedev can start the test.
-
 A standalone named landing test on natedev uses the whole machine.
 It must have live land proof.
 It keeps a local reservation until it ends.
 A named test with a parent reservation uses that reservation.
-
-`natedev_reroute_seconds` sets the interval for a fresh check of other eligible gate targets.
-The queue keeps the same request and original arrival during the check.
-The placement service still assigns at most one target.
-Cargo checks use `waiting_pass_seconds`.
 
 ### Mac disk floor
 
