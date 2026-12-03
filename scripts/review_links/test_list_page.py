@@ -38,7 +38,7 @@ from scripts.production import (change_review, change_routing, delivery_state, i
                                 session_pane, session_staff, staff, the_list, unrouted_alert, update_registration)
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.update_registration import QuestionStaff
-from scripts.review_links import (console, delivered_page, go_ledger, image_store, list_page, org_chart, page_frame,
+from scripts.review_links import (console, delivered_page, go_ledger, image_store, list_draft, list_page, org_chart, page_frame,
                                   serve, settings_page, staff_names, studio_page, version_notice)
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
 from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions
@@ -4124,9 +4124,6 @@ window.fetch=()=>new Promise(resolve=>{
     def test_mark_read_of_a_question_to_nate_returns_to_working_without_a_tooltip(self) -> None:
         item = self.studio_team_question()
         prompt, = the_list.question_item_exchanges(item)
-        caller = the_list.ListCloseCaller(DWIGHT, True)
-        with self.assertRaisesRegex(the_list.ListError, r"Close a question only from Working state\."):
-            _ = the_list.close(MORTY.id, item.id, "Close the question.", source=DWIGHT.name, assigned_to=caller)
         answer = list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.READ)
         answered_prompt = replace(prompt, answer=answer)
         destination = investigation.ListDestination(MORTY.id, item.number)
@@ -4142,6 +4139,15 @@ window.fetch=()=>new Promise(resolve=>{
                                         owner=DWIGHT.id, members=members)
         saved = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
         self.assertEqual(saved["item_state"], "Answered")
+        caller = the_list.ListCloseCaller(DWIGHT, True)
+        store = list_draft.list_records(MORTY.id, the_list.ListError)
+        fields, body = store.read(item.id)
+        for marks in (fields.get("marks", "[]"), '["Needs me"]'):
+            with self.subTest(marks=marks):
+                store.write(item.id, {**fields, "marks": marks}, body)
+                with self.assertRaisesRegex(the_list.ListError, r"Close a question only from New or Working state\."):
+                    _ = the_list.close(MORTY.id, item.id, "Close the question.", source=DWIGHT.name, assigned_to=caller)
+        store.write(item.id, fields, body)
         detail = saved.get("detail_html", "")
         self.assertIn('value="read">Mark read</button>', detail)
         self.assertNotIn('aria-description="Mark read closes this question."', detail)

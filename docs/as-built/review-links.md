@@ -3305,8 +3305,20 @@ Apply reports unresolved keyless rows and continues with other rows.
 Replies on Changes, Bugs, and Investigations keep the ordinary List workflow.
 A question to Nate starts in **New** with the **Needs me** mark and appears under **Questions**.
 **Answer question** opens the answer window in the item.
-After Nate answers, the item shows **Working** until the asker closes it.
-The asker can use `the_list close` while that question is **Working**.
+After Nate answers, the item shows **Working** until it closes.
+The asker or the item's producer can use `the_list close` on a **New** question to Nate.
+The producer can close a **New** question while the source has no initial answer.
+Only the asker can close a **Working** question to Nate.
+Clear the **Needs me** mark before you close a **Working** question.
+The command checks permission under the source and List locks.
+One write to the source withdraws the question and saves the closing words, List destination, and caller.
+If that write fails, the List row stays open and Nate can still answer.
+After the source write, ordinary filing or a retry saves the closed exchange and the closing words together.
+Repeat the close with the same words if filing fails.
+The command returns success after it verifies the saved words and the receipt for the closed exchange.
+On a retry with a matching receipt, the command syncs the receipt directory before it clears the pending exchange.
+Studio and producer edits preserve the question type until filing confirms the saved close.
+The asker can close a **Working** question with an earlier withdrawal. Filing saves the asker's words with the closed exchange.
 A filing that brings a closed original question with no open exchange closes a **Working** question to Nate.
 A question Nate sends from **New item** starts in **Working**.
 Send and restart recovery file the question with the stable request key from the locked submission.
@@ -3354,7 +3366,7 @@ A closed staff question with an open follow-up files in **Working**.
 An unread reply puts a question item with no open follow-up under **Answered**.
 This includes **Closed** questions and questions with the **Needs me** mark.
 Only **Mark read** clears a reply mark.
-The reply mark stays when Nate answers the original question or the asker closes it.
+The reply mark stays when Nate answers the original question or when the asker or producer closes a question to Nate.
 The **Answered** filter includes parked question items with an unread reply.
 An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
 **Ask a follow-up** names the item producer when available and the record keeper otherwise.
@@ -3369,7 +3381,6 @@ A missing receipt confirms that the interrupted Mark read did not save.
 A saved receipt clears the unknown outcome message.
 Studio applies the receipt to the open dialog for that item, including a dialog that the user reopened.
 If a new answer changed the item, Studio says “A new answer arrived. Read it, then press Mark read again.”
-If the asker tries to close it outside **Working**, the List says “Close a question only from Working state.”
 **Tell** sends to the question owner. **Ask question** sends to the recipient named in the form.
 When the recipients differ, each button names its recipient.
 The browser keeps those words until it receives confirmation of the save.
