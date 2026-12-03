@@ -2019,8 +2019,8 @@ class GuestPlacementProbeTests(unittest.TestCase):
     def test_unsettled_guest_alerts_once_and_limits_reconcile_starts(self) -> None:
         from scripts.alerts import switch
         from scripts.build_queue.placement_test_support import (
-            ManualEvidenceWorker, PlacementFixture, assignment_for, consume_guest_permission, guest_gate,
-            mac_linux_and_natedev_request, publish_candidate, write_guest_launch,
+            FIXTURE_GUEST_ROUTE, ManualEvidenceWorker, PlacementFixture, assignment_for, consume_guest_permission,
+            guest_gate, mac_linux_and_natedev_request, publish_candidate, write_guest_launch, write_guest_proof,
         )
         from scripts.build_targets import mac_linux, target_config
         from scripts.lib import conf
@@ -2039,6 +2039,11 @@ class GuestPlacementProbeTests(unittest.TestCase):
             grant, = consume_guest_permission(fixture, assignment, holder, proof_required=True)
             assert isinstance(grant, wire.FirstAuthorization), grant
             write_guest_launch(fixture, grant.claim, holder)
+            mac, guest_host = FIXTURE_GUEST_ROUTE.ssh_hops
+            write_guest_proof(fixture, replace(grant.claim, episode="another-attempt"),
+                result="awaiting arm", detail="Another attempt used the same route",
+                mac_host=mac, guest_host=guest_host, guest_user=FIXTURE_GUEST_ROUTE.guest_user,
+                mac_hardware_uuid="12345678-1234-1234-1234-123456789abc")
 
             _ = fixture.run_pass()
             key = fixture.server.host_evidence_key(request, assignment.destination)
@@ -2117,6 +2122,12 @@ class GuestPlacementProbeTests(unittest.TestCase):
                     alert.assert_not_called()
 
     def test_guest_reconcile_keeps_its_last_start_across_a_restart(self) -> None:
+        self.assert_guest_reconcile_across_restart(clock_moves_back=False)
+
+    def test_guest_reconcile_is_due_when_the_saved_start_is_in_the_future(self) -> None:
+        self.assert_guest_reconcile_across_restart(clock_moves_back=True)
+
+    def assert_guest_reconcile_across_restart(self, *, clock_moves_back: bool) -> None:
         from scripts.build_queue.placement_test_support import (
             ManualEvidenceWorker, PlacementFixture, assignment_for, consume_guest_permission, guest_gate,
             mac_linux_and_natedev_request, publish_candidate, write_guest_launch,
@@ -2140,13 +2151,19 @@ class GuestPlacementProbeTests(unittest.TestCase):
             assert isinstance(worker, ManualEvidenceWorker)
             self.assertEqual(worker.probe_next(), key)
             start.assert_called_once()
-            _ = fixture.run_pass()
-
-            fixture.clock.advance(1)
+            attempt = execution_identity.attempt_key(assignment.episode, assignment.attempt)
+            self.assertEqual(service.read_state(fixture.state_dir).guest_reconcile_starts, {attempt: fixture.clock.now()})
+            if clock_moves_back:
+                fixture.clock.epoch -= 1
+            else:
+                fixture.clock.advance(1)
             fixture.restart()
             worker = fixture.server.host_readers[key].worker
             assert isinstance(worker, ManualEvidenceWorker)
             self.assertEqual(worker.probe_next(), key)
+            if clock_moves_back:
+                self.assertEqual(start.call_count, 2)
+                return
             start.assert_called_once()
 
             limit = target_config.unreachable_wait_seconds(conf.read("build_targets"))

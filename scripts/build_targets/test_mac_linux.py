@@ -4911,10 +4911,10 @@ with (patch.object(conf, 'read', read_config),
                     ('unreadable start', self.managed_qemu(43, 10, 'Tue Dec 3 12:99:00 2024'), False),
                     ('process outside launchd job', self.managed_qemu(43, 1, after), False)):
                 with self.subTest(armed=armed, reason=reason):
-                    self.check_guest_retirement({}, f'10 1 {before} manager\n' + processes, 'e' * 32, mac_uuid,
-                                                armed=armed, retired=retired, known_macs=((mac_uuid, 'mac'),))
+                    self.check_guest_retirement({'mac_hardware_uuid': mac_uuid}, f'10 1 {before} manager\n' + processes,
+                                                'e' * 32, mac_uuid, armed=armed, retired=retired)
 
-    def test_legacy_guest_retirement_requires_a_known_mac_on_the_same_route(self) -> None:
+    def test_legacy_guest_retirement_requires_a_mac_uuid_saved_for_the_attempt(self) -> None:
         mac_uuid = '12345678-1234-1234-1234-123456789abc'
         other_mac = '87654321-1234-1234-1234-123456789abc'
         start = 'Tue Dec 3 12:00:01 2024'
@@ -4925,7 +4925,7 @@ with (patch.object(conf, 'read', read_config),
                     (((mac_uuid, 'other-route'),), mac_uuid, False),
                     (((mac_uuid, 'mac'),), other_mac, False),
                     (((mac_uuid, 'mac'), (other_mac, 'mac')), mac_uuid, False),
-                    (((mac_uuid, 'mac'),), mac_uuid, True)):
+                    (((mac_uuid, 'mac'),), mac_uuid, False)):
                 with self.subTest(armed=armed, known_macs=known_macs, observed=observed):
                     self.check_guest_retirement({}, processes, 'e' * 32, observed,
                                                 armed=armed, retired=retired, known_macs=known_macs)

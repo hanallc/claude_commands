@@ -2106,7 +2106,6 @@ def _read_guest_end(episode: str, attempt: int, *, for_alert: bool = False
     result: GuestEndRecovery | GuestLaunchUnrecorded = GuestLaunchUnrecorded()
     launch: GuestLaunchRecovery | None = None
     holders: dict[tuple[str, GuestLaunchHolder], None] = {}
-    route_macs: dict[tuple[str, str, str], set[str]] = {}
     conflicting_address = False
     conflicting_retirement_proof = False
     recorded = False
@@ -2119,20 +2118,11 @@ def _read_guest_end(episode: str, attempt: int, *, for_alert: bool = False
                 try:
                     row = ledger.mapping(cast(object, json.loads(line)))
                     when = row.get('written_at')
-                    if (not isinstance(row.get('detail'), str)
+                    if (row.get('attempt') != key or not isinstance(row.get('detail'), str)
                             or not isinstance(when, (int, float))
                             or isinstance(when, bool) or not math.isfinite(when)):
                         continue
                     kind = row.get('result')
-                    if row.get('attempt') != key:
-                        if kind == 'awaiting arm' and isinstance(row.get('attempt'), str) and when > 0:
-                            mac_uuid = claim_state.mac_machine_id(row.get('mac_hardware_uuid'))
-                            if mac_uuid is not None:
-                                _ = ledger.text(row, 'claim')
-                                route = (ledger.text(row, 'mac_host'), ledger.text(row, 'guest_host'),
-                                         ledger.text(row, 'guest_user'))
-                                route_macs.setdefault(route, set()).add(mac_uuid)
-                        continue
                     if kind in ('proven', 'not started', 'unproven', 'awaiting arm', 'arm abandoned'):
                         recorded = True
                     claim = ledger.text(row, 'claim')
@@ -2193,12 +2183,6 @@ def _read_guest_end(episode: str, attempt: int, *, for_alert: bool = False
     if conflicting_retirement_proof and launch is not None:
         launch = replace(launch, retirement_evidence=GuestRetirementEvidenceUnavailable(
             'the launch records disagree about the saved Mac or QEMU process identity'))
-    if (launch is not None and isinstance(launch.retirement_evidence, LegacyGuestRetirement)
-            and isinstance(launch.retirement_evidence.mac_identity, LegacyMacIdentityUnknown)):
-        known_macs = route_macs.get((*launch.ssh_hops, launch.guest_user), set())
-        if len(known_macs) == 1:
-            mac_uuid, = known_macs
-            launch = replace(launch, retirement_evidence=LegacyGuestRetirement(LegacyMacIdentityKnown(mac_uuid)))
     if proven:
         if any(holder.may_be_live() for _, holder in holders):
             return Pending('The Mac Linux launch holder can still report the result.')
@@ -2212,20 +2196,25 @@ def _read_guest_end(episode: str, attempt: int, *, for_alert: bool = False
     return replace(launch, holders=tuple(holder for _, holder in holders))
 
 
-def guest_cleanup_notice(episode: str, attempt: int) -> str | None:
+@dataclass(frozen=True)
+class GuestCleanupAlert:
+    detail: str
+
+
+def guest_cleanup_notice(episode: str, attempt: int) -> Settled | GuestCleanupAlert:
     """Give the alert detail when the journal has no end proof."""
     from scripts.build_queue.placement import Settled
 
     recovery = _read_guest_end(episode, attempt, for_alert=True)
     if isinstance(recovery, Settled):
-        return None
+        return recovery
     launch = recovery.launch if isinstance(recovery, GuestEndRecovery) else recovery
     missing = launch is None or isinstance(launch, GuestLaunchUnrecorded)
     if isinstance(launch, GuestLaunchRecovery):
         evidence = launch.retirement_evidence
         missing = (evidence == MISSING_MAC_IDENTITY or isinstance(evidence, LegacyGuestRetirement)
                    and isinstance(evidence.mac_identity, LegacyMacIdentityUnknown))
-    return ' The Mac hardware UUID is unknown for this route.' if missing else ''
+    return GuestCleanupAlert(' The Mac hardware UUID is unknown for this route.' if missing else '')
 
 
 def settlement(episode: str, attempt: int, *, legacy_holder_ended: bool = False) -> Settled | Pending:

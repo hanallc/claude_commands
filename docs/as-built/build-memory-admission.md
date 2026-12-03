@@ -353,16 +353,16 @@ A `proven` or `not started` row prevents the alert, including after a service re
 The alert names a missing Mac hardware UUID when the journal does not identify the Mac.
 The queue limits successful reconcile starts to one per attempt per `unreachable_wait_seconds`.
 A failed start or an existing unit does not use the interval.
-The admission state saves the last successful start for each held attempt across service restarts.
+The queue saves each successful reconcile start in the admission state at once.
+A saved start later than the current wall clock permits an immediate retry.
 The queue releases the slot after it settles the attempt with end proof.
 The existing outage rule can also close the attempt after a full outage and a confirmed coordinator exit.
 Before launch permission, the gate saves the physical Mac's hardware UUID and the managed QEMU PID and start time.
 It saves these values when the managed process serves the recorded guest.
 The arm request checks the Mac UUID and checks the process before and after SSH.
 If a different machine ID answers, recovery checks the recorded Mac route.
-Recovery checks the saved Mac hardware UUID.
-If the legacy row has no UUID, recovery uses the single UUID saved for the same route in other journal rows.
-A missing UUID or conflicting UUIDs leave the slot held.
+Recovery checks the Mac hardware UUID saved for the same attempt.
+A replacement guest cannot release a slot when the attempt has no saved Mac UUID.
 Launchd must own the only current QEMU process.
 If the record identifies the saved QEMU process, that process must have ended.
 For a legacy row without a saved QEMU identity, the current process must start after the last `awaiting arm` row.
