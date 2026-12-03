@@ -23,9 +23,11 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
+from tempfile import TemporaryDirectory
 import time
 import tomllib
 from typing import cast, final
@@ -47,6 +49,7 @@ from scripts.build_targets import target_config
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport
 from scripts.buildlog import repository
 from scripts.lib import conf, process_start, process_stop
+from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.mac_test import claim_state
 from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
@@ -87,6 +90,7 @@ PREPARED_NAMES = frozenset(('hana-tests.tar.zst', 'closure.export', 'source.tar'
     'runtime.env', 'gpu-trial.nix', 'closure.json', 'request.json', 'manifest.json', 'inventory.json',
     'gpu_trial_wrapper.py', 'machines', 'prepare.log'))
 RUN_INPUT_NAMES = ('hana-tests.tar.zst', 'closure.export', 'source.tar', 'payload.tar', 'cargo-home')
+CLOSURE_CACHE = '.closure-cache'
 GPU_TRIAL_ARTIFACT_PREFIX = 'artifacts/gpu-size-trial/'
 GPU_TRIAL_REQUEST_PREFIX = 'requests/gpu-size-trial/'
 GPU_SPOT_FILTERS = ('Name=instance-lifecycle,Values=spot', 'Name=instance-state-name,Values=pending,running',
@@ -494,7 +498,7 @@ def host_trial_folder(folder: Path) -> Path:
         raise ValueError('The GPU trial root must be canonical and contain no directory links')
     path = folder.expanduser().absolute()
     resolved = path.resolve()
-    if path != resolved or resolved.parent != root or resolved.name == '.locks':
+    if path != resolved or resolved.parent != root or resolved.name in ('.locks', CLOSURE_CACHE):
         raise ValueError('The host trial folder must be a canonical direct child of the trial root without directory links')
     return resolved
 
@@ -583,7 +587,7 @@ def new_trial(folder: Path, *, prune_previous: bool = True, region: PinValue = U
             if prune_previous:
                 regional_trials = {held.record['claim_id'] for held in claims if held.record.get('gpu_region')}
                 previous_folders = [path for path in sorted(root.iterdir())
-                                    if path.name != '.locks' and (path.is_dir() or path.is_symlink())]
+                                    if path.name not in ('.locks', CLOSURE_CACHE) and (path.is_dir() or path.is_symlink())]
                 busy = False
                 for previous in previous_folders:
                     print(f'kept for a manual removal list: {previous} (gpu_size_trial, earlier trial)', file=sys.stderr)
@@ -677,20 +681,38 @@ def has_cleanup_authorization(folder: Path, identity: ValidatedManifestIdentity)
         return False
 
 
-def remove_run_inputs(folder: Path, at: float, identity: ValidatedManifestIdentity) -> None:
-    from stat import S_ISDIR, S_ISREG
+def closure_root_key(roots: Sequence[str]) -> str:
+    return hashlib.sha256(json.dumps(sorted(set(roots))).encode()).hexdigest()
 
+
+def is_cached_closure(folder: Path, status: os.stat_result) -> bool:
+    """Check that the trial links to the export for its saved roots."""
+    cache = folder.parent / CLOSURE_CACHE
+    try:
+        roots = string_list(read_json(folder / 'closure.json')['roots'])
+        entry = cache / closure_root_key(roots)
+        if not stat.S_ISDIR(cache.lstat().st_mode) or not stat.S_ISDIR(entry.lstat().st_mode):
+            return False
+        return os.path.samestat(status, (entry / 'closure.export').lstat())
+    except (FileNotFoundError, KeyError):
+        return False
+
+
+def remove_run_inputs(folder: Path, at: float, identity: ValidatedManifestIdentity) -> None:
     folder = host_trial_folder(folder)
     refused: list[str] = []
     for name in RUN_INPUT_NAMES:
         path = folder / name
         try:
-            mode = _trial_entry(folder, path).lstat().st_mode
+            status = _trial_entry(folder, path).lstat()
+            mode = status.st_mode
             if name == 'cargo-home':
-                if not S_ISDIR(mode):
+                if not stat.S_ISDIR(mode):
                     raise ValueError('expected an owned directory without links')
-            elif not S_ISREG(mode):
+            elif not stat.S_ISREG(mode):
                 raise ValueError('expected a regular file without links')
+            elif name == 'closure.export' and status.st_nlink > 1 and not is_cached_closure(folder, status):
+                raise ValueError('expected a regular file without links or a link to the cached closure')
             elif name == 'payload.tar':
                 raise ValueError('no ownership evidence for the payload file')
         except FileNotFoundError:
@@ -916,8 +938,50 @@ def nix_toolchain(folder: Path, source: Path, environment: Mapping[str, str], *,
     return toolchain
 
 
+def cache_closure_export(folder: Path, nix_store: str, roots: Sequence[str], environment: Mapping[str, str]) -> str:
+    """Publish an export with its checksum and link it into the trial."""
+    cache = host_trial_folder(folder).parent / CLOSURE_CACHE
+    cache.mkdir(mode=0o700, exist_ok=True)
+    if not stat.S_ISDIR(cache.lstat().st_mode):
+        raise ValueError('The closure cache must be a directory without links')
+    entry = cache / closure_root_key(roots)
+    name = 'closure.export'
+    with control_lock(cache):
+        if not os.path.lexists(entry):
+            with TemporaryDirectory(dir=cache, prefix='.partial-') as staging:
+                pending = Path(staging)
+                with (pending / name).open('xb') as output:
+                    _ = subprocess.run([nix_store, '--export', *sorted(set(roots))],
+                                       stdout=output, check=True, env=environment)
+                    output.flush()
+                    os.fsync(output.fileno())
+                checksum = digest(pending / name)
+                write_text_atomic(pending / 'sha256', checksum + '\n', new_file_mode=0o600)
+                _ = pending.rename(entry)
+        else:
+            if not stat.S_ISDIR(entry.lstat().st_mode) or not stat.S_ISREG((entry / name).lstat().st_mode):
+                raise ValueError('The closure cache entry must contain a regular export without symbolic links')
+            with (open_regular_input(entry / 'sha256') as descriptor,
+                  os.fdopen(descriptor, 'rb', closefd=False) as saved):
+                value = saved.read(66)
+            if not re.fullmatch(rb'[0-9a-f]{64}\n', value):
+                raise ValueError('The closure cache entry has an invalid SHA-256 checksum')
+            checksum = value[:-1].decode('ascii')
+        # Confirm the directory entries again if a previous sync failed.
+        sync_folder(cache)
+        sync_folder(cache.parent)
+        os.link(entry / name, folder / name, follow_symlinks=False)
+    return checksum
+
+
+@dataclass(frozen=True)
+class BuiltGpuSystem:
+    store_path: str
+    closure_sha256: str
+
+
 def build_system(folder: Path, source: Path, environment: Mapping[str, str], toolchain: str, *,
-                 hana_nextest: bool = False) -> str:
+                 hana_nextest: bool = False) -> BuiltGpuSystem:
     """Build the GPU system from the deployment host's locked nixpkgs input."""
     nix = environment.get('GPU_TRIAL_NIX', 'nix')
     nix_store = environment.get('GPU_TRIAL_NIX_STORE', 'nix-store')
@@ -940,11 +1004,10 @@ def build_system(folder: Path, source: Path, environment: Mapping[str, str], too
                      environment=environment)
     roots = checked([nix_store, '--query', '--requisites', system, str(runtime.resolve()), toolchain], folder,
                     environment=environment).splitlines()
-    with (folder / 'closure.export').open('wb') as output:
-        _ = subprocess.run([nix_store, '--export', *sorted(set(roots))], stdout=output, check=True, env=environment)
+    checksum = cache_closure_export(folder, nix_store, roots, environment)
     write_json(folder / 'closure.json', {'system': system, 'toolchain': toolchain,
                                         'nixpkgs': nixpkgs, 'roots': roots})
-    return system
+    return BuiltGpuSystem(system, checksum)
 
 
 def cache_dependencies(folder: Path, source: Path, environment: Mapping[str, str]) -> None:
@@ -1104,7 +1167,7 @@ def prepare_worker_locked(folder: Path) -> None:
     cache_dependencies(folder, source, environment)
     environment['CARGO_HOME'] = str(folder / 'cargo-home')
     prefix = [tools['nix'], 'develop', '--no-write-lock-file', '.#default', '-c']
-    inputs = ['closure.export', 'source.tar', 'runtime.env', 'gpu-trial.nix']
+    inputs = ['source.tar', 'runtime.env', 'gpu-trial.nix']
     if isinstance(mode, HanaGpuRequest):
         system = build_system(folder, source, environment, toolchain, hana_nextest=True)
     else:
@@ -1118,10 +1181,10 @@ def prepare_worker_locked(folder: Path) -> None:
         version = checked([*prefix, environment['GPU_TRIAL_CARGO'], 'nextest', '--version'], source, environment=environment)
     manifest: dict[str, object] = {'schema': 2, 'toolchain_source': 'nix', 'trial': folder.name, 'commit': commit,
         'tree': checked([tools['git'], 'rev-parse', commit + '^{tree}'], repo, environment=environment),
-        'created': datetime.now(UTC).isoformat(), 'system': system, 'toolchain': toolchain,
+        'created': datetime.now(UTC).isoformat(), 'system': system.store_path, 'toolchain': toolchain,
         'rustc': checked([*prefix, environment['RUSTC'], '-Vv'], source, environment=environment),
         'nextest': version, 'limits': request['limits'], 'state': 'preparing',
-        'sha256': {name: digest(folder / name) for name in inputs},
+        'sha256': {'closure.export': system.closure_sha256, **{name: digest(folder / name) for name in inputs}},
         'locks': {name: digest(source / name) for name in ('Cargo.lock', 'flake.lock')}}
     if isinstance(mode, HanaGpuRequest):
         manifest['hana_nextest'] = mode.fields()
