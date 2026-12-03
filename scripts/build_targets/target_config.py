@@ -225,7 +225,7 @@ def repository_lanes(registry: conf.ConfigRead, target: str, *, gpu_tests: bool 
 
 
 def enabled_lane_limit(registry: conf.ConfigRead, target: str, repository: str) -> LaneLimit:
-    """Return zero when the target switch denies new work."""
+    """Return the configured lane or ClosedLane() if the target is off."""
     return lane_limit(registry, target, repository) if target_enabled(registry, target) else ClosedLane()
 
 
