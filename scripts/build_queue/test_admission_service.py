@@ -13579,6 +13579,85 @@ class VerifyRunSlotTests(unittest.TestCase):
             self.assertFalse(fixture.server.verify_run_slots)
             _ = self.grant(fixture, peer)
 
+    def test_remote_verify_step_releases_its_local_slot_then_queues_for_the_next_grant(self) -> None:
+        from scripts.aws_target import gate_dispatch
+        from scripts.build_queue.placement_test_support import (
+            HANA_REPOSITORY, PlacementFixture, adopt_assignment, assignment_for, aws_gate_request,
+            consume_permission, coordinator_holder, publish_candidate, read_aws_gate_evidence,
+        )
+        from scripts.build_targets.target_config import PinnedTarget
+        from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE
+        from scripts.mac_test.claim_state import RepositoryScope
+
+        for target in ("hana-gpu", "claude-aws"):
+            with self.subTest(target=target), PlacementFixture() as fixture:
+                fixture.enter_context(mock.patch.dict(os.environ,
+                    {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}))
+                self.configure(fixture, 1)
+                first = self.verify_step(fixture, unit="builds")
+                original = wire.Owner(first.owner.pid, first.owner.start_time)
+                fixture.release(self.grant(fixture, first).grant)
+                fixture.allow_next_start()
+                remote = self.verify_step(fixture, unit="builds", owner=original, episode="verify-remote")
+                if target == "hana-gpu":
+                    _ = (fixture.root / "build_targets.conf").write_text(
+                        "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                        + "pinned_targets=hana-gpu\nkind.hana-gpu=ssh\nplatform.hana-gpu=linux\n"
+                        + "settings.hana-gpu=cloud_gate.conf\n" + UNREACHABLE_WAIT_FIXTURE)
+                    _ = (fixture.root / "cloud_gate.conf").write_text(
+                        "execution_transport=hana-gpu\nspot_candidate_regions=us-east-1\n"
+                        + "# range: 1..60\napi_timeout_s=30\n# whole: 1..\nhana_gpu_runs_per_region=1\n")
+                    destination = placement.PlacementDestination("ssh", target, target,
+                        RepositoryScope("hana", HANA_REPOSITORY), 1)
+                    remote = replace(remote, route=PinnedTarget(target), constraints=replace(remote.constraints,
+                        candidates=(placement.PlacementCandidate(destination),), selection=placement.PinnedHost(target)))
+                    _ = publish_candidate(fixture, remote)
+                else:
+                    cloud = aws_gate_request(fixture)
+                    remote = replace(remote, route=cloud.route, constraints=cloud.constraints, local=cloud.local)
+                    _ = read_aws_gate_evidence(fixture, remote)
+                assignment = assignment_for(fixture, remote)
+                self.assertEqual(assignment.destination.target, target)
+                peer = self.verify_step(fixture, unit="demo")
+                self.assertIsInstance(fixture.connect(peer).replies()[0], wire.PlacementWait)
+                if target == "hana-gpu":
+                    claim = adopt_assignment(fixture, remote, assignment)
+                else:
+                    assert isinstance(remote.local, wire.LocalAdmissionContext)
+                    binding = gate_dispatch.GateDispatchBinding.read(
+                        gate_dispatch.gate_dispatch_binding_path(Path(remote.local.sidecar)))
+                    gate_dispatch.GateDispatchJournal(binding.journal).begin(binding, coordinator_holder(assignment))
+                    claim = binding.claim
+                authorization, = fixture.server.handle_request(consume_permission("verify-remote", assignment, claim))
+                self.assertIsInstance(authorization, wire.FirstAuthorization)
+                old_slot = service.VerifyRunSlot("fixture", original)
+                self.assertNotIn(old_slot.key, service.read_state(fixture.state_dir).verify_run_slots)
+                fixture.restart()
+                self.assertNotIn(old_slot.key, fixture.server.verify_run_slots)
+                self.assertIn(remote.episode, fixture.server.current_assignments)
+                peer_grant = self.grant(fixture, peer)
+                peer_owner = wire.Owner(peer.owner.pid, peer.owner.start_time)
+                peer_slot = service.VerifyRunSlot("fixture", peer_owner)
+                self.assertIn(peer_slot.key, fixture.server.verify_run_slots)
+
+                report = wire.ExecutionReport("verify-remote-completed", assignment, claim,
+                    execution_identity.ExecutionEvidenceUnavailable("fixture completed", fixture.clock.now()),
+                    placement.AttemptCompleted(0), placement.DispatchPathSettled())
+                _ = fixture.server.handle_request(report)
+                self.assertNotIn(remote.episode, fixture.server.current_assignments)
+                later = self.verify_step(fixture, unit="builds", owner=original, episode="verify-later")
+                fixture.allow_next_start()
+                waiting, = fixture.connect(later).replies()
+                assert isinstance(waiting, wire.PlacementWait) and isinstance(waiting.wait, wire.Wait), waiting
+                reason = waiting.wait.reason
+                self.assertEqual(reason.cause if isinstance(reason, records.HeadAdmissionStatus) else reason,
+                    records.RunLimitWait(1, 1, "fixture", fixture.server.host))
+                fixture.release(peer_grant.grant)
+                fixture.end_owner(peer_owner)
+                _ = self.grant(fixture, later)
+                slot, = fixture.server.verify_run_slots.values()
+                self.assertEqual(slot.owner, original)
+
     def test_restart_releases_a_slot_when_the_verify_owner_died_during_the_outage(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture
 

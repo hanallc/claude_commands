@@ -1364,7 +1364,7 @@ def reordered_move_line(line: records.QueueMoveLine, order: Sequence[str]) -> re
 
 @dataclass(frozen=True)
 class VerifyRunSlot:
-    """Hold one repository slot until the Verify process exits."""
+    """Hold one repository slot for the local part of a Verify run."""
     repository: str
     owner: wire.Owner
     use: PendingVerifyGrants | UsedVerifySlot = UsedVerifySlot()
@@ -3785,8 +3785,8 @@ class AdmissionServer:
                 del self.verify_run_slots[key]
             return
 
-    def _verify_slot_owner(self, request: wire.AdmitRequest, repository: str) -> wire.Owner:
-        owner, run = request.owner, request.run
+    def _verify_slot_owner(self, owner: wire.Owner, run: wire.RunIdentity | wire.NoRun,
+                           repository: str) -> wire.Owner:
         if VerifyRunSlot(repository, owner).key in self.verify_run_slots:
             return owner
         inherited = isinstance(run, wire.RunIdentity) and run.pid != owner.pid
@@ -3812,6 +3812,22 @@ class AdmissionServer:
             child = parent
         return owner
 
+    def _release_remote_verify_slot(self, request: wire.PlacementRequest) -> None:
+        if not isinstance(run := request.run, wire.RunIdentity) or not isinstance(request.identity.verify, records.VerifyCall):
+            return
+        owner = wire.Owner(run.pid, run.start_time)
+        repository = profile_repository_name(request.profile)
+        key = VerifyRunSlot(repository, owner).key
+        if key not in self.verify_run_slots:
+            return
+        # A local step can still use this slot through the same run or an ancestor.
+        if any(isinstance(record.place, wire.LocalPlace) and "verify" in record.queue_waiter
+                and record.queue_waiter.get("repository_name", record.repo) == repository
+                and (record.run == run or self._verify_slot_owner(record.owner, record.run, repository) == owner)
+                for record in self.reservations.values()):
+            return
+        del self.verify_run_slots[key]
+
     def _verify_slot_requests(self, inputs: records.QueueInputs, limits: records.RepositoryRunLimits
                               ) -> dict[str, VerifyRunSlot]:
         slots: dict[str, VerifyRunSlot] = {}
@@ -3824,7 +3840,7 @@ class AdmissionServer:
             if limits.exempt_unit and (row.get("unit") == limits.exempt_unit or owner in inputs.run_limit_exempt_owners):
                 continue
             repository = row.get("repository_name", "")
-            slots[owner] = VerifyRunSlot(repository, self._verify_slot_owner(request, repository))
+            slots[owner] = VerifyRunSlot(repository, self._verify_slot_owner(request.owner, request.run, repository))
         return slots
 
     def _claim_slots(self, ordered: list[tuple[Path, records.RankedWaiter]]) -> None:
@@ -8204,6 +8220,7 @@ done
         # A speculative copy repeats a step of the run, so it is not a step of its own.
         if destination.provider != "local" and not isinstance(submitted.purpose, placement.SpeculativeCopy):
             self._granted(submitted.run, _placed_step(submitted))
+            self._release_remote_verify_slot(submitted)
         self._watch_owner(wire.Owner(request.holder.pid, request.holder.start_time))
         status = wire.DispatchStatus(assignment, saved.state, saved.permission)
         self.ledger["dispatch:" + key] = ReplayEntry(status, LiveGrant())

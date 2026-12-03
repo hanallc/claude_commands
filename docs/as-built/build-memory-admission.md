@@ -1926,9 +1926,11 @@ Verify asks for placement first and takes no slot before it.
 A Verify run takes its natedev repository slot with its first local memory grant, in the same admission decision.
 The slot belongs to the outer Verify process.
 If the caller returns all local grants before any step starts, the service releases the slot.
-After a local step starts, the run keeps its natedev slot until the outer Verify process exits.
-The run keeps the slot between steps and during later Mac or AWS steps.
-Later local steps of the run reuse the slot.
+The run keeps its slot between local steps.
+When the queue authorizes a remote step, it releases the run's natedev slot if no local step uses it.
+A speculative copy keeps the slot with its local step.
+A later local step takes a slot through the queue with its memory grant.
+The service releases any remaining slot when the outer Verify process exits.
 A child Verify uses a live ancestor Verify's slot for the same repository.
 A `doc` step takes the slot like each other step. In a step list, it uses its list's slot.
 The service verifies each process in that chain by PID, start time, and parent PID.
