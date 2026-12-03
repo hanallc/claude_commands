@@ -5572,7 +5572,7 @@ def clean_picture_links(candidate: Callable[[bytes], bool], rewrite: Callable[[s
                         if write:
                             _save_picture_link_cleanup(store, changed)
                         changes.append(ListPictureLinksChanged(store.owner, identity, pictures))
-                    except (OSError, ValueError, RecursionError, staff.StaffRefused) as error:
+                    except (OSError, ValueError, KeyError, TypeError, RecursionError, staff.StaffRefused) as error:
                         reason = " ".join(str(error).removeprefix(f"{identity}: ").splitlines())
                         failures.append(PictureLinkCleanupFailure(store.owner, identity, reason))
     return PictureLinkCleanup(tuple(sorted(changes, key=lambda row: (row.keeper, int(row.item[1:])))),
@@ -7838,10 +7838,8 @@ def queue_text(rows: Iterable[QueueRow]) -> str:
 
 def _unread_log_content(content: LogContent) -> str | dict[str, object]:
     if isinstance(content, LegacyFieldChange):
-        return _map_legacy_log_text(content, picture_links.for_update_fingerprint)
-    if isinstance(content, str):
-        return picture_links.for_update_fingerprint(content)
-    return cast(dict[str, object], _map_log_text(_log_content(content), picture_links.for_update_fingerprint))
+        return content.note
+    return content if isinstance(content, str) else _log_content(content)
 
 
 _WORKING_CHANGE = FieldChange("Updated", {"state": ItemState.WORKING})

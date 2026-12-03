@@ -9,6 +9,7 @@ import json
 import os
 import secrets
 import shutil
+import stat
 import sys
 import time
 from collections.abc import Callable, Mapping
@@ -271,15 +272,59 @@ def _remove(directory: Path, saved: image_store.ImageAnswers) -> None:
 
 def _clean_links(root: Path, *, write: bool) -> the_list.PictureLinkCleanup:
     directory = images_root(root)
+    missing_folder = f"Mockups images folder is missing or is not a directory at {directory}."
+    try:
+        original = directory.stat()
+    except (FileNotFoundError, NotADirectoryError) as error:
+        raise ValueError(missing_folder) from error
+    if not stat.S_ISDIR(original.st_mode):
+        raise ValueError(missing_folder)
+    folder_identity = (original.st_dev, original.st_ino)
     needles = (picture_links.PAGE_LINK.encode(), picture_links.CONSOLE_LINK.encode())
+    linked_ids: set[str] = set()
+    failed_reads: dict[str, str] = {}
 
     def candidate(text: bytes) -> bool:
         return any(needle in text for needle in needles)
 
-    def rewrite(text: str) -> picture_links.RewrittenPictureLinks:
-        return picture_links.rewrite(text, directory=directory)
+    def collect(text: str) -> picture_links.RewrittenPictureLinks:
+        linked_ids.update(picture_links.picture_ids(text))
+        return picture_links.RewrittenPictureLinks(text, ())
 
-    return the_list.clean_picture_links(candidate, rewrite, write=write)
+    def rewrite(text: str) -> picture_links.RewrittenPictureLinks:
+        result = picture_links.rewrite(text, directory=directory)
+        if result.deleted_pictures:
+            changed_folder = f"The Mockups images folder changed during cleanup at {directory}."
+            try:
+                current = directory.stat()
+            except OSError as error:
+                raise OSError(changed_folder) from error
+            if (current.st_dev, current.st_ino) != folder_identity:
+                raise OSError(changed_folder)
+        return result
+
+    def report_unreadable(text: str) -> picture_links.RewrittenPictureLinks:
+        for identity in picture_links.picture_ids(text):
+            if (reason := failed_reads.get(identity)) is not None:
+                raise OSError(reason)
+        return picture_links.RewrittenPictureLinks(text, ())
+
+    scan = the_list.clean_picture_links(candidate, collect, write=False)
+    if not linked_ids:
+        return scan
+    for identity in sorted(linked_ids):
+        try:
+            destination = image_store.picture_link_destination(directory, identity)
+        except OSError as error:
+            failed_reads[identity] = str(error)
+        else:
+            if isinstance(destination, image_store.LivePicture):
+                return the_list.clean_picture_links(candidate, rewrite, write=write)
+    if failed_reads:
+        report = the_list.clean_picture_links(candidate, report_unreadable, write=False)
+        if report.failures:
+            return report
+    raise ValueError(f"No List picture link resolves to a live picture in {directory}. Check the Mockups images folder.")
 
 
 def _count_word(count: int, word: str) -> str:
