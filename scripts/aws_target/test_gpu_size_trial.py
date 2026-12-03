@@ -2818,7 +2818,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
 
     def test_legacy_upload_without_bundle_sizes_refuses_a_cross_region_launch(self) -> None:
         _ = self.prepare_assigned_trial()
-        _, remote, _ = conf.read('cloud_gate').words('spot_candidate_regions')
+        home, remote, _ = conf.read('cloud_gate').words('spot_candidate_regions')
         size = 'g6.2xlarge'
         self.fake.quotas = {remote: 8}
         self.fake.live_prices = {(remote, size): Decimal('.44')}
@@ -2829,12 +2829,27 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         online = trial.read_json(path)
         self.assertTrue(online['uploaded'])
         del online['bundle_sizes']
+        online['guest_sha256'] = '0' * 64
         trial.write_json(path, online)
 
         with self.assertRaisesRegex(ValueError, 'The uploaded GPU bundle has no saved sizes'):
             self.worker.run_trial(self.folder, self.deployment, self.fake.manifest)
         self.assertEqual(self.book.read_snapshot().gate_reservations, [])
         self.assertEqual(self.fake.launches, [])
+        replaced = trial.read_json(path)
+        self.assertNotEqual(replaced['payload_sha256'], online['payload_sha256'])
+        self.assertNotIn('bundle_sizes', replaced)
+        self.fake.quotas[home] = 8
+        self.fake.live_prices[home, size] = Decimal('.44')
+        replaced.update(region=home, selected_zone=home + 'a', guest_sha256='0' * 64)
+        trial.write_json(path, replaced)
+        trial.remove_run_inputs(self.folder, self.fake.now, trial.validate_prepared(self.folder).identity)
+        self.worker.execute(self.folder, self.deployment)
+        self.assertEqual([(region, launched_size) for region, launched_size, _, _ in self.fake.launch_requests],
+                         [(home, size)])
+        active = trial.read_json(path)
+        self.assertNotIn('bundle_sizes', active)
+        self.assertNotEqual(active['guest_sha256'], replaced['guest_sha256'])
 
     def test_hana_resume_uses_the_uploaded_bucket_region_for_signing_and_transfer(self) -> None:
         _ = self.prepare_assigned_trial()
@@ -2849,6 +2864,10 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             self.worker.run_trial(self.folder, self.deployment, self.fake.manifest)
 
         self.replace('region', remote)
+        path = self.folder / 'online.json'
+        prior = trial.read_json(path)
+        prior['guest_sha256'] = '0' * 64
+        trial.write_json(path, prior)
         with mock.patch.object(self.worker.gates, 'api', self.worker.gates.api.in_region(remote)):
             self.worker.run_trial(self.folder, self.deployment, self.fake.manifest)
 
@@ -2861,6 +2880,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertEqual(booking.gpu_bundle_transfer,
                          ledger.GpuBundleTransfer(size_bytes, size_bytes * rate / 10**9))
         self.assertEqual(online.get('bucket_region'), bucket_region)
+        self.assertNotEqual(online['request_keys'], prior['request_keys'])
         launch, = self.fake.launches
         user_data = ledger.text(launch, 'UserData')
         download = next(line for line in user_data.splitlines() if line.startswith('download closure.export '))
@@ -3200,6 +3220,10 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             ('saved offers with an old guest', True, False, 0, False),
             ('missing guest checksum after cleanup', True, False, 0, False),
             ('failed manifest upload after cleanup', True, False, 0, False),
+            ('interrupted payload upload after cleanup', True, False, 0, False),
+            ('legacy bundle after cleanup', True, False, 0, False),
+            ('legacy bundle with local inputs', True, False, 0, False),
+            ('tight replacement deadline', True, False, 0, False),
         )
         for name, saved_offers, running_box, offer_reads, legacy_allowance in cases:
             with self.subTest(case=name):
@@ -3212,9 +3236,11 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 saved_steps = {'launch': 1, 'import': 61, 'build start': 121, 'test start': 301, 'end': 541}
                 result_download = self.worker.read_nextest_result
                 interrupted_download = name == 'downloaded result with step times'
-                cleaned_inputs = name in ('missing guest checksum after cleanup', 'failed manifest upload after cleanup')
-                old_guest = name == 'saved offers with an old guest' or cleaned_inputs
+                cleaned_inputs = name.endswith('after cleanup') or name == 'tight replacement deadline'
+                legacy_payload = name.startswith('legacy bundle')
+                old_guest = name == 'saved offers with an old guest' or cleaned_inputs or legacy_payload
                 failed_upload = name == 'failed manifest upload after cleanup'
+                interrupted_upload = name == 'interrupted payload upload after cleanup'
 
                 def add_step_times(key: str) -> None:
                     result = key.removesuffix('progress.json') + 'finished.json'
@@ -3230,6 +3256,15 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 def restart(folder: Path, deployment: dict[str, object]) -> None:
                     manifest = trial.read_json(folder / 'manifest.json')
                     prefix = trial.GPU_TRIAL_REQUEST_PREFIX + ledger.text(manifest, 'trial') + '/'
+                    legacy_source = b''
+                    if legacy_payload:
+                        with tarfile.open(folder / 'source.tar', 'w') as source_archive:
+                            source_archive.add(folder / 'runtime.env', arcname='Cargo.toml')
+                        legacy_source = (folder / 'source.tar').read_bytes()
+                        hashes = trial.mapping(manifest['sha256'])
+                        hashes['source.tar'] = hashlib.sha256(legacy_source).hexdigest()
+                        trial.write_json(folder / 'manifest.json', manifest)
+                        _ = (folder / 'cargo-home/dependency').write_text('legacy crate')
                     if interrupted_download:
                         with (mock.patch.object(self.fake, 'on_progress_download', new=add_step_times),
                               mock.patch.object(self.worker, 'read_nextest_result', new=stop_after_download),
@@ -3275,6 +3310,18 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                     path = folder / 'online.json'
                     online = trial.read_json(path)
                     old_keys = [prefix + 'payload.tar', prefix + 'manifest.json']
+                    if legacy_payload:
+                        with BytesIO() as stream:
+                            with tarfile.open(fileobj=stream, mode='w') as legacy_archive:
+                                for member in ('source.tar', 'cargo-home', 'closure.json', 'runtime.env',
+                                               'gpu-trial.nix', 'request.json', 'manifest.json'):
+                                    legacy_archive.add(folder / member, arcname=member)
+                            self.fake.objects[old_keys[0]] = stream.getvalue()
+                        self.fake.objects[old_keys[1]] = (folder / 'manifest.json').read_bytes()
+                        online['payload_sha256'] = hashlib.sha256(self.fake.objects[old_keys[0]]).hexdigest()
+                        del online['request_keys'], online['manifest_sha256'], online['guest_sha256']
+                        del online['cargo_home_sha256'], online['bundle_sizes'], online['shared_inputs_valid_through']
+                        trial.write_json(path, online)
                     old_pair = {key: self.fake.objects[key] for key in old_keys}
                     if cleaned_inputs:
                         trial.remove_run_inputs(folder, self.fake.now, trial.validate_prepared(folder).identity)
@@ -3282,11 +3329,27 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                             del online['guest_sha256'], online['request_keys'], online['manifest_sha256']
                             trial.write_json(path, online)
                     resumed = trial.GpuTrialWorker(self.worker.gates, self.worker.launch_times)
-                    if failed_upload:
+                    if failed_upload or interrupted_upload:
                         failed_put_start = len(self.fake.put_keys)
-                        with (mock.patch.object(self.fake, 'refuse_manifest_upload', True),
-                              self.assertRaisesRegex(AwsUnavailable, 'put-object: AccessDenied')):
-                            resumed.execute(folder, deployment)
+                        if interrupted_upload:
+                            def interrupt_upload(key: str) -> None:
+                                if key.endswith('/payload.tar'):
+                                    staging, = folder.glob('upload-*/payload.tar')
+                                    self.assertEqual(staging.read_bytes(), self.fake.objects[key])
+                                    _ = staging.parent.rename(folder / 'upload-interrupted')
+                                    raise RuntimeError('after staging the replacement')
+
+                            with (mock.patch.object(self.fake, 'on_put', new=interrupt_upload),
+                                  self.assertRaisesRegex(RuntimeError, 'after staging the replacement')):
+                                resumed.execute(folder, deployment)
+                            args = ['--cleanup', str(folder), '--directory', str(self.state), '--settings', str(self.settings)]
+                            with mock.patch.object(cloud_gate, 'GateWorker', return_value=self.worker.gates):
+                                self.assertEqual(trial.online_main(args), 0)
+                            self.assertEqual(trial.read_json(trial.cleanup_receipt(folder)), {'trial': folder.name})
+                        else:
+                            with (mock.patch.object(self.fake, 'refuse_manifest_upload', True),
+                                  self.assertRaisesRegex(AwsUnavailable, 'put-object: AccessDenied')):
+                                resumed.execute(folder, deployment)
                         partial_key, = self.fake.put_keys[failed_put_start:]
                         self.assertNotIn(partial_key, old_keys)
                         self.assertEqual({key: self.fake.objects[key] for key in old_keys}, old_pair)
@@ -3297,6 +3360,27 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                         expired = datetime.fromtimestamp(self.fake.now - 1, UTC)
                         for key in old_keys:
                             self.fake.expirations[key] = f'expiry-date="{format_datetime(expired, usegmt=True)}"'
+                    if legacy_payload and cleaned_inputs:
+                        self.fake.objects[old_keys[0]] = b'corrupted upload'
+                        with self.assertRaisesRegex(ValueError, 'payload SHA-256 differs.*Prepare a new GPU trial'):
+                            resumed.execute(folder, deployment)
+                        self.assertEqual(self.fake.launch_requests[request_start:], [first])
+                        self.fake.objects.update(old_pair)
+                    if name == 'tight replacement deadline':
+                        first_booking = self.book.read_snapshot().gate_reservations[booking_start]
+                        stop_at = first_booking.expires - trial.HANA_EXPIRY_MARGIN_SECONDS
+                        self.fake.now = stop_at - 45
+                        shared_validity = online['shared_inputs_valid_through']
+                        online['shared_inputs_valid_through'] = stop_at - 1
+                        trial.write_json(path, online)
+                        before_retry = len(self.fake.put_keys)
+                        with self.assertRaisesRegex(ValueError, 'No Hana GPU Spot offer has capacity'):
+                            resumed.execute(folder, deployment)
+                        self.assertEqual(self.fake.put_keys[before_retry:], [])
+                        self.assertEqual(self.fake.launch_requests[request_start:], [first])
+                        online = trial.read_json(path)
+                        online['shared_inputs_valid_through'] = shared_validity
+                        trial.write_json(path, online)
                     event_start = len(self.fake.events)
                     put_start = len(self.fake.put_keys)
                     resumed.execute(folder, deployment)
@@ -3322,6 +3406,12 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                             guest_bytes = guest.read()
                             self.assertEqual(guest_bytes, trial.guest_program().encode())
                             self.assertEqual(bundled.read(), packed_manifest)
+                            if legacy_payload:
+                                source = archive.extractfile('source.tar')
+                                cargo = archive.extractfile('cargo-home/dependency')
+                                assert source is not None and cargo is not None
+                                self.assertEqual(source.read(), legacy_source)
+                                self.assertEqual(cargo.read(), b'legacy crate')
                         remote_manifest = trial.mapping(cast(object, json.loads(packed_manifest)))
                         self.assertEqual(trial.mapping(remote_manifest['sha256'])['guest.py'],
                                          hashlib.sha256(guest_bytes).hexdigest())
@@ -3332,6 +3422,11 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                         url = next(word for word in shlex.split(download) if word.startswith('https://'))
                         self.assertEqual(urlsplit(url).path, '/' + payload_key)
                         self.assertIn(str(active['payload_sha256']), shlex.split(download))
+                        if legacy_payload:
+                            self.assertNotIn('download source.tar', user_data)
+                            self.assertEqual(retry_events.count('get-object:payload.tar'), int(cleaned_inputs))
+                        if name == 'tight replacement deadline':
+                            self.assertEqual(retry_events.count('head-object'), 2)
                         first_booking = self.book.read_snapshot().gate_reservations[booking_start]
                         self.assertEqual(active['stop_at'], first_booking.expires - trial.HANA_EXPIRY_MARGIN_SECONDS)
                     self.assertEqual(retry_events.count('describe-instance-type-offerings'), offer_reads)
@@ -3361,6 +3456,8 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 self.assertIsInstance(launched.state, ledger.GateTerminated)
                 if failed_upload:
                     self.assertEqual(self.fake.events.count('put-object') - uploads, 9)
+                elif interrupted_upload:
+                    self.assertEqual(self.fake.events.count('put-object') - uploads, 8)
                 elif old_guest:
                     self.assertEqual(self.fake.events.count('put-object') - uploads, 7)
                 else:

@@ -32,7 +32,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 import time
 import tomllib
-from typing import cast, final, Literal, Protocol
+from typing import BinaryIO, cast, final, Literal, Protocol
 from uuid import uuid4
 from xml.etree import ElementTree
 
@@ -2096,6 +2096,36 @@ def gpu_trial_request_keys(online: dict[str, object]) -> dict[str, str]:
     return {name: prefix + '/' + name for name in GPU_TRIAL_REQUEST_INPUTS}
 
 
+def shared_inputs_cover_stop(online: dict[str, object], stop_at: int) -> bool:
+    return 'shared_inputs_valid_through' in online and stop_at <= ledger.instant(online, 'shared_inputs_valid_through')
+
+
+@contextmanager
+def trial_payload(folder: Path, staging: Path, *, replacement: bool) -> Generator[tuple[Path, BinaryIO]]:
+    if replacement:
+        payload = staging / 'payload.tar'
+        with payload.open('xb') as stream:
+            yield payload, stream
+        return
+    payload = folder / 'payload.tar'
+    descriptor = os.open(payload, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, 'wb') as stream:
+        created = os.fstat(stream.fileno())
+        try:
+            yield payload, stream
+        finally:
+            _ = host_trial_folder(folder)
+            try:
+                current = payload.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if os.path.samestat(created, current):
+                    remove_trial_file(folder, payload)
+                else:
+                    print(f'kept for a manual removal list: {payload} (gpu_size_trial, payload changed)', file=sys.stderr)
+
+
 def gpu_signing_key(api: AwsCli) -> s3_presign.SigningKey:
     reply = api.call('export-credentials', '--format', 'process', service='configure')
     return s3_presign.SigningKey(ledger.text(reply, 'AccessKeyId'), ledger.text(reply, 'SecretAccessKey'),
@@ -2590,16 +2620,72 @@ class GpuTrialWorker:
         return min(lifetime_s, math.floor(remaining / max(1, transfers_left)))
 
     def upload_trial_inputs(self, online: dict[str, object], uploads: Sequence[tuple[str, Path]],
-                            lifetime_s: int) -> None:
+                            lifetime_s: int, *, s3_checks: int = 0) -> None:
         bucket = ledger.text(online, 'bucket')
         for index, (key, path) in enumerate(uploads):
-            timeout = self.trial_upload_timeout(online, lifetime_s, len(uploads) - index)
+            timeout = self.trial_upload_timeout(online, lifetime_s, len(uploads) - index, s3_checks=s3_checks)
             try:
                 self.upload(bucket, key, path, timeout)
             except GpuAwsTimeout as error:
                 if timeout < lifetime_s:
                     raise GpuTrialStopReached() from error
                 raise
+
+    def download_trial_object(self, bucket: str, key: str, path: Path, *, timeout_s: float) -> None:
+        _ = self.gates.api.call('get-object', '--bucket', bucket, '--key', key, str(path),
+                                service='s3api', timeout_s=timeout_s)
+
+    def add_legacy_inputs(self, archive: tarfile.TarFile, folder: Path, staging: Path, online: dict[str, object],
+                          *, source_hash: str, lifetime_s: int, s3_checks: int) -> None:
+        source = folder / 'source.tar'
+        cargo = folder / 'cargo-home'
+        if source.is_file() and cargo.is_dir():
+            archive.add(source, arcname=source.name)
+            archive.add(cargo, arcname=cargo.name)
+            return
+        saved = staging / 'legacy-payload.tar'
+        key = gpu_trial_request_keys(online)['payload.tar']
+        timeout = self.trial_upload_timeout(online, lifetime_s, 3, s3_checks=s3_checks)
+        try:
+            self.download_trial_object(ledger.text(online, 'bucket'), key, saved, timeout_s=timeout)
+        except GpuAwsTimeout as error:
+            if timeout < lifetime_s:
+                raise GpuTrialStopReached() from error
+            raise
+        except cloud_gate.AwsServiceFailure as error:
+            if error.code in ('403', '404', 'NoSuchKey'):
+                raise ValueError('The saved GPU payload is unavailable. Prepare a new GPU trial.') from error
+            raise
+        try:
+            if digest(saved) != ledger.text(online, 'payload_sha256'):
+                raise ValueError('the payload SHA-256 differs')
+            with tarfile.open(saved) as previous:
+                source_entry = previous.getmember('source.tar')
+                cargo_entry = previous.getmember('cargo-home')
+                if not source_entry.isfile() or not cargo_entry.isdir():
+                    raise ValueError('the source or Cargo home has an invalid archive entry')
+                source_data = previous.extractfile(source_entry)
+                assert source_data is not None
+                checksum = hashlib.sha256()
+                with source_data:
+                    while chunk := source_data.read(1024**2):
+                        checksum.update(chunk)
+                if checksum.hexdigest() != source_hash:
+                    raise ValueError('the source SHA-256 differs')
+                for member in previous.getmembers():
+                    if member.name == 'source.tar' or member.name == 'cargo-home' or member.name.startswith('cargo-home/'):
+                        if '..' in Path(member.name).parts:
+                            raise ValueError('the archive entry leaves its input directory')
+                        _ = tarfile.data_filter(member, str(staging))
+                        if member.isfile():
+                            content = previous.extractfile(member)
+                            assert content is not None
+                            with content:
+                                archive.addfile(member, content)
+                        else:
+                            archive.addfile(member)
+        except (KeyError, tarfile.TarError, ValueError) as error:
+            raise ValueError(f'The saved GPU payload is invalid ({error}). Prepare a new GPU trial.') from error
 
     def input_availability(self, bucket: str, key: str) -> GpuInputAvailable | GpuInputMissing:
         try:
@@ -2666,84 +2752,80 @@ class GpuTrialWorker:
                 save_online_trial(folder / 'online.json', online)
             return
         bucket_region = str(online.get('bucket_region', self.gates.api.region))
-        payload = folder / 'payload.tar'
         payload_names = ['runtime.env', 'gpu-trial.nix', 'closure.json', 'request.json']
         if comparison:
             payload_names += ['inventory.json', 'gpu_trial_wrapper.py']
-        descriptor = os.open(payload, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(descriptor, 'wb') as stream:
-            created = os.fstat(stream.fileno())
-            try:
+        with TemporaryDirectory(prefix='upload-', dir=folder) as directory, ExitStack() as transfers:
+            staging = Path(directory)
+            with trial_payload(folder, staging, replacement=uploaded) as (payload, stream):
                 lifetime_s = ledger.instant(online, 'lifetime_minutes') * 60
-                _ = self.trial_upload_timeout(online, lifetime_s, 2, s3_checks=len(GPU_SHARED_INPUTS))
-                with TemporaryDirectory(prefix='upload-', dir=folder) as directory, ExitStack() as transfer:
-                    staging = Path(directory)
-                    hashes = mapping(manifest['sha256'])
-                    prefix = GPU_TRIAL_REQUEST_PREFIX + ledger.text(online, 'trial')
-                    saved: dict[str, object] = {**online, 'uploaded': True, 'bucket_region': bucket_region}
-                    if uploaded and 'cargo_home_sha256' in online:
-                        cargo_hash = ledger.text(online, 'cargo_home_sha256')
-                        bundle_sizes = dict(mapping(online['bundle_sizes']))
-                        inputs_to_upload: list[tuple[str, Path]] = []
-                    else:
-                        cargo = staging / 'cargo-home.tar'
-                        archive_cargo_home(folder / 'cargo-home', cargo)
-                        cargo_hash = digest(cargo)
-                        last_stop_at = (ledger.instant(online, 'stop_at') if 'stop_at' in online else
-                                        int(self.gates.clock()) + lifetime_s * len(string_list(online['types'])))
-                        inputs = [SharedGpuInput(name, cargo if name == cargo.name else folder / name,
-                                                 cargo_hash if name == cargo.name else ledger.text(hashes, name))
-                                  for name in GPU_SHARED_INPUTS]
-                        _ = self.trial_upload_timeout(online, lifetime_s, 2, s3_checks=len(inputs))
-                        inputs_to_upload = transfer.enter_context(self.verified_shared_uploads(
-                            ledger.text(online, 'bucket'), inputs, last_stop_at=last_stop_at))
-                        if comparison:
-                            inputs_to_upload.append((prefix + '/hana-tests.tar.zst', folder / 'hana-tests.tar.zst'))
-                        bundle_sizes = {entry.name: entry.path.stat().st_size for entry in inputs}
-                        saved.update(closure_by_sha256=True, cargo_home_sha256=cargo_hash,
-                                     shared_inputs_valid_through=last_stop_at)
-                    hashes['cargo-home.tar'] = cargo_hash
-                    hashes['guest.py'] = guest_hash
-                    _ = (staging / 'guest.py').write_bytes(guest.encode())
-                    # Keep the prepared manifest identity for local input cleanup.
-                    write_json(staging / 'manifest.json', manifest)
-                    with tarfile.open(fileobj=stream, mode='w') as archive:
-                        for name in payload_names:
-                            archive.add(folder / name, arcname=name)
-                        archive.add(staging / 'guest.py', arcname='guest.py')
-                        archive.add(staging / 'manifest.json', arcname='manifest.json')
-                    stream.flush()
-                    payload_hash = digest(payload)
-                    if uploaded:
-                        prefix += '/payloads/' + payload_hash
-                    keys = {name: prefix + '/' + name for name in GPU_TRIAL_REQUEST_INPUTS}
-                    files = [(keys['payload.tar'], payload), *inputs_to_upload,
-                             (keys['manifest.json'], staging / 'manifest.json')]
-                    bundle_sizes['payload.tar'] = os.fstat(stream.fileno()).st_size
-                    saved.update(request_keys=keys, manifest_sha256=digest(staging / 'manifest.json'),
-                                 guest_sha256=guest_hash, payload_sha256=payload_hash, bundle_sizes=bundle_sizes)
-                    self.upload_trial_inputs(online, files, lifetime_s)
-                    save_online_trial(folder / 'online.json', saved)
-                    online.update(saved)
-            finally:
-                _ = host_trial_folder(folder)
-                try:
-                    current = payload.lstat()
-                except FileNotFoundError:
-                    pass
+                hashes = mapping(manifest['sha256'])
+                prefix = GPU_TRIAL_REQUEST_PREFIX + ledger.text(online, 'trial')
+                saved: dict[str, object] = {**online, 'uploaded': True, 'bucket_region': bucket_region}
+                legacy = uploaded and 'cargo_home_sha256' not in online
+                inputs_to_upload: list[tuple[str, Path]] = []
+                s3_checks_after_upload = 0
+                if uploaded:
+                    stop_at = (ledger.instant(online, 'stop_at') if 'stop_at' in online else
+                               int(self.gates.clock()) + lifetime_s)
+                    if not online.get('closure_by_sha256'):
+                        s3_checks_after_upload = 1
+                    elif not shared_inputs_cover_stop(online, stop_at):
+                        s3_checks_after_upload = len(saved_shared_inputs(folder, online, manifest))
+                    _ = self.trial_upload_timeout(online, lifetime_s, 2, s3_checks=s3_checks_after_upload)
+                    if not legacy:
+                        hashes['cargo-home.tar'] = ledger.text(online, 'cargo_home_sha256')
                 else:
-                    if os.path.samestat(created, current):
-                        remove_trial_file(folder, payload)
-                    else:
-                        print(f'kept for a manual removal list: {payload} (gpu_size_trial, payload changed)',
-                              file=sys.stderr)
+                    _ = self.trial_upload_timeout(online, lifetime_s, 2, s3_checks=len(GPU_SHARED_INPUTS))
+                    cargo = staging / 'cargo-home.tar'
+                    archive_cargo_home(folder / 'cargo-home', cargo)
+                    cargo_hash = digest(cargo)
+                    hashes['cargo-home.tar'] = cargo_hash
+                    last_stop_at = (ledger.instant(online, 'stop_at') if 'stop_at' in online else
+                                    int(self.gates.clock()) + lifetime_s * len(string_list(online['types'])))
+                    inputs = [SharedGpuInput(name, cargo if name == cargo.name else folder / name,
+                                             ledger.text(hashes, name)) for name in GPU_SHARED_INPUTS]
+                    _ = self.trial_upload_timeout(online, lifetime_s, 2, s3_checks=len(inputs))
+                    inputs_to_upload = transfers.enter_context(self.verified_shared_uploads(
+                        ledger.text(online, 'bucket'), inputs, last_stop_at=last_stop_at))
+                    if comparison:
+                        inputs_to_upload.append((prefix + '/hana-tests.tar.zst', folder / 'hana-tests.tar.zst'))
+                    saved.update(closure_by_sha256=True, cargo_home_sha256=cargo_hash,
+                                 bundle_sizes={entry.name: entry.path.stat().st_size for entry in inputs},
+                                 shared_inputs_valid_through=last_stop_at)
+                hashes['guest.py'] = guest_hash
+                _ = (staging / 'guest.py').write_bytes(guest.encode())
+                # Keep the prepared manifest identity for local input cleanup.
+                write_json(staging / 'manifest.json', manifest)
+                with tarfile.open(fileobj=stream, mode='w') as archive:
+                    for name in payload_names:
+                        archive.add(folder / name, arcname=name)
+                    if legacy:
+                        self.add_legacy_inputs(archive, folder, staging, online,
+                                               source_hash=ledger.text(hashes, 'source.tar'),
+                                               lifetime_s=lifetime_s, s3_checks=s3_checks_after_upload)
+                    archive.add(staging / 'guest.py', arcname='guest.py')
+                    archive.add(staging / 'manifest.json', arcname='manifest.json')
+                stream.flush()
+                payload_hash = digest(payload)
+                if uploaded:
+                    prefix += '/payloads/' + payload_hash
+                keys = {name: prefix + '/' + name for name in GPU_TRIAL_REQUEST_INPUTS}
+                files = [(keys['payload.tar'], payload), *inputs_to_upload,
+                         (keys['manifest.json'], staging / 'manifest.json')]
+                if 'bundle_sizes' in saved:
+                    saved['bundle_sizes'] = {**mapping(saved['bundle_sizes']), 'payload.tar': os.fstat(stream.fileno()).st_size}
+                saved.update(request_keys=keys, manifest_sha256=digest(staging / 'manifest.json'),
+                             guest_sha256=guest_hash, payload_sha256=payload_hash)
+                self.upload_trial_inputs(online, files, lifetime_s, s3_checks=s3_checks_after_upload)
+                save_online_trial(folder / 'online.json', saved)
+                online.update(saved)
 
     def refresh_shared_inputs(self, folder: Path, online: dict[str, object], manifest: dict[str, object], *,
                               stop_at: int, last_stop_at: int, lifetime_s: int) -> None:
         if not online.get('closure_by_sha256'):
             return
-        if ('shared_inputs_valid_through' in online
-                and stop_at <= ledger.instant(online, 'shared_inputs_valid_through')):
+        if shared_inputs_cover_stop(online, stop_at):
             return
         bucket = ledger.text(online, 'bucket')
         inputs = saved_shared_inputs(folder, online, manifest)
@@ -2957,8 +3039,7 @@ class GpuTrialWorker:
                 timeout = remaining if remaining > 0 else GPU_SIZE_UPLOAD_SECONDS
                 first_read = False
                 try:
-                    _ = self.gates.api.call('get-object', '--bucket', bucket, '--key', key, str(temporary),
-                                            service='s3api', timeout_s=min(timeout, self.gates.api.timeout_s))
+                    self.download_trial_object(bucket, key, temporary, timeout_s=min(timeout, self.gates.api.timeout_s))
                 except cloud_gate.AwsServiceFailure as error:
                     if error.code not in ('403', '404', 'NoSuchKey'):
                         return

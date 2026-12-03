@@ -2270,12 +2270,15 @@ When Spot capacity is unavailable, the worker checks prices and quota again afte
 It keeps the prepared trial and reuses its uploaded inputs.
 The payload manifest records the guest checksum.
 Before a new launch, the worker replaces a payload if its saved guest checksum is missing or differs.
-The worker builds the replacement from retained files and reuses the shared S3 objects.
+The worker builds the replacement in a private staging directory and reuses the shared S3 objects.
+For older uploads that bundled source and Cargo home, the worker uses local copies when available.
+After local cleanup, it verifies the saved payload checksum and copies those inputs from the saved archive.
 It uploads the replacement payload and manifest to new keys.
 One write to `online.json` makes both keys and checksums active after both uploads succeed.
 It refreshes shared inputs when their validity does not cover the planned box stop.
 The first booking fixes the stop time for all later attempts. A wait before the first booking uses the same lifetime limit.
 The worker reserves time for the S3 checks, credentials, quota, usage, price, and launch before it uploads inputs.
+It skips the shared S3 checks when their saved validity covers the stop time.
 It limits each upload to the remaining time after that reserve.
 If a price or quota change makes an offer ineligible before launch, the worker tries the next offer or round.
 The worker closes each refused booking before it waits. It excludes regions that return a Spot quota refusal.
