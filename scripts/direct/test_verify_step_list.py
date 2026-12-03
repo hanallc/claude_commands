@@ -518,7 +518,8 @@ fi
 
     def test_step_list_refuses_unsupported_verbs_and_empty_steps(self) -> None:
         for arguments in (("check", "+", "build"), ("help", "+", "check"),
-                          ("test,lint", "+", "check"), ("+", "check"),
+                          ("test,lint", "+", "check"),
+                          ("test,lint", "--gpu-tests", "only", "+", "check"), ("+", "check"),
                           ("check", "+"), ("check", "+", "+", "test")):
             with self.subTest(arguments=arguments):
                 result = self.run_verify(*arguments)

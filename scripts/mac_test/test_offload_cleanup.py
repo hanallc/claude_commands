@@ -854,7 +854,7 @@ class MacActivityShellTests(unittest.TestCase):
                 self.assertIn("-u", pgrep[0]["args"])
                 self.assertIn("501", pgrep[0]["args"])
                 self.assertIn("[.]local/state/mac-test/test-mirror/", pgrep[0]["args"])
-                self.assertEqual(lsof[0]["args"], ["-a", "-u", "501", "-d", "cwd", "-Fpn"])
+                self.assertEqual(lsof[0]["args"], ["-n", "-P", "-a", "-u", "501", "-d", "cwd", "-Fpn"])
                 self.assertEqual(len(ps), 1)
 
     def test_activity_selector_failure_prints_no_success_under_sh_and_zsh(self) -> None:
