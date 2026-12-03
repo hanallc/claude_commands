@@ -1211,6 +1211,32 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
                                              open_number=494, window_size=(width, 900))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_opens_an_item_number_in_the_description(self) -> None:
+        target = self.add("The title of the linked item", number=2262)
+        source = self.add("Compare the results", number=2268)
+        _ = the_list.update(MORTY.id, source.id, {
+            "description": "After 3 runs at 12:55, compare item 2262 with #2262, List 2262 and L2262.",
+            "related_to": (target.number,),
+        }, source="morty")
+        self.browser_action_sequence(r'''
+ const detail=recordDetails(row);
+ const description=detail.querySelector('[data-description-text]');
+ const links=[...description.querySelectorAll('a')];
+ check(links.map(link=>link.textContent).join(',')==='2262,#2262,2262,L2262',
+  'Only the four item references are links.');
+ check(links.every(link=>link.title==='The title of the linked item'),'Each link has the item title.');
+ const inlineStyle=getComputedStyle(links[0]);
+ const linkedStyle=getComputedStyle(detail.querySelector('[data-linked-items] a'));
+ check(inlineStyle.color===linkedStyle.color && inlineStyle.fontWeight===linkedStyle.fontWeight &&
+  inlineStyle.textDecorationLine===linkedStyle.textDecorationLine,'The inline number uses the Linked items style.');
+ links[0].click();
+ const dialog=document.querySelector('[data-list-review-dialog]');
+ check(dialog.open && dialog.querySelector('[data-list-item]').dataset.number==='2262',
+  'The reference opens the item dialog.');
+ check(recordIsOpen(row),'The source item remains open.');
+''', reduced_motion=True, add_item=False, open_number=source.number)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_description_edits_scrolls_and_the_folded_log_ends_the_item(self) -> None:
         long_words = "\n".join(f"Line {number} of the ask." for number in range(1, 21))
         item = self.add("Describe the ask", number=1)

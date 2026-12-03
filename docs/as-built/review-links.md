@@ -2618,6 +2618,10 @@ The open item shows **this item**. A done item is dimmed. On a phone, the steps 
 `the_list.after_links` keeps an index of the After links of each List folder and reads again only the changed records.
 Linked items and Changes use the same table: 14 px text, 11 px column heads and small state badges.
 The item number is the link. The title follows it in plain text.
+The Description and question text link existing item numbers in the forms `item N`, `#N`, `List N`, and `LN`.
+The links use the Linked items number style and show the item title on hover.
+In Studio, a link opens the item dialog. In Review, including the Questions filter, a link opens the item in Studio.
+Other numbers, existing links, and code keep their original form.
 State shows **✓ on main** under the badge when the item is Repaired, Delivered or Done, or was one of those before it closed.
 `the_list.reached_main` is the one rule for this mark.
 An open item that is not on main shows the date of its ETA; the date's title holds the full time, and a range shows its end.

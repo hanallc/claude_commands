@@ -30,7 +30,7 @@ from scripts.production import change_review, delivery_state, footer_counts, rep
 from scripts.production.the_list import list_time
 from scripts.production.update_registration import RegistrationFailure
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
-from scripts.review_links import new_item_dialog, page_frame, page_version, pasted_image
+from scripts.review_links import item_links, new_item_dialog, page_frame, page_version, pasted_image
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
 from scripts.review_links.review_page import linked_review_keys as linked_review_keys, review_detail_keys
 from scripts.review_links import review_save_bug, search_fold, settings_page, staff_names, studio_page
@@ -860,8 +860,11 @@ def eta_sort_value(eta: the_list.Eta, today: datetime, *, timed: bool) -> tuple[
 
 
 def item_card_href(entry: ListRecord) -> str:
-    link = item_link(entry.keeper, entry.item.number)
-    return html.escape(link + "&reveal=1" if entry.item.state is the_list.ItemState.CLOSED else link)
+    return html.escape(item_link_target(entry.keeper, entry.item).fragment())
+
+
+def item_link_target(keeper: staff.StaffId, item: the_list.ListItem) -> item_links.ItemLinkTarget:
+    return item_links.ItemLinkTarget(keeper, item.number, item.title, item.state is the_list.ItemState.CLOSED)
 
 
 def numbered_item_link(entry: ListRecord) -> str:
@@ -1329,8 +1332,9 @@ def panel_questions(item: the_list.ListItem, today: datetime, unread_answers: fr
             continue
         pending = answer is None and question.question_id not in failed
         waiting = " — waiting for an answer" if pending else ""
+        words = question_text_html(question.words, answer_links)
         body = (f'<section class="page-question" data-question="{identity}"><h3>Question {identity}{waiting}</h3>'
-                + question_time_html(question.asked_at, today) + f'<p>{item_text_html(question.words)}</p>')
+                + question_time_html(question.asked_at, today) + f'<p>{words}</p>')
         if answer is not None:
             marker = ' <span class="question-unread">Unread</span>' if unread else ''
             body += (f'<h3>Answer{marker}</h3>'
@@ -1341,19 +1345,29 @@ def panel_questions(item: the_list.ListItem, today: datetime, unread_answers: fr
 
 @dataclass(frozen=True)
 class AnswerLinks:
-    """Item 1021: the folder of the shown item and its links, so an answer can link the new item that it names."""
+    """Resolve item links in the questions and answers of one List folder."""
 
     keeper: staff.StaffId
     links: ListLinks
+
+    def target(self, number: int) -> item_links.ItemLinkTarget | None:
+        item = self.links.read(number)
+        return item_link_target(self.keeper, item) if item is not None else None
+
+
+def question_text_html(text: str, links: AnswerLinks | None, *, paragraphs: bool = False) -> str:
+    markup = item_text_html(text, paragraphs=paragraphs)
+    return (item_links.link_html(markup, links.target, item_links.ItemLinkLocation.STUDIO_DIALOG)
+            if links is not None else markup)
 
 
 def answer_html(text: str, answer_links: AnswerLinks | None) -> str:
     """Show the answer, then each new item that it names as a link with its title."""
     numbers = new_item_answer.numbers(text)
     if not numbers or answer_links is None:
-        return f'<p>{item_text_html(text)}</p>'
+        return f'<p>{question_text_html(text, answer_links)}</p>'
     keeper, links = answer_links.keeper, answer_links.links
-    return (f'<p>{item_text_html(new_item_answer.body(text))}</p>'
+    return (f'<p>{question_text_html(new_item_answer.body(text), answer_links)}</p>'
             + ''.join(f'<p data-new-item="{number}">New item: {list_item_link(keeper, number, links.read(number))}</p>'
                       for number in numbers))
 
@@ -1396,13 +1410,13 @@ def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_
         asker = names.html(exchange.asker, owner_name(names.members, staff.StaffId(exchange.asker)))
         asked_at = exchange.asked_at if isinstance(exchange.asked_at, datetime) else None
         asked = time_html(asked_at, today) if asked_at is not None else ""
-        question = item_text_html(exchange.question)
+        question = question_text_html(exchange.question, answer_links)
         body = f'<h3>Question from {asker}{" · " + asked if asked else ""}</h3><p>{question}</p>'
         row_key = html.escape(f"{exchange.source_key}-{exchange.exchange_id}", quote=True)
         rows: list[tuple[datetime, str]] = []
         if asked_at is not None:
             rows.append((asked_at, log_row(f"{row_key}-asked", asked_at, f" <small>— {asker}</small>"
-                                           + item_text_html(exchange.question, paragraphs=True), today,
+                                           + question_text_html(exchange.question, answer_links, paragraphs=True), today,
                                            question="Question")))
         answer = exchange.answer
         if (item.state is not the_list.ItemState.CLOSED and answer is list_exchange.QuestionWithoutAnswer.OPEN
@@ -1433,7 +1447,7 @@ def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_
             if answered_at is not None:
                 newest = answered_at if newest is None else max(newest, answered_at)
                 rows.append((answered_at, log_row(f"{row_key}-answered", answered_at, f" <small>— {answerer}</small>"
-                                                  + item_text_html(answer.text, paragraphs=True), today,
+                                                  + question_text_html(answer.text, answer_links, paragraphs=True), today,
                                                   question="Answer")))
         cards.append(QuestionCard(f'<section class="page-question"{answer_key}>' + body + '</section>',
                                   newest, False, tuple(rows)))
@@ -2642,7 +2656,7 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
     return detail_panel(
         entry, sections + questions + form + saved_words_retry_source(entry, secret), today, names, unread_answers, progress, ask_boxes(entry, secret, names),
         schedule=schedule, linked_items=linked_items, changes_html=changes_html, change_keys=change_keys,
-        description=description_section(entry, secret), links=links)
+        description=description_section(entry, secret, links), links=links)
 
 
 def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_names.StaffNames,
@@ -2656,7 +2670,7 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
         sections += panel_questions(item, today, unread_answers, answer_links=AnswerLinks(entry.keeper, links)) + waiting_feedback_form(
             entry, secret, "", names.members, unread=True, mark=TopPriorityMark.HIDDEN)
     return detail_panel(entry, sections, today, names, unread_answers if can_read else frozenset(), progress,
-                        linked_items=linked_items, description=description_section(entry, secret), links=links)
+                        linked_items=linked_items, description=description_section(entry, secret, links), links=links)
 
 
 def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.DeliveryStatus,
@@ -2714,12 +2728,13 @@ TITLE_PENCIL = (
 )
 
 
-def description_body_html(item: the_list.ListItem) -> str:
+def description_body_html(item: the_list.ListItem, links: AnswerLinks) -> str:
     text = the_list.item_description(item)
-    return item_text_html(text, paragraphs=True) if text else '<span class="description-empty">No description yet.</span>'
+    return (question_text_html(text, links, paragraphs=True) if text
+            else '<span class="description-empty">No description yet.</span>')
 
 
-def description_section(entry: ListRecord, secret: str) -> str:
+def description_section(entry: ListRecord, secret: str, links: ListLinks) -> str:
     """Show the description of the ask; an open item also carries the signed editor."""
     item = entry.item
     before = html.escape(the_list.item_description(item), quote=True)
@@ -2734,8 +2749,9 @@ def description_section(entry: ListRecord, secret: str) -> str:
                   '</textarea><div><button type="submit">Save</button>'
                   '<button type="button" data-cancel-description>Cancel</button></div></form>'
                   '<p data-description-error role="status" hidden></p>')
+    description = description_body_html(item, AnswerLinks(entry.keeper, links))
     return (f'<section class="list-field-description" data-description="{before}"><h3>Description{button}</h3>'
-            f'<div class="description-box" data-description-text>{description_body_html(item)}</div>{editor}</section>')
+            f'<div class="description-box" data-description-text>{description}</div>{editor}</section>')
 
 
 TITLE_EDITOR_TEMPLATE = (
@@ -3556,7 +3572,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
             state["title_sort"] = item.title.casefold()
         if edits_description:
             state["description"] = the_list.item_description(item)
-            state["description_html"] = description_body_html(item)
+            state["description_html"] = description_body_html(item, AnswerLinks(keeper, ListLinks.loaded(keeper)))
         if edits_links:
             state["linked_items_html"] = single_linked_items_html(ListRecord(keeper, item), form_secret(root))
     except Exception as error:
@@ -5177,7 +5193,8 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
  font-size:14px;line-height:20px}
 .item-links[data-linked-items] .link-table>li:not(.link-head,.link-undo,.link-add){min-height:44px;padding:0}
 .link-table .link-item{display:flex;gap:10px;min-width:0}
-.link-table .link-item>a{flex:none;min-width:34px;font-weight:600;text-decoration:none;font-variant-numeric:tabular-nums}
+.link-table .link-item>a{flex:none;min-width:34px}
+''' + item_links.NUMBER_STYLE + '''
 .link-table .link-item>span{min-width:0}
 .link-table>li[data-linked-closed] .link-item>span{color:var(--ink-2)}
 .link-table .link-state .link-main{padding-left:8px;font-size:11px;line-height:14px;color:var(--done)}

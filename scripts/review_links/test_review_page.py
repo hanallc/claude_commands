@@ -2332,6 +2332,20 @@ function installCardTransport(view){
                     self.assertIn(html.escape(line), detail)
                 self.assertIn('Context remains visible.', detail)
 
+    def test_question_links_its_ask_and_context_to_the_saved_list_item(self) -> None:
+        keeper = fixture_member('producer', name='morty').id
+        target = the_list.add(keeper, 'Compare <the> results', owner=self.fixture.unit.id,
+                              source='test', changes={}, number=2262)
+        key = self.fixture.file_user_question(question='Can we check item 2262?\n\nUse List 2262 after 3 runs.')
+        snapshot = review_page.build_snapshot(self.root)
+        with patch.object(the_list, 'load', side_effect=AssertionError('A Review body read a List item.')):
+            body = snapshot.body(key).decode()
+        href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(keeper, target.number)
+        anchor = (f'<a class="list-number-reference" href="{href}"'
+                  ' title="Compare &lt;the&gt; results">2262</a>')
+        self.assertIn(f'check item {anchor}?', body)
+        self.assertIn(f'Use List {anchor} after 3 runs.', body)
+
     def test_question_at_the_title_limit_shows_its_full_text_once_in_details(self) -> None:
         key = self.question()
         source = next(item.source for item in review_items.read(self.root) if item.key == key)
