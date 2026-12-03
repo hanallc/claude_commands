@@ -10431,6 +10431,71 @@ class PaneWorkerMessageTests(unittest.TestCase):
         options = cast(send.Options, forward.call_args.args[0])
         self.assertEqual(options.selection, send.WorkerHolderRecipient(f"session:{director.current_session}", director.id))
 
+    def test_resume_replaces_pause_in_the_offline_worker_directors_queue(self) -> None:
+        from scripts.herdr import worker_panes
+
+        worker = self.row
+        director = f"staff:{self.fixture.parent.id}"
+        stopped = worker_panes.StoppedWorker(worker, "w1:p1", "terminal-w1:p1")
+        key = f"{shutdown.STUDIO_ORDER_QUEUE_KEY}:staff:{worker.id}"
+        pause, resume = (shutdown.studio_role_message(action, "workers") for action in ("pause", "resume"))
+        with mock.patch.object(worker_panes, "observe", return_value=[stopped]):
+            for message in (pause, resume):
+                result = self.deliver(f"staff:{worker.id}", message, "--announcement", "--key", key)
+                self.assertEqual(result.outcome, "queued", result.detail)
+        queued = send.pending(director)
+        self.assertIn(resume, queued)
+        self.assertNotIn(pause, queued)
+        self.assertEqual(send.pending(director), "")
+
+    def test_studio_order_does_not_forward_to_the_callers_session(self) -> None:
+        from scripts.herdr import worker_panes
+
+        worker = self.row
+        director = self.fixture.parent
+        caller = roster.CodexThread(str(director.current_session))
+        stopped = worker_panes.StoppedWorker(worker, "w1:p1", "terminal-w1:p1")
+        observed = roster.Roster([roster.RosterEntry(
+            "natedev", "codex", "worker", worker.name, "stopped", roster.Messageable(f"staff:{worker.id}"),
+            str(self.fixture.root), roster.NoShowrunner(), roster.NoDirector(),
+            roster.WorkerAssignment("impl", str(self.fixture.root)), thread=roster.CodexThread(str(worker.current_session)),
+        )], [])
+
+        def run_send(address: str, sender: str, text: str, *route: str,
+                     deadline: float) -> subprocess.CompletedProcess[str]:
+            self.assertGreater(deadline, time.monotonic())
+            args = ["--to", address, "--from", sender, *route, "--text", text]
+            result = send.send(send.parse(args))
+            return subprocess.CompletedProcess(args, send.EXIT[result.outcome],
+                                               f"{result.outcome.upper()}: {result.detail}\n", "")
+
+        def run_ssh(command: list[str], stdin: str, timeout: float) -> tuple[int, str, str]:
+            self.assertGreater(timeout, 0)
+            self.assertEqual(command[:4], ["ssh", "-o", "BatchMode=yes", "mac"])
+            args = shlex.split(command[-1])[2:]
+            with mock.patch.dict(os.environ, {"SSH_CONNECTION": "fixture", "CODEX_THREAD_ID": "peer-runtime"}):
+                result = send.send(send.parse([*args, "--text", stdin]))
+            return send.EXIT[result.outcome], f"{result.outcome.upper()}: {result.detail}\n", ""
+
+        _ = write_config_fixture(conf.path("machines"))
+        for is_peer in (False, True):
+            with (self.subTest(is_peer=is_peer),
+                  mock.patch.object(roster, "machine_name", return_value="natedev"),
+                  mock.patch.object(roster.remote, "other_machine", return_value="mac"),
+                  mock.patch.object(worker_panes, "observe", return_value=[stopped]),
+                  mock.patch.object(broadcast, "_read_roster", return_value=roster.Roster([], []) if is_peer else observed),
+                  mock.patch.object(broadcast, "_peer_recipients", return_value=observed if is_peer else roster.Roster([], [])),
+                  mock.patch.object(broadcast, "_run_send", side_effect=run_send),
+                  mock.patch.object(send, "run", side_effect=run_ssh) as ssh):
+                deliveries = broadcast.broadcast_all("nate", "Pause.", staff.StaffSnapshot((director,)),
+                    review_hold.SessionMessageKind.USER_ANNOUNCEMENT, caller=caller,
+                    deadline=time.monotonic() + TEST_HANG_GUARD_SECS, queue_key=shutdown.STUDIO_ORDER_QUEUE_KEY)
+                self.assertEqual(ssh.call_count, int(is_peer))
+                delivery, = deliveries
+                self.assertEqual(delivery.outcome, "skipped", delivery.detail)
+                self.assertIn(f"{director.name} is the caller", delivery.detail)
+                self.assertEqual(send.pending(f"staff:{director.id}"), "")
+
     def test_roster_problem_is_silent_while_a_usable_worker_still_succeeds(self) -> None:
         with (mock.patch.object(roster, "roster", return_value=roster.Roster([], ["one run was unreadable"])),
               redirect_stderr(io.StringIO()) as errors):

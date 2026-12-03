@@ -543,6 +543,7 @@ class UnavailableSender:
 
 
 SenderStamp = ClaudeSender | CodexSender | UnavailableSender
+NO_EXCLUDED_SESSION = UnavailableSender()
 
 
 @dataclass(frozen=True)
@@ -1222,6 +1223,7 @@ class Options(NamedTuple):
     once_per_key: bool = False
     producer_release: review_hold.ReservedMessageBatch | LegacyReviewDelivery | review_hold.NoReservedMessageBatch = review_hold.NoReservedMessageBatch.EMPTY
     message_kind: review_hold.SessionMessageKind = review_hold.SessionMessageKind.ORDINARY
+    excluded_session: SenderStamp = NO_EXCLUDED_SESSION
 
     @property
     def to(self) -> str:
@@ -5560,6 +5562,8 @@ def remote(message: Message, host: str, options: Options) -> Result:
     if isinstance(selection, FixedStaffLookup):
         forwarded += ["--recipient-kind", selection.kind]
     forwarded += ["--forwarded-sender-stamp", sender_native_id(message.stamp)]
+    if not isinstance(options.excluded_session, UnavailableSender):
+        forwarded += ["--exclude-session", sender_native_id(options.excluded_session)]
     relay_staff = _relay_sender_staff.get()
     if not isinstance(relay_staff, NoStaffSender) and message.to != USER:
         forwarded += ["--forwarded-relay-staff", relay_staff]
@@ -5893,6 +5897,7 @@ def parse(argv: list[str]) -> Options:
     _ = parser.add_argument("--forwarded-sender-stamp", help=argparse.SUPPRESS)
     _ = parser.add_argument("--forwarded-relay-staff", help=argparse.SUPPRESS)
     _ = parser.add_argument("--forwarded-conversation", action="store_true", help=argparse.SUPPRESS)
+    _ = parser.add_argument("--exclude-session", dest="excluded_session", help=argparse.SUPPRESS)
     _ = parser.add_argument("--summary", help="SendMessage's short label, default the first line; the title to `user`")
     _ = parser.add_argument("--priority", choices=("0", "1", "2"), help=argparse.SUPPRESS)
     _ = parser.add_argument("--need", choices=list(CHANNEL_PRIORITY), default="note",
@@ -6052,6 +6057,10 @@ def parse(argv: list[str]) -> Options:
     get = {name: attr(args, name) for name in Options._fields
            if name not in {"action", "selection", "scope", "values", "commands", "shown_sender", "sender_origin", "reference", "recipient_identity", "silence_policy", "producer_release"}}
     recipient_key = optional_str(attr(args, "recipient_key"))
+    try:
+        excluded_session = read_sender_stamp(as_str(get["excluded_session"]) or "unavailable")
+    except ValueError as error:
+        parser.error(str(error))
     options = Options(selection=selection, sender=optional_str(get["sender"]), summary=optional_str(get["summary"]),
                       key=optional_str(get["key"]), repeat_minutes=optional_float(get["repeat_minutes"]),
                       scope=scope, timeout=optional_float(get["timeout"]) or delivery_timeout(),
@@ -6069,7 +6078,8 @@ def parse(argv: list[str]) -> Options:
                       review_delivery=get["review_delivery"] is True, urgent=get["urgent"] is True,
                       skip_closed=get["skip_closed"] is True, user_asked=get["user_asked"] is True,
                       once_per_key=get["once_per_key"] is True,
-                      message_kind=cast(review_hold.SessionMessageKind, get["message_kind"]))
+                      message_kind=cast(review_hold.SessionMessageKind, get["message_kind"]),
+                      excluded_session=excluded_session)
     if options.skip_closed and (not to.startswith("codex:") or not isinstance(selection, RosterLookup)):
         parser.error("--skip-closed needs a codex: thread address")
     if options.to == USER and options.summary is None:
@@ -6636,12 +6646,18 @@ class OrdinaryWorkerMessage(Enum):
     SEND = "send a message without a detached run receipt"
 
 
+class UnkeyedWorkerMessage(Enum):
+    SEND = "send without a queue replacement key"
+
+
 class _WorkerResultReadinessFailure(herdr_types.HerdrFailure):
     """The checks could not prove that the worker can receive the result."""
 
 
 def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot, text: str, *,
                         sender: str, timeout: float, reason: str = "",
+                        message_key: str | UnkeyedWorkerMessage = UnkeyedWorkerMessage.SEND,
+                        excluded_session: SenderStamp = NO_EXCLUDED_SESSION,
                         receipt: WorkerResultProbe | WorkerResultSubmission | OrdinaryWorkerMessage = OrdinaryWorkerMessage.SEND,
                         selection: RecipientSelection | NoFixedStaffLookup = NO_FIXED_STAFF_LOOKUP,
                         review_text: str = "", skip_closed: bool = False,
@@ -6657,9 +6673,15 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
         return Result("retry" if worker_only else "failed", f"{worker.name}: worker holder is unavailable")
 
     def send_to_holder(fallback_reason: str, body: str) -> Result:
+        if (not isinstance(excluded_session, UnavailableSender)
+                and holder.current_session == sender_native_id(excluded_session).partition(":")[2]):
+            return Result("skipped", f"{holder.name} is the caller")
         address = f"session:{holder.current_session}"
-        options = parse(["--here", "--to", address, "--from", sender, "--timeout", str(timeout),
-                         "--text", f"Worker {worker.name}: {one_line(fallback_reason)}\n{body}"])
+        arguments = ["--here", "--to", address, "--from", sender, "--timeout", str(timeout),
+                     "--text", f"Worker {worker.name}: {one_line(fallback_reason)}\n{body}"]
+        if isinstance(message_key, str):
+            arguments.extend(("--key", message_key))
+        options = parse(arguments)
         result = _send(options._replace(selection=WorkerHolderRecipient(address, holder.id)), membership=membership)
         if isinstance(receipt, OrdinaryWorkerMessage) and result.outcome == "sent":
             return result._replace(detail=f"sent to {holder.name}")
@@ -7416,6 +7438,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                             else OrdinaryWorkerPrompt.SEND)
             result = deliver_worker_text(route.row, membership, agent_text(message),
                                          sender=message.sender, timeout=options.timeout, selection=options.selection,
+                                         message_key=key if key is not None else UnkeyedWorkerMessage.SEND,
+                                         excluded_session=options.excluded_session,
                                          skip_closed=options.skip_closed, batch_prompt=batch_prompt)
             assert isinstance(result, Result)
         else:

@@ -2230,6 +2230,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 cast(ReviewLinksServer, self.server).finish_image_request(request_id)
 
     def _post_route(self, route: SplitResult) -> None:
+        started = time.monotonic()
         server = cast(ReviewLinksServer, self.server)
         if (server.mode is ServerMode.LIST_FIXTURE and route.path not in LIST_ACTION_PATHS
                 and route.path not in (delivered_page.PAGE_PATH, CONSOLE_NEWS_PATH, version_notice.PATH)
@@ -2307,7 +2308,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.settings_post(route.query)
             return
         if route.path == accounts_page.PAGE_PATH:
-            self.accounts_post(route.query)
+            self.accounts_post(route.query, started=started)
             return
         if route.path == alerts_page.PAGE_PATH:
             self.alerts_post(route.query)
@@ -4215,13 +4216,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         print(f"review-links accounts POST: {reason}", file=sys.stderr)
         self.json_response(status, response)
 
-    def accounts_role_order(self, action: str, role: str, expected: str) -> None:
+    def accounts_role_order(self, action: str, role: str, expected: str, *, started: float) -> None:
         """Return the result of the confirmed studio order."""
         settings = conf.read_or_repository("review_links", missing_keys_from_repository=True)
-        seconds = settings.whole("studio_order_seconds")
-        reply = shutdown.studio_order_reply_time(seconds, settings)
-        deadline = time.monotonic() + seconds
-        if not builds_operator(self.client_address, deadline=deadline):
+        budget = accounts_page.studio_order_request_budget(settings)
+        deadline = started + budget.server_seconds
+        reply = budget.order.reply_seconds
+        work_deadline = deadline - 2 * reply
+        if not builds_operator(self.client_address, deadline=work_deadline):
             self.json_response(403, {"reason": "Studio role orders require the operator's Tailscale account."})
             return
         if (action not in ("pause", "resume") or role not in shutdown.STUDIO_ROLE_NAMES
@@ -4233,18 +4235,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if not allowed:
                 self.json_response(503, {"reason": "The server is reloading. Try again."})
                 return
-            if not staff.is_owner():
-                deadline = time.monotonic() + seconds + settings.whole("studio_order_ssh_start_seconds") + 2 * reply
-            self._apply_accounts_role_order(server, action, role, expected, deadline, reply)
+            if staff.is_owner():
+                work_deadline = min(work_deadline, time.monotonic() + budget.order.owner_seconds)
+            self._apply_accounts_role_order(server, action, role, expected, work_deadline, reply)
 
     def _apply_accounts_role_order(self, server: ReviewLinksServer, action: str, role: str, expected: str,
-                                   deadline: float, reply: float) -> None:
+                                   work_deadline: float, reply: float) -> None:
         key = secrets.token_hex(16)
         report: Future[shutdown.RoleOrderResult] = Future()
 
         def apply_order() -> None:
             try:
-                with worker_lifecycle.operation_deadline(deadline=deadline - reply):
+                with worker_lifecycle.operation_deadline(deadline=work_deadline):
                     result = shutdown.run_role_order(action, role, expected=expected, key=key)
             except Exception as error:
                 report.set_exception(error)
@@ -4258,11 +4260,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except RuntimeError as error:
                 report.set_exception(error)
                 raise
-            result = report.result(timeout=max(0, deadline - reply / 2 - time.monotonic()))
+            result = report.result(timeout=max(0, work_deadline + reply / 2 - time.monotonic()))
         except TimeoutError:
             result = shutdown.RoleOrderResult(1, "The studio role order could not be confirmed before the time limit.")
             with suppress(OSError, ValueError, staff.StaffRefused):
-                order = shutdown.current_role_order(deadline=deadline)
+                order = shutdown.current_role_order(deadline=work_deadline + reply)
                 if order is not None and order.key == key and not order.applying:
                     delivery = broadcast.SessionDelivery("Studio roster", "not confirmed", "Delivery report timed out.")
                     result = shutdown.RoleOrderResult(1, delivery.line(), order, (delivery,))
@@ -4277,7 +4279,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             status = 409 if result.code == shutdown.ROLE_ORDER_CHANGED else 503
             self.json_response(status, {"reason": result.detail or "The studio role order is incomplete."})
 
-    def accounts_post(self, query: str) -> None:
+    def accounts_post(self, query: str, *, started: float) -> None:
         """Apply one Accounts page action."""
         color_fields = {"key", "value"}
         quota_fields = {"quota_account", "quota_level", "quota_reset"}
@@ -4319,7 +4321,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.accounts_post_failure(403, "Invalid Accounts form origin.", {})
             return
         if action == role_fields:
-            self.accounts_role_order(fields["role_order"][0], fields["role"][0], fields["previous_order"][0])
+            self.accounts_role_order(fields["role_order"][0], fields["role"][0], fields["previous_order"][0],
+                                     started=started)
             return
         server = cast(ReviewLinksServer, self.server)
         if action == retry_fields:

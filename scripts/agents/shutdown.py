@@ -44,7 +44,6 @@ if __name__ == "__main__" and sys.argv[1:2] == ["status"]:
 
 import argparse
 import json
-import math
 import os
 import re
 import shlex
@@ -475,16 +474,13 @@ def _decode_role_order_reply(output: str) -> RoleOrderResult:
 def _forward_role_order(action: str, role: str, expected: str | None, key: str | None,
                         caller: roster.SenderIdentity) -> RoleOrderResult:
     settings = conf.read_or_repository("review_links", missing_keys_from_repository=True)
-    owner_seconds = settings.whole("studio_order_seconds")
-    reply = studio_order_reply_time(owner_seconds, settings)
-    startup = settings.whole("studio_order_ssh_start_seconds")
-    seconds = min(owner_seconds + startup + reply, operation_deadline.remaining() - reply / 2)
-    if seconds <= reply:
+    budget = studio_order_budget(settings)
+    seconds = operation_deadline.remaining(budget.ssh_seconds)
+    owner_seconds = min(budget.owner_seconds, seconds - budget.ssh_start_seconds - budget.reply_seconds)
+    if owner_seconds <= 0:
         raise TimeoutError("The studio role order could not be confirmed before the time limit.")
-    # Limit the owner's work even if SSH starts after its allowance.
-    cutoff = time.time() + seconds - reply
     arguments = ["_role-order-confirm", action, role, expected if expected is not None else "-", key or "",
-                 str(owner_seconds - reply), str(cutoff), roster.sender_address(caller)]
+                 str(owner_seconds), roster.sender_address(caller)]
     try:
         code, output = run_remote(arguments, limit={"kind": "time limit", "seconds": seconds}, propagate_timeout=True)
     except subprocess.TimeoutExpired as error:
@@ -589,8 +585,21 @@ def _finish_role_order(path: Path, order: RoleOrder, rows: dict[staff.StaffId, s
     return RoleOrderResult(int(bool(failures)), "\n".join(failures), finished, deliveries)
 
 
-def studio_order_reply_time(seconds: float, settings: conf.ConfigRead) -> float:
-    return min(seconds / 2, settings.number("studio_order_reply_seconds"))
+@dataclass(frozen=True)
+class StudioOrderBudget:
+    owner_seconds: float
+    ssh_start_seconds: float
+    reply_seconds: float
+
+    @property
+    def ssh_seconds(self) -> float:
+        return self.owner_seconds + self.ssh_start_seconds + self.reply_seconds
+
+
+def studio_order_budget(settings: conf.ConfigRead) -> StudioOrderBudget:
+    seconds = settings.whole("studio_order_seconds")
+    return StudioOrderBudget(seconds, settings.whole("studio_order_ssh_start_seconds"),
+                             min(seconds / 2, settings.number("studio_order_reply_seconds")))
 
 
 def _role_order_command(action: str, role: str, *, expected: str | None = None) -> int:
@@ -1533,20 +1542,16 @@ def main(argv: list[str] | None = None) -> int:
         if order is not None:
             print(order.encode())
         return 0
-    if len(arguments) in (4, 6, 8) and arguments[0] == "_role-order-confirm" and staff.is_owner():
+    if len(arguments) == 7 and arguments[0] == "_role-order-confirm" and staff.is_owner():
+        started = time.monotonic()
         try:
-            seconds = float(arguments[5]) if len(arguments) >= 6 else remote.STANDARD_TIME_LIMIT["seconds"]
+            seconds = float(arguments[5])
             if not 0 < seconds <= remote.STANDARD_TIME_LIMIT["seconds"]:
                 raise ValueError("The studio role order time limit is invalid.")
-            if len(arguments) == 8:
-                cutoff = float(arguments[6])
-                if not math.isfinite(cutoff):
-                    raise ValueError("The studio role order time limit is invalid.")
-                seconds = min(seconds, cutoff - time.time())
-            identity = roster.sender_from_address(arguments[7]) if len(arguments) == 8 else roster.NoSession()
-            expected = None if arguments[3] == "-" and len(arguments) == 8 else arguments[3]
-            key = (arguments[4] or None) if len(arguments) >= 6 else None
-            with redirect_stdout(sys.stderr), worker_lifecycle.operation_deadline(timeout=seconds):
+            identity = roster.sender_from_address(arguments[6])
+            expected = None if arguments[3] == "-" else arguments[3]
+            key = arguments[4] or None
+            with redirect_stdout(sys.stderr), worker_lifecycle.operation_deadline(deadline=started + seconds):
                 operation_deadline.check()
                 result = run_role_order(arguments[1], arguments[2], expected=expected, key=key, caller=identity)
             print(json.dumps({"code": result.code, "detail": result.detail,

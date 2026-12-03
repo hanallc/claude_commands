@@ -1904,6 +1904,28 @@ def read_logins_now() -> Saved | Refused | SaveFailed:
     return SaveFailed("The login dates could not be read.")
 
 
+@dataclass(frozen=True)
+class StudioOrderRequestBudget:
+    order: shutdown.StudioOrderBudget
+    authentication_seconds: float
+    request_start_seconds: float
+
+    @property
+    def server_seconds(self) -> float:
+        return self.authentication_seconds + self.order.ssh_seconds + 2 * self.order.reply_seconds
+
+    @property
+    def browser_seconds(self) -> float:
+        return self.request_start_seconds + self.server_seconds
+
+
+def studio_order_request_budget(settings: conf.ConfigRead) -> StudioOrderRequestBudget:
+    # Tailscale can check both the request peer and the local node owner.
+    return StudioOrderRequestBudget(shutdown.studio_order_budget(settings),
+                                    2 * settings.number("tailscale_timeout_seconds"),
+                                    settings.whole("page_request_timeout_seconds"))
+
+
 def page() -> bytes:
     """Read the stored accounts status, then render the page."""
     reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
@@ -1933,9 +1955,7 @@ def page() -> bytes:
     request_timeout = settings.whole("page_request_timeout_seconds")
     stop_timeout = request_timeout + conf.read("accounts").whole("group_stop_drain_seconds")
     order_settings = conf.read_or_repository("review_links", missing_keys_from_repository=True)
-    order_seconds = order_settings.whole("studio_order_seconds")
-    role_order_timeout = (request_timeout + order_seconds + order_settings.whole("studio_order_ssh_start_seconds")
-                          + 2 * shutdown.studio_order_reply_time(order_seconds, order_settings))
+    role_order_timeout = studio_order_request_budget(order_settings).browser_seconds
     retry_failure = html.escape(move_failure_text(moves.MoveFailureKind.OTHER), quote=True)
     retry_refusals = html.escape(json.dumps([reason.value for reason in moves.MoveRetryRefusal]), quote=True)
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'

@@ -400,7 +400,8 @@ def broadcast_all(sender: str, text: str, membership: staff.StaffSnapshot, messa
     """Send messages and report every known recipient within the time limit."""
     here, peer = roster.machine_name(), roster.remote.other_machine()
     identity = roster.sender_identity(os.environ) if caller is None else caller
-    sender_native = roster.sender_address(identity).partition(":")[2]
+    caller_address = roster.sender_address(identity)
+    sender_native = caller_address.partition(":")[2]
     saved = _saved_recipients(membership, sender_native)
     saved_addresses = {native: recipient.address for targets in saved.values() for native, recipient in targets.items()}
     deliveries: list[SessionDelivery] = []
@@ -437,6 +438,8 @@ def broadcast_all(sender: str, text: str, membership: staff.StaffSnapshot, messa
                 route = ("--here",) if machine == here else ("--machine", machine)
                 if message_kind is SessionMessageKind.USER_ANNOUNCEMENT:
                     route = (*route, "--announcement")
+                if caller_address:
+                    route = (*route, "--exclude-session", caller_address)
                 for native, recipient in targets.items():
                     address = saved_addresses.get(native, recipient.address) if queue_key else recipient.address
                     message_key = f"{queue_key}:{address}" if queue_key else ""
