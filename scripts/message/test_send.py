@@ -891,6 +891,10 @@ send._bound_relay(message, 2, [], {}, attempt)
                 ("Mac announcement login failure", 1,
                  stream(INIT, {"type": "assistant", "error": "authentication_failed"}, private_result),
                  "queued", "Mac relay login failed", []),
+                ("Mac announcement login failure with an error result", 1,
+                 stream(INIT, {"type": "assistant", "error": "authentication_failed"},
+                        {"type": "result", "is_error": True, "result": "Not logged in · Please run /login"}),
+                 "queued", "Mac relay login failed", []),
             ):
                 state = home / label
                 announcement = label.startswith("Mac announcement")
