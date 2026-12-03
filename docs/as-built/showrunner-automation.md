@@ -740,6 +740,7 @@ An empty optional time removes that time.
 11. Show your top priority item with `top-priority`.
     The command prints the item number and title, state, ETA, owner, and latest status on five lines.
     It prints one line when the producer has no priority or the item is Closed or unavailable.
+    If the item now belongs to another producer, the command prints that producer's name or staff ID.
     Set the top priority item with `top-priority --id <n>` and get the same five lines.
     A producer can name only its own item. Morty can name the item of any producer.
 

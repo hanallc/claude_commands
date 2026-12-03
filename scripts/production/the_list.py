@@ -9565,18 +9565,51 @@ def _print_top_priority(item: ListItem, record: staff.StaffSnapshot) -> None:
           f"Owner: {owner.name if owner is not None else item.owner}", f"Latest status: {status}", sep="\n")
 
 
+class _NoReadableTopPriorityItem(Enum):
+    ABSENT = "no readable row for the saved top priority number"
+
+
+def _find_saved_top_priority(identity: str, producer: staff.StaffId) -> ListItem | _NoReadableTopPriorityItem:
+    """Find the producer's row or return the first row with the saved number."""
+    first: ListItem | _NoReadableTopPriorityItem = _NoReadableTopPriorityItem.ABSENT
+    try:
+        owners = sorted(record_store.state_root().iterdir())
+    except OSError:
+        return first
+    seen: set[Path] = set()
+    zone = _kept_zone()
+    for owner in owners:
+        try:
+            if not stat.S_ISDIR(owner.lstat().st_mode):
+                continue
+            keeper = staff.StaffId(owner.name)
+            physical = list_folder_identity(keeper)
+            if physical in seen:
+                continue
+            seen.add(physical)
+            item = _load(_store(keeper), identity, zone)
+        except (OSError, ValueError, RecursionError):
+            continue
+        if item.producer == producer:
+            return item
+        if isinstance(first, _NoReadableTopPriorityItem):
+            first = item
+    return first
+
+
 def _show_saved_top_priority(caller: staff.StaffRow, record: staff.StaffSnapshot) -> None:
     if isinstance(priority := caller.top_item, staff.NoTopItem):
         print(f"{caller.name} has no top priority item.")
         return
     identity = f"L{priority.number}"
-    keeper = record_store.list_keeper(conf.read_or_repository("console"), record)
-    try:
-        item = load(keeper.id, identity) if keeper is not None else None
-    except (ListError, OSError):
-        item = None
-    if item is None:
+    item = _find_saved_top_priority(identity, caller.id)
+    if isinstance(item, _NoReadableTopPriorityItem):
         print(f"Cannot load {caller.name}'s top priority item {identity}.")
+        return
+    if item.producer != caller.id:
+        producer = record.by_id(item.producer)
+        name = producer.name if producer is not None else item.producer
+        print(f"{caller.name}'s top priority item {identity} now belongs to {name}.")
         return
     if item.state is ItemState.CLOSED:
         print(f"{caller.name}'s top priority item {identity} is Closed.")

@@ -3096,6 +3096,21 @@ the_list.fire_scheduled(timedelta(minutes=2))
                         _ = staff.set_producer_top_item(OTHER.id, staff.TopItem(number))
                     self.assertEqual(self.command("top-priority"), (0, expected, ""))
 
+            remote = self.add("Item in Bob's List", changes={"producer": OTHER.id})
+            bob_folder = the_list.folder(BOB.id)
+            bob_folder.mkdir(parents=True)
+            _ = (the_list.folder(MORTY.id) / f"{remote.id}.md").rename(bob_folder / f"{remote.id}.md")
+            remote_summary = f"{remote.id} Item in Bob's List\nState: New\nETA: Not asked\nOwner: show\nLatest status: —\n"
+            for case, keeper, item, expected in (
+                ("priority in Bob's List", BOB.id, remote, remote_summary),
+                ("priority reassigned to Bob", MORTY.id, first, f"dwight's top priority item {first.id} now belongs to bob.\n"),
+            ):
+                with self.subTest(case=case):
+                    _ = the_list.make_top_priority(keeper, item.id)
+                    if case == "priority reassigned to Bob":
+                        _ = the_list.update(keeper, item.id, {"producer": BOB.id}, source="morty")
+                    self.assertEqual(self.command("top-priority"), (0, expected, ""))
+
     def test_top_priority_command_clears_only_the_named_top_item(self) -> None:
         first = self.add(changes={"producer": OTHER.id})
         second = self.add("Second item", changes={"producer": OTHER.id})
