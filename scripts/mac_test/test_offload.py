@@ -1354,7 +1354,7 @@ class VerifyMirrorWaitTests(verify_mac_offload_test_support.VerifyMacOffloadFixt
         self.assertEqual(output.count("history_key_unavailable"), 1, output)
         self.assertEqual(self.local_runs(), [])
 
-    def test_verify_waits_and_names_the_busy_mirror_session(self) -> None:
+    def test_verify_waits_and_names_the_busy_mirror_processes(self) -> None:
         _ = self.routing_fixture()
         git = self.bin_directory / "git"
         origin = """if [[ "$*" == *' config --includes --null --show-scope --get-regexp '* ]]; then
@@ -1364,14 +1364,24 @@ fi
 """
         script = git.read_text().replace("#!/bin/bash\n", "#!/bin/bash\n" + origin, 1)
         self.write_executable(git, script)
-        holder = "last recorded mirror session reader (mirror process check)"
-        self.environment.update({"TEST_FREE_NOW_FREE": "1", "TEST_RUNNER_HOLDER": holder})
-        process = self.start_routing()
+        holder = "mirror processes: pid 314 cargo (cwd, mapped file); pid 315 rustc (written file)"
+        sleep = shutil.which("sleep")
+        assert sleep is not None
+        process = self.start_verify("test", "sample", "--filter", "alpha", "--no-cache", "--mac", "fixture",
+            extra={"TEST_FREE_NOW_FREE": "1", "TEST_RUNNER_HOLDER": holder,
+                   "TEST_PROVIDER_ROUTE_POLL_GATES": "1", "TEST_REAL_SLEEP": sleep,
+                   "TEST_RUNNER_BUSY_UNTIL": str(self.runner_state / "mac-free"),
+                   "TEST_PAUSE_ROUTING_SLEEP": "1", "TEST_PROVIDER_ALLOW_RUNNER_REFUSALS": "1",
+                   "TEST_ROUTE_SLEEP_AFTER_RUNNER": "1", "TEST_RUNNER_MAC": "passed", "TEST_RUNNER_STATUS": "0"})
+        self.addCleanup(self.stop_verify, process)
+        self.wait_for_path(self.runner_state / "routing-sleep", (process,))
+        self.assertEqual(len(self.runner_events()), 1)
 
         _ = (self.runner_state / "mac-free").write_text("free\n")
         _ = (self.runner_state / "continue-sleep").write_text("continue\n")
         result = self.finish_verify(process)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("verify.sh: the Mac is busy.", result.stderr)
         self.assertEqual(result.stderr.count(f"verify.sh: Mac holder: {holder}.\n"), 1)
         self.assertEqual(len(self.runner_events()), 2)
         self.assertEqual(self.local_runs(), [])
@@ -2239,7 +2249,27 @@ else:
         self.assertEqual((self.state_directory / "fetched/fetch-crlf/report/shot.png").read_text(), "image bytes")
 
     def test_mirror_launch_refusal_keeps_an_unrelated_checkout_process_alive(self) -> None:
+        self.check_mirror_launch_refusal(open_file=False)
+
+    def test_mirror_launch_process_refusal_stays_busy_when_clearance_finds_work(self) -> None:
+        self.check_mirror_launch_refusal(open_file=True)
+
+    def check_mirror_launch_refusal(self, *, open_file: bool) -> None:
+        from scripts.build_queue import admission_service
+
         self.install_real_fixed_folder_transport()
+        admission = caller_admission(self, self.root, self.environment)
+        handle = admission.server.handle_request
+        reports: list[wire.ExecutionReport] = []
+
+        def record(request: wire.Request,
+                   connection: admission_service.Connection | admission_service.NoConnection
+                   = admission_service.NO_CONNECTION) -> list[wire.Reply]:
+            if isinstance(request, wire.ExecutionReport):
+                reports.append(request)
+            return handle(request, connection)
+
+        _ = self.enterContext(mock.patch.object(admission.server, "handle_request", side_effect=record))
         ssh = self.bin_directory / "ssh"
         log = self.stub_directory / "refusal-cleanup-command"
         with socket.socket() as listener:
@@ -2267,19 +2297,32 @@ else:
             ready = listener.accept()[0]
             with ready:
                 checkout = Path((self.stub_directory / "checkout-path").read_text())
-                with START_SUBPROCESS([sys.executable, "-c", "import sys; sys.stdin.read(1)"],
-                                      stdin=subprocess.PIPE, cwd=checkout, text=True) as outsider:
-                    assert outsider.stdin is not None
+                program = "import sys\n"
+                if open_file:
+                    program += "held = open('active', 'w')\n"
+                program += "print('ready', flush=True)\nsys.stdin.read(1)\n"
+                with START_SUBPROCESS([sys.executable, "-c", program], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, cwd=checkout, text=True) as outsider:
+                    assert outsider.stdin is not None and outsider.stdout is not None
                     try:
+                        self.assertTrue(select.select([outsider.stdout], [], [], TEST_HANG_GUARD_SECS)[0])
+                        self.assertEqual(outsider.stdout.readline(), "ready\n")
                         ready.sendall(b"+")
                         output, _ = run.communicate(timeout=TEST_HANG_GUARD_SECS)
                         self.assertIn("mirror process check", output)
-                        self.assertFalse(log.exists(), log.read_text() if log.exists() else output)
                         self.assertEqual(run.returncode, 75, output)
                         self.assert_wire("declined", "busy")
+                        self.assertIn(f"pid {outsider.pid} ", self.wire_result().get("holder", ""))
                         self.assertIsNone(outsider.poll())
                         self.assertFalse((checkout / "report").exists())
-                        self.assertFalse(self.claim_file.exists())
+                        self.assertTrue(self.claim_file.exists(), output)
+                        self.assertTrue(build_folders.copy_keep_file(checkout).exists())
+                        report, = reports
+                        self.assertEqual(report.outcome, placement.AttemptDeclined("busy"))
+                        self.assertIsInstance(report.path, placement.DispatchPathSettled)
+                        if open_file:
+                            self.assertIn("written file", self.wire_result().get("holder", ""))
+                        self.assertFalse(log.exists(), log.read_text() if log.exists() else output)
                     finally:
                         outsider.stdin.close()
 
@@ -2457,6 +2500,26 @@ if not {drop_clearance!r}:
         claim = cast(claim_state.RunRecord, json.loads(self.claim_file.read_text()))
         self.assertTrue(claim_state.claim_pending_start(
             claim_state.StatePaths(self.state_directory, "mac"), self.claim_file, claim).exists())
+
+    def test_busy_mirror_process_keeps_the_claim_when_clearance_is_unconfirmed(self) -> None:
+        _, holder = self.install_fixed_folder_ssh(drop_clearance=True)
+        detail = "pid 314 cargo (cwd)"
+        self.copy_refusal_stub(12, f"copies: /mirror/hana: busy; held by {detail} (mirror process check)",
+                               "rsync error: code 12")
+        self.add_mirror_refusal_result('    exit "$rsync_status"', "$*",
+                                       {"check": "mirror process check", "processes": detail})
+
+        result = self.command(runner_options=("--target", "mac"))
+
+        self.assertEqual(result.returncode, 75, result.stdout)
+        self.assert_wire("declined", "busy")
+        self.assertEqual(self.wire_result().get("holder"), f"mirror processes: {detail}")
+        self.assertEqual(holder.read_text(), "clearance lost")
+        self.assertTrue(self.claim_file.exists())
+        claim = cast(claim_state.RunRecord, json.loads(self.claim_file.read_text()))
+        pending = claim_state.claim_pending_start(
+            claim_state.StatePaths(self.state_directory, "mac"), self.claim_file, claim)
+        self.assertEqual(pending.read_text(), offload.MIRROR_OBSERVATION_ONLY)
 
     def test_fixed_mac_holder_reports_held_when_ssh_exits_zero(self) -> None:
         _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n")
@@ -3522,7 +3585,9 @@ select.select([], [], [], 2)
         result = self.command(runner_options=("--target", "mac"))
         self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
         self.assert_wire("declined", "busy")
-        self.assertEqual(self.wire_result().get("holder"), f"last recorded mirror session reader ({check})")
+        holder = ("unreadable (mirror process check)" if check == "mirror process check"
+                  else f"last recorded mirror session reader ({check})")
+        self.assertEqual(self.wire_result().get("holder"), holder)
         self.assertEqual(len(self.events_for("rsync")), before + 1)
         self.assertGreater(float(backoff.read_text()), time.time())
         self.assertFalse(self.claim_file.exists())

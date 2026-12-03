@@ -2457,7 +2457,29 @@ with patch.object(subprocess, 'run', pause_clone):
         with mock.patch.object(copies, "scan_mirror_processes", return_value=processes):
             refused = self.cli(*receive)
         self.assertEqual(refused.returncode, 2)
-        self.assertIn("busy; held by session reader (mirror process check)", refused.stderr)
+        self.assertIn("busy; held by an unreadable holder (mirror process check)", refused.stderr)
+
+    def test_mirror_receiver_refusal_names_each_process_and_its_use(self) -> None:
+        tree = self.base / "mirrors" / "hana"
+        tree.mkdir(parents=True)
+        _ = (tree / floor_claims.MIRROR_SESSION).write_text("reader\n")
+        with subprocess.Popen(["cat"], cwd=tree, stdin=subprocess.PIPE) as child:
+            assert child.stdin is not None
+            uses = tmp_sweep.ProcessUsesKnown([
+                (str(tree), child.pid, tmp_sweep.WORKS_IN),
+                (str(tree / "file"), child.pid, tmp_sweep.MAPS_FILE),
+                (str(tree / "output"), child.pid, tmp_sweep.WRITES_FILE),
+            ])
+            try:
+                with mock.patch.object(copies, "scan_mirror_processes",
+                                       return_value=copies.MirrorProcessScan(uses, frozenset())):
+                    refused = self.cli("mirror-receive", "--path", str(tree), "--owner", "verify",
+                                       "--repository", "hana", "--session", "writer", "--", "true")
+            finally:
+                child.stdin.close()
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn(f"pid {child.pid} cat (cwd, mapped file, written file)", refused.stderr)
+        self.assertNotIn("session reader", refused.stderr)
 
     def test_copies_removal_clears_clone_trust_before_deleting_the_folder(self) -> None:
         paths = self.clone_trust_files()

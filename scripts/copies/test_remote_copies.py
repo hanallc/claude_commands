@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, chdir, contextmanager, redirect_stderr, redirect_stdout, suppress
 from dataclasses import replace
+import ctypes
 import errno
 import fcntl
 import io
@@ -1135,7 +1136,7 @@ signal.pause()
               mock.patch.object(copies, "write_text_atomic", side_effect=record),
               mock.patch.object(copies, "local_mirror_lease", wraps=copies.local_mirror_lease) as lease):
             self.assertEqual(copies.mirror_run(args), 0)
-        lease.assert_called_once_with(self.mirror, "receiver-session", create_tree=False)
+        lease.assert_called_once_with(self.mirror, "receiver-session", create_tree=False, ignore_system_processes=True)
         with copies.local_mirror_lease(self.mirror, "after-transfer"):
             pass
         metadata = self.mirror / ".copy-record.json"
@@ -1219,7 +1220,7 @@ signal.pause()
                 return readlink(path, dir_fd=dir_fd)
 
             with mock.patch.object(os, "readlink", unreadable_readlink):
-                with self.assertRaisesRegex(copies.CopyError, "busy.*group-session"):
+                with self.assertRaisesRegex(copies.CopyError, r"busy; held by an unreadable holder \(mirror process check\)"):
                     with copies.local_mirror_lease(self.mirror, "remove", create=False):
                         self.fail("An unreadable process lost its lease group")
 
@@ -1272,6 +1273,36 @@ signal.pause()
                     self.assertIsInstance(result, tmp_sweep.ProcessUsesUnavailable if status == 2 else tmp_sweep.ProcessUsesKnown)
                 with self.subTest(status=status, behavior="mirror protection"):
                     self.assertEqual(copies.mirror_has_process(self.mirror, copies.scan_mirror_processes((self.mirror,))), status == 2)
+
+    def test_mac_mirror_launch_ignores_only_a_verified_system_executable(self) -> None:
+        self.mirror.mkdir(parents=True)
+        arguments = mirror_arguments(self.remote(path=str(self.mirror)), "mirror-use")
+        pid = os.getpid() + 1
+        mapped_path = self.mirror / "index"
+        tools = self.root / "lsof-tools"
+        tools.mkdir()
+        lsof = tools / "lsof"
+        fields = f"p{pid}\ncmdworker\nftxt\nn/System/Library/example\nftxt\nn{mapped_path}\n"
+        _ = lsof.write_text("#!/bin/sh\nprintf '%s' " + shlex.quote(fields) + "\n")
+        lsof.chmod(0o755)
+
+        def executable(_pid: int, buffer: ctypes.Array[ctypes.c_char], _size: int) -> int:
+            path = b"/System/Library/mdworker"
+            _ = ctypes.memmove(buffer, path, len(path))
+            return len(path)
+
+        with (mock.patch.object(sys, "platform", "darwin"),
+              mock.patch.object(os, "getpgid", return_value=pid),
+              mock.patch.dict(os.environ, {"PATH": str(tools) + os.pathsep + os.environ["PATH"]})):
+            with mock.patch.object(ctypes, "CDLL", return_value=mock.Mock(proc_pidpath=executable)):
+                self.assertEqual(copies.mirror_run(arguments), 0)
+                copies.mark_mirror(self.mirror, "alpha", "repository", "ended", process_group=pid)
+                with self.assertRaisesRegex(copies.MirrorClaimRefused, rf"pid {pid} mdworker \(mapped file\)"):
+                    _ = copies.mirror_run(arguments)
+                copies.mark_mirror(self.mirror, "alpha", "repository", "ended")
+            with mock.patch.object(ctypes, "CDLL", return_value=mock.Mock(proc_pidpath=mock.Mock(return_value=0))):
+                with self.assertRaisesRegex(copies.MirrorClaimRefused, rf"pid {pid} mdworker \(mapped file\)"):
+                    _ = copies.mirror_run(arguments)
 
     def test_many_mirrors_share_one_process_scan(self) -> None:
         idle = self.mirror.parent / "idle"

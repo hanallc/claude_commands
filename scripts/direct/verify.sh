@@ -3353,7 +3353,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             export BUILDLOG_TARGET=""
             if [[ "$selected_is_mac" == 1 && "$result_word" == lost \
                     && "$result_reason" == cleanup_unconfirmed ]]; then
-                echo 'verify.sh: the Mac does not answer; stop and submit again' >&2
+                echo 'verify.sh: Mac cleanup is unconfirmed; stop and submit again' >&2
                 exit 2
             fi
             if [[ "$selected_is_mac" == 1 ]]; then step_state waiting_mac; else step_state waiting_ssh "$selected_target"; fi
@@ -4255,6 +4255,7 @@ route_test() {
         fi
         if [[ "$STEP_ASSIGNED_PLATFORM" == macos && "$last_decline" == busy \
                 && -n "$BUILDLOG_MAC_HOLDER" && "$BUILDLOG_MAC_HOLDER" != "$wait_holder" ]]; then
+            echo 'verify.sh: the Mac is busy.' >&2
             printf 'verify.sh: Mac holder: %s.\n' "$BUILDLOG_MAC_HOLDER" >&2
             wait_holder=$BUILDLOG_MAC_HOLDER
         fi

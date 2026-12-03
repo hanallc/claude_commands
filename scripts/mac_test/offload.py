@@ -70,6 +70,7 @@ if TYPE_CHECKING:
 from scripts.direct import result_environment
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.display_text import display_field
 from scripts.buildlog import treekey
 from scripts.mac_test.mirror_root import MacMirrorRoot
 from scripts.buildlog import store
@@ -283,6 +284,11 @@ class KnownMacJob:
     what: str
 
 
+@dataclass(frozen=True)
+class MirrorProcessHolder(KnownMacJob):
+    """The mirror check names the processes that use the checkout."""
+
+
 class MirrorBusyCheck(Enum):
     """The mirror check that reported a busy refusal."""
 
@@ -336,12 +342,15 @@ def claim_holder(stdout: str) -> MacHolder:
 
 
 _MIRROR_SESSION_PREFIX = "last recorded mirror session "
+_MIRROR_PROCESS_PREFIX = "mirror processes: "
 _LEFTOVERS_HOLDER_VALUE = "leftovers"
 _UNREADABLE_HOLDER_VALUE = "unreadable"
 
 
 def holder_value(holder: MacHolder) -> str:
     match holder:
+        case MirrorProcessHolder(what=what):
+            return _MIRROR_PROCESS_PREFIX + what
         case KnownMacJob(what=what):
             return what
         case RecordedMirrorSession(session=session, mirror_check=check):
@@ -355,6 +364,8 @@ def holder_value(holder: MacHolder) -> str:
 
 
 def holder_from_value(value: str) -> MacHolder:
+    if value.startswith(_MIRROR_PROCESS_PREFIX) and (detail := value.removeprefix(_MIRROR_PROCESS_PREFIX)):
+        return MirrorProcessHolder(detail)
     if value == _LEFTOVERS_HOLDER_VALUE:
         return LostRunLeftovers()
     for check in MirrorBusyCheck:
@@ -1278,6 +1289,11 @@ class MirrorBusyRefusal:
     holder: KnownMacJob | RecordedMirrorSession | UnreadableMacHolder
 
 
+def _mirror_process_holder(holder: MacHolder) -> bool:
+    return (isinstance(holder, MirrorProcessHolder)
+            or isinstance(holder, UnreadableMacHolder) and holder.mirror_check is MirrorBusyCheck.PROCESS)
+
+
 @dataclass(frozen=True)
 class NoMirrorBusyRefusal:
     """The launcher supplied no busy refusal."""
@@ -2140,6 +2156,10 @@ def mirror_busy_refusal(line: str, key: str) -> MirrorBusyRefusal | NoMirrorBusy
     except (ValueError, RecursionError):
         return NoMirrorBusyRefusal()
     match value:
+        case {"check": "mirror process check", "processes": str(processes)}:
+            detail = display_field(processes)
+            return MirrorBusyRefusal(MirrorProcessHolder(detail) if detail
+                                     else UnreadableMacHolder(MirrorBusyCheck.PROCESS))
         case {"session": str(session), "what": str(what)}:
             session = floor_claims.claim_display_field(session)
             if session:
@@ -2150,7 +2170,7 @@ def mirror_busy_refusal(line: str, key: str) -> MirrorBusyRefusal | NoMirrorBusy
             check = next((item for item in MirrorBusyCheck if item.value == fields.get("check")),
                          MirrorBusyCheck.UNREPORTED)
             session = floor_claims.claim_display_field(session)
-            if session and session != "unreadable":
+            if check is not MirrorBusyCheck.PROCESS and session and session != "unreadable":
                 return MirrorBusyRefusal(RecordedMirrorSession(session, check))
             return MirrorBusyRefusal(UnreadableMacHolder(check))
         case _:
@@ -4244,6 +4264,8 @@ def claimed_run(
         copied = copy_tree_with_key(controller, config, request, repository)
         if isinstance(copied, TreeCopyFailed):
             if isinstance(copied.refusal, MirrorBusyRefusal):
+                if fixed_folder and _mirror_process_holder(copied.refusal.holder):
+                    controller.fixed_clearance = FixedOffloadClearance.LAUNCH_REFUSED
                 write_mirror_busy(config, repository.name, request.target)
                 return BusyMacDecline(copied.refusal.holder, elapsed_seconds(started))
             return DeclinedMacRun("copy", elapsed_seconds(started), copied.detail)
@@ -5184,6 +5206,7 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
     repository = KnownRepository(saved.mirror_name, saved.key)
     selected = replace(request, slot=claim.slot)
     released: ClaimReleaseConfirmed | ClaimReleaseUnconfirmed = ClaimReleaseConfirmed()
+    process_refusal = False
     try:
         with ExitStack() as remote_folder:
             try:
@@ -5198,12 +5221,21 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
                     return BusyMacDecline(LostRunLeftovers(), elapsed_seconds(started))
                 return DeclinedMacRun("state", elapsed_seconds(started), str(error))
             result = claimed_run(controller, config, selected, repository, started)
+            process_refusal = isinstance(result, BusyMacDecline) and _mirror_process_holder(result.holder)
     finally:
-        release_ready = controller.fixed_clearance in (
-            FixedOffloadClearance.CONFIRMED, FixedOffloadClearance.RETAINED_AFTER_LAUNCH_REFUSAL)
+        release_ready = (controller.fixed_clearance is FixedOffloadClearance.CONFIRMED
+                         or not process_refusal
+                         and controller.fixed_clearance is FixedOffloadClearance.RETAINED_AFTER_LAUNCH_REFUSAL)
         if release_ready:
             released = finish_offload_claim(controller, request.target,
                 deadline=CommandTimeLimit(config.leftover_timeout_s))
+    if process_refusal:
+        # A process refusal proves that the command did not start. Keep any unconfirmed claim for the watcher.
+        if not release_ready or isinstance(released, ClaimReleaseUnconfirmed):
+            controller.pending = PendingStartOperation()
+            controller.attempt_evidence.cleanup = "unconfirmed"
+            controller.attempt_evidence.unresolved_count = UnresolvedLeftoverCount()
+        return result
     if not release_ready:
         # These results already keep the claim with their own cause, such as a saved outage fence.
         if isinstance(result, (MacCleanupUnconfirmed, MacRunOutage)):
@@ -5466,6 +5498,7 @@ def report_placement_result(controller: ProcessController, request: OffloadReque
             evidence.execution, controller.pending.outcome,
             placement.DispatchPathPending(controller.pending.reason)))
         return
+    process_refusal = isinstance(result, BusyMacDecline) and _mirror_process_holder(result.holder)
     outcome: placement.AttemptOutcome
     if isinstance(result, (PassedOnMac, PassedOnTarget)):
         outcome = placement.AttemptCompleted(0)
@@ -5473,6 +5506,10 @@ def report_placement_result(controller: ProcessController, request: OffloadReque
         outcome = placement.AttemptCompleted(result.status)
     elif isinstance(result, NoTestMatchedOnMac):
         outcome = placement.AttemptDeclined("no_tests")
+    elif process_refusal:
+        # The launcher refused. The queue can retry when the watcher clears the separate provider claim.
+        outcome = (placement.AttemptDeclined("busy") if evidence.launch_authorized
+                   else placement.PrelaunchRefused("busy"))
     elif (isinstance(result, (LostMacRun, BusyMacDecline)) and evidence.cleanup == "confirmed"
           and isinstance(controller.pending, SettledDispatchOperations)):
         reason = result.reason if isinstance(result, BusyMacDecline) else "lost"
@@ -5486,7 +5523,7 @@ def report_placement_result(controller: ProcessController, request: OffloadReque
         outcome = placement.AttemptDeclined(result.reason)
     else:
         outcome = placement.AttemptOutcomeUnavailable("the provider has unresolved execution or cleanup")
-    path = (placement.DispatchPathSettled() if isinstance(controller.pending, SettledDispatchOperations)
+    path = (placement.DispatchPathSettled() if process_refusal or isinstance(controller.pending, SettledDispatchOperations)
             else placement.DispatchPathPending("a claim or start child remains active"))
     _ = admission_client.report_execution(wire.ExecutionReport(uuid.uuid4().hex, assigned, provider,
                                                                evidence.execution, outcome, path))

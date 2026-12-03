@@ -2927,34 +2927,88 @@ def scan_mirror_processes(mirrors: Sequence[Path]) -> MirrorProcessScan:
     return MirrorProcessScan(uses, frozenset(unreadable_groups))
 
 
-def mirror_has_process(tree: Path, processes: MirrorProcessScan) -> bool:
-    """Keep a mirror with an active path, unreadable lease group, or unavailable scan."""
+def _mirror_process_uses(root: str, paths: Sequence[tuple[str, int, str]]) -> dict[int, set[str]]:
+    """Collect the uses that block a mirror."""
     from scripts.lint import tmp_sweep
+
+    descendant_prefix = os.path.join(root, "")
+    labels = {tmp_sweep.WORKS_IN: "cwd", tmp_sweep.MAPS_FILE: "mapped file", tmp_sweep.WRITES_FILE: "written file"}
+    holders: dict[int, set[str]] = {}
+    for path, pid, how in paths:
+        if pid != os.getpid() and how in labels and (path == root or path.startswith(descendant_prefix)):
+            holders.setdefault(pid, set()).add(labels[how])
+    return holders
+
+
+def _recorded_mirror_group(tree: Path) -> int | None:
     from scripts.mac_test import floor_claims
 
-    if not tree.exists():
-        return False
-    tree = tree.resolve()
-    root = str(tree)
-    descendant_prefix = os.path.join(root, "")
-    if isinstance(processes.uses, tmp_sweep.ProcessUsesUnavailable):
-        return True
-    if any(pid != os.getpid() and how in (tmp_sweep.WORKS_IN, tmp_sweep.MAPS_FILE, tmp_sweep.WRITES_FILE)
-           and (path == root or path.startswith(descendant_prefix))
-           for path, pid, how in processes.uses.paths):
-        return True
     try:
         group = floor_claims.read_mirror_record(tree / floor_claims.MIRROR_RECORD).get("process_group")
     except (OSError, ValueError):
+        return None
+    return group if isinstance(group, int) else None
+
+
+def mirror_has_process(tree: Path, processes: MirrorProcessScan) -> bool:
+    """Keep a mirror with an active path, unreadable lease group, or unavailable scan."""
+    from scripts.lint import tmp_sweep
+
+    return tree.exists() and (isinstance(processes.uses, tmp_sweep.ProcessUsesUnavailable)
+                              or bool(_mirror_process_uses(str(tree.resolve()), processes.uses.paths))
+                              or _recorded_mirror_group(tree) in processes.unreadable_groups)
+
+
+def _mac_process_in_system(pid: int, recorded_group: int | None) -> bool:
+    """Exclude only a process with a verified executable under /System/."""
+    import ctypes
+
+    try:
+        if os.getpgid(pid) in (recorded_group, os.getpgrp()):
+            return False
+        read_path = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath
+        buffer = ctypes.create_string_buffer(4096)  # PROC_PIDPATHINFO_MAXSIZE
+        size = cast(int, read_path(pid, buffer, ctypes.sizeof(buffer)))
+    except (AttributeError, OSError):
         return False
-    return isinstance(group, int) and group in processes.unreadable_groups
+    if not 0 < size < ctypes.sizeof(buffer):
+        return False
+    path = ctypes.string_at(buffer, size + 1)
+    return path.find(b"\0") == size and path.startswith(b"/System/")
+
+
+def _mirror_process_name(pid: int, commands: Mapping[int, str]) -> str:
+    from scripts.mac_test import floor_claims
+
+    name = commands.get(pid, "")
+    if not name and sys.platform == "linux":
+        with suppress(OSError):
+            name = Path(f"/proc/{pid}/comm").read_text(errors="replace")
+    return floor_claims.claim_display_field(name) or "unknown command"
+
+
+def _check_mirror_processes(tree: Path, *, ignore_system_processes: bool) -> None:
+    from scripts.lint import tmp_sweep
+
+    if not tree.exists():
+        return
+    processes = scan_mirror_processes((tree,))
+    if isinstance(processes.uses, tmp_sweep.ProcessUsesUnavailable):
+        raise MirrorClaimRefused(tree, check="mirror process check")
+    group = _recorded_mirror_group(tree)
+    holders = _mirror_process_uses(str(tree.resolve()), processes.uses.paths)
+    names = tuple(f"pid {pid} {_mirror_process_name(pid, processes.uses.commands)} ({', '.join(sorted(uses))})"
+                  for pid, uses in sorted(holders.items())
+                  if not (ignore_system_processes and sys.platform == "darwin" and _mac_process_in_system(pid, group)))
+    if names or group in processes.unreadable_groups:
+        raise MirrorClaimRefused(tree, check="mirror process check", processes="; ".join(names))
 
 
 class MirrorClaimRefused(CopyError):
     """A mirror guard refused before the payload started."""
 
     def __init__(self, tree: Path, session: str = "", *, what: str = "", check: str = "",
-                 repository_claim: bool = False) -> None:
+                 repository_claim: bool = False, processes: str = "") -> None:
         from scripts.mac_test import floor_claims
 
         session = floor_claims.claim_display_field(session)
@@ -2963,6 +3017,9 @@ class MirrorClaimRefused(CopyError):
         if session and repository_claim:
             self.holder_fields["what"] = what
             holder = f"session {session} ({what})"
+        elif check == "mirror process check":
+            self.holder_fields = {"check": check, "processes": processes}
+            holder = f"{processes or 'an unreadable holder'} ({check})"
         elif check:
             self.holder_fields["check"] = check
             holder = f"session {session or 'unreadable'} ({check})"
@@ -2973,7 +3030,7 @@ class MirrorClaimRefused(CopyError):
 
 @contextmanager
 def local_mirror_lease(tree: Path, session: str, *, create: bool = True,
-                       create_tree: bool = True) -> Generator[None]:
+                       create_tree: bool = True, ignore_system_processes: bool = False) -> Generator[None]:
     """Lock the mirror before any claim or record operation."""
     from scripts.mac_test import floor_claims
 
@@ -2985,7 +3042,6 @@ def local_mirror_lease(tree: Path, session: str, *, create: bool = True,
           ExitStack() as leases):
         parent_lock.parent.mkdir(parents=True, exist_ok=True)
         lease_files: list[TextIO] = []
-        check = "mirror lease"
         try:
             outside = leases.enter_context(parent_lock.open("a+"))
             lease_files.append(outside)
@@ -2997,16 +3053,13 @@ def local_mirror_lease(tree: Path, session: str, *, create: bool = True,
             lock = leases.enter_context(floor_claims.mirror_lock_path(tree).open("a+"))
             lease_files.append(lock)
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            check = "mirror process check"
-            busy = mirror_has_process(tree, scan_mirror_processes((tree,)))
         except (BlockingIOError, FileNotFoundError):
-            busy = True
-        if busy:
             try:
                 held = (tree / floor_claims.MIRROR_SESSION).read_text()
             except (OSError, UnicodeError):
                 held = ""
-            raise MirrorClaimRefused(tree, held, check=check)
+            raise MirrorClaimRefused(tree, held, check="mirror lease") from None
+        _check_mirror_processes(tree, ignore_system_processes=ignore_system_processes)
         if create and create_tree:
             tree.mkdir(parents=True, exist_ok=True)
             write_text_atomic(tree / floor_claims.MIRROR_SESSION, session + "\n")
@@ -4019,7 +4072,8 @@ def mirror_run(args: CopyArguments) -> int:
         raise CopyError(f"{tree}: mirror-receive cannot replace the build root")
     with ExitStack() as leases:
         floor = leases.enter_context(build_folders.mac_mirror_hold(tree, build_folders.MacMirrorHold.SHARED))
-        _ = leases.enter_context(local_mirror_lease(tree, args.session, create_tree=not receiving))
+        _ = leases.enter_context(local_mirror_lease(tree, args.session, create_tree=not receiving,
+                                                    ignore_system_processes=True))
         with mirror_metadata_locks(tree):
             if receiving:
                 if isinstance(floor, int) and floor_claims.removal_authority_path(tree).exists():

@@ -147,7 +147,7 @@ SESSION_SCRATCH_PREFIX = "claude-"
 PROC_DIR = "/proc"
 NO_IGNORED_FDS: frozenset[int] = frozenset()
 # Where no /proc exists (the Mac), one lsof scan lists what each process uses.
-LSOF = ("lsof", "-n", "-P", "-w", "-F", "pfan")
+LSOF = ("lsof", "-n", "-P", "-w", "-F", "pcfan")
 LSOF_TIMEOUT_SECONDS = 120
 # lsof's fd names for a working folder and for mapped files (program text, memory maps).
 LSOF_CWD = "cwd"
@@ -552,6 +552,7 @@ class ProcessUsesKnown:
     unreadable_process_pids: tuple[int, ...] = ()
     kernel_hidden: tuple[KernelHiddenProcess, ...] = ()
     cwd_only_processes: dict[int, CwdOnlyProcess] = field(default_factory=dict)
+    commands: dict[int, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -974,8 +975,12 @@ def lsof_paths(prefix: str | tuple[str, ...], *, require_complete: bool = False,
         return ProcessUsesUnavailable()
     if require_complete and (completed.stderr or not completed.stdout.endswith("\n")):
         return ProcessUsesIncomplete()
-    return (ProcessUsesKnown(parse_lsof(completed.stdout, prefix, ignored_self_fds=ignored_self_fds))
-            if completed.stdout else ProcessUsesUnavailable())
+    if not completed.stdout:
+        return ProcessUsesUnavailable()
+    paths = parse_lsof(completed.stdout, prefix, ignored_self_fds=ignored_self_fds)
+    commands = {int(match[1]): match[2] for match in re.finditer(r"^p([0-9]+)\nc([^\n]+)$",
+                                                                 completed.stdout, re.MULTILINE)}
+    return ProcessUsesKnown(paths, commands=commands)
 
 
 def process_uses_with_lsof(proc: str, prefix: str | tuple[str, ...]) -> ProcessUsesKnown | ProcessUsesUnavailable:
