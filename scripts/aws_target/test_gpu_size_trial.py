@@ -1595,6 +1595,8 @@ class FakeGpuAws:
         self.nextest_stderr = NEXTEST_PLAN
         self.launch_timeout = False
         self.launch_seconds = 60
+        self.launch_time: str | None = None
+        self.described_launch_times: list[str | None] = []
         self.launch_error = ''
         self.launch_errors: dict[tuple[str, str] | tuple[str, str, str], str] = {}
         self.launch_attempt_limit = ''
@@ -1768,7 +1770,11 @@ class FakeGpuAws:
             instance = 'i-fixture-' + str(len(self.launches))
             self.instances[instance] = 'running'
             self.results(attempt, size)
-            reply = {'Instances': [{'InstanceId': instance}]}
+            launched: dict[str, object] = {'InstanceId': instance, 'InstanceType': size,
+                                          'Placement': {'AvailabilityZone': zone}}
+            if self.launch_time is not None:
+                launched['LaunchTime'] = self.launch_time
+            reply = {'Instances': [launched]}
             self.now += self.launch_seconds
         elif operation == 'terminate-instances':
             for instance in arguments[arguments.index('--instance-ids') + 1:arguments.index('--output')]:
@@ -1791,10 +1797,15 @@ class FakeGpuAws:
                 reply = {'Reservations': []}
             else:
                 ids = arguments[arguments.index('--instance-ids') + 1:arguments.index('--output')]
+                instances: list[dict[str, object]] = []
                 for instance in ids:
                     self.on_instance_read(region, instance)
-                reply = {'Reservations': [{'Instances': [{'InstanceId': instance,
-                    'State': {'Name': self.instances[instance]}, 'StateReason': self.state_reason} for instance in ids]}]}
+                    row: dict[str, object] = {'InstanceId': instance, 'State': {'Name': self.instances[instance]},
+                                              'StateReason': self.state_reason}
+                    if self.described_launch_times and (launch_time := self.described_launch_times.pop(0)) is not None:
+                        row['LaunchTime'] = launch_time
+                    instances.append(row)
+                reply = {'Reservations': [{'Instances': instances}]}
         else:
             raise AssertionError('Unexpected AWS command: ' + str(arguments))
         return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
@@ -1851,14 +1862,15 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                        for name in (path.name,)}}
         trial.write_json(self.folder / 'manifest.json', manifest)
         self.fake = FakeGpuAws(manifest, tuple(prices), region)
-        api = AwsCli('fixture-scaler', 'us-east-1', 5, trial.gpu_aws_executor(self.fake.execute))
+        launch_times = trial.GpuLaunchTimeRecorder()
+        api = AwsCli('fixture-scaler', 'us-east-1', 5, trial.gpu_aws_executor(self.fake.execute, launch_times))
         self.book = ledger.CostLedger(self.state)
         self.book.record_inventory(ledger.ResourceInventory(int(self.fake.now) - 1, (), 'fixture', builder_removed=True))
         gates = cloud_gate.GateWorker(api, self.book, self.settings, self.folder / 'sidecar',
                                      clock=self.fake.clock, pause=self.fake.pause)
         _ = self.enterContext(mock.patch.object(gates, 'charges'))
         _ = self.enterContext(mock.patch.object(gates, 'start_reconcile', return_value=None))
-        self.worker = trial.GpuTrialWorker(gates)
+        self.worker = trial.GpuTrialWorker(gates, launch_times)
         self.deployment = {'bucket': 'fixture-bucket', 'deployment_id': 'fixture-deployment', 'regions': [
             {'region': candidate, 'template': 'lt-fixture', 'version': '1', 'image': 'ami-nixos',
              'security_group': 'sg-fixture', 'subnets': [{'id': 'subnet-fixture', 'zone': candidate + 'a'}]}
@@ -1953,6 +1965,86 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         settled, = self.book.read_snapshot().gate_reservations
         self.assertIsInstance(settled.state, ledger.GateTerminated)
         self.assertFalse(any(key.endswith('hana-tests.tar.zst') for key in self.fake.objects))
+
+    def test_hana_launch_records_the_selected_zone_price_and_time(self) -> None:
+        size = 'g6.2xlarge'
+        region = self.fake.region
+        zone = region + 'b'
+        self.add_nextest_zone(zone)
+        price = '0.247500'
+        other_price = '0.30'
+        latest_price = '0.260000'
+        save = cloud_gate.save
+        failed_write = False
+
+        def save_launch(path: Path, fields: dict[str, object]) -> None:
+            nonlocal failed_write
+            if path.name == 'launch.json' and 'launched_at' in fields and (
+                    case in ('report write fails', 'describe time write fails')
+                    or case == 'describe time write retries' and not failed_write):
+                failed_write = True
+                raise OSError('The fixture could not write the launch report')
+            save(path, fields)
+
+        def update_price(_key: str) -> None:
+            if case == 'latest price':
+                self.fake.zone_prices[region, size][zone] = Decimal(latest_price)
+
+        self.fake.on_put = update_price
+        cases = (
+            ('AWS launch time', zone, price),
+            ('first describe has the launch time', zone, price),
+            ('later describe has the launch time', zone, price),
+            ('AWS omits the launch time', zone, price),
+            ('latest price', zone, latest_price),
+            ('ranking price for the launched zone', region + 'a', other_price),
+            ('unreadable launch time and no price for the launched zone', region + 'c', ''),
+            ('report write fails', zone, ''),
+            ('describe time write fails', zone, price),
+            ('describe time write retries', zone, price),
+        )
+        for case, launched_zone, launched_price in cases:
+            with self.subTest(case=case):
+                failed_write = False
+                self.fake.zone_prices[region, size] = {region + 'a': Decimal(other_price), zone: Decimal(price)}
+                self.fake.subnet_zones['subnet-' + zone] = launched_zone
+                instance = f'i-fixture-{len(self.fake.launches) + 1}'
+                launched_at = self.fake.clock() + 2.5
+                aws_time = datetime.fromtimestamp(launched_at, UTC).isoformat()
+                later_aws_time = datetime.fromtimestamp(launched_at + 1, UTC).isoformat()
+                self.fake.launch_time = aws_time if case in ('AWS launch time', 'report write fails') else None
+                self.fake.described_launch_times = []
+                if case in ('AWS launch time', 'first describe has the launch time'):
+                    first_describe_time = later_aws_time if case == 'AWS launch time' else aws_time
+                    self.fake.described_launch_times = [first_describe_time, later_aws_time]
+                if case == 'later describe has the launch time':
+                    self.fake.described_launch_times = [None, aws_time]
+                if case == 'describe time write fails':
+                    self.fake.described_launch_times = [aws_time]
+                if case == 'describe time write retries':
+                    self.fake.described_launch_times = [aws_time, aws_time]
+                if case == 'unreadable launch time and no price for the launched zone':
+                    self.fake.launch_time = 'invalid AWS timestamp'
+                start = len(self.fake.events)
+                with mock.patch.object(cloud_gate, 'save', new=save_launch):
+                    code, output, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(region))
+                self.assertEqual(code, 0, errors)
+                attempt = self.fake.launch_requests[-1][3]
+                trial_id = ledger.text(self.fake.manifest, 'trial')
+                box = trial.gpu_box(trial.trial_root() / trial_id, trial_id, size, attempt)
+                result = trial.mapping(cast(object, json.loads(output)))
+                self.assertEqual((result['attempt'], result['exit_code']), (attempt, 0))
+                expected: dict[str, object] = {'region': region, 'zone': launched_zone}
+                if case != 'report write fails':
+                    expected['instance'] = instance
+                if case in ('AWS launch time', 'first describe has the launch time', 'later describe has the launch time',
+                            'describe time write retries'):
+                    expected['launched_at'] = launched_at
+                if launched_price:
+                    expected['spot_price'] = {'usd_per_hour': launched_price, 'zone': launched_zone}
+                self.assertEqual(trial.read_json(box / 'launch.json'), expected)
+                self.assertEqual(self.fake.events[start:].count('describe-spot-price-history'), 2)
+                self.assertEqual(sum(index >= start for index in self.fake.discoveries), 2)
 
     def test_hana_nextest_uses_only_types_from_the_saved_gate_deployment(self) -> None:
         types = ('g4dn.2xlarge', 'g6.2xlarge')
@@ -2873,7 +2965,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                         if running_box:
                             self.fake.quota_timeouts.add(unavailable_region)
                     event_start = len(self.fake.events)
-                    trial.GpuTrialWorker(self.worker.gates).execute(folder, deployment)
+                    trial.GpuTrialWorker(self.worker.gates, self.worker.launch_times).execute(folder, deployment)
                     retry_events = self.fake.events[event_start:]
                     self.assertEqual(retry_events.count('describe-instance-type-offerings'), offer_reads)
                     self.assertEqual(retry_events.count('describe-spot-price-history'), offer_reads + int(not running_box))
@@ -4082,6 +4174,10 @@ sys.exit(status)
     def test_results_and_resolution_precede_next_launch(self) -> None:
         override_fixture_settings(conf.path('cloud_gate'), 'gpu_size_trial_gp3_usd_per_gib_month_by_region='
                                   + json.dumps({self.fake.region: 0.12}))
+        spot_prices = dict(zip(self.fake.types, ('0.240000', '0.350000'), strict=True))
+        self.fake.live_prices = {(self.fake.region, size): Decimal(price) for size, price in spot_prices.items()}
+        launch_times = (self.fake.clock() + 2.5, self.fake.clock() + 62.5)
+        self.fake.described_launch_times = [datetime.fromtimestamp(at, UTC).isoformat() for at in launch_times]
         self.execute()
         self.assertEqual([row['InstanceType'] for row in self.fake.launches], list(self.fake.types))
         events = self.fake.events
@@ -4092,8 +4188,14 @@ sys.exit(status)
         self.assertTrue(all(isinstance(row.state, ledger.GateTerminated) for row in rows))
         self.assertTrue(all(row.mode == 'gpu-size-trial' for row in rows))
         self.assertEqual([f'{row.allowance_usd:.9f}' for row in rows], ['0.027081667'] * len(self.fake.types))
-        for size in (first, second):
+        for size, launched_at, booking in zip((first, second), launch_times, rows, strict=True):
             self.assertTrue((self.folder / 'machines' / size / '2/samples/test.json').exists())
+            launch_record = trial.read_json(self.folder / 'boxes' / size / 'launch.json')
+            self.assertEqual(launch_record['spot_price'], {'usd_per_hour': spot_prices[size],
+                                                          'zone': self.fake.region + 'a'})
+            assert isinstance(booking.state, ledger.GateTerminated)
+            self.assertEqual((launch_record['instance'], launch_record['launched_at']),
+                             (booking.state.instance_id, launched_at))
         for launch in self.fake.launches:
             bootstrap = ledger.text(launch, 'UserData')
             self.assertIn('switch-to-configuration', bootstrap)

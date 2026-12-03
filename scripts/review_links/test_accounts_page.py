@@ -261,7 +261,7 @@ class MovesBoardTests(unittest.TestCase):
         for summary, view in (("1 starts", board), ("2 start", accounts_page.moves_dialog((two_starting,), timezone.utc, 75))):
             self.assertIn(f'aria-label="1 of 4 moved, {summary}"', view)
             self.assertIn(f'<span class="next-muted">{summary}</span>', view)
-        self.assertIn('class="mv-stopped" style="width:25.000%"', board)
+        self.assertIn('class="mv-start" style="width:25.000%"', board)
         self.assertIn('class="mv-now" style="width:25.000%"', board)
         self.assertIn('<span class="next-muted">Now:</span> report stops.', board)
         self.assertIn('<span class="next-muted">Now:</span> fastest starts on claude1.', board)
@@ -744,6 +744,46 @@ class AccountsPageTests(unittest.TestCase):
         self.assertNotIn(b'<summary>Earlier moves</summary>', page)
         self.assertIn(b'<dialog id="accounts-moves-dialog"', page)
         self.assertLess(page.index(b'</main>'), page.index(b'<dialog id="accounts-moves-dialog"'))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
+    def test_moves_card_and_dialog_reveal_members_after_nine_rows(self) -> None:
+        members = tuple(moves.MoveMemberProgress(moves.MoveMember(f"unit-{number}", f"Unit {number}"), moves.MoveQueued())
+                        for number in range(1, 35))
+        move = replace(move_progress_fixture(), members=members)
+        with (patch.object(accounts, "read_status", return_value=sort_reading()),
+              patch.object(moves, "read_move_progress", return_value=(move,))):
+            page = accounts_page.page()
+        probe = """<script>
+(async()=>{
+ const failures=[];
+ const check=(condition,description)=>{if(!condition) failures.push(description);};
+ const names=count=>Array.from({length:count},(_,index)=>'Unit '+(index+1)).join(',');
+ try{
+  const card=document.querySelector('section.mv-card');
+  const dialog=document.querySelector('#accounts-moves-dialog');
+  for(const container of [card,dialog]){
+   if(container===dialog) dialog.showModal();
+   const details=container.querySelector('.mv-units');
+   details.querySelector('summary').click();
+   const table=details.querySelector('table');
+   const button=table.querySelector('[data-show-move-members]');
+   const visibleNames=()=>[...table.querySelectorAll('td:first-child:not([colspan])')]
+    .filter(cell=>cell.getClientRects().length).map(cell=>cell.textContent).join(',');
+   const label=container===card?'The card':'The dialog';
+   check(visibleNames()===names(9),label+' shows the first nine members.');
+   check(button.innerText==='… 25 more' && button.getAttribute('aria-expanded')==='false',
+    label+' shows the reveal row.');
+   button.click();
+   check(visibleNames()===names(34),label+' reveals all members in order.');
+   check(button.getAttribute('aria-expanded')==='true',label+' reports the expanded state.');
+   button.click();
+   check(visibleNames()===names(9),label+' returns to the preview.');
+  }
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe.encode() + b"</body>")), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
     def test_refresh_with_no_shown_time_shows_the_card_only_for_a_running_move_and_updates_the_dialog(self) -> None:
