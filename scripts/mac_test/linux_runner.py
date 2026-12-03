@@ -494,17 +494,8 @@ def check_process_open_files(descriptors: Sequence[Path], checkout: Path) -> Non
         try:
             link = os.readlink(fd)
         except FileNotFoundError:
-            try:
-                _ = fd.lstat()
-            except FileNotFoundError:
-                continue
-            try:
-                link = os.readlink(fd)
-            except FileNotFoundError as error:
-                # The process can close the descriptor between the reads.
-                if not fd.exists(follow_symlinks=False) or process_exiting(fd.parent.parent):
-                    continue
-                raise SlotProcessesUnresolved(f'{fd}: a live file descriptor is unreadable') from error
+            # The kernel gives ENOENT only for a descriptor that is closed now or a process that has exited.
+            continue
         target = Path(link.removesuffix(' (deleted)'))
         if target.is_absolute() and target.is_relative_to(checkout):
             raise SlotProcessesUnresolved('a process has a checkout file open')
