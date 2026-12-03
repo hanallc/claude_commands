@@ -7569,7 +7569,7 @@ def _closed_item(item: ListItem, moment: datetime, words: str, source: str, sche
 
 @dataclass(frozen=True)
 class LegacyWithdrawnQuestionClose:
-    """Close a Working List row whose source already records a withdrawal."""
+    """Close a List row whose source closed without a List withdrawal."""
 
     destination: investigation.ListDestination
     source: str
@@ -7677,10 +7677,15 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             unanswered = answer is list_exchange.QuestionWithoutAnswer.OPEN
             withdrawn_to_list = (answer is list_exchange.QuestionWithoutAnswer.CLOSED
                                  and isinstance(withdrawal, update_registration.ListQuestionWithdrawal))
-            new_unanswered = (item.state is ItemState.NEW and cached.answer is list_exchange.QuestionWithoutAnswer.OPEN
-                              and (unanswered or withdrawn_to_list))
-            _require_question_closer(item, initial, caller, words, new_unanswered=new_unanswered)
             saved_close = item.state is ItemState.CLOSED and item.closing_words == words
+            legacy_withdrawn = (answer is list_exchange.QuestionWithoutAnswer.CLOSED
+                                and withdrawal is update_registration.NoListQuestionWithdrawal.ABSENT and not saved_close)
+            new_with_closed_source = (item.state is ItemState.NEW and legacy_withdrawn
+                                      and cached.answer is list_exchange.QuestionWithoutAnswer.CLOSED)
+            new_unanswered = (new_with_closed_source or (
+                item.state is ItemState.NEW and cached.answer is list_exchange.QuestionWithoutAnswer.OPEN
+                and (unanswered or withdrawn_to_list)))
+            _require_question_closer(item, initial, caller, words, new_unanswered=new_unanswered)
             if isinstance(answer, list_exchange.ExchangeAnswer):
                 if item.state is ItemState.CLOSED:
                     raise ListError("The source question has Nate's answer. The saved close conflicts with that answer.")
@@ -7690,8 +7695,6 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             else:
                 _require_question_move(item, QuestionMove.ASKER_CLOSE, ItemState.CLOSED)
             schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
-            legacy_withdrawn = (answer is list_exchange.QuestionWithoutAnswer.CLOSED
-                                and withdrawal is update_registration.NoListQuestionWithdrawal.ABSENT and not saved_close)
             skip_run = isinstance(schedule, ScheduledSeries) and (unanswered or legacy_withdrawn)
             filing_close: QuestionCloseOnFiling
             if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
@@ -7705,7 +7708,7 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
                 record = update_registration.save_list_question_withdrawal(record, filing_close)
                 accepted = verifier(record, user_zone(), members, history).resolve(key, ())
             elif legacy_withdrawn:
-                if item.state is not ItemState.WORKING:
+                if not new_with_closed_source and item.state is not ItemState.WORKING:
                     raise ListError("The source question was already withdrawn.")
                 filing_close = LegacyWithdrawnQuestionClose(destination, source, words, now())
             else:
@@ -10140,7 +10143,7 @@ def main(argv: list[str] | None = None) -> int:
             words = cast(str, args.words)
             console_text.require(words, "list field", refusal=ListError)
             close_access = ListCloseCaller(caller, all_items=assigned_to is AllItems.INCLUDED)
-            _ = close(keeper, cast(str, args.id), words, source=source if caller.kind == "producer" else caller.name,
+            _ = close(keeper, cast(str, args.id), words, source=source,
                       assigned_to=close_access, schedule_scope=schedule_scope)
         elif name == "reopen":
             _ = reopen(keeper, cast(str, args.id), source=source, assigned_to=assigned_to)
