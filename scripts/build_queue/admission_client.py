@@ -2344,6 +2344,11 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 
         step_argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
+        placement_argv = tuple(step_argv)
+        if args.target == "hana-gpu" and placement_argv[:2] in (
+            ("env", "HANA_GPU_TEST_MODE=only"), ("env", "HANA_GPU_TEST_MODE=none"),
+        ):
+            step_argv = step_argv[2:]
         episode = args.episode or f"{args.pid}-{start}-{args.source_key}"
         if placement_wait_state.exists():
             try:
@@ -2407,7 +2412,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             kind = "lint"
         builder = placement_constraint_builder()
         constraints = builder(Path(args.repo_root or os.getcwd()), args.package,
-            cast(placement.CommandKind, kind), tuple(step_argv), session,
+            cast(placement.CommandKind, kind), placement_argv, session,
             execution_identity.SourceKeyKnown(args.source_key) if args.source_key else execution_identity.SourceKeyUnavailable("source key is unavailable"),
             routing, selection,
             writes_tree=args.writes_tree, gpu_test_targets=tuple(args.gpu_test_targets.split()))

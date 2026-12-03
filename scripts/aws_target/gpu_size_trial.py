@@ -148,12 +148,14 @@ GPU_SIZE_COMPARISON = GpuSizeComparison()
 HANA_CARGO_VERBS = ('check', 'build', 'doc', 'clippy')
 # The saved key of a cargo judgment in the Hana GPU request; its value is the cargo subcommand.
 HANA_CARGO = 'hana_cargo'
+HANA_GPU_TEST_MODE = 'gpu_test_mode'
 HANA_TEST_ENVIRONMENT = 'test_environment'
 
 
 @dataclass(frozen=True)
 class NextestStep:
     """The box runs cargo nextest; a pass needs evidence that each selected test passed."""
+    gpu_test_mode: Literal['all', 'only', 'none'] = 'all'
 
 
 @dataclass(frozen=True)
@@ -186,7 +188,9 @@ class HanaGpuRequest:
                 raise ValueError('The Hana GPU box runs only cargo ' + ', '.join(HANA_CARGO_VERBS))
             if self.test_environment:
                 raise ValueError('The Hana GPU test environment requires a nextest step')
-        elif self.quota_class is not ledger.SpotQuotaClass.G_AND_VT:
+        elif self.step.gpu_test_mode == 'none' and self.quota_class is not ledger.SpotQuotaClass.STANDARD:
+            raise ValueError('Hana nextest without GPU tests requires standard Spot instance types')
+        elif self.step.gpu_test_mode != 'none' and self.quota_class is not ledger.SpotQuotaClass.G_AND_VT:
             raise ValueError('Hana nextest requires GPU instance types')
         elif not self.arguments:
             raise ValueError('Supply nextest arguments')
@@ -199,11 +203,13 @@ class HanaGpuRequest:
         return ledger.spot_quota_class(self.instance_types[0])
 
     def fields(self) -> dict[str, object]:
-        """Give the saved fields of the request; an unpinned region, a counted run and nextest have no field."""
+        """Save the request and omit default fields."""
         return {'arguments': list(self.arguments), 'instance_types': list(self.instance_types),
                 **({REGION_PIN: self.region.value} if isinstance(self.region, Pinned) else {}),
                 **({OUTSIDE_DAILY_LIMIT: self.daily_limit.words} if isinstance(self.daily_limit, OutsideDailyLimit) else {}),
                 **({HANA_CARGO: self.step.verb} if isinstance(self.step, CargoStep) else {}),
+                **({HANA_GPU_TEST_MODE: self.step.gpu_test_mode}
+                   if isinstance(self.step, NextestStep) and self.step.gpu_test_mode != 'all' else {}),
                 **({HANA_TEST_ENVIRONMENT: dict(self.test_environment)} if self.test_environment else {})}
 
     def regions(self, candidates: Sequence[str]) -> tuple[str, ...]:
@@ -309,10 +315,20 @@ def nextest_request(document: dict[str, object]) -> GpuSizeComparison | HanaGpuR
     if 'hana_nextest' not in document:
         return GPU_SIZE_COMPARISON
     request = mapping(document['hana_nextest'])
+    mode = request.get(HANA_GPU_TEST_MODE, 'all')
+    step: HanaGpuStep
+    if HANA_CARGO in request:
+        if HANA_GPU_TEST_MODE in request:
+            raise ValueError('The Hana GPU test mode requires a nextest step')
+        step = CargoStep(str(request[HANA_CARGO]))
+    elif isinstance(mode, str) and (mode == 'all' or mode == 'only' or mode == 'none'):
+        step = NextestStep(mode)
+    else:
+        raise ValueError('The saved Hana GPU test mode is invalid')
     return HanaGpuRequest(string_list(request['arguments']), string_list(request['instance_types']),
                                  saved_pin(request).region,
                                  daily_limit_scope(str(request.get(OUTSIDE_DAILY_LIMIT, ''))),
-                                 CargoStep(str(request[HANA_CARGO])) if HANA_CARGO in request else NEXTEST_STEP,
+                                 step,
                                  tuple(read_test_environment(request.get(HANA_TEST_ENVIRONMENT, {})).items()))
 
 
