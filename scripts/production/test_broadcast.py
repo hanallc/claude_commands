@@ -10,6 +10,7 @@ import io
 import json
 import os
 import shlex
+import subprocess
 import tempfile
 import time
 import unittest
@@ -449,6 +450,28 @@ class BroadcastTests(unittest.TestCase):
                         "session:local-claude - skipped: inside the repeat window",
                         "mac: session:mac-claude - skipped: a newer message took its place",
                     ])
+
+    def test_library_send_returns_the_skip_reason(self) -> None:
+        for reason, expected in (("inside the repeat window", "inside the repeat window"), ("", "skipped")):
+            with self.subTest(reason=reason):
+                done = subprocess.CompletedProcess(["send.py"], 0, f"SKIPPED: {reason}\n", "")
+                with patch.object(broadcast.subprocess, "run", return_value=done):
+                    self.assertEqual(broadcast.send("session:claude", "natedev", "The build is ready."), expected)
+
+    def test_peer_outcomes_survive_colons_in_session_names(self) -> None:
+        output = [
+            "Build: Mac [session:build] - skipped: inside the repeat window - retry later",
+            "Test - held: Mac [session:test] - sent",
+            "Review: Mac [session:review] - kept: in a review",
+            "Producer: Mac [session:producer] - held: in a review",
+            "Release: Mac [session:release] - NOT sent: relay failed",
+        ]
+        done = subprocess.CompletedProcess(["ssh"], 1, "\n".join(output), "")
+        with patch.object(broadcast.subprocess, "run", return_value=done):
+            deliveries = broadcast._remote_broadcast(
+                "natedev", {broadcast.AllRoles(): "The build is ready."}, broadcast.SessionMessageKind.ORDINARY,
+            )
+        self.assertEqual([delivery.outcome for delivery in deliveries], ["skipped", "sent", "kept", "held", "NOT sent"])
 
     def test_showrunners_with_no_members_say_none_and_send_nothing(self) -> None:
         self.rows = [row for row in self.rows if row.role != "showrunner"]

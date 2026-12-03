@@ -244,7 +244,7 @@ def _send_message(session: str, sender: str, text: str, *options: str) -> tuple[
 def send(session: str, sender: str, text: str, *options: str) -> str:
     """Return a delivery error or an empty string for an accepted message."""
     outcome, detail = _send_message(session, sender, text, *options)
-    return detail if outcome in ("NOT sent", "not reached") else ""
+    return (detail or outcome) if outcome in ("skipped", "NOT sent", "not reached") else ""
 
 
 def _unreachable(entry: roster.RosterEntry, reach: roster.CannotReceiveMessages) -> str:
@@ -423,6 +423,14 @@ def _remote_arguments(sender: str, texts: Mapping[BroadcastGroup, str], message_
     return arguments
 
 
+def _peer_outcome(line: str) -> Outcome:
+    for field in reversed(line.split(" - ")[1:]):
+        status = field.partition(": ")[0]
+        if status in {"sent", "kept", "held", "skipped", "NOT sent", "no live session"}:
+            return cast(Outcome, status)
+    return "no live session"
+
+
 def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_kind: SessionMessageKind) -> list[Delivery]:
     host = roster.remote.other_machine()
     environment = ["env", "-u", "CODEX_THREAD_ID", "-u", "CLAUDE_CODE_SESSION_ID"]
@@ -452,9 +460,7 @@ def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_
             if separator:
                 deliveries.append(Delivery(Recipient(f"{host}: {label}"), "not reached", reason))
                 continue
-        status = line.partition(": ")[0].rpartition(" - ")[2]
-        outcome = cast(Outcome, status) if status in {"sent", "kept", "held", "skipped", "NOT sent", "no live session"} else "no live session"
-        deliveries.append(Delivery(PeerOutput(host, line), outcome, ""))
+        deliveries.append(Delivery(PeerOutput(host, line), _peer_outcome(line), ""))
     for line in done.stderr.splitlines():
         deliveries.append(Delivery(PeerOutput(host, line), "no live session", ""))
     if done.returncode != 0 and not any(delivery.outcome in ("NOT sent", "not reached") for delivery in deliveries):
