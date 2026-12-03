@@ -150,6 +150,85 @@ class ExcludedTarget:
 ConfigError = conf.Unusable
 
 
+LANE_EXEMPT_UNIT_KEY = "lanes.exempt_unit"
+SINGLE_LANE_TARGETS = frozenset({"mac", "mac-linux", "hana-aws"})
+CLOUD_GATE_OFF_REASON = "cloud gates are off (check the switch and lane in build_targets.conf)"
+
+
+def target_enabled(registry: conf.ConfigRead, target: str, *,
+                   missing: bool | conf.UseConfiguredValue = False) -> bool:
+    """Read the switch for new work on this target."""
+    return registry.value(f"enabled.{target}", conf.on_off, default=missing, recover_invalid=False)
+
+
+def lane_repository_name(repository: str) -> str:
+    """Use the same lane name for the Claude checkout and both aliases."""
+    name = repository.lower()
+    return "claude_commands" if name in {"claude", ".claude"} else name
+
+
+@dataclass(frozen=True)
+class ClosedLane:
+    pass
+
+
+@dataclass(frozen=True)
+class CappedLane:
+    count: int
+
+
+@dataclass(frozen=True)
+class UnlimitedLane:
+    pass
+
+
+type LaneLimit = ClosedLane | CappedLane | UnlimitedLane
+
+
+def lane_count(limit: LaneLimit) -> int | None:
+    """Convert a lane to the count used in existing queue records and page data."""
+    match limit:
+        case ClosedLane():
+            return 0
+        case CappedLane(count):
+            return count
+        case UnlimitedLane():
+            return None
+
+
+def lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, gpu_tests: bool = False) -> LaneLimit:
+    """Read the configured lane. A missing lane is closed."""
+    key = f"lanes.{target}.{lane_repository_name(repository)}"
+    if gpu_tests:
+        key += ".gpu_tests"
+
+    def limit(raw: str) -> LaneLimit:
+        if target in SINGLE_LANE_TARGETS and raw not in {"0", "1"}:
+            raise ValueError("expected 0 or 1")
+        if raw == "unlimited":
+            return UnlimitedLane()
+        if not raw.isascii() or not raw.isdecimal():
+            raise ValueError("expected 0, a positive integer, or unlimited")
+        count = int(raw)
+        return CappedLane(count) if count else ClosedLane()
+
+    return registry.value(key, limit, default=ClosedLane(), recover_invalid=False)
+
+
+def repository_lanes(registry: conf.ConfigRead, target: str, *, gpu_tests: bool = False) -> dict[str, LaneLimit]:
+    """Read the configured lane for each repository on the target."""
+    prefix = f"lanes.{target}."
+    names = (key.removeprefix(prefix) for key in registry.values() if key.startswith(prefix))
+    return {name.removesuffix(".gpu_tests"): lane_limit(registry, target, name.removesuffix(".gpu_tests"),
+                                                       gpu_tests=gpu_tests)
+            for name in names if name.endswith(".gpu_tests") == gpu_tests}
+
+
+def enabled_lane_limit(registry: conf.ConfigRead, target: str, repository: str) -> LaneLimit:
+    """Return zero when the target switch denies new work."""
+    return lane_limit(registry, target, repository) if target_enabled(registry, target) else ClosedLane()
+
+
 class LiveConfiguration(Enum):
     CURRENT = auto()
 

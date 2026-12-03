@@ -712,6 +712,14 @@ The configured platform selects the mirror layout.
 Each SSH target names its platform and settings file.
 Natedev reads the SSH host from each active target's settings file before each record exchange.
 
+`enabled.<target>` is the `on` or `off` switch for new work on a target.
+`lanes.<target>.<repo>` sets the lane count for one repository on one target.
+A count of `0` or a missing lane closes the lane. A positive count limits concurrent runs.
+`unlimited` removes the lane limit. The `mac`, `mac-linux`, and `hana-aws` targets accept only `0` or `1`.
+`lanes.natedev.hana.gpu_tests` sets the separate count for Hana GPU tests on natedev.
+`lanes.exempt_unit` names the unit that can exceed a positive cap. Its runs count toward the cap.
+The old keys stay in use until placement, launch, page, and provider readers move to the new keys.
+
 `gpu_test_filter` selects the Hana nextest groups `gpu` and names that start with `gpu-`.
 The Hana gpu-gate wrapper uses the same rule.
 `gpu_test_targets` lists the targets that Verify can use with `--gpu-tests only`.
