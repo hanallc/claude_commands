@@ -2916,7 +2916,7 @@ def run_service(repo: Path, folder: Path, request: dict[str, object], command: S
     # The service owns every AWS call. The session only reads local evidence.
     try:
         if private_source and not launch.exists() and not archive.is_file():
-            gate_source.archive(repo, folder, gate_source.request_commits(request))
+            gate_source.archive(repo, folder, gate_source.request_commits(request), ledger.text(request, 'origin_main'))
         _ = service(command)
     except (process_stop.GateControllerRegistrationFailed, process_stop.GateControllerStopFailed) as error:
         print(str(error), file=sys.stderr, flush=True)

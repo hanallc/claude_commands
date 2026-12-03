@@ -342,8 +342,8 @@ subprocess.run = fail_log_put
             _ = gate_source.git(repo, 'config', 'user.name', 'Fixture')
             _ = gate_source.git(repo, 'config', 'user.email', 'fixture@example.invalid')
             _ = (repo / 'removed').write_text('Historical file')
-            _ = gate_source.git(repo, 'add', 'removed')
-            historical_blob = gate_source.git(repo, 'rev-parse', ':removed')
+            _ = (repo / 'unchanged').write_text('Shared file')
+            _ = gate_source.git(repo, 'add', 'removed', 'unchanged')
             _ = gate_source.git(repo, 'commit', '-qm', 'Fixture history')
             previous = gate_source.git(repo, 'rev-parse', 'HEAD')
             _ = gate_source.git(repo, 'rm', 'removed')
@@ -351,40 +351,52 @@ subprocess.run = fail_log_put
             _ = gate_source.git(repo, 'add', 'tracked')
             _ = gate_source.git(repo, 'commit', '-qm', 'Fixture main')
             main = gate_source.git(repo, 'rev-parse', 'HEAD')
+            origin = root / 'origin.git'
+            _ = gate_source.git(repo, 'clone', '--bare', '.', str(origin))
             _ = (repo / 'tracked').write_text('Candidate file')
             _ = gate_source.git(repo, 'commit', '-qam', 'Fixture candidate')
             candidate = gate_source.git(repo, 'rev-parse', 'HEAD')
-            gate_source.archive(repo, root, (candidate, main))
-            archive = root / gate_source.SOURCE_ARCHIVE
-            links = {'commit': candidate, 'tree': gate_source.git(repo, 'rev-parse', 'HEAD^{tree}'),
-                     'source_sha256': gate_source.archive_sha256(archive)}
-            request: dict[str, object] = {'origin_main': main,
+            request: dict[str, object] = {'clone_url': origin.as_uri(), 'origin_main': main,
                 'origin_main_tree': gate_source.git(repo, 'rev-parse', main + '^{tree}')}
 
             def get(name: str, destination: Path) -> None:
                 self.assertEqual(name, 'source')
                 _ = destination.write_bytes(archive.read_bytes())
 
-            box = root / 'valid'
-            box.mkdir()
-            checkout = gate_box.restore_current_files(box, links, request, get)
-            self.assertEqual(gate_source.git(checkout, 'rev-parse', 'HEAD'), candidate)
-            self.assertEqual(gate_source.git(checkout, 'rev-parse', 'origin/main'), main)
-            self.assertEqual(gate_source.git(checkout, 'show', 'origin/main:tracked'), 'Main file')
-            self.assertEqual((checkout / 'tracked').read_text(), 'Candidate file')
-            self.assertEqual(set(gate_source.git(checkout, 'rev-list', '--all').splitlines()), {candidate, main})
-            lookup = subprocess.run(['git', '-C', str(checkout), 'cat-file', '--batch-check'],
-                input=f'{previous}\n{historical_blob}\n', text=True, capture_output=True, check=True)
-            self.assertEqual(lookup.stdout.splitlines(), [f'{previous} missing', f'{historical_blob} missing'])
-            self.assertFalse((box / gate_source.SOURCE_ARCHIVE).exists())
+            archive = root / gate_source.SOURCE_ARCHIVE
+            candidate_tree = gate_source.git(repo, 'rev-parse', candidate + '^{tree}')
+            changed_blob = gate_source.git(repo, 'rev-parse', candidate + ':tracked')
+            for commit, file_text, packed in ((main, 'Main file', set[str]()),
+                                              (candidate, 'Candidate file', {candidate, candidate_tree, changed_blob})):
+                with self.subTest(commit=commit):
+                    gate_source.archive(repo, root, (commit,), main)
+                    _ = gate_source.git(repo, 'index-pack', str(archive))
+                    with archive.with_suffix('.idx').open('rb') as index:
+                        listing = subprocess.check_output(['git', 'show-index'], stdin=index, text=True)
+                    self.assertCountEqual([line.split()[1] for line in listing.splitlines()], packed)
+                    box = root / commit
+                    box.mkdir()
+                    links = {'commit': commit, 'tree': gate_source.git(repo, 'rev-parse', commit + '^{tree}'),
+                             'source_sha256': gate_source.archive_sha256(archive)}
+                    checkout = gate_box.restore_current_files(box, links, request, get)
+                    self.assertEqual(gate_source.git(checkout, 'rev-parse', 'HEAD'), commit)
+                    self.assertEqual(gate_source.git(checkout, 'rev-parse', 'origin/main'), main)
+                    self.assertEqual(gate_source.git(checkout, 'show', 'origin/main:tracked'), 'Main file')
+                    self.assertEqual((checkout / 'tracked').read_text(), file_text)
+                    self.assertEqual(set(gate_source.git(checkout, 'rev-list', '--all').splitlines()), {commit, main, previous})
+                    self.assertEqual(gate_source.git(checkout, 'show', f'{previous}:removed'), 'Historical file')
+                    self.assertFalse((box / gate_source.SOURCE_ARCHIVE).exists())
 
-            for field, diagnostic in (('source_sha256', 'source checksum'),
-                                      ('tree', 'commit or tree'), ('origin_main_tree', 'commit or tree')):
+            links = {'commit': candidate, 'tree': candidate_tree, 'source_sha256': gate_source.archive_sha256(archive)}
+            for field, wrong, diagnostic in (('source_sha256', '0' * 64, 'source checksum'),
+                                              ('tree', '0' * 40, 'commit or tree'),
+                                              ('origin_main_tree', '0' * 40, 'commit or tree'),
+                                              ('clone_url', (root / 'missing.git').as_uri(), 'source could not be restored')):
                 with self.subTest(field=field):
                     box = root / field
                     box.mkdir()
-                    modified_links = {**links, field: '0' * 64} if field in links else links
-                    modified_request = {**request, field: '0' * 40} if field in request else request
+                    modified_links = {**links, field: wrong} if field in links else links
+                    modified_request = {**request, field: wrong} if field in request else request
                     with self.assertRaisesRegex(gate_box.GuestSourceRejected, diagnostic):
                         _ = gate_box.restore_current_files(box, modified_links, modified_request, get)
 

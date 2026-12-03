@@ -95,25 +95,22 @@ def git(repo: Path, *arguments: str) -> str:
     return subprocess.check_output(['git', '--no-replace-objects', '-C', str(repo), *arguments], text=True).strip()
 
 
-def archive(repo: Path, folder: Path, commits: Sequence[str]) -> None:
-    """Pack the named commits and the objects in their trees."""
-    tips = tuple(dict.fromkeys(commits))
-    trees = tuple(f'{commit}^{{tree}}' for commit in tips)
-    objects = git(repo, 'rev-list', '--objects', '--no-object-names', *trees)
+def archive(repo: Path, folder: Path, commits: Sequence[str], origin_main: str) -> None:
+    """Pack the objects the requested commits need beyond origin/main."""
+    objects = git(repo, 'rev-list', '--objects', '--no-object-names', *commits, '--not', origin_main)
     with tempfile.TemporaryDirectory(dir=folder) as scratch:
         path = Path(scratch) / SOURCE_ARCHIVE
         with path.open('wb') as output:
             _ = subprocess.run(['git', '--no-replace-objects', '-C', str(repo), 'pack-objects', '--stdout'],
-                input='\n'.join((*tips, objects, '')), text=True, stdout=output, check=True)
+                input=objects, text=True, stdout=output, check=True)
         _ = path.replace(folder / SOURCE_ARCHIVE)
 
 
 def request_commits(request: dict[str, object]) -> tuple[str, ...]:
-    origin_main = ledger.text(request, 'origin_main')
     if request.get('task') == 'paired':
         return (ledger.text(ledger.mapping(request['base']), 'commit'),
-                ledger.text(ledger.mapping(request['changed']), 'commit'), origin_main)
-    return ledger.text(request, 'commit'), origin_main
+                ledger.text(ledger.mapping(request['changed']), 'commit'))
+    return (ledger.text(request, 'commit'),)
 
 
 def archive_path(folder: Path, request: dict[str, object]) -> Path:

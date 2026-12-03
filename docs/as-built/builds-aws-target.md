@@ -1116,8 +1116,8 @@ A new gate uses the current-files transfer when the deployment has those tool pa
 Older deployment records and saved launches keep the clone path.
 The repository visibility and `clone_url` stay in place until an AWS gate proof passes.
 
-The controller packs the candidate commit and the captured `origin/main` commit with the objects in their trees.
-The pack contains no older commits or objects found only in older trees.
+The controller packs objects reachable from the candidate that the captured `origin/main` does not contain.
+The pack is empty when the captured `origin/main` already contains the candidate.
 The scaler uploads the pack once to the home bucket alongside the request and guest program.
 Each launch region receives a signed GET and the expected SHA-256.
 The launch journal keeps the client token, instance type, and other launch metadata.
@@ -1128,13 +1128,13 @@ Signed user data stays out of controller records.
 For an EC2 launch timeout, the failure reason and launch history record the operation and timeout duration.
 The local pack stays until settlement and is removed after an interrupted submission when no worker can use it.
 
-The guest checks the SHA-256 before it imports the pack.
+The guest checks the SHA-256, clones `clone_url` with full history, and imports the pack into the clone.
 It checks both commit and tree IDs before it starts tests.
 The guest writes a source rejection to the log before the boot-error upload.
 The boot-error record is the only result for a source rejection.
 If the upload fails, the shell retries with the saved error.
-The guest records the captured main as `origin/main` and imports the commits as shallow tips.
-Paired trials include both trial revisions and the captured main in one pack.
+The guest records the captured main as `origin/main`.
+Paired trials use one pack for the new objects from both trial revisions.
 The paired checkouts share the verified Git objects and have separate indexes.
 After a failed paired submission, the caller removes the pack if the service is absent and no booking remains open.
 

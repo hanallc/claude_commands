@@ -2107,7 +2107,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         _ = gate_source.git(repo, 'commit', '-qm', 'Fixture candidate')
         commit = gate_source.git(repo, 'rev-parse', 'HEAD')
         tree = gate_source.git(repo, 'rev-parse', 'HEAD^{tree}')
-        gate_source.archive(repo, self.folder, (commit, main))
+        gate_source.archive(repo, self.folder, (commit,), main)
         self.request.update(commit=commit, tree=tree, origin_main=main,
                             origin_main_tree=gate_source.git(repo, 'rev-parse', main + '^{tree}'),
                             source_form=gate_source.SOURCE_FORM, source_key='')
@@ -6066,8 +6066,8 @@ print('200', end='')
         create = gate_source.archive
         folders: list[Path] = []
 
-        def interrupt(repo: Path, folder: Path, commits: Sequence[str]) -> None:
-            create(repo, folder, commits)
+        def interrupt(repo: Path, folder: Path, commits: Sequence[str], origin_main: str) -> None:
+            create(repo, folder, commits, origin_main)
             folders.append(folder)
             raise KeyboardInterrupt
 

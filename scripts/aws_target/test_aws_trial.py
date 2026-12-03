@@ -1116,10 +1116,13 @@ else:
         links: dict[str, object] = {'production': True, 'step': 'size', 'log': 'log', 'result': 'result',
                                     'instance_type': 'm7a.8xlarge'}
         if private:
+            origin = self.root / 'private-origin.git'
+            _ = trial.checked_git(self.repo, 'init', '--bare', '--initial-branch=main', str(origin))
+            _ = trial.checked_git(self.repo, 'push', str(origin), self.base + ':refs/heads/main')
             request.update(source_form=gate_source.SOURCE_FORM, origin_main=self.base,
                            origin_main_tree=gate_source.git(self.repo, 'rev-parse', self.base + '^{tree}'),
-                           clone_url='https://github.com/denied')
-            gate_source.archive(self.repo, box, (self.base, self.changed))
+                           clone_url=origin.as_uri())
+            gate_source.archive(self.repo, box, (self.base, self.changed), self.base)
             archive = box / gate_source.SOURCE_ARCHIVE
             links.update(commit=request['commit'], tree=request['tree'],
                          source='package', source_sha256=gate_source.archive_sha256(archive))
@@ -1155,7 +1158,7 @@ print('200', end='')
             git = tools / 'git'
             _ = git.write_text(f'''#!{sys.executable}
 import os, sys
-if any('github.com' in item or '://' in item for item in sys.argv[1:]):
+if any('github.com' in item or ('://' in item and not item.startswith('file://')) for item in sys.argv[1:]):
     raise SystemExit('The fixture denies network Git')
 os.execv({git_path!r}, [{git_path!r}, *sys.argv[1:]])
 ''')

@@ -471,16 +471,13 @@ def restore_current_files(root: Path, links: Mapping[str, str], request: dict[st
         if any(len(commit) != len(origin_main) or not re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', commit)
                for commit in commits):
             raise GuestSourceRejected('GuestSourceRejected: an invalid commit id')
-        shallow = ''.join(commit + '\n' for commit in commits)
-
         get('source', package)
         with package.open('rb') as stream:
             if file_digest(stream, 'sha256').hexdigest() != links['source_sha256']:
                 raise GuestSourceRejected('GuestSourceRejected: source checksum differs')
             _ = stream.seek(0)
-            repo.mkdir()
-            _ = git(repo, 'init', '-q', '--object-format=' + object_format)
-            _ = (repo / '.git/shallow').write_text(shallow)
+            _ = subprocess.run(['git', 'clone', '--no-checkout', '--quiet', '--', str(request['clone_url']), str(repo)],
+                               check=True)
             _ = subprocess.run(['git', '-C', str(repo), 'index-pack', '--stdin', '--strict'],
                                stdin=stream, stdout=subprocess.DEVNULL, check=True)
 
@@ -492,9 +489,8 @@ def restore_current_files(root: Path, links: Mapping[str, str], request: dict[st
             if checkout != repo:
                 checkout.mkdir()
                 _ = git(checkout, 'init', '-q', '--object-format=' + object_format)
-                # Share the objects and preserve the shallow history in each checkout.
+                # Share the objects with each checkout.
                 _ = (checkout / '.git/objects/info/alternates').write_text(str(repo.resolve() / '.git/objects') + '\n')
-                _ = (checkout / '.git/shallow').write_text(shallow)
             _ = git(checkout, 'update-ref', 'refs/remotes/origin/main', origin_main)
             _ = git(checkout, 'checkout', '--detach', commit)
         return root / 'changed' if request.get('task') == 'paired' else repo
