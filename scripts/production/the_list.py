@@ -4130,7 +4130,7 @@ def _unread_exchange(exchange: list_exchange.Exchange) -> bool:
     return isinstance(exchange.answer, list_exchange.ExchangeAnswer) and exchange.answer.read is list_exchange.AnswerRead.UNREAD
 
 
-def _native_prompt(exchanges: Sequence[list_exchange.Exchange]) -> list_exchange.Exchange:
+def _native_prompt[Prompt: list_exchange.Exchange](exchanges: Sequence[Prompt]) -> Prompt:
     return next((exchange for exchange in exchanges if exchange.direction is list_exchange.Direction.QUESTION_TO_NATE),
                 exchanges[0])
 
@@ -7466,19 +7466,27 @@ class ListCloseCaller:
     all_items: bool
 
 
+def _confirmed_question_withdrawal(keeper: staff.StaffId, number: int, prompt: list_exchange.FiledExchange) -> bool:
+    return (prompt.answer is list_exchange.QuestionWithoutAnswer.CLOSED
+            and bool(confirmed_exchanges(prompt.source_key, investigation.ListDestination(keeper, number), (prompt,))))
+
+
 def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
           notice: PageItemNotice | NoPageRequest = NoPageRequest.ABSENT,
           assigned_to: staff.StaffId | AllItems | ListCloseCaller = AllItems.INCLUDED,
           schedule_scope: ScheduleScope = ScheduleScope.UNSPECIFIED,
           expected_schedule: ScheduleExpectation | UseCurrentSchedule = UseCurrentSchedule.AT_WRITE) -> ListItem:
     _validate_closing_words(words)
-    question_to_withdraw = ""
+    question_source_key = ""
     if isinstance(assigned_to, ListCloseCaller) and not (isinstance(notice, PageItemNotice) and notice.action == "remove"):
         current = load(keeper, identity)
         if current.question_kind is QuestionItemKind.TO_NATE and (native := question_item_exchanges(current)):
             prompt = _native_prompt(native)
-            if prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN:
-                question_to_withdraw = prompt.source_key
+            if (prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN
+                    or (current.state is ItemState.CLOSED and current.closing_words == words
+                        and prompt.answer is list_exchange.QuestionWithoutAnswer.CLOSED
+                        and not _confirmed_question_withdrawal(keeper, current.number, prompt))):
+                question_source_key = prompt.source_key
 
     def edit(item: ListItem, moment: datetime) -> ListItem:
         if isinstance(item.question_kind, QuestionItemKind):
@@ -7488,27 +7496,33 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
                 raise ListError("A question from nate cannot be closed this way.")
             native = question_item_exchanges(item)
             refusal = ("Only the asker or the item's producer can close this New question."
-                       if item.state is ItemState.NEW else _QUESTION_CLOSE_REFUSAL)
+                       if item.state is ItemState.NEW and (source_question is None or source_question.is_open)
+                       else _QUESTION_CLOSE_REFUSAL)
             if not native or not isinstance(assigned_to, ListCloseCaller):
                 raise ListError(refusal)
             caller = assigned_to.member
             prompt = _native_prompt(native)
             saved_close = item.state is ItemState.CLOSED and item.closing_words == words
+            new_source = (item.state is ItemState.NEW and prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN
+                          and source_question is not None and source_question.is_open)
             producer_close = (caller.kind == "producer" and item.producer == caller.id
-                              and (item.state is ItemState.NEW or saved_close))
+                              and (new_source or saved_close))
             if prompt.asker != caller.id and not producer_close:
                 raise ListError(refusal)
             _require_question_move(item, QuestionMove.ASKER_CLOSE, ItemState.CLOSED)
-            if ((question_to_withdraw or prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN)
-                    and prompt.source_key != question_to_withdraw):
+            if ((question_source_key or prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN)
+                    and prompt.source_key != question_source_key):
                 raise ListError("The source question changed. Try the close again.")
+            if (source_question is not None and not source_question.is_open and not saved_close
+                    and prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN):
+                raise ListError("Cannot confirm the source question's current state. Try the close again.")
         elif isinstance(assigned_to, ListCloseCaller) and not assigned_to.all_items:
             caller = assigned_to.member
             if caller.kind != "producer" or item.producer != caller.id:
                 if caller.kind != "producer":
                     raise ListError("the current session must be a producer")
                 raise ListError(f"{identity} is assigned to another producer. A producer can change only its own items.")
-        if question_to_withdraw and item.question_kind is not QuestionItemKind.TO_NATE:
+        if question_source_key and item.question_kind is not QuestionItemKind.TO_NATE:
             raise ListError("The source question changed. Try the close again.")
         schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
         if isinstance(schedule, ScheduledSeries):
@@ -7530,18 +7544,30 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
         return FieldChange("Closed", {"closing_words": words})
 
     producer_access = AllItems.INCLUDED if isinstance(assigned_to, ListCloseCaller) else assigned_to
-    if question_to_withdraw:
-        _, owner, filename = question_to_withdraw.split("/", 2)
-        withdrawal = update_registration.filed_question_withdrawal(staff_id(owner, "question owner"), filename)
+    if question_source_key:
+        _, owner, filename = question_source_key.split("/", 2)
+        question_lock = update_registration.locked_filed_question(staff_id(owner, "question owner"), filename)
     else:
-        withdrawal = nullcontext()
+        question_lock = nullcontext()
     try:
-        with withdrawal as withdraw:
+        with question_lock as source_question:
+            refreshed_source = False
+            if (source_question is not None and not source_question.is_open
+                    and load(keeper, identity).state is not ItemState.CLOSED):
+                source_question.file()
+                refreshed_source = True
             result = _change(keeper, identity, edit, close_event, source, unread=False, page_action=notice,
                              assigned_to=producer_access, question_move=QuestionMove.ASKER_CLOSE)
-            if withdraw is not None and result.item.state is ItemState.CLOSED:
-                withdraw()
-                result = replace(result, item=load(keeper, identity))
+            if source_question is not None and result.item.state is ItemState.CLOSED:
+                native = question_item_exchanges(result.item)
+                if refreshed_source and native and isinstance(_native_prompt(native).answer, list_exchange.ExchangeAnswer):
+                    return _record_decision(result).item
+                source_question.withdraw()
+                closed = load(keeper, identity)
+                native = question_item_exchanges(closed)
+                if not native or not _confirmed_question_withdrawal(keeper, closed.number, _native_prompt(native)):
+                    raise ListError("Cannot confirm the source question withdrawal. Repeat the close with the same words.")
+                result = replace(result, item=closed)
     except update_registration.RegistrationFailure as error:
         raise ListError(str(error)) from error
     return _record_decision(result).item

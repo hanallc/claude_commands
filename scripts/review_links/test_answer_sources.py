@@ -1544,17 +1544,21 @@ class AnswerSourceTests(unittest.TestCase):
         kinds = the_list.QuestionItemKind
         wrong_caller = "Only the asker or the item's producer can close this New question."
         cases = (
-            (kinds.TO_NATE, states.WORKING, KEEPER, KEEPER, KEEPER, "Plan A works.", ""),
-            (kinds.TO_NATE, states.NEW, ASKER, OWNER, ASKER, "Close it.", ""),
-            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", ""),
+            (kinds.TO_NATE, states.WORKING, KEEPER, KEEPER, KEEPER, "Plan A works.", "", ""),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, ASKER, "Close it.", "", ""),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", ""),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", ".pending"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", ".saved"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.",
+             "Only the asker can close this question.", "answer filing"),
             (kinds.TO_NATE, states.WORKING, ASKER, OWNER, OWNER, "Plan A works.",
-             "Only the asker can close this question."),
-            (kinds.TO_NATE, states.NEW, ASKER, OWNER, KEEPER, "Close it.", wrong_caller),
+             "Only the asker can close this question.", ""),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, KEEPER, "Close it.", wrong_caller, ""),
             (kinds.FROM_NATE, states.WORKING, ASKER, OWNER, OWNER, "Close it.",
-             "A question from nate cannot be closed this way."),
+             "A question from nate cannot be closed this way.", ""),
         )
-        for index, (kind, state, asker, producer, closer, words, refusal) in enumerate(cases):
-            with self.subTest(kind=kind, state=state, asker=asker.name, closer=closer.name):
+        for index, (kind, state, asker, producer, closer, words, refusal, failure) in enumerate(cases):
+            with self.subTest(kind=kind, state=state, asker=asker.name, closer=closer.name, failure=failure):
                 title = f"Choose plan {index}"
                 if state is states.NEW:
                     key = self.native(f"close-{index}", {"since": FILED, "text": title, "question": "Which plan?"},
@@ -1584,15 +1588,46 @@ class AnswerSourceTests(unittest.TestCase):
                 self.assertEqual(item.producer, producer.id)
                 if state is states.NEW:
                     self.assertIn(the_list.ItemMark.NEEDS_ME, item.marks)
+
+                def fail_exchange_write(path: Path, content: str, *, new_file_mode: int | None = None) -> None:
+                    if path.suffix == failure or (failure == "answer filing" and path.suffix == ".pending"):
+                        raise OSError("The exchange write failed.")
+                    atomic_file.write_text_atomic(path, content, new_file_mode=new_file_mode)
+
+                if failure == "answer filing":
+                    _ = self.native(f"close-{index}", {"since": FILED, "text": title, "question": "Which plan?",
+                        "review_log": encode((ReviewLog(FIRST_REPLY, "nate", "answer: Use plan A."),))},
+                        asker=asker.id, status="closed")
+                    path = record_store.default_question_folder(OWNER.id) / f"close-{index}.md"
+                    record = update_registration.read_question_record(path)
+                    with patch.object(the_list, "write_text_atomic", fail_exchange_write), redirect_stderr(io.StringIO()):
+                        answer_sources.file_saved_question(record, MEMBERS)
+                    self.assertEqual(the_list.load(row.keeper, item.id), item)
                 argv = ["close", "--id", item.id, "--words", words, "--source", closer.name]
                 errors = io.StringIO()
                 with (patch.object(staff, "caller_identity", return_value=closer.id),
                       patch.object(console_text, "require"), redirect_stderr(errors), redirect_stdout(io.StringIO())):
+                    if failure == "answer filing":
+                        with patch.object(the_list, "write_text_atomic", fail_exchange_write), redirect_stderr(io.StringIO()):
+                            self.assertEqual(the_list.main(argv), 1)
+                        self.assertEqual(the_list.load(row.keeper, item.id), item)
                     if refusal:
                         self.assertEqual(the_list.main(argv), 1)
                         self.assertEqual(errors.getvalue(), f"the_list: {refusal}\n")
-                        self.assertEqual(the_list.load(row.keeper, item.id), item)
+                        current = the_list.load(row.keeper, item.id)
+                        if failure == "answer filing":
+                            self.assertIs(current.state, states.WORKING)
+                            initial, = the_list.question_item_exchanges(current)
+                            self.assertEqual(initial.answer, list_exchange.ExchangeAnswer(
+                                "Use plan A.", FIRST_REPLY, list_exchange.AnswerRead.NOT_TRACKED))
+                        else:
+                            self.assertEqual(current, item)
                         continue
+                    if failure:
+                        with self.subTest(step="first close"), patch.object(the_list, "write_text_atomic", fail_exchange_write):
+                            self.assertEqual(the_list.main(argv), 1)
+                        saved_close = the_list.load(row.keeper, item.id)
+                        self.assertEqual((saved_close.state, saved_close.closing_words), (states.CLOSED, words))
                     self.assertEqual(the_list.main(argv), 0)
                     closed = the_list.load(row.keeper, item.id)
                     self.assertIs(closed.state, states.CLOSED)
@@ -1609,6 +1644,7 @@ class AnswerSourceTests(unittest.TestCase):
                         _ = update_registration.answer(scope, title, only_open=True)
                     prompt, = the_list.question_item_exchanges(closed)
                     self.assertIs(prompt.answer, list_exchange.QuestionWithoutAnswer.CLOSED)
+                    self.assertEqual(the_list.confirmed_exchanges(key, row, (prompt,)), {prompt})
 
     def test_an_ordinary_item_cannot_take_the_answered_state(self) -> None:
         changes: the_list.ItemChanges = {"state": the_list.ItemState.ANSWERED}

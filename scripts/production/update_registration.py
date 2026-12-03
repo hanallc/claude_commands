@@ -2584,9 +2584,28 @@ def _withdraw_selected_item(selected: OpenItemRecord, zone: ZoneInfo,
                              close=True, history=history)
 
 
+@dataclass(frozen=True)
+class LockedFiledQuestion:
+    record: QuestionRecord
+    members: staff.StaffSnapshot
+
+    @property
+    def is_open(self) -> bool:
+        return self.record.status == "open"
+
+    def file(self) -> None:
+        _file_list_exchange(self.record, self.members)
+
+    def withdraw(self) -> None:
+        if self.is_open:
+            _withdraw_selected_item(self.record, user_zone(), lambda item: item.update(asked_by=self.record.asker))
+        else:
+            self.file()
+
+
 @contextmanager
-def filed_question_withdrawal(owner: staff.StaffId, filename: str) -> Generator[Callable[[], None]]:
-    """Keep the source locked while the List saves its closing words."""
+def locked_filed_question(owner: staff.StaffId, filename: str) -> Generator[LockedFiledQuestion]:
+    """Read the source under its lock and keep the lock during the List close."""
     with outstanding_lock(outstanding_path_for_owner(owner)):
         members = staff.snapshot()
         document = record_store.local_document(members.by_id(owner))
@@ -2595,10 +2614,7 @@ def filed_question_withdrawal(owner: staff.StaffId, filename: str) -> Generator[
         if len(records) != 1 or "review_submission" in records[0].item:
             raise RegistrationFailure("withdraw", f"Cannot find one source question for {owner}/{filename}.")
         selected, = records
-        if selected.status == "closed":
-            yield lambda: _file_list_exchange(selected, members)
-        else:
-            yield lambda: _withdraw_selected_item(selected, user_zone(), lambda item: item.update(asked_by=selected.asker))
+        yield LockedFiledQuestion(selected, members)
 
 
 def followup(production: QuestionScope, text: str | ByQuestionKey, words: str, *,
