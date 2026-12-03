@@ -5136,6 +5136,11 @@ def relay(message: Message, timeout: float) -> Result:
     if mac_announcement:
         if login is mac_fallback_token.RelayLogin.FAILED and isinstance(observed.forward, RelayRequestNotForwarded):
             return result._replace(detail="Mac relay login failed")
+        events = (as_dict(loads(line)) for line in reversed(out.splitlines()))
+        error_text = one_line(next((as_str(event.get("result")) for event in events
+                                    if event.get("type") == "result" and event.get("is_error") is True), ""))
+        if error_text:
+            return result._replace(detail=f"relay exit {code}: {result.detail}: {error_text}")
         return result._replace(detail=f"relay exit {code}: {result.detail}") if code else result
     if mac_token_relay:
         return result._replace(detail="the relay did not confirm delivery")
