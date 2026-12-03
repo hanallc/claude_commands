@@ -408,6 +408,16 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
                         self.assertIn(f"local registry holds {actual}.", errors.getvalue())
                         self.assertIn("Run the command again.", errors.getvalue())
                         self.assertTrue(waiting_rows.move_marker(self.repo).exists())
+                        with (patch.object(waiting_rows, "write_text_atomic", write_recovery),
+                              redirect_stdout(io.StringIO()) as retry_output,
+                              redirect_stderr(io.StringIO()) as retry_errors):
+                            self.assertEqual(set_model.run("brain", "fable", "medium"), 1)
+                        self.assertEqual(retry_output.getvalue(), "")
+                        actual = models_registry.parse_registry(registry.read_text())["producers"]["brain"]
+                        self.assertIn("fixture recovery write failed", retry_errors.getvalue())
+                        self.assertIn(f"local registry holds {actual}.", retry_errors.getvalue())
+                        self.assertIn("Run the command again.", retry_errors.getvalue())
+                        self.assertTrue(waiting_rows.move_marker(self.repo).exists())
                         self.assertTrue(models_registry.publish_pending(registry))
                 self.assertEqual(models_registry.parse_registry(registry.read_text())["producers"]["brain"], wanted)
                 published = self.git("--git-dir", str(self.remote), "show", "main:config/models.conf").stdout

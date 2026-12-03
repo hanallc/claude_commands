@@ -694,13 +694,8 @@ def _deferred_save(repo: Path, saved: SavedRegistry, edit: RegistryTextEdit | re
     shared = _git(repo, "show", f"{_fetch(repo, branch)}:{REGISTRY_PATH}")
     if registry_rows.changes(shared, registry_rows.replay(shared, [edit], False)):
         return saved._replace(publication=RegistryPublication.RETRY_REQUIRED,
-                              detail="publication is deferred and the shared row differs. Run the command again.")
+                              detail="publication is deferred and the shared row differs")
     return saved
-
-
-def assignment_state(text: str, assignment: registry_rows.RowChange) -> str:
-    current = registry_rows.values(text).get((assignment.section, assignment.key), "no value")
-    return f"local registry holds {current}."
 
 
 def save_registry(registry: Path, edit: RegistryTextEdit | registry_rows.RowChange, description: str) -> SavedRegistry:
@@ -730,13 +725,7 @@ def save_registry(registry: Path, edit: RegistryTextEdit | registry_rows.RowChan
         if changed:
             if isinstance(edit, RegistryTextEdit) and latest == edit.before and not additive_catalog:
                 result = registry_rows.space_groups(edit.after)
-            try:
-                write_text_atomic(path, result)
-            except OSError as error:
-                if isinstance(edit, RegistryTextEdit):
-                    raise
-                return SavedRegistry(registry_text(path), False, RegistryPublication.RETRY_REQUIRED,
-                                     f"local save failed: {error}. Run the command again.")
+            write_text_atomic(path, result)
     if not isinstance(target, SharedRegistry) or path != DEFAULT_PATH.resolve():
         return SavedRegistry(result, changed, RegistryPublication.LOCAL_ONLY)
     publish = os.environ.get("MODELS_CONFIG_PUBLISH")
@@ -765,10 +754,12 @@ def save_registry(registry: Path, edit: RegistryTextEdit | registry_rows.RowChan
                 _ = _publish(target.repository, path, description, replay)
             result = registry_text(path)
     except (OSError, subprocess.SubprocessError) as error:
-        actual = registry_text(path)
+        try:
+            actual = registry_text(path)
+        except (OSError, UnicodeError) as read_error:
+            raise error from read_error
         detail = " ".join(str(error).splitlines())
         if isinstance(edit, registry_rows.RowChange):
-            detail = f"{detail}. Run the command again."
             try:
                 pending = _assignment_pending(target.repository, actual, edit)
             except (OSError, subprocess.SubprocessError):
@@ -813,12 +804,11 @@ def store_producer(name: str, family: str, model: str, effort: str, *,
     else:
         saved = save_registry(path, assignment, description)
         if saved.publication == RegistryPublication.RETRY_REQUIRED:
-            raise OSError(f"{saved.detail} The {assignment_state(saved.text, assignment)}")
+            raise OSError(saved.detail)
         if saved.publication == RegistryPublication.UNCONFIRMED:
-            raise OSError(f"the rows are live; main does not have them yet: {saved.detail} "
-                          + f"The {assignment_state(saved.text, assignment)}")
+            raise OSError(f"the rows are live; main does not have them yet: {saved.detail}")
         if parse_registry(saved.text).get("producers", {}).get(name) != requested:
-            raise OSError(f"The {assignment_state(saved.text, assignment)} Expected {requested}. Run the command again.")
+            raise OSError(f"Expected {requested} in the local registry.")
         if saved.publication == RegistryPublication.DEFERRED:
             detail = f". {saved.detail.capitalize()}." if saved.detail else "."
             print(f"{name}: publication is deferred{detail}", file=sys.stderr)

@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 from scripts.agents import remote, worker_lifecycle
 from scripts.herdr import herdr
@@ -519,27 +519,41 @@ def _update_sessions(rows: list[staff.StaffRow], target: models_registry.LaunchS
                                         SessionState.NO_PANE), limit={"kind": "while link alive"})}
 
 
+def _registry_failure(path: Path, label: str, address: tuple[str, str] | Literal["no assignment"],
+                      *details: str) -> Literal[False]:
+    for detail in details:
+        print(f"{label}: {detail}", file=sys.stderr)
+    if address != "no assignment":
+        try:
+            text = models_registry.registry_text(path)
+        except (OSError, UnicodeError):
+            pass
+        else:
+            actual = registry_rows.values(text).get(address, "no value")
+            print(f"{label}: local registry holds {actual}.", file=sys.stderr)
+    print("Run the command again.", file=sys.stderr)
+    return False
+
+
 def _save(path: Path, edit: models_registry.RegistryTextEdit | registry_rows.RowChange, description: str) -> bool:
     if isinstance(edit, models_registry.RegistryTextEdit) and registry_rows.values(edit.before) == registry_rows.values(edit.after):
         return True
+    address = (edit.section, edit.key) if isinstance(edit, registry_rows.RowChange) else "no assignment"
     try:
         saved = models_registry.save_registry(path, edit, description)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        print(f"role default: local save failed: {error}", file=sys.stderr)
-        print("role default: publication skipped", file=sys.stderr)
-        print("Run the command again.", file=sys.stderr)
-        return False
+        return _registry_failure(path, "role default", address, f"local save failed: {error}", "publication skipped")
     failed = saved.publication in (models_registry.RegistryPublication.UNCONFIRMED,
                                   models_registry.RegistryPublication.RETRY_REQUIRED)
-    if failed and isinstance(edit, registry_rows.RowChange):
-        print(f"role default: {models_registry.assignment_state(saved.text, edit)}", file=sys.stderr)
-    elif isinstance(edit, registry_rows.RowChange) and saved.publication == models_registry.RegistryPublication.LOCAL_ONLY and not saved.changed:
-        return True
-    else:
-        local = "saved locally" if saved.changed else "local rows are current"
-        print(f"role default: {local}", file=sys.stderr)
     detail = f": {saved.detail}" if saved.detail else ""
-    print(f"role default: publication {saved.publication}{detail}", file=sys.stderr)
+    publication = f"publication {saved.publication}{detail}"
+    if failed and address != "no assignment":
+        return _registry_failure(path, "role default", address, publication)
+    if address != "no assignment" and saved.publication == models_registry.RegistryPublication.LOCAL_ONLY and not saved.changed:
+        return True
+    local = "saved locally" if saved.changed else "local rows are current"
+    print(f"role default: {local}", file=sys.stderr)
+    print(f"role default: {publication}", file=sys.stderr)
     return not failed
 
 
@@ -552,8 +566,7 @@ def _store_producer(name: str, profile: models_registry.ProducerProfile,
                 raise staff.StaffRefused(f"{name}: producer uses {family}. Use agents transfer to change its harness.")
         _ = models_registry.store_producer(name, *profile, edit_base=configuration)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        print(f"{name}: {error}", file=sys.stderr)
-        return False
+        return _registry_failure(configuration.path, name, ("producers", name), str(error))
     return True
 
 
@@ -597,7 +610,12 @@ def _run_producers(path: Path, selection: Role | NamedProducer, rows: list[staff
         registry_ok = _save(path, change, description) and registry_ok
         requested.append(((change.section, change.key), "role default"))
 
-    local = registry_rows.values(models_registry.registry_text(path))
+    try:
+        local = registry_rows.values(models_registry.registry_text(path))
+    except (OSError, UnicodeError):
+        if registry_ok:
+            raise
+        return _report_results(rows, results, False)
     for address, label in requested:
         current = local.get(address, "no value")
         if current != value:
