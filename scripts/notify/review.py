@@ -1012,6 +1012,30 @@ class ConsoleDraftLine:
     end: int
 
 
+_DRAFT_SENTENCE_END = re.compile(r"""[.!?]+["'’”)\]}]*(?=\s|$)""")
+_LIST_MARK = re.compile(r"\d+\.")
+
+
+def draft_sentences(body: str) -> list[ConsoleDraftLine]:
+    """Give each sentence with its place. A heading stays whole, and a list number stays with its sentence."""
+    sentences: list[ConsoleDraftLine] = []
+    offset = 0
+    for raw in body.splitlines(keepends=True):
+        line = raw.rstrip()
+        ends = () if line.lstrip().startswith("#") else tuple(match.end() for match in _DRAFT_SENTENCE_END.finditer(line))
+        begin = 0
+        for end in (*ends, len(line)):
+            piece = line[begin:end]
+            if end < len(line) and _LIST_MARK.fullmatch(piece.strip()):
+                continue
+            if text := piece.strip():
+                start = offset + begin + len(piece) - len(piece.lstrip())
+                sentences.append(ConsoleDraftLine(text, start, start + len(text)))
+            begin = end
+        offset += len(raw)
+    return sentences
+
+
 @dataclass(frozen=True)
 class ConsoleLineReview:
     lines: tuple[str, ...] = ()
@@ -1029,7 +1053,15 @@ class ConsoleLineReview:
         indexes = cast(list[object], passed)
         if any(type(index) is not int or not 0 <= index < len(lines) for index in indexes):
             raise ValueError("The Console record has an invalid passed line index.")
-        return cls(lines, frozenset(cast(list[int], indexes)))
+        passed_lines = set(cast(list[int], indexes))
+        sentences: list[str] = []
+        passed_sentences: set[int] = set()
+        for index, line in enumerate(lines):
+            spans = draft_sentences(line)
+            if index in passed_lines:
+                passed_sentences.update(range(len(sentences), len(sentences) + len(spans)))
+            sentences.extend(span.text for span in spans)
+        return cls(tuple(sentences), frozenset(passed_sentences))
 
     def record(self, rules: str) -> dict[str, object]:
         return {"rules": rules, "lines": self.lines, "passed": sorted(self.passed)}
@@ -1039,13 +1071,8 @@ class ConsoleLineReview:
         return replace(self, passed=approved)
 
     def apply(self, body: str, verdict: QuestionPartVerdict) -> tuple[QuestionPartVerdict, ConsoleLineReview]:
-        lines: list[ConsoleDraftLine] = []
-        offset = 0
-        for raw in body.splitlines(keepends=True):
-            if stripped := raw.strip():
-                start = offset + len(raw) - len(raw.lstrip())
-                lines.append(ConsoleDraftLine(stripped, start, start + len(stripped)))
-            offset += len(raw)
+        # Keep each passed sentence, so that a change to one sentence reopens only that sentence (List 2237).
+        lines = draft_sentences(body)
         text = tuple(line.text for line in lines)
         previous = {line for index, line in enumerate(line_occurrences(self.lines)) if index in self.passed}
         passed_before = {index for index, line in enumerate(line_occurrences(text)) if line in previous}
@@ -1061,10 +1088,11 @@ class ConsoleLineReview:
             passed_now.difference_update(overlap)
         questions: list[ConsoleReviewQuestion] = []
         for question in verdict.questions:
-            overlap = quoted_lines(body, lines, question.quote) - passed_before if question.quote else set[int]()
-            if overlap or not question.quote:
-                questions.append(question)
-                passed_now.difference_update(overlap)
+            overlap = quoted_lines(body, lines, question.quote)
+            if overlap and overlap <= passed_before:
+                continue
+            questions.append(question)
+            passed_now.difference_update(overlap - passed_before)
         return QuestionPartVerdict(tuple(questions), tuple(failures)), ConsoleLineReview(text, frozenset(passed_now))
 
 
@@ -1159,6 +1187,24 @@ def lock_question_verdicts(path: Path, deadline: float) -> Generator[None]:
         lock.release()
 
 
+def recent_verdict_record(entry: object, cutoff: float) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    saved_at = cast(dict[str, object], entry).get("saved_at")
+    return isinstance(saved_at, (int, float)) and not isinstance(saved_at, bool) and cutoff <= saved_at < math.inf
+
+
+def kept_verdict_record(verdict: QuestionPartVerdict, questions: Sequence[ConsoleReviewQuestion],
+                        failures: set[RuleFailure], saved_at: float) -> dict[str, object]:
+    return {
+        "questions": [{"text": item.text, "quote": item.quote} if item.quote else item.text
+                      for item in verdict.questions if item in questions],
+        "failed_rules": [{"rule": failure.rule, "quote": failure.quote}
+                         for failure in verdict.failures if failure in failures],
+        "saved_at": saved_at,
+    }
+
+
 def review_console(draft: Draft, context: QuestionReview, system_prompt: str, part_system_prompt: str,
                    draft_prompt: str,
                    ask: Callable[[Mapping[str, object], str, str], StructuredOutcome | MissingReviewerBinary],
@@ -1186,9 +1232,10 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
                                       sorted(LINE_REVIEW_FINGERPRINT_V1_RULES)))
     # The full draft includes whitespace between parts.
     draft_fingerprint = question_part_digest((line_rules, context.console_kind, key.console_draft_digest, draft.body))
+    split_digest = question_part_digest(("split draft", draft_fingerprint, rules))
     cache_rules = draft_fingerprint if whole else rules
-    fingerprints = ({number: question_part_digest((cache_rules, part, parts[:number - 1].count(part)))
-                     for number, part in enumerate(parts, 1)} if question else {})
+    fingerprints = {number: question_part_digest((cache_rules, part, parts[:number - 1].count(part)))
+                    for number, part in enumerate(parts, 1)}
 
     try:
         with ExitStack() as locks:
@@ -1215,8 +1262,20 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
                                      "draft" if whole else number, saved=True)
                 for number, digest in fingerprints.items() if digest in saved
             }
-            if whole and reused:
-                cached, _, _ = combine_question_verdicts(draft, list(reused.values()), metadata(), line_review)
+            cached_verdicts = list(reused.values()) if whole else []
+            if not whole and len(reused) == len(parts) and split_digest in saved:
+                exact = _object(saved[split_digest])
+                entries = exact.get("parts")
+                part_records = cast(list[object], entries) if isinstance(entries, list) else []
+                if len(part_records) != len(parts):
+                    raise ValueError("The saved draft verdict needs a verdict for each part.")
+                cached_verdicts = [part_verdict(exact, draft, saved=True)]
+                for number, (part, entry) in enumerate(zip(parts, part_records, strict=True), 1):
+                    cached_verdicts.append(independent_verdict(
+                        _object(entry), replace(draft, body=part["text"]), number, saved=True))
+            if cached_verdicts:
+                cached, _, _ = combine_question_verdicts(
+                    draft, cached_verdicts, metadata(), ConsoleLineReview(), deduplicate_questions=question)
                 return cached
             if question and whole:
                 old_digest = question_part_digest((rules, parts[0], 0))
@@ -1268,18 +1327,20 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
             if isinstance(combined, Failed):
                 return combined
             kept: set[RuleFailure] = set(combined.failures) if isinstance(combined, (Questions, Rewritten)) else set()
-            saved = {
-                fingerprints[number]: {
-                    "questions": [{"text": item.text, "quote": item.quote} if item.quote else item.text
-                                  for item in verdict.questions if item in kept_questions],
-                    "failed_rules": [
-                        {"rule": failure.rule, "quote": failure.quote}
-                        for failure in verdict.failures if failure in kept
-                    ],
-                }
-                for number, verdict in latest.items() if number in fingerprints
+            saved_at = time.time()
+            cutoff = saved_at - QUESTION_VERDICT_MAX_AGE.total_seconds()
+            earlier = {name: entry for name, entry in saved.items()
+                       if re.fullmatch(r"[0-9a-f]{64}", name) and recent_verdict_record(entry, cutoff)}
+            updated = {
+                fingerprints[number]: kept_verdict_record(verdict, kept_questions, kept, saved_at)
+                for number, verdict in sorted(latest.items())
             }
-            record: dict[str, object] = {"line_review": line_review.record(line_rules), **saved}
+            if not whole:
+                exact = kept_verdict_record(draft_verdict, kept_questions, kept, saved_at)
+                # Keep the part results from this review. A later draft can update the shared part results.
+                exact["parts"] = list(updated.values())
+                updated[split_digest] = exact
+            record: dict[str, object] = {"line_review": line_review.record(line_rules), **earlier, **updated}
             if key.console_title:
                 record["console_title"] = key.console_title
             held_draft_questions = set(draft_verdict.questions).intersection(kept_questions)
@@ -1288,8 +1349,6 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
                     fingerprints[number] for number, part in pending.items()
                     if any(piece in part["text"] for item in held_draft_questions
                            for piece in quote_pieces(item.quote, draft.body)))
-            if question and isinstance(combined, Approved):
-                record["approved_draft"] = draft_fingerprint
             write_text_atomic(path, json.dumps(record) + "\n", new_file_mode=0o600)
             return combined
     except (OSError, ValueError) as error:

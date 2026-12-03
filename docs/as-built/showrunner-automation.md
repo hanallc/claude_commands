@@ -1027,11 +1027,15 @@ New answers mark the navigation entry until the user visits the page.
   The [Console text standard](../console_text_standard.md) applies to `ask` and to answers and replies from the writer.
   The fast check tests text patterns before the existing model reviewer reads the draft.
   The model checks how the parts of a structured question relate and returns a draft verdict.
-  The cache reuses an approval when the title, exact draft text, rules, date, time zone, and caption layout match.
-  The model reviews a held split draft again.
-  Changes to the draft, including spaces between parts, require a new draft verdict.
+  The cache reuses the saved result when the title, exact draft text, rules, date, time zone, and caption layout match.
+  This applies to drafts with or without parts and to results that hold the draft.
+  A change to the draft, including spaces between parts, requires a new draft verdict.
   The cache reuses independent verdicts for unchanged parts with the same rules, date, and time zone.
-  It keeps the latest valid verdicts and removes drafts inactive for seven days.
+  The check keeps each passed sentence. A later draft fails only on a new or changed sentence, or on one that failed before.
+  A sentence that a model pass did not name stays passed, so a fault that the pass missed in it is not named later.
+  This is the accepted cost of a check that ends (morty, Dec 3).
+  On each save, the cache removes verdicts more than seven days old and verdicts without a valid save time.
+  It removes the record of a draft inactive for seven days.
   If a cache lock stays busy until the deadline, the filing command holds the draft.
   The review allows at most three questions for missing facts across all verdicts.
   The filing command returns the failed rules and quotes to the writer. The hold keeps the draft.
