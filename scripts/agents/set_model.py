@@ -85,12 +85,6 @@ def _change(section: str, key: str, value: str) -> registry_rows.RowChange:
     return registry_rows.RowChange(section, key, f"{key}={value}")
 
 
-def _check_producer_harness(name: str, value: str, target: models_registry.LaunchSettings) -> None:
-    family = models_registry.parse_producer_profile(value).family
-    if family != target.kind:
-        raise staff.StaffRefused(f"{name}: producer uses {family}. Use agents transfer to change its harness.")
-
-
 def default_changes(role: Role, word: str, target: models_registry.LaunchSettings) -> list[registry_rows.RowChange]:
     pair = f"{word}:{target.effort}"
     if role.kind in ("unit", "showrunner"):
@@ -541,9 +535,14 @@ def _save(path: Path, before: str, after: str, description: str) -> bool:
     return saved.publication != models_registry.RegistryPublication.UNCONFIRMED
 
 
-def _store_producer(name: str, profile: models_registry.ProducerProfile) -> bool:
+def _store_producer(name: str, profile: models_registry.ProducerProfile,
+                    configuration: models_registry.RegistryEditBase, profiles: dict[str, str]) -> bool:
     try:
-        _ = models_registry.store_producer(name, *profile)
+        if name in profiles:
+            family = models_registry.parse_producer_profile(profiles[name]).family
+            if family != profile.family:
+                raise staff.StaffRefused(f"{name}: producer uses {family}. Use agents transfer to change its harness.")
+        _ = models_registry.store_producer(name, *profile, edit_base=configuration)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"{name}: {error}", file=sys.stderr)
         return False
@@ -554,7 +553,9 @@ def _run_producers(path: Path, selection: Role | NamedProducer, rows: list[staff
                    model: str, target: models_registry.LaunchSettings, checks: ScreenChecks,
                    description: str) -> int:
     profile = models_registry.ProducerProfile(target.kind, model, target.effort)
-    profiles = models_registry.parse_registry(models_registry.fresh_registry_text(path)).get("producers", {})
+    fresh = models_registry.fresh_registry_text(path)
+    configuration = models_registry.RegistryEditBase(path, fresh, tuple(registry_rows.records(fresh)))
+    profiles = models_registry.parse_registry(fresh).get("producers", {})
     names = sorted(profiles.keys() | {row.name for row in rows})
     if isinstance(selection, NamedProducer):
         if selection.name not in names:
@@ -562,25 +563,29 @@ def _run_producers(path: Path, selection: Role | NamedProducer, rows: list[staff
             raise ValueError(f"Unknown role {selection.name}. Valid roles: {valid}")
         names = [selection.name]
         rows = [row for row in rows if row.name == selection.name]
-    for name in names:
-        if name in profiles:
-            _check_producer_harness(name, profiles[name], target)
-
     registry_ok = True
+    refused: set[str] = set()
     for name in names:
         if name in profiles:
-            registry_ok = _store_producer(name, profile) and registry_ok
+            try:
+                registry_ok = _store_producer(name, profile, configuration, profiles) and registry_ok
+            except staff.StaffRefused as error:
+                if isinstance(selection, NamedProducer):
+                    raise
+                print(error, file=sys.stderr)
+                refused.add(name)
+    rows = [row for row in rows if row.name not in refused]
     results = _update_sessions(rows, target, checks)
     confirmed = {row.name for row in rows if results[row.id].state == SessionState.CONFIRMED}
     for name in names:
         if name not in profiles and name in confirmed:
-            registry_ok = _store_producer(name, profile) and registry_ok
+            registry_ok = _store_producer(name, profile, configuration, profiles) and registry_ok
 
     if isinstance(selection, Role):
         before = models_registry.registry_text(path)
         change = _change("producer_defaults", "model", profile.value())
         registry_ok = _save(path, before, registry_rows.replay(before, [change], False), description) and registry_ok
-    return _report_results(rows, results, registry_ok)
+    return _report_results(rows, results, registry_ok and not refused)
 
 
 def run(role_name: str, model: str, effort: str) -> int:

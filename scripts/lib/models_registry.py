@@ -643,14 +643,17 @@ class SavedRegistry(NamedTuple):
 def store_registry(registry: Path, before: str, after: str, description: str, *,
                    additive_catalog: bool = False) -> str:
     """Save the registry and report a publication failure to existing callers."""
-    saved = save_registry(registry, before, after, description, additive_catalog=additive_catalog)
+    return _published_text(save_registry(registry, before, after, description, additive_catalog=additive_catalog))
+
+
+def _published_text(saved: SavedRegistry) -> str:
     if saved.publication == RegistryPublication.UNCONFIRMED:
         raise OSError(f"the rows are live; main does not have them yet: {saved.detail}; the notes timer tries again")
     return saved.text
 
 
 def save_registry(registry: Path, before: str, after: str, description: str, *,
-                  additive_catalog: bool = False) -> SavedRegistry:
+                  additive_catalog: bool = False, reapply_edits: bool = False) -> SavedRegistry:
     """Return the local save and the outcome of publication."""
     path = registry.resolve()
     changes = [row for row in registry_rows.changes(before, after)
@@ -691,7 +694,15 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
                 locks.enter_context(main_push_lock.main_push_lock(target.repository))
             lock = locks.enter_context(lock_path.open("a"))
             fcntl.flock(lock, fcntl.LOCK_EX)
-            _ = _publish(target.repository, path, description, replay)
+            if reapply_edits and changes:
+                # A clean registry has no local edit for the fast-forward to replay.
+                def apply_requested(text: str) -> str:
+                    edited = registry_rows.replay(text, changes, additive_catalog)
+                    return edited if registry_rows.changes(text, edited) else text
+
+                _ = _publish(target.repository, path, description, replay, edit_after_fetch=apply_requested)
+            else:
+                _ = _publish(target.repository, path, description, replay)
             result = registry_text(path)
     except (OSError, subprocess.SubprocessError) as error:
         return SavedRegistry(result, changed, RegistryPublication.UNCONFIRMED, " ".join(str(error).splitlines()))
@@ -699,7 +710,8 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
 
 
 def _producer_candidate(name: str, family: str, model: str, effort: str, *,
-                        configuration: LaunchModelConfiguration | None = None) -> tuple[Path, str, str, LaunchSettings]:
+                        configuration: LaunchModelConfiguration | RegistryEditBase | None = None
+                        ) -> tuple[Path, str, str, LaunchSettings]:
     if configuration is None:
         path = registry_path()
         before = registry_text(path)
@@ -717,10 +729,19 @@ def producer_settings(name: str, family: str, model: str, effort: str, *,
     return _producer_candidate(name, family, model, effort, configuration=configuration)[3]
 
 
-def store_producer(name: str, family: str, model: str, effort: str) -> LaunchSettings:
-    """Validate one producer's settings, then publish its row; an equal row changes nothing."""
-    path, before, after, settings = _producer_candidate(name, family, model, effort)
-    _ = store_registry(path, before, after, f"{name} producer uses {family}:{model}:{effort}")
+def store_producer(name: str, family: str, model: str, effort: str, *,
+                   edit_base: RegistryEditBase | Literal["local registry"] = "local registry") -> LaunchSettings:
+    """Validate one producer's settings and publish its row."""
+    configuration = None if edit_base == "local registry" else edit_base
+    path, before, after, settings = _producer_candidate(name, family, model, effort, configuration=configuration)
+    description = f"{name} producer uses {family}:{model}:{effort}"
+    if configuration is None:
+        _ = store_registry(path, before, after, description)
+    else:
+        saved = save_registry(path, before, after, description, reapply_edits=True)
+        if saved.publication == RegistryPublication.DEFERRED and not saved.changed and registry_rows.changes(before, after):
+            raise OSError("publication is deferred and the shared row differs. Repeat the command after publication resumes.")
+        _ = _published_text(saved)
     return settings
 
 

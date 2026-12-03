@@ -482,15 +482,32 @@ class SetModelTests(unittest.TestCase):
         self.assertEqual(arguments[arguments.index("--model") + 1], "opus")
         self.assertEqual(arguments[arguments.index("--effort") + 1], "medium")
 
-    def test_producer_harness_change_refuses_the_whole_update(self) -> None:
-        for registry, family, requested in ((REGISTRY, "claude", "sol"), (CODEX_REGISTRY, "codex", "opus")):
+    def test_producers_reports_harness_refusals_and_updates_the_other_profiles_and_default(self) -> None:
+        for registry, family, requested, expected, other in (
+            (REGISTRY, "claude", "sol", "codex:sol:high", "codex:gpt-6.1-sol:medium"),
+            (CODEX_REGISTRY, "codex", "opus", "claude:opus:high", "claude:fable:medium"),
+        ):
             with self.subTest(family=family):
+                profiles = models_registry.parse_registry(registry)["producers"]
+                registry = registry.replace(f"morty={profiles['morty']}\n", f"morty={other}\nnew={profiles['brain']}\n")
                 _ = self.registry.write_text(registry)
-                pane = self.row("brain", FakePane(family, "Fixture history"))
-                self.assertEqual(self.invoke("producers", requested, panes=(pane,)), (
-                    2, "", f"set-model: brain: producer uses {family}. Use agents transfer to change its harness.\n"))
-                self.assertEqual(self.registry.read_text(), registry)
-                self.assertEqual(FakeHerdr.calls, [])
+                panes = tuple(self.row(name, FakePane(tool, "Fixture history")) for name, tool in (
+                    ("brain", family), ("morty", other.split(":")[0]), ("new", family),
+                ))
+                FakeHerdr.calls.clear()
+                code, out, err = self.invoke("producers", requested, panes=panes)
+                self.assertEqual((code, out), (1, ""))
+                self.assertEqual(err.splitlines(), [
+                    f"brain: producer uses {family}. Use agents transfer to change its harness.",
+                    f"new: producer uses {family}. Use agents transfer to change its harness.",
+                    "role default: saved locally",
+                    "role default: publication disabled",
+                ])
+                self.assertEqual(models_registry.parse_registry(self.registry.read_text())["producers"], {
+                    "brain": profiles["brain"], "morty": expected, "new": profiles["brain"],
+                })
+                self.assertEqual(models_registry.producer_defaults().value(), expected)
+                self.assertEqual({call[0] for call in FakeHerdr.calls}, {"morty"})
 
     def test_named_producer_updates_one_profile_and_one_pane(self) -> None:
         panes = tuple(self.row(name, FakePane("claude", "Fixture history")) for name in ("brain", "morty"))

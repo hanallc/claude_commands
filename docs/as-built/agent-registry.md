@@ -378,8 +378,10 @@ Invalid argument counts print usage and return 1.
 `agents set-model` checks the selected live sessions on both hosts.
 Give a role to change its default, or give a producer name to change one profile.
 The producer commands select profiles from a fresh registry read and use `models_registry.store_producer` for each save.
+Publication applies each requested edit from that read, even if the local row already has the requested value.
 The `producers` command saves `producer_defaults.model` after the profile saves.
-The update refuses a harness change.
+The command reports each refusal and continues with the next producer.
+Each producer update refuses a harness change.
 Use `agents transfer` to change a producer's harness.
 A producer restart reads the producer's row.
 The command adds a missing producer row after it confirms the change in that producer's live pane.

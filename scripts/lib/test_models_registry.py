@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 from threading import Event, get_ident
 import unittest
-from contextlib import contextmanager, redirect_stderr
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from collections.abc import Generator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -305,6 +305,38 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
         })
         self.assertEqual(registry.read_text(), local)
         self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), head)
+
+    def test_set_model_publishes_the_requested_profile_when_only_the_local_row_matches(self) -> None:
+        from scripts.agents import set_model
+        from scripts.production import staff
+
+        wanted = "claude:fable:medium"
+        upstream = "claude:fable:high"
+        registry = write_registry(self.repo / "config/models.conf", {"producers": {"brain": wanted}})
+        settings = Path(__file__).resolve().parents[2] / "config/set_model.conf"
+        _ = self.write(registry.parent / settings.name, settings.read_text())
+        self.seed()
+        head = self.git("rev-parse", "HEAD").stdout.strip()
+        _ = write_registry(registry, {"producers": {"brain": upstream}}, update=True)
+        _ = self.git("commit", "-qam", "Set the upstream producer profile")
+        _ = self.git("push", "-q", "origin", "main")
+        _ = self.git("reset", "--hard", head)
+        environment = {**self.environment, "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "1",
+                       "MODELS_CONFIG_TIER_ONLY": "1", "XDG_STATE_HOME": str(self.root / "state"),
+                       "CONF_DIR": str(registry.parent), "TMPDIR": str(self.root)}
+        with (patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", registry),
+              staff.supplied_snapshot(staff.StaffSnapshot(()))):
+            with (patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "later"}), redirect_stdout(io.StringIO()) as output,
+                  redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(set_model.run("brain", "fable", "medium"), 1)
+            self.assertEqual(output.getvalue(), "")
+            self.assertIn("publication is deferred and the shared row differs", errors.getvalue())
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(set_model.run("brain", "fable", "medium"), 0)
+            self.assertEqual(output.getvalue(), "100 percent\n")
+        published = self.git("--git-dir", str(self.remote), "show", "main:config/models.conf").stdout
+        self.assertEqual(models_registry.parse_registry(published)["producers"]["brain"], wanted)
+        self.assertEqual(models_registry.parse_registry(registry.read_text())["producers"]["brain"], wanted)
 
     def test_registry_publication_finishes_a_failed_write_at_the_same_tip(self) -> None:
         before = "[fixture]\nmodel=old\nsecond=old\n"
