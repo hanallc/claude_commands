@@ -1272,11 +1272,11 @@ done
             self.assertTrue(mac_test.claim_watch_pass(mac_test.StatePaths(self.paths.mac_state), mac_test.read_config()))
         self.assertEqual(mac_idle.mac_work(self.paths, now), mac_idle.MacUnreachable(0))
 
-    def test_work_on_a_previous_host_leaves_the_current_mac_unreachable(self) -> None:
+    def test_work_on_a_previous_host_keeps_idle_and_outage_alerts(self) -> None:
         claim = self.claim(working=True)
         row = mac_idle.read_record(claim)
-        row.update(remote_host="previous-mac", proc_start="ended-owner", cleanup_pending=True)
-        mac_idle.write_record(claim, row)
+        row["remote_host"] = "previous-mac"
+        mac_idle.write_record(claim, {**row, "proc_start": "ended-owner", "cleanup_pending": True})
         marker = self.paths.mac_state / "failed_probe"
         _ = marker.write_text("failed\n")
         os.utime(marker, (1659, 1659))
@@ -1287,6 +1287,14 @@ done
             self.assertTrue(mac_test.claim_watch_pass(mac_test.StatePaths(self.paths.mac_state), config))
             check.assert_called_once_with(config, "previous-mac")
         self.assertEqual(mac_idle.mac_work(self.paths, 1720), mac_idle.MacUnreachable(0))
+
+        marker.unlink()
+        with mock.patch.object(mac_idle, "notify_showrunner", return_value=True):
+            mac_idle.watch_once(self.paths, 1720)
+        self.assertIn("1 claim kept for cleanup", mac_idle.view_alert_line(1720, ZoneInfo("UTC")) or "")
+
+        mac_idle.write_record(claim, row)
+        self.assertEqual(mac_idle.mac_work(self.paths, 1720), mac_idle.FreeMac())
 
     def test_dead_process_claim_is_free_and_live_remote_holder_is_busy(self) -> None:
         _ = self.claim(working=True, remote=False)

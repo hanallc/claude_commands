@@ -314,30 +314,26 @@ class MacStateUnreadable:
     reason: str
 
 
-def fresh_work_by_host(paths: MacIdlePaths, claims: tuple[mac_test.HeldClaim, ...], now: float
-                       ) -> dict[str | None, float]:
+def fresh_work_on_host(paths: MacIdlePaths, claims: tuple[mac_test.HeldClaim, ...], host: str, now: float
+                       ) -> float | None:
     from scripts.mac_test import claim_state, mac_test
 
     work = read_record(paths.mac_state / mac_test.MAC_WORK_OBSERVATIONS)
     if not work:
-        return {}
+        return None
     stale = mac_idle_alert.read_idle_config().stale_seconds
-    fresh: dict[str | None, float] = {}
+    latest: float | None = None
     for claim in claims:
         observed = work.get(claim_state.pending_start_key(claim_state.claim_identity(claim.record)))
-        host = None
-        if isinstance(observed, dict):
-            sample = cast(dict[str, object], observed)
-            host = sample.get("host")
-            if not isinstance(host, str) or not host:
-                continue
-            observed = sample.get("observed_at")
-        # Older observations carry no host and cannot supersede an outage marker.
-        if mac_idle_alert.nonnegative_time(observed):
-            at = cast(float, observed)
+        if not isinstance(observed, dict):
+            continue
+        sample = cast(dict[str, object], observed)
+        at_value = sample.get("observed_at")
+        if sample.get("host") == host and mac_idle_alert.nonnegative_time(at_value):
+            at = cast(float, at_value)
             if 0 <= now - at <= stale:
-                fresh[host] = max(at, fresh.get(host, at))
-    return fresh
+                latest = at if latest is None else max(at, latest)
+    return latest
 
 
 def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
@@ -347,11 +343,12 @@ def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
 
     try:
         claims = tuple(mac_test.read_claims(mac_test.StatePaths(paths.mac_state)))
-        work = fresh_work_by_host(paths, claims, now)
+        host = eligibility.read_target_settings().text("host") if claims else ""
+        work_at = fresh_work_on_host(paths, claims, host, now) if claims else None
         live = tuple(claim for claim in claims
-                     if mac_test.run_holds_work(claim.record))
+                     if claim.record.get("remote_host", host) == host and mac_test.run_holds_work(claim.record))
         block = mac_test.read_block(paths.mac_state / "block.json")
-        if (not work and any("work_idle_since" not in claim.record for claim in live)
+        if (work_at is None and any("work_idle_since" not in claim.record for claim in live)
                 or isinstance(block, mac_test.PendingMacBlock)
                 and isinstance(block.waiting_on, mac_test.WaitingOnCiMacJob)):
             return NatedevJobOnMac()
@@ -363,19 +360,14 @@ def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
             until = backoff_written = 0.0
         if not math.isfinite(until):
             return MacStateUnreadable("unreachable_until is not finite")
-        if until > now and not work:
+        if until > now and (work_at is None or backoff_written > work_at):
             return MacUnreachable(until)
         try:
             failed_at = (paths.mac_state / "failed_probe").stat().st_mtime
         except FileNotFoundError:
             failed_at = None
-        if work:
-            if until <= now and failed_at is None:
-                return NatedevJobOnMac()
-            host_work = work.get(eligibility.read_target_settings().text("host"))
-            if (host_work is not None and (until <= now or backoff_written <= host_work)
-                    and (failed_at is None or failed_at <= host_work)):
-                return NatedevJobOnMac()
+        if work_at is not None and (failed_at is None or failed_at <= work_at):
+            return NatedevJobOnMac()
         if until > now:
             return MacUnreachable(until)
         if failed_at is None:
