@@ -129,7 +129,12 @@ The check grants no permission and records no caller version.
 The status and replay paths share the same placement lifetime check.
 An ended local reservation or run returns closed even when its saved assignment still says current.
 Without a terminal report, claim release requires a later provider reading, an ended holder, and no pending start.
-A pending dispatch report keeps the placement current even after an empty provider reading.
+A pending dispatch report usually keeps the placement current after an empty provider reading.
+A completed Mac attempt with a pending dispatch path can settle while its submitting owner stays live.
+The queue requires consumed permission, confirmed holder exit, and an absent pending-start marker.
+Fresh provider evidence must start after the report and omit the exact claim from both active and cleanup claims.
+A claim directory or file read failure makes the provider evidence unavailable.
+The queue preserves the command status, ends the startup hold, and closes the assignment.
 A Mac claim whose holder and submitting owner ended frees its placement at once, even when the Mac keeps the claim.
 The next claim for the scope takes the kept claim over and checks for leftovers.
 A pending start keeps the placement current.
@@ -666,12 +671,47 @@ The default is `on`.
 `off` stops a new push only. A push that was already sent can repeat until its alert clears.
 The Builds page continues to use the saved alert.
 
-The Build limits section shows one facts line under each machine heading, in `<div class="build-limit-facts">` below the state.
-The feed reads `machine_facts.read_facts(machine_facts.state_path())` once per render and passes it to `limits_view.build_limits(..., facts=)`.
-`limits_view.facts_line()` writes each line into `MachineLimits.facts` with the `facts_*` words in `PAGE_WORDS`.
-Examples: natedev `load 52.7/32 · battery 100% charged · not in use`, Mac `link 3 ms · load 19.6/12 · battery 85% · in use`, AWS `no box running`.
-natedev has no link part. A machine without a battery has no battery part.
-On mains a battery is `not in use`, and a full one shows `battery 100% charged · not in use`. Without mains it shows `battery 54% · in use`.
+The Build limits table shows a lane box for each repository and target.
+The box shows the lane limit beside marks for runs, kept places, and waits.
+The `hana GPU tests` row shows the GPU test limit on natedev and AWS.
+The card omits Money today, Places, and Memory for builds.
+
+`BuildLimits.lane_settings` maps cells to existing settings in `build_admission.conf`.
+The editable cells are:
+
+- natedev repository limits with an existing `max_runs.natedev.<repo>` setting.
+- natedev and AWS Hana GPU tests with `gpu_test_slots`.
+- AWS repositories that use the shared `cloud_gate_slots` limit.
+
+Cells without a valid live setting have disabled controls.
+The box shows — when the feed cannot read the limit.
+The box shows 0 when the lane is off or the target has no rule for it.
+The shared AWS gate limit covers scaler assignments and direct cloud reservations.
+The configured default scaler route serves `claude_commands`.
+The feed also marks repositories with eligible scaler candidates, scaler assignments, or cloud reservations.
+Each shared cell shows its repository's run marks.
+A Save in one shared cell updates all shared cells.
+The AWS Hana row shows the CPU route limit.
+The AWS Hana GPU tests cell shows the total GPU route limit and its run marks.
+AWS also applies `hana_gpu_runs_per_region` to each region.
+The natedev Hana GPU tests cell shows the local GPU slot waits.
+The feed rebuilds the cell map when the configuration file stamp changes.
+The minus button stops at the minimum in the setting's bounds.
+Builds and Settings use the same browser function to send requests to `/console/tune`.
+Each Builds request includes the displayed limit and the requested value.
+The console checks the displayed limit under the settings journal lock before it writes the new value.
+If the limit changed, the console returns the current value and leaves it in place.
+The Save refreshes the open limit tooltip.
+The box and tooltip show the confirmed value until the feed reads a newer valid value.
+The feed reuses the Mac claim rules until the settings file changes.
+It refreshes the Mac claim counts on each Mac facts refresh.
+
+The feed reads `machine_facts.read_facts(machine_facts.state_path())` once per render.
+`limits_view.machine_facts_display()` supplies the link and load line and the saved battery reading.
+The heading shows the battery icon with its percentage.
+The heading dims the battery icon and percentage when the machine uses mains power.
+The battery tooltip shows the charge and whether the machine uses the battery.
+natedev has no link reading. A machine without a battery has no battery icon.
 A failed TCP connect shows `link unreachable`. A failed SSH command after a good connect shows `link 3 ms · load unreadable`.
 A UPS that `upsc` cannot read shows `battery unreadable`. A Mac without an `InternalBattery` line in `pmset`, or a machine with no UPS tool, shows no battery part.
 A running AWS gate box shows `box running · no link or load reading`, because its security group accepts no inbound connection.
@@ -2916,7 +2956,6 @@ A closed connection frees its claim. An idle slot expires or ends with its verif
 Repeated release cannot recreate a slot. A standalone request has no reusable slot.
 Slots are not saved. Restart keeps active reservations and run order, but drops handoffs and waiting extras.
 
-Build limits takes the cap from the same render of the Builds page.
 The memory report shows the cap and room from the saved queue pass.
 It uses the saved queue and CI readings.
 The cap calculation subtracts the covered safety and returning swap reserves.
@@ -3041,6 +3080,12 @@ The taken total and cap include the CI service memory.
 Waiting rows use `#` in the first column for their queue place.
 Both sections use the same column widths.
 The table is always beside the chart, and each step uses one row at every pane width.
+The Running column headings stay below the Builds title when the chart and table fit across the pane and Running exceeds the available height.
+The Running card clips the opaque band to its edges during cap changes.
+The band is one header row high. The header and band leave the view at the end of the Running rows.
+The scroll handler uses cached bounds. It adjusts the header offset during release.
+The Chrome proof checks coverage during a cap change and with scroll-state queries disabled.
+It also checks release before Waiting, scroll work outside the held range, and a short Running table.
 In a narrow pane the table narrows its column gaps.
 A pane still too narrow for the chart and the table scrolls the Running and Queued card sideways; the page itself does not scroll.
 The card never scrolls down, and its axis labels fit their 16 px row.

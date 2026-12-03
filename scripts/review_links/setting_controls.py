@@ -104,7 +104,20 @@ border-color:var(--filter-selected-bg);--button-hover-tint:rgb(255 255 255 / 10%
 .setting-error:empty{margin:0}
 '''
 
-SCRIPT = r'''
+REQUEST_SCRIPT = r'''
+async function requestSettingSave(fields){
+ const path='/console/tune';
+ const tokenResponse=await fetch(path,{cache:'no-store'});
+ const {token,reason}=await tokenResponse.json();
+ if(!tokenResponse.ok || typeof token!=='string' || !token) throw new Error(reason || 'The Go token is not available.');
+ const response=await fetch(path,{method:'POST',body:new URLSearchParams({...fields,token})});
+ return {response,result:await response.json()};
+}
+'''
+
+REQUEST_ASSET = f"<script>{REQUEST_SCRIPT}</script>"
+
+SCRIPT = REQUEST_SCRIPT + r'''
 const pageSettingControls=(()=>{
  function connectSlider(root){
   const input=root.querySelector('input');
@@ -185,14 +198,9 @@ const pageSettingControls=(()=>{
    controls.forEach(control=>control.disabled=true);
    let saved=false;
    try{
-    const tokenResponse=await fetch('/console/tune',{cache:'no-store'});
-    const {token,reason}=await tokenResponse.json();
-    if(!tokenResponse.ok || typeof token!=='string' || !token) throw new Error(reason || 'The Go token is not available.');
-    const response=await fetch('/console/tune',{
-     method:'POST',
-     body:new URLSearchParams({page:root.dataset.page,key:root.dataset.key,value:chosen.value,token})
+    const {response,result}=await requestSettingSave({
+     page:root.dataset.page,key:root.dataset.key,value:chosen.value
     });
-    const result=await response.json();
     const live=typeof result.live_value==='string' && result.live_value.trim() ? Number(result.live_value) : NaN;
     if(Number.isFinite(live) && live!==slider.live){
      slider.setLive(live,live===Number(chosen.value) ? chosen.liveNote : '');

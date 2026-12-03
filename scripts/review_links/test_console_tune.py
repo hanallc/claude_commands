@@ -1,0 +1,49 @@
+"""Check the Builds page Save against the live configuration."""
+
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from scripts.lib import conf, live_settings, waiting_rows
+from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.review_links import console_tune
+
+
+class BuildLimitSaveTests(unittest.TestCase):
+    def test_save_checks_the_shown_limit_with_the_journal_lock(self) -> None:
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = fixture_git_environment(directory)
+        _ = subprocess.run(["git", "init", "-q", str(directory)], env=env,
+                           check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        for case, initial, requested, second_writer in (
+            ("already changed to the requested value", "5", "5", False),
+            ("another tune writer changes the setting after the console read", "4", "6", True),
+        ):
+            with self.subTest(case=case):
+                config_dir = directory / requested
+                config_dir.mkdir()
+                config = config_dir / "build_admission.conf"
+                _ = config.write_text(f"# whole: 1..\ngpu_test_slots={initial}\n", encoding="utf-8")
+                read = conf.read
+
+                def read_before_other_tune(document: str | Path) -> conf.ConfigRead:
+                    reading = read(document)
+                    if second_writer:
+                        _ = live_settings.stage_save(live_settings.WaitingChange(
+                            "build_admission", "gpu_test_slots", "5", "Another tune writer."))
+                    return reading
+
+                with (mock.patch.dict("os.environ", {**env, "CONF_DIR": str(config_dir),
+                                                     "XDG_STATE_HOME": str(config_dir / "state"), "USER_ZONE": "UTC"}),
+                      mock.patch.object(conf, "read", side_effect=read_before_other_tune)):
+                    outcome = console_tune.save("builds", "gpu_test_slots", requested, shown_value="4")
+                    with waiting_rows.locked_journal(waiting_rows.journal_path()) as journal:
+                        self.assertEqual([change.value for change in journal.changes], ["5"] if second_writer else [])
+
+                self.assertIsInstance(outcome.result, console_tune.SaveConflict)
+                self.assertEqual(outcome.live, conf.UsableLiveValue("5"))
+                self.assertIsNotNone(outcome.live_read_at)
+                self.assertIn("gpu_test_slots=5", config.read_text(encoding="utf-8"))
