@@ -115,10 +115,18 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
             del record["permission"]
         if record.get("report") == {"kind": "NoTerminalReport"}:
             del record["report"]
+    if writing and schema.__name__ in ("QueueRead", "CloudQueueRead"):
+        ranked = cast(list[list[object]], record["ordered"])
+        record["ordered"] = [[path, legacy_ranked_waiter(cast(dict[str, object], row))] for path, row in ranked]
     if schema.__module__ == "scripts.build_queue.admission_records":
         if writing and schema.__name__ == "QueueInputs":
             # Pinned clients require this inactive field in the wire record.
             record = {**record, "override": {"kind": "NoHeadAdmissionOverride"}}
+        elif writing and schema.__name__ == "HeadExplanation":
+            # Pinned clients require this field after List 408 removes priority.
+            record["has_priority"] = False
+        elif writing and schema.__name__ == "QueueExplanation":
+            record["ordered"] = [legacy_ranked_waiter(row) for row in cast(list[dict[str, object]], record["ordered"])]
         elif writing and schema.__name__ == "MemoryRoom":
             # Pinned clients require the cap field with the value that they read before the display owned the cap.
             # Remove when no pinned client of the older form is left.
@@ -158,6 +166,11 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
         elif "running_with_remote" in record:
             return {**record, "running": record["running_with_remote"]}
     return record
+
+
+def legacy_ranked_waiter(row: dict[str, object]) -> dict[str, object]:
+    """Supply the normal order tag that pinned readers require."""
+    return {**row, "order": {"kind": "NormalOrder"}}
 
 
 def pinned_client_cap(room: dict[str, object]) -> object:

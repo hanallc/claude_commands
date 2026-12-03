@@ -193,18 +193,19 @@ class QueueMoveTests(unittest.TestCase):
             fixture.hold_starts()
             continuation = fixture.request(run=run, need=4 * GIB, since=running.since + 1)
             self.assertIsInstance(fixture.server.handle_request(continuation)[0], wire.Wait)
+            # Submit both waiters before the release creates the claim.
+            target = fixture.request(since=running.since + 2)
+            self.assertIsInstance(fixture.server.handle_request(target)[0], wire.Wait)
             fixture.release(grant)
             claim = fixture.server.slots[grant.reservation]
             assert isinstance(claim, records.ContinuationSlot)
             self.assertEqual(claim.owner, records.run_owner(continuation.owner.pid, continuation.owner.start_time))
 
-            bumped = fixture.request(since=running.since + 2)
-            self.assertIsInstance(fixture.server.handle_request(bumped)[0], wire.Wait)
-            _ = fixture.approve_move(bumped.owner.pid)
+            _ = fixture.approve_move(target.owner.pid)
             result = fixture.server.last_result
             assert isinstance(result, gate.PassResult)
             self.assertFalse(fixture.server.reservations)
-            self.assertEqual(fixture.queue_pids(), [bumped.owner.pid, continuation.owner.pid])
+            self.assertEqual(fixture.queue_pids(), [target.owner.pid, continuation.owner.pid])
             self.assertEqual(result.policy.returned_claims, {grant.reservation})
 
     def test_a_parked_placement_stays_ahead_when_the_pass_prepares_it(self) -> None:
@@ -1466,46 +1467,52 @@ class QueueMoveTests(unittest.TestCase):
                 fixture.configure(remote_start_hold_seconds=hold_seconds)
                 fixture.free(0)
                 fixture.hold_starts()
-                bumped = fixture.request(since=fixture.clock.now() - 10 if pin_mac else fixture.clock.now() + 5)
+                target = fixture.request(since=fixture.clock.now() - 10 if pin_mac else fixture.clock.now() + 5)
                 mac = placement_request(fixture)
                 mac = replace(mac, constraints=replace(mac.constraints,
                     candidates=(*mac.constraints.candidates, local_candidate(fixture))))
                 _ = publish_candidate(fixture, mac, placement.TemporaryExclusion("busy"))
                 dragged = fixture.request(since=fixture.clock.now() + 10)
-                for request in (bumped, mac, dragged):
+                for request in (target, mac, dragged):
                     _ = fixture.server.handle_request(request)
                 line = move_line(fixture)
                 if pin_mac:
-                    bumped_id, mac_id, dragged_id = ids(line)
+                    target_id, mac_id, dragged_id = ids(line)
                     moved, = fixture.server.handle_request(wire.QueueMoveRequest(
-                        "mac-first", mac_id, line.revision, wire.QueueDrop(bumped_id, "before")))
+                        "mac-first", mac_id, line.revision, wire.QueueDrop(target_id, "before")))
                     assert isinstance(moved, wire.QueueMoved)
                     line = moved.line
                 else:
-                    mac_id, bumped_id, dragged_id = ids(line)
+                    mac_id, target_id, dragged_id = ids(line)
                 moved, = fixture.server.handle_request(wire.QueueMoveRequest(
-                    "dragged-second", dragged_id, line.revision, wire.QueueDrop(bumped_id, "before")))
+                    "dragged-second", dragged_id, line.revision, wire.QueueDrop(target_id, "before")))
                 assert isinstance(moved, wire.QueueMoved)
-                self.assertEqual(ids(moved.line), [mac_id, dragged_id, bumped_id])
+                self.assertEqual(ids(moved.line), [mac_id, dragged_id, target_id])
 
                 _ = publish_candidate(fixture, mac)
                 assignment = assignment_for(fixture, mac)
                 fixture.clock.advance(hold_seconds + 1)
                 _ = fixture.run_pass()
                 self.assertNotIn(mac.episode, fixture.server.waiters)
-                self.assertEqual(ids(move_line(fixture)), [dragged_id, bumped_id])
-                _ = fixture.approve_move(bumped.owner.pid)
+                self.assertEqual(ids(move_line(fixture)), [dragged_id, target_id])
                 pins = (QueuePin(dragged_id, QueueRowAnchor(mac_id)),)
                 if pin_mac:
                     pins = (QueuePin(mac_id, QueueHeadAnchor()), *pins)
                 self.assertEqual(fixture.server.queue_pins, pins)
+
+                _ = fixture.approve_move(target.owner.pid)
+                self.assertEqual(ids(move_line(fixture)), [target_id, dragged_id])
+                pins = (QueuePin(dragged_id, QueueRowAnchor(mac_id)),)
+                if pin_mac:
+                    pins = (QueuePin(mac_id, QueueRowAnchor(target_id)), *pins)
+                self.assertEqual(fixture.server.queue_pins, (QueuePin(target_id, QueueHeadAnchor()), *pins))
+
                 _ = publish_candidate(fixture, mac, placement.TemporaryExclusion("busy"))
                 refused, = fixture.server.handle_request(wire.ClaimFailure("mac-busy", assignment, "busy"))
                 assert isinstance(refused, wire.DispatchStatus)
                 self.assertEqual(refused.state, placement.ClosedAssignment("busy"))
                 _ = fixture.run_pass()
-                expected = [mac_id, dragged_id, bumped_id] if pin_mac else [bumped_id, mac_id, dragged_id]
-                self.assertEqual(ids(move_line(fixture)), expected)
+                self.assertEqual(ids(move_line(fixture)), [target_id, mac_id, dragged_id])
 
     def test_returned_local_grant_keeps_the_rank_before_launch(self) -> None:
         with PlacementFixture() as fixture:

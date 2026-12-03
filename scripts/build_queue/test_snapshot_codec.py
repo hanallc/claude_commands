@@ -442,7 +442,13 @@ class SnapshotCodecTests(unittest.TestCase):
         for revision in (*OLDER_CLIENTS, CI_CLIENT):
             with self.subTest(revision=revision), pinned_snapshot_reader(revision) as (_parse, _schema, pinned):
                 older = cast(Callable[[str], object], getattr(pinned, "parse_reply"))(line)
-                view = cast(object, getattr(cast(object, getattr(older, "reading")), "view"))
+                older_reading = cast(object, getattr(older, "reading"))
+                explanation = cast(object, getattr(older_reading, "explanation"))
+                head = cast(object, getattr(explanation, "head"))
+                self.assertIs(cast(object, getattr(head, "has_priority")), False)
+                ordered = cast(list[tuple[Path, dict[str, object]]], getattr(older_reading, "ordered"))
+                self.assertEqual(type(ordered[0][1]["order"]).__name__, "NormalOrder")
+                view = cast(object, getattr(older_reading, "view"))
                 waiting = cast(tuple[object, ...], getattr(view, "waiting"))
                 reason = cast(object, getattr(waiting[0], "reason"))
                 self.assertEqual(type(reason).__name__, "BehindHead")
