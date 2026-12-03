@@ -25,6 +25,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -73,6 +74,9 @@ HANA_ARCHIVE_NAME = 'hana-tests.tar.zst'
 HANA_ARCHIVE = 'hana_archive'
 HANA_ARCHIVE_RUN = 'hana_archive_run'
 HANA_ARCHIVE_RUN_ARGUMENTS = ('--profile', 'ci', '-E', '(group(gpu) | group(gpu-render))')
+ARCHIVE_RUN_RESULT_PREPARE_SECONDS = 5
+ARCHIVE_RUN_DEADLINE_EXIT = 124
+ARCHIVE_RUN_DEADLINE_REASON = 'The Hana archive run reached its test deadline'
 ARCHIVE_SINGLE_PUT_BYTES = 5_000_000_000
 ARCHIVE_PART_BYTES = 128 * 1024**2
 ARCHIVE_MULTIPART_STEP = 'archive multipart'
@@ -499,7 +503,15 @@ def nextest_result(document: dict[str, object], attempt: str, manifest: Mapping[
         if code == 4 and isinstance(request.step, NextestStep):
             raise ValueError('Cargo nextest selected no tests')
         if code == 0:
-            check_nextest_pass(stdout, stderr, request.arguments)
+            try:
+                check_nextest_pass(stdout, stderr, request.arguments)
+            except ValueError as error:
+                if not isinstance(request.step, ArchiveRunStep):
+                    raise
+                code = 1
+                if stderr and not stderr.endswith('\n'):
+                    stderr += '\n'
+                stderr += str(error) + '\n'
         if isinstance(request.step, ArchiveRunStep):
             stored = request.step.archive
             run = mapping(result['archive_run'])
@@ -1737,15 +1749,18 @@ def start_service(folder: Path, directory: Path, settings_path: Path,
         return execute(command)
 
 
-def upload_gpu_progress(root: Path, links: dict[str, object], step: str, line: str = '') -> None:
+def upload_gpu_progress(root: Path, links: dict[str, object], step: str, line: str = '', *,
+                        deadline: float = math.inf) -> None:
     url = links.get('progress')
     if not isinstance(url, str):
         return
     try:
         path = root / 'progress.json'
         write_json(path, {'step': step, 'at': int(time.time()), 'line': line})
-        _ = subprocess.run(['curl', '--fail', '--silent', '--max-time', str(GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS),
-                            '-T', str(path), url], check=True, stderr=subprocess.DEVNULL)
+        timeout = min(GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS, deadline - time.monotonic())
+        if timeout > 0:
+            _ = subprocess.run(['curl', '--fail', '--silent', '--max-time', str(timeout), '-T', str(path), url],
+                                check=True, stderr=subprocess.DEVNULL, timeout=timeout if deadline < math.inf else None)
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
 
@@ -1792,9 +1807,9 @@ def archive_part_count(size: int) -> int:
     return (size + ARCHIVE_PART_BYTES - 1) // ARCHIVE_PART_BYTES
 
 
-def download_hana_archive(path: Path, archive: dict[str, object], links: dict[str, object], started: float) -> float:
+def download_hana_archive(path: Path, archive: dict[str, object], links: dict[str, object],
+                          started: float, deadline: float) -> float:
     size = int(str(archive['archive_bytes']))
-    deadline = started + max(0, int(str(links['archive_stop_at'])) - time.time())
     _ = archive_transfer('Download the archive', deadline, '--max-filesize', str(size),
                          '-o', str(path), str(links['archive_get']))
     minutes = (time.monotonic() - started) / 60
@@ -1857,7 +1872,8 @@ def upload_hana_archive_parts(path: Path, size: int, links: dict[str, object], d
 
 
 def wait_for_measured_cargo(process: subprocess.Popen[bytes], root: Path, links: dict[str, object],
-                            stderr_fd: int, started: float, progress_seconds: int, step: str) -> tuple[int, float]:
+                            stderr_fd: int, started: float, progress_seconds: int, step: str,
+                            deadline: float) -> tuple[int, float]:
     finished = Event()
 
     def publish_progress() -> None:
@@ -1869,12 +1885,19 @@ def wait_for_measured_cargo(process: subprocess.Popen[bytes], root: Path, links:
                 tail = b''
             lines = tail.decode('utf-8', errors='replace').splitlines()
             line = next((line.strip()[:200] for line in reversed(lines) if line.strip()), '')
-            upload_gpu_progress(root, links, step, line)
+            upload_gpu_progress(root, links, step, line, deadline=deadline)
 
     reporter = Thread(target=publish_progress)
     reporter.start()
     try:
-        status = process.wait()
+        try:
+            status = process.wait(timeout=deadline - time.monotonic() if deadline < math.inf else None)
+        except subprocess.TimeoutExpired:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            _ = process.wait()
+            _ = os.write(stderr_fd, ('\n' + ARCHIVE_RUN_DEADLINE_REASON + '\n').encode())
+            status = ARCHIVE_RUN_DEADLINE_EXIT
         return status, (time.monotonic() - started) / 60
     finally:
         finished.set()
@@ -1882,7 +1905,8 @@ def wait_for_measured_cargo(process: subprocess.Popen[bytes], root: Path, links:
 
 
 def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], links: dict[str, object],
-                     environment: dict[str, str], *, require_hardware_vulkan: bool = True) -> dict[str, object]:
+                     environment: dict[str, str], *, deadline: float,
+                     require_hardware_vulkan: bool = True) -> dict[str, object]:
     if require_hardware_vulkan:
         _ = hardware_vulkan(checked(['vulkaninfo', '--summary'], source, environment=environment))
     request = mapping(manifest['hana_nextest'])
@@ -1900,16 +1924,18 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
     cargo = environment.get('GPU_TRIAL_CARGO', 'cargo')
     archive = root / HANA_ARCHIVE_NAME
     result: dict[str, object] = {'attempt': links['attempt'], 'commit': manifest['commit'], 'tree': manifest['tree']}
-    download_minutes = 0.0
+    archive_run: dict[str, object] = {}
     if is_archive_run:
-        upload_gpu_progress(root, links, 'archive download')
+        archive_run.update(test_minutes=0.0, storage_cost_usd=links['archive_storage_cost_usd'])
+        result['archive_run'] = archive_run
+        upload_gpu_progress(root, links, 'archive download', deadline=deadline)
         started = time.monotonic()
         try:
-            download_minutes = download_hana_archive(archive, mapping(request[HANA_ARCHIVE_RUN]), links, started)
+            archive_run['download_minutes'] = download_hana_archive(
+                archive, mapping(request[HANA_ARCHIVE_RUN]), links, started, deadline)
         except (ValueError, OSError) as error:
-            return {**result, 'exit_code': 1, 'stdout': '', 'stderr': str(error),
-                    'archive_run': {'download_minutes': (time.monotonic() - started) / 60, 'test_minutes': 0.0,
-                                    'storage_cost_usd': links['archive_storage_cost_usd']}}
+            archive_run['download_minutes'] = (time.monotonic() - started) / 60
+            return {**result, 'exit_code': 1, 'stdout': '', 'stderr': str(error)}
     if is_archive:
         command = [cargo, 'nextest', 'archive', '--workspace', '--archive-file', str(archive), *locked, *offline,
                    '--color', 'never']
@@ -1931,14 +1957,17 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
     stderr_offset = 0
     partial_line = b''
     with (root / 'stdout').open('w+b') as stdout, (root / 'stderr').open('w+b') as stderr:
-        upload_gpu_progress(root, links, step)
+        upload_gpu_progress(root, links, step, deadline=deadline)
         measured = is_archive or is_archive_run
         started = time.monotonic() if measured else 0.0
+        if started >= deadline:
+            return {**result, 'exit_code': ARCHIVE_RUN_DEADLINE_EXIT, 'stdout': '', 'stderr': ARCHIVE_RUN_DEADLINE_REASON}
         command_minutes = 0.0
-        with subprocess.Popen(command, cwd=source, env=environment, stdout=stdout, stderr=stderr) as process:
+        with subprocess.Popen(command, cwd=source, env=environment, stdout=stdout, stderr=stderr,
+                              start_new_session=is_archive_run) as process:
             if measured:
                 status, command_minutes = wait_for_measured_cargo(
-                    process, root, links, stderr.fileno(), started, progress_seconds, step)
+                    process, root, links, stderr.fileno(), started, progress_seconds, step, deadline)
             else:
                 while True:
                     try:
@@ -1973,8 +2002,7 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
                       stdout=stdout.read().decode('utf-8', errors='replace'),
                       stderr=stderr.read().decode('utf-8', errors='replace'))
     if is_archive_run:
-        result['archive_run'] = {'download_minutes': download_minutes, 'test_minutes': command_minutes,
-                                 'storage_cost_usd': links['archive_storage_cost_usd']}
+        archive_run['test_minutes'] = command_minutes
     if is_archive and status == 0:
         size = archive.stat().st_size
         if size == 0:
@@ -2002,7 +2030,10 @@ GUEST = r'''
 root = Path('/var/lib/gpu-size-trial')
 os.chdir(root)
 links = read_json(root / 'links.json')
-upload_gpu_progress(root, links, 'runner start')
+deadline = math.inf
+if 'archive_get' in links:
+    deadline = time.monotonic() + (int(str(links['archive_stop_at'])) - time.time()) - ARCHIVE_RUN_RESULT_PREPARE_SECONDS
+upload_gpu_progress(root, links, 'runner start', deadline=deadline)
 manifest = read_json(root / 'manifest.json')
 
 
@@ -2055,7 +2086,7 @@ try:
     if 'hana_nextest' in manifest:
         verify_hana_nextest(source, version)
         result['nextest'] = run_hana_nextest(root, source, manifest, links, environment,
-                                           require_hardware_vulkan=REQUIRE_HARDWARE_VULKAN)
+                                           deadline=deadline, require_hardware_vulkan=REQUIRE_HARDWARE_VULKAN)
     else:
         measure_machine(root, str(links['instance_type']), source, environment, prefix=(), publish=publish, host=False)
     status = 'complete'
@@ -2079,8 +2110,11 @@ def guest_program(*, require_hardware_vulkan: bool = True) -> str:
             + 'from pathlib import Path\nfrom collections.abc import Callable, Generator, Mapping, Sequence\n'
             + 'from contextlib import contextmanager, suppress\nfrom xml.etree import ElementTree\n'
             + 'from threading import Event, Thread\n'
-            + 'from typing import cast\nimport hashlib, json, os, re, shlex, shutil, subprocess, sys, tarfile, time\n'
+            + 'from typing import cast\nimport hashlib, json, math, os, re, shlex, shutil, signal, subprocess, sys, tarfile, time\n'
             + f'GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS = {GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS}\n'
+            + f'ARCHIVE_RUN_RESULT_PREPARE_SECONDS = {ARCHIVE_RUN_RESULT_PREPARE_SECONDS}\n'
+            + f'ARCHIVE_RUN_DEADLINE_EXIT = {ARCHIVE_RUN_DEADLINE_EXIT}\n'
+            + f'ARCHIVE_RUN_DEADLINE_REASON = {ARCHIVE_RUN_DEADLINE_REASON!r}\n'
             + f'HANA_TEST_ENVIRONMENT = {HANA_TEST_ENVIRONMENT!r}\n'
             + f'HANA_ARCHIVE = {HANA_ARCHIVE!r}\nHANA_ARCHIVE_NAME = {HANA_ARCHIVE_NAME!r}\n'
             + f'HANA_ARCHIVE_RUN = {HANA_ARCHIVE_RUN!r}\n'

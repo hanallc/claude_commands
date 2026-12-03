@@ -315,6 +315,8 @@ elif name == 'curl':
                     time.sleep(0.02)
                 assert ended.is_file()
                 time.sleep(4)
+            if archive_mode == 'test deadline' and record['line'] == 'Waiting for the test deadline':
+                time.sleep(15)
         elif source.name == 'hana-tests.tar.zst' and archive_mode == 'upload fails':
             sys.exit(22)
         elif source.name == 'hana-tests.tar.zst' and archive_mode == 'multipart':
@@ -330,6 +332,8 @@ elif name == 'curl':
                 shutil.copyfile(source, destination)
         else:
             shutil.copyfile(source, args[-1])
+            if source.name == 'finished.json' and archive_mode == 'test deadline':
+                source.with_name('archive-result-published').write_text(str(time.time()))
     if '--write-out' in args:
         print('\n' + str(status), end='')
 elif name == 'cargo':
@@ -347,6 +351,11 @@ elif name == 'cargo':
             assert os.environ['FIXTURE_TEST_SETTING'] == 'enabled'
             assert os.environ['WGPU_BACKEND'] == 'vulkan'
             target.mkdir()
+            if archive_mode == 'test deadline':
+                (target.parent / 'archive-nextest-pid').write_text(str(os.getpid()))
+                print('Waiting for the test deadline', file=sys.stderr, flush=True)
+                wait_for_progress('test start', 'Waiting for the test deadline')
+                time.sleep(8)
             print(os.environ['FIXTURE_NEXTEST_PLAN'], end='', file=sys.stderr)
             print(os.environ['FIXTURE_NEXTEST_PASSED'], end='')
             sys.exit(0)
@@ -577,28 +586,43 @@ elif name == 'cargo':
         trial.write_json(folder / 'manifest.json', run_manifest)
         _ = guest.write_text(trial.guest_program().replace(
             "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1))
-        for payload, failure in ((b'fixture archive', ''), (b'truncated', 'wrong size'),
-                                 (b'fixture archive'.upper(), 'wrong checksum')):
-            with self.subTest(download=failure or 'verified'):
+        for mode, payload, code, reason in (
+            ('verified download', b'fixture archive', 0, ''),
+            ('truncated download', b'truncated', 1, 'wrong size'),
+            ('bad checksum', b'fixture archive'.upper(), 1, 'wrong checksum'),
+            ('test deadline', b'fixture archive', 124, 'The Hana archive run reached its test deadline'),
+        ):
+            with self.subTest(archive_run=mode):
+                progress.unlink(missing_ok=True)
+                finished.unlink(missing_ok=True)
                 archive_path.unlink(missing_ok=True)
                 _ = upload.write_bytes(payload)
+                stop_at = int(time.time()) + (11 if mode == 'test deadline' else TEST_HANG_GUARD_SECS)
                 trial.write_json(folder / 'links.json', {**links, 'archive_get': str(upload),
-                    'archive_stop_at': str(int(time.time()) + TEST_HANG_GUARD_SECS), 'archive_storage_cost_usd': '0.0042'})
+                    'archive_stop_at': str(stop_at), 'archive_storage_cost_usd': '0.0042'})
                 completed = subprocess.run([sys.executable, str(guest)], capture_output=True, text=True,
                     timeout=TEST_HANG_GUARD_SECS, env={**environment, 'FIXTURE_VULKAN': hardware,
-                                                      'FIXTURE_NEXTEST_VERSION': 'cargo-nextest 0.9.143'})
+                        'FIXTURE_NEXTEST_VERSION': 'cargo-nextest 0.9.143', 'FIXTURE_ARCHIVE_MODE': mode})
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 actual = trial.nextest_result(trial.read_json(finished), 'fixture-attempt', run_manifest)
                 assert isinstance(actual, trial.HanaArchiveRunResult)
-                self.assertEqual(actual.exit_code, int(bool(failure)))
+                self.assertEqual(actual.exit_code, code)
                 self.assertGreater(actual.download_minutes, 0)
+                self.assertEqual(actual.storage_cost_usd, 0.0042)
+                if reason:
+                    self.assertIn(reason, actual.stderr)
                 calls = folder / 'cargo-invocations'
-                if failure:
-                    self.assertIn(failure, actual.stderr)
+                if code == 1:
                     self.assertFalse(calls.exists())
                     self.assertEqual(actual.test_minutes, 0)
                 else:
-                    self.assertEqual((actual.stdout, actual.stderr), (NEXTEST_PASSED, NEXTEST_PLAN))
+                    if code == 0:
+                        self.assertEqual((actual.stdout, actual.stderr), (NEXTEST_PASSED, NEXTEST_PLAN))
+                    else:
+                        self.assertIn('Waiting for the test deadline', progress.read_text())
+                        self.assertLess(float((folder / 'archive-result-published').read_text()), stop_at)
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(int((folder / 'archive-nextest-pid').read_text()), 0)
                     self.assertGreater(actual.test_minutes, 0)
                     self.assertEqual(cast(object, json.loads(calls.read_text())), [
                         'nextest', 'run', '--archive-file', str(archive_path),
@@ -2269,26 +2293,36 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         bookings: list[ledger.GateReservation] = []
         self.fake.on_launch = lambda attempt: bookings.extend(
             row for row in self.book.read_snapshot().gate_reservations if row.attempt == attempt)
-        code, output, errors = self.archive_run_cli(size, archive)
-        self.assertEqual(code, 0, errors)
-        launch, = self.fake.launches
-        booking, = bookings
-        self.assertEqual(booking.region, region)
-        self.assertIsInstance(booking.state, ledger.GateLaunchPending)
-        self.assertEqual(round(booking.allowance_usd, 9), Decimal('0.047607407'))
-        self.assertFalse(any(key.endswith('hana-tests.tar.zst') for key in self.fake.put_keys))
-        user_data = ledger.text(launch, 'UserData')
-        command = next(line for line in user_data.splitlines() if line.endswith('> "$root/links.json"'))
-        links = trial.mapping(cast(object, json.loads(shlex.split(command)[2])))
-        url = urlsplit(ledger.text(links, 'archive_get'))
-        self.assertEqual((url.hostname, url.path), (f'fixture-bucket.s3.{region}.amazonaws.com', '/' + archive.archive_s3_key))
-        self.assertEqual(Decimal(ledger.text(links, 'archive_storage_cost_usd')), Decimal(expected_cost))
-        result = trial.mapping(cast(object, json.loads(output)))
-        self.assertEqual(result, {
-            'attempt': launch['ClientToken'], 'commit': archive.commit, 'tree': archive.tree, 'exit_code': 0,
-            'stdout': NEXTEST_PASSED, 'stderr': NEXTEST_PLAN, 'archive_bytes': 1073741824,
-            'archive_minutes': 7.5, 'archive_upload_minutes': 1.25, 'download_minutes': 1.5, 'test_minutes': 4.25,
-            'storage_cost_usd': 0.00555})
+        for stdout, expected_exit, failure in (
+            (NEXTEST_PASSED, 0, ''),
+            (''.join(NEXTEST_PASSED.splitlines(keepends=True)[:-1]), 1,
+             'The Hana GPU result does not confirm that all selected tests passed\n'),
+        ):
+            with self.subTest(exit_code=expected_exit):
+                self.fake.nextest_stdout = stdout
+                code, output, errors = self.archive_run_cli(size, archive)
+                self.assertEqual(code, expected_exit, errors)
+                self.assertTrue(output, errors)
+                launch, = self.fake.launches
+                self.fake.launches.clear()
+                booking, = bookings
+                bookings.clear()
+                self.assertEqual(booking.region, region)
+                self.assertIsInstance(booking.state, ledger.GateLaunchPending)
+                self.assertEqual(round(booking.allowance_usd, 9), Decimal('0.047607407'))
+                self.assertFalse(any(key.endswith('hana-tests.tar.zst') for key in self.fake.put_keys))
+                user_data = ledger.text(launch, 'UserData')
+                command = next(line for line in user_data.splitlines() if line.endswith('> "$root/links.json"'))
+                links = trial.mapping(cast(object, json.loads(shlex.split(command)[2])))
+                url = urlsplit(ledger.text(links, 'archive_get'))
+                self.assertEqual((url.hostname, url.path), (f'fixture-bucket.s3.{region}.amazonaws.com', '/' + archive.archive_s3_key))
+                self.assertEqual(Decimal(ledger.text(links, 'archive_storage_cost_usd')), Decimal(expected_cost))
+                result = trial.mapping(cast(object, json.loads(output)))
+                self.assertEqual(result, {
+                    'attempt': launch['ClientToken'], 'commit': archive.commit, 'tree': archive.tree, 'exit_code': expected_exit,
+                    'stdout': stdout, 'stderr': NEXTEST_PLAN + failure, 'archive_bytes': 1073741824,
+                    'archive_minutes': 7.5, 'archive_upload_minutes': 1.25, 'download_minutes': 1.5, 'test_minutes': 4.25,
+                    'storage_cost_usd': 0.00555})
 
     def test_hana_launch_records_the_selected_zone_price_and_time(self) -> None:
         size = 'g6.2xlarge'

@@ -1900,7 +1900,9 @@ The GPU guest uses a presigned GET and checks the archive size and SHA-256 befor
 Both guests extract `source.tar` to `/var/lib/gpu-size-trial/source`.
 The GPU guest uses `--archive-file` and `--workspace-remap` with the CI profile and the `gpu` and `gpu-render` groups.
 It uses the normal Hana GPU environment and requires pass evidence for each selected test.
-The guest publishes the result before the worker stops the box.
+The guest reserves time to publish the result before the worker stops the box.
+It stops nextest at the deadline and gives progress uploads the same deadline.
+The result keeps the measurements if the test deadline expires or the pass evidence is incomplete.
 The result includes the archive size, build, upload, download, and test minutes, and the storage cost estimate.
 The test time includes nextest archive extraction and test discovery.
 The worker reads the archive modification time and expiration from S3 before launch.
