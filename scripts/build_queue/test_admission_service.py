@@ -13702,6 +13702,7 @@ class VerifyRunSlotTests(unittest.TestCase):
                 self.configure(fixture, 1)
                 run = fixture.run_owner()
                 owner = wire.Owner(run.pid, run.start_time)
+                write_process(fixture.proc.path, owner.pid, parent=0, start=owner.start_time)
                 child = fixture.proc.spawn()
                 write_process(fixture.proc.path, child.pid, parent=owner.pid, start=child.start_time)
                 local = replace(self.verify_step(fixture, owner=child), run=run)
@@ -13777,6 +13778,50 @@ class VerifyRunSlotTests(unittest.TestCase):
                 fixture.release(grant.grant)
                 self.assertIn(remote.episode, fixture.server.current_assignments)
                 self.assertNotIn(key, service.read_state(fixture.state_dir).verify_run_slots)
+                _ = self.grant(fixture, peer)
+
+    def test_remote_first_releases_the_parent_slot_after_restart_and_lineage_loss(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, authorize_mac, placement_request
+
+        for parent_used_slot in (False, True):
+            with (self.subTest(parent_used_slot=parent_used_slot),
+                  PlacementFixture(private_child_starts=True) as fixture):
+                self.configure(fixture, 1)
+                local = self.verify_step(fixture)
+                parent = wire.Owner(local.owner.pid, local.owner.start_time)
+                bridge = fixture.proc.spawn()
+                child = fixture.proc.spawn()
+                write_process(fixture.proc.path, bridge.pid, parent=parent.pid, start=bridge.start_time)
+                write_process(fixture.proc.path, child.pid, parent=bridge.pid, start=child.start_time)
+                remote = self.verify_step(fixture, owner=child, episode="verify-child-remote")
+                remote = replace(remote, run=wire.NO_RUN, constraints=placement_request(fixture).constraints)
+                authorized = authorize_mac(fixture, remote)
+                attempt = execution_identity.attempt_key(remote.episode, authorized.assignment.attempt)
+                key = service.VerifyRunSlot("fixture", parent).key
+                if parent_used_slot:
+                    first = self.verify_step(fixture, owner=parent, episode="verify-first-local")
+                    fixture.release(self.grant(fixture, first).grant)
+                self.assertFalse(fixture.server.verify_run_slots)
+                binding = service.read_state(fixture.state_dir).remote_verify_slots[attempt]
+                if parent_used_slot:
+                    self.assertEqual(binding, key)
+                else:
+                    assert isinstance(binding, service.RemoteVerifyLineage)
+                    self.assertIn(key, binding.slot_keys)
+
+                fixture.restart()
+                self.assertEqual(fixture.server.remote_verify_slots.get(attempt), binding)
+                fixture.end_owner(bridge)
+                write_process(fixture.proc.path, child.pid, start=child.start_time)
+                grant = self.grant(fixture, local)
+                peer = self.verify_step(fixture)
+                fixture.allow_next_start()
+                self.assertIsInstance(fixture.connect(peer).replies()[0], wire.PlacementWait)
+
+                fixture.release(grant.grant)
+                self.assertIn(remote.episode, fixture.server.current_assignments)
+                self.assertNotIn(key, service.read_state(fixture.state_dir).verify_run_slots)
+                self.assertEqual(fixture.server.remote_verify_slots.get(attempt), key)
                 _ = self.grant(fixture, peer)
 
     def test_verify_slot_survives_outer_exit_until_its_child_scope_ends(self) -> None:

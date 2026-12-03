@@ -1407,6 +1407,13 @@ def reservation_uses_verify_slot(record: ReservationRecord, slot: VerifyRunSlot)
 
 
 @dataclass(frozen=True)
+class RemoteVerifyLineage:
+    """Save the verified owners before any of them takes a slot."""
+
+    slot_keys: frozenset[str]
+
+
+@dataclass(frozen=True)
 class MacOutageFence:
     """Require a probe answer from after the outage guard starts."""
 
@@ -1433,7 +1440,7 @@ class ServiceState:
     queue_pins: QueuePins = ()
     bumps: person_actions.BumpProgress = field(default_factory=person_actions.BumpProgress)
     verify_run_slots: dict[str, VerifyRunSlot] = field(default_factory=dict, kw_only=True)
-    remote_verify_slots: dict[str, str] = field(default_factory=dict, kw_only=True)
+    remote_verify_slots: dict[str, str | RemoteVerifyLineage] = field(default_factory=dict, kw_only=True)
     held_places: tuple[records.HeldPlace, ...] = field(default=(), kw_only=True)
     placement_replacements: dict[str, ReplayEntry] = field(default_factory=dict, kw_only=True)
     mac_outages: dict[str, MacOutageFence] = field(default_factory=dict, kw_only=True)
@@ -3013,7 +3020,7 @@ class AdmissionServer:
         self.socket_path: Path = socket_path if socket_path is not None else wire.admission_socket_path()
         self.waiters: dict[str, WaitingAdmission] = {}
         self.verify_run_slots: dict[str, VerifyRunSlot] = {}
-        self.remote_verify_slots: dict[str, str] = {}
+        self.remote_verify_slots: dict[str, str | RemoteVerifyLineage] = {}
         self.pending_cloud_groups: dict[str, PendingCloudGroup] = {}
         self.queue_pins: QueuePins = ()
         self.move_revision: QueueMoveRevision = QueueMoveRevision(records.QueueMoveLine(uuid.uuid4().hex, ()))
@@ -3247,7 +3254,6 @@ class AdmissionServer:
             self.assignments = state.assignments
             self.current_assignments = state.current_assignments
             self.remote_verify_slots = state.remote_verify_slots
-            self._bind_remote_verify_slots()
             for slot in tuple(self.verify_run_slots.values()):
                 self._release_unused_verify_slot(slot)
             self.mac_outages = state.mac_outages
@@ -3831,16 +3837,17 @@ class AdmissionServer:
             if reservation_uses_verify_slot(record, slot):
                 self._release_unused_verify_slot(slot)
 
-    def _verify_slot_owner(self, owner: wire.Owner, run: wire.RunIdentity | wire.NoRun,
-                           repository: str) -> wire.Owner:
+    def _verify_slot_owners(self, owner: wire.Owner, run: wire.RunIdentity | wire.NoRun,
+                            repository: str, *, save_lineage: bool = False) -> tuple[wire.Owner, ...]:
         if VerifyRunSlot(repository, owner).key in self.verify_run_slots:
-            return owner
+            return (owner,)
         inherited = isinstance(run, wire.RunIdentity) and run.pid != owner.pid
-        if not inherited and not any(slot.repository == repository for slot in self.verify_run_slots.values()):
-            return owner
+        if not save_lineage and not inherited and not any(
+                slot.repository == repository for slot in self.verify_run_slots.values()):
+            return (owner,)
         child = self.proc.owner_process(owner.pid)
         if not isinstance(child, gate.ProcessIdentity) or child.start != owner.start_time:
-            return owner
+            return (owner,)
         lineage = {owner.pid: child}
         while child.parent > 0 and child.parent not in lineage:
             pid = child.parent
@@ -3853,32 +3860,34 @@ class AdmissionServer:
                     isinstance(run, wire.RunIdentity) and run == wire.RunIdentity(pid, parent.start)):
                 # Check for process exit or reparenting during the walk.
                 if all(self.proc.owner_process(pid) == identity for pid, identity in lineage.items()):
-                    return ancestor.owner
-                break
+                    return (ancestor.owner,)
+                return (owner,)
             child = parent
-        return owner
+        if save_lineage and all(self.proc.owner_process(pid) == identity for pid, identity in lineage.items()):
+            return tuple(wire.Owner(pid, identity.start) for pid, identity in lineage.items())
+        return (owner,)
 
-    def _bind_remote_verify_slot(self, request: wire.PlacementRequest, attempt: str) -> VerifyRunSlot | None:
+    def _authorize_remote_verify_slot(self, request: wire.PlacementRequest, attempt: str) -> None:
         if request.owner.host != self.host or not isinstance(request.identity.verify, records.VerifyCall):
-            return None
+            return
         repository = profile_repository_name(request.profile)
-        owner = self._verify_slot_owner(wire.Owner(request.owner.pid, request.owner.start_time), request.run, repository)
-        key = VerifyRunSlot(repository, owner).key
+        owner = wire.Owner(request.owner.pid, request.owner.start_time)
+        first, *ancestors = self._verify_slot_owners(owner, request.run, repository, save_lineage=True)
+        if ancestors:
+            self.remote_verify_slots[attempt] = RemoteVerifyLineage(frozenset(
+                VerifyRunSlot(repository, candidate).key for candidate in (first, *ancestors)))
+            return
+        key = VerifyRunSlot(repository, first).key
         self.remote_verify_slots[attempt] = key
-        return self.verify_run_slots.get(key)
+        if (slot := self.verify_run_slots.get(key)) is not None:
+            self._release_unused_verify_slot(slot)
 
-    def _bind_remote_verify_slots(self) -> None:
-        # The ancestor's slot can first appear after the child starts remotely.
-        for episode, attempt in self.current_assignments.items():
-            bound = self.remote_verify_slots.get(attempt)
-            if bound is not None and bound in self.verify_run_slots:
-                continue
-            saved = self.assignments[attempt]
-            if (self._remote_verify_step_active(attempt) and saved.assignment.destination.provider != "local"
-                    and isinstance(saved.permission, placement.PermissionConsumed)
-                    and (request := self.placement_requests.get(episode)) is not None
-                    and not isinstance(request.purpose, placement.SpeculativeCopy)):
-                _ = self._bind_remote_verify_slot(request, attempt)
+    def _match_remote_verify_slot(self, slot: VerifyRunSlot) -> None:
+        key = slot.key
+        for attempt, saved in self.remote_verify_slots.items():
+            if (isinstance(saved, RemoteVerifyLineage) and key in saved.slot_keys
+                    and self._remote_verify_step_active(attempt)):
+                self.remote_verify_slots[attempt] = key
 
     def _remote_verify_step_active(self, attempt: str) -> bool:
         saved = self.assignments.get(attempt)
@@ -3905,7 +3914,8 @@ class AdmissionServer:
             if limits.exempt_unit and (row.get("unit") == limits.exempt_unit or owner in inputs.run_limit_exempt_owners):
                 continue
             repository = row.get("repository_name", "")
-            slots[owner] = VerifyRunSlot(repository, self._verify_slot_owner(request.owner, request.run, repository))
+            slot_owner, = self._verify_slot_owners(request.owner, request.run, repository)
+            slots[owner] = VerifyRunSlot(repository, slot_owner)
         return slots
 
     def _claim_slots(self, ordered: list[tuple[Path, records.RankedWaiter]]) -> None:
@@ -5791,7 +5801,7 @@ class AdmissionServer:
                         self.verify_run_slots[slot.key] = replace(slot,
                             use=PendingVerifyGrants(frozenset({admission.reservation_id})))
                         self._watch_owner(slot.owner)
-                        self._bind_remote_verify_slots()
+                        self._match_remote_verify_slot(slot)
                     elif isinstance(current.use, PendingVerifyGrants):
                         self.verify_run_slots[slot.key] = replace(current,
                             use=PendingVerifyGrants(current.use.reservations | {admission.reservation_id}))
@@ -8284,8 +8294,7 @@ done
         # A speculative copy repeats a step of the run, so it is not a step of its own.
         if destination.provider != "local" and not isinstance(submitted.purpose, placement.SpeculativeCopy):
             self._granted(submitted.run, _placed_step(submitted))
-            if (slot := self._bind_remote_verify_slot(submitted, key)) is not None:
-                self._release_unused_verify_slot(slot)
+            self._authorize_remote_verify_slot(submitted, key)
         self._watch_owner(wire.Owner(request.holder.pid, request.holder.start_time))
         status = wire.DispatchStatus(assignment, saved.state, saved.permission)
         self.ledger["dispatch:" + key] = ReplayEntry(status, LiveGrant())
