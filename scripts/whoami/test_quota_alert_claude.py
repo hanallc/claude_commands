@@ -122,7 +122,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
                 _ = write_process(proc, pid, 1, b"/opt/claude", b"CLAUDE_CONFIG_DIR=" + os.fsencode(owner.home))
             _ = self.alert([note], self.now, selection=selection)
         move.assert_called_once_with(("fixture-session",), target, why=f"{owner.label} at 0%", cause="auto",
-                                     intent=moves.FollowGroupAccount("units"))
+                                     intent=moves.SelectedGroupMove("units", mock.ANY, mock.ANY))
         self.assertCountEqual(send.call_args_list, [mock.call(2002, signal.SIGKILL), mock.call(2003, signal.SIGKILL)])
         self.assertEqual(accounts.group_accounts().get("units"), target)
         self.assertEqual(accounts.group_accounts().get("showrunners"), owner.label)
