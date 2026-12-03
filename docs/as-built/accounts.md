@@ -92,8 +92,9 @@ The threshold and its host overrides require whole numbers from 1 to 100.
 The quota check skips expiry pushes during silence or when the Alerts switch is off.
 The check saves no attempt for those skips.
 Before sending, the check saves the attempt and its weekly reset under `claude_expiry`.
-A confirmed send failure removes the attempt so the next check can retry.
-An unconfirmed result keeps the attempt.
+A confirmed send failure releases the attempt so the next check can retry.
+If a previous attempt exists, the check restores it.
+A timeout or output error after the sender starts keeps the attempt.
 A new weekly period starts when the reported reset is at least half a week after the reset saved with the last attempt.
 The expiry template needs a current approval and uses the approved text without live review.
 

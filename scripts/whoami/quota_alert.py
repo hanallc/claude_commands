@@ -1929,6 +1929,26 @@ def alert_allowed(push_id: str) -> bool:
     return switch.allowed(CLAUDE_WEEKLY_QUOTA_ALERT if push_id == "quota.claude_expiry" else LOW_QUOTA_ALERT)
 
 
+def _run_weekly_expiry_sender(
+    command: list[str], user_send_timeout: float,
+) -> subprocess.CompletedProcess[str] | PushFailed | PushUnconfirmed:
+    try:
+        timeout = send_budget.user_seconds(user_send_timeout)
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except OSError as error:
+        return PushFailed(str(error))
+    try:
+        with process:
+            try:
+                out, err = process.communicate(timeout=timeout)
+            except (subprocess.TimeoutExpired, OSError, UnicodeError):
+                process.kill()
+                raise
+    except (subprocess.TimeoutExpired, OSError, UnicodeError) as error:
+        return PushUnconfirmed(str(error))
+    return subprocess.CompletedProcess(command, process.returncode, out, err)
+
+
 def tell_user(push: RenderedPush) -> PushDelivery:
     """Convert the sender process result into the user delivery state."""
     from scripts.notify.push_texts import user_send_argv
@@ -1939,14 +1959,19 @@ def tell_user(push: RenderedPush) -> PushDelivery:
     needs_confirmation = expiry or push.id in token_expiry.ALERT_IDS
     user_send_timeout = review.user_send_seconds()
     command = user_send_argv(push, timeout=user_send_timeout)
-    try:
-        done = subprocess.run(command, capture_output=True, text=True,
-                              timeout=send_budget.user_seconds(user_send_timeout),
-                              check=False)
-    except subprocess.TimeoutExpired as error:
-        return PushUnconfirmed(str(error)) if needs_confirmation else PushFailed(str(error))
-    except OSError as error:
-        return PushFailed(str(error))
+    if expiry:
+        result = _run_weekly_expiry_sender(command, user_send_timeout)
+        if not isinstance(result, subprocess.CompletedProcess):
+            return result
+        done = result
+    else:
+        try:
+            done = subprocess.run(command, capture_output=True, text=True,
+                                  timeout=send_budget.user_seconds(user_send_timeout), check=False)
+        except subprocess.TimeoutExpired as error:
+            return PushUnconfirmed(str(error)) if needs_confirmation else PushFailed(str(error))
+        except OSError as error:
+            return PushFailed(str(error))
     outcome = send_result.send_outcome(done.returncode, done.stdout)
     why = " ".join(failure_detail(done).split())
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
@@ -3187,7 +3212,10 @@ def _send_claude_expiry(note: AgentNote, readings: list[run_out.Reading],
         with state_file() as state:
             attempts = state.get("claude_expiry", {})
             if attempts.get(label) == attempt:
-                del attempts[label]
+                if previous is None:
+                    del attempts[label]
+                else:
+                    attempts[label] = previous
     return [f"quota Claude expiry {label} -> user: {_push_outcome(delivery)}"]
 
 

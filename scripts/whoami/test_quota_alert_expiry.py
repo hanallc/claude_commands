@@ -6,7 +6,8 @@ import json
 import os
 import socket
 import subprocess
-from contextlib import redirect_stderr, redirect_stdout
+from collections.abc import Generator
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 from typing import cast, final, override
@@ -21,6 +22,26 @@ from scripts.review_links import accounts_page
 from scripts.whoami import agent_accounts, note_file, quota_alert, quota_alert_test_support as support, run_out
 
 setUpModule = support.setUpModule
+
+
+@contextmanager
+def weekly_sender(
+    outcome: subprocess.CompletedProcess[str] | subprocess.TimeoutExpired | OSError,
+) -> Generator[None]:
+    communicate = mock.Mock()
+    kill = mock.Mock()
+    process = mock.MagicMock(spec=subprocess.Popen, communicate=communicate, kill=kill)
+    process.__enter__ = mock.Mock(return_value=process)
+    if isinstance(outcome, subprocess.CompletedProcess):
+        process.returncode = outcome.returncode
+        communicate.return_value = outcome.stdout, outcome.stderr
+    else:
+        communicate.side_effect = outcome
+    with mock.patch.object(subprocess, "Popen", return_value=process):
+        yield
+    communicate.assert_called_once()
+    if not isinstance(outcome, subprocess.CompletedProcess):
+        kill.assert_called_once()
 
 
 @final
@@ -127,6 +148,23 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         _ = self.alert([self.note("claude2.md", "active", "10", (refill + run_out.WEEK).isoformat())], check_at)
 
         self.assertEqual(self.expiry_accounts(), ["claude2", "claude2"])
+
+    def test_failed_push_after_early_refill_keeps_the_old_period_record(self) -> None:
+        saved_reset = datetime.fromisoformat(self.resets).replace(hour=12)
+        self.check(self.now, reset=saved_reset.isoformat())
+        with quota_alert.state_file() as state:
+            previous = state.get("claude_expiry", {})["claude2"]
+
+        refill = saved_reset - timedelta(hours=2)
+        check_at = refill + timedelta(hours=1, minutes=45)
+        with mock.patch.object(quota_alert, "tell_user", return_value=quota_alert.PushFailed("sender unavailable")) as sender:
+            self.check(check_at, reset=(refill + run_out.WEEK).isoformat(), rate=20)
+        sender.assert_called_once()
+
+        self.check(check_at + timedelta(minutes=2), left=1, reset=saved_reset.isoformat(), rate=20)
+        self.assertEqual(self.expiry_accounts(), ["claude2"])
+        with quota_alert.state_file() as state:
+            self.assertEqual(state.get("claude_expiry", {})["claude2"], previous)
 
     def test_expiry_push_can_forecast_more_than_twelve_hours_ahead(self) -> None:
         self.check(self.now, left=10, rate=0.5)
@@ -253,7 +291,7 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
                 quota_alert.STATE.unlink(missing_ok=True)
                 self.noted.clear()
                 with (mock.patch.object(quota_alert, "tell_user", new=support.REAL_TELL_USER),
-                      mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], code, output, ""))):
+                      weekly_sender(subprocess.CompletedProcess([], code, output, ""))):
                     self.check(self.now)
                 with quota_alert.state_file() as state:
                     self.assertNotIn("claude2", state.get("claude_expiry", {}))
@@ -312,10 +350,10 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         _ = alerts.write_text(f"off={quota_alert.CLAUDE_WEEKLY_QUOTA_ALERT}\n", encoding="utf-8")
 
         with (mock.patch.object(quota_alert, "tell_user", wraps=support.REAL_TELL_USER) as deliver,
-              mock.patch.object(subprocess, "run") as run):
+              mock.patch.object(subprocess, "Popen") as start):
             self.check(self.now)
         deliver.assert_not_called()
-        run.assert_not_called()
+        start.assert_not_called()
         with quota_alert.state_file() as state:
             self.assertEqual(state.get("claude_expiry", {}), {})
 
@@ -333,9 +371,9 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.save_rates(self.now, {"claude2": 1})
         note = self.note("claude2.md", "active", "10")
         with (mock.patch.object(quota_alert, "tell_user", side_effect=close_switch),
-              mock.patch.object(subprocess, "run") as run):
+              mock.patch.object(subprocess, "Popen") as start):
             log = self.alert([note])
-        run.assert_not_called()
+        start.assert_not_called()
         self.assertIn("quota Claude expiry claude2 -> user: not delivered: the Alerts switch is off", log)
         with quota_alert.state_file() as state:
             self.assertEqual(state.get("claude_expiry", {}), {})
@@ -392,13 +430,23 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
                 quota_alert.STATE.unlink(missing_ok=True)
                 self.noted.clear()
                 with (mock.patch.object(quota_alert, "tell_user", new=support.REAL_TELL_USER),
-                      mock.patch.object(subprocess, "run", side_effect=[outcome])):
+                      weekly_sender(outcome)):
                     self.check(self.now)
 
                 self.check(self.now + timedelta(minutes=2))
                 self.assertEqual(self.expiry_accounts(), [])
                 self.check(self.now + timedelta(hours=2), left=8)
                 self.assertEqual(self.expiry_accounts(), [])
+
+    def test_sender_output_error_after_launch_keeps_the_attempt(self) -> None:
+        self.save_rates(self.now, {"claude2": 1})
+        note = self.note("claude2.md", "active", "10")
+        with (mock.patch.object(quota_alert, "tell_user", new=support.REAL_TELL_USER),
+              weekly_sender(OSError("fixture output read failed"))):
+            log = self.alert([note])
+        self.assertIn("quota Claude expiry claude2 -> user: delivery unconfirmed: fixture output read failed", log)
+        self.check(self.now + timedelta(minutes=2), left=9)
+        self.assertEqual(self.expiry_accounts(), [])
 
     def test_missing_sender_executable_releases_the_attempt(self) -> None:
         missing_sender = self.root / "missing-sender"
@@ -417,7 +465,7 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
             "FAILED: the user was not reached: Traceback (most recent call last): "
             + "http.client.IncompleteRead: IncompleteRead(14 bytes read, 20 more expected)", "")
         with (mock.patch.object(quota_alert, "tell_user", new=support.REAL_TELL_USER),
-              mock.patch.object(subprocess, "run", return_value=failed)):
+              weekly_sender(failed)):
             self.check(self.now)
 
         self.check(self.now + timedelta(minutes=2), left=9)
