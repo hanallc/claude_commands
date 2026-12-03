@@ -5332,9 +5332,8 @@ window.fetch=()=>new Promise(resolve=>{
                                               review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
         self.assertNotIn('class="list-field-state"', detail)
         self.assertNotIn('class="list-field-eta"', detail)
-        page = list_page.render(root, include_counts=False, status=status, review_records={}, only_item=entry).decode()
-        self.assertNotIn("<script", page)
-        row = page.split(f'data-key="{entry.key}"', 1)[1].split('</tbody>', 1)[0]
+        page = list_page.render(root, include_counts=False, status=status, review_records={}).decode()
+        row = page.split(f'data-key="{entry.key}"', 1)[1].split('</tr>', 1)[0]
         state = row.split('data-label="State">', 1)[1].split('</td>', 1)[0]
         self.assertEqual(re.findall(r'<span class="list-state [^"]+">([^<]+)</span>', state), ["Paused"])
         saved = the_list.load(MORTY.id, item.id)

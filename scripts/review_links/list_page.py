@@ -4309,21 +4309,19 @@ LIST_COLUMNS = ('<colgroup><col class="list-number-column"><col class="list-owne
 @record_store.shared_record_folders()
 def render(root: Path, *, include_counts: bool = True, defer_counts: bool = False,
            status: change_page.DeliveryStatus | Literal["standalone"] = "standalone",
-           review_records: ReviewRecords | LinkedReviewRead = LinkedReviewRead.FROM_DISK, query: str = "",
-           only_item: ListRecord | None = None) -> bytes:
-    """Render the Studio page or the markup for one row."""
+           review_records: ReviewRecords | LinkedReviewRead = LinkedReviewRead.FROM_DISK, query: str = "") -> bytes:
+    """Render the Studio page."""
     started, read_at = time.perf_counter(), time.time()
     members = staff.snapshot()
     names = staff_names.StaffNames(members)
     folder_aliases: dict[Path, list[staff.StaffId]] = {}
     failures = record_store.RecordReadFailures()
-    snapshot = (records(include_closed=True, sources=failures, aliases=folder_aliases)
-                if only_item is None else [only_item])
+    snapshot = records(include_closed=True, sources=failures, aliases=folder_aliases)
     shared_folders = {keeper: keepers for keepers in folder_aliases.values() if len(keepers) > 1
                       for keeper in keepers}
     aliases = {f"{alias}/{entry.item.id}": entry.key for entry in snapshot
                for alias in shared_folders.get(entry.keeper, ()) if alias != entry.keeper}
-    closed = closed_entries(snapshot) if only_item is None else []
+    closed = closed_entries(snapshot)
     hidden_closed_keys = {entry.key for entry in closed}
     items = [entry for entry in snapshot if entry.key not in hidden_closed_keys]
     targets = {(the_list.list_folder_identity(entry.keeper), number)
@@ -4331,9 +4329,6 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     folder_links = ListLinks.of_records(snapshot)
     linked_records = {key: entry for entry in snapshot
                       if targets and (key := the_list.destination_key(entry.destination)) in targets}
-    if only_item is not None:
-        folder_links[the_list.list_folder_identity(only_item.keeper)] = ListLinks.loaded(only_item.keeper)
-        linked_records = related_records(only_item)
     if status == "standalone":
         status = change_page.DeliveryStatus(root)
     reviews: ReviewDisplay = {}
@@ -4439,8 +4434,6 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             linked_row = row
         else:
             rows.append(row)
-    if only_item is not None:
-        return ('<div data-list><table>' + LIST_COLUMNS + ''.join(rows) + linked_row + '</table></div>').encode()
     # The Closed rows load after the first paint, but All, Closed and the other filters count them now.
     # Item 1009: with the Settings switch off, the Studio hides closed items and counts none.
     show_closed = settings_page.studio_shows_closed(root)

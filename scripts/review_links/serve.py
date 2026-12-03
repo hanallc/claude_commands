@@ -3259,9 +3259,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         delivery = server.item_delivery_pending(fields.get('delivery', [''])[0])
         try:
             with server.list_store_access(), server.staff_read_scope():
-                detail = fields.get("detail")
-                if detail in (["1"], ["row"]):
-                    self.studio_item_detail(fields.get("item", [""])[0], delivery, include_row=detail == ["row"])
+                if fields.get("detail") == ["1"]:
+                    self.studio_item_detail(fields.get("item", [""])[0], delivery)
                     return
                 page = (server.studio_cache.read(query) if server.mode is ServerMode.LIVE
                         else server.studio_document(query))
@@ -3330,8 +3329,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 except OSError as error:
                     print(f"review-links queue start message: {error}", file=sys.stderr)
 
-    def studio_item_detail(self, key: str, delivery: bool, *, include_row: bool) -> None:
-        """Serve the details or row of one Studio item."""
+    def studio_item_detail(self, key: str, delivery: bool) -> None:
+        """Serve the details of one Studio item."""
         if self.tailscale_refusal() or not self.same_origin():
             self.send_error(403)
             return
@@ -3347,12 +3346,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.send_error(404)
             return
         reviews = server.list_review_records()
-        if include_row:
-            content = list_page.render(server.root, include_counts=False, status=server.delivery_status,
-                                       review_records=reviews, only_item=entry)
-        else:
-            content = list_page.render_item_detail(server.root, entry, status=server.delivery_status,
-                                                   review_records=reviews)
+        content = list_page.render_item_detail(server.root, entry, status=server.delivery_status,
+                                               review_records=reviews)
         self.html_response(200, content, delivery_pending=delivery)
 
     def studio_avatar(self, relative: str) -> BinaryIO | None:

@@ -1745,7 +1745,7 @@ function setCardSubmitting(form,submitting,controls=form){
  if(submitting) form.dataset.sending='true';else delete form.dataset.sending;
  controls.querySelectorAll('button').forEach(button=>button.disabled=submitting);
 }
-function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false,companions=[]}={}){
+function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false}={}){
  let held=false,motion;
  function setHeld(value,undoEnded=false){
   if(held===value) return false;
@@ -1756,7 +1756,6 @@ function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false,compa
    motion=document.querySelector('[data-record-motion-key="'+key+'"]');
   }
   card.toggleAttribute('data-send-held',held);
-  for(const companion of companions) companion.toggleAttribute('data-send-held',held);
   motion?.toggleAttribute('data-send-held',held);
   changed?.(held,undoEnded);
   return true;
