@@ -74,7 +74,7 @@ from scripts.buildlog import repository, store
 from scripts.lib import test_phase
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER, MAC_LINUX_START_UNCONFIRMED
-from scripts.lib.build_steps import gate_job_from_process
+from scripts.lib.build_steps import StepNames, gate_job_from_process, read_step_names
 
 from scripts.build_queue.scope_activity import (
     IdleService, LiveBuildRun, NoLiveBuildRun, NotServiceSlice, RunningServiceJob, WaitingServiceJob, UnmatchedServiceJob,
@@ -5153,7 +5153,12 @@ class AdmissionServer:
     def _placement_reading(self, reading: records.QueueRead) -> records.QueueRead:
         reading = self._local_placement_reading(self._placement_wait_reading(reading))
         remote: list[records.RunningStep] = []
-        local_owners = {(row["pid"], row["start_time"]) for row in reading.explanation.decided_from.reservations}
+        local_indices = (index for index, entry in enumerate(reading.explanation.running)
+                         if gate.running_has_reservation(entry.step))
+        local_owners = {(row["pid"], row["start_time"]): index for row, index in
+                        zip(reading.explanation.decided_from.reservations, local_indices, strict=True)}
+        preparations: dict[int, records.RunningStep] = {}
+        preparation_names = None
         # The build runs whose current step runs on another machine (List 718).
         remote_runs: set[tuple[int, str]] = set()
         now = self.clock.now()
@@ -5184,11 +5189,6 @@ class AdmissionServer:
                 continue
             guest = assignment.destination.target == "mac-linux"
             holder = saved.holder
-            # The local preparation reserves memory under the same process that holds the remote claim.
-            if (assignment.destination.provider == "ssh" and not guest
-                    and isinstance(holder, placement.ClaimHolderIdentity) and holder.host == self.host
-                    and (holder.pid, holder.start_time) in local_owners):
-                continue
             identity = self._placement_identity(request)
             job = identity.job
             kind = request.constraints.command_kind
@@ -5197,6 +5197,25 @@ class AdmissionServer:
                     job = StepJob(identity.verify.verb)
                 elif isinstance(kind, str):
                     job = StepJob(kind)
+            project = gate.step_project(request.profile.repo)
+            # The process that holds the remote claim also reserves memory for local preparation.
+            if (assignment.destination.provider == "ssh" and not guest
+                    and isinstance(holder, placement.ClaimHolderIdentity) and holder.host == self.host
+                    and (index := local_owners.get((holder.pid, holder.start_time))) is not None):
+                if current:
+                    local_step = reading.view.running[index]
+                    title = local_step.what
+                    if project and isinstance(job, StepJob):
+                        if preparation_names is None:
+                            try:
+                                preparation_names = read_step_names()
+                            except conf.Unusable:
+                                preparation_names = StepNames({})
+                        title = f"{project} · {preparation_names.shown(job.step)}"
+                    # Kill uses the local job from the reservation.
+                    preparations[index] = replace(local_step, project=project, route=request.route,
+                                                  assignment_target=assignment.destination.target, what=title)
+                continue
             permission = saved.permission
             consumed = (current and self.current_assignments.get(assignment.episode) == key
                         and isinstance(permission, placement.PermissionConsumed))
@@ -5231,7 +5250,7 @@ class AdmissionServer:
             remote.append(records.RunningStep(identity.session_id, identity.name, identity.step or request.profile.step,
                 identity.folder or request.profile.worktree, 0, records.RemoteMemoryUnavailable("remote memory is unavailable"),
                 pid=pid, started_at=consumed_at,
-                unit=identity.unit, project=gate.step_project(request.profile.repo), execution=evidence,
+                unit=identity.unit, project=project, execution=evidence,
                 assignment_host=assignment.destination.host, verify=identity.verify,
                 assignment_target=assignment.destination.target,
                 placement_candidates=saved.placement_candidates or self._placement_candidate_reading(request),
@@ -5243,7 +5262,7 @@ class AdmissionServer:
                         or guest and consumed and assignment.episode in self.bumps.moves) else "",
                 what=identity.what,
                 owner_run=(_live_run(request.run) if isinstance(request.run, wire.RunIdentity) else NoLiveBuildRun())))
-        if not remote:
+        if not remote and not preparations:
             return reading
 
         def elsewhere(step: records.RunningStep) -> bool:
@@ -5253,8 +5272,10 @@ class AdmissionServer:
 
         explained = tuple(records.ExplainedRunningStep(step, records.AdmissionTimeNotRecorded(), 0, 0, 0,
             owner=records.execution_group(step, str(index))) for index, step in enumerate(remote))
-        local = tuple(step for step in reading.view.running if not elsewhere(step))
-        local_explained = tuple(entry for entry in reading.explanation.running if not elsewhere(entry.step))
+        local = tuple(preparations.get(index, step) for index, step in enumerate(reading.view.running)
+                      if not elsewhere(step))
+        local_explained = tuple(replace(entry, step=preparations[index]) if index in preparations else entry
+                                for index, entry in enumerate(reading.explanation.running) if not elsewhere(entry.step))
         return replace(reading, view=replace(reading.view, running=(*local, *remote)),
             explanation=replace(reading.explanation, running=(*local_explained, *explained)))
 

@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
+from scripts.build_queue.queue_wait import verify_value_options
 from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -48,7 +49,8 @@ class VerifyArgumentParserTests(unittest.TestCase):
             self.assertIn("has no Cargo.toml", result.stderr)
 
     def test_parser_accepts_routing_flags_and_refuses_a_missing_reason(self) -> None:
-        script = shell_functions(Path(__file__).with_name("verify.sh"), "parse_routing_arguments") + '''
+        script = shell_functions(Path(__file__).with_name("verify.sh"),
+                                 "verify_option_takes_value", "parse_routing_arguments") + '''
 CMD=test
 VERIFY_CALL_ENVIRONMENT=()
 parse_routing_arguments "$@"
@@ -75,6 +77,51 @@ printf '%s\\n' "$MAC_ONLY" "$MAC_REASON" "$LOCAL_ONLY" "$NO_CACHE" "$PINNED_TARG
             self.assertEqual(refused.stdout, "")
             self.assertEqual(refused.stderr,
                              'verify.sh: --mac needs a reason: --mac "<why this command must run on macOS>".\n')
+
+    def test_routing_parser_uses_the_shared_value_declaration(self) -> None:
+        parser = shell_functions(Path(__file__).with_name("verify.sh"),
+                                 "verify_option_takes_value", "parse_routing_arguments")
+        routing_options = {
+            "--target": ("natedev", ()),
+            "--mac": ("macOS graphics", ()),
+            "--local": ("Linux API", ()),
+            "--env": ("COLOR", ("--mac", "macOS graphics")),
+            "--fetch": ("target/shots", ("--mac", "macOS graphics")),
+            "--box-type": ("g6.2xlarge", ("--target", "hana-gpu")),
+            "--region": ("eu-west-3", ("--target", "hana-gpu")),
+            "--outside-daily-limit": ("Nate approved this run", ("--target", "hana-gpu")),
+        }
+        command_options = {
+            "--tree", "--test", "--name", "--run-ignored", "--features", "--filter", "--bin", "--example",
+        }
+        self.assertEqual(verify_value_options(), routing_options.keys() | command_options)
+        script = parser + r'''
+set -eu
+CMD=test
+VERIFY_CALL_ENVIRONMENT=(COLOR=blue)
+verify_option_takes_value "$1"
+( parse_routing_arguments sample "$@"; printf '%s\n' "${ARGS[@]}" )
+verify_option_takes_value() { return 1; }
+parse_routing_arguments sample "$@"
+printf '%s\n' "${ARGS[@]}"
+'''
+        environment = verify_test_environment()
+        with tempfile.TemporaryDirectory() as directory:
+            _ = subprocess.run(["git", "init", "-q", directory], env=environment,
+                               check=True, timeout=TEST_HANG_GUARD_SECS)
+            _ = (Path(directory) / ".gitignore").write_text("target/\n")
+            for flag in sorted(verify_value_options()):
+                with self.subTest(flag=flag):
+                    value, other_flags = routing_options.get(flag, ("value", ()))
+                    words = (flag, value, *other_flags)
+                    result = subprocess.run(
+                        ["bash", "--noprofile", "--norc", "-c", script, "verify-parser", *words],
+                        env=environment, cwd=directory, capture_output=True, text=True,
+                        check=False, timeout=TEST_HANG_GUARD_SECS,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    retained = words if flag in command_options else ()
+                    self.assertEqual(result.stdout.splitlines(), ["sample", *retained, "sample", *words])
 
 
 if __name__ == "__main__":
