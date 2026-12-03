@@ -101,6 +101,14 @@ class LogReadProbe:
         return self.content.read(size)
 
 
+def write_fixture_closure(arguments: Sequence[str], *, stdout: BinaryIO,
+                          **_options: object) -> subprocess.CompletedProcess[bytes]:
+    if list(arguments[:2]) != ['nix-store', '--export']:
+        raise AssertionError(f'Unexpected export command: {arguments}')
+    _ = stdout.write(b'fixture closure.export')
+    return subprocess.CompletedProcess(arguments, 0)
+
+
 @final
 class GpuTrialTests(unittest.TestCase):
     root: Path = Path()
@@ -289,6 +297,10 @@ elif name == 'cargo':
         assert target.is_dir() and not list(target.iterdir())
         assert os.environ['CARGO_BUILD_JOBS'] == '8'
         assert os.environ['CARGO_NET_OFFLINE'] == 'true'
+        if progress_mode in ('empty package', 'empty target'):
+            policy = 'warn' if '--no-tests=warn' in args else args[args.index('--no-tests') + 1]
+            print('warning: no tests to run', file=sys.stderr)
+            sys.exit(0 if policy == 'warn' else 4)
         if progress_mode in ('record', 'split start'):
             compile_line = os.environ['FIXTURE_COMPILE_LINE']
             print(compile_line, file=sys.stderr, flush=True)
@@ -331,11 +343,16 @@ elif name == 'cargo':
                 ('0.9.143', hardware, '', 'ordinary'),
                 ('0.9.143', hardware, '', 'record'),
                 ('0.9.143', hardware, '', 'split start'),
-                ('0.9.143', hardware, '', 'fail')):
+                ('0.9.143', hardware, '', 'fail'),
+                ('0.9.143', hardware, '', 'empty package'),
+                ('0.9.143', hardware, '', 'empty target')):
             with self.subTest(version=version, device=device, progress=progress_mode):
                 finished.unlink(missing_ok=True)
                 progress.unlink(missing_ok=True)
                 manifest['nextest'] = 'cargo-nextest ' + version
+                selection = (['--workspace', '-E', 'package(hana_mimesis_tools)', '--no-tests=warn']
+                             if progress_mode == 'empty package' else arguments)
+                manifest['hana_nextest'] = {'arguments': selection, 'instance_types': ['g6.2xlarge']}
                 trial.write_json(folder / 'manifest.json', manifest)
                 result = subprocess.run([sys.executable, str(guest)], capture_output=True, text=True,
                     timeout=TEST_HANG_GUARD_SECS,
@@ -350,15 +367,25 @@ elif name == 'cargo':
                     self.assertFalse((folder / 'cargo-invocations').exists())
                     shutil.rmtree(folder / 'source')
                     continue
-                actual = trial.nextest_result(document, 'fixture-attempt', manifest)
+                calls = folder / 'cargo-invocations'
+                call, = calls.read_text().splitlines()
+                shutil.rmtree(folder / 'source')
+                shutil.rmtree(folder / 'target')
+                calls.unlink()
                 records_progress = progress_mode in ('record', 'split start')
-                if records_progress:
-                    extra_stderr = stderr_burst if progress_mode == 'split start' else ''
-                    self.assertEqual((actual.exit_code, actual.stdout, actual.stderr),
-                                     (0, NEXTEST_PASSED, compile_line + '\n' + NEXTEST_PLAN + extra_stderr))
+                if progress_mode == 'empty target':
+                    with self.assertRaisesRegex(ValueError, 'Cargo nextest selected no tests'):
+                        _ = trial.nextest_result(document, 'fixture-attempt', manifest)
                 else:
-                    self.assertEqual((actual.exit_code, actual.stdout, actual.stderr),
-                                     (100, 'fixture stdout\n', 'fixture stderr\n'))
+                    actual = trial.nextest_result(document, 'fixture-attempt', manifest)
+                    if progress_mode == 'empty package':
+                        expected = (0, '', 'warning: no tests to run\n')
+                    elif records_progress:
+                        extra_stderr = stderr_burst if progress_mode == 'split start' else ''
+                        expected = (0, NEXTEST_PASSED, compile_line + '\n' + NEXTEST_PLAN + extra_stderr)
+                    else:
+                        expected = (100, 'fixture stdout\n', 'fixture stderr\n')
+                    self.assertEqual((actual.exit_code, actual.stdout, actual.stderr), expected)
                 if records_progress or progress_mode == 'fail':
                     records = [trial.mapping(cast(object, json.loads(line))) for line in progress.read_text().splitlines()]
                     self.assertEqual([row['step'] for row in records[:2]], ['runner start', 'build start'])
@@ -369,14 +396,13 @@ elif name == 'cargo':
                         self.assertEqual(records[compiling]['step'], 'build start')
                         last_line = test_line if progress_mode == 'split start' else NEXTEST_PLAN.strip()
                         self.assertEqual(ledger.text(records[testing], 'line').strip(), last_line)
-                call, = (folder / 'cargo-invocations').read_text().splitlines()
-                self.assertEqual(cast(object, json.loads(call)),
-                                 ['nextest', 'run', '--locked', '--offline', '--target-dir', str(folder / 'target'),
-                                  '--no-tests', 'fail', '--color', 'never', '--message-format', 'libtest-json',
-                                  '--message-format-version', '0.1', *arguments])
-                shutil.rmtree(folder / 'source')
-                shutil.rmtree(folder / 'target')
-                (folder / 'cargo-invocations').unlink()
+                if progress_mode == 'empty package':
+                    self.assertIn('--no-tests=warn', trial.string_list(cast(object, json.loads(call))))
+                else:
+                    self.assertEqual(cast(object, json.loads(call)),
+                                     ['nextest', 'run', '--locked', '--offline', '--target-dir', str(folder / 'target'),
+                                      '--no-tests', 'fail', '--color', 'never', '--message-format', 'libtest-json',
+                                      '--message-format-version', '0.1', *arguments])
         finished.unlink()
         cargo_manifest: dict[str, object] = {**manifest, 'hana_nextest': trial.HanaGpuRequest(
             ('--workspace', '--', '-D', 'warnings'), ('g6.2xlarge',), step=trial.CargoStep('clippy')).fields()}
@@ -452,12 +478,13 @@ elif name == 'cargo':
                 return 'b' * 40
             return 'fixture rust tools'
 
-        def build(_folder: Path, _source: Path, _env: Mapping[str, str], guest_toolchain: str, *, hana_nextest: bool) -> str:
+        def build(_folder: Path, _source: Path, _env: Mapping[str, str], guest_toolchain: str, *,
+                  hana_nextest: bool) -> trial.BuiltGpuSystem:
             self.assertTrue(hana_nextest)
             self.assertEqual(guest_toolchain, toolchain)
             for name in ('closure.export', 'runtime.env', 'gpu-trial.nix'):
                 _ = (folder / name).write_text('fixture file\n')
-            return '/nix/store/fixture-system'
+            return trial.BuiltGpuSystem('/nix/store/fixture-system', trial.digest(folder / 'closure.export'))
 
         with (mock.patch.object(trial, 'checked', side_effect=checked),
               mock.patch.object(trial, 'scan_toolchain_wrappers'),
@@ -466,6 +493,7 @@ elif name == 'cargo':
             trial.prepare_worker(folder)
         manifest = trial.read_json(folder / 'manifest.json')
         self.assertEqual((manifest['toolchain'], manifest['nextest']), (toolchain, 'cargo-nextest 0.9.143'))
+        self.assertEqual(trial.mapping(manifest['sha256'])['closure.export'], trial.digest(folder / 'closure.export'))
 
     def test_nextest_cli_keeps_real_preparation_hold_progress_on_stderr(self) -> None:
         install_gpu_route_fixture(self.root / 'targets', {'gpu_instance_types': ['g6.2xlarge']})
@@ -845,6 +873,112 @@ elif name == 'cargo':
                         self.assertTrue(entry.isreg())
                         self.assertEqual((entry.uid, entry.gid, entry.uname, entry.gname, entry.mtime),
                                          (0, 0, '', '', 0))
+
+    def test_closure_cache_reuses_the_export_and_keeps_unlinked_entries(self) -> None:
+        root = trial.trial_root()
+        first, second, third = (root / name for name in ('first', 'second', 'third'))
+        for folder in (first, second, third):
+            folder.mkdir(parents=True)
+        roots = ('/nix/store/fixture-b', '/nix/store/fixture-a')
+        changed = ('/nix/store/fixture-c',)
+        cache = root / trial.CLOSURE_CACHE
+        entry = cache / trial.closure_root_key(roots)
+        shared = entry / 'closure.export'
+        with mock.patch.object(subprocess, 'run', side_effect=write_fixture_closure) as export:
+            checksum = trial.cache_closure_export(first, 'nix-store', roots, {})
+            self.assertEqual(trial.cache_closure_export(second, 'nix-store', (*reversed(roots), roots[0]), {}), checksum)
+            export.assert_called_once()
+            assert export.call_args is not None
+            self.assertEqual(export.call_args.args, (['nix-store', '--export', *sorted(roots)],))
+            self.assertEqual((entry / 'sha256').read_text(), checksum + '\n')
+            self.assertEqual(shared.stat().st_nlink, 3)
+            for folder in (first, second):
+                closure = folder / 'closure.export'
+                self.assertTrue(closure.samefile(shared))
+                trial.write_json(folder / 'closure.json', {'roots': list(roots)})
+                trial.write_json(folder / 'manifest.json', {'trial': folder.name, 'schema': 2, 'toolchain_source': 'nix',
+                                 'state': 'prepared', 'sha256': {'closure.export': checksum}})
+                trial.remove_run_inputs(folder, 1, trial.validate_prepared(folder).identity)
+                self.assertFalse(closure.exists())
+                self.assertTrue(shared.is_file())
+            self.assertEqual(shared.stat().st_nlink, 1)
+            _ = trial.cache_closure_export(third, 'nix-store', changed, {})
+            self.assertEqual(export.call_count, 2)
+        self.assertEqual(trial.digest(shared), checksum)
+        self.assertTrue((third / 'closure.export').samefile(cache / trial.closure_root_key(changed) / 'closure.export'))
+
+    def test_closure_cache_syncs_files_and_folders_before_linking_the_export(self) -> None:
+        root = trial.trial_root()
+        folder = root / 'trial'
+        folder.mkdir(parents=True)
+        roots = ('/nix/store/fixture',)
+        cache = root / trial.CLOSURE_CACHE
+        entry = cache / trial.closure_root_key(roots)
+        closure = folder / 'closure.export'
+        synced: list[tuple[int, bool]] = []
+
+        def record_sync(descriptor: int) -> None:
+            self.assertFalse(closure.exists())
+            synced.append((os.fstat(descriptor).st_ino, entry.exists()))
+
+        with (mock.patch.object(subprocess, 'run', side_effect=write_fixture_closure),
+              mock.patch.object(os, 'fsync', side_effect=record_sync)):
+            _ = trial.cache_closure_export(folder, 'nix-store', roots, {})
+
+        self.assertEqual(synced, [
+            ((entry / 'closure.export').stat().st_ino, False),
+            ((entry / 'sha256').stat().st_ino, False),
+            (entry.stat().st_ino, False),
+            (cache.stat().st_ino, True),
+            (root.stat().st_ino, True),
+        ])
+        self.assertTrue(closure.samefile(entry / 'closure.export'))
+
+    def test_interrupted_closure_export_never_publishes_a_partial_entry(self) -> None:
+        folder = trial.trial_root() / 'trial'
+        folder.mkdir(parents=True)
+        roots = ('/nix/store/fixture',)
+
+        def interrupted(_arguments: Sequence[str], *, stdout: BinaryIO, **_options: object) -> None:
+            _ = stdout.write(b'partial')
+            raise KeyboardInterrupt
+
+        cache = trial.trial_root() / trial.CLOSURE_CACHE
+        with mock.patch.object(subprocess, 'run', side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                _ = trial.cache_closure_export(folder, 'nix-store', roots, {})
+        self.assertFalse((folder / 'closure.export').exists())
+        self.assertEqual([path.name for path in cache.iterdir()], ['controller.lock'])
+        stale = cache / '.partial' / 'closure.export'
+        stale.parent.mkdir()
+        _ = stale.write_bytes(b'interrupted export from an earlier process')
+        with mock.patch.object(subprocess, 'run', side_effect=write_fixture_closure) as export:
+            checksum = trial.cache_closure_export(folder, 'nix-store', roots, {})
+        export.assert_called_once()
+        self.assertEqual(stale.read_bytes(), b'interrupted export from an earlier process')
+        self.assertEqual(trial.digest(folder / 'closure.export'), checksum)
+        self.assertEqual((folder / 'closure.export').read_bytes(), b'fixture closure.export')
+
+    def test_run_input_cleanup_refuses_a_link_to_a_different_inode(self) -> None:
+        folder = trial.trial_root() / 'trial'
+        folder.mkdir(parents=True)
+        roots = ('/nix/store/fixture',)
+        with mock.patch.object(subprocess, 'run', side_effect=write_fixture_closure):
+            checksum = trial.cache_closure_export(folder, 'nix-store', roots, {})
+        trial.write_json(folder / 'closure.json', {'roots': list(roots)})
+        trial.write_json(folder / 'manifest.json', {'trial': folder.name, 'schema': 2, 'toolchain_source': 'nix',
+                         'state': 'prepared', 'sha256': {'closure.export': checksum}})
+        closure = folder / 'closure.export'
+        foreign = self.root / 'foreign'
+        _ = shutil.copyfile(closure, foreign)
+        closure.unlink()
+        os.link(foreign, closure)
+        identity = trial.validate_prepared(folder).identity
+        with (redirect_stderr(StringIO()), self.assertRaisesRegex(ValueError, 'link to the cached closure')):
+            trial.remove_run_inputs(folder, 1, identity)
+        self.assertTrue(closure.samefile(foreign))
+        self.assertFalse((folder / 'inputs-removal-authorized.json').exists())
+        self.assertFalse((folder / 'inputs-removed.json').exists())
 
     def test_measurement_removes_large_workspaces_on_every_exit(self) -> None:
         source = self.root / 'measurement-source'
@@ -2412,6 +2546,57 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         tags = ledger.rows(ledger.rows(launch, 'TagSpecifications')[0], 'Tags')
         self.assertIn({'Key': 'ExpiresAt', 'Value': str(stop_at)}, tags)
 
+    def test_legacy_upload_without_bundle_sizes_refuses_a_cross_region_launch(self) -> None:
+        _ = self.prepare_assigned_trial()
+        _, remote, _ = conf.read('cloud_gate').words('spot_candidate_regions')
+        size = 'g6.2xlarge'
+        self.fake.quotas = {remote: 8}
+        self.fake.live_prices = {(remote, size): Decimal('.44')}
+        with (mock.patch.object(self.book, 'reserve_gate', side_effect=InterruptedError('before booking')),
+              self.assertRaisesRegex(InterruptedError, 'before booking')):
+            self.worker.run_trial(self.folder, self.deployment, self.fake.manifest)
+        path = self.folder / 'online.json'
+        online = trial.read_json(path)
+        self.assertTrue(online['uploaded'])
+        del online['bundle_sizes']
+        trial.write_json(path, online)
+
+        with self.assertRaisesRegex(ValueError, 'The uploaded GPU bundle has no saved sizes'):
+            self.worker.run_trial(self.folder, self.deployment, self.fake.manifest)
+        self.assertEqual(self.book.read_snapshot().gate_reservations, [])
+        self.assertEqual(self.fake.launches, [])
+
+    def test_hana_resume_uses_the_uploaded_bucket_region_for_signing_and_transfer(self) -> None:
+        _ = self.prepare_assigned_trial()
+        rate = Decimal('.02')
+        override_fixture_settings(conf.path('cloud_gate'), f'# range: 0..\ngpu_size_trial.transfer_usd_per_gb={rate}')
+        bucket_region = self.worker.gates.api.region
+        _, remote, _ = conf.read('cloud_gate').words('spot_candidate_regions')
+        self.fake.quotas = {remote: 8}
+        self.fake.live_prices = {(remote, 'g6.2xlarge'): Decimal('.44')}
+        with (mock.patch.object(self.book, 'reserve_gate', side_effect=InterruptedError('before booking')),
+              self.assertRaisesRegex(InterruptedError, 'before booking')):
+            self.worker.run_trial(self.folder, self.deployment, self.fake.manifest)
+
+        self.replace('region', remote)
+        with mock.patch.object(self.worker.gates, 'api', self.worker.gates.api.in_region(remote)):
+            self.worker.run_trial(self.folder, self.deployment, self.fake.manifest)
+
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertEqual(booking.region, remote)
+        online = trial.read_json(self.folder / 'online.json')
+        sizes = ledger.mapping(online['bundle_sizes'])
+        size_bytes = sum(ledger.nonnegative_integer(sizes, name)
+                         for name in ('closure.export', 'payload.tar', 'source.tar', 'cargo-home.tar'))
+        self.assertEqual(booking.gpu_bundle_transfer,
+                         ledger.GpuBundleTransfer(size_bytes, size_bytes * rate / 10**9))
+        self.assertEqual(online.get('bucket_region'), bucket_region)
+        launch, = self.fake.launches
+        user_data = ledger.text(launch, 'UserData')
+        download = next(line for line in user_data.splitlines() if line.startswith('download closure.export '))
+        url = next(word for word in shlex.split(download) if word.startswith('https://'))
+        self.assertEqual(urlsplit(url).hostname, f'fixture-bucket.s3.{bucket_region}.amazonaws.com')
+
     def test_hana_offer_checks_used_quota_and_rechecks_after_upload(self) -> None:
         size = 'g6.2xlarge'
         first, second, _third = conf.read('cloud_gate').words('spot_candidate_regions')
@@ -2808,6 +2993,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
     def test_gpu_user_data_with_a_long_signing_token_fits_both_request_kinds(self) -> None:
         self.fake.session_token = base64.b64encode(Random(0).randbytes(990)).decode()
         online: dict[str, object] = {'trial': 'a' * 32, 'bucket': 'fixture-gate-artifacts-' + 'b' * 30,
+                                     'bucket_region': self.worker.gates.api.region,
                                      'closure_by_sha256': True, 'cargo_home_sha256': 'c' * 64,
                                      'payload_sha256': 'd' * 64}
         start = int(self.fake.now)
@@ -2840,6 +3026,37 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertEqual(code, 0, errors)
         booking, = self.book.read_snapshot().gate_reservations
         self.assertEqual((booking.region, booking.daily_limit), (second, words))
+
+    def test_hana_books_the_uploaded_bundle_only_outside_the_home_region(self) -> None:
+        size = 'g6.2xlarge'
+        home = conf.read(self.settings).text('region')
+        remote = 'eu-south-2'
+        values = conf.path('cloud_gate')
+        override_fixture_settings(values, f'spot_candidate_regions={home} {remote}\n'
+            + '# range: 0..\ngpu_size_trial.transfer_usd_per_gb=0.02')
+        regions = ledger.rows(self.deployment, 'regions')
+        self.deployment['regions'] = [regions[0], dict(regions[1], region=remote,
+            subnets=[{'id': 'subnet-fixture', 'zone': remote + 'a'}])]
+        self.fake.quotas = {home: 8, remote: 8}
+        self.fake.live_prices = {(home, size): Decimal('.44'), (remote, size): Decimal('.44')}
+        for region in (remote, home):
+            with self.subTest(region=region):
+                code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(region))
+                self.assertEqual(code, 0, errors)
+                trial_id = ledger.text(self.fake.manifest, 'trial')
+                booking = self.book.read_snapshot().gate_reservations[-1]
+                self.assertEqual(booking.region, region)
+                if region == remote:
+                    prefix = trial.GPU_TRIAL_REQUEST_PREFIX + trial_id + '/'
+                    manifest = ledger.mapping(cast(object, json.loads(self.fake.objects[prefix + 'manifest.json'])))
+                    hashes = ledger.mapping(manifest['sha256'])
+                    keys = [trial.gpu_shared_input_key(name, ledger.text(hashes, name))
+                            for name in ('closure.export', 'source.tar', 'cargo-home.tar')]
+                    size_bytes = sum(len(self.fake.objects[key]) for key in [prefix + 'payload.tar', *keys])
+                    self.assertEqual(booking.gpu_bundle_transfer,
+                                     ledger.GpuBundleTransfer(size_bytes, Decimal(size_bytes) * Decimal('0.00000000002')))
+                else:
+                    self.assertEqual(booking.gpu_bundle_transfer, ledger.NoGpuBundleTransfer())
 
     def test_hana_region_pin_takes_no_other_region(self) -> None:
         size = 'g6.2xlarge'
@@ -3186,13 +3403,22 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
     def test_nextest_counts_a_successful_retry_as_the_original_test(self) -> None:
         size = 'g6.2xlarge'
         self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
-        self.fake.nextest_stdout = NEXTEST_PASSED.replace(
+        retried = NEXTEST_PASSED.replace(
             '"event":"ok","name":"fixture::shader_variants$draws"',
             '"event":"ok","name":"fixture::shader_variants$draws#2"')
-        code, output, errors = self.nextest_cli((size,), ('--test', 'shader_variants', '--', 'draws', '--exact'))
-        self.assertEqual(code, 0, errors)
-        result = trial.mapping(cast(object, json.loads(output)))
-        self.assertEqual(result['stdout'], self.fake.nextest_stdout)
+        cases = (
+            ('integration target', ('--test', 'shader_variants', '--', 'draws', '--exact'), retried, NEXTEST_PLAN),
+            ('workspace', ('--workspace', '--tests', '--no-tests=warn'),
+             retried + NEXTEST_PASSED.replace('fixture::shader_variants', 'another_crate::lib'),
+             '    Starting 2 tests across 2 binaries\n'),
+        )
+        for case, arguments, stdout, stderr in cases:
+            with self.subTest(case=case):
+                self.fake.nextest_stdout, self.fake.nextest_stderr = stdout, stderr
+                code, output, errors = self.nextest_cli((size,), arguments)
+                self.assertEqual(code, 0, errors)
+                result = trial.mapping(cast(object, json.loads(output)))
+                self.assertEqual(result['stdout'], stdout)
 
     def test_expiry_backstop_fits_reservation_and_guest_arms_before_import(self) -> None:
         size = 'g6.2xlarge'
@@ -3390,6 +3616,19 @@ sys.exit(status)
                 self.assertIsInstance(settled.state, ledger.GateTerminated)
 
     def test_online_completion_keeps_results_and_removes_large_inputs(self) -> None:
+        closure = self.folder / 'closure.export'
+        closure.unlink()
+        other = self.folder.with_name('another-trial')
+        other.mkdir()
+        roots = ('/nix/store/fixture',)
+        with mock.patch.object(subprocess, 'run', side_effect=write_fixture_closure):
+            checksum = trial.cache_closure_export(self.folder, 'nix-store', roots, {})
+            self.assertEqual(trial.cache_closure_export(other, 'nix-store', roots, {}), checksum)
+        trial.write_json(self.folder / 'closure.json', {'roots': list(roots)})
+        hashes = trial.mapping(self.fake.manifest['sha256'])
+        hashes['closure.json'] = trial.digest(self.folder / 'closure.json')
+        self.assertEqual(hashes['closure.export'], checksum)
+        trial.write_json(self.folder / 'manifest.json', self.fake.manifest)
         self.execute()
         self.assertEqual(trial.read_json(self.folder / 'online-result.json')['status'], 'complete')
         for name in trial.RUN_INPUT_NAMES:
@@ -3399,6 +3638,9 @@ sys.exit(status)
             self.assertTrue((self.folder / 'boxes' / size / 'outcome.json').is_file())
         self.assertIn('GPU size trial', trial.compare(self.folder))
         self.assertEqual(trial.validate_prepared(self.folder).identity.trial_id, 'stable-fixture-trial')
+        cached = self.folder.parent / trial.CLOSURE_CACHE / trial.closure_root_key(roots) / 'closure.export'
+        self.assertTrue((other / 'closure.export').samefile(cached))
+        self.assertEqual(cached.stat().st_nlink, 2)
 
     def test_invalid_online_folders_never_execute_or_remove_inputs(self) -> None:
         nested = trial.trial_root() / 'group/trial'
@@ -4502,7 +4744,7 @@ sys.exit(status)
 
         cancel = shell_functions(trial.ROOT / 'scripts/direct/verify.sh',
                                  'remove_tool_folder', 'remove_tree_watch', 'stop_assigned_gpu_unit',
-                                 'cancel_tree_run', 'forward_mac_runner_signal')
+                                 'finish_hana_gpu_cost', 'cancel_tree_run', 'forward_mac_runner_signal')
         cancel += """
 after_tree_change() { return 0; }
 find_mac_runner_pid() { runner_pid=42; }

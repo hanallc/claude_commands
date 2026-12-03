@@ -23,6 +23,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, tzinfo
+from decimal import Decimal
 from enum import Enum, auto
 from functools import cached_property, lru_cache
 from pathlib import Path
@@ -48,6 +49,9 @@ from scripts.build_queue import admission_code
 # Preserve the schema check across the imports below.
 ADMISSION_VERSION_AT_IMPORT = admission_code.admission_code_version(installed.code_root / "scripts")
 
+from scripts.aws_target import gate_dispatch, ledger, run_cost
+from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable
+from scripts.aws_target.config import account_settings_path
 from scripts.aws_target.daily_limit import OutsideDailyLimit, command_daily_limit
 from scripts.buildlog import aws_costs, charts, cost_actions, index, mac_idle, mac_idle_alert, machine_facts, parse
 from scripts.buildlog.store import host_name, root
@@ -316,6 +320,25 @@ def _page_action_button(action: str, icon: str, label: str, dialog_id: str) -> s
             + page_frame.icon_svg(icon) + '</button>')
 
 
+class RunningTableRule(TypedDict):
+    kinds: tuple[str, ...]
+    flags: dict[str, tuple[str, ...]]
+
+
+RUNNING_TABLE_RULE: RunningTableRule = {
+    "kinds": ("cloud", "mac-build", "mac-unavailable"),
+    "flags": {"guest_run": (), "guest_unconfirmed": (), "scaler_run": (),
+              "assignment_target": (), "queued": ("ci",)},
+}
+
+
+def shown_in_running_table(row: Mapping[str, object]) -> bool:
+    return row.get("kind") in RUNNING_TABLE_RULE["kinds"] or any(
+        row.get(flag) and not any(row.get(exclusion) for exclusion in exclusions)
+        for flag, exclusions in RUNNING_TABLE_RULE["flags"].items()
+    )
+
+
 def page_document(interval_seconds: float) -> str:
     """Fill the Builds page template: the frame, the section buttons and dialogs, and the refresh interval."""
     source = console_theme.with_theme(PAGE_SOURCE.read_text(encoding="utf-8"))
@@ -328,6 +351,7 @@ def page_document(interval_seconds: float) -> str:
     page = (page_frame.template(source, "Builds", "builds")
             .replace("__BUILDS_PAGE_ACTIONS__", actions).replace("__BUILDS_PAGE_DIALOGS__", dialogs)
             .replace("__BUILD_LIMIT_ICONS__", json.dumps(build_limit_icons()))
+            .replace("__RUNNING_TABLE_RULE__", json.dumps(RUNNING_TABLE_RULE))
             .replace("__MEMORY_FEED_INTERVAL_SECONDS__", json.dumps(interval_seconds)))
     # The Kill send uses the console held send, so the page needs heldFetch even with no New item dialog.
     held_send = f'<script>{page_frame.HELD_SEND_SCRIPT}</script>'
@@ -619,6 +643,23 @@ class ScalerRun(TypedDict):
     target: str
 
 
+class RunningSpotPrice(TypedDict):
+    usd_per_hour: str
+    source: str
+    zone: str
+
+
+class RunningLaunch(TypedDict):
+    launch_id: str
+    elapsed_seconds: NotRequired[float]
+
+
+class RunningMachineFields(TypedDict):
+    machine_name: NotRequired[str]
+    launch: NotRequired[RunningLaunch]
+    spot_price: NotRequired[RunningSpotPrice]
+
+
 class RowQueueNotes(CallNotes):
     caller: NotRequired[str]
     owner_text: NotRequired[str]
@@ -665,6 +706,175 @@ class PageOwnerLabels(TypedDict):
 LOCAL_TARGET = "natedev"
 MAC_TARGET = "mac"
 TARGET_WORDS = {MAC_TARGET: "Mac"}
+
+
+@dataclass(frozen=True)
+class AdmissionStateUnavailable:
+    """The saved queue assignments are unavailable."""
+
+
+@lru_cache(maxsize=1)
+def running_cost_state(admission: Path, _stamp: conf.ConfigurationStamp
+                       ) -> admission_service.ServiceState | AdmissionStateUnavailable:
+    """Read the saved assignments for this version of the queue state."""
+    try:
+        return admission_service.read_state(admission)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return AdmissionStateUnavailable()
+
+
+def read_instance_launch_time(region: str, instance: str) -> float | limits_view.ReadingState:
+    """Read the time AWS launched this instance."""
+    try:
+        account = conf.read(account_settings_path())
+        timeout = conf.read_or_repository("cloud_gate").number("api_timeout_s")
+        evidence = AwsCli(account.text("credentials_profile"), region, timeout).observe(instance, int(time.time()))
+        launched_at = datetime.fromisoformat(evidence.generation.removeprefix(instance + ":"))
+        if launched_at.utcoffset() is not None:
+            return launched_at.timestamp()
+    except (AwsUnavailable, OSError, ValueError, KeyError, OverflowError, subprocess.SubprocessError):
+        pass
+    return limits_view.ReadingState.UNAVAILABLE
+
+
+@lru_cache(maxsize=128)
+def instance_launch_time_cache(region: str, instance: str) -> limits_view.SourceCache[float]:
+    return limits_view.SourceCache()
+
+
+def cached_instance_launch_time(region: str, instance: str) -> float | limits_view.ReadingState:
+    cache = instance_launch_time_cache(region, instance)
+    saved = cache.reusable()
+    if isinstance(saved, float):
+        return saved
+    # Retry failed reads in the background so AWS cannot delay the queue feed.
+    return cache.current(time.monotonic(), 30, lambda: read_instance_launch_time(region, instance))
+
+
+@dataclass(frozen=True)
+class RunningAwsPrices:
+    """Read machine and price evidence for one queue reading."""
+    admission: Path
+    now: float
+    read_at: float
+    instance_launch_time: Callable[[str, str], float | limits_view.ReadingState]
+
+    @cached_property
+    def state(self) -> admission_service.ServiceState | AdmissionStateUnavailable:
+        stamp = conf.file_stamp(self.admission / "state.json")
+        if not isinstance(stamp, conf.ConfigurationStamp):
+            return AdmissionStateUnavailable()
+        return running_cost_state(self.admission, stamp)
+
+    @cached_property
+    def directory(self) -> Path:
+        return target_config.ssh_target_state_directory("aws").resolve()
+
+    @cached_property
+    def legacy_bookings(self) -> tuple[ledger.GateReservation, ...]:
+        try:
+            return tuple(row for row in ledger.CostLedger(self.directory).read_snapshot().gate_reservations
+                         if isinstance(row.state, ledger.GateRunning) and not row.placement_claim)
+        except (OSError, ValueError):
+            return ()
+
+    def scaler(self, step: admission_records.RunningStep, target: str) -> RunningMachineFields:
+        run = step.owner_run
+        if not isinstance(run, LiveBuildRun) or not isinstance(state := self.state, admission_service.ServiceState):
+            return {}
+        owner = wire.RunIdentity(run.pid, run.start_time)
+        matches: list[admission_records.SavedPlacementAssignment] = []
+        for episode, key in state.current_assignments.items():
+            saved = state.assignments[key]
+            request = state.placement_requests.get(episode)
+            destination = saved.assignment.destination
+            # The consumed time rejects a queue view from an earlier assignment of the same run.
+            if (request is not None and request.run == owner and destination.provider == "scaler"
+                    and destination.target == target and destination.host == step.assignment_host
+                    and request.identity.session_id == step.session_id
+                    and (request.identity.step or request.profile.step) == step.step
+                    and (request.identity.folder or request.profile.worktree) == step.folder
+                    and isinstance(saved.permission, placement.PermissionConsumed)
+                    and saved.permission.consumed_at == step.started_at):
+                matches.append(saved)
+        if len(matches) != 1:
+            return {}
+        saved = matches[0]
+        claim = placement.assigned_claim_reference(saved.assignment)
+        journal = gate_dispatch.GateDispatchJournal(self.admission / f"aws-gate-{claim.claim_id}.json")
+        try:
+            dispatch = journal.read()
+        except (OSError, ValueError, KeyError, TypeError):
+            return {}
+        if (dispatch.state != "prelaunch" or dispatch.binding.claim != claim
+                or dispatch.holder != saved.holder or not dispatch.folders):
+            return {}
+        return self.launched(dispatch.folders[-1], dispatch.binding.directory)
+
+    def legacy(self, cloud: wire.CloudRow) -> RunningMachineFields:
+        if not isinstance(state := self.state, admission_service.ServiceState):
+            return {}
+        sidecars = {row.sidecar for row in state.reservations.values()
+                    if isinstance(row.place, wire.CloudPlace) and row.owner == cloud.owner and row.sidecar}
+        if len(sidecars) != 1:
+            return {}
+        workers: list[tuple[Path, str]] = []
+        for row in self.legacy_bookings:
+            if not isinstance(row.owner, ledger.GateWorkerOwner) or not isinstance(row.state, ledger.GateRunning):
+                continue
+            argv = live_process_arguments(PROC / str(row.owner.pid), row.owner.start)
+            if not isinstance(argv, list) or "--sidecar" not in argv or "--worker" not in argv:
+                continue
+            sidecar = argv[argv.index("--sidecar") + 1:][:1]
+            folder = argv[argv.index("--worker") + 1:][:1]
+            if sidecar and sidecar[0] in sidecars and folder == [row.owner.folder]:
+                workers.append((Path(row.owner.folder), row.state.instance_id))
+        if len(workers) != 1:
+            return {}
+        folder, instance = workers[0]
+        return self.launched(folder, self.directory, expected_instance=instance)
+
+    def launched(self, folder: Path, directory: Path, *, expected_instance: str = "") -> RunningMachineFields:
+        try:
+            outcome_path = folder / "outcome.json"
+            if outcome_path.is_file():
+                outcome = ledger.mapping(cast(object, json.loads(outcome_path.read_text())))
+                if outcome.get("status") != "pending":
+                    return {}
+            launch = ledger.mapping(cast(object, json.loads((folder / "launch.json").read_text())))
+            instance = ledger.text(launch, "instance")
+            if not instance or expected_instance and expected_instance != instance:
+                return {}
+            size = ledger.text(ledger.mapping(launch["arguments"]), "InstanceType")
+            region, zone = ledger.text(launch, "region"), ledger.text(launch, "zone")
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            return {}
+        fields: RunningMachineFields = {"machine_name": size} if size else {}
+        if not region:
+            return fields
+        launch_id = hashlib.sha256(f"{region}:{instance}".encode()).hexdigest()[:24]
+        timing: RunningLaunch = {"launch_id": launch_id}
+        # The launch journal can record when the worker found an existing instance.
+        launched_at = self.instance_launch_time(region, instance)
+        if isinstance(launched_at, float) and 0 < launched_at <= self.now:
+            timing["elapsed_seconds"] = max(0.0, self.read_at - launched_at)
+        fields["launch"] = timing
+        rate = self.zone_prices(directory).get((region, size, zone))
+        if rate is not None:
+            fields["spot_price"] = {"usd_per_hour": format(rate.normalize(), "f"),
+                                    "source": ledger.SAVED_SPOT_PRICE, "zone": zone}
+        return fields
+
+    @cached_property
+    def max_price_age(self) -> int:
+        return conf.read_or_repository("aws_target").whole("price_max_age_seconds")
+
+    @lru_cache(maxsize=1)
+    def zone_prices(self, directory: Path) -> dict[tuple[str, str, str], Decimal]:
+        try:
+            return run_cost.current_zone_prices(directory, self.now, self.max_price_age)
+        except (OSError, ValueError, KeyError):
+            return {}
 
 
 @dataclass(frozen=True)
@@ -1031,7 +1241,7 @@ class MachineRun(TypedDict):
     aws_ended: bool
 
 
-class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField):
+class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField, RunningMachineFields):
     assignment_target: NotRequired[str]
     preparation_target: NotRequired[str]
     run_key: NotRequired[str]
@@ -1330,7 +1540,7 @@ class TooltipOwnerOverride(TypedDict):
     step_is_unit: NotRequired[Literal[True]]
 
 
-class MacBuildRow(RowQueueNotes, NamedQueueRow, RunFolderField):
+class MacBuildRow(RowQueueNotes, NamedQueueRow, RunFolderField, RunningMachineFields):
     kind: Literal["mac-build"]
     kill_ref: NotRequired[str]
     row_owner: QueueRowName
@@ -1352,7 +1562,7 @@ class MacBuildRow(RowQueueNotes, NamedQueueRow, RunFolderField):
     vcpus: int | queue_view.MacJobsUnavailable
 
 
-class MacReadingUnavailableRow(RowQueueNotes, NamedQueueRow):
+class MacReadingUnavailableRow(RowQueueNotes, NamedQueueRow, RunningMachineFields):
     kind: Literal["mac-unavailable"]
     unit: Literal["—"]
     pid: admission_records.PidNotRecorded
@@ -1387,7 +1597,7 @@ class CloudWorkRow(RowQueueNotes, NamedQueueRow):
     outside_daily_limit: NotRequired[str]
 
 
-class CloudRunRow(CloudWorkRow, RunFolderField):
+class CloudRunRow(CloudWorkRow, RunFolderField, RunningMachineFields):
     started_at: float
 
 
@@ -3925,7 +4135,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             outside_sampled_at: float | None = None,
             step_cpu: StepCpuReadings | None = None,
             limit_source: Callable[[admission_records.QueueRead], limits_view.Background] | None = None,
-            mac_source: Callable[[target_availability.Snapshots], limits_view.MacReading | None] | None = None) -> MemoryPage:
+            mac_source: Callable[[target_availability.Snapshots], limits_view.MacReading | None] | None = None,
+            instance_launch_time: Callable[[str, str], float | limits_view.ReadingState] = read_instance_launch_time) -> MemoryPage:
     started = time.perf_counter()
     if isinstance(configuration, conf.UseConfiguredValue):
         configuration = read_configuration()
@@ -3934,6 +4145,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     admission = root() / "admission"
     with codec.snapshot_staff(staff_display.members):
         published = queue_snapshot.read_view_snapshot(admission)
+    aws_prices = RunningAwsPrices(admission, time.time(), published.written_at, instance_launch_time)
     parsed = published.reading
     admission_records.warn_configuration_diagnostics(parsed.diagnostics)
     explanation = parsed.explanation
@@ -4276,6 +4488,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     guest_placements.add(step.mac_placement)
             elif scaler is not None:
                 remote_row["scaler_run"] = scaler
+                remote_row.update(aws_prices.scaler(step, scaler["target"]))
                 if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.used, int):
                     remote_row["read_at"] = step.remote_use.at
                 if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(box_cpu := step.remote_use.cpu,
@@ -4582,7 +4795,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     "runs_on": CLOUD_RUNS_ON, "because": gate_reasons or "natedev when AWS cannot start", "targets": ["aws"]}
             else:
                 work_rows.append({**values, "started_at": cloud.started_at or cloud.since,
-                                  "run_folder": RunFolderNotReported()})
+                                  "run_folder": RunFolderNotReported(), **aws_prices.legacy(cloud)})
         work_rows.sort(key=lambda row: row["started_at"])
     visible_waits = limits_view.visible_waits(model, {place: row["name"] for place, row in waiters.items()},
                                               {owner: row["name"] for owner, row in cloud_waiters.items()})
@@ -4624,6 +4837,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         wait_row["key"] = step_key(wait_row)
     for running_row in work_rows:
         running_row["key"] = step_key(running_row)
+        if "machine_name" not in running_row and shown_in_running_table(running_row):
+            host_label = running_row.get("machine") or LOCAL_TARGET
+            running_row["machine_name"] = {
+                MAC_TARGET: "Mac", MAC_LINUX_TARGET: "Mac", "aws": "AWS", "claude-aws": "AWS",
+            }.get(host_label, host_label)
     pressure = explanation.decided_from.pressure
     policy = explanation.policy.pressure
     # Without the recorded builds and CI swap, the page reads host swap now instead of failing.
@@ -4800,7 +5018,8 @@ def main(argv: Sequence[str]) -> int:
             payload: MemoryPage | RetainedReading | PageUnavailable = reading(configuration, report_version, holders,
                 program_memory=program_memory, ci_history=ci_history, outside_cpu=outside_cpu, outside_sampled_at=now,
                 step_cpu=step_cpu,
-                limit_source=limit_source, mac_source=mac_source)
+                limit_source=limit_source, mac_source=mac_source,
+                instance_launch_time=read_instance_launch_time if args.once else cached_instance_launch_time)
             last_good = payload
         except (OSError, ValueError, KeyError, RuntimeError) as error:
             if isinstance(last_good, NoGoodReading):

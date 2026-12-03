@@ -45,6 +45,7 @@ with open(Path(os.environ["FIXTURE_CHECKOUT"]) / "scripts/lib/package_root.py") 
 log = Path(os.environ["FIXTURE_BACKEND_LOG"])
 with log.open("a") as output:
     output.write(json.dumps({"arguments": sys.argv[1:], "STAFF_ID": os.environ.get("STAFF_ID", ""),
+        "account": os.environ.get("CLAUDE_CONFIG_DIR", ""),
         "operation_environment": {key: os.environ[key] for key in ("MODELS_LAUNCH_CONFIGURATION", "MODELS_REGISTRY_EDIT_BASE") if key in os.environ},
         "row_locks": [key for key in os.environ if key.startswith("STAFF_ROW_FD_")],
         "lock_fds": [str(path.resolve()) for path in (Path("/proc/self/fd").glob("*") if sys.platform == "linux" else ())
@@ -222,6 +223,11 @@ class NativeClaudeWorkerTests(StaffTestCase):
         home = Path.home()
         _ = copy_helpers(home)
         self.write_json(home / ".claude.json", {"oauthAccount": {"emailAddress": "fixture@example.invalid"}})
+        (home / ".claude2").mkdir()
+        self.write_json(home / ".claude2/.claude.json", {"oauthAccount": {"emailAddress": "worker@example.invalid"}})
+        groups = home / ".local/state/accounts/groups.json"
+        groups.parent.mkdir(parents=True, exist_ok=True)
+        self.write_json(groups, {"showrunners": "claude2"})
         work = self.root / "project"
         work.mkdir()
         run_dir = self.worker_run("sdlc", "models-unit", unit.id)
@@ -260,7 +266,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
 
     def command(self) -> list[str]:
         return worker_command("fresh-impl", self.fixture.run_dir, self.fixture.work,
-                              self.fixture.prompt, self.root / "summary", self.root / "log")
+                              self.fixture.prompt, self.root / "summary", self.root / "log", role="impl")
 
     def launch(self, **environment: str) -> subprocess.CompletedProcess[str]:
         self.fixture.sent.unlink(missing_ok=True)
@@ -356,6 +362,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
             with (self.subTest(cancel=cancel), ShortUnixSocket() as gate):
                 backend = staff.CodexBackend(self.root / "source-codex")
                 old = fixture_worker("fresh-impl", self.fixture.unit.id, backend=backend)
+                old = staff.set_worker_role(old.id, staff.KnownWorkerRole("impl"))
                 source, evidence = transcript_fixture(old, backend)
                 before = self.staff_file.read_bytes()
                 parent = self.root / ("cancel-parent" if cancel else "complete-parent")
@@ -463,23 +470,35 @@ class NativeClaudeWorkerTests(StaffTestCase):
                     self.assertIsInstance(parent.worktree, staff.RemovedWorktree)
                 self.clear_worker(row)
 
-    def test_unreadable_registry_keeps_the_supplied_worker_model(self) -> None:
+    def test_unreadable_registry_refuses_the_worker_start(self) -> None:
         registry = self.root / "unreadable-models.conf"
         registry.mkdir()
         command = worker_command("fresh-impl", self.fixture.run_dir, self.fixture.work, self.fixture.prompt,
-                                 self.root / "summary", self.root / "log", model="supplied-model")
+                                 self.root / "summary", self.root / "log", model="supplied-model", role="impl")
         result = subprocess.run(command, cwd=self.fixture.work,
                                 env={**self.fixture.environment, "MODELS_CONFIG_FILE": str(registry)},
                                 capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Is a directory", result.stderr)
+        self.assertIn(str(registry), result.stderr)
+        self.assertFalse(self.fixture.backend_log.exists())
+
+    def test_background_worker_uses_the_configured_role_and_account(self) -> None:
+        command = worker_command("fresh-impl", self.fixture.run_dir, self.fixture.work, self.fixture.prompt,
+                                 self.root / "summary", self.root / "log", model="fable", role="impl")
+        registry = Path(self.fixture.environment["CONF_DIR"]) / "models.conf"
+        _ = write_registry(registry, {"direct.claude": {"impl": "opus:xhigh"}}, update=True)
+        result = subprocess.run(command, cwd=self.fixture.work,
+                                env={**self.fixture.environment, "TEST_WORKER_EFFORT": "high"},
+                                capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        anomalies = [line for line in result.stderr.splitlines()
-                     if line.startswith("anomaly: cannot read the model registry:")]
-        anomaly, = anomalies
-        self.assertIn("Is a directory", anomaly)
-        self.assertIn(str(registry), anomaly)
-        arguments = cast(list[str], self.backend_calls()[0]["arguments"])
-        self.assertEqual(arguments[arguments.index("--model") + 1], "supplied-model")
-        self.assertNotIn("--autocompact", arguments)
+        started, = self.backend_calls()
+        arguments = cast(list[str], started["arguments"])
+        self.assertEqual(arguments[0], "--bg")
+        self.assertEqual(arguments[arguments.index("--model") + 1], "opus")
+        self.assertEqual(arguments[arguments.index("--effort") + 1], "xhigh")
+        self.assertEqual(started["account"], str(Path.home() / ".claude2"))
+        self.assertEqual(started["STAFF_ID"], "")
 
     def test_worker_waits_for_its_registry_record_after_the_banner_then_publishes(self) -> None:
         fake_modules = self.root / "fake-modules"
@@ -500,8 +519,9 @@ if len(sys.argv) > 1 and sys.argv[0] == "-c":
         return sessions.RegistryRead((), ()) if read_count <= 2 else read_registry()
     sessions.read_registry = delayed_registry
 ''')
-        environment = models_registry.launch_configuration(os.environ).environment(
-            models_registry.edit_base(os.environ).environment(self.fixture.environment))
+        registry_environment = {**self.fixture.environment, "MODELS_CONFIG_TIER_ONLY": "1"}
+        environment = models_registry.launch_configuration(registry_environment).environment(
+            models_registry.edit_base(registry_environment).environment(self.fixture.environment))
         result = self.launch(**{**environment, "PYTHONPATH": os.pathsep.join((str(CHECKOUT / "scripts/lib/python_startup"), str(fake_modules))),
                                "FIXTURE_REGISTRY_READS": str(reads), "CLAUDE_CODE_CHILD_SESSION": "1"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

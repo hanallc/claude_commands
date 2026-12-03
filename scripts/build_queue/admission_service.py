@@ -2264,12 +2264,16 @@ def hana_gpu_region_busy_reason(region: Pinned) -> str:
 
 
 def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: int,
-                      evidence: placement.HostEvidence | placement.EvidenceNeeded) -> placement.HostEligibility:
-    """Count grants before claim creation and keep slots for claims with pending cleanup."""
+                      evidence: placement.HostEvidence | placement.EvidenceNeeded, *,
+                      earlier_grant_ids: Iterable[str] = ()) -> placement.HostEligibility:
+    """Exclude earlier grants and count every provider claim."""
     claims = dict(grants)
+    for grant_id in claims.keys() & earlier_grant_ids:
+        del claims[grant_id]
     if isinstance(evidence, placement.FreshHostEvidence):
         for claim in (*evidence.claims, *evidence.cleanup_claims):
-            _ = claims.setdefault(claim.reference.claim_id, UNPINNED)
+            claim_id = claim.reference.claim_id
+            _ = claims.setdefault(claim_id, grants.get(claim_id, UNPINNED))
     if isinstance(evidence, placement.HanaGpuHostEvidence):
         claims.update(evidence.claim_regions)
     if len(claims) >= slots:
@@ -2996,6 +3000,7 @@ class AdmissionServer:
         self.placement_replacements: ReplayLedger = ReplayLedger({})
         self.placement_requests: dict[str, wire.PlacementRequest] = {}
         self.placement_request_digests: dict[str, bytes] = {}
+        self.placement_received_at: dict[str, float] = {}
         # When each waiting placement's client last asked in this load; _stopped_clients covers the loaded requests.
         self.placement_heard_at: dict[str, float] = {}
         self.heard_from_start: float = self.clock.now()
@@ -3207,6 +3212,8 @@ class AdmissionServer:
             self.placement_requests = {
                 key: replace(request, identity=self._named_identity(self._placement_identity(request), members=members))
                 for key, request in state.placement_requests.items()}
+            # Restored requests require evidence from this service load.
+            self.placement_received_at = dict.fromkeys(self.placement_requests, self.clock.now())
             self.assignments = state.assignments
             self.current_assignments = state.current_assignments
             self.mac_outages = state.mac_outages
@@ -4043,6 +4050,7 @@ class AdmissionServer:
                 key = self._placement_replacement_key(episode, submitted.owner)
                 self.placement_replacements[key] = ReplayEntry(refused, self.clock.now())
                 _ = self.placement_request_digests.pop(episode, None)
+                _ = self.placement_received_at.pop(episode, None)
                 _ = self.placement_heard_at.pop(episode, None)
                 self._end_placement_rank(submitted)
             waiting = self.waiters.get(episode)
@@ -6617,6 +6625,7 @@ done
                 self._end_placement_rank(request)
             _ = self.placement_requests.pop(episode, None)
             _ = self.placement_request_digests.pop(episode, None)
+            _ = self.placement_received_at.pop(episode, None)
             _ = self.placement_heard_at.pop(episode, None)
             _ = self.prerequisites.pop(episode, None)
             _ = self.placement_eligibility.pop(episode, None)
@@ -6953,6 +6962,7 @@ done
         self._end_placement_rank(request)
         del self.placement_requests[request.episode]
         _ = self.placement_request_digests.pop(request.episode, None)
+        _ = self.placement_received_at.pop(request.episode, None)
         _ = self.placement_heard_at.pop(request.episode, None)
         _ = self.prerequisites.pop(request.episode, None)
         _ = self.placement_eligibility.pop(request.episode, None)
@@ -7864,9 +7874,10 @@ done
                 hana_gpu = is_hana_gpu_destination(destination)
                 if hana_gpu:
                     gpu_key = self.placement_host_keys.get((request.episode, destination))
-                    capacity = hana_gpu_capacity(request.constraints.hana_gpu_region, gpu_grants, policy.gpu_tests.slots,
-                        self.host_evidence(gpu_key) if gpu_key is not None else
+                    evidence = (self.host_evidence(gpu_key) if gpu_key is not None else
                         placement.EvidenceNeeded(placement.TARGET_READING_UNAVAILABLE))
+                    capacity = hana_gpu_capacity(request.constraints.hana_gpu_region, gpu_grants, policy.gpu_tests.slots,
+                        evidence, earlier_grant_ids=self._earlier_hana_gpu_grant_ids(request, evidence))
                     if not isinstance(capacity, placement.AllowedHost):
                         self.placement_eligibility[request.episode] = tuple(
                             replace(item, eligibility=capacity) if item.destination == destination else item
@@ -7918,6 +7929,25 @@ done
         return replace(inputs, ordered=[(path, row) for path, row in ordered
             if records.waiter_owner(row) in local_order], slots=tuple(self.slots.values()), cargo_folders=cargo_folders,
             pending_remote_starts=frozenset(pending_remote_starts), placement_candidates=named), deferred
+
+    def _earlier_hana_gpu_grant_ids(self, request: wire.PlacementRequest,
+                                   evidence: placement.HostEvidence | placement.EvidenceNeeded) -> frozenset[str]:
+        """Find earlier grants in the same live Verify call after a new provider reading."""
+        received_at = self.placement_received_at.get(request.episode)
+        if not (received_at is not None and isinstance(evidence, placement.FreshHostEvidence)
+                and evidence.observed_at > received_at):
+            return frozenset()
+        run, verify = request.run, request.identity.verify
+        if not (isinstance(run, wire.RunIdentity) and isinstance(verify, records.VerifyCall) and self._run_alive(run)):
+            return frozenset()
+        return frozenset(placement.assigned_claim_reference(saved.assignment).claim_id
+            for episode, key in self.current_assignments.items()
+            if (saved := self.assignments.get(key)) is not None and isinstance(saved.state, placement.CurrentAssignment)
+            and is_hana_gpu_destination(saved.assignment.destination)
+            and (submitted := self.placement_requests.get(episode)) is not None
+            and submitted.run == run and isinstance(step := submitted.identity.verify, records.VerifyCall)
+            and (step.verb, step.call, step.total) == (verify.verb, verify.call, verify.total)
+            and step.position < verify.position)
 
     def _mac_assignment_allows_handoff(self, saved: records.SavedPlacementAssignment, scope: ClaimScope,
                                        purpose: placement.PlacementPurpose, keys: PlacementEvidenceKeys) -> bool:
@@ -8745,8 +8775,9 @@ done
             self.persist()
             return [wire.Ok()]
         if isinstance(request, wire.PlacementRequest):
+            received_at = self.clock.now()
             if request.episode in self.placement_requests:
-                self.placement_heard_at[request.episode] = self.clock.now()
+                self.placement_heard_at[request.episode] = received_at
             digest = connection.placement_request_digest if isinstance(connection, Connection) else None
             if digest is None:
                 digest = hashlib.sha256(wire.encode_request(request).encode().removesuffix(b"\n")).digest()
@@ -8809,6 +8840,7 @@ done
             self.placement_request_digests[request.episode] = digest
             self.placement_heard_at[request.episode] = self.clock.now()
             if previous is None:
+                self.placement_received_at[request.episode] = received_at
                 self.prerequisites[request.episode] = request.prerequisite
             if self._placement_waiting(request):
                 self._save_place(request, self._placement_row(request))

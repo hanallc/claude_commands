@@ -1008,6 +1008,8 @@ The command edits no tracked file.
 `cloud_gate.conf` uses `enabled=on` for cloud gates.
 With `enabled=off`, gate jobs and targeted tests without a placement assignment run on natedev.
 `enabled=off` also refuses the pinned `hana-gpu` route and stops the hourly placement-score reads.
+`hana_gpu_repository` sets the repository that can use `--target hana-gpu`.
+The route accepts workspace tests and tests selected by package, target, or name.
 `cloud_gate.conf` sets `regions` to all 19 regions of `spot_candidate_regions`.
 The first region must match the home region in `aws_target.conf`.
 The list must contain at least one region and must not repeat a region.
@@ -1031,6 +1033,9 @@ The deployment resolves the pinned image by its Name and owner in each region.
 It copies the image when the region has no matching image.
 No per-region image setting is required.
 All boxes use signed links to the home bucket.
+`gpu_size_trial.transfer_usd_per_gb` estimates GPU bundle download costs outside the `aws_target.conf` region.
+The run record uses the uploaded closure and payload sizes to estimate one bundle download per run.
+One GB equals 1,000,000,000 bytes.
 
 `deploy.py prices` prints region, type, zone, and Spot price without resource identities.
 The command includes configured types and the r7a.8xlarge, m8a.8xlarge, and c8a.8xlarge candidates.

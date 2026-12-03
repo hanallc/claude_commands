@@ -761,6 +761,35 @@ class LedgerTests(CostFixture):
         self.assertIsInstance(rows[0].state, ledger.GateTerminated)
         self.assertIsInstance(rows[1].state, ledger.GateLaunchPending)
 
+    def test_gpu_trial_reserves_the_cap_and_reprices_the_closed_box(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        request = ledger.GateReservation('gpu-first', self.start, self.start + 3600, Decimal('.8'), Decimal('.052'),
+            instance_type='g6.2xlarge', region='eu-south-2', mode='gpu-size-trial',
+            trial=ledger.GateTrialBudget('gpu-trial', Decimal(1)),
+            gpu_bundle_transfer=ledger.GpuBundleTransfer(9_750_000_000, Decimal('.195')))
+        ledger.write_spot_prices(self.state, (ledger.RegionalSpotPrice(
+            request.region, 'eu-south-2a', request.instance_type, Decimal('.32'), self.start),))
+        self.assertIsInstance(self.book.reserve_gate(self.settings, request), ledger.GateReserved)
+        self.book.resolve_gate(request.attempt, ledger.GateRunning('i-gpu'))
+        open_box, = self.book.priced_snapshot(self.start + 900).gate_reservations
+        minimum = config.read_settings(self.settings).box_minimum_seconds
+        self.assertEqual(open_box.rate, ledger.cap_rate(Decimal('.8')))
+        self.assertEqual(ledger.trial_gate_cost(open_box, minimum), Decimal('.852'))
+
+        self.book.resolve_gate(request.attempt, ledger.GateTerminated(self.start + 900, 'i-gpu'))
+        closed, = self.book.priced_snapshot(self.start + 900).gate_reservations
+        self.assertEqual(closed.rate, ledger.BoxRate(Decimal('.32'), ledger.SAVED_SPOT_PRICE))
+        self.assertEqual(ledger.trial_gate_cost(closed, minimum), Decimal('.132'))
+
+        midnight = self.start + 86400
+        self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-15', midnight, self.start, midnight,
+            Decimal('.06'), Decimal(0), Decimal(0), (
+                ledger.UsageTypeCost('EUS2-SpotUsage:g6.2xlarge', Decimal('.06'), Decimal('.25'), 'Hrs'),)))
+        billed, = self.book.priced_snapshot(midnight).gate_reservations
+        self.assertEqual(billed.rate, ledger.BoxRate(Decimal('.24'), 'AWS bill 2026-01-15'))
+        self.assertEqual(ledger.trial_gate_cost(billed, minimum), Decimal('.112'))
+
     def test_gpu_trial_restart_cannot_increase_its_budget(self) -> None:
         self.inventory(self.start)
         self.observe(self.start, 'stopped')

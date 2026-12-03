@@ -28,7 +28,9 @@ from scripts.lib import nix_env
 from scripts.lib.test_models_registry import write_registry
 from scripts.production import staff
 from scripts.production.production_doc import Production
-from scripts.production.staff_test_support import isolated_staff_file, unit_membership
+from scripts.production.staff_test_support import (
+    create_staff_launch_claude_account, isolated_staff_file, unit_membership, write_staff_launch_accounts,
+)
 from scripts.agents.remote import local_machine
 from scripts.lib.nix_env_test_support import NixFixture
 from scripts.whoami import account
@@ -57,6 +59,8 @@ class HerdrLaunchTests(NixFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
+        write_staff_launch_accounts(self.home, claude="claude3")
+        create_staff_launch_claude_account("claude3", "nix-launch-fixture@example.invalid")
         _ = self.enterContext(patch.object(herdr, "shared_session", return_value="fixture-server"))
         _ = self.enterContext(patch.object(herdr, "start_server"))
         _ = self.enterContext(patch.object(herdr.Herdr, "run_in_pane"))

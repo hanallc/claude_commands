@@ -23,6 +23,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -35,10 +36,11 @@ from uuid import uuid4
 from scripts.aws_target import cloud_gate, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_cli import AwsExecutor, aws_error_code, execute_command
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, largest_gate_vcpus, spot_quota
-from scripts.aws_target.config import SpendingSettings, gate_deployment, read_settings
+from scripts.aws_target.config import SpendingSettings, gate_deployment, money, read_settings
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
                                            daily_limit_scope)
 from scripts.aws_target.gate_box import BOX_CURL_RETRY
+from scripts.aws_target.gpu_command_policy import nextest_allows_empty, nextest_name_filters
 from scripts.aws_target.hana_placement import HanaStepRefused, gpu_setup, read_execution_transport
 from scripts.aws_target.gate_pin import REGION_FLAG, REGION_PIN, UNPINNED, PinValue, Pinned, saved_pin
 from scripts.build_queue import admission_records, admission_wire, step_estimator
@@ -48,6 +50,7 @@ from scripts.build_targets import target_config
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport
 from scripts.buildlog import repository
 from scripts.lib import conf, process_start, process_stop
+from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.mac_test import claim_state
 from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
@@ -88,6 +91,7 @@ PREPARED_NAMES = frozenset(('hana-tests.tar.zst', 'closure.export', 'source.tar'
     'runtime.env', 'gpu-trial.nix', 'closure.json', 'request.json', 'manifest.json', 'inventory.json',
     'gpu_trial_wrapper.py', 'machines', 'prepare.log'))
 RUN_INPUT_NAMES = ('hana-tests.tar.zst', 'closure.export', 'source.tar', 'payload.tar', 'cargo-home')
+CLOSURE_CACHE = '.closure-cache'
 GPU_TRIAL_ARTIFACT_PREFIX = 'artifacts/gpu-size-trial/'
 GPU_TRIAL_REQUEST_PREFIX = 'requests/gpu-size-trial/'
 GPU_SHARED_INPUTS = {'closure.export': ('closure', '.export'),
@@ -116,6 +120,7 @@ GPU_SIZE_COMPARISON = GpuSizeComparison()
 HANA_CARGO_VERBS = ('check', 'build', 'doc', 'clippy')
 # The saved key of a cargo judgment in the Hana GPU request; its value is the cargo subcommand.
 HANA_CARGO = 'hana_cargo'
+HANA_TEST_ENVIRONMENT = 'test_environment'
 
 
 @dataclass(frozen=True)
@@ -141,6 +146,7 @@ class HanaGpuRequest:
     region: PinValue = UNPINNED
     daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT
     step: HanaGpuStep = NEXTEST_STEP
+    test_environment: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         if not self.instance_types or len(set(self.instance_types)) != len(self.instance_types):
@@ -148,75 +154,25 @@ class HanaGpuRequest:
         if isinstance(self.step, CargoStep):
             if self.step.verb not in HANA_CARGO_VERBS:
                 raise ValueError('The Hana GPU box runs only cargo ' + ', '.join(HANA_CARGO_VERBS))
+            if self.test_environment:
+                raise ValueError('The Hana GPU test environment requires a nextest step')
         elif not self.arguments:
             raise ValueError('Supply nextest arguments')
         else:
             _ = nextest_name_filters(self.arguments)
+            _ = read_test_environment(dict(self.test_environment))
 
     def fields(self) -> dict[str, object]:
         """Give the saved fields of the request; an unpinned region, a counted run and nextest have no field."""
         return {'arguments': list(self.arguments), 'instance_types': list(self.instance_types),
                 **({REGION_PIN: self.region.value} if isinstance(self.region, Pinned) else {}),
                 **({OUTSIDE_DAILY_LIMIT: self.daily_limit.words} if isinstance(self.daily_limit, OutsideDailyLimit) else {}),
-                **({HANA_CARGO: self.step.verb} if isinstance(self.step, CargoStep) else {})}
+                **({HANA_CARGO: self.step.verb} if isinstance(self.step, CargoStep) else {}),
+                **({HANA_TEST_ENVIRONMENT: dict(self.test_environment)} if self.test_environment else {})}
 
     def regions(self, candidates: Sequence[str]) -> tuple[str, ...]:
         """Give the regions to search: the pinned region alone, else the candidate regions."""
         return (self.region.value,) if isinstance(self.region, Pinned) else tuple(candidates)
-
-
-def nextest_name_filters(arguments: Sequence[str]) -> list[tuple[str, bool]]:
-    """Require an explicit selection and return its test name filters."""
-    selectors = {'--test', '--bin', '--example', '--bench', '--filterset', '-E'}
-    values = selectors | {
-        '--package', '-p', '--exclude', '--features', '-F', '--cargo-profile', '--target',
-        '--cargo-message-format', '-Z', '--run-ignored', '--partition', '--platform-filter',
-        '--test-threads', '--jobs', '-j', '--retries', '--flaky-result', '--max-fail',
-        '--failure-output', '--success-output', '--status-level', '--final-status-level',
-        '--show-progress', '--profile', '-P',
-    }
-    reserved = {
-        '--archive-file', '--binaries-metadata', '--cargo-metadata', '--config',
-        '--manifest-path', '--target-dir', '--build-jobs', '--unit-graph',
-        '--help', '-h', '--version', '-V', '--no-run', '--no-tests', '--list',
-        '--message-format', '--message-format-version', '--color', '--no-capture', '--nocapture',
-        '--debugger', '--tracer', '--stress-count', '--stress-duration', '--rerun', '-R',
-    }
-    names: list[tuple[str, bool]] = []
-    selected = False
-    parts = iter(arguments)
-    for argument in parts:
-        if argument == '--':
-            binary_args = tuple(parts)
-            exact = '--exact' in binary_args
-            binary_parts = iter(binary_args)
-            for word in binary_parts:
-                option, separator, _value = word.partition('=')
-                if option in {'--list', '--help', '-h', '--nocapture', '--no-capture'}:
-                    raise ValueError('The Hana GPU run does not accept ' + option)
-                if option == '--skip' and not separator:
-                    _ = next(binary_parts, '')
-                elif word.strip() and not word.startswith('-'):
-                    names.append((word, exact))
-            break
-        option, separator, value = argument.partition('=')
-        if not argument.startswith('-'):
-            if argument.strip():
-                names.append((argument, False))
-            continue
-        if not option.startswith('--') and len(option) > 2 and option[:2] in values | reserved:
-            option, separator, value = option[:2], '=', argument[2:]
-        if option in reserved:
-            raise ValueError('The Hana GPU run does not accept ' + option)
-        if option in values:
-            if not separator:
-                value = next(parts, '')
-            if not value.strip() or value.startswith('-'):
-                raise ValueError('The Hana GPU run needs a value for ' + option)
-            selected = selected or option in selectors
-    if not (selected or names):
-        raise ValueError('Supply an explicit nextest test filter')
-    return names
 
 
 @dataclass(frozen=True)
@@ -288,6 +244,18 @@ def string_list(value: object) -> tuple[str, ...]:
     return tuple(cast(list[str], value))
 
 
+def read_test_environment(value: object) -> dict[str, str]:
+    """Read the names and values that the caller selects for nextest."""
+    environment: dict[str, str] = {}
+    for name, entry in mapping(value).items():
+        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
+            raise ValueError('The Hana GPU test environment has an invalid name')
+        if not isinstance(entry, str) or '\0' in entry:
+            raise ValueError('The Hana GPU test environment has an invalid value for ' + name)
+        environment[name] = entry
+    return environment
+
+
 def nextest_request(document: dict[str, object]) -> GpuSizeComparison | HanaGpuRequest:
     if 'hana_nextest' not in document:
         return GPU_SIZE_COMPARISON
@@ -295,12 +263,13 @@ def nextest_request(document: dict[str, object]) -> GpuSizeComparison | HanaGpuR
     return HanaGpuRequest(string_list(request['arguments']), string_list(request['instance_types']),
                                  saved_pin(request).region,
                                  daily_limit_scope(str(request.get(OUTSIDE_DAILY_LIMIT, ''))),
-                                 CargoStep(str(request[HANA_CARGO])) if HANA_CARGO in request else NEXTEST_STEP)
+                                 CargoStep(str(request[HANA_CARGO])) if HANA_CARGO in request else NEXTEST_STEP,
+                                 tuple(read_test_environment(request.get(HANA_TEST_ENVIRONMENT, {})).items()))
 
 
 def check_nextest_pass(stdout: str, stderr: str, arguments: Sequence[str]) -> None:
     """Require one successful test event for each test selected by nextest."""
-    planned = list(re.finditer(r'^ +Starting ([1-9][0-9]*) tests? across ', stderr, re.MULTILINE))
+    planned = list(re.finditer(r'^[ \t]*Starting ([0-9]+) tests? across ', stderr, re.MULTILINE))
     started: set[str] = set()
     passed: set[str] = set()
     reported = 0
@@ -324,7 +293,12 @@ def check_nextest_pass(stdout: str, stderr: str, arguments: Sequence[str]) -> No
             reported += count
         elif status == 'failed':
             raise ValueError('The Hana GPU result reports a failed test')
-    if len(planned) != 1 or len(passed) != int(planned[0][1]) or reported != len(passed) or not passed <= started:
+    if not (started or passed or reported) and nextest_allows_empty(arguments):
+        if ((len(planned) == 1 and planned[0][1] == '0')
+                or (not planned and re.search(r'^warning: no tests to run[ \t]*$', stderr, re.MULTILINE))):
+            return
+    if (len(planned) != 1 or not passed or len(passed) != int(planned[0][1])
+            or reported != len(passed) or not passed <= started):
         raise ValueError('The Hana GPU result does not confirm that all selected tests passed')
     test_names = [name.split('$', 1)[1] for name in passed]
     for name, exact in nextest_name_filters(arguments):
@@ -498,7 +472,7 @@ def host_trial_folder(folder: Path) -> Path:
         raise ValueError('The GPU trial root must be canonical and contain no directory links')
     path = folder.expanduser().absolute()
     resolved = path.resolve()
-    if path != resolved or resolved.parent != root or resolved.name == '.locks':
+    if path != resolved or resolved.parent != root or resolved.name in ('.locks', CLOSURE_CACHE):
         raise ValueError('The host trial folder must be a canonical direct child of the trial root without directory links')
     return resolved
 
@@ -587,7 +561,7 @@ def new_trial(folder: Path, *, prune_previous: bool = True, region: PinValue = U
             if prune_previous:
                 regional_trials = {held.record['claim_id'] for held in claims if held.record.get('gpu_region')}
                 previous_folders = [path for path in sorted(root.iterdir())
-                                    if path.name != '.locks' and (path.is_dir() or path.is_symlink())]
+                                    if path.name not in ('.locks', CLOSURE_CACHE) and (path.is_dir() or path.is_symlink())]
                 busy = False
                 for previous in previous_folders:
                     print(f'kept for a manual removal list: {previous} (gpu_size_trial, earlier trial)', file=sys.stderr)
@@ -681,20 +655,38 @@ def has_cleanup_authorization(folder: Path, identity: ValidatedManifestIdentity)
         return False
 
 
-def remove_run_inputs(folder: Path, at: float, identity: ValidatedManifestIdentity) -> None:
-    from stat import S_ISDIR, S_ISREG
+def closure_root_key(roots: Sequence[str]) -> str:
+    return hashlib.sha256(json.dumps(sorted(set(roots))).encode()).hexdigest()
 
+
+def is_cached_closure(folder: Path, status: os.stat_result) -> bool:
+    """Check that the trial links to the export for its saved roots."""
+    cache = folder.parent / CLOSURE_CACHE
+    try:
+        roots = string_list(read_json(folder / 'closure.json')['roots'])
+        entry = cache / closure_root_key(roots)
+        if not stat.S_ISDIR(cache.lstat().st_mode) or not stat.S_ISDIR(entry.lstat().st_mode):
+            return False
+        return os.path.samestat(status, (entry / 'closure.export').lstat())
+    except (FileNotFoundError, KeyError):
+        return False
+
+
+def remove_run_inputs(folder: Path, at: float, identity: ValidatedManifestIdentity) -> None:
     folder = host_trial_folder(folder)
     refused: list[str] = []
     for name in RUN_INPUT_NAMES:
         path = folder / name
         try:
-            mode = _trial_entry(folder, path).lstat().st_mode
+            status = _trial_entry(folder, path).lstat()
+            mode = status.st_mode
             if name == 'cargo-home':
-                if not S_ISDIR(mode):
+                if not stat.S_ISDIR(mode):
                     raise ValueError('expected an owned directory without links')
-            elif not S_ISREG(mode):
+            elif not stat.S_ISREG(mode):
                 raise ValueError('expected a regular file without links')
+            elif name == 'closure.export' and status.st_nlink > 1 and not is_cached_closure(folder, status):
+                raise ValueError('expected a regular file without links or a link to the cached closure')
             elif name == 'payload.tar':
                 raise ValueError('no ownership evidence for the payload file')
         except FileNotFoundError:
@@ -920,8 +912,50 @@ def nix_toolchain(folder: Path, source: Path, environment: Mapping[str, str], *,
     return toolchain
 
 
+def cache_closure_export(folder: Path, nix_store: str, roots: Sequence[str], environment: Mapping[str, str]) -> str:
+    """Publish an export with its checksum and link it into the trial."""
+    cache = host_trial_folder(folder).parent / CLOSURE_CACHE
+    cache.mkdir(mode=0o700, exist_ok=True)
+    if not stat.S_ISDIR(cache.lstat().st_mode):
+        raise ValueError('The closure cache must be a directory without links')
+    entry = cache / closure_root_key(roots)
+    name = 'closure.export'
+    with control_lock(cache):
+        if not os.path.lexists(entry):
+            with TemporaryDirectory(dir=cache, prefix='.partial-') as staging:
+                pending = Path(staging)
+                with (pending / name).open('xb') as output:
+                    _ = subprocess.run([nix_store, '--export', *sorted(set(roots))],
+                                       stdout=output, check=True, env=environment)
+                    output.flush()
+                    os.fsync(output.fileno())
+                checksum = digest(pending / name)
+                write_text_atomic(pending / 'sha256', checksum + '\n', new_file_mode=0o600)
+                _ = pending.rename(entry)
+        else:
+            if not stat.S_ISDIR(entry.lstat().st_mode) or not stat.S_ISREG((entry / name).lstat().st_mode):
+                raise ValueError('The closure cache entry must contain a regular export without symbolic links')
+            with (open_regular_input(entry / 'sha256') as descriptor,
+                  os.fdopen(descriptor, 'rb', closefd=False) as saved):
+                value = saved.read(66)
+            if not re.fullmatch(rb'[0-9a-f]{64}\n', value):
+                raise ValueError('The closure cache entry has an invalid SHA-256 checksum')
+            checksum = value[:-1].decode('ascii')
+        # Confirm the directory entries again if a previous sync failed.
+        sync_folder(cache)
+        sync_folder(cache.parent)
+        os.link(entry / name, folder / name, follow_symlinks=False)
+    return checksum
+
+
+@dataclass(frozen=True)
+class BuiltGpuSystem:
+    store_path: str
+    closure_sha256: str
+
+
 def build_system(folder: Path, source: Path, environment: Mapping[str, str], toolchain: str, *,
-                 hana_nextest: bool = False) -> str:
+                 hana_nextest: bool = False) -> BuiltGpuSystem:
     """Build the GPU system from the deployment host's locked nixpkgs input."""
     nix = environment.get('GPU_TRIAL_NIX', 'nix')
     nix_store = environment.get('GPU_TRIAL_NIX_STORE', 'nix-store')
@@ -944,11 +978,10 @@ def build_system(folder: Path, source: Path, environment: Mapping[str, str], too
                      environment=environment)
     roots = checked([nix_store, '--query', '--requisites', system, str(runtime.resolve()), toolchain], folder,
                     environment=environment).splitlines()
-    with (folder / 'closure.export').open('wb') as output:
-        _ = subprocess.run([nix_store, '--export', *sorted(set(roots))], stdout=output, check=True, env=environment)
+    checksum = cache_closure_export(folder, nix_store, roots, environment)
     write_json(folder / 'closure.json', {'system': system, 'toolchain': toolchain,
                                         'nixpkgs': nixpkgs, 'roots': roots})
-    return system
+    return BuiltGpuSystem(system, checksum)
 
 
 def cache_dependencies(folder: Path, source: Path, environment: Mapping[str, str]) -> None:
@@ -1108,7 +1141,7 @@ def prepare_worker_locked(folder: Path) -> None:
     cache_dependencies(folder, source, environment)
     environment['CARGO_HOME'] = str(folder / 'cargo-home')
     prefix = [tools['nix'], 'develop', '--no-write-lock-file', '.#default', '-c']
-    inputs = ['closure.export', 'source.tar', 'runtime.env', 'gpu-trial.nix']
+    inputs = ['source.tar', 'runtime.env', 'gpu-trial.nix']
     if isinstance(mode, HanaGpuRequest):
         system = build_system(folder, source, environment, toolchain, hana_nextest=True)
     else:
@@ -1122,10 +1155,10 @@ def prepare_worker_locked(folder: Path) -> None:
         version = checked([*prefix, environment['GPU_TRIAL_CARGO'], 'nextest', '--version'], source, environment=environment)
     manifest: dict[str, object] = {'schema': 2, 'toolchain_source': 'nix', 'trial': folder.name, 'commit': commit,
         'tree': checked([tools['git'], 'rev-parse', commit + '^{tree}'], repo, environment=environment),
-        'created': datetime.now(UTC).isoformat(), 'system': system, 'toolchain': toolchain,
+        'created': datetime.now(UTC).isoformat(), 'system': system.store_path, 'toolchain': toolchain,
         'rustc': checked([*prefix, environment['RUSTC'], '-Vv'], source, environment=environment),
         'nextest': version, 'limits': request['limits'], 'state': 'preparing',
-        'sha256': {name: digest(folder / name) for name in inputs},
+        'sha256': {'closure.export': system.closure_sha256, **{name: digest(folder / name) for name in inputs}},
         'locks': {name: digest(source / name) for name in ('Cargo.lock', 'flake.lock')}}
     if isinstance(mode, HanaGpuRequest):
         manifest['hana_nextest'] = mode.fields()
@@ -1525,8 +1558,10 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
             environment['RUSTDOCFLAGS'] = '-D warnings'
         command = [cargo, verb, *locked, *offline, '--color', 'never', *arguments]
     else:
+        environment.update(read_test_environment(request.get(HANA_TEST_ENVIRONMENT, {})))
+        empty_policy = [] if '--no-tests=warn' in build_options else ['--no-tests', 'fail']
         command = [cargo, 'nextest', 'run', *locked, *offline,
-                   '--target-dir', str(target), '--no-tests', 'fail', '--color', 'never',
+                   '--target-dir', str(target), *empty_policy, '--color', 'never',
                    '--message-format', 'libtest-json', '--message-format-version', '0.1', *arguments]
     progress_seconds = int(str(links['progress_seconds']))
     step = 'build start'
@@ -1644,12 +1679,13 @@ finally:
 def guest_program() -> str:
     definitions = (mapping, read_json, write_json, open_regular_input, digest, checked, hardware_vulkan, trial_environment,
                    _trial_entry, remove_trial_folder, archive_arguments, junit_config, no_publish, measure_machine, string_list,
-                   verify_hana_nextest, upload_gpu_progress, run_hana_nextest)
+                   verify_hana_nextest, upload_gpu_progress, read_test_environment, run_hana_nextest)
     return ('from __future__ import annotations\n'
             + 'from pathlib import Path\nfrom collections.abc import Callable, Generator, Mapping, Sequence\n'
             + 'from contextlib import contextmanager\n'
             + 'from typing import cast\nimport hashlib, json, os, re, shlex, shutil, subprocess, sys, tarfile, time\n'
             + f'GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS = {GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS}\n'
+            + f'HANA_TEST_ENVIRONMENT = {HANA_TEST_ENVIRONMENT!r}\n'
             + '\n'.join(inspect.getsource(definition) for definition in definitions) + GUEST)
 
 
@@ -2245,7 +2281,11 @@ class GpuTrialWorker:
     def artifacts(self, folder: Path, online: dict[str, object]) -> None:
         folder = host_trial_folder(folder)
         if online.get('uploaded'):
+            if 'bucket_region' not in online:
+                online['bucket_region'] = self.gates.api.region
+                save_online_trial(folder / 'online.json', online)
             return
+        bucket_region = self.gates.api.region
         payload = folder / 'payload.tar'
         _ = (folder / 'guest.py').write_text(guest_program())
         payload_names = ['runtime.env', 'gpu-trial.nix', 'closure.json', 'request.json', 'guest.py']
@@ -2284,7 +2324,10 @@ class GpuTrialWorker:
                     if comparison:
                         self.upload(bucket, prefix + '/hana-tests.tar.zst', folder / 'hana-tests.tar.zst', lifetime_s)
                     self.upload(bucket, prefix + '/manifest.json', staging / 'manifest.json', lifetime_s)
-                    online.update(uploaded=True, closure_by_sha256=True, cargo_home_sha256=cargo_hash,
+                    bundle_sizes = {entry.name: entry.path.stat().st_size for entry in inputs}
+                    bundle_sizes['payload.tar'] = os.fstat(stream.fileno()).st_size
+                    online.update(uploaded=True, bucket_region=bucket_region, bundle_sizes=bundle_sizes,
+                                  closure_by_sha256=True, cargo_home_sha256=cargo_hash,
                                   payload_sha256=digest(payload), shared_inputs_valid_through=last_stop_at)
                     save_online_trial(folder / 'online.json', online)
             finally:
@@ -2328,11 +2371,12 @@ class GpuTrialWorker:
     def signed_links(self, folder: Path, online: dict[str, object], request: dict[str, object]) -> dict[str, str]:
         signing = gpu_signing_key(self.gates.api)
         now = int(self.gates.clock())
-        home = self.gates.api.region
+        bucket_region = ledger.text(online, 'bucket_region')
         prefix = GPU_TRIAL_REQUEST_PREFIX + str(online['trial'])
         def url(method: str, key: str) -> str:
-            return s3_presign.presign(method, str(online['bucket']) + '.s3.' + home + '.amazonaws.com', key,
-                                    home, signing, datetime.fromtimestamp(now, UTC), max(1, int(str(request['expires'])) - now))
+            return s3_presign.presign(method, str(online['bucket']) + '.s3.' + bucket_region + '.amazonaws.com', key,
+                                    bucket_region, signing, datetime.fromtimestamp(now, UTC),
+                                    max(1, int(str(request['expires'])) - now))
         result_prefix = GPU_TRIAL_ARTIFACT_PREFIX + str(request['attempt'])
         manifest = read_json(folder / 'manifest.json')
         hashes = mapping(manifest['sha256'])
@@ -2806,6 +2850,18 @@ class GpuTrialWorker:
             tag_expires = expires - expiry_backstop_s
             reservation_expires = expires if comparison else expires + HANA_EXPIRY_MARGIN_SECONDS
             account = conf.read(self.gates.settings_path)
+            transfer: ledger.GpuBundleTransfer | ledger.NoGpuBundleTransfer = ledger.NoGpuBundleTransfer()
+            if region != ledger.text(online, 'bucket_region'):
+                if 'bundle_sizes' not in online:
+                    raise ValueError('The uploaded GPU bundle has no saved sizes. Prepare a new trial for this region.')
+                sizes_bytes = mapping(online['bundle_sizes'])
+                bundle_names = ['closure.export', 'payload.tar']
+                if 'cargo_home_sha256' in online:
+                    bundle_names += ['source.tar', 'cargo-home.tar']
+                size_bytes = sum(ledger.nonnegative_integer(sizes_bytes, name) for name in bundle_names)
+                values = conf.read_or_repository('cloud_gate', missing_keys_from_repository=True)
+                rate = values.value('gpu_size_trial.transfer_usd_per_gb', money)
+                transfer = ledger.GpuBundleTransfer(size_bytes, Decimal(size_bytes) * rate / 10**9)
             root_gib = int(str(online['root_gib']))
             poll_seconds = gate_settings.whole('gpu_size_trial_result_poll_s')
             booked_seconds = reservation_expires - now
@@ -2818,7 +2874,8 @@ class GpuTrialWorker:
             reservation = ledger.GateReservation(attempt, now, reservation_expires, maximum, extra_cost,
                 instance_type=size, region=region, mode='gpu-size-trial', root_gib=root_gib,
                 trial=ledger.GateTrialBudget(str(online['trial']), conf.decimal(str(online['limit_usd']))),
-                daily_limit=mode.daily_limit if isinstance(mode, HanaGpuRequest) else COUNTED_IN_DAILY_LIMIT)
+                daily_limit=mode.daily_limit if isinstance(mode, HanaGpuRequest) else COUNTED_IN_DAILY_LIMIT,
+                gpu_bundle_transfer=transfer)
             if not regional_claim and self.earlier_gpu_trial_open(trial_id):
                 raise ValueError(EARLIER_GPU_BOOKING_OPEN)
             cloud_gate.save(box / 'request.json', request)

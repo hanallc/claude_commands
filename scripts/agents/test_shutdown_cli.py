@@ -318,6 +318,7 @@ SEAT = "22222222-2222-2222-2222-222222222222"
 STOP_SESSION = stop_resume.stop
 
 SHUTDOWN_FIXTURE_SETTINGS = {
+    "accounts": "trust.folders=\n",
     "staff": """\
 # range: 0.001..
 operation_lock_seconds=30

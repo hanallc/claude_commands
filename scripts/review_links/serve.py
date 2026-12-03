@@ -83,6 +83,8 @@ def retry_account_move(batch_id: str, member: str) -> accounts_page.Saved | acco
         detail = diagnostic.strip() if isinstance(diagnostic, str) and diagnostic.strip() else str(error)
         return accounts_page.SaveFailed(_retry_failure_text(f"{type(error).__name__}: {detail}"))
     if isinstance(result, stop_resume.ConsoleRetryRefused):
+        if isinstance(result.reason, moves.MoveRetryRefusal):
+            return accounts_page.Refused(result.reason.value)
         return accounts_page.Refused(_retry_failure_text(result.reason))
     return accounts_page.Saved()
 

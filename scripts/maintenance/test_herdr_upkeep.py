@@ -14,7 +14,7 @@ from typing import Literal, override
 from unittest.mock import patch
 
 from scripts.accounts import accounts
-from scripts.agents import pane_record, remote, restart, shutdown, shutdown_record, stop_resume, test_stop_resume, worker_lifecycle
+from scripts.agents import member_launch, pane_record, remote, restart, shutdown, shutdown_record, stop_resume, test_stop_resume, worker_lifecycle
 from scripts.maintenance import herdr_upkeep as job
 from scripts.herdr import herdr, detection_rules, herdr_types
 from scripts.lib import operation_deadline
@@ -22,6 +22,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import sessions
+from scripts.message.codex_test_support import write_codex_account
 from scripts.production import gate, staff, the_list
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 from scripts.whoami import account
@@ -164,6 +165,7 @@ class UpkeepTests(unittest.TestCase):
         case = test_stop_resume.StopResumeTests()
         case.setUp()
         self.addCleanup(case.doCleanups)
+        write_codex_account(case.root / ".codex1", case.root / "notes", "codex1")
         _ = case.enterContext(patch.object(remote, "local_machine", return_value="natedev"))
         _ = case.enterContext(patch.object(remote, "other_machine", return_value="mac"))
         self.write_cadence(120, 60)
@@ -216,9 +218,11 @@ class UpkeepTests(unittest.TestCase):
                    prepared: herdr.PreparedAgentEnvironment, kind: Literal["claude", "codex"], arguments: list[str],
                    opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *, agent: str,
                    reported_unknown: str = "", codex: herdr.CodexConversations | herdr.CodexLaunchRead = herdr.CodexLaunchRead.CURRENT,
-                   client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW
+                   client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW,
+                   configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff =
+                   member_launch.LAUNCH_WITHOUT_STAFF,
                    ) -> herdr.AgentLaunched:
-            del opening, reported_unknown, codex, client
+            del opening, reported_unknown, codex, client, configured
             self.assertTrue(ready)
             self.assertIsInstance(destination, herdr.NewTab)
             self.assertGreater(timeout_ms, 0)

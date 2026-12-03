@@ -30,6 +30,16 @@ class NotesConfigurationTests(unittest.TestCase):
                     self.assertEqual([note.label for note in note_file.read_notes()], ["claude1"])
                 read.assert_called_once_with("accounts")
 
+    def test_the_cached_notes_folder_uses_the_current_home(self) -> None:
+        with scratch_accounts_config() as config:
+            _ = (config / "accounts.conf").write_text("notes_directory=~/notes\n")
+            with patch.dict(os.environ), patch.object(conf, "read", wraps=conf.read) as read:
+                _ = os.environ.pop("AGENT_NOTES_DIR", None)
+                for home in (config / "first-home", config / "second-home"):
+                    os.environ["HOME"] = str(home)
+                    self.assertEqual(note_file.note_path("claude2"), home / "notes/claude2.md")
+                read.assert_called_once_with("accounts")
+
     def test_the_notes_folder_follows_an_edit_to_the_configuration(self) -> None:
         with scratch_accounts_config() as config, patch.dict(os.environ, {"HOME": str(config)}):
             _ = os.environ.pop("AGENT_NOTES_DIR", None)

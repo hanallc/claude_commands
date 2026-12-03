@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from scripts.accounts import accounts, moves, refusal_watch
+from scripts.accounts import accounts, moves, refusal_watch, role_map
 from scripts.agents.worker_lifecycle import WorkerStateUnreadable
 from scripts.accounts.accounts import SessionMoveOutcome
 from scripts.herdr import herdr, worker_panes
@@ -31,6 +31,10 @@ class WorkerMove:
     why: str
     run: Path
     client: herdr.Herdr
+
+    @property
+    def account_role(self) -> role_map.Role:
+        return "workers" if self.family == "codex" else moves.member_group(self.row)
 
 
 @dataclass(frozen=True)
@@ -130,6 +134,10 @@ def _recover_source(move: WorkerMove, source: str, role: staff.WorkerRole, polic
     fresh = _observe(move)
     if not isinstance(fresh, (worker_panes.StoppedWorker, worker_panes.ClosedWorker)):
         return "source not started; no fresh proof that the target process is absent"
+    try:
+        moves.pin_member(move.row.id, move.account_role, source, action=moves.MemberPinAction.ROLLBACK)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return f"source not started; cannot pin {source}: {' '.join(str(error).splitlines())}"
     rollback = worker_panes.start_or_resume(move.parent, staff.WorkerName.parse(move.row.name), role,
                 account=worker_panes.DestinationWorkerAccount(source), lock=hold, policy=policy)
     if isinstance(rollback, worker_panes.OpenWorker):
@@ -143,6 +151,10 @@ def _resume_destination(move: WorkerMove, decision: WorkerResume,
     state, source, role = decision.state, decision.source, decision.role
     policy = decision.policy
     terminal = state.terminal if isinstance(state, (worker_panes.OpenWorker, worker_panes.StoppedWorker)) else ""
+    try:
+        moves.pin_member(move.row.id, move.account_role, move.target)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return accounts.SessionMoveRefused(move.row.id, " ".join(str(error).splitlines()))
     common = _request(move, source, terminal)
     began = time.monotonic()
     if isinstance(state, worker_panes.OpenWorker):
