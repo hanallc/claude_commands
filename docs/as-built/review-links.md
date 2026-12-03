@@ -3319,7 +3319,9 @@ The command returns success after it verifies the saved words and the receipt fo
 After a producer close saves, the asker receives one notice with the item, the closer, and the saved closing words.
 The notice uses the source saved with the close to name whose words they are.
 A notice failure leaves the close saved. Repeat the close with the same words to send the notice again.
+The type edit requires a receipt for a due notice.
 If the source question is missing or the exchange ID or asker differs, ask the List keeper to check the linked records.
+If two questions claim the same initial answer, ask the List keeper to resolve which question the reply answers.
 On a retry with a matching receipt, the command syncs the receipt directory before it clears the pending exchange.
 The item's producer can retry a saved close only when the source withdrawal and the List log show a close from **New**.
 Studio and producer edits preserve the question type until filing confirms the saved close.

@@ -7457,10 +7457,14 @@ def _require_filed_close_before_conversion(keeper: staff.StaffId, item: ListItem
     record = update_registration.read_filed_staff_question(staff_id(owner, "question owner"), filename, staff.snapshot())
     if isinstance(record, update_registration.QuestionRecord):
         withdrawal = update_registration.list_question_withdrawal(record)
-        if (isinstance(withdrawal, update_registration.ListQuestionWithdrawal)
-                and (not closed_initial or item.closing_words != withdrawal.words
-                     or not same_destination(withdrawal.destination, destination))):
-            raise ListError(refusal)
+        if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
+            if (not closed_initial or item.closing_words != withdrawal.words
+                    or not same_destination(withdrawal.destination, destination)):
+                raise ListError(refusal)
+            if _question_close_notice_due(item, withdrawal, record.asker):
+                receipt, once_key = _question_close_notice_receipt(source.reservation, withdrawal.closed_at)
+                if not _saved_question_close_notice(receipt, once_key):
+                    raise ListError(refusal)
     if closed_initial:
         sync_folder(source.reservation.parent)
 
@@ -7714,6 +7718,9 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             initial = next((exchange for exchange in accepted.exchanges
                             if exchange.direction is list_exchange.Direction.QUESTION_TO_NATE), None)
             if initial is None:
+                if "initial" in accepted.conflicting_ids:
+                    raise ListError("The initial answer conflicts with another saved reply. "
+                                    + "Ask the List keeper to resolve which question the reply answers.")
                 raise ListError("The source has no question to Nate. Ask the List keeper to check the source link.")
             if initial.exchange_id != cached.exchange_id:
                 raise ListError("The source exchange ID differs from the List exchange ID. "
@@ -9590,22 +9597,37 @@ def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: boo
     raise ListError((result.stderr or result.stdout).strip() or "message delivery failed")
 
 
+def _question_close_notice_due(item: ListItem,
+                               close: update_registration.ListQuestionWithdrawal | LegacyWithdrawnQuestionClose,
+                               asker: staff.StaffId) -> bool:
+    return asker != close.caller and item.closed == close.closed_at
+
+
+def _question_close_notice_receipt(reservation: Path, closed_at: datetime) -> tuple[Path, str]:
+    return reservation.with_suffix(".close-notice"), f"list-question-close:{reservation.name}:{closed_at.isoformat()}"
+
+
+def _saved_question_close_notice(receipt: Path, once_key: str) -> bool:
+    with suppress(FileNotFoundError):
+        return receipt.read_text(encoding="utf-8").strip() == once_key
+    return False
+
+
 def _notify_question_asker(item: ListItem, reservation: Path,
                            close: update_registration.ListQuestionWithdrawal | LegacyWithdrawnQuestionClose,
                            asker: staff.StaffId | list_exchange.Nate, members: staff.StaffSnapshot) -> None:
-    if isinstance(asker, list_exchange.Nate) or asker == close.caller or item.closed != close.closed_at:
+    if isinstance(asker, list_exchange.Nate) or not _question_close_notice_due(item, close, asker):
         return
     recipient = members.by_id(asker)
     asker_name = recipient.name if recipient is not None else asker
     closer = members.by_id(close.caller)
     closer_name = closer.name if closer is not None else close.caller
-    once_key = f"list-question-close:{reservation.name}:{close.closed_at.isoformat()}"
-    receipt = reservation.with_suffix(".close-notice")
-    with exclusive(receipt.with_suffix(".close-notice.lock")):
-        with suppress(FileNotFoundError):
-            if receipt.read_text(encoding="utf-8").strip() == once_key:
-                return
+    receipt, once_key = _question_close_notice_receipt(reservation, close.closed_at)
+    with ExitStack() as locks:
         try:
+            _ = locks.enter_context(exclusive(receipt.with_suffix(".close-notice.lock")))
+            if _saved_question_close_notice(receipt, once_key):
+                return
             if recipient is None:
                 raise ListError("The asker has no current staff row.")
             message = (f"{closer_name} closed List item {item.number}: {item.title}\n"

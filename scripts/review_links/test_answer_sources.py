@@ -1566,6 +1566,11 @@ class AnswerSourceTests(unittest.TestCase):
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", "producer type edit"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", "producer notice"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", "notice failure"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", "type edit after notice failure"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", "notice lock failure"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, ASKER, "Close it.",
+             "The initial answer conflicts with another saved reply. "
+             + "Ask the List keeper to resolve which question the reply answers.", "initial reply conflict"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, ASKER, "Close it.",
              "The source has no question to Nate. Ask the List keeper to check the source link.", "missing initial"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, ASKER, "Close it.",
@@ -1586,7 +1591,7 @@ class AnswerSourceTests(unittest.TestCase):
                 if state is states.NEW:
                     key = self.native(f"close-{index}", {"since": FILED, "text": title, "question": "Which plan?"},
                                       asker=asker.id)
-                    if failure == "producer type edit":
+                    if failure in ("producer type edit", "type edit after notice failure"):
                         answer_sources.file_saved_question(update_registration.read_question_record(source_path), MEMBERS)
                     else:
                         self.assertEqual(self.migrate(apply=True)[0], 0)
@@ -1641,6 +1646,17 @@ class AnswerSourceTests(unittest.TestCase):
                 if failure == "different asker":
                     _ = self.native(f"close-{index}", {"since": FILED, "text": title, "question": "Which plan?"},
                                     asker=KEEPER.id)
+                if failure == "initial reply conflict":
+                    reply = list_exchange.ExchangeAnswer("Use plan A.", FIRST_REPLY, list_exchange.AnswerRead.READ)
+                    followup = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "followup:1",
+                        list_exchange.Direction.ANSWER_TO_NATE, "Which other plan?", START,
+                        list_exchange.Nate.USER, list_exchange.UNRECORDED_ANSWERER, reply)
+                    with the_list.lock_exchange_source(key) as locked:
+                        self.assertEqual(the_list.file_exchanges(locked, (followup,), title,
+                            linked=row, owner=producer.id, members=MEMBERS), row)
+                    item = the_list.load(row.keeper, item.id)
+                    _ = self.native(f"close-{index}", {"since": FILED, "text": title, "question": "Which plan?",
+                        "review_log": encode((ReviewLog(FIRST_REPLY, "nate", "answer: Use plan A."),))}, asker=asker.id)
                 resolve = answer_sources.ExchangeVerifier.resolve
 
                 def resolve_without_initial(verifier: answer_sources.ExchangeVerifier, source_key: str,
@@ -1651,7 +1667,8 @@ class AnswerSourceTests(unittest.TestCase):
 
                 notices: list[tuple[staff.StaffRow, str]] = []
                 notice_keys: list[str] = []
-                source = "nate" if failure in ("producer notice", "notice failure") else closer.name
+                fails_notice_send = failure in ("notice failure", "type edit after notice failure")
+                source = "nate" if failure == "producer notice" or fails_notice_send else closer.name
 
                 def send_notice(recipient: staff.StaffRow, text: str, *, once_key: str) -> None:
                     saved = the_list.load(row.keeper, item.id)
@@ -1660,7 +1677,7 @@ class AnswerSourceTests(unittest.TestCase):
                     self.assertEqual(the_list.confirmed_exchanges(key, row, (initial,)), {initial})
                     notices.append((recipient, text))
                     notice_keys.append(once_key)
-                    if failure == "notice failure" and len(notices) == 1:
+                    if fails_notice_send and len(notices) == 1:
                         raise OSError("The notice service is unavailable.")
 
                 answer_log = encode((ReviewLog(FIRST_REPLY, "nate", "answer: Use plan A."),))
@@ -1781,11 +1798,30 @@ class AnswerSourceTests(unittest.TestCase):
                             self.assertEqual(pending.read_bytes(), pending_close)
                             self.assertEqual(the_list.load(row.keeper, item.id), saved_close)
                         self.assertEqual(errors.getvalue().count("The receipt directory sync failed."), 2)
-                    elif failure == "notice failure":
+                    elif fails_notice_send:
                         self.assertEqual(the_list.main(argv), 1)
                         self.assertEqual(errors.getvalue(), f"the_list: {item.id} was closed. The notice to {asker.name} "
                                          + "was not sent. The notice service is unavailable.\n")
                         self.assertEqual(the_list.load(row.keeper, item.id).closing_words, words)
+                        if failure == "type edit after notice failure":
+                            saved_close = the_list.load(row.keeper, item.id)
+                            with redirect_stderr(io.StringIO()) as conversion_error:
+                                self.assertEqual(the_list.main(["update", "--id", item.id, "--item-type", "Enhancement"]), 1)
+                            self.assertEqual(conversion_error.getvalue(), "the_list: Finish the saved question close "
+                                             + "before you change the question type.\n")
+                            self.assertEqual(the_list.load(row.keeper, item.id), saved_close)
+                    elif failure == "notice lock failure":
+                        with the_list.lock_exchange_source(key) as locked:
+                            notice_lock = locked.reservation.with_suffix(".close-notice.lock")
+                        notice_lock.mkdir()
+                        self.assertEqual(the_list.main(argv), 1)
+                        self.assertTrue(errors.getvalue().startswith(f"the_list: {item.id} was closed. "
+                                        + f"The notice to {asker.name} was not sent. "))
+                        self.assertIn(str(notice_lock), errors.getvalue())
+                        saved_close = the_list.load(row.keeper, item.id)
+                        self.assertEqual((saved_close.state, saved_close.closing_words), (states.CLOSED, words))
+                        self.assertEqual(notices, [])
+                        notice_lock.rmdir()
                     elif failure and failure != "producer notice":
                         with self.subTest(step="first close"), patch.object(the_list, "write_text_atomic", fail_exchange_write):
                             self.assertEqual(the_list.main(argv), 1)
@@ -1821,10 +1857,10 @@ class AnswerSourceTests(unittest.TestCase):
                     self.assertEqual(the_list.load(row.keeper, item.id), closed)
                     if closer.id == asker.id:
                         self.assertEqual(notices, [])
-                    elif failure in ("producer notice", "notice failure", ".saved", "ordinary recovery"):
+                    elif fails_notice_send or failure in ("producer notice", "notice lock failure", ".saved", "ordinary recovery"):
                         message = f"{closer.name} closed List item {item.number}: {item.title}\n{source}'s closing words:\n{words}"
-                        self.assertEqual(notices, [(asker, message)] * (2 if failure == "notice failure" else 1))
-                        if failure == "notice failure":
+                        self.assertEqual(notices, [(asker, message)] * (2 if fails_notice_send else 1))
+                        if fails_notice_send:
                             self.assertEqual(notice_keys[0], notice_keys[1])
                 if state is states.NEW or legacy:
                     scope = update_registration.ProducerQuestions(OWNER)
@@ -1841,6 +1877,13 @@ class AnswerSourceTests(unittest.TestCase):
                                       if exchange.direction is list_exchange.Direction.QUESTION_TO_NATE)
                     self.assertIs(prompt.answer, list_exchange.QuestionWithoutAnswer.CLOSED)
                     self.assertEqual(the_list.confirmed_exchanges(key, row, (prompt,)), {prompt})
+                    if failure == "type edit after notice failure":
+                        with (patch.object(staff, "caller_identity", return_value=producer.id),
+                              patch.object(console_text, "require"), redirect_stdout(io.StringIO())):
+                            self.assertEqual(the_list.main(["update", "--id", item.id, "--item-type", "Enhancement"]), 0)
+                        converted = the_list.load(row.keeper, item.id)
+                        self.assertEqual((converted.item_type, converted.state, converted.closing_words),
+                                         (the_list.ItemType.ENHANCEMENT, states.CLOSED, words))
                     if legacy and failure != "legacy withdrawal":
                         with (patch.object(staff, "caller_identity", return_value=producer.id),
                               patch.object(console_text, "require"), redirect_stdout(io.StringIO())):
