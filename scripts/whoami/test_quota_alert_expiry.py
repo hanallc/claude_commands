@@ -148,6 +148,26 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
                 self.check(self.now + timedelta(minutes=elapsed + 2))
                 self.assertEqual(len(self.expiry_accounts()), 1)
 
+    def test_expiry_does_not_send_at_the_168_hour_boundary(self) -> None:
+        _ = write_config_fixture(conf.path("showrunners"), "claude_expiry.alert_hours=168\n")
+        empty_at = self.now + timedelta(hours=168)
+        forecast = quota_alert.WeeklyForecast(0.5, empty_at, False)
+        reset = (empty_at + timedelta(hours=1)).isoformat()
+        with mock.patch.object(quota_alert, "weekly_forecast", return_value=forecast):
+            self.check(self.now, reset=reset)
+
+        self.assertEqual(self.expiry_accounts(), [])
+
+    def test_expiry_keeps_weekday_and_time_just_inside_168_hours(self) -> None:
+        _ = write_config_fixture(conf.path("showrunners"), "claude_expiry.alert_hours=168\n")
+        reset = (self.now + timedelta(hours=168)).isoformat()
+        left = 83.75
+        self.save_rates(self.now, {"claude2": 0.5}, left=left)
+        _ = self.alert([self.recorded_note(self.now, left, reset)])
+
+        self.assertEqual(self.expiry_accounts(), ["claude2"])
+        self.assertEqual(self.noted[0].title, "claude2 (units) runs out Sat 16:30")
+
     def test_page_and_expiry_push_use_the_same_rate_across_a_weekly_reset(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
         reset = self.now - timedelta(minutes=2) + run_out.WEEK

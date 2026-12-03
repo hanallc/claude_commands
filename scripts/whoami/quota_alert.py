@@ -3188,7 +3188,12 @@ def _send_claude_expiry(note: AgentNote, readings: list[run_out.Reading],
         return []
     from scripts.accounts import accounts
 
-    display = accounts.compact_account_time(forecast.empty_at, user_zone(), now)
+    zone = user_zone()
+    empty_at = forecast.empty_at.astimezone(zone)
+    local_now = now.astimezone(zone)
+    # Use the preceding date for future forecasts to keep the weekday and time.
+    reference = empty_at - timedelta(days=1) if empty_at.date() > local_now.date() else local_now
+    display = accounts.compact_account_time(empty_at, zone, reference)
     push = render("quota.claude_expiry", account=label, roles=push_roles(note.get_list("role")), empty_at=display)
     with state_file() as state:
         at = _expiry_attempt_time()
