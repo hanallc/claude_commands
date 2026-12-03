@@ -37,6 +37,7 @@ from scripts.agents import remote, shutdown_record, stop_resume
 from scripts.agents.test_support import write_machine_config
 from scripts.lib import atomic_file, conf, live_settings, machines, main_publish, tune, waiting_rows
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.message import session_records
 from scripts.production import staff
 from scripts.review_links import accounts_page, console_theme, console_tune, new_item_dialog, page_frame, serve
 from scripts.review_links.server_test_support import started_review_server
@@ -243,7 +244,8 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn('<span class="next-muted">Next:</span> report.', board)
         self.assertIn("<summary>All 4 units</summary>", board)
         self.assertIn("praxis did not start on claude1.", board)
-        self.assertIn("The retry did not start. Try again.", board)
+        self.assertNotIn("The retry did not start.", board)
+        self.assertNotIn("Try again", board)
         self.assertNotIn("Claude gave no prompt in 90 s.", board)
         self.assertIn("praxis is stopped.", board)
         self.assertIn(f'data-retry-move="{move.batch_id}" data-move-member="member-2">Move praxis again', board)
@@ -257,6 +259,8 @@ class MovesBoardTests(unittest.TestCase):
         move = replace(move, members=(*move.members[:2], stopped, stopping))
         board = accounts_page.moves_board((move,), AT + timedelta(seconds=60), timezone.utc, 75, (),
                                          shown_after_end=timedelta(minutes=10))
+        self.assertIn('aria-label="1 of 4 moved, 1 starts"', board)
+        self.assertIn('<span class="next-muted">1 starts</span>', board)
         two_starting = replace(move, members=(*move.members[:3], replace(stopping, state=stopped.state)))
         for summary, view in (("1 starts", board), ("2 start", accounts_page.moves_dialog((two_starting,), timezone.utc, 75))):
             self.assertIn(f'aria-label="1 of 4 moved, {summary}"', view)
@@ -336,11 +340,14 @@ class MovesBoardTests(unittest.TestCase):
         current = moves.read_tracked_move(move.batch_id).progress
         self.assertEqual(current.members[0].state, move.members[0].state)
         self.assertEqual(current.members[2].state, failed)
-        board = accounts_page.moves_board((current,), AT, ZoneInfo("America/Los_Angeles"), 75)
+        board = accounts_page.moves_board((current,), AT, ZoneInfo("America/Los_Angeles"), 75,
+                                         {(move.batch_id, "member-2")})
         self.assertIn("units → destination unavailable", board)
         self.assertIn("moved to claude1", board)
         self.assertIn("fastest did not move.", board)
         self.assertNotIn("Move fastest again", board)
+        self.assertIn("praxis did not start on claude1.</span> praxis is stopped.", board)
+        self.assertIn("fastest did not move.</span></p>", board)
 
     def test_now_uses_moving_when_the_destination_is_unknown(self) -> None:
         move = move_progress_fixture()
@@ -356,14 +363,16 @@ class MovesBoardTests(unittest.TestCase):
         refused = replace(move, batch_id="e" * 32, members=(refusal,))
         self.assertEqual(accounts_page.moves_board((refused,), AT, timezone.utc, 75, shown_after_end=timedelta()), "")
         board = accounts_page.moves_dialog((refused,), timezone.utc, 75)
-        self.assertIn("The retry did not start. Try again.", board)
+        self.assertIn("units did not move to claude1.", board)
+        self.assertNotIn("Try again", board)
         self.assertNotIn("Fixture target refused.", board)
         self.assertNotIn("All 1 units", board)
         self.assertNotIn('class="mv-bar"', board)
         self.assertNotIn("0 of 1 moved", board)
         self.assertNotIn("1 failed", board)
         earlier = accounts_page.moves_dialog((move, refused), timezone.utc, 75).split("Earlier moves", 1)[1]
-        self.assertIn("The retry did not start. Try again.", earlier)
+        self.assertIn("units did not move to claude1.", earlier)
+        self.assertNotIn("Try again", earlier)
         self.assertNotIn("Fixture target refused.", earlier)
         self.assertNotIn("0 of 1 moved", earlier)
         self.assertNotIn("1 failed", earlier)
@@ -392,18 +401,16 @@ class MovesBoardTests(unittest.TestCase):
         move = move_progress_fixture()
         rows: list[moves.MoveMemberProgress] = []
         cases = (
-            ("Fixture conflict.", moves.MoveFailureKind.MOVE_IN_PROGRESS,
-             "Another move is in progress. Try again when it ends."),
+            ("Fixture conflict.", moves.MoveFailureKind.MOVE_IN_PROGRESS, "Another move is in progress."),
             ("Fixture session missing.", moves.MoveFailureKind.NO_SAVED_SESSION, "fixture &lt;1&gt; has no saved session."),
-            ("Another move is in progress.", moves.MoveFailureKind.OTHER, "The retry did not start. Try again."),
-            ("Another move is in progress.", None, "Another move is in progress. Try again when it ends."),
+            ("Another move is in progress.", moves.MoveFailureKind.OTHER, ""),
+            ("Another move is in progress.", None, "Another move is in progress."),
             ("No saved session was found.", None, "fixture &lt;4&gt; has no saved session."),
-            ("Another operation held this row.", None, "Another task held its row. Try again when it ends."),
-            ("Another operation held this row.", moves.MoveFailureKind.OTHER,
-             "Another task held its row. Try again when it ends."),
-            ("Fixture holder.", moves.MoveFailureKind.ROW_HELD, "Another task held its row. Try again when it ends."),
-            ("Fixture end.", moves.MoveFailureKind.MOVE_ENDED, "The move ended before it reached this row. Try again."),
-            ("No saved session was found.", "fixture future kind", "The retry did not start. Try again."),
+            ("Another operation held this row.", None, "Another task held its row."),
+            ("Another operation held this row.", moves.MoveFailureKind.OTHER, "Another task held its row."),
+            ("Fixture holder.", moves.MoveFailureKind.ROW_HELD, "Another task held its row."),
+            ("Fixture end.", moves.MoveFailureKind.MOVE_ENDED, "The move ended before it reached this row."),
+            ("No saved session was found.", "fixture future kind", ""),
         )
         for index, (reason, kind, _) in enumerate(cases):
             rows.append(moves.MoveMemberProgress(
@@ -434,32 +441,52 @@ class MovesBoardTests(unittest.TestCase):
         lines = [match[1] for match in re.finditer(r'<p class="mv-line mv-fault">(.*?)</p>', board)]
         self.assertEqual(len(lines), len(cases))
         for line, (reason, _, message) in zip(lines, cases):
-            self.assertTrue(line.endswith(message), line)
-            self.assertNotIn(f"</span> {reason}</p>", line)
+            self.assertEqual(line.split("</span>", 1)[1], f" {message}" if message else "")
+            self.assertNotIn("Try again", line)
+            if reason != message:
+                self.assertNotIn(f"</span> {reason}</p>", line)
 
     def test_a_held_row_shows_moved_once_its_row_starts_on_the_target(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
         held = moves.MemberMoveFailed(AT, timedelta(milliseconds=10), moves.ROW_HELD_REASON, "claude6",
                                       failure_kind=moves.MoveFailureKind.ROW_HELD)
+        live_id = staff.native_id("c278a59b-8f28-4b73-9e28-32dbfca17648")
+        target_dir = scratch / ".claude6"
+        live_member = staff.StaffRow(live_id, "unit", "live-on-target", staff.StaffRoot(),
+                                     current_session=live_id, home=staff.SessionHome(target_dir),
+                                     unit_type=staff.UnitDetails("direct"))
         move = replace(move_progress_fixture(), members=tuple(
             moves.MoveMemberProgress(moves.MoveMember(reference, reference), held, moves.MoveMemberKind.STAFF)
-            for reference in ("started-on-target", "still-elsewhere", "no-home")))
-        moves.write_move_progress(moves.TrackedMove(move, moves.ClaimOwner(21, "start"), AT))
+            for reference in ("started-on-target", "still-elsewhere", "no-home")) + (
+                moves.MoveMemberProgress(moves.MoveMember(live_id, live_member.name), held, moves.MoveMemberKind.STAFF),))
+        moves.finish_move_progress(moves.TrackedMove(move, moves.ClaimOwner(21, "start"), AT))
         homes = {"started-on-target": Path("/fixture/.claude6"), "still-elsewhere": Path("/fixture/.claude4")}
         record = Mock(rows=[Mock(id=identity, home=staff.SessionHome(home)) for identity, home in homes.items()]
-                      + [Mock(id="no-home", home=staff.HomeUnknown())])
-        with patch.object(staff, "initial_snapshot", return_value=record):
+                      + [Mock(id="no-home", home=staff.HomeUnknown()), live_member])
+        session = session_records.SessionRecord(pid=456, sessionId=live_id, procStart="generation",
+                                                name="", messagingSocketPath="", updatedAt=0, tmux="", formerNames=[])
+        registry = session_records.RegistryRead((session_records.RegistryObservation(session, {}),), ())
+        with (patch.object(staff, "initial_snapshot", return_value=record),
+              patch.object(accounts, "account_dir", return_value=target_dir),
+              patch.object(session_records, "read_registry", return_value=registry),
+              patch.object(session_records, "running_session", return_value=True),
+              patch.object(session_records, "process_start", return_value="generation"),
+              patch.object(account, "process_config_dir", return_value=account.ConfiguredClaudeFolder(target_dir))):
             saved, = moves.read_move_progress()
         states = [row.state for row in saved.members]
-        self.assertEqual(states[0], moves.MemberMoved(AT, timedelta(milliseconds=10), target="claude6", later=True))
-        self.assertEqual(states[1:], [held, held])
+        moved_later = moves.MemberMoved(AT, timedelta(milliseconds=10), target="claude6", later=True)
+        self.assertEqual(states[0], moved_later)
+        self.assertEqual(states[1:3], [held, held])
+        self.assertEqual(states[3], moved_later)
+        self.assertEqual(moves.read_tracked_move(move.batch_id).progress.members[3].state, moved_later)
         board = accounts_page.moves_dialog((saved,), timezone.utc, 75)
-        self.assertIn("1 of 3 moved", board)
+        self.assertIn("2 of 4 moved", board)
         # While another member still waits, the card names the past start; the label is not a forecast.
         waiting = moves.MoveMemberProgress(moves.MoveMember("waits", "waits"), moves.MoveQueued(), moves.MoveMemberKind.STAFF)
-        self.assertIn('<span class="success">moved to claude6</span> <span class="next-muted">at a later start</span>',
-                      accounts_page.moves_board((replace(saved, members=(*saved.members, waiting)),), AT, timezone.utc, 75))
+        card = accounts_page.moves_board((replace(saved, members=(*saved.members, waiting)),), AT, timezone.utc, 75)
+        self.assertEqual(card.count(
+            '<span class="success">moved to claude6</span> <span class="next-muted">at a later start</span>'), 2)
 
     def test_an_ended_move_shows_each_unfinished_row_by_where_it_started_after(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -880,6 +907,11 @@ window.fetch=(path,options)=>path===location.pathname
                     ssh.assert_not_called()
                     self.assertEqual(b"Move praxis again</button>" in page, visible)
                     self.assertIn(b"praxis did not start on claude1.", page)
+                    lines = [match[1] for match in re.finditer(rb'praxis did not start on claude1\.</span> (.*?)</p>', page)]
+                    self.assertTrue(lines)
+                    for line in lines:
+                        self.assertNotIn(b"Try again", line)
+                        self.assertNotIn(b"The retry did not start.", line)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
     def test_stop_posts_the_group_and_waits_for_the_drain(self) -> None:
@@ -4606,7 +4638,8 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             reason = "Another move is in progress. Try again when it ends."
             self.assertEqual(second_log.read_text(), reason + "\n")
             card = accounts_page.moves_dialog((refused,), timezone.utc)
-            self.assertIn(reason, card)
+            self.assertIn("Another move is in progress.", card)
+            self.assertNotIn("Try again", card)
 
     def test_dialog_posts_save_clear_and_hand_move_through_the_accounts_route(self) -> None:
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
