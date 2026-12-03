@@ -1066,8 +1066,17 @@ class ConsoleLineReview:
     def record(self, rules: str) -> dict[str, object]:
         return {"rules": rules, "lines": self.lines, "passed": sorted(self.passed)}
 
+    def starts_with_title(self, title: str) -> bool:
+        if self.lines[:1] == (f"## {title}",):
+            return True
+        title_sentences = tuple(line.text for line in draft_sentences(title))
+        return bool(title_sentences) and self.lines[:len(title_sentences)] == title_sentences
+
     def reopen_title(self, title: str) -> ConsoleLineReview:
-        approved = frozenset(index for index in self.passed if self.lines[index].removeprefix("## ") != title)
+        title_sentences = {line.text for line in draft_sentences(title)}
+        heading = f"## {title}"
+        approved = frozenset(index for index in self.passed
+                             if self.lines[index] not in title_sentences and self.lines[index] != heading)
         return replace(self, passed=approved)
 
     def apply(self, body: str, verdict: QuestionPartVerdict) -> tuple[QuestionPartVerdict, ConsoleLineReview]:
@@ -1253,9 +1262,11 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
             if question and saved.get("approved_draft") == draft_fingerprint:
                 return Approved(draft, metadata())
             line_review = ConsoleLineReview.from_record(saved.get("line_review", {}), line_rules)
-            default_title = line_review.lines[0].removeprefix("## ") if line_review.lines else ""
-            if key.console_title and key.console_title != saved.get("console_title", default_title):
-                line_review = line_review.reopen_title(key.console_title)
+            if title := key.console_title:
+                same_title = (saved["console_title"] == title if "console_title" in saved
+                              else line_review.starts_with_title(title))
+                if not same_title:
+                    line_review = line_review.reopen_title(title)
             read_verdict = part_verdict if whole else independent_verdict
             reused = {
                 number: read_verdict(_object(saved[digest]), replace(draft, body=parts[number - 1]["text"]),
@@ -1456,7 +1467,7 @@ def _review(draft: Draft, revision: bool, runner: ProcessRunner,
                             f"Previous reply:\n{context.previous_reply or '(none)'}\n"
                             f"Current reply:\n{draft.body}")
         elif isinstance(context, QuestionReview):
-            draft_prompt = f"Question:\n{draft.body}\nRevision: {str(revision).lower()}"
+            draft_prompt = f"Revision: {str(revision).lower()}\nQuestion:\n{draft.body}"
             if context.console_kind:
                 standard = CONSOLE_STANDARD.read_text(encoding="utf-8")
                 _, heading, instructions = PROMPT_FILE.read_text(encoding="utf-8").partition(CONSOLE_PROMPT_HEADING)
@@ -1467,7 +1478,7 @@ def _review(draft: Draft, revision: bool, runner: ProcessRunner,
                 part_prompt = f"{standard}\n{guidance}\n{PART_REVIEW_INSTRUCTIONS}"
                 layout = f"Image layout: {context.caption_layout}\n" if context.caption_layout is not None else ""
                 draft_prompt = (f"Console text kind: {context.console_kind}\n{layout}"
-                                f"Draft:\n{draft.body}\nRevision: {str(revision).lower()}")
+                                f"Revision: {str(revision).lower()}\nDraft:\n{draft.body}")
         else:
             body = notification_body(draft.action, draft.body)
             message = notification_message(draft.action, f"Body: {body}", draft.session)

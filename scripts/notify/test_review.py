@@ -293,7 +293,9 @@ class LocalReviewTests(unittest.TestCase):
         revised_draft = replace(draft, body=reworded)
         unresolved = FakeReviewer(verdict(revised_draft, "ask", questions=["Which machine?"]))
         self.assertIsInstance(review.review_question(first, reworded, runner=unresolved), review.QuestionAwaitingFacts)
-        self.assertIn("Revision: true", unresolved.calls[-1].argv[-1])
+        prompt = unresolved.calls[-1].argv[-1]
+        self.assertIn("Revision: true", prompt)
+        self.assertTrue(prompt.endswith(f"\nRevision: true\nQuestion:\n{reworded}"), prompt)
         passed = FakeReviewer(verdict(revised_draft))
         self.assertEqual(review.review_question(first, reworded, runner=passed), review.QuestionAccepted(reworded))
         paths = list((review.state_path() / "questions").glob("*.json"))
@@ -626,31 +628,43 @@ class LocalReviewTests(unittest.TestCase):
     def test_console_question_rechecks_a_new_title_already_in_the_body(self) -> None:
         from scripts.console_text import check as console_text
 
-        title = "Retry the download?"
-        revised_title = "Keep the partial file?"
-        draft = f"{title}\n\n{revised_title}\n\nRecommended: Yes."
-        key = review.QuestionKey("demo", "download", request_key="download")
         runner = FakeReviewer(verdict(self.draft))
         real_review = review.review_question
         questions = ("Which choice do you recommend?",)
-        requests: list[QuestionReviewRequest] = []
 
         def run(key: review.QuestionKey, text: str, *, console_kind: str) -> review.QuestionOutcome:
             return real_review(key, text, runner=runner, console_kind=console_kind)
 
-        def judge(*_args: object, prompt: str, **_options: object) -> review.StructuredCall:
-            request = question_request(prompt)
-            requests.append(request)
-            asked = [ConsoleQuestionJSON(text=questions[0], quote=revised_title)]
-            return question_batch(request, questions=asked if len(requests) > 1 else ())
+        title = "Retry the download?"
+        cases = (
+            (title, "Keep the partial file?"),
+            (title, "Retry at 4 p.m. EST?"),
+            (title, "Keep the partial file? It is 4 MB."),
+            ("", "Retry at 4 p.m. EST?"),
+        )
+        for index, (previous_title, revised_title) in enumerate(cases):
+            with self.subTest(previous_title=previous_title, revised_title=revised_title):
+                draft = f"{revised_title}\n\nRecommended: Yes."
+                if previous_title:
+                    draft = f"{previous_title}\n\n{draft}"
+                key = review.QuestionKey("demo", "download", request_key=f"download-{index}")
+                requests: list[QuestionReviewRequest] = []
 
-        with (mock.patch.object(review, "review_question", side_effect=run),
-              mock.patch.object(review, "structured_call", side_effect=judge)):
-            self.assertEqual(console_text.check(draft, "question", key=key, title=title),
-                             review.QuestionAccepted(draft))
-            self.assertEqual(console_text.check(draft, "question", key=key, title=revised_title),
-                             review.QuestionAwaitingFacts(draft, questions))
-        self.assertEqual([request["draft"] for request in requests], [draft, draft])
+                def judge(*_args: object, prompt: str, **_options: object) -> review.StructuredCall:
+                    request = question_request(prompt)
+                    requests.append(request)
+                    asked = [ConsoleQuestionJSON(text=questions[0], quote=revised_title)]
+                    return question_batch(request, questions=asked if len(requests) > 1 else ())
+
+                with (mock.patch.object(review, "review_question", side_effect=run),
+                      mock.patch.object(review, "structured_call", side_effect=judge)):
+                    self.assertEqual(console_text.check(draft, "question", key=key, title=previous_title),
+                                     review.QuestionAccepted(draft))
+                    expected = (review.QuestionAwaitingFacts(draft, questions) if previous_title
+                                else review.QuestionAccepted(draft))
+                    self.assertEqual(console_text.check(draft, "question", key=key, title=revised_title),
+                                     expected)
+                self.assertEqual([request["draft"] for request in requests], [draft, draft])
 
     def test_console_question_uses_saved_approval_without_a_reviewer_binary(self) -> None:
         title = "Retry the download?"

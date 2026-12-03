@@ -1026,6 +1026,7 @@ New answers mark the navigation entry until the user visits the page.
 - `ask --ask "<one line>" [--context "<why now>"] [--item "<entry>" ...] [--recommend "<choice and why>"] [--choice "<answer>" ...] [--unit <unit>]` files a reviewed question without a reply to the user.
   The [Console text standard](../console_text_standard.md) applies to `ask` and to answers and replies from the writer.
   The fast check tests text patterns before the existing model reviewer reads the draft.
+  For a draft without separate parts, the reader gets the draft last, so it reads no tool line as draft text.
   The model checks how the parts of a structured question relate and returns a draft verdict.
   The cache reuses the saved result when the title, exact draft text, rules, date, time zone, and caption layout match.
   This applies to drafts with or without parts and to results that hold the draft.
