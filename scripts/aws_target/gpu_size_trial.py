@@ -1989,6 +1989,21 @@ class NoEligibleHanaGpuOffer:
     reason: str = 'No Hana GPU Spot offer fits the applied quota and price cap after current use'
 
 
+def hana_capacity_timeout(refused_offers: Sequence[RefusedHanaGpuOffer]) -> ValueError:
+    tried = ', '.join(f'{offer.instance_type} {offer.zone} ({offer.code})' for offer in dict.fromkeys(refused_offers))
+    if any(offer.code in CAPACITY_REFUSALS for offer in refused_offers):
+        return ValueError(f'No Hana GPU Spot offer has capacity. The worker tried {tried}')
+    reason = NoEligibleHanaGpuOffer().reason
+    if refused_offers:
+        return ValueError(f'{reason}. run-instances: {refused_offers[-1].code}. The worker tried {tried}')
+    return ValueError(reason)
+
+
+class GpuTrialStopReached(ValueError):
+    def __init__(self) -> None:
+        super().__init__('The GPU trial reached its stop time before launch')
+
+
 def next_hana_gpu_offer(offers: Sequence[EligibleHanaGpuOffer], *, excluded_regions: Sequence[str] = (),
                         refused_offers: Sequence[RefusedHanaGpuOffer] = (),
                         fits_quota: Callable[[EligibleHanaGpuOffer], bool] = lambda _: True
@@ -2111,6 +2126,18 @@ def gpu_box(folder: Path, trial_id: str, size: str, attempt: str) -> Path:
 
 def save_online_trial(path: Path, online: dict[str, object]) -> None:
     cloud_gate.save(path, {key: value for key, value in online.items() if key != 'bucket'})
+
+
+def save_hana_capacity_round(folder: Path, online: dict[str, object], outcome: str) -> None:
+    number = ledger.instant(online, 'capacity_round') if 'capacity_round' in online else 1
+    start = ledger.instant(online, 'capacity_round_start') if 'capacity_round_start' in online else 0
+    rows = ledger.rows(online, 'refused_offers') if 'refused_offers' in online else ()
+    offers = list(rows[start:])
+    if outcome == 'launched':
+        size, = string_list(online['types'])
+        offers.append({'region': online['region'], 'zone': online['selected_zone'], 'instance_type': size,
+                       'code': 'Launched'})
+    cloud_gate.save(folder / f'capacity-round-{number}.json', {'round': number, 'offers': offers, 'outcome': outcome})
 
 
 @dataclass(frozen=True)
@@ -2429,7 +2456,8 @@ class GpuTrialWorker:
                     prefix = GPU_TRIAL_REQUEST_PREFIX + str(online['trial'])
                     bucket = ledger.text(online, 'bucket')
                     lifetime_s = ledger.instant(online, 'lifetime_minutes') * 60
-                    last_stop_at = int(self.gates.clock()) + lifetime_s * len(string_list(online['types']))
+                    last_stop_at = (ledger.instant(online, 'stop_at') if 'stop_at' in online else
+                                    int(self.gates.clock()) + lifetime_s * len(string_list(online['types'])))
                     inputs = [SharedGpuInput(name, cargo if name == cargo.name else folder / name,
                                              ledger.text(hashes, name)) for name in GPU_SHARED_INPUTS]
                     with self.verified_shared_uploads(bucket, inputs, last_stop_at=last_stop_at) as uploads:
@@ -2793,6 +2821,11 @@ class GpuTrialWorker:
 
         trial_id = ledger.text(online, 'trial')
 
+        if isinstance(mode, GpuSizeComparison):
+            self.run_boxes(folder, deployment, manifest, mode, online, allowed_types,
+                           ranked_offers=(), regional_claim=regional_claim)
+            return
+
         def rank_trial_offers(request: HanaGpuRequest, excluded_regions: Sequence[str] = ()
                               ) -> tuple[EligibleHanaGpuOffer, ...] | NoEligibleHanaGpuOffer:
             prices = {size: conf.decimal(str(cap)) for size, cap in mapping(online['prices']).items() if size in allowed_types}
@@ -2803,72 +2836,92 @@ class GpuTrialWorker:
             online['ranked_offers'] = [] if isinstance(ranked, NoEligibleHanaGpuOffer) else [offer.fields() for offer in ranked]
             return ranked
 
-        ranked_offers: tuple[EligibleHanaGpuOffer, ...] = ()
-        if isinstance(mode, HanaGpuRequest):
-            if not starting_trial:
-                first_booking = next((
-                    row for row in self.gates.book.read_snapshot().gate_reservations
-                    if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == trial_id
-                ), None)
-                if first_booking is None:
-                    _ = online.pop('stop_at', None)
-                else:
-                    online['stop_at'] = first_booking.expires - HANA_EXPIRY_MARGIN_SECONDS
-            if starting_trial:
-                ranked = rank_trial_offers(mode)
-                if isinstance(ranked, NoEligibleHanaGpuOffer):
-                    raise ValueError(ranked.reason)
-                ranked_offers = ranked
-                candidate = (self.select_and_claim_gpu_offer(trial_id, mode, ranked_offers) if regional_claim
-                             else next_hana_gpu_offer(ranked_offers))
-                if isinstance(candidate, NoEligibleHanaGpuOffer):
-                    raise ValueError(candidate.reason)
-                online.update(region=candidate.region, types=[candidate.instance_type], selected_zone=candidate.zone)
-                save_online_trial(path, online)
-            elif 'ranked_offers' in online:
-                ranked_offers = tuple(EligibleHanaGpuOffer.from_fields(row) for row in ledger.rows(online, 'ranked_offers'))
+        round_number = ledger.instant(online, 'capacity_round') if 'capacity_round' in online else 1
+        refused_rows = ledger.rows(online, 'refused_offers') if 'refused_offers' in online else ()
+        refused_offers = [RefusedHanaGpuOffer.from_fields(row) for row in refused_rows]
+        round_start = ledger.instant(online, 'capacity_round_start') if 'capacity_round_start' in online else 0
+        refused_regions = list(string_list(online.get('quota_refused_regions', [])))
+        first_wait_stop = int(self.gates.clock()) + ledger.instant(online, 'lifetime_minutes') * 60
+        if not starting_trial:
+            first_booking = next((
+                row for row in self.gates.book.read_snapshot().gate_reservations
+                if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == trial_id
+            ), None)
+            if first_booking is not None:
+                online['stop_at'] = first_booking.expires - HANA_EXPIRY_MARGIN_SECONDS
+            elif 'capacity_round' not in online:
+                _ = online.pop('stop_at', None)
+
         while True:
+            if 'capacity_retry_at' in online:
+                stop_at = ledger.instant(online, 'stop_at')
+                retry_at = min(stop_at, ledger.instant(online, 'capacity_retry_at'))
+                while (remaining := retry_at - self.gates.clock()) > 0:
+                    self.gates.pause(remaining)
+                if self.gates.clock() >= stop_at:
+                    raise hana_capacity_timeout(refused_offers)
+                round_number += 1
+                round_start = len(refused_offers)
+                online.update(capacity_round=round_number, capacity_round_start=round_start)
+                del online['capacity_retry_at']
+                _ = online.pop('ranked_offers', None)
+                save_online_trial(path, online)
+
+            if 'ranked_offers' in online:
+                ranked_offers = tuple(EligibleHanaGpuOffer.from_fields(row) for row in ledger.rows(online, 'ranked_offers'))
+            elif 'region' not in online:
+                ranked = rank_trial_offers(mode, refused_regions)
+                ranked_offers = () if isinstance(ranked, NoEligibleHanaGpuOffer) else ranked
+            else:
+                ranked_offers = ()
+
+            if 'region' not in online:
+                round_refusals = refused_offers[round_start:]
+                candidate = (self.select_and_claim_gpu_offer(trial_id, mode, ranked_offers,
+                    excluded_regions=refused_regions, refused_offers=round_refusals) if regional_claim and ranked_offers else
+                    next_hana_gpu_offer(ranked_offers, excluded_regions=refused_regions, refused_offers=round_refusals))
+                if 'stop_at' in online and self.gates.clock() >= ledger.instant(online, 'stop_at'):
+                    save_hana_capacity_round(folder, online, 'stop time reached')
+                    raise hana_capacity_timeout(refused_offers)
+                if isinstance(candidate, NoEligibleHanaGpuOffer):
+                    interval = conf.read_or_repository('cloud_gate', missing_keys_from_repository=True).whole(
+                        'hana_gpu_capacity_retry_s')
+                    if 'stop_at' not in online:
+                        online['stop_at'] = first_wait_stop
+                    online.update(capacity_round=round_number, capacity_retry_at=math.ceil(self.gates.clock() + interval))
+                    save_hana_capacity_round(folder, online, 'no eligible offer')
+                    save_online_trial(path, online)
+                    continue
+                online.update(region=candidate.region, types=[candidate.instance_type], selected_zone=candidate.zone)
+                if refused_offers or round_number > 1:
+                    attempt = gpu_attempt_id(trial_id, candidate.instance_type, candidate.region, candidate.zone)
+                    online['selected_attempt'] = (attempt if round_number == 1 else
+                                                  hashlib.sha256(f'{attempt}:{round_number}'.encode()).hexdigest())
+                save_online_trial(path, online)
+
             try:
                 self.run_boxes(folder, deployment, manifest, mode, online, allowed_types,
                                ranked_offers=ranked_offers, regional_claim=regional_claim)
                 return
+            except GpuTrialStopReached as error:
+                save_hana_capacity_round(folder, online, 'stop time reached')
+                if 'capacity_round' in online or refused_offers:
+                    raise hana_capacity_timeout(refused_offers) from error
+                raise
             except cloud_gate.AwsServiceFailure as error:
-                if (not isinstance(mode, HanaGpuRequest) or not error.first_attempt
-                        or error.code not in HANA_GPU_OFFER_REFUSALS):
+                if not error.first_attempt or error.code not in HANA_GPU_OFFER_REFUSALS:
                     raise
-                refused_rows = ledger.rows(online, 'refused_offers') if 'refused_offers' in online else ()
-                refused_offers = [RefusedHanaGpuOffer.from_fields(row) for row in refused_rows]
                 size, = string_list(online['types'])
                 refusal = RefusedHanaGpuOffer(ledger.text(online, 'region'), ledger.text(online, 'selected_zone'),
                                              size, error.code)
-                if refusal not in refused_offers:
+                if refusal not in refused_offers[round_start:]:
                     refused_offers.append(refusal)
                     online['refused_offers'] = [asdict(offer) for offer in refused_offers]
-                refused_regions = list(string_list(online.get('quota_refused_regions', [])))
                 if error.code in SPOT_QUOTA_REFUSALS and refusal.region not in refused_regions:
-                    online['selected_attempt'] = online_gpu_attempt_id(online, size)
                     refused_regions.append(refusal.region)
                     online['quota_refused_regions'] = refused_regions
-                save_online_trial(path, online)
-                if 'stop_at' in online and self.gates.clock() >= ledger.instant(online, 'stop_at'):
-                    raise ValueError('The GPU trial reached its stop time before launch') from error
-                if 'ranked_offers' not in online:
-                    ranked = rank_trial_offers(mode, refused_regions)
-                    if not isinstance(ranked, NoEligibleHanaGpuOffer):
-                        ranked_offers = ranked
-                    save_online_trial(path, online)
-                candidate = (self.select_and_claim_gpu_offer(trial_id, mode, ranked_offers,
-                    excluded_regions=refused_regions, refused_offers=refused_offers) if regional_claim else
-                    next_hana_gpu_offer(ranked_offers, excluded_regions=refused_regions, refused_offers=refused_offers))
-                if isinstance(candidate, NoEligibleHanaGpuOffer):
-                    if any(offer.code in CAPACITY_REFUSALS for offer in refused_offers):
-                        tried = ', '.join(f'{offer.instance_type} {offer.zone} ({offer.code})' for offer in refused_offers)
-                        raise ValueError(f'No Hana GPU Spot offer has capacity. The worker tried {tried}') from error
-                    raise
-                attempt = gpu_attempt_id(ledger.text(online, 'trial'), candidate.instance_type,
-                                         candidate.region, candidate.zone)
-                online.update(region=candidate.region, types=[candidate.instance_type], selected_zone=candidate.zone,
-                              selected_attempt=attempt)
+                for key in ('region', 'types', 'selected_zone', 'selected_attempt'):
+                    _ = online.pop(key, None)
                 save_online_trial(path, online)
 
     def run_boxes(self, folder: Path, deployment: dict[str, object], manifest: dict[str, object],
@@ -2947,7 +3000,7 @@ class GpuTrialWorker:
             planned_now = int(self.gates.clock())
             planned_stop = saved_stop if saved_stop is not None else planned_now + lifetime - stop_margin_s
             if planned_stop <= planned_now:
-                raise ValueError('The GPU trial reached its stop time before launch')
+                raise GpuTrialStopReached()
             self.refresh_shared_inputs(folder, online, manifest, stop_at=planned_stop,
                                        last_stop_at=planned_stop + (len(sizes) - index - 1) * lifetime,
                                        lifetime_s=lifetime)
@@ -2964,7 +3017,7 @@ class GpuTrialWorker:
             expires = saved_stop if saved_stop is not None else now + lifetime
             stop_at = expires - stop_margin_s
             if stop_at <= now:
-                raise ValueError('The GPU trial reached its stop time before launch')
+                raise GpuTrialStopReached()
             for name, expiration in input_expirations.items():
                 if expiration <= stop_at:
                     raise ValueError(f'The GPU trial input {name} expires before the box can stop. Prepare a new GPU trial.')
@@ -3006,6 +3059,8 @@ class GpuTrialWorker:
                 cloud_gate.save(box / 'outcome.json', {'status': 'budget stop', 'reason': reason})
                 print('GPU size trial stopped: ' + reason, flush=True)
                 cloud_gate.save(folder / 'online-result.json', {'trial': online['trial'], 'status': 'budget stop', 'reason': reason})
+                if isinstance(mode, HanaGpuRequest):
+                    save_hana_capacity_round(folder, online, 'budget stop')
                 return
             if isinstance(mode, HanaGpuRequest) and 'stop_at' not in online:
                 online['stop_at'] = decision.reservation.expires - HANA_EXPIRY_MARGIN_SECONDS
@@ -3031,7 +3086,7 @@ class GpuTrialWorker:
                 if isinstance(offer, str):
                     raise ValueError('The selected Hana GPU Spot price is unavailable or above the cap')
                 if self.gates.clock() >= stop_at:
-                    raise ValueError('The GPU trial reached its stop time before launch')
+                    raise GpuTrialStopReached()
                 zone = ledger.text(subnet, 'zone')
                 location: dict[str, object] = {'region': region, 'zone': zone}
                 launch_path = box / 'launch.json'
@@ -3065,6 +3120,7 @@ class GpuTrialWorker:
                     if 'launched_at' not in report:
                         self.launch_times.pending = PendingGpuLaunchTime(launch_path, region, instance, report)
                     if isinstance(mode, HanaGpuRequest):
+                        save_hana_capacity_round(folder, online, 'launched')
                         self.collect_nextest(box, request, online, poll_seconds, instance=instance)
                     else:
                         self.collect(folder, box, request, online, poll_seconds)

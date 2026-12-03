@@ -1848,6 +1848,8 @@ class GpuOnlineTests(CostFixture):
         override_fixture_settings(conf.path('cloud_gate'), """spot_candidate_regions=us-east-1 us-east-2 us-west-2
 hana_gpu_instance_types=g4dn.2xlarge g6.2xlarge
 hana_gpu_spot_max_usd_per_hour={"g4dn.2xlarge":0.75,"g6.2xlarge":0.98}
+# whole: 1..
+hana_gpu_capacity_retry_s=60
 hana_cpu_spot_max_usd_per_hour={"c7a.4xlarge":0.25}
 hana_gpu_lifetime_minutes=90
 gpu_size_trial_limit_usd=6
@@ -2889,6 +2891,24 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertNotIn('put-object', retry_events)
         self.assertNotIn('describe-spot-instance-requests', self.fake.events)
 
+        self.fake.launch_errors[second, size] = (
+            'An error occurred (InsufficientInstanceCapacity) when calling the RunInstances operation: fixture')
+        event_start = len(self.fake.events)
+        request_start = len(self.fake.launch_requests)
+
+        def restore_capacity(seconds: float) -> None:
+            if seconds == conf.read('cloud_gate').whole('hana_gpu_capacity_retry_s'):
+                del self.fake.launch_errors[second, size]
+            self.fake.pause(seconds)
+
+        with mock.patch.object(self.worker.gates, 'pause', new=restore_capacity):
+            code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
+        self.assertEqual(code, 0, errors)
+        self.assertEqual([request[0] for request in self.fake.launch_requests[request_start:]],
+                         [first, second, second])
+        events = self.fake.events[event_start:]
+        self.assertNotIn('get-service-quota:' + first, events[events.index('run-instances') + 1:])
+
     def add_nextest_zone(self, zone: str) -> None:
         regional = next(row for row in ledger.rows(self.deployment, 'regions') if row['region'] == self.fake.region)
         subnet = 'subnet-' + zone
@@ -2908,12 +2928,13 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         refusal = 'An error occurred (InsufficientInstanceCapacity) when calling the RunInstances operation: fixture'
         upload = self.worker.artifacts
         cases = (
-            ('next zone', (cheapest,), (next_zone,), 0),
-            ('next type', (cheapest, next_zone), (next_type,), 0),
-            ('no offer left', (cheapest, next_zone, next_type), (), 0),
-            ('shorter poll window', (cheapest,), (next_zone,), 600),
+            ('next zone', (cheapest,), (next_zone,), 0, False),
+            ('next type', (cheapest, next_zone), (next_type,), 0, False),
+            ('no offer left', (cheapest, next_zone, next_type), (), 0, False),
+            ('shorter poll window', (cheapest,), (next_zone,), 600, False),
+            ('capacity returns', (cheapest, next_zone, next_type), (next_type,), 0, True),
         )
-        for name, refused_offers, launched_offers, retry_delay in cases:
+        for name, refused_offers, launched_offers, retry_delay, retry_round in cases:
             with self.subTest(case=name):
                 self.fake.objects.clear()
                 self.fake.launch_errors.clear()
@@ -2923,16 +2944,35 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 booking_start = len(self.book.read_snapshot().gate_reservations)
                 event_start = len(self.fake.events)
                 uploads = self.fake.events.count('put-object')
+                initial_prices = {offer: self.fake.zone_prices[region, offer].copy() for offer in (first, second)}
+                capacity_pauses: list[float] = []
+                interval = conf.read('cloud_gate').whole('hana_gpu_capacity_retry_s')
+                expected_pause = interval if launched_offers else 5
 
                 def upload_after_refusal(folder: Path, online: dict[str, object]) -> None:
                     upload(folder, online)
+                    if not launched_offers and online['types'] == [second]:
+                        self.fake.now = ledger.instant(online, 'stop_at') - expected_pause
                     if retry_delay and online['selected_zone'] == zone_b:
                         self.fake.pause(retry_delay)
                         override_fixture_settings(conf.path('cloud_gate'),
                             'gpu_size_trial_gp3_usd_per_gib_month_by_region=' + json.dumps({region: 0.111}))
 
-                with mock.patch.object(self.worker, 'artifacts', new=upload_after_refusal):
+                def pause(seconds: float) -> None:
+                    if seconds == expected_pause and (retry_round or not launched_offers):
+                        capacity_pauses.append(seconds)
+                        bookings = self.book.read_snapshot().gate_reservations[booking_start:]
+                        self.assertTrue(all(isinstance(row.state, ledger.GateAbsent) for row in bookings))
+                        if retry_round:
+                            self.fake.launch_errors.clear()
+                            self.fake.zone_prices[region, second][zone_a] = Decimal('.1')
+                    self.fake.pause(seconds)
+
+                with (mock.patch.object(self.worker, 'artifacts', new=upload_after_refusal),
+                      mock.patch.object(self.worker.gates, 'pause', new=pause)):
                     code, _, errors = self.nextest_cli((first, second), ('--test', 'shader_variants'))
+                for size, prices in initial_prices.items():
+                    self.fake.zone_prices[region, size] = prices
 
                 self.assertEqual(code, 0 if launched_offers else trial.NEXTEST_INFRASTRUCTURE_EXIT, errors)
                 requests = self.fake.launch_requests[request_start:]
@@ -2941,8 +2981,9 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 first_launch = self.fake.events.index('run-instances', event_start)
                 self.assertEqual(self.fake.events[event_start:first_launch].count('describe-instance-type-offerings'), 2)
                 retry_events = self.fake.events[first_launch + 1:]
-                self.assertNotIn('describe-instance-type-offerings', retry_events)
-                self.assertEqual(retry_events.count('describe-spot-price-history'), len(requests) - 1)
+                extra_reads = 2 if retry_round else 0
+                self.assertEqual(retry_events.count('describe-instance-type-offerings'), extra_reads)
+                self.assertEqual(retry_events.count('describe-spot-price-history'), len(requests) - 1 + extra_reads)
                 bookings = self.book.read_snapshot().gate_reservations[booking_start:]
                 attempts = [booking.attempt for booking in bookings]
                 self.assertEqual(attempts, [request[3] for request in requests])
@@ -2962,6 +3003,23 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                     self.assertIn('No Hana GPU Spot offer has capacity', errors)
                     for size, zone in refused_offers:
                         self.assertIn(f'{size} {zone} (InsufficientInstanceCapacity)', errors)
+                if retry_round or not launched_offers:
+                    self.assertEqual(capacity_pauses, [expected_pause])
+                    self.assertEqual(len({booking.expires for booking in bookings}), 1)
+                    trial_folder = trial.trial_root() / ledger.text(self.fake.manifest, 'trial')
+                    progress = trial.read_json(trial_folder / 'capacity-round-1.json')
+                    self.assertEqual([(row['instance_type'], row['zone'], row['code'])
+                                      for row in ledger.rows(progress, 'offers')],
+                                     [(size, zone, 'InsufficientInstanceCapacity') for size, zone in refused_offers])
+                    if retry_round:
+                        progress = trial.read_json(trial_folder / 'capacity-round-2.json')
+                        self.assertEqual([(row['instance_type'], row['zone'], row['code'])
+                                          for row in ledger.rows(progress, 'offers')],
+                                         [(next_type[0], next_type[1], 'Launched')])
+                    prefix = trial.GPU_TRIAL_REQUEST_PREFIX + trial_folder.name + '/'
+                    self.assertEqual([key for key in self.fake.put_keys if key.startswith(prefix)],
+                                     [prefix + 'payload.tar', prefix + 'manifest.json'])
+                    self.assertEqual(self.fake.events[event_start:first_launch].count('put-object'), 5)
                 self.assertEqual(self.fake.events.count('put-object') - uploads, 5)
 
     def test_hana_resumes_after_a_saved_capacity_refusal(self) -> None:
@@ -3747,6 +3805,31 @@ sys.exit(status)
         self.assertIn('applied quota and price cap', errors)
         self.assertEqual(self.fake.launches, [])
         self.assertEqual(self.fake.objects, {})
+
+        started = self.fake.now
+        interval = conf.read('cloud_gate').whole('hana_gpu_capacity_retry_s')
+        delays: list[float] = []
+
+        def lower_price(seconds: float) -> None:
+            delays.append(seconds)
+            self.assertEqual(self.book.read_snapshot().gate_reservations, [])
+            self.assertEqual(self.fake.objects, {})
+            self.fake.live_prices[self.fake.region, size] = Decimal('.44')
+            self.fake.pause(seconds)
+
+        with mock.patch.object(self.worker.gates, 'pause', new=lower_price):
+            code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
+
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(delays, [interval])
+        booking, = self.book.read_snapshot().gate_reservations
+        trial_id = ledger.text(self.fake.manifest, 'trial')
+        box = trial.gpu_box(trial.trial_root() / trial_id, trial_id, size, booking.attempt)
+        self.assertEqual(ledger.instant(trial.read_json(box / 'request.json'), 'started'), int(started) + interval)
+        lifetime = conf.read('cloud_gate').whole('hana_gpu_lifetime_minutes') * 60
+        self.assertEqual(booking.expires, int(started) + lifetime + trial.HANA_EXPIRY_MARGIN_SECONDS)
+        first_launch = self.fake.events.index('run-instances:' + size)
+        self.assertEqual(self.fake.events[:first_launch].count('put-object'), 5)
 
     def test_hana_nextest_failure_and_invalid_results_terminate_the_box(self) -> None:
         size = 'g6.2xlarge'

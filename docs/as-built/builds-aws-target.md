@@ -2266,6 +2266,12 @@ The executor captures the caller tree and sends the commit to the GPU worker.
 The worker returns the exit status and both output streams.
 Cancellation stops the assigned GPU service and starts cleanup.
 The GPU service can continue until the trial expires if only the runner dies.
+When Spot capacity is unavailable, the worker checks prices and quota again after `hana_gpu_capacity_retry_s` seconds.
+It keeps the prepared trial and reuses its uploaded inputs.
+It refreshes shared inputs when their validity does not cover the planned box stop.
+The first booking fixes the stop time for all later attempts. A wait before the first booking uses the same lifetime limit.
+The worker closes each refused booking before it waits. It excludes regions that return a Spot quota refusal.
+Each `capacity-round-<number>.json` file records the offers and codes from one round.
 The guest shuts down by the booking start time plus `hana_gpu_lifetime_minutes`.
 The expiry job uses the same deadline. The reservation allows 67 additional minutes for delivery and retries.
 The queue retains the claim until cleanup confirms termination or the ledger confirms that all bookings for the trial are closed.
