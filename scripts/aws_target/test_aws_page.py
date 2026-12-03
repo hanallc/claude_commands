@@ -491,7 +491,8 @@ class AwsCombinedTableTests(PageCostFixture):
         return aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
 
     def run_browser_checks(self, query: str, checks: str, *, blocked: bool = False,
-                           quota_history: tuple[dict[str, object], ...] = (), no_offer: str = '') -> None:
+                           quota_history: tuple[dict[str, object], ...] = (), no_offer: str = '',
+                           window_size: tuple[int, int] = (760, 1000)) -> None:
         page = self.fixture_page(blocked=blocked, quota_history=quota_history, no_offer=no_offer)
         probe = """<script>
 (async () => {
@@ -508,7 +509,7 @@ class AwsCombinedTableTests(PageCostFixture):
 })();
 </script>"""
         _ = page.write_text(page.read_text().replace('</body>', probe + '</body>', 1))
-        dom = published_page_dom(page.as_uri() + query, (760, 1000))
+        dom = published_page_dom(page.as_uri() + query, window_size)
         marker = re.search(r'<p id="table-checks">(.*?)</p>', dom)
         assert marker is not None, 'The browser must finish the table checks.'
         self.assertEqual(unescape(marker[1]), 'passed')
@@ -686,13 +687,24 @@ class AwsCombinedTableTests(PageCostFixture):
     def test_empty_price_table_names_the_region_filter_and_restores_all(self) -> None:
         self.run_browser_checks("", """
     const click = selector => document.querySelector(selector).click();
-    click("#regions button:last-child");
+    const toggle = document.querySelector("#region-toggle");
+    const popup = document.querySelector("#regions");
+    const summary = () => document.querySelector("#region-summary").textContent;
+    const count = () => document.querySelector("#region-count").textContent;
+    const open = () => !popup.hidden && toggle.getAttribute("aria-expanded") === "true";
+    check(popup.hidden && summary() === "All 4 regions", "The region button summarizes the default choice");
+    toggle.click();
+    check(open() && count() === "4 of 4 chosen", "The button opens the region popup with the count");
+    click("#region-actions button:last-child");
+    check(open() && summary() === "0 of 4 regions" && count() === "0 of 4 chosen",
+          "None updates the count and keeps the popup open");
     const table = () => document.querySelector("#price-table table");
     const empty = () => table().querySelector("[data-empty-result]");
     const message = () => empty().querySelector('[role="status"]').textContent;
     check(message() === "No item matches Regions: none.",
           "The empty table names the region filter");
     click("#show [data-measure='quota']");
+    check(popup.hidden && toggle.getAttribute("aria-expanded") === "false", "Outside clicks close the region popup");
     click("#runs-chips [data-scope='both']");
     check(message().includes("Show:") && message().includes("Runs: Both"),
           "The empty Standard table names the Show and Runs filters");
@@ -711,6 +723,122 @@ class AwsCombinedTableTests(PageCostFixture):
     check(params.get("show") === "spot,cost,quota", "Show all items restores all Show choices");
     check(params.get("types") === "standard", "Show all items restores Standard types");
     check(params.get("runs") === "gate", "Show all items restores the Gates run scope");
+    toggle.click();
+    const region = popup.querySelector("[data-region='us-east-1']");
+    region.focus();
+    region.click();
+    check(summary() === "3 of 4 regions" && count() === "3 of 4 chosen", "A region chip updates the count");
+    region.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", bubbles: true}));
+    check(popup.hidden && document.activeElement === toggle, "Escape closes the popup and focuses the region button");
+    toggle.click();
+    click("#region-actions button:first-child");
+    check(summary() === "All 4 regions" && table().tBodies[0].rows.length === 3,
+          "All in the popup restores the regions");
+    region.focus();
+    const none = document.querySelector("#region-actions button:last-child");
+    none.focus();
+    check(open() && document.activeElement === none, "The popup stays open as focus moves inside it");
+    const outside = document.querySelector("#types button");
+    outside.focus();
+    check(popup.hidden && toggle.getAttribute("aria-expanded") === "false" && document.activeElement === outside,
+          "Focus moving outside closes the popup and stays on the next control");
+""")
+
+    def test_region_popup_scrolls_the_chips_and_keeps_the_footer_in_view(self) -> None:
+        self.run_browser_checks("", """
+    const payload = document.getElementById("aws-gate-time-data");
+    const refreshed = JSON.parse(payload.textContent);
+    refreshed.regions.push("us-west-2", "eu-central-1", "eu-north-1", "eu-south-1", "eu-south-2", "eu-west-2",
+      "eu-west-3", "ap-northeast-1", "ap-northeast-2", "ap-northeast-3", "ap-south-1",
+      "ap-southeast-1", "ap-southeast-2", "ca-central-1", "sa-east-1");
+    payload.textContent = JSON.stringify(refreshed);
+    window.fetch = async () => ({ok: true, text: async () => document.documentElement.outerHTML});
+    await loadAws();
+    measurePageActions();
+    const header = document.querySelector(".page-top .page-title");
+    const anchor = document.querySelector("nav.regions .filter-row");
+    const rect = element => element.getBoundingClientRect();
+    const viewportBottom = document.documentElement.clientHeight;
+    const targetTop = (viewportBottom - rect(anchor).height + rect(header).bottom / 2) / 2;
+    scrollBy(0, rect(anchor).top - targetTop);
+    const below = viewportBottom - rect(anchor).bottom;
+    check(rect(anchor).top > below && rect(anchor).top - rect(header).bottom < below,
+          "Only the space below the anchor is larger when the frozen header is excluded");
+    document.getElementById("region-toggle").click();
+    const popup = document.getElementById("regions");
+    const chips = document.getElementById("region-chips");
+    const footer = document.querySelector(".region-footer");
+    const last = chips.lastElementChild;
+    const bottom = element => rect(element).bottom;
+    const footerBottom = bottom(footer);
+    check(rect(popup).top >= bottom(anchor) && bottom(popup) <= viewportBottom,
+          "The popup fits below the anchor in the short viewport");
+    for (const control of popup.querySelectorAll("h3, #region-count, #region-actions button")) {
+      const box = rect(control);
+      const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+      check(box.top >= bottom(header) && box.bottom <= viewportBottom && control.contains(hit),
+            `${control.textContent} is visible below the frozen header`);
+    }
+    check(chips.scrollHeight > chips.clientHeight && bottom(last) > bottom(chips),
+          "The last chip starts below the scroll area");
+    check(chips.scrollWidth === chips.clientWidth, "The chips fit without horizontal scrolling");
+    chips.scrollTop = chips.scrollHeight;
+    check(chips.scrollTop > 0 && bottom(last) <= bottom(chips) + 1 && bottom(footer) === footerBottom,
+          "Scrolling reaches the last chip while the footer stays in place");
+""", window_size=(390, 330))
+
+    def test_region_chips_show_an_outside_focus_ring_in_both_selection_states(self) -> None:
+        self.run_browser_checks("", """
+    document.getElementById("region-toggle").click();
+    const chips = document.getElementById("region-chips");
+    const first = chips.firstElementChild;
+    const last = chips.lastElementChild;
+    last.click();
+    const checkRing = (chip, selected) => {
+      chip.focus();
+      check(chip.matches(":focus-visible") && chip.getAttribute("aria-pressed") === selected,
+            `The chip has keyboard focus with aria-pressed=${selected}`);
+      const style = getComputedStyle(chip);
+      const offset = parseFloat(style.outlineOffset);
+      const width = parseFloat(style.outlineWidth);
+      const ring = offset + width;
+      check(style.outlineStyle === "solid" && width >= 2 && offset > 0 &&
+            style.outlineColor === getComputedStyle(document.body).color,
+            "Keyboard focus uses the page text color outside the chip");
+      const box = chip.getBoundingClientRect();
+      const clip = chips.getBoundingClientRect();
+      check(box.left - ring >= clip.left && box.right + ring <= clip.right &&
+            box.top - ring >= clip.top && box.bottom + ring <= clip.bottom,
+            "The chip scroll area shows the full focus ring");
+    };
+    for (const theme of ["light", "dark", "contrast"]) {
+      document.documentElement.dataset.theme = theme;
+      checkRing(first, "true");
+      checkRing(last, "false");
+    }
+""", window_size=(1400, 1100))
+
+    def test_region_refresh_keeps_focus_in_the_open_popup(self) -> None:
+        self.run_browser_checks("", """
+    const toggle = document.getElementById("region-toggle");
+    const popup = document.getElementById("regions");
+    const region = () => popup.querySelector("[data-region='us-east-1']");
+    const payload = document.getElementById("aws-gate-time-data");
+    const refreshed = JSON.parse(payload.textContent);
+    const refresh = async regions => {
+      payload.textContent = JSON.stringify({...refreshed, regions});
+      window.fetch = async () => ({ok: true, text: async () => document.documentElement.outerHTML});
+      await loadAws();
+    };
+    toggle.click();
+    const original = region();
+    original.focus();
+    await refresh([...refreshed.regions, "us-west-2"]);
+    check(!popup.hidden && !original.isConnected && document.activeElement === region(),
+          "Refresh focuses the replacement for the same region");
+    await refresh(refreshed.regions.filter(name => name !== "us-east-1"));
+    check(!popup.hidden && toggle.getAttribute("aria-expanded") === "true" && document.activeElement === popup,
+          "Refresh focuses the open popup when the region disappears");
 """)
 
     def test_default_table_marks_and_shared_filters(self) -> None:
@@ -1380,6 +1508,10 @@ class Element {
 const launchState = new Element();
 launchState.append(new Element());
 ids.set("launch-state", launchState);
+const regions = new Element();
+regions.hidden = true;
+ids.set("regions", regions);
+ids.set("region-chips", regions.appendChild(new Element()));
 function parse(html) {
   return {getElementById(id) {
     if (id === "quota-requests") {
