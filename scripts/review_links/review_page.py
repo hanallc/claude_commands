@@ -3721,7 +3721,7 @@ function reviewQueue(entry,now){
 }
 function rowShows(entry,type){
  if(entry.actionStatus==='withdrawn') return [];
- if(type==='response' && entry.answering) return ['open'];
+ if(entry.answering && (type==='' || type==='response')) return ['open'];
  const queue=questionQueue(reviewQueues[entry.state],entry.unreadAnswer,false,false,false);
  return [showsForQueue[queue]];
 }

@@ -7167,11 +7167,12 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         validating_keys = ['page-owner/C1']
         waiting_investigation = f'investigation/{waiting.owner}/{waiting.id}'
         done_key = f'investigation/{finished.owner}/{finished.id}'
-        open_keys = ['page-owner/C2', 'page-owner/C3', question, f'investigation/{ready.owner}/{ready.id}', *proposals]
+        open_keys = ['page-owner/C2', 'page-owner/C3', waiting_change, question,
+                     f'investigation/{ready.owner}/{ready.id}', *proposals]
         expected = {'open':open_keys, 'Done':[],
                     'validationKey':validating_keys[0], 'doneKey':done_key,
                     'waitingInvestigation':waiting_investigation, 'waitingChange':waiting_change,
-                    'all':open_keys+validating_keys+[waiting_investigation, waiting_change]}
+                    'all':open_keys+validating_keys+[waiting_investigation]}
         pages = browser_pages(review_page.build_snapshot(self.root), [show for show, _ in review_page.SHOWS],
                               track_refresh=True)
         setup = r"""<script>
@@ -7215,7 +7216,7 @@ window.fetch=async(url,options)=>{
   check(noMountedKey(EXPECTED.waitingInvestigation),'F064: Open does not mount the Waiting investigation');
   check(noMountedState('Done'),'F064: the initial Open view mounts no Done rows');
   check(noMountedKey(EXPECTED.validationKey),'Open must not mount the active check.');
-  check(count('open')?.textContent==='6' && count('Done')?.textContent==='0' && count('all')?.textContent==='9',
+  check(count('open')?.textContent==='7' && count('Done')?.textContent==='0' && count('all')?.textContent==='9',
     'F001: All counts the active checks outside Open.');
   check(getComputedStyle(chip('all')).opacity==='1','A nonzero All chip has full opacity.');
   const search=document.querySelector('#list-search');
@@ -7304,7 +7305,7 @@ window.fetch=async(url,options)=>{
   check(selected('Done') && new URLSearchParams(location.hash.slice(1)).get('show')==='Done',
     'A Show chip changes the pressed state and address.');
   check(exactKeys('Done'),'Done selects only completed actions.');
-  check(['all','open','Done'].map(value=>count(value)?.textContent).join('|')==='9|6|0',
+  check(['all','open','Done'].map(value=>count(value)?.textContent).join('|')==='9|7|0',
     'Show counts exclude the completed investigation.');
   await showReview();
   check(selected('Done') && new URL(window.refreshRequests.at(-1),location.href).searchParams.has('version'),
@@ -7323,7 +7324,7 @@ window.fetch=async(url,options)=>{
     'Open retains the two decision rows after a Show load');
   }
   chip('all')?.click();await flush();await flush();
-  check(['all','open','Done'].map(value=>count(value)?.textContent).join('|')==='9|6|0' &&
+  check(['all','open','Done'].map(value=>count(value)?.textContent).join('|')==='9|7|0' &&
     [...document.querySelectorAll('[data-filter-row="show"] [data-filter-value] b')].every(number=>!number.hidden),
     'All supplies the count for every Show chip');
   const rows=[...document.querySelectorAll('[data-review] [data-filter-row]')];
@@ -7381,8 +7382,7 @@ window.fetch=async(url,options)=>{
    const loadedShow=new Promise(resolve=>legacyShow.addEventListener('load',resolve,{once:true}));
    document.body.append(legacyShow);await loadedShow;await flush();await flush();
    const legacyPage=legacyShow.contentDocument;
-   check(selected('open',legacyPage) &&
-    [...legacyPage.querySelectorAll('[data-list-item]')].filter(row=>!row.hidden).every(row=>row.dataset.state==='Open') &&
+   check(selected('open',legacyPage) && exactKeys('open',legacyPage) &&
     new URLSearchParams(legacyShow.contentWindow.location.hash.slice(1)).get('show')==='open',
     'the legacy Show spelling opens Open: '+spelling);
    legacyShow.remove();
@@ -7708,6 +7708,38 @@ window.fetch=async(url,options)=>{
             'SAVED_RESPONSE', saved_response)
         page = markup.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>', 1)
         self.assertEqual(self.firefox_probe_results(page.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_pending_followup_counts_and_shows_under_all_and_answers_in_open(self) -> None:
+        key = self.file_response(self.ready_submission_recipient().id)
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        body = self.card_body(cache.get(), key, 'question', 'Can I use the wide layout on a phone?')
+        _ = cache.save(body, self.status)
+        records = [item for item in review_items.read(self.root) if item.key == key]
+        with patch.object(review_items, 'read', return_value=records):
+            markup = browser_markup(self.root)
+        probe = r'''<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+ const review=document.querySelector('[data-review]');
+ const type=value=>review.querySelector('[data-filter-row="type"] [data-filter-value="'+value+'"]');
+ try{
+  for(const value of ['response','all']){
+   const button=type(value);
+   check(button.querySelector('b').textContent==='1',value+' counts the pending follow-up before selection.');
+   button.click();
+   const rows=[...review.querySelectorAll('[data-list-item]:not([hidden])')];
+   check(button.getAttribute('aria-pressed')==='true' && review.dataset.show==='open',
+    value+' keeps Open selected.');
+   check(button.querySelector('b').textContent==='1',value+' counts the pending follow-up after selection.');
+   check(rows.length===1 && rows[0].dataset.key===FOLLOWUP_KEY && rows[0].dataset.state==='Waiting',
+    value+' shows the pending follow-up.');
+  }
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>'''.replace('FOLLOWUP_KEY', json.dumps(key))
+        page = markup.replace('</body>', probe+'</body>').encode()
+        self.assertEqual(self.firefox_probe_results(page, width=1280), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_each_review_chip_counts_the_rows_after_its_click(self) -> None:
