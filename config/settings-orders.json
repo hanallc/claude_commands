@@ -37,7 +37,7 @@
     "gpu_size_trial_spot_max_usd_per_hour": 80,
     "hana_gpu_instance_types": 83,
     "hana_gpu_route_enabled": 3,
-    "hana_gpu_spot_max_usd_per_hour": 77,
+    "hana_gpu_spot_max_usd_per_hour": 84,
     "instance_types.default": 62,
     "max_gate_minutes": 37
   },
