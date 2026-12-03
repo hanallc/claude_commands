@@ -118,8 +118,15 @@ An interrupted command with the same words resumes the filing until it prints th
 
 Run `the_list.py model-move` from the Morty session to see what the item model move (item 941) changes.
 It is a dry run and writes no record. It counts the state renames and lists each open item that needs a check:
-a Needs me item without a sentence, a Working item without an owner or an ETA (a date, or `Waiting for nate`),
+a Needs me item without a sentence, a Working item without an owner or ETA (a date or `No ETA yet`),
 a Blocked item without item numbers, an Efficiency item without the tag `efficiency`, and each tag that goes away.
+
+Run `the_list.py eta-move` from the Morty session to preview the ETA changes and requests.
+Use `--write` to change the retired ETA words and send one request to each owner.
+The move keeps marks and old log entries.
+
+Clear Paused with `update --clear-mark Paused` or **Unpause** in Studio.
+Without an explicit ETA, the tool saves `No ETA yet` and asks the owner to name a new ETA.
 
 Run `the_list.py move-review-waits` from the Morty session to move open Waiting and Validating Review records.
 The command retains the native record and adds `moved to List item <n>` to its log.
@@ -144,7 +151,7 @@ Any staff session can run the queue commands. The item log names the caller.
 - `the_list.py move <item> --before <item>` changes the order. Both items are Queued for the same owner.
   The move writes only the order file.
 - `the_list.py start <item> --eta <eta> [--work-group <branch>]` sets Working and takes the item out of the order.
-  The ETA can be `No time yet` here. `the_list.py update` still refuses a Working item with that ETA.
+  Both `start` and `update` accept `No ETA yet` for a Working item.
 - `the_list.py update` refuses a move to Queued and names the queue command.
 - `the_list.py queue --owner <staff id> [--json]` reads the queue. It needs no staff session.
   The read lists Working items, then Queued items in queue order, then New items.

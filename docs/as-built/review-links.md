@@ -2590,7 +2590,7 @@ After Unlink, a fading Undo line takes the place of the row.
 The last row of the table links another item (List 1089).
 Type a number or words, choose a match, choose Related or After, and select **Link**.
 The **Link** button has a border, and its right edge lines up with the Unlink buttons.
-The ETA column fits `No time yet` on one line.
+The ETA column fits `No ETA yet` on one line. A Paused item shows a dash.
 The matches come from the page rows, without the item and its links.
 `the_list.save_link_item` saves the link. It refuses the item itself, an item already linked and a missing item.
 The **Order** choice makes a link **Related** or **After** (List 941).
@@ -3222,7 +3222,7 @@ It has three parts in this order: Working, Queued and New. An empty part does no
 
 Each action posts the signed List action body with one of the actions `queue-bottom`, `queue-top`, `queue-move` and `queue-start`.
 `queue-move` puts the item before the item named in the words, or at the end when the words are empty.
-**Start now** is one click (morty, Dec 1). An item with no date ETA starts with the ETA **No time yet**.
+**Start now** gives an item without a date the ETA **No ETA yet**.
 Start now sends the owner the words `Studio: nate started item N from your queue.`
 When the item has no time, the words also ask the owner to set an ETA with `the_list.py update`.
 A failed save shows its reason in the queue head and reads the queue again.
@@ -3598,7 +3598,7 @@ It marks the item read and keeps open List questions.
 It closes open asks that name the picture id and keeps other asks open.
 An answer clears the Needs me mark and keeps the work state.
 Feedback changes Delivered to Working. Approval leaves Delivered for the producer to close.
-The answer clears a Waiting for nate ETA unless it approves a Delivered item.
+The answer keeps the existing ETA.
 The server sends the answer to the item's saved producer and the picture owner.
 One staff id receives one message if it serves both roles.
 The server resolves each recipient to its current session at each try.

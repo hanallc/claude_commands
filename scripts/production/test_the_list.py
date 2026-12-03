@@ -452,14 +452,14 @@ class TheListTests(unittest.TestCase):
 
     def test_image_answer_retry_keeps_the_original_producer_and_a_later_state(self) -> None:
         item = self.add(changes={"producer": BOB.id, "state": the_list.ItemState.WORKING, "marks": frozenset({the_list.ItemMark.NEEDS_ME}),
-                                 "eta": the_list.EtaStatus.WAITING_FOR_NATE, "next_step": "Check the results."})
+                                 "eta": the_list.EtaStatus.NO_ETA_YET, "next_step": "Check the results."})
         key = "review:" + "a" * 64
         words = "Image 000000000001 approved.\nKeep the first row."
         self.assertEqual(the_list.save_image_answer(
             MORTY.id, item.id, key, words, image_id="000000000001", approved=True), BOB.id)
         saved = the_list.load(MORTY.id, item.id)
         self.assertIs(saved.state, the_list.ItemState.WORKING)
-        self.assertIs(saved.eta, the_list.EtaStatus.NO_TIME_YET)
+        self.assertIs(saved.eta, the_list.EtaStatus.NO_ETA_YET)
         self.assertEqual(saved.next_step, "bob: act on nate's answer to picture 000000000001")
         self.assertIs(the_list.unread_update(saved), the_list.NoUnreadUpdate.ABSENT)
         self.assertEqual(saved.log[-1].what, words)
@@ -505,14 +505,16 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(saved.asks[0].ask_id, picture_ask.ask_id)
         self.assertTrue(any(isinstance(entry.what, the_list.MarkedRead) for entry in saved.log))
 
-    def test_image_answer_uses_the_state_and_verdict_for_the_eta(self) -> None:
+    def test_image_answer_keeps_the_eta_in_each_state(self) -> None:
         image = "000000000001"
         for state, marks in ((the_list.ItemState.WORKING, frozenset({the_list.ItemMark.NEEDS_ME})),
                              (the_list.ItemState.DELIVERED, the_list.NO_ITEM_MARKS),
                              (the_list.ItemState.WORKING, the_list.NO_ITEM_MARKS)):
             for approved in (True, False):
                 with self.subTest(state=state, marks=marks, approved=approved):
-                    item = self.add(changes={"state": state, "marks": marks, "eta": the_list.EtaStatus.WAITING_FOR_NATE})
+                    eta = (the_list.EtaStatus.DELIVERED if state is the_list.ItemState.DELIVERED
+                           else START + timedelta(days=1) if marks else the_list.EtaStatus.NO_ETA_YET)
+                    item = self.add(changes={"state": state, "marks": marks, "eta": eta})
                     words = f"Image {image}: " + ("Approved." if approved else "Feedback.")
                     _ = the_list.save_image_answer(MORTY.id, item.id, "review:state", words,
                                                    image_id=image, approved=approved)
@@ -520,8 +522,7 @@ class TheListTests(unittest.TestCase):
                     keeps_delivery = state is the_list.ItemState.DELIVERED and approved
                     self.assertEqual((saved.state, saved.marks),
                                      (state if keeps_delivery else the_list.ItemState.WORKING, set()))
-                    self.assertEqual(saved.eta, the_list.EtaStatus.WAITING_FOR_NATE if keeps_delivery
-                                     else the_list.EtaStatus.NO_TIME_YET)
+                    self.assertEqual(saved.eta, item.eta)
                     self.assertEqual(saved.log[-1].what, words)
 
     def test_tag_normalizes_one_line_and_refuses_invalid_text(self) -> None:
@@ -919,16 +920,17 @@ class TheListTests(unittest.TestCase):
             self.assertEqual(self.command("update", "--id", item.id, "--state", "Delivered",
                                           "--source", "sdlc report")[0], 1)
             self.assertEqual(self.command("update", "--id", item.id, "--mark", "Needs me", "--eta",
-                "Delivered", "--needs-me-sentence", "Review the page.", "--next-step", "Review the page.", "--latest-status", "The page is available.",
+                "No ETA yet", "--needs-me-sentence", "Review the page.", "--next-step", "Review the page.",
+                "--latest-status", "The page is available.",
                 "--source", "sdlc report"), (0, "", ""))
         item = the_list.load(MORTY.id, item.id)
         self.assertEqual((item.state, item.marks, item.eta, item.latest_status),
                          (the_list.ItemState.WORKING, {the_list.ItemMark.NEEDS_ME},
-                          the_list.EtaStatus.DELIVERED, "The page is available."))
+                          the_list.EtaStatus.NO_ETA_YET, "The page is available."))
         self.assertEqual(item.unread_since, START + timedelta(minutes=10))
         self.assertEqual([entry.source for entry in item.log], ["nate", "nate", "sdlc report"])
         self.assertEqual(item.log[-1].what, the_list.FieldChange("Updated", {
-            "marks": frozenset({the_list.ItemMark.NEEDS_ME}), "eta": the_list.EtaStatus.DELIVERED,
+            "marks": frozenset({the_list.ItemMark.NEEDS_ME}), "eta": the_list.EtaStatus.NO_ETA_YET,
             "needs_me_sentence": "Review the page.", "next_step": "Review the page.",
             "latest_status": "The page is available."}))
         self.assertEqual(item.log[0], initial_log)
@@ -2402,9 +2404,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             ("Nov 19 14:30 EST", datetime(2026, 11, 19, 14, 30, tzinfo=zone)),
             ("Jan 2", date(2027, 1, 2)),
             ("Jul 4 14:30 EDT", datetime(2026, 7, 4, 14, 30, tzinfo=zone)),
-            ("No time yet", "No time yet"),
-            ("Waiting for nate", "Waiting for nate"),
-            ("Paused", "Paused"),
+            ("No ETA yet", "No ETA yet"),
             ("Delivered", "Delivered"),
         )
         with patch.dict(os.environ, {"USER_ZONE": zone_name}):
@@ -2422,7 +2422,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                             self.assertEqual(self.command(*command, "--source", "nate", "--eta", text), (0, "", ""))
                         saved = the_list.load(MORTY.id, identity)
                         self.assertEqual(saved.eta, expected)
-                        if text in ("Paused", "Delivered"):
+                        if text == "Delivered":
                             result, output, error = self.command(*command, "--source", "nate", "--eta", text.lower())
                             self.assertEqual((result, output), (1, ""), error)
                             self.assertIn("put the reason in --latest-status", error)
@@ -2450,7 +2450,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             (date.max, None),
             (START, START),
             (the_list.EtaRange(START, START + timedelta(hours=1)), START + timedelta(hours=1)),
-            (the_list.EtaStatus.PAUSED, None),
+            (the_list.EtaStatus.NO_ETA_YET, None),
             (the_list.EtaDescription("After the merge"), None),
         )
         with patch.dict(os.environ, {"USER_ZONE": "America/New_York"}):
@@ -2466,13 +2466,18 @@ the_list.fire_scheduled(timedelta(minutes=2))
         )
         with patch.dict(os.environ, {"USER_ZONE": "America/New_York"}):
             for command in commands:
-                for text in ("about Nov 19", "2026-11-19T14:30-05:00/2026-11-20T14:30-05:00",
-                             "After the merge", "Pending", "Nov 19 14:30 EDT"):
+                forms = ("Mon D", "Mon D HH:MM ZONE", "No ETA yet", "Delivered", "put the reason in --latest-status")
+                for text, expected in (
+                    ("about Nov 19", forms), ("2026-11-19T14:30-05:00/2026-11-20T14:30-05:00", forms),
+                    ("After the merge", forms), ("Pending", forms), ("Nov 19 14:30 EDT", forms),
+                    ("No time yet", forms), ("paused", forms),
+                    ("Waiting for nate", ('Use --mark "Needs me" with a sentence.',)),
+                    ("Paused", ("Use --mark Paused.",)),
+                ):
                     with self.subTest(action=command[0], eta=text):
                         result, output, error = self.command(*command, "--source", "nate", "--eta", text)
                         self.assertEqual((result, output), (1, ""))
-                        for form in ("Mon D", "Mon D HH:MM ZONE", "No time yet", "Waiting for nate",
-                                     "Paused", "Delivered", "put the reason in --latest-status"):
+                        for form in expected:
                             self.assertIn(form, error)
                         self.assertEqual(the_list.records(MORTY.id), [item])
 
@@ -2818,7 +2823,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         item = self.add(changes={"producer": OTHER.id})
         with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
             self.assertEqual(self.command("update", "--id", str(item.number), "--latest-status", "The plan is ready.",
-                                          "--next-step", "Review the plan.", "--eta", "No time yet",
+                                          "--next-step", "Review the plan.", "--eta", "No ETA yet",
                                           "--title", "Publish the plan", "--done-when", "The plan is public."),
                              (0, "", ""))
             self.assertEqual(self.command("update", "--id", item.id, "--eta", "Delivered", "--source", "morty"), (0, "", ""))
@@ -2828,7 +2833,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual((saved.title, saved.done_when), ("Publish the plan", "The plan is public."))
         self.assertEqual([entry.source for entry in saved.log], ["nate", "dwight", "dwight"])
         self.assertEqual(saved.log[-2].what, the_list.FieldChange("Updated", {
-            "latest_status": "The plan is ready.", "next_step": "Review the plan.", "eta": the_list.EtaStatus.NO_TIME_YET,
+            "latest_status": "The plan is ready.", "next_step": "Review the plan.", "eta": the_list.EtaStatus.NO_ETA_YET,
             "title": "Publish the plan", "done_when": "The plan is public."}))
         self.assertEqual(self.notices, [])
 
@@ -2863,7 +2868,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
     def test_producer_cannot_update_another_producers_item(self) -> None:
         item = self.add(changes={"producer": BOB.id})
         with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
-            for option, value in (("--eta", "Paused"), ("--state", "Working"), ("--next-check", START.isoformat()),
+            for option, value in (("--eta", "No ETA yet"), ("--state", "Working"), ("--next-check", START.isoformat()),
                                   ("--title", "New title"), ("--done-when", "The plan is public."),
                                   ("--unit", "unit-board"), ("--evidence", "An updated result."),
                                   ("--add-evidence", "An additional result."), ("--owner", RUNNER.id),
@@ -4867,9 +4872,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
         _ = self.add("Wait", changes={"marks": frozenset({the_list.ItemMark.BLOCKED})})
         tagged = self.add("Tagged")
         _ = the_list.add_tag(MORTY.id, tagged.id, the_list.Tag("speed"), source="nate")
-        # Waiting for nate is the ETA of a Working item, so the move does not list it.
+        # No ETA yet meets the Working rule, so the move omits this item.
         _ = self.add("Show the mockup", changes={"state": the_list.ItemState.WORKING,
-                                                 "eta": the_list.EtaStatus.WAITING_FOR_NATE})
+                                                 "eta": the_list.EtaStatus.NO_ETA_YET})
         before = {entry.name: entry.read_bytes() for entry in the_list.folder(MORTY.id).iterdir()}
         self.assertEqual(self.command("model-move"), (0, "\n".join((
             "Item model move: dry run. No record changes.",
@@ -4887,6 +4892,72 @@ the_list.fire_scheduled(timedelta(minutes=2))
         )) + "\n", ""))
         self.assertEqual({entry.name: entry.read_bytes() for entry in the_list.folder(MORTY.id).iterdir()}, before)
 
+    def test_eta_move_keeps_marks_and_log_history_and_groups_requests_by_owner(self) -> None:
+        store = record_store.NumberedRecords(MORTY.id, "list", "L", "List item", the_list.ListError)
+        records: list[tuple[the_list.ListItem, str, str]] = []
+        for title, old, marks, owner, state in (
+            ("Ask or estimate", "Waiting for nate", the_list.NO_ITEM_MARKS, RUNNER.id, the_list.ItemState.WORKING),
+            ("Needs words", "Waiting for nate", frozenset({the_list.ItemMark.NEEDS_ME}), RUNNER.id, the_list.ItemState.WORKING),
+            ("Set aside", "Paused", frozenset({the_list.ItemMark.PAUSED}), RUNNER.id, the_list.ItemState.WORKING),
+            ("Another owner's work", "No time yet", the_list.NO_ITEM_MARKS, OWNER.id, the_list.ItemState.WORKING),
+            ("Closed work", "Paused", the_list.NO_ITEM_MARKS, RUNNER.id, the_list.ItemState.CLOSED),
+        ):
+            item = the_list.add(MORTY.id, title, owner=owner, source="nate",
+                                changes={"eta": the_list.EtaStatus.NO_ETA_YET, "marks": marks})
+            if state is the_list.ItemState.CLOSED:
+                item = the_list.close(MORTY.id, item.id, "Done.", source="nate")
+            else:
+                item = the_list.update(MORTY.id, item.id, {"state": state}, source="nate")
+            fields, body = store.read(item.id)
+            body = body.replace('"value": "No ETA yet"', f'"value": "{old}"')
+            fields["eta"] = old
+            if old == "Paused":
+                fields["eta_kind"] = "text"
+                body = body.replace('"value": "Paused", "kind": "time or status"',
+                                    '"value": "Paused", "kind": "text"')
+            store.write(item.id, fields, body)
+            records.append((item, old, body))
+            self.assertIs(the_list.load(MORTY.id, item.id).eta, the_list.EtaStatus.NO_ETA_YET)
+
+        unchanged = self.add("An ETA already exists", changes={"eta": START})
+        copy_list_item("L4", source_keeper=MORTY.id, destination_keeper=BOB.id)
+        legacy_path = the_list.folder(BOB.id) / "L4.md"
+        legacy_before = legacy_path.read_bytes()
+        before = {path.name: path.read_bytes() for path in store.folder().glob("L*.md")}
+        dry_code, dry, errors = self.command("eta-move")
+        self.assertEqual((dry_code, errors, self.notices), (0, "", []))
+        self.assertEqual(legacy_path.read_bytes(), legacy_before)
+        self.assertEqual({path.name: path.read_bytes() for path in store.folder().glob("L*.md")}, before)
+        self.assertEqual(dry.count("Request for "), 2)
+        self.assertIn("L1  Waiting for nate -> No ETA yet", dry)
+        self.assertNotIn("Closed work", dry)
+        code, written, errors = self.command("eta-move", "--write")
+        self.assertEqual((code, errors), (0, ""))
+        self.assertEqual(dry.splitlines()[1:], written.splitlines()[1:])
+        for item, old, body in records:
+            with self.subTest(identity=item.id, old=old):
+                fields, stored = store.read(item.id)
+                saved = the_list.load(MORTY.id, item.id)
+                self.assertEqual(saved.marks, item.marks)
+                if item.state is the_list.ItemState.CLOSED:
+                    self.assertEqual((fields["eta"], stored), (old, body))
+                else:
+                    self.assertEqual(fields["eta"], "No ETA yet")
+                    self.assertEqual(stored.splitlines()[:-1], body.splitlines())
+                    entry = saved.log[-1]
+                    self.assertEqual(entry.source, "List 2233 ETA move")
+                    self.assertEqual(entry.what, the_list.FieldChange("Updated", {"eta": the_list.EtaStatus.NO_ETA_YET}))
+        self.assertEqual(the_list.load(MORTY.id, unchanged.id), unchanged)
+        self.assertIn(b'eta: "No ETA yet"\n', legacy_path.read_bytes())
+        self.assertEqual(self.notices, [
+            (RUNNER.id, "name an ETA\nL2 Needs words\nL3 Set aside\n"
+             + "this item said Waiting for nate: if it waits for a word of nate, "
+             + "file the question on the item; if not, name an ETA\nL1 Ask or estimate"),
+            (OWNER.id, f"name an ETA\nL4 Another owner's work\n{BOB.id}/L4 Another owner's work"),
+        ])
+        self.assertEqual(self.command("eta-move", "--write"), (0, "ETA move.\nunchanged\n", ""))
+        self.assertEqual(len(self.notices), 2)
+
     def test_state_commands_follow_the_item_model(self) -> None:
         item = self.add()
         sentence = "Choose the tag names."
@@ -4901,10 +4972,12 @@ the_list.fire_scheduled(timedelta(minutes=2))
                          (1, "", f"the_list: {the_list.WORKING_FIELDS}\n"))
         self.assertEqual(self.command("update", "--id", item.id, "--state", "Working", "--eta", "Nov 20",
                                       "--source", "nate"), (0, "", ""))
-        refused(the_list.WORKING_FIELDS, "--eta", "No time yet")
-        self.assertEqual(self.command("update", "--id", item.id, "--eta", "Waiting for nate", "--source", "nate"),
+        refused(the_list.WORKING_FIELDS, "--eta", "Delivered")
+        refused(the_list.WORKING_FIELDS, "--eta", "Delivered", "--mark", "Needs me",
+                "--needs-me-sentence", sentence)
+        self.assertEqual(self.command("update", "--id", item.id, "--eta", "No ETA yet", "--source", "nate"),
                          (0, "", ""))
-        self.assertIs(the_list.load(MORTY.id, item.id).eta, the_list.EtaStatus.WAITING_FOR_NATE)
+        self.assertIs(the_list.load(MORTY.id, item.id).eta, the_list.EtaStatus.NO_ETA_YET)
         before = the_list.load(MORTY.id, item.id)
         for command in (("update", "--id", item.id),
                         ("add", "--item-type", "Task", "--title", "Wait", "--owner", RUNNER.id)):
@@ -4968,7 +5041,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
         self.assertEqual(update("--state", "Delivered", "--next-step", "Try it."),
                          (1, "", f"the_list: {the_list.REPORT_DELIVERED_FROM_WORKING}\n"))
-        self.assertEqual(update("--state", "Working", "--eta", "Waiting for nate"), (0, "", ""))
+        self.assertEqual(update("--state", "Working", "--eta", "No ETA yet"), (0, "", ""))
         self.assertEqual(update("--mark", "Needs me", "--needs-me-sentence", sentence), (0, "", ""))
         self.assertEqual(update("--mark", "Paused"), (0, "", ""))
         marked = the_list.load(destination.keeper, identity)
@@ -5705,11 +5778,11 @@ the_list.fire_scheduled(timedelta(minutes=2))
         reopened = the_list.load(MORTY.id, identity)
         status = f'Not fixed: "{words}" nate said it on the Review page.'
         self.assertEqual((reopened.state, reopened.latest_status, reopened.next_step, reopened.eta),
-                         (the_list.ItemState.WORKING, status, "", the_list.EtaStatus.NO_TIME_YET))
+                         (the_list.ItemState.WORKING, status, "", the_list.EtaStatus.NO_ETA_YET))
         change = reopened.log[-1]
         self.assertEqual((change.time, change.source, change.what), (moment, "morty", the_list.FieldChange(
             "Updated", {"state": the_list.ItemState.WORKING, "latest_status": status, "next_step": "",
-                        "eta": the_list.EtaStatus.NO_TIME_YET})))
+                        "eta": the_list.EtaStatus.NO_ETA_YET})))
         self.assertEqual(self.command("not-fixed", "--id", identity, "--words", words, "--reason", "Again.",
                                       "--source", "morty"), (1, "", f"the_list: {the_list.NOT_FIXED_STATES}\n"))
 
@@ -6206,14 +6279,16 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIn("| Not recorded |", text)
         self.assertIn("About November 19; approval required", text)
         self.assertIn("check: After the owner supplies proof", text)
-        for text_eta in ("2026-11-20/2026-11-19", "2026-11-99/2026-11-19", "Paused"):
+        for text_eta in ("2026-11-20/2026-11-19", "2026-11-99/2026-11-19", "Paused for review"):
             with self.subTest(text_eta=text_eta):
                 changed = the_list.update(MORTY.id, "L50", {"eta": the_list.EtaDescription(text_eta)}, source="morty")
                 self.assertEqual(the_list.load(MORTY.id, "L50"), changed)
                 self.assertIn('eta_kind: "text"', (the_list.folder(MORTY.id) / "L50.md").read_text())
-        for eta in ("2026-11-19 (planned)", "Pending (check 18:00 EST)", "Paused"):
+        for eta, expected in (("2026-11-19 (planned)", "2026-11-19 (planned)"),
+                              ("Pending (check 18:00 EST)", "Pending (check 18:00 EST)"),
+                              ("Paused", "No ETA yet")):
             with self.subTest(eta=eta):
-                self.assertEqual(the_list.eta_text(the_list.eta_value(eta)), eta)
+                self.assertEqual(the_list.eta_text(the_list.eta_value(eta)), expected)
         with patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": ""}):
             self.assertEqual(the_list.folder(MORTY.id), self.root / ".local/state/showrunner" / MORTY.id / "list")
             self.assertEqual(update_registration.outstanding_path(update_registration.ProducerQuestions(MORTY)),
@@ -6263,6 +6338,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(self.queue_rows(RUNNER.id), [(the_list.ItemState.NEW, None, task.id, None)])
 
     def test_queue_keeps_the_state_and_place_when_commands_set_and_clear_marks(self) -> None:
+        send = self.enterContext(patch.object(list_page, "deliver_studio_notice"))
         existing = self.add("Already queued")
         _ = the_list.queue_item(MORTY.id, existing.id, top=False, source="nate")
         for state, place in ((the_list.ItemState.NEW, None), (the_list.ItemState.QUEUED, 2),
@@ -6278,7 +6354,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                                   "--source", "nate"), (0, "", ""))
                 else:
                     item = self.add(changes={"state": the_list.ItemState.WORKING,
-                                             "eta": the_list.EtaStatus.WAITING_FOR_NATE})
+                                             "eta": the_list.EtaStatus.NO_ETA_YET})
                     if state is the_list.ItemState.QUEUED:
                         item = the_list.queue_item(MORTY.id, item.id, top=False, source="nate")
                 prior = self.queue_rows(RUNNER.id)
@@ -6299,6 +6375,36 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     visible = marks[index - 1] if index else None
                     self.assertIn((state, place, item.id, visible), self.queue_rows(RUNNER.id))
                 self.assertEqual(self.queue_rows(RUNNER.id), prior)
+        self.assertEqual(send.call_count, 4)
+
+        for options, expected, receives in (
+            ((), the_list.EtaStatus.NO_ETA_YET, True),
+            (("--eta", "Nov 20"), date(2026, 11, 20), False),
+            (("--eta", "No ETA yet"), the_list.EtaStatus.NO_ETA_YET, False),
+        ):
+            with self.subTest(options=options):
+                send.reset_mock()
+                item = self.add(changes={"state": the_list.ItemState.WORKING, "eta": START,
+                                         "marks": frozenset({the_list.ItemMark.PAUSED})})
+                command = ("update", "--id", item.id, "--clear-mark", "Paused", "--source", "nate")
+                self.assertEqual(self.command(*command, *options), (0, "", ""))
+                saved = the_list.load(MORTY.id, item.id)
+                self.assertEqual((saved.state, saved.marks, saved.eta), (item.state, set(), expected))
+                notices = the_list.feedback_requests(saved)
+                if receives:
+                    [notice] = notices.values()
+                    self.assertEqual(notice.recipient, RUNNER.id)
+                    self.assertTrue(notice.studio_save_notice)
+                    self.assertEqual(notice.words, f'{item.id} left Paused. Name its new ETA: '
+                                     + '`~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py update '
+                                     + f'--id {item.id} --eta "<Mon D HH:MM ZONE>"`')
+                    send.assert_called_once_with(MORTY.id, item.id, notice.request)
+                else:
+                    self.assertEqual(notices, {})
+                    send.assert_not_called()
+                self.assertEqual(self.command(*command, *options), (0, "", ""))
+                self.assertEqual(the_list.feedback_requests(the_list.load(MORTY.id, item.id)), notices)
+                self.assertEqual(send.call_count, int(receives))
 
     def test_queue_commands_refuse_moves_outside_the_queue_rules(self) -> None:
         queued, fresh = self.add("Queued item"), self.add("New item")
@@ -6317,7 +6423,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         item = self.add()
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": RUNNER.current_session}):
             self.assertEqual(self.command("queue", str(item.number), "--top"), (0, f"{item.id} Queued for {RUNNER.id}\n", ""))
-            self.assertEqual(self.command("start", item.id, "--eta", "Waiting for nate", "--work-group", "phases-l1103"),
+            self.assertEqual(self.command("start", item.id, "--eta", "No ETA yet", "--work-group", "phases-l1103"),
                              (0, f"{item.id} Working\n", ""))
         saved = the_list.load(MORTY.id, item.id)
         self.assertEqual((saved.state, saved.work_group, saved.log[-1].source),
@@ -6325,14 +6431,15 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(queue_order.read(RUNNER.id), ())
 
 
-    def test_start_takes_no_time_yet_and_update_keeps_its_rule(self) -> None:
+    def test_start_and_update_take_no_eta_yet(self) -> None:
         started, updated = self.add("Started item"), self.add("Updated item")
-        no_time: the_list.ItemChanges = {"eta": the_list.EtaStatus.NO_TIME_YET}
+        no_time: the_list.ItemChanges = {"eta": the_list.EtaStatus.NO_ETA_YET}
         saved = the_list.start_item(MORTY.id, started.id, no_time, source="runner")
-        self.assertEqual((saved.state, saved.eta), (the_list.ItemState.WORKING, the_list.EtaStatus.NO_TIME_YET))
-        code, _, errors = self.command("update", "--id", updated.id, "--state", "Working", "--eta", "No time yet",
-                                       "--source", "morty")
-        self.assertEqual((code, errors.strip()), (1, "the_list: " + the_list.WORKING_FIELDS))
+        self.assertEqual((saved.state, saved.eta), (the_list.ItemState.WORKING, the_list.EtaStatus.NO_ETA_YET))
+        self.assertEqual(self.command("update", "--id", updated.id, "--state", "Working", "--eta", "No ETA yet",
+                                      "--source", "morty"), (0, "", ""))
+        saved = the_list.load(MORTY.id, updated.id)
+        self.assertEqual((saved.state, saved.eta), (the_list.ItemState.WORKING, the_list.EtaStatus.NO_ETA_YET))
 
 if __name__ == "__main__":
     _ = unittest.main()

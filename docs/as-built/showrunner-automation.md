@@ -679,7 +679,7 @@ Without `--proof`, the item stays Working, and the status starts with `Live, not
 `add` and `update` follow the item model (item 941):
 
 - Only a Working item goes to Needs me, Blocked or Paused. `add` starts an item New, Working or Scheduled.
-- A Working item needs an owner and an ETA: a date, or `Waiting for nate`. A change of the state, owner or ETA checks it.
+- A Working item needs an owner and either a date or `No ETA yet`. The tool checks changes to the state, owner or ETA.
 - A Needs me item needs `--needs-me-sentence`, one sentence on what nate does. The item drops it when it leaves Needs me.
 - A Blocked item needs `--blocked-by` with the numbers of the items it waits for.
 - A report item follows the same model. Only a Working report goes to Delivered, and a Delivered report leaves only through Works or Not fixed.
@@ -690,7 +690,7 @@ That write uses the source of the write that finished the item.
 `the_list.py not-fixed --id L<N> --words --reason` records nate's Not fixed said outside the Studio.
 It accepts only a Delivered report item and sets it to Working.
 It writes the Studio button's state change under the producer's name, never as nate's click.
-The latest status becomes `Not fixed: "<words>" <reason>`, and a Delivered ETA becomes `No time yet`.
+The latest status becomes `Not fixed: "<words>" <reason>`, and a Delivered ETA becomes `No ETA yet`.
 To change a Delivered item, move it to another state first.
 A producer runs `deliver` only on items it produces.
 The Studio shows the fixed status first in the left panel, with a green Done mark, in place of the latest status.
@@ -709,7 +709,7 @@ For a legacy item, use `the_list.py update --keeper <keeper> --id L<N> --next-st
 A producer can name any keeper in `update`, but it updates only its own fields on items it produces.
 Each command refuses a `--keeper` that has no List folder.
 In a keeper folder other than morty's, `update` refuses `--producer` and `--owner`.
-Add and update accept `Mon D`, `Mon D HH:MM ZONE`, `No time yet`, `Waiting for nate`, `Paused`, and `Delivered` as an ETA.
+Add and update accept `Mon D`, `Mon D HH:MM ZONE`, `No ETA yet`, and `Delivered` as an ETA.
 The command selects the date nearest to today in the user's time zone.
 The record and log store a date-only ETA as an ISO date, such as `2026-11-20`, with kind `time or status`.
 A date-only ETA becomes late at the start of the next day in the user's time zone.

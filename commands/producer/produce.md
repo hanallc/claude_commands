@@ -101,7 +101,7 @@ The When line then gives the time the item first went Delivered.
 When nate says a Delivered report item does not work, record it with this command:
 `the_list.py not-fixed --id L<n> --words "<nate's words>" --reason "<where he said it and why>"`.
 The item goes to Working, and its latest status quotes his words and gives the reason. Then tell the owner.
-Use `No time yet` only for an item less than one hour old.
+Use `No ETA yet` only for an item less than one hour old.
 
 Read your items in morty's folder with `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py list --all --latest-status`.
 Use `the_list.py update --id L<n>` to update your items in morty's folder.
@@ -109,9 +109,10 @@ For a legacy item, use `the_list.py update --keeper <keeper> --id L<n> --next-st
 A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 Run an `update` command from a List message as it is.
 Use `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, `--needs-me-sentence`, `--evidence`, or `--add-evidence`.
-A Working item needs an owner and an ETA: a date, or `Waiting for nate`.
+A Working item needs an owner and either a date or `No ETA yet`.
 Use `--mark` or `--clear-mark` for Needs me, Blocked, Paused or New answer.
 A mark keeps the state and queue place of a New, Queued or Working item.
+Give a new ETA with `--clear-mark Paused` if you know the date.
 For `--mark "Needs me"`, give `--needs-me-sentence` with one sentence on what nate does.
 For `--mark Blocked`, give `--blocked-by N:Delivered` for each item it waits for.
 An After follower starts when each item before it is Delivered or Closed. Other conditions keep the Blocked mark.
