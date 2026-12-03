@@ -2564,8 +2564,6 @@ class GpuTrialWorker:
         payload_names = ['runtime.env', 'gpu-trial.nix', 'closure.json', 'request.json', 'guest.py']
         manifest = read_json(folder / 'manifest.json')
         mode = nextest_request(manifest)
-        lifetime_s = ledger.instant(online, 'lifetime_minutes') * 60
-        _ = self.trial_upload_timeout(online, lifetime_s, 2)
         standard_spot = isinstance(mode, HanaGpuRequest) and mode.quota_class is ledger.SpotQuotaClass.STANDARD
         _ = (folder / 'guest.py').write_text(guest_program(require_hardware_vulkan=not standard_spot))
         comparison = isinstance(mode, GpuSizeComparison)
@@ -2575,6 +2573,8 @@ class GpuTrialWorker:
         with os.fdopen(descriptor, 'wb') as stream:
             created = os.fstat(stream.fileno())
             try:
+                lifetime_s = ledger.instant(online, 'lifetime_minutes') * 60
+                _ = self.trial_upload_timeout(online, lifetime_s, 2)
                 with TemporaryDirectory(prefix='upload-', dir=folder) as directory:
                     staging = Path(directory)
                     cargo = staging / 'cargo-home.tar'
@@ -3226,8 +3226,7 @@ class GpuTrialWorker:
                     if isinstance(offer, str):
                         raise HanaGpuOfferChanged('PriceChanged')
                 assert isinstance(offer, PricedSubnet)
-                launch_timeout = self.gates.regional_api(region).timeout_s if isinstance(mode, HanaGpuRequest) else 0
-                if self.gates.clock() + launch_timeout >= stop_at:
+                if self.gates.clock() >= stop_at:
                     raise GpuTrialStopReached()
                 zone = ledger.text(subnet, 'zone')
                 location: dict[str, object] = {'region': region, 'zone': zone}
@@ -3235,8 +3234,15 @@ class GpuTrialWorker:
                 cloud_gate.save(launch_path, location)
                 self.gates.box_region = region
                 self.gates.size_vcpus = vcpus
+                api = self.gates.regional_api(region)
+                launch_arguments = json.dumps(arguments)
+                remaining = stop_at - self.gates.clock()
+                if remaining <= 0:
+                    self.gates.book.resolve_gate(attempt, ledger.GateAbsent(int(self.gates.clock())))
+                    raise GpuTrialStopReached()
+                launch_timeout = min(api.timeout_s, remaining) if isinstance(mode, HanaGpuRequest) else api.timeout_s
                 try:
-                    reply = self.gates.regional_api(region).call('run-instances', '--cli-input-json', json.dumps(arguments))
+                    reply = api.call('run-instances', '--cli-input-json', launch_arguments, timeout_s=launch_timeout)
                 except AwsUnavailable as error:
                     launch_failed = True
                     if (not isinstance(error, cloud_gate.AwsServiceFailure)
