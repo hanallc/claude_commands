@@ -4069,6 +4069,7 @@ _QUESTION_TRANSITIONS: frozenset[QuestionTransition] = frozenset({
     (QuestionItemKind.TO_NATE, ItemState.NEW, QuestionMove.NATE_ANSWER, ItemState.WORKING),
     (QuestionItemKind.TO_NATE, ItemState.NEW, QuestionMove.WITHDRAW, ItemState.CLOSED),
     (QuestionItemKind.TO_NATE, ItemState.WORKING, QuestionMove.WITHDRAW, ItemState.CLOSED),
+    (QuestionItemKind.TO_NATE, ItemState.NEW, QuestionMove.ASKER_CLOSE, ItemState.CLOSED),
     (QuestionItemKind.TO_NATE, ItemState.WORKING, QuestionMove.ASKER_CLOSE, ItemState.CLOSED),
     (QuestionItemKind.TO_NATE, ItemState.ANSWERED, QuestionMove.READ, ItemState.WORKING),
     (QuestionItemKind.FROM_NATE, ItemState.ANSWERED, QuestionMove.READ, ItemState.CLOSED),
@@ -4092,11 +4093,12 @@ _QUESTION_CLOSE_REFUSAL = "Only the asker can close this question."
 def _require_question_move(item: ListItem, move: QuestionMove, state: ItemState) -> None:
     if state is ItemState.ANSWERED and state is not item.state and not _is_question_type(item):
         raise ListError("Only a question can be Answered.")
-    if _is_question_type(item) and move is QuestionMove.ASKER_CLOSE and ItemMark.NEEDS_ME in item.marks:
-        raise ListError("Close a question only from Working state.")
+    if (move is QuestionMove.ASKER_CLOSE and ItemMark.NEEDS_ME in item.marks and _is_question_type(item)
+            and (item.question_kind, item.state) != (QuestionItemKind.TO_NATE, ItemState.NEW)):
+        raise ListError("Clear the Needs me mark before you close this question.")
     if (isinstance(kind := item.question_kind, QuestionItemKind) and state is not item.state
             and (kind, item.state, move, state) not in _QUESTION_TRANSITIONS):
-        raise ListError("Close a question only from Working state." if move is QuestionMove.ASKER_CLOSE
+        raise ListError("Close a question only from New or Working state." if move is QuestionMove.ASKER_CLOSE
                         else "You cannot set a question's state directly.")
 
 
@@ -7473,9 +7475,12 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
         if isinstance(item.question_kind, QuestionItemKind):
             if isinstance(notice, PageItemNotice) and notice.action == "remove":
                 raise ListError("You cannot close a question from the Studio.")
+            if item.question_kind is not QuestionItemKind.TO_NATE or not isinstance(assigned_to, ListCloseCaller):
+                raise ListError(_QUESTION_CLOSE_REFUSAL)
+            caller = assigned_to.member
             native = question_item_exchanges(item)
-            if (item.question_kind is not QuestionItemKind.TO_NATE or not isinstance(assigned_to, ListCloseCaller)
-                    or not native or _native_prompt(native).asker != assigned_to.member.id):
+            if not native or (_native_prompt(native).asker != caller.id
+                              and (caller.kind != "producer" or item.producer != caller.id)):
                 raise ListError(_QUESTION_CLOSE_REFUSAL)
             _require_question_move(item, QuestionMove.ASKER_CLOSE, ItemState.CLOSED)
         elif isinstance(assigned_to, ListCloseCaller) and not assigned_to.all_items:

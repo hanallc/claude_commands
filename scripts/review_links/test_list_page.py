@@ -4124,9 +4124,6 @@ window.fetch=()=>new Promise(resolve=>{
     def test_mark_read_of_a_question_to_nate_returns_to_working_without_a_tooltip(self) -> None:
         item = self.studio_team_question()
         prompt, = the_list.question_item_exchanges(item)
-        caller = the_list.ListCloseCaller(DWIGHT, True)
-        with self.assertRaisesRegex(the_list.ListError, r"Close a question only from Working state\."):
-            _ = the_list.close(MORTY.id, item.id, "Close the question.", source=DWIGHT.name, assigned_to=caller)
         answer = list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.READ)
         answered_prompt = replace(prompt, answer=answer)
         destination = investigation.ListDestination(MORTY.id, item.number)
@@ -4142,6 +4139,9 @@ window.fetch=()=>new Promise(resolve=>{
                                         owner=DWIGHT.id, members=members)
         saved = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
         self.assertEqual(saved["item_state"], "Answered")
+        caller = the_list.ListCloseCaller(DWIGHT, True)
+        with self.assertRaisesRegex(the_list.ListError, r"Close a question only from New or Working state\."):
+            _ = the_list.close(MORTY.id, item.id, "Close the question.", source=DWIGHT.name, assigned_to=caller)
         detail = saved.get("detail_html", "")
         self.assertIn('value="read">Mark read</button>', detail)
         self.assertNotIn('aria-description="Mark read closes this question."', detail)

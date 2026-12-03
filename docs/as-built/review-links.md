@@ -3305,8 +3305,9 @@ Apply reports unresolved keyless rows and continues with other rows.
 Replies on Changes, Bugs, and Investigations keep the ordinary List workflow.
 A question to Nate starts in **New** with the **Needs me** mark and appears under **Questions**.
 **Answer question** opens the answer window in the item.
-After Nate answers, the item shows **Working** until the asker closes it.
-The asker can use `the_list close` while that question is **Working**.
+After Nate answers, the item shows **Working** until it closes.
+The asker or the item's producer can use `the_list close` on a **New** or **Working** question to Nate.
+Clear the **Needs me** mark before you close a **Working** question.
 A filing that brings a closed original question with no open exchange closes a **Working** question to Nate.
 A question Nate sends from **New item** starts in **Working**.
 Send and restart recovery file the question with the stable request key from the locked submission.
@@ -3354,7 +3355,7 @@ A closed staff question with an open follow-up files in **Working**.
 An unread reply puts a question item with no open follow-up under **Answered**.
 This includes **Closed** questions and questions with the **Needs me** mark.
 Only **Mark read** clears a reply mark.
-The reply mark stays when Nate answers the original question or the asker closes it.
+The reply mark stays when Nate answers the original question or when the asker or producer closes a question to Nate.
 The **Answered** filter includes parked question items with an unread reply.
 An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
 **Ask a follow-up** names the item producer when available and the record keeper otherwise.
@@ -3369,7 +3370,6 @@ A missing receipt confirms that the interrupted Mark read did not save.
 A saved receipt clears the unknown outcome message.
 Studio applies the receipt to the open dialog for that item, including a dialog that the user reopened.
 If a new answer changed the item, Studio says “A new answer arrived. Read it, then press Mark read again.”
-If the asker tries to close it outside **Working**, the List says “Close a question only from Working state.”
 **Tell** sends to the question owner. **Ask question** sends to the recipient named in the form.
 When the recipients differ, each button names its recipient.
 The browser keeps those words until it receives confirmation of the save.

@@ -1463,9 +1463,10 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual((before.state, before.marks),
                          (the_list.ItemState.NEW, {the_list.ItemMark.NEEDS_ME}))
         self.assertEqual(before.log[-1].what, the_list.FieldChange("Updated", {"marks": before.marks}))
-        command = ["close", "--id", before.id, "--words", "Used plan A.", "--source", ASKER.name]
-        with patch.object(staff, "caller_identity", return_value=ASKER.id), redirect_stderr(io.StringIO()):
-            self.assertEqual(the_list.main(command), 1)
+        errors = io.StringIO()
+        with patch.object(staff, "caller_identity", return_value=ASKER.id), redirect_stderr(errors):
+            self.assertEqual(the_list.main(["start", before.id, "--eta", "Waiting for nate"]), 1)
+        self.assertEqual(errors.getvalue(), "the_list: You cannot set a question's state directly.\n")
         _ = self.native("answered-after-filing", {**fields, "review_log": encode((
             ReviewLog(FIRST_REPLY, "nate", "answer: Use plan A."),))}, status="closed")
         self.assertEqual(self.migrate(apply=True)[0], 0)
@@ -1481,8 +1482,11 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual(saved.answer, list_exchange.ExchangeAnswer("Use plan A.", FIRST_REPLY, list_exchange.AnswerRead.NOT_TRACKED))
         self.assertEqual(self.migrate(apply=True)[0], 0)
         self.assertEqual(the_list.load(KEEPER.id, after.id), after)
-        with patch.object(staff, "caller_identity", return_value=OWNER.id), redirect_stderr(io.StringIO()):
+        command = ["close", "--id", after.id, "--words", "Used plan A.", "--source", ASKER.name]
+        errors = io.StringIO()
+        with patch.object(staff, "caller_identity", return_value=OWNER.id), redirect_stderr(errors):
             self.assertEqual(the_list.main(command), 1)
+        self.assertEqual(errors.getvalue(), "the_list: Only the asker can close this question.\n")
         with patch.object(staff, "caller_identity", return_value=ASKER.id):
             self.assertEqual(the_list.main(command), 0)
         closed = the_list.load(KEEPER.id, after.id)
@@ -1535,23 +1539,45 @@ class AnswerSourceTests(unittest.TestCase):
         _ = the_list.close(row.keeper, item.id, "Plan A shipped.", source="nate")
         self.assertIs(the_list.reopen(row.keeper, item.id, source="nate").state, the_list.ItemState.NEW)
 
-    def test_morty_can_close_the_working_question_morty_asked(self) -> None:
-        key = "question/staff/morty.md"
-        exchange = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
-            list_exchange.Direction.QUESTION_TO_NATE, "Which plan?", START, KEEPER.id, list_exchange.Nate.USER,
-            list_exchange.ExchangeAnswer("Plan A.", FIRST_REPLY, list_exchange.AnswerRead.NOT_TRACKED))
-        with the_list.lock_exchange_source(key) as source:
-            row = the_list.file_exchanges(source, (exchange,), exchange.question,
-                linked=the_list.NextNumber.AVAILABLE, owner=KEEPER.id, members=MEMBERS)
-        item = the_list.load(row.keeper, f"L{row.number}")
-        self.assertIs(item.state, the_list.ItemState.WORKING)
-        with (patch.object(staff, "caller_identity", return_value=KEEPER.id),
-              patch.object(console_text, "require"), redirect_stdout(io.StringIO())):
-            self.assertEqual(the_list.main(["close", "--id", item.id, "--words", "Plan A works.",
-                                            "--source", KEEPER.name]), 0)
-        closed = the_list.load(row.keeper, item.id)
-        self.assertIs(closed.state, the_list.ItemState.CLOSED)
-        self.assertEqual(closed.closing_words, "Plan A works.")
+    def test_asker_and_producer_can_close_questions_to_nate(self) -> None:
+        cases = (
+            (the_list.ItemState.WORKING, KEEPER, KEEPER, KEEPER, "Plan A works."),
+            (the_list.ItemState.NEW, ASKER, OWNER, ASKER, "Close it."),
+            (the_list.ItemState.NEW, ASKER, OWNER, OWNER, "Close it."),
+            (the_list.ItemState.WORKING, ASKER, OWNER, OWNER, "Plan A works."),
+        )
+        for index, (state, asker, producer, closer, words) in enumerate(cases):
+            with self.subTest(state=state, asker=asker.name, closer=closer.name):
+                key = f"question/staff/close-{index}.md"
+                answer = (list_exchange.QuestionWithoutAnswer.OPEN if state is the_list.ItemState.NEW else
+                          list_exchange.ExchangeAnswer("Plan A.", FIRST_REPLY, list_exchange.AnswerRead.NOT_TRACKED))
+                exchange = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
+                    list_exchange.Direction.QUESTION_TO_NATE, "Which plan?", START, asker.id, list_exchange.Nate.USER,
+                    answer)
+                with the_list.lock_exchange_source(key) as source:
+                    row = the_list.file_exchanges(source, (exchange,), exchange.question,
+                        linked=the_list.NextNumber.AVAILABLE, owner=producer.id, members=MEMBERS)
+                item = the_list.load(row.keeper, f"L{row.number}")
+                self.assertIs(item.state, state)
+                self.assertEqual(item.producer, producer.id)
+                if state is the_list.ItemState.NEW:
+                    self.assertIn(the_list.ItemMark.NEEDS_ME, item.marks)
+                    errors = io.StringIO()
+                    with (patch.object(staff, "caller_identity", return_value=KEEPER.id),
+                          patch.object(console_text, "require"), redirect_stderr(errors)):
+                        self.assertEqual(the_list.main(["close", "--id", item.id, "--words", words,
+                                                        "--source", KEEPER.name]), 1)
+                    self.assertEqual(errors.getvalue(), "the_list: Only the asker can close this question.\n")
+                    self.assertEqual(the_list.load(row.keeper, item.id), item)
+                with (patch.object(staff, "caller_identity", return_value=closer.id),
+                      patch.object(console_text, "require"), redirect_stdout(io.StringIO())):
+                    argv = ["close", "--id", item.id, "--words", words, "--source", closer.name]
+                    self.assertEqual(the_list.main(argv), 0)
+                    closed = the_list.load(row.keeper, item.id)
+                    self.assertIs(closed.state, the_list.ItemState.CLOSED)
+                    self.assertEqual(closed.closing_words, words)
+                    self.assertEqual(the_list.main(argv), 0)
+                    self.assertEqual(the_list.load(row.keeper, item.id), closed)
 
     def test_an_ordinary_item_cannot_take_the_answered_state(self) -> None:
         changes: the_list.ItemChanges = {"state": the_list.ItemState.ANSWERED}
