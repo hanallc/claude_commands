@@ -1308,7 +1308,8 @@ HOLD_LINT=0
 # Status 101 permits repairs for lint findings and compile errors.
 # A kill or a lint hold prevents repairs.
 first_judgment_permits_repair() {
-    [[ "$HOLD_LINT" == 0 && "$1" == 101 && "${RUN_LAST_ATTEMPT_KILLED:-0}" == 0 ]] && ! grep -qE "process didn.t exit successfully:.*signal:" "$2"
+    [[ "$HOLD_LINT" == 0 && "$1" == 101 && "${RUN_LAST_ATTEMPT_KILLED:-0}" == 0 \
+        && "${CLIPPY_DIAGNOSTICS_INCOMPLETE:-0}" == 0 ]] && ! grep -qE "process didn.t exit successfully:.*signal:" "$2"
 }
 
 publish_step_state() {
@@ -1409,6 +1410,8 @@ run_step() {
     local cargo_index=0 BUILDLOG_VERIFY_POSITION=1
     local linux_coverage=0 coverage_candidate=0
     local VERIFY_WAIT_DIR=${HOLD_WAIT_DIR:-}
+    local PINNED_TARGET=${PINNED_TARGET:-} HANA_GPU_COST_ACTIVE=0
+    local -a HANA_GPU_COST_ARGS=()
     STEP_PASSED_MAC_TARGET=""
     if [[ "${command[0]:-}" == env ]]; then
         cargo_index=1
@@ -1438,6 +1441,12 @@ run_step() {
                     VERIFY_WAIT_DIR="$HOLD_WAIT_DIR/wait-${command[cargo_index]}"
                 fi ;;
         esac
+    fi
+    if [[ "$CMD" == lint && "$PINNED_TARGET" == hana-gpu ]] &&
+        { [[ "${command[cargo_index]:-}" != clippy ]] || step_writes_tree "$@"; }; then
+        PINNED_TARGET=natedev
+        local -x BUILDLOG_PINNED_TARGET=natedev
+        local MAC_LEAVE_SETTINGS=""
     fi
     local -x BUILDLOG_VERIFY_VERB="${CMD:-}" BUILDLOG_VERIFY_CALL="${VERIFY_CALL_TEXT:-}"
     local -x BUILDLOG_VERIFY_TOTAL="${VERIFY_STEP_COUNT:-1}"
@@ -1492,6 +1501,7 @@ run_step() {
     RUN_LAST_ATTEMPT_KILLED=0
     step_log="$(mktemp "${HOLD_WAIT_DIR:-${TMPDIR:-/tmp}}/step-output.XXXXXX")"
     if buildlog_step_compiles "$@"; then
+        if [[ "$PINNED_TARGET" == hana-gpu ]]; then HANA_GPU_COST_ACTIVE=1; fi
         if [[ "${CMD:-}" == doc && -n "${DOC_REPO_TOP:-}" && "${BUILDLOG_PREPARED_COPY:-}" != "$DOC_REPO_TOP" ]]; then
             VERIFY_COPY_SOURCE=$DOC_REPO_TOP
         elif [[ "$STEP_WRITES_TREE" == 0 && -n "${COPIES_STEP_SOURCE:-}" &&
@@ -1504,7 +1514,8 @@ run_step() {
         LINT_REPAIR_REUSED_GRANT=0
         if [[ -f "${HOLD_WAIT_DIR:-/nonexistent}/lint-held" ]]; then HOLD_LINT=1; fi
         if buildlog_step_compiles "$@"; then
-            route_compiling_step "$@" || { status=$?; rm -f "$step_log"; return "$status"; }
+            route_compiling_step "$@" || { status=$?; finish_hana_gpu_cost; rm -f "$step_log"; return "$status"; }
+            finish_hana_gpu_cost
             if [[ "$STEP_RAN_ON_MAC" == 1 ]]; then
                 rm -f "$step_log"
                 if (( coverage_candidate )) && [[ "${LINT_MAC_FIX:-0}" == 0 ]] && needs_natedev_followup; then
@@ -2673,6 +2684,18 @@ stop_assigned_gpu_unit() {
     fi
 }
 
+finish_hana_gpu_cost() {
+    [[ "${HANA_GPU_COST_ACTIVE:-0}" == 1 ]] || return 0
+    HANA_GPU_COST_ACTIVE=0
+    local cost
+    if [[ ${#HANA_GPU_COST_ARGS[@]} == 0 ]]; then
+        cost='0 USD, no box launched'
+    elif ! cost=$(verify_helper "$BUILD_TARGETS_SCRIPT" hana-gpu-cost "${HANA_GPU_COST_ARGS[@]}"); then
+        cost='unknown (the ledger reader failed)'
+    fi
+    printf 'verify.sh: hana-gpu cost: %s\n' "$cost" || true
+}
+
 cancel_tree_run() {
     after_tree_change || return 0
     local runner_pid status=$TREE_CHANGED_STATUS
@@ -2710,6 +2733,7 @@ cancel_tree_run() {
         printf 'verify.sh: cancelled — the tree changed while %s ran%s, so this result would be stale. Resubmit the %s when your edits are done.\n' "$CMD" "$changed_path" "$CMD" >&2
     fi
     note_event cancelled "${RUN_STARTED}" "$(( SECONDS - RUN_STARTED ))" "" 0 "$TREE_CHANGED_STATUS"
+    finish_hana_gpu_cost
     exit "$status"
 }
 
@@ -2932,6 +2956,7 @@ forward_mac_runner_signal() {
         rm -f "$MAC_LOG_FILE"
     fi
     note_event interrupted "$SECONDS" 0 "" 0 "$exit_status"
+    finish_hana_gpu_cost
     exit "$exit_status"
 }
 
@@ -3041,11 +3066,24 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     local runner="$MAC_RUNNER"
     if [[ "$selected_target" == hana-gpu ]]; then
         runner="${LIVE_BUILD_TARGETS_SCRIPT:-$BUILD_TARGETS_SCRIPT}"
+        HANA_GPU_COST_ARGS+=(--assignment "$PLACEMENT_EPISODE" "$PLACEMENT_ATTEMPT")
         runner_args=(run-hana-gpu --assignment-file "$PLACEMENT_ASSIGNMENT_FILE"
             --repo-root "$runner_root" --package "$PKG"
             --result-file "$MAC_RESULT_FILE" --kind "$remote_kind"
             ${GPU_RUN_FLAGS[@]+"${GPU_RUN_FLAGS[@]}"} -- "${PLACEMENT_COMMAND[@]}")
     fi
+    local runner_stdout_pid runner_stderr_pid
+    exec 74> >(
+        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+        exec tee -a /dev/fd/9
+    )
+    runner_stdout_pid=${!:-}
+    exec 75> >(
+        exec 74>&-
+        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+        exec tee -a /dev/fd/9 >&2
+    )
+    runner_stderr_pid=${!:-}
     MAC_RUNNER_PRIOR_JOB=${!:-}
     MAC_RUNNER_LAUNCHING=1
     (
@@ -3061,19 +3099,20 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             VERIFY_PY_HELPER=VERIFY_MAC_ENV_PY exec_verify_live_python -c "$VERIFY_MAC_ENV_PY" "$runner" "${runner_args[@]}" \
                 3< <(printf '%s\0' "${VERIFY_MAC_ENVIRONMENT[@]}")
         fi
-    ) > >(
-        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        exec tee -a /dev/fd/9
-    ) 2> >(
-        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        exec tee -a /dev/fd/9 >&2
-    ) &
+    ) >&74 2>&75 74>&- 75>&- &
     MAC_RUNNER_PID=$!
     MAC_RUNNER_LAUNCHING=0
+    exec 74>&- 75>&-
     if wait "$MAC_RUNNER_PID"; then
         runner_status=0
     else
         runner_status=$?
+    fi
+    if [[ "$selected_target" == hana-gpu && "$MAC_VERB" == clippy && "$runner_status" == 101 && -n "${CLIPPY_LOG:-}" ]]; then
+        # Drain both streams before the repair check reads the diagnostics.
+        if ! wait "$runner_stdout_pid" || ! wait "$runner_stderr_pid" || ! cat "$MAC_LOG_FILE" >>"$CLIPPY_LOG"; then
+            CLIPPY_DIAGNOSTICS_INCOMPLETE=1
+        fi
     fi
     if [[ "$mac_owns_watch" == 1 ]]; then finish_tree_watch; fi
     trap - INT TERM HUP
@@ -3146,6 +3185,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     if [[ "$selected_is_mac" == 0 ]]; then
         BUILDLOG_MAC="" BUILDLOG_MAC_REASON="" BUILDLOG_MAC_S="" BUILDLOG_MAC_HOLDER=""
     fi
+    if [[ "$selected_target" == hana-gpu && ( "$result_word" == passed || "$result_word" == failed ) ]]; then
+        HANA_GPU_COST_ARGS+=(--completed)
+    fi
     case "$result_word" in
         declined|lost|hana_command_admission_refused)
             if [[ "$result_word" == declined && -n "$result_seconds" ]]; then
@@ -3167,11 +3209,12 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             exec 9>&-
             rm -f "$MAC_LOG_FILE"
             MAC_LOG_FILE=""
-            if [[ "${linux_coverage:-0}" == 1 ]]; then
+            if [[ "${linux_coverage:-0}" == 1 || "$selected_target" == hana-gpu ]]; then
                 printf 'verify.sh: %s failed on %s (exit %s).\n' "$MAC_VERB" "$selected_target" "$runner_status" >&2
             fi
             if [[ "$MAC_FINISH_CALL" == 0 ]]; then return "$runner_status"; fi
             note_event failed "${SECONDS}" 0 "" 0 "$runner_status"
+            finish_hana_gpu_cost
             exit "$runner_status"
             ;;
         passed)
@@ -3189,12 +3232,16 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 exec 9>&-
                 rm -f "$MAC_LOG_FILE"
                 MAC_LOG_FILE=""
+                if [[ "$selected_target" == hana-gpu ]]; then
+                    printf 'verify.sh: %s passed on %s.\n' "$MAC_VERB" "$selected_target"
+                fi
                 return 0
             fi
             if [[ "$selected_is_mac" == 0 ]]; then
                 record_mac_pass "$MAC_LOG_FILE" "$result_seconds"
                 echo "verify.sh: PASS on $selected_target (Linux)."
                 note_event ran "${SECONDS}" 0 "" 0 0
+                finish_hana_gpu_cost
                 exit 0
             fi
             finish_mac_pass "$MAC_LOG_FILE" "$result_seconds"
@@ -3541,6 +3588,7 @@ pinned_target_refuse() {
     [[ "$reason" != command ]] || reason="the target cannot run this command"
     printf 'verify.sh: target %s refused: %s\n' "$PINNED_TARGET" "$reason" >&2
     note_event failed "$SECONDS" 0 "" 0 2
+    finish_hana_gpu_cost
     exit 2
 }
 
@@ -5195,6 +5243,7 @@ verify_cleanup() {
         interrupted) outcome=interrupted ;;
     esac
     note_event "${outcome}" "${RUN_STARTED}" $(( SECONDS - RUN_STARTED )) "" 0 "${code}" || true
+    finish_hana_gpu_cost
     apply_placement_outcome
     finish_hold_wait
     [[ -z "${MEM_KILL_FILE:-}" ]] || rm -f "$MEM_KILL_FILE"
@@ -5459,6 +5508,7 @@ run_lint_judgment() {
         # Store diagnostics in the watch directory for cancellation cleanup.
         # Keep admission and the step record in run().
         CLIPPY_LOG="$(mktemp "${TREE_WATCH_DIR:-${TMPDIR:-/tmp}}/clippy.XXXXXX")"
+        local CLIPPY_DIAGNOSTICS_INCOMPLETE=0
         clippy_status=0
         # Use the existing tee to record diagnostics.
         # Keep wait and cancellation messages visible.
@@ -5876,7 +5926,11 @@ clean_tree()
         done
         export VERIFY_TEST_ENV_NAMES
         NEXTEST_ARGS=("${FINAL_TEST_SELECTION[@]}" "${FEATURE_FLAGS[@]}")
-        run_nextest "${NEXTEST_ARGS[@]}"
+        if [[ "$PINNED_TARGET" == hana-gpu ]]; then
+            run_local_test
+        else
+            run_nextest "${NEXTEST_ARGS[@]}"
+        fi
         ;;
     *)
         usage

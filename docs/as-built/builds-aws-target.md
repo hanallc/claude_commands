@@ -2188,7 +2188,7 @@ A drain preserves that waiter without granting local memory or a Cargo token.
 Unassigned callers retain the existing drain behavior.
 Phase E adds no stored shape or queue wire field.
 
-### Pinned Hana GPU nextest pilot
+### Pinned Hana GPU verify steps
 
 Run the gate setup command on natedev.
 
@@ -2207,34 +2207,52 @@ It checks the recorded regions and instance types against `gate-deployment.json`
 After the GPU setup probe passes, set `hana_gpu_route_enabled=on` in `config/cloud_gate.conf`.
 The route checks the deployment record for every type in `hana_gpu_instance_types`.
 
-Run the pilot from the Hana checkout.
+Run `verify.sh` with `--target hana-gpu` from the Hana checkout.
 
 ```sh
 ~/.claude/scripts/direct/verify.sh test hana_mimesis_tools --test shader_variants --target hana-gpu
 ```
 
-The queue offers one Linux slot for the package and test pairs in `hana_gpu_selections`.
+The queue offers one Linux slot for Hana from `hana_gpu_repository`.
+
+- `check`, `build` and `doc` run `cargo check`, `cargo build` and `cargo doc` on the box.
+- `example` runs `cargo clippy` for the requested examples on the box.
+- `lint` runs the clippy judgment on the box. Mend, clippy repairs, rustfmt and Taplo run on natedev.
+- `test` runs `cargo nextest run` on the box. It accepts the whole workspace, a package, a test target, or test name filters.
+- `final` runs `cargo check` on one box. If that step passes, it runs `cargo nextest run` on a second box.
+
+`build` prints no binary path because the box ends with the step.
+The worker uses the selected nextest profile.
+The test step also accepts features and `--run-ignored only`.
+The command selects the tests that the box runs.
 `verify.sh test --target hana-gpu` omits the implicit workspace dev features.
-`--box-type <type>` keeps one type of `hana_gpu_instance_types`; a type outside the granted list is refused before launch.
-`--region <region>` searches only that region; a region outside `gate-deployment.json` is refused before launch.
-`--outside-daily-limit "<nate's words>"` books the GPU box outside `daily_limit_usd`; `monthly_limit_usd` and `gpu_size_trial_limit_usd` still count it.
-Other targets refuse the three flags.
-`check`, `build`, `doc`, `lint` and `example` also run on `--target hana-gpu` as one direct cargo step: `cargo check`, `build`, `doc` or `clippy`.
-The guest adds `--locked` and `--offline`; `doc` sets `RUSTDOCFLAGS=-D warnings`.
-The step passes on the cargo exit status alone; only nextest needs test evidence.
-The box refuses `cargo mend`, repair flags such as `--fix`, and `--manifest-path`, `--config` and `--target-dir`.
-A `build` on the box prints no binary path, because the box ends with its step.
-The executor captures the caller tree and passes the commit to the one-step GPU nextest worker.
-The worker uses the selected nextest profile and returns the exit status and both output streams.
-Cancellation in `verify.sh` stops the assigned GPU service and starts its cleanup.
-If only the runner dies, the GPU service can continue until the trial expires.
-The guest shuts down by the booking start time plus `hana_gpu_lifetime_minutes` from `config/cloud_gate.conf`.
-The gate expiry job uses the same deadline and the reservation allows 67 additional minutes for delivery and retries.
+The box checks that nextest reports a pass for each selected test across all test binaries.
+Plain test calls can pass with a warning if nextest selects no tests.
+The request carries the configured test environment to the nextest command on the box.
+The lint repair check reads the box diagnostics and skips repairs after a compiler signal.
+The guest adds `--locked` and `--offline`. It sets `RUSTDOCFLAGS=-D warnings` for `doc`.
+The box refuses repair flags and path overrides such as `--manifest-path`, `--config` and `--target-dir`.
+
+- `--box-type <type>` selects one of the granted types in `hana_gpu_instance_types`.
+- `--region <region>` limits the search to one region in `gate-deployment.json`.
+- `--outside-daily-limit "<nate's words>"` excludes the booking from `daily_limit_usd`. The month and trial caps still count the booking.
+
+`verify.sh` prints one cost line after each GPU step. The line gives the USD, the instance types and regions, and the total box time.
+The line uses `final` when the ledger confirms every box end. It uses `estimate` when it counts time to the ledger read.
+The line shows zero if no box starts. It shows `unknown` when required ledger evidence is missing or unreadable.
+The cost counts a box only when a launch record exists or the ledger confirms a launch.
+
+The executor captures the caller tree and sends the commit to the GPU worker.
+The worker returns the exit status and both output streams.
+Cancellation stops the assigned GPU service and starts cleanup.
+The GPU service can continue until the trial expires if only the runner dies.
+The guest shuts down by the booking start time plus `hana_gpu_lifetime_minutes`.
+The expiry job uses the same deadline. The reservation allows 67 additional minutes for delivery and retries.
 The queue retains the claim until cleanup confirms termination or the ledger confirms that all bookings for the trial are closed.
-The executor reports that the command ended while machine termination is still pending.
+The executor reports pending termination when the command ends before the box stops.
 A settled infrastructure refusal releases the slot.
-A `HanaCommandAdmissionRefused` result prevents another attempt on the target for the same placement request.
 The queue gets a settled refusal only after the exact claim is free.
+A `HanaCommandAdmissionRefused` result prevents another attempt on the target for the same placement request.
 A pinned call prints the refusal reason and exits with status 2.
 
 The `hana-aws` target handles check and clippy steps.

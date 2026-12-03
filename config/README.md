@@ -1008,6 +1008,8 @@ The command edits no tracked file.
 `cloud_gate.conf` uses `enabled=on` for cloud gates.
 With `enabled=off`, gate jobs and targeted tests without a placement assignment run on natedev.
 `enabled=off` also refuses the pinned `hana-gpu` route and stops the hourly placement-score reads.
+`hana_gpu_repository` sets the repository that can use `--target hana-gpu`.
+The route accepts workspace tests and tests selected by package, target, or name.
 `cloud_gate.conf` sets `regions` to all 19 regions of `spot_candidate_regions`.
 The first region must match the home region in `aws_target.conf`.
 The list must contain at least one region and must not repeat a region.

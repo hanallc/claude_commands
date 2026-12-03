@@ -37,6 +37,7 @@ from scripts.aws_target.config import SpendingSettings, gate_deployment, read_se
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
                                            daily_limit_scope)
 from scripts.aws_target.gate_box import BOX_CURL_RETRY
+from scripts.aws_target.gpu_command_policy import nextest_allows_empty, nextest_name_filters
 from scripts.aws_target.hana_placement import HanaStepRefused, gpu_setup, read_execution_transport
 from scripts.aws_target.gate_pin import REGION_FLAG, REGION_PIN, UNPINNED, PinValue, Pinned, saved_pin
 from scripts.build_queue import admission_records, admission_wire, step_estimator
@@ -109,6 +110,7 @@ GPU_SIZE_COMPARISON = GpuSizeComparison()
 HANA_CARGO_VERBS = ('check', 'build', 'doc', 'clippy')
 # The saved key of a cargo judgment in the Hana GPU request; its value is the cargo subcommand.
 HANA_CARGO = 'hana_cargo'
+HANA_TEST_ENVIRONMENT = 'test_environment'
 
 
 @dataclass(frozen=True)
@@ -134,6 +136,7 @@ class HanaGpuRequest:
     region: PinValue = UNPINNED
     daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT
     step: HanaGpuStep = NEXTEST_STEP
+    test_environment: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         if not self.instance_types or len(set(self.instance_types)) != len(self.instance_types):
@@ -141,75 +144,25 @@ class HanaGpuRequest:
         if isinstance(self.step, CargoStep):
             if self.step.verb not in HANA_CARGO_VERBS:
                 raise ValueError('The Hana GPU box runs only cargo ' + ', '.join(HANA_CARGO_VERBS))
+            if self.test_environment:
+                raise ValueError('The Hana GPU test environment requires a nextest step')
         elif not self.arguments:
             raise ValueError('Supply nextest arguments')
         else:
             _ = nextest_name_filters(self.arguments)
+            _ = read_test_environment(dict(self.test_environment))
 
     def fields(self) -> dict[str, object]:
         """Give the saved fields of the request; an unpinned region, a counted run and nextest have no field."""
         return {'arguments': list(self.arguments), 'instance_types': list(self.instance_types),
                 **({REGION_PIN: self.region.value} if isinstance(self.region, Pinned) else {}),
                 **({OUTSIDE_DAILY_LIMIT: self.daily_limit.words} if isinstance(self.daily_limit, OutsideDailyLimit) else {}),
-                **({HANA_CARGO: self.step.verb} if isinstance(self.step, CargoStep) else {})}
+                **({HANA_CARGO: self.step.verb} if isinstance(self.step, CargoStep) else {}),
+                **({HANA_TEST_ENVIRONMENT: dict(self.test_environment)} if self.test_environment else {})}
 
     def regions(self, candidates: Sequence[str]) -> tuple[str, ...]:
         """Give the regions to search: the pinned region alone, else the candidate regions."""
         return (self.region.value,) if isinstance(self.region, Pinned) else tuple(candidates)
-
-
-def nextest_name_filters(arguments: Sequence[str]) -> list[tuple[str, bool]]:
-    """Require an explicit selection and return its test name filters."""
-    selectors = {'--test', '--bin', '--example', '--bench', '--filterset', '-E'}
-    values = selectors | {
-        '--package', '-p', '--exclude', '--features', '-F', '--cargo-profile', '--target',
-        '--cargo-message-format', '-Z', '--run-ignored', '--partition', '--platform-filter',
-        '--test-threads', '--jobs', '-j', '--retries', '--flaky-result', '--max-fail',
-        '--failure-output', '--success-output', '--status-level', '--final-status-level',
-        '--show-progress', '--profile', '-P',
-    }
-    reserved = {
-        '--archive-file', '--binaries-metadata', '--cargo-metadata', '--config',
-        '--manifest-path', '--target-dir', '--build-jobs', '--unit-graph',
-        '--help', '-h', '--version', '-V', '--no-run', '--no-tests', '--list',
-        '--message-format', '--message-format-version', '--color', '--no-capture', '--nocapture',
-        '--debugger', '--tracer', '--stress-count', '--stress-duration', '--rerun', '-R',
-    }
-    names: list[tuple[str, bool]] = []
-    selected = False
-    parts = iter(arguments)
-    for argument in parts:
-        if argument == '--':
-            binary_args = tuple(parts)
-            exact = '--exact' in binary_args
-            binary_parts = iter(binary_args)
-            for word in binary_parts:
-                option, separator, _value = word.partition('=')
-                if option in {'--list', '--help', '-h', '--nocapture', '--no-capture'}:
-                    raise ValueError('The Hana GPU run does not accept ' + option)
-                if option == '--skip' and not separator:
-                    _ = next(binary_parts, '')
-                elif word.strip() and not word.startswith('-'):
-                    names.append((word, exact))
-            break
-        option, separator, value = argument.partition('=')
-        if not argument.startswith('-'):
-            if argument.strip():
-                names.append((argument, False))
-            continue
-        if not option.startswith('--') and len(option) > 2 and option[:2] in values | reserved:
-            option, separator, value = option[:2], '=', argument[2:]
-        if option in reserved:
-            raise ValueError('The Hana GPU run does not accept ' + option)
-        if option in values:
-            if not separator:
-                value = next(parts, '')
-            if not value.strip() or value.startswith('-'):
-                raise ValueError('The Hana GPU run needs a value for ' + option)
-            selected = selected or option in selectors
-    if not (selected or names):
-        raise ValueError('Supply an explicit nextest test filter')
-    return names
 
 
 @dataclass(frozen=True)
@@ -281,6 +234,18 @@ def string_list(value: object) -> tuple[str, ...]:
     return tuple(cast(list[str], value))
 
 
+def read_test_environment(value: object) -> dict[str, str]:
+    """Read the names and values that the caller selects for nextest."""
+    environment: dict[str, str] = {}
+    for name, entry in mapping(value).items():
+        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
+            raise ValueError('The Hana GPU test environment has an invalid name')
+        if not isinstance(entry, str) or '\0' in entry:
+            raise ValueError('The Hana GPU test environment has an invalid value for ' + name)
+        environment[name] = entry
+    return environment
+
+
 def nextest_request(document: dict[str, object]) -> GpuSizeComparison | HanaGpuRequest:
     if 'hana_nextest' not in document:
         return GPU_SIZE_COMPARISON
@@ -288,12 +253,13 @@ def nextest_request(document: dict[str, object]) -> GpuSizeComparison | HanaGpuR
     return HanaGpuRequest(string_list(request['arguments']), string_list(request['instance_types']),
                                  saved_pin(request).region,
                                  daily_limit_scope(str(request.get(OUTSIDE_DAILY_LIMIT, ''))),
-                                 CargoStep(str(request[HANA_CARGO])) if HANA_CARGO in request else NEXTEST_STEP)
+                                 CargoStep(str(request[HANA_CARGO])) if HANA_CARGO in request else NEXTEST_STEP,
+                                 tuple(read_test_environment(request.get(HANA_TEST_ENVIRONMENT, {})).items()))
 
 
 def check_nextest_pass(stdout: str, stderr: str, arguments: Sequence[str]) -> None:
     """Require one successful test event for each test selected by nextest."""
-    planned = list(re.finditer(r'^ +Starting ([1-9][0-9]*) tests? across ', stderr, re.MULTILINE))
+    planned = list(re.finditer(r'^[ \t]*Starting ([0-9]+) tests? across ', stderr, re.MULTILINE))
     started: set[str] = set()
     passed: set[str] = set()
     reported = 0
@@ -317,7 +283,12 @@ def check_nextest_pass(stdout: str, stderr: str, arguments: Sequence[str]) -> No
             reported += count
         elif status == 'failed':
             raise ValueError('The Hana GPU result reports a failed test')
-    if len(planned) != 1 or len(passed) != int(planned[0][1]) or reported != len(passed) or not passed <= started:
+    if not (started or passed or reported) and nextest_allows_empty(arguments):
+        if ((len(planned) == 1 and planned[0][1] == '0')
+                or (not planned and re.search(r'^warning: no tests to run[ \t]*$', stderr, re.MULTILINE))):
+            return
+    if (len(planned) != 1 or not passed or len(passed) != int(planned[0][1])
+            or reported != len(passed) or not passed <= started):
         raise ValueError('The Hana GPU result does not confirm that all selected tests passed')
     test_names = [name.split('$', 1)[1] for name in passed]
     for name, exact in nextest_name_filters(arguments):
@@ -1419,8 +1390,10 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
             environment['RUSTDOCFLAGS'] = '-D warnings'
         command = [cargo, verb, *locked, *offline, '--color', 'never', *arguments]
     else:
+        environment.update(read_test_environment(request.get(HANA_TEST_ENVIRONMENT, {})))
+        empty_policy = [] if '--no-tests=warn' in build_options else ['--no-tests', 'fail']
         command = [cargo, 'nextest', 'run', *locked, *offline,
-                   '--target-dir', str(target), '--no-tests', 'fail', '--color', 'never',
+                   '--target-dir', str(target), *empty_policy, '--color', 'never',
                    '--message-format', 'libtest-json', '--message-format-version', '0.1', *arguments]
     progress_seconds = int(str(links['progress_seconds']))
     step = 'build start'
@@ -1538,12 +1511,13 @@ finally:
 def guest_program() -> str:
     definitions = (mapping, read_json, write_json, open_regular_input, digest, checked, hardware_vulkan, trial_environment,
                    _trial_entry, remove_trial_folder, archive_arguments, junit_config, no_publish, measure_machine, string_list,
-                   verify_hana_nextest, upload_gpu_progress, run_hana_nextest)
+                   verify_hana_nextest, upload_gpu_progress, read_test_environment, run_hana_nextest)
     return ('from __future__ import annotations\n'
             + 'from pathlib import Path\nfrom collections.abc import Callable, Generator, Mapping, Sequence\n'
             + 'from contextlib import contextmanager\n'
             + 'from typing import cast\nimport hashlib, json, os, re, shlex, shutil, subprocess, sys, tarfile, time\n'
             + f'GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS = {GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS}\n'
+            + f'HANA_TEST_ENVIRONMENT = {HANA_TEST_ENVIRONMENT!r}\n'
             + '\n'.join(inspect.getsource(definition) for definition in definitions) + GUEST)
 
 
