@@ -919,17 +919,25 @@ Review checks that the selected Question still matches the saved record before i
 The `answer-question` command rereads the selected Question file before draft review and under the owner lock.
 The command checks the record owner and the saved ID and refuses an unreadable target.
 A reply to an earlier Ask question keeps the latest question open.
+The native Question identifies the pending Ask if a stop advances the delivery slot before the Question save.
+The Review card places a tracked reply below its Ask by ID.
+For older replies, Review uses the saved exchange and any saved reply position.
+An older reply with an ID and no position goes after the other replies to its Ask.
+Review preserves the Ask words, including a first line that starts with `For:`.
 The pending Studio message stores the question ID and the log position of its original Ask.
 The first send and each retry use this same Ask ID in the sender log.
 A delayed message for a superseded Ask includes its original command and the supersession notice while the Question is open.
 A delayed message for a closed Question gives the closure notice and omits the reply command.
+A pending Studio delivery alert checks whether the Question is closed before it sends.
+For a closed Question, the alert gives the closure notice and omits the reply command.
+If Studio cannot read the Question, it records the failure and keeps the Ask for retry.
 Review uses sent, queued and kept entries to recover an earlier Ask.
 A recorded Ask ID identifies the Ask even if other Asks have the same words.
-The recorded Ask ID also identifies the original Ask in older messages with a reply command for a newer Ask.
-A routing line change does not affect recovery by a recorded Ask ID.
-For a legacy entry without a recorded ID, Review renders each saved Ask with the send formatter.
-Review compares the full message, including any routing line or delayed delivery notice, and normalizes only whitespace.
-Review refuses the legacy reply unless exactly one Ask matches.
+For a legacy entry without a recorded ID, Review renders each saved Ask with the current route and the send formatter.
+The comparison includes the Ask words, the command, and any delayed delivery notice. It normalizes whitespace.
+If no Ask matches, Review compares the original Ask text with the full message and then without the first routing line.
+If more than one Ask matches at one step, Review uses the current Ask when its ID and exact text match the delivery slot.
+Review refuses a legacy reply if it cannot identify one Ask.
 Review skips the write if that Ask already has the same answer, including a legacy answer without an ID.
 Ordinary reminders serve the owner's session; Review excludes them from items and counts.
 Questions without an owner remain visible under Owner unavailable.

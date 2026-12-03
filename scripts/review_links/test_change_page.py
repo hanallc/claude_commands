@@ -53,7 +53,7 @@ from scripts.production.staff_test_support import fixture_member, fixture_runtim
 from scripts.feature_log import feature_log
 from scripts.review_links import change_browser, change_page, serve, image_store, page_frame, review_events, review_link
 from scripts.review_links import answer_sources, list_page
-from scripts.review_links import new_item_dialog, question_record, reply_tokens, review_actions, review_items, review_page, review_submissions
+from scripts.review_links import new_item_dialog, question_path, question_record, reply_tokens, review_actions, review_items, review_page, review_submissions
 from scripts.review_links.server_test_support import started_review_server
 from scripts.rebuild import need
 from scripts.statusline import rebuild_row
@@ -867,21 +867,189 @@ class ChangePageTests(unittest.TestCase):
                 self.assertIn(paragraph, detail)
 
     def ask_for_reply_recovery(self, key: str, status: change_page.DeliveryStatus, words: str, *,
-                               record_reference: bool = False) -> tuple[str, change_page.MessageDelivery]:
-        item, = review_items.read(self.root, reply_target=key)
-        delivery, _ = review_actions.question_action(item, "question", words, status)
-        change_page.deliver(delivery, status)
+                               record_reference: bool = False,
+                               from_review_page: bool = False) -> tuple[str, change_page.MessageDelivery]:
+        if from_review_page:
+            browser = change_page.ReviewBrowser(*change_browser.browser_manifest(change_page.console_folder(self.root)))
+            body = urlencode({"row": key, "token": change_browser.row_token(browser, key),
+                              "outcome": "question", "feedback": words})
+            delivery = review_page.submit(self.root, body, status).delivery
+            assert isinstance(delivery, change_page.MessageDelivery)
+        else:
+            item, = review_items.read(self.root, reply_target=key)
+            delivery, _ = review_actions.question_action(item, "question", words, status)
         question = status.slots(delivery.page, delivery.row).question
         assert isinstance(question, change_page.OpenQuestion)
-        reference = ""
-        if record_reference:
-            assert isinstance(delivery.page, change_page.UserQuestionPage)
-            with status.locked():
-                reference = change_page.native_ask_reference(delivery.page, question)
-            self.assertTrue(reference)
-        message = delivery.message.replace(change_page.reply_command(key), change_page.reply_command(key, question.question_id))
-        self.log_sent_question(delivery, message, reference=reference)
+        self.assertEqual(question.text, words)
+        owner, = delivery.recipients
+        member = staff.snapshot().by_id(owner)
+        assert member is not None
+        events = review_events.decode(update_registration.read_question_record(delivery.page.review_list).item.get("review_log", ""))
+        reference = f"{question.question_id}:{len(events) - 1}"
+        self.write_delivery_config(tries=1)
+        for name in ("send", "send_repeat_guard"):
+            _ = write_config_fixture(self.temporary / "config" / f"{name}.conf")
+
+        def deliver_in_fixture(recipient: str, sender: str, message: str, *options: str
+                               ) -> tuple[send_result.ConfirmedSendOutcome, str]:
+            index = options.index("--review-ask")
+            self.assertEqual(options[index + 1], reference)
+            if not record_reference:
+                options = options[:index] + options[index + 2:]
+            self.assertTrue(message.endswith(change_page.reply_command(key, question.question_id)))
+            result = send.send(send.parse(["--here", "--timeout", "1", "--to", recipient,
+                                           "--from", sender, "--text", message, *options]))
+            self.assertIn(result.outcome, ("sent", "queued", "kept"), result.detail)
+            return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader(result.outcome, result.detail, "")), result.detail
+
+        address = str(member.current_session)
+        route = send.QueuedStaffRecipient(str(owner), member.name, address)
+        mailbox = send.StaffClaudeRecipient(owner, send.ConversationRecipient(send.machine(), address))
+        state = self.temporary / "state/message"
+        with (patch.object(send, "STATE", state),
+              patch.object(send, "resolve_recipient", return_value=route),
+              patch.object(send, "relay_plan", return_value=send.SessionIdWithoutLiveRecipient(mailbox)),
+              patch.object(roster, "roster", return_value=roster.Roster([], [])),
+              patch.object(sessions, "read_registry", return_value=sessions.RegistryRead((), ())),
+              patch.object(sessions, "live_sessions", return_value=[]),
+              patch.object(unrouted_alert, "message_outcome", side_effect=deliver_in_fixture) as sender,
+              patch.object(change_page, "send_message", REAL_REVIEW_SEND)):
+            change_page.deliver(delivery, status)
+        sender.assert_called_once()
+        logged = cast(dict[str, object], json.loads((state / "log.jsonl").read_text().splitlines()[-1]))
+        self.assertEqual(logged.get("review_ask", ""), reference if record_reference else "")
         return question.question_id, delivery
+
+    def test_review_late_reply_preserves_the_ask_line_that_starts_with_for(self) -> None:
+        owner = staff.snapshot().by_id(self.showrunner_id)
+        assert owner is not None
+        key = self.file_user_question(asker=owner)
+        status = change_page.DeliveryStatus(self.root)
+        words = "For: phones\n\nWhich layout fits?"
+        first, _ = self.ask_for_reply_recovery(key, status, words, record_reference=True, from_review_page=True)
+        latest, delivery = self.ask_for_reply_recovery(key, status, "Which layout fits?", record_reference=True)
+        path = status.path(delivery.page, delivery.row)
+        fields = delivery_state.read_fields(path)
+        fields["earlier_questions"] = {first: "Which layout fits?"}
+        _ = path.write_text(json.dumps(fields))
+
+        answer = "The wide layout fits."
+        self.assertTrue(change_page.answer_item(key, answer, first, status))
+        record = update_registration.read_question_record(delivery.page.review_list)
+        self.assertEqual([(pair.get("question_id"), pair["followup"], pair["reply"])
+                          for pair in record.item.get("followups", [])], [(first, words, answer)])
+        self.assertEqual(status.slots(delivery.page, delivery.row).question,
+                         change_page.OpenQuestion(latest, "Which layout fits?", change_page.NoDelivery()))
+
+    def test_review_card_puts_a_late_reply_under_its_ask(self) -> None:
+        key = self.file_user_question()
+        status = change_page.DeliveryStatus(self.root)
+        words = "Which layout fits?"
+        first, _ = self.ask_for_reply_recovery(key, status, words, record_reference=True)
+        _ = self.ask_for_reply_recovery(key, status, words, record_reference=True)
+        self.assertTrue(change_page.answer_item(key, "The wide layout fits.", first, status))
+
+        _ = change_page.console_folder(self.root)
+        snapshot = review_page.build_snapshot(self.root)
+        log = snapshot.records[key].log
+        first_ask, = (index for index, event in enumerate(log) if event.feedback_request_id == first)
+        late_answer, = (index for index, event in enumerate(log)
+                        if event.feedback_request_id == question_path.answer_log_id(first))
+        newest_ask = max(index for index, event in enumerate(log) if event.words == "question: " + words)
+        indices = [int(match[1]) for match in re.finditer(rb'data-log-index="(\d+)"', snapshot.body(key))]
+        self.assertLess(indices.index(newest_ask), indices.index(first_ask))
+        self.assertEqual(indices.index(late_answer), indices.index(first_ask) + 1)
+
+    def test_review_card_pairs_an_old_late_reply_from_the_saved_exchange(self) -> None:
+        key = self.file_user_question()
+        status = change_page.DeliveryStatus(self.root)
+        words = "Which layout fits?"
+        first, _ = self.ask_for_reply_recovery(key, status, words, record_reference=True)
+        newest = "Who reviewed it?"
+        _, delivery = self.ask_for_reply_recovery(key, status, newest, record_reference=True)
+        answer = "The wide layout fits."
+        self.assertTrue(change_page.answer_item(key, answer, first, status))
+
+        record = update_registration.read_question_record(delivery.page.review_list)
+        events = review_events.decode(record.item.get("review_log", ""))
+        record.item["review_log"] = review_events.encode(tuple(replace(event, feedback_request_id="") for event in events))
+        update_registration.write_question_record(record)
+        _ = change_page.console_folder(self.root)
+        snapshot = review_page.build_snapshot(self.root)
+        log = snapshot.records[key].log
+        first_ask, = (index for index, event in enumerate(log) if event.words == "question: " + words)
+        newest_ask, = (index for index, event in enumerate(log) if event.words == "question: " + newest)
+        late_answer, = (index for index, event in enumerate(log) if event.words == "Answer: " + answer)
+        indices = [int(match[1]) for match in re.finditer(rb'data-log-index="(\d+)"', snapshot.body(key))]
+        self.assertLess(indices.index(newest_ask), indices.index(first_ask))
+        self.assertEqual(indices.index(late_answer), indices.index(first_ask) + 1)
+
+        _ = record.item.pop("reply_log_positions")
+        _ = record.item.get("followups", [])[0].pop("question_id")
+        update_registration.write_question_record(record)
+        snapshot = review_page.build_snapshot(self.root)
+        indices = [int(match[1]) for match in re.finditer(rb'data-log-index="(\d+)"', snapshot.body(key))]
+        self.assertEqual(indices, sorted(indices, reverse=True))
+
+    def test_recorded_ask_id_wins_over_a_truncated_slot_that_matches_an_earlier_ask(self) -> None:
+        owner = staff.snapshot().by_id(self.showrunner_id)
+        assert owner is not None
+        key = self.file_user_question(asker=owner)
+        status = change_page.DeliveryStatus(self.root)
+        words = "For: phones\n\nWhich layout fits?"
+        first, _ = self.ask_for_reply_recovery(key, status, words, record_reference=True, from_review_page=True)
+        short_words = "Which layout fits?"
+        _ = self.ask_for_reply_recovery(key, status, short_words, record_reference=True)
+        latest_words = "Who reviewed it?"
+        latest, delivery = self.ask_for_reply_recovery(key, status, latest_words, record_reference=True)
+        path = status.path(delivery.page, delivery.row)
+        fields = delivery_state.read_fields(path)
+        fields["earlier_questions"] = {first: short_words}
+        _ = path.write_text(json.dumps(fields))
+
+        answer = "The wide layout fits."
+        self.assertTrue(change_page.answer_item(key, answer, first, status))
+        record = update_registration.read_question_record(delivery.page.review_list)
+        self.assertEqual([(pair.get("question_id"), pair["followup"], pair["reply"])
+                          for pair in record.item.get("followups", [])], [(first, words, answer)])
+        events = review_events.decode(record.item.get("review_log", ""))
+        self.assertEqual([event.words for event in events if event.feedback_request_id == first],
+                         ["question: " + words])
+        self.assertEqual(status.slots(delivery.page, delivery.row).question,
+                         change_page.OpenQuestion(latest, latest_words, change_page.NoDelivery()))
+
+    def test_review_card_groups_an_old_reply_with_an_id_but_no_position(self) -> None:
+        key = self.file_user_question()
+        status = change_page.DeliveryStatus(self.root)
+        words = "Which layout fits?"
+        first, _ = self.ask_for_reply_recovery(key, status, words, record_reference=True)
+        newest = "Who reviewed it?"
+        _, delivery = self.ask_for_reply_recovery(key, status, newest, record_reference=True)
+        answer = "The wide layout fits."
+        with patch.object(answer_sources, "file_saved_question"):
+            self.assertTrue(change_page.answer_item(key, answer, first, status))
+        record = update_registration.read_question_record(delivery.page.review_list)
+        _ = record.item.pop("reply_log_positions")
+        events = review_events.decode(record.item.get("review_log", ""))
+        saved = replace(events[-1], feedback_request_id="")
+        other = replace(saved, words="Answer: The wide layout has enough space.",
+                        feedback_request_id=question_path.answer_log_id(first))
+        for case in ("old log line", "display copy"):
+            with self.subTest(case=case):
+                record.item["review_log"] = review_events.encode(
+                    (*events[:-1], other, saved) if case == "old log line" else events[:-1])
+                update_registration.write_question_record(record)
+                _ = change_page.console_folder(self.root)
+                snapshot = review_page.build_snapshot(self.root)
+                item = snapshot.records[key]
+                first_ask, = (index for index, event in enumerate(item.log) if event.words == "question: " + words)
+                late_answer, = (index for index, event in enumerate(item.log) if event.words in (answer, saved.words))
+                indices = [int(match[1]) for match in re.finditer(rb'data-log-index="(\d+)"', snapshot.body(key))]
+                start = indices.index(first_ask)
+                expected = [first_ask]
+                expected.extend(index for index, event in enumerate(item.log) if event.words == other.words)
+                expected.append(late_answer)
+                self.assertEqual(indices[start:start + len(expected)], expected)
 
     def test_earlier_ask_saves_even_when_a_newer_ask_has_identical_words(self) -> None:
         key = self.file_user_question()
@@ -916,6 +1084,9 @@ class ChangePageTests(unittest.TestCase):
                 path = delivery.page.review_list
                 record = update_registration.read_question_record(path)
                 _ = record.item.get("followups", [])[0].pop("question_id")
+                events = review_events.decode(record.item.get("review_log", ""))
+                record.item["review_log"] = review_events.encode(
+                    tuple(replace(event, feedback_request_id="") for event in events))
                 update_registration.write_question_record(record)
                 if repeated:
                     _ = self.ask_for_reply_recovery(key, status, prompt)
@@ -952,6 +1123,79 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual([(pair.get("question_id"), pair["followup"], pair["reply"])
                           for pair in record.item.get("followups", [])], [(target, prompt, answer)])
 
+    def test_legacy_reply_recovers_the_ask_after_the_unit_retires(self) -> None:
+        self.check_legacy_reply_after_unit_change("retired")
+
+    def test_legacy_reply_prefers_the_complete_ask_when_the_unit_retired_before_send(self) -> None:
+        members = staff.snapshot()
+        owner = members.by_id(self.showrunner_id)
+        assert owner is not None
+        key = self.file_user_question(asker=owner)
+        status = change_page.DeliveryStatus(self.root)
+        retired = replace(members, rows=tuple(row for row in members.rows if row.id != self.unit.id))
+        words = "For: phones\n\nWhich layout fits?"
+        target, sent = self.ask_for_reply_recovery(key, status, words, from_review_page=True)
+        self.assertIn("\n" + words + "\n", sent.message)
+        self.assertNotIn(f"\nFor: {self.unit.name}\n", sent.message)
+        _ = self.ask_for_reply_recovery(key, status, "Which layout fits?")
+        _, delivery = self.ask_for_reply_recovery(key, status, "Who reviewed it?")
+        record = update_registration.read_question_record(delivery.page.review_list)
+        # Use the saved message without a routing line for the retired unit.
+        record.item["asked_by"] = self.unit.id
+        update_registration.write_question_record(replace(record, asker=self.unit.id))
+        path = status.path(delivery.page, delivery.row)
+        fields = delivery_state.read_fields(path)
+        _ = fields.pop("earlier_questions")
+        _ = path.write_text(json.dumps(fields))
+        answer = "The wide layout fits."
+        with patch.object(staff, "snapshot", return_value=retired):
+            self.assertTrue(change_page.answer_item(key, answer, target, status))
+        record = update_registration.read_question_record(delivery.page.review_list)
+        self.assertEqual([(pair.get("question_id"), pair["followup"], pair["reply"])
+                          for pair in record.item.get("followups", [])], [(target, words, answer)])
+
+    def test_review_sends_the_complete_ask_and_its_id_after_the_unit_retires(self) -> None:
+        key = self.file_user_question()
+        status = change_page.DeliveryStatus(self.root)
+        members = staff.snapshot()
+        retired = replace(members, rows=tuple(row for row in members.rows if row.id != self.unit.id))
+        words = "For: phones\n\nWhich layout fits?"
+        with patch.object(staff, "snapshot", return_value=retired):
+            identifier, delivery = self.ask_for_reply_recovery(key, status, words, record_reference=True,
+                                                               from_review_page=True)
+        self.assertIn("\n" + words + "\n", delivery.message)
+        self.assertNotIn(f"\nFor: {self.unit.name}\n", delivery.message)
+        self.assertEqual(status.slots(delivery.page, delivery.row).question,
+                         change_page.OpenQuestion(identifier, words, change_page.NoDelivery()))
+
+    def test_legacy_reply_recovers_the_ask_after_the_unit_is_renamed(self) -> None:
+        self.check_legacy_reply_after_unit_change("renamed")
+
+    def check_legacy_reply_after_unit_change(self, change: Literal["retired", "renamed"]) -> None:
+        key = self.file_user_question()
+        status = change_page.DeliveryStatus(self.root)
+        prompt, answer = "Which layout fits?", "The wide layout fits."
+        target, first = self.ask_for_reply_recovery(key, status, prompt)
+        self.assertIn(f"\nFor: {self.unit.name}\n", first.message)
+        latest_words = "Who checked the layout?"
+        latest, delivery = self.ask_for_reply_recovery(key, status, latest_words)
+        path = status.path(delivery.page, delivery.row)
+        fields = delivery_state.read_fields(path)
+        _ = fields.pop("earlier_questions")
+        _ = path.write_text(json.dumps(fields))
+        members = staff.snapshot()
+        other_rows = tuple(row for row in members.rows if row.id != self.unit.id)
+        if change == "renamed":
+            other_rows += (replace(self.unit, name="unit-with-new-name"),)
+        changed = replace(members, rows=other_rows)
+        with patch.object(staff, "snapshot", return_value=changed):
+            self.assertTrue(change_page.answer_item(key, answer, target, status))
+        self.assertEqual(status.slots(delivery.page, delivery.row).question,
+                         change_page.OpenQuestion(latest, latest_words, change_page.NoDelivery()))
+        record = update_registration.read_question_record(delivery.page.review_list)
+        self.assertEqual([(pair.get("question_id"), pair["followup"], pair["reply"])
+                          for pair in record.item.get("followups", [])], [(target, prompt, answer)])
+
     def test_legacy_reply_refuses_two_unanswered_asks_with_identical_words(self) -> None:
         key = self.file_user_question()
         status = change_page.DeliveryStatus(self.root)
@@ -969,6 +1213,22 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(status.slots(delivery.page, delivery.row).question,
                          change_page.OpenQuestion(latest, prompt, change_page.NoDelivery()))
         self.assertEqual(delivery.page.review_list.read_bytes(), before)
+
+    def test_legacy_reply_uses_the_current_command_when_two_asks_have_the_same_words(self) -> None:
+        key = self.file_user_question()
+        status = change_page.DeliveryStatus(self.root)
+        words = "Which layout fits?"
+        _ = self.ask_for_reply_recovery(key, status, words)
+        latest, delivery = self.ask_for_reply_recovery(key, status, words)
+        answer = "The wide layout fits."
+        self.assertTrue(change_page.answer_item(key, answer, latest, status))
+        record = update_registration.read_question_record(delivery.page.review_list)
+        events = review_events.decode(record.item.get("review_log", ""))
+        asks = [event for event in events if event.words == "question: " + words]
+        self.assertEqual([event.feedback_request_id for event in asks], ["", latest])
+        self.assertNotIn("followup", record.item)
+        self.assertEqual(status.slots(delivery.page, delivery.row).question,
+                         change_page.AnsweredQuestion(latest, words, answer))
 
     def test_studio_recovers_earlier_replies_from_the_sender_log(self) -> None:
         self.write_delivery_config(tries=1)
@@ -998,7 +1258,7 @@ class ChangePageTests(unittest.TestCase):
         answer_sources.file_saved_question(item.source.record, members)
         target = review_actions.studio_question_target(question_item())
         delayed = scenario.startswith("delayed")
-        historical_delay = delayed or scenario == "legacy delayed notice"
+        historical_delay = scenario == "legacy delayed notice"
         delayed_without_id = scenario == "legacy delayed reply"
 
         def ask(words: str) -> change_page.MessageDelivery:
@@ -1019,7 +1279,7 @@ class ChangePageTests(unittest.TestCase):
         row, = page.rows
         earlier = status.slots(page, row).question
         assert isinstance(earlier, change_page.OpenQuestion)
-        if historical_delay or delayed_without_id:
+        if delayed or historical_delay or delayed_without_id:
             current_words = ("Why did I see this notice?" + change_page.SUPERSEDED_ASK_NOTICE + next_words
                              if scenario == "legacy delayed notice" else next_words)
             _ = ask(current_words)
@@ -1064,7 +1324,7 @@ class ChangePageTests(unittest.TestCase):
 
         transport_key = change_page.review_delivery_key(first.page.review_list, first.row, first.attempt)
         reply_id, reply_words = (first_id, first_words) if delayed or delayed_without_id else (earlier.question_id, earlier.text)
-        command = change_page.reply_command(key, first_id if delayed_without_id else earlier.question_id)
+        command = change_page.reply_command(key, first_id if delayed or delayed_without_id else earlier.question_id)
         with (patch.object(send, "STATE", state), patch.object(roster, "roster", return_value=roster.Roster([], [])),
               patch.object(sessions, "read_registry", return_value=sessions.RegistryRead((), ())),
               patch.object(sessions, "live_sessions", return_value=[]),
@@ -1086,6 +1346,7 @@ class ChangePageTests(unittest.TestCase):
         if delayed:
             self.assertNotEqual(earlier.question_id, first_id)
             self.assertTrue(str(entry.get("text")).endswith(command))
+            self.assertNotIn(earlier.text, str(entry.get("text")))
         item = question_item()
         assert isinstance(item.source, review_items.QuestionSource)
         if scenario.startswith("legacy"):
