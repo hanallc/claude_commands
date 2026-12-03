@@ -656,6 +656,8 @@ The remote claim stays available for recovery until the runner confirms cleanup.
 
 `test [<package>] --run-ignored only` runs only ignored tests on the selected target.
 It accepts repeated `--filter <name>` flags and `--features <list>`, but refuses `--test <name>`.
+Use `--gpu-tests only` for ignored tests in the Hana GPU groups.
+Use `--gpu-tests none` for ignored tests outside those groups.
 Omit the package to select named tests across two packages in one call.
 The call must match a test. Its filtered result never supplies a full package pass.
 Its saved-result key includes `--run-ignored only`.

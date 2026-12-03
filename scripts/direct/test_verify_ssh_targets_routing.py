@@ -643,6 +643,42 @@ raise SystemExit(build_targets_status())
                         basis = "estimate" if case == "estimate" else "final"
                         self.assertRegex(detail, rf"^g6\.2xlarge in eu-west-3, {minutes}(?:\.0+)? min box time \({basis}\)$")
 
+    def test_pinned_gpu_sends_the_joined_filter_to_the_box(self) -> None:
+        self.configure_hana_gpu()
+        _ = copy_helpers(self.home, "scripts/for_you", "scripts/style")
+        with (self.root / "build_targets.conf").open("a") as settings:
+            _ = settings.write("gpu_test_filter=group(=gpu) | group(/^gpu-/)\ngpu_test_targets=mac natedev hana-gpu\n")
+        self.write_executable(self.bin_directory / "aws", "raise AssertionError('The fixture must not call AWS')\n")
+        helper = self.root / "gpu-targets.py"
+        self.write_executable(helper, r'''
+import json
+import os
+from pathlib import Path
+import sys
+
+source = Path(os.environ["TEST_SOURCE_REPO"])
+with open(source / "scripts/lib/package_root.py") as package_root:
+    exec(package_root.read(), {"__file__": package_root.name})
+from scripts.aws_target import gpu_size_trial
+''' + support.BUILD_TARGETS_STATUS + r'''
+if sys.argv[1] == "run-hana-gpu":
+    words = sys.argv[sys.argv.index("--") + 1:]
+    assert words[:3] == ["cargo", "nextest", "run"], words
+    request = gpu_size_trial.HanaGpuRequest(tuple(words[3:]), ("g6.2xlarge",))
+    gpu_size_trial.check_nextest_pass("", "warning: no tests to run\n", request.arguments)
+    (Path(os.environ["TEST_RUNNER_STATE"]) / "gpu-nextest.json").write_text(json.dumps(request.arguments))
+    Path(sys.argv[sys.argv.index("--result-file") + 1]).write_text("outcome=passed\nseconds=1\n")
+    raise SystemExit(0)
+raise SystemExit(build_targets_status())
+''')
+        result = self.verify("test", "sample", "--gpu-tests", "only", "--target", "hana-gpu",
+                             extra={"BUILD_TARGETS_SCRIPT": str(helper)})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        arguments = cast(list[str], json.loads((self.runner_state / "gpu-nextest.json").read_text()))
+        expression = arguments.index("-E")
+        self.assertEqual(arguments[expression + 1], "package(sample) & (group(=gpu) | group(/^gpu-/))")
+        self.assertIn("--no-tests=warn", arguments)
+
     def test_pinned_gpu_prints_the_placement_exclusion_once(self) -> None:
         self.configure_hana_gpu()
         settings = self.root / "cloud_gate.conf"
