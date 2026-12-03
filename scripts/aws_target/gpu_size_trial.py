@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 import time
 import tomllib
 from typing import cast, final, Literal, Protocol
@@ -73,6 +74,8 @@ HANA_ARCHIVE = 'hana_archive'
 ARCHIVE_SINGLE_PUT_BYTES = 5_000_000_000
 ARCHIVE_PART_BYTES = 128 * 1024**2
 ARCHIVE_MULTIPART_STEP = 'archive multipart'
+ARCHIVE_BUILD_REPORT = 'archive-build.json'
+ARCHIVE_UPLOAD_INTERRUPTED = 'The archive upload did not finish'
 PENDING_END_NOTICE = 'end of the machine requested, not yet confirmed'
 SPOT_RECLAIMED_PREFIX = 'Spot reclaimed: '
 EARLIER_GPU_BOOKING_OPEN = 'An earlier GPU trial booking remains open. Complete cleanup for that run, then retry.'
@@ -1630,22 +1633,36 @@ def archive_transfer(operation: str, deadline: float, *arguments: str, body: str
     if remaining <= 0:
         raise ValueError(operation + ': the upload reached its deadline')
     try:
-        return subprocess.run(['curl', '--fail', '--silent', '--max-time', str(remaining), *arguments],
-                              input=body, capture_output=True, text=True, check=True, timeout=remaining).stdout
+        response = subprocess.run(['curl', '-q', '--fail', '--silent', '--max-time', str(remaining),
+                                   '--write-out', '\n%{response_code}', *arguments],
+                                  input=body, capture_output=True, text=True, check=True, timeout=remaining).stdout
     except subprocess.TimeoutExpired:
         raise ValueError(operation + ': the upload reached its deadline') from None
     except subprocess.CalledProcessError as error:
         raise ValueError(f'{operation}: curl exited with status {error.returncode}') from None
     except OSError as error:
         raise ValueError(f'{operation}: {error.strerror}') from None
+    output, _, status = response.rpartition('\n')
+    if not re.fullmatch(r'2[0-9]{2}', status):
+        raise ValueError(f'{operation}: unexpected HTTP status {status}')
+    return output
 
 
 def upload_hana_archive(path: Path, size: int, links: dict[str, object]) -> None:
     deadline = time.monotonic() + max(0, int(str(links['archive_stop_at'])) - time.time())
     if size <= ARCHIVE_SINGLE_PUT_BYTES:
         _ = archive_transfer('Upload the archive', deadline, '-T', str(path), str(links['archive_put']))
-        return
+    else:
+        upload_hana_archive_parts(path, size, links, deadline)
+    headers = archive_transfer('Check the stored archive', deadline, '--head', str(links['archive_head']))
+    response_headers = headers.rstrip().split('\n\n')[-1]
+    lengths = list(re.finditer(r'^content-length:[ \t]*([0-9]+)[ \t]*$', response_headers,
+                               re.IGNORECASE | re.MULTILINE))
+    if len(lengths) != 1 or int(lengths[0][1]) != size:
+        raise ValueError('The stored archive size differs from the local archive size')
 
+
+def upload_hana_archive_parts(path: Path, size: int, links: dict[str, object], deadline: float) -> None:
     progress = path.with_name('progress.json')
     write_json(progress, {'step': ARCHIVE_MULTIPART_STEP, 'at': int(time.time()), 'line': str(size)})
     _ = archive_transfer('Request multipart links', deadline, '-T', str(progress), str(links['progress']))
@@ -1693,6 +1710,31 @@ def upload_hana_archive(path: Path, size: int, links: dict[str, object]) -> None
             part_file.unlink(missing_ok=True)
 
 
+def wait_for_archive(process: subprocess.Popen[bytes], root: Path, links: dict[str, object],
+                     stderr_fd: int, started: float, progress_seconds: int) -> tuple[int, float]:
+    finished = Event()
+
+    def publish_progress() -> None:
+        while not finished.wait(progress_seconds):
+            try:
+                end = os.fstat(stderr_fd).st_size
+                tail = os.pread(stderr_fd, min(end, 4096), max(0, end - 4096))
+            except OSError:
+                tail = b''
+            lines = tail.decode('utf-8', errors='replace').splitlines()
+            line = next((line.strip()[:200] for line in reversed(lines) if line.strip()), '')
+            upload_gpu_progress(root, links, 'build start', line)
+
+    reporter = Thread(target=publish_progress)
+    reporter.start()
+    try:
+        status = process.wait()
+        return status, (time.monotonic() - started) / 60
+    finally:
+        finished.set()
+        reporter.join()
+
+
 def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], links: dict[str, object],
                      environment: dict[str, str], *, require_hardware_vulkan: bool = True) -> dict[str, object]:
     if require_hardware_vulkan:
@@ -1730,32 +1772,36 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
     partial_line = b''
     with (root / 'stdout').open('w+b') as stdout, (root / 'stderr').open('w+b') as stderr:
         upload_gpu_progress(root, links, step)
-        build_start = time.monotonic()
+        build_start = time.monotonic() if is_archive else 0.0
+        build_minutes = 0.0
         with subprocess.Popen(command, cwd=source, env=environment, stdout=stdout, stderr=stderr) as process:
-            while True:
-                try:
-                    status = process.wait(timeout=progress_seconds)
-                    break
-                except subprocess.TimeoutExpired:
+            if is_archive:
+                status, build_minutes = wait_for_archive(process, root, links, stderr.fileno(), build_start,
+                                                         progress_seconds)
+            else:
+                while True:
                     try:
-                        descriptor = stderr.fileno()
-                        end = os.fstat(descriptor).st_size
-                        # Read stderr without moving the cargo file position.
-                        if step == 'build start':
-                            new_stderr = os.pread(descriptor, end - stderr_offset, stderr_offset)
-                            stderr_offset += len(new_stderr)
-                            pending = partial_line + new_stderr
-                            if nextest_start.search(pending):
-                                step = 'test start'
-                            else:
-                                partial_line = pending[pending.rfind(b'\n') + 1:]
-                        tail = os.pread(descriptor, min(end, tail_bytes), max(0, end - tail_bytes))
-                    except OSError:
-                        tail = b''
-                    lines = tail.decode('utf-8', errors='replace').splitlines()
-                    line = next((line.strip()[:200] for line in reversed(lines) if line.strip()), '')
-                    upload_gpu_progress(root, links, step, line)
-        build_minutes = (time.monotonic() - build_start) / 60
+                        status = process.wait(timeout=progress_seconds)
+                        break
+                    except subprocess.TimeoutExpired:
+                        try:
+                            descriptor = stderr.fileno()
+                            end = os.fstat(descriptor).st_size
+                            # Read stderr without moving the cargo file position.
+                            if step == 'build start':
+                                new_stderr = os.pread(descriptor, end - stderr_offset, stderr_offset)
+                                stderr_offset += len(new_stderr)
+                                pending = partial_line + new_stderr
+                                if nextest_start.search(pending):
+                                    step = 'test start'
+                                else:
+                                    partial_line = pending[pending.rfind(b'\n') + 1:]
+                            tail = os.pread(descriptor, min(end, tail_bytes), max(0, end - tail_bytes))
+                        except OSError:
+                            tail = b''
+                        lines = tail.decode('utf-8', errors='replace').splitlines()
+                        line = next((line.strip()[:200] for line in reversed(lines) if line.strip()), '')
+                        upload_gpu_progress(root, links, step, line)
         if status < 0 and not is_archive:
             raise ValueError(f'Cargo {verb or "nextest"} stopped on signal {-status}')
         if status == 4 and not verb and not is_archive:
@@ -1769,15 +1815,21 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
         size = archive.stat().st_size
         if size == 0:
             raise ValueError('Cargo nextest made an empty archive')
-        upload_error = ''
+        evidence = {'archive_bytes': size, 'archive_gb': size / 10**9, 'archive_minutes': build_minutes,
+                    'archive_s3_key': links['archive_key'], 'archive_region': links['archive_region'],
+                    'archive_upload_error': ARCHIVE_UPLOAD_INTERRUPTED}
+        report = root / ARCHIVE_BUILD_REPORT
         try:
+            write_json(report, {'status': 'complete', 'nextest': {**result, 'exit_code': 1, 'archive': evidence}})
+            _ = archive_transfer('Publish archive measurements', time.monotonic() + GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS,
+                                 '-T', str(report), str(links['archive_build']))
             upload_hana_archive(archive, size, links)
         except (ValueError, OSError, KeyError, ElementTree.ParseError) as error:
-            upload_error = str(error)
+            evidence['archive_upload_error'] = str(error)
             result['exit_code'] = 1
-        result['archive'] = {'archive_bytes': size, 'archive_gb': size / 10**9, 'archive_minutes': build_minutes,
-                             'archive_s3_key': links['archive_key'], 'archive_region': links['archive_region'],
-                             'archive_upload_error': upload_error}
+        else:
+            evidence['archive_upload_error'] = ''
+        result['archive'] = evidence
     return result
 
 
@@ -1856,16 +1908,18 @@ def guest_program(*, require_hardware_vulkan: bool = True) -> str:
     definitions = (mapping, read_json, write_json, open_regular_input, digest, checked, hardware_vulkan, trial_environment,
                    _trial_entry, remove_trial_folder, archive_arguments, junit_config, no_publish, measure_machine, string_list,
                    verify_hana_nextest, upload_gpu_progress, read_test_environment, archive_transfer,
-                   upload_hana_archive, run_hana_nextest)
+                   upload_hana_archive_parts, upload_hana_archive, wait_for_archive, run_hana_nextest)
     return ('from __future__ import annotations\n'
             + 'from pathlib import Path\nfrom collections.abc import Callable, Generator, Mapping, Sequence\n'
             + 'from contextlib import contextmanager, suppress\nfrom xml.etree import ElementTree\n'
+            + 'from threading import Event, Thread\n'
             + 'from typing import cast\nimport hashlib, json, os, re, shlex, shutil, subprocess, sys, tarfile, time\n'
             + f'GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS = {GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS}\n'
             + f'HANA_TEST_ENVIRONMENT = {HANA_TEST_ENVIRONMENT!r}\n'
             + f'HANA_ARCHIVE = {HANA_ARCHIVE!r}\nHANA_ARCHIVE_NAME = {HANA_ARCHIVE_NAME!r}\n'
             + f'ARCHIVE_SINGLE_PUT_BYTES = {ARCHIVE_SINGLE_PUT_BYTES}\nARCHIVE_PART_BYTES = {ARCHIVE_PART_BYTES}\n'
             + f'ARCHIVE_MULTIPART_STEP = {ARCHIVE_MULTIPART_STEP!r}\n'
+            + f'ARCHIVE_BUILD_REPORT = {ARCHIVE_BUILD_REPORT!r}\nARCHIVE_UPLOAD_INTERRUPTED = {ARCHIVE_UPLOAD_INTERRUPTED!r}\n'
             + f'REQUIRE_HARDWARE_VULKAN = {require_hardware_vulkan!r}\n'
             + '\n'.join(inspect.getsource(definition) for definition in definitions) + GUEST)
 
@@ -2196,6 +2250,44 @@ def gpu_box_extra_cost(gate_settings: conf.ConfigRead, account: conf.ConfigRead,
     disk_cost = root_gib * gp3_price * booked_hours / (30 * 24)
     ipv4_cost = conf.decimal(account.text('ipv4_usd_per_month')) * booked_hours / 730
     return list_cost + disk_cost + ipv4_cost
+
+
+@dataclass(frozen=True)
+class ArchiveAllowance:
+    box_usd: Decimal
+    storage_usd_per_gib: Decimal
+    transfer_usd_per_gb: Decimal
+    write_usd: Decimal
+
+    def for_size(self, size: int) -> Decimal:
+        # Count the build report, the object PUT, or the multipart writes.
+        writes = 2 if size <= ARCHIVE_SINGLE_PUT_BYTES else 4 + (size + ARCHIVE_PART_BYTES - 1) // ARCHIVE_PART_BYTES
+        return (self.box_usd + self.storage_usd_per_gib * size / 1024**3
+                + self.transfer_usd_per_gb * size / 10**9 + self.write_usd * writes)
+
+    def fields(self) -> dict[str, str]:
+        return {'box_usd': str(self.box_usd), 'storage_usd_per_gib': str(self.storage_usd_per_gib),
+                'transfer_usd_per_gb': str(self.transfer_usd_per_gb), 'write_usd': str(self.write_usd)}
+
+    @classmethod
+    def from_fields(cls, fields: object) -> ArchiveAllowance:
+        saved = mapping(fields)
+        return cls(*(money(ledger.text(saved, key)) for key in
+                     ('box_usd', 'storage_usd_per_gib', 'transfer_usd_per_gb', 'write_usd')))
+
+
+def archive_storage_rate(readings: Sequence[ledger.ChargeRead], now: int, region: str) -> Decimal:
+    for bill in sorted(readings, key=lambda bill: (bill.period_end, bill.at), reverse=True):
+        if not ledger.is_billed_day(bill) or bill.period_end > now:
+            continue
+        rows = [row for row in bill.usage_types if row.usage_type.endswith('TimedStorage-ByteHrs')
+                and ledger.usage_region(row.usage_type, 'TimedStorage-ByteHrs') == region
+                and row.unit == 'GB-Month' and row.quantity > 0 and row.usd > 0]
+        if rows:
+            return sum((row.usd for row in rows), Decimal(0)) / sum(row.quantity for row in rows)
+    # Use the S3 Standard rate when the bucket region has no usable bill.
+    # https://aws.amazon.com/s3/pricing/
+    return Decimal('0.023')
 
 
 def gpu_attempt_id(trial_id: str, size: str, region: str = '', zone: str = '') -> str:
@@ -2711,6 +2803,7 @@ class GpuTrialWorker:
                 key = ledger.text(request, 'archive_key')
                 poll_seconds = cloud_gate.settings().whole('gpu_size_trial_result_poll_s')
                 links.update(archive_key=key, archive_region=bucket_region, archive_put=url('PUT', key),
+                             archive_head=url('HEAD', key), archive_build=url('PUT', result_prefix + '/' + ARCHIVE_BUILD_REPORT),
                              archive_plan=url('GET', key + '.upload.json'),
                              archive_plan_wait_seconds=str(max(60, 2 * poll_seconds)),
                              archive_stop_at=str(ledger.instant(request, 'stop_at') - GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS))
@@ -2887,6 +2980,19 @@ class GpuTrialWorker:
         prefix = SPOT_RECLAIMED_PREFIX if code in cloud_gate.SPOT_INTERRUPTION_CODES else 'The GPU box ended: '
         raise GpuBoxEnded(prefix + (detail or code or state))
 
+    def recover_archive_build(self, box: Path, bucket: str, prefix: str, reason: str) -> bool:
+        report = box / ARCHIVE_BUILD_REPORT
+        if not self.download_result(bucket, prefix + '/' + ARCHIVE_BUILD_REPORT, report):
+            return False
+        document = read_json(report)
+        result = mapping(document['nextest'])
+        archive = mapping(result['archive'])
+        if result.get('exit_code') != 1 or archive.get('archive_upload_error') != ARCHIVE_UPLOAD_INTERRUPTED:
+            raise ValueError('The Hana archive build report has an invalid upload status')
+        archive['archive_upload_error'] = reason
+        cloud_gate.save(box / 'finished.json', document)
+        return True
+
     def collect_nextest(self, box: Path, request: dict[str, object], online: dict[str, object],
                         poll_seconds: int, *, instance: str) -> None:
         attempt = ledger.text(request, 'attempt')
@@ -2899,14 +3005,20 @@ class GpuTrialWorker:
         boot_deadline = started + boot_minutes * 60
         boot_report_pending = True
         multipart_offered = False
+        is_archive = 'archive_key' in request
         while True:
             poll_time = self.gates.clock()
             progress = self.read_nextest_progress(bucket, prefix + '/progress.json', box / 'progress.json')
-            if self.read_nextest_result(api, instance, bucket, prefix + '/finished.json', box / 'finished.json'):
-                return
+            try:
+                if self.read_nextest_result(api, instance, bucket, prefix + '/finished.json', box / 'finished.json'):
+                    return
+            except GpuBoxEnded as error:
+                if is_archive and self.recover_archive_build(box, bucket, prefix, str(error)):
+                    return
+                raise
             if poll_time >= stop_at:
                 break
-            if (not multipart_offered and 'archive_key' in request and isinstance(progress, GpuProgressRecord)
+            if (not multipart_offered and is_archive and isinstance(progress, GpuProgressRecord)
                     and progress.step == ARCHIVE_MULTIPART_STEP):
                 self.offer_archive_multipart(box, request, online, progress.line)
                 multipart_offered = True
@@ -2930,7 +3042,9 @@ class GpuTrialWorker:
             detail = f'the progress record could not be read ({progress.reason})'
         else:
             detail = 'the box sent no progress'
-        raise ValueError(f'The Hana GPU box reached its stop time without a result; {detail}')
+        reason = f'The Hana GPU box reached its stop time without a result; {detail}'
+        if not (is_archive and self.recover_archive_build(box, bucket, prefix, reason)):
+            raise ValueError(reason)
 
     def execute(self, folder: Path, deployment: dict[str, object], *, assigned: bool = False) -> None:
         folder = host_trial_folder(folder)
@@ -3206,7 +3320,9 @@ class GpuTrialWorker:
             reservation_expires = expires if comparison else expires + HANA_EXPIRY_MARGIN_SECONDS
             account = conf.read(self.gates.settings_path)
             transfer: ledger.GpuBundleTransfer | ledger.NoGpuBundleTransfer = ledger.NoGpuBundleTransfer()
-            if region != ledger.text(online, 'bucket_region'):
+            bucket_region = ledger.text(online, 'bucket_region')
+            transfer_rate = Decimal(0)
+            if region != bucket_region:
                 if 'bundle_sizes' not in online:
                     raise ValueError('The uploaded GPU bundle has no saved sizes. Prepare a new trial for this region.')
                 sizes_bytes = mapping(online['bundle_sizes'])
@@ -3215,19 +3331,26 @@ class GpuTrialWorker:
                     bundle_names += ['source.tar', 'cargo-home.tar']
                 size_bytes = sum(ledger.nonnegative_integer(sizes_bytes, name) for name in bundle_names)
                 values = conf.read_or_repository('cloud_gate', missing_keys_from_repository=True)
-                rate = values.value('gpu_size_trial.transfer_usd_per_gb', money)
-                transfer = ledger.GpuBundleTransfer(size_bytes, Decimal(size_bytes) * rate / 10**9)
+                transfer_rate = values.value('gpu_size_trial.transfer_usd_per_gb', money)
+                transfer = ledger.GpuBundleTransfer(size_bytes, Decimal(size_bytes) * transfer_rate / 10**9)
             root_gib = int(str(online['root_gib']))
             poll_seconds = gate_settings.whole('gpu_size_trial_result_poll_s')
             booked_seconds = reservation_expires - now
             request: dict[str, object] = {'attempt': attempt, 'trial': online['trial'], 'mode': 'gpu-size-trial',
                 'commit': manifest['commit'], 'instance_type': size, 'started': now, 'expires': expires, 'stop_at': stop_at}
-            if isinstance(mode, HanaGpuRequest) and isinstance(mode.step, ArchiveStep):
-                request['archive_key'] = hana_archive_key(trial_id, attempt)
             poll_window_seconds, keys_per_check = (
                 (stop_at - now, 2) if isinstance(mode, HanaGpuRequest) else (booked_seconds, 3))
             extra_cost = gpu_box_extra_cost(gate_settings, account, region, root_gib=root_gib, booked_seconds=booked_seconds,
                 poll_window_seconds=poll_window_seconds, poll_seconds=poll_seconds, keys_per_check=keys_per_check)
+            if isinstance(mode, HanaGpuRequest) and isinstance(mode.step, ArchiveStep):
+                request['archive_key'] = hana_archive_key(trial_id, attempt)
+                storage_rate = archive_storage_rate(self.gates.book.read_bills(), now, bucket_region)
+                retention = gate_settings.whole('artifact_days')
+                allowance = ArchiveAllowance(extra_cost, storage_rate * retention / 30, transfer_rate,
+                    money(gate_settings.text('gpu_size_trial_s3_list_usd_per_1000')) / 1000)
+                request['archive_region'] = bucket_region
+                request['archive_allowance'] = allowance.fields()
+                extra_cost = allowance.for_size(root_gib * 1024**3)
             reservation = ledger.GateReservation(attempt, now, reservation_expires, maximum, extra_cost,
                 instance_type=size, region=region, mode='gpu-size-trial', root_gib=root_gib,
                 trial=ledger.GateTrialBudget(str(online['trial']), conf.decimal(str(online['limit_usd']))),
@@ -3341,9 +3464,30 @@ class GpuTrialWorker:
         result = box / 'finished.json'
         if not result.is_file():
             raise ValueError('The booked Hana GPU attempt has no result')
-        _ = nextest_result(read_json(result), attempt, manifest)
+        finished = nextest_result(read_json(result), attempt, manifest)
+        if isinstance(finished, HanaArchiveResult) and finished.exit_code == 0:
+            self.settle_archive_allowance(box, finished)
         cloud_gate.save(folder / 'online-result.json', {'trial': manifest['trial'], 'status': 'complete',
                                                          'attempt': attempt, 'instance_type': size})
+
+    def settle_archive_allowance(self, box: Path, result: HanaArchiveResult) -> None:
+        request = read_json(box / 'request.json')
+        if 'archive_allowance' not in request:
+            return
+        if result.archive_region != ledger.text(request, 'archive_region'):
+            raise ValueError('The stored archive has the wrong bucket region')
+        allowance = ArchiveAllowance.from_fields(request['archive_allowance'])
+        with self.gates.book.transaction() as state:
+            for index, booking in enumerate(state.gate_reservations):
+                if booking.attempt == result.attempt:
+                    if result.archive_bytes > booking.root_gib * 1024**3:
+                        raise ValueError('The archive exceeds the booked root volume size')
+                    actual = allowance.for_size(result.archive_bytes)
+                    priced = (ledger.GateAllowance(actual, 'Hana archive measured size')
+                              if isinstance(booking.state, ledger.GateTerminated) else booking.booked_allowance)
+                    state.gate_reservations[index] = replace(booking, allowance_usd=actual, booked_allowance=priced)
+                    return
+            raise ValueError('The Hana archive has no booking')
 
 
 def online_main(arguments: Sequence[str]) -> int:
