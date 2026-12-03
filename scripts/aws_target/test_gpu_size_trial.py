@@ -63,6 +63,7 @@ NEXTEST_PASSED = (
     '{"type":"suite","event":"ok","passed":1}\n'
 )
 NEXTEST_PLAN = '    Starting 1 test across 1 binary\n'
+GPU_GROUP_FILTER = 'group(=gpu) | group(/^gpu-/)'
 
 
 def fake_tool_path(name: str, *, path: str | None = None) -> str:
@@ -74,7 +75,8 @@ def install_gpu_route_fixture(root: Path, deployment: dict[str, object]) -> None
     """Give the CLI private settings and saved AWS grants."""
     _ = write_config_fixture(conf.path('build_targets'),
         'targets=natedev\npinned_targets=hana-gpu\nkind.hana-gpu=ssh\n'
-        + 'platform.hana-gpu=linux\nsettings.hana-gpu=cloud_gate.conf')
+        + 'platform.hana-gpu=linux\nsettings.hana-gpu=cloud_gate.conf\n'
+        + f'gpu_test_filter={GPU_GROUP_FILTER}\n')
     (root / 'aws').mkdir(parents=True)
     trial.write_json(root / 'aws/gate-deployment.json', deployment)
 
@@ -241,9 +243,12 @@ elif name == 'cargo':
         _ = workspace.write_text('[workspace]\n')
         workflow = self.root / 'ci.yml'
         _ = workflow.write_text('env:\n  HANA_NEXTEST_VERSION: "0.9.143"\n')
+        nextest_config = self.root / 'nextest.toml'
+        _ = nextest_config.write_text('[profile.ci]\ndefault-filter = "all()"\nfail-fast = false\n')
         with tarfile.open(folder / 'source.tar', 'w') as archive:
             archive.add(workspace, arcname='Cargo.toml')
             archive.add(workflow, arcname='.github/workflows/ci.yml')
+            archive.add(nextest_config, arcname='.config/nextest.toml')
         arguments = ['--profile', 'ci', '--test', 'shader_variants', '-E', 'package(hana_mimesis_tools)']
         manifest: dict[str, object] = {'commit': 'a' * 40, 'tree': 'b' * 40, 'nextest': 'cargo-nextest 0.9.143',
                     'hana_nextest': {'arguments': arguments, 'instance_types': ['g6.2xlarge']},
@@ -362,6 +367,8 @@ elif name == 'cargo':
                 selection = (['--workspace', '-E', 'package(hana_mimesis_tools)', '--no-tests=warn']
                              if progress_mode == 'empty package' else arguments)
                 standard = progress_mode.startswith('cpu ')
+                if standard:
+                    selection = [*arguments[:-1], f'{arguments[-1]} & not ({GPU_GROUP_FILTER})']
                 manifest['hana_nextest'] = ({'arguments': selection, 'instance_types': ['c7a.4xlarge'],
                     'gpu_test_mode': 'none', 'test_environment': {'HANA_FIXTURE_ENV': 'test value'}} if standard else
                     {'arguments': selection, 'instance_types': ['g6.2xlarge']})
@@ -422,7 +429,7 @@ elif name == 'cargo':
                     self.assertEqual(cast(object, json.loads(call)),
                                      ['nextest', 'run', '--locked', '--offline', '--target-dir', str(folder / 'target'),
                                       '--no-tests', 'fail', '--color', 'never', '--message-format', 'libtest-json',
-                                      '--message-format-version', '0.1', *arguments])
+                                      '--message-format-version', '0.1', *selection])
         for size, require_vulkan, device in (
             ('g6.2xlarge', True, hardware),
             ('c7a.4xlarge', False, 'PHYSICAL_DEVICE_TYPE_CPU'),
@@ -531,7 +538,8 @@ elif name == 'cargo':
         for name, request, expected_nvidia in (
             ('gpu-test', trial.HanaGpuRequest(('--test', 'shader_variants'), ('g6.2xlarge',)), True),
             ('standard-check', trial.HanaGpuRequest(('--workspace',), ('c7a.4xlarge',), step=trial.CargoStep('check')), False),
-            ('standard-test', trial.HanaGpuRequest(('--workspace',), ('c7a.4xlarge',), step=trial.NextestStep('none')), False),
+            ('standard-test', trial.HanaGpuRequest(('--workspace', '-E', f'not ({GPU_GROUP_FILTER})'),
+                                                   ('c7a.4xlarge',), step=trial.NextestStep('none')), False),
         ):
             with self.subTest(case=name):
                 prepare(trial.trial_root() / name, request, expected_nvidia)
@@ -2146,6 +2154,26 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                     _ = trial.nextest_request({'hana_nextest': {
                         'arguments': list(arguments), 'instance_types': list(requested)}})
 
+    def test_worker_refuses_standard_nextest_without_the_gpu_exclusion(self) -> None:
+        groups = 'group(=fixture-gpu) | group(/^fixture-gpu-/)'
+        override_fixture_settings(conf.path('build_targets'), f'gpu_test_filter={groups}')
+        exclusion = f'not ({groups})'
+        for index, filters in enumerate((
+            (), ('-E', f'not ({GPU_GROUP_FILTER})'), ('-E', f'all() | package(hana) & {exclusion}'),
+            ('-E', exclusion, '--filterset=all()'), ('-E', exclusion, '-vEall()'), ('--', '-E', exclusion),
+        )):
+            with self.subTest(filters=filters):
+                folder = self.folder.with_name(f'unsafe-standard-{index}')
+                _ = shutil.copytree(self.folder, folder)
+                trial.write_json(folder / 'manifest.json', {**self.fake.manifest, 'trial': folder.name, 'tree': 'b' * 40,
+                    'hana_nextest': {'arguments': ['--workspace', *filters], 'instance_types': ['c7a.4xlarge'],
+                                     'gpu_test_mode': 'none'}})
+                reason = 'Hana nextest on standard Spot requires one filter that excludes the configured GPU groups'
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.worker.execute(folder, self.deployment)
+                self.assertEqual(self.fake.events, [])
+                self.assertEqual(trial.read_json(folder / 'run-error.json')['reason'], reason)
+
     def test_hana_cargo_uses_the_standard_price_cap_and_saved_gate_deployment(self) -> None:
         cpu = 'c7a.4xlarge'
         self.fake.live_prices[self.fake.region, cpu] = Decimal('.15')
@@ -2158,7 +2186,10 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             ({cpu: '.25'}, [cpu], '', trial.NextestStep('none')),
         ):
             with self.subTest(caps=caps, grants=grants, step=step):
-                request = trial.HanaGpuRequest(('--workspace',), (cpu,), step=step)
+                arguments: tuple[str, ...] = ('--workspace',)
+                if isinstance(step, trial.NextestStep):
+                    arguments += ('-E', f'package(hana) & (test(draws) | test(renders)) & not ({GPU_GROUP_FILTER})')
+                request = trial.HanaGpuRequest(arguments, (cpu,), step=step)
                 override_fixture_settings(conf.path('cloud_gate'), 'hana_cpu_spot_max_usd_per_hour=' + json.dumps(caps))
                 trial.write_json(self.root / 'targets/aws/gate-deployment.json',
                                  {**self.deployment, 'instance_types': [cpu, 'm7a.4xlarge']})

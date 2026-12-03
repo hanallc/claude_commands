@@ -2246,7 +2246,10 @@ The Machine cell shows `—` when the type is unknown.
 - `final` runs `cargo check` on a standard Spot box. If that step passes, its nextest step uses the same box type rules as `test`.
 
 The test step accepts the whole workspace, a package, a test target, or test name filters.
-Both box types use the same nextest profile, JUnit settings, test environment, and pass checks.
+Both box types use the same nextest profile, test environment, and pass checks.
+The pass check uses nextest events for each test and requires no JUnit file.
+Before launch, the worker requires one filter that excludes the GPU groups for `--gpu-tests none`.
+The worker and `verify.sh` read the GPU groups from `gpu_test_filter` in `build_targets.conf`.
 
 The standard guest uses the Standard Spot quota. It omits the NVIDIA drivers and the hardware Vulkan check.
 The worker counts pending and running Standard Spot instances by their default vCPUs.

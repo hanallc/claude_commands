@@ -332,6 +332,34 @@ def nextest_request(document: dict[str, object]) -> GpuSizeComparison | HanaGpuR
                                  tuple(read_test_environment(request.get(HANA_TEST_ENVIRONMENT, {})).items()))
 
 
+def require_standard_nextest_filter(arguments: tuple[str, ...]) -> None:
+    config = conf.read('build_targets')
+    groups = config.origin('gpu_test_filter', str)
+    if not isinstance(groups, conf.UsableLiveValue) or not groups.value.strip():
+        raise ValueError(f'{config.source}: gpu_test_filter requires a value')
+
+    options = arguments[:arguments.index('--')] if '--' in arguments else arguments
+    filters: list[str] = []
+    for index, option in enumerate(options):
+        if option in ('-E', '--filterset'):
+            filters.append(options[index + 1] if index + 1 < len(options) else '')
+        elif option.startswith('--filterset='):
+            filters.append(option.removeprefix('--filterset='))
+        elif option.startswith('-E'):
+            filters.append(option[2:].removeprefix('='))
+        elif option.startswith('-') and not option.startswith('--') and 'E' in option:
+            # Refuse a filter option mixed with other short options.
+            filters.append('')
+
+    # Filtersets form a union. Require one expression in the form that Verify uses.
+    package = r'package\([\w-]+\)'
+    test = r'test\([A-Za-z0-9_:]+\)'
+    selection = rf'(?:{package} & )?(?:(?:{test}|\({test}(?: \| {test})+\)) & )?'
+    exclusion = re.escape(f'not ({groups.value})')
+    if len(filters) != 1 or not re.fullmatch(selection + exclusion, filters[0]):
+        raise ValueError('Hana nextest on standard Spot requires one filter that excludes the configured GPU groups')
+
+
 def check_nextest_pass(stdout: str, stderr: str, arguments: Sequence[str]) -> None:
     """Require one successful test event for each test selected by nextest."""
     planned = list(re.finditer(r'^[ \t]*Starting ([0-9]+) tests? across ', stderr, re.MULTILINE))
@@ -2781,6 +2809,8 @@ class GpuTrialWorker:
             regional = assigned and uses_regional_gpu_claim(trial_id)
             require_cleanup_trial(folder, trial_id)
             try:
+                if isinstance(mode, HanaGpuRequest) and isinstance(mode.step, NextestStep) and mode.step.gpu_test_mode == 'none':
+                    require_standard_nextest_filter(mode.arguments)
                 receipt = folder / 'online-result.json'
                 if not regional and (not receipt.exists() or read_json(receipt).get('status') == 'cleanup pending'):
                     if (isinstance(mode, GpuSizeComparison) and (folder / 'online.json').is_file()

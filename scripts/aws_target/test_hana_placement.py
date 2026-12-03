@@ -887,7 +887,7 @@ class HanaGpuPlacementTests(CostFixture):
                 self.assertIn('Hana final cannot use --box-type', stderr)
                 self.assertEqual(report.evidence, execution_identity.ExecutionNotStarted())
                 self.assertEqual(report.path, placement.DispatchPathSettled())
-        cpu_command = ('env', 'HANA_GPU_TEST_MODE=none', *self.command)
+        cpu_command = ('env', 'HANA_GPU_TEST_MODE=none', *self.command, '-E', 'not (group(=gpu) | group(/^gpu-/))')
         requests.clear()
         status, stdout, stderr, report = self.run_fake_gpu(0, pin=gate_pin('g6.2xlarge', ''),
                                                           command=cpu_command, requests=requests)
@@ -901,7 +901,8 @@ class HanaGpuPlacementTests(CostFixture):
 
         for mode, types in (('none', ('c7a.4xlarge',)), ('only', ('g4dn.2xlarge', 'g6.2xlarge'))):
             with self.subTest(mode=mode):
-                command = ('env', f'HANA_GPU_TEST_MODE={mode}', *self.command)
+                exclusion = ('-E', 'not (group(=gpu) | group(/^gpu-/))') if mode == 'none' else ()
+                command = ('env', f'HANA_GPU_TEST_MODE={mode}', *self.command, *exclusion)
                 grants = self.grants.read_text()
                 key = 'instance_types' if mode == 'none' else 'gpu_instance_types'
                 _ = self.grants.write_text(json.dumps({key: list(types)}))
@@ -915,7 +916,7 @@ class HanaGpuPlacementTests(CostFixture):
                 assert isinstance(request, gpu_size_trial.HanaGpuRequest)
                 self.assertEqual(request.instance_types, types)
                 self.assertEqual(request.fields()['gpu_test_mode'], mode)
-                self.assertEqual(request.arguments, self.command[3:])
+                self.assertEqual(request.arguments, (*self.command[3:], *exclusion))
                 self.assertEqual(gpu_size_trial.nextest_request({'hana_nextest': request.fields()}), request)
                 claim = execution_identity.assigned_claim_id(self.assignment.episode, self.assignment.attempt)
                 with mock.patch.object(gpu_size_trial, 'trial_root', return_value=self.trials):
