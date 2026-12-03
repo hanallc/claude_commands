@@ -46,7 +46,6 @@ import argparse
 import json
 import os
 import re
-import select
 import shlex
 import signal
 import subprocess
@@ -99,7 +98,7 @@ from scripts.production.production_doc import (
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY
 from scripts.production.session_staff import production_merge_git
 from scripts.production.unit_move import RenameRefused, read_json, write_json
-from scripts.lib import merged_branch, origin_deletion, scratch, time_limit
+from scripts.lib import merged_branch, operation_deadline, origin_deletion, scratch, time_limit
 from scripts.lib.atomic_file import sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.worktree import worktree_records, worktrees
 from scripts.agents import (
@@ -164,7 +163,6 @@ STUDIO_ROLES: tuple[tuple[str, staff.Kind], ...] = (
 STUDIO_ROLE_NAMES = tuple(name for name, _ in STUDIO_ROLES)
 STUDIO_PAUSE_REASON = "studio role order"
 ROLE_ORDER_CHANGED = 2
-STUDIO_ORDER_HOOK_SECONDS = 2.0
 
 
 @dataclass(frozen=True)
@@ -237,9 +235,20 @@ def _role_order_path() -> Path:
     return staff.record_path().with_name("studio-role-order.json")
 
 
-def current_role_order(*, local: bool = False) -> RoleOrder | None:
+def studio_order_read_seconds() -> float:
+    return conf.read_or_repository("accounts", missing_keys_from_repository=True).number("studio_order_read_seconds")
+
+
+def current_role_order(*, local: bool = False, deadline: float | None = None) -> RoleOrder | None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("The studio role order read timed out.")
     if not local and not staff.is_owner():
-        code, output = run_remote(["_role-order-current"], limit=remote.STANDARD_TIME_LIMIT)
+        seconds = studio_order_read_seconds()
+        if deadline is not None:
+            seconds = min(seconds, deadline - time.monotonic())
+        if seconds <= 0:
+            raise TimeoutError("The studio role order read timed out.")
+        code, output = run_remote(["_role-order-current"], limit={"kind": "time limit", "seconds": seconds})
         if code:
             raise OSError("Cannot read the current studio role order.")
         return RoleOrder.decode(output) if output else None
@@ -254,52 +263,11 @@ def studio_workers_paused(local: bool) -> bool:
     return order is not None and order.action == "pause"
 
 
-def studio_order_message() -> tuple[str, str] | None:
-    order = current_role_order()
+def studio_order_message(deadline: float | None = None) -> tuple[str, str] | None:
+    order = current_role_order(deadline=deadline)
     if order is None or order.applying or (order.action == "resume" and order.incomplete_roles):
         return None
     return order.key, order.message()
-
-
-def _role_order_delivery_lock() -> Path:
-    return _role_order_path().with_suffix(".delivery.lock")
-
-
-@contextmanager
-def studio_hook_order() -> Generator[tuple[str, str] | None]:
-    """Keep the order current until the hook writes its output."""
-    if staff.is_owner():
-        if not _role_order_path().exists():
-            yield None
-            return
-        with exclusive(_role_order_delivery_lock(), wait=False) as lock:
-            yield studio_order_message() if lock is LockResult.ACQUIRED else None
-        return
-
-    command = ['ssh', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=2', '-o', 'ServerAliveCountMax=2',
-               other_machine(), '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/agents/shutdown.py" _role-order-hook']
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          text=True) as peer:
-        assert peer.stdin is not None and peer.stdout is not None
-        try:
-            ready, _, _ = select.select([peer.stdout], [], [], STUDIO_ORDER_HOOK_SECONDS)
-            line = cast(str, peer.stdout.readline()) if ready else ""
-            if not line:
-                raise OSError("Cannot read the current studio role order.")
-            response = cast(object, json.loads(line))
-            match response:
-                case None:
-                    yield None
-                case [str(key), str(message)]:
-                    yield key, message
-                case _:
-                    raise ValueError("The studio role order reply is invalid.")
-        finally:
-            peer.stdin.close()
-            try:
-                _ = peer.wait(timeout=STUDIO_ORDER_HOOK_SECONDS)
-            except subprocess.TimeoutExpired:
-                peer.kill()
 
 
 def _role_order_rows(role: str, record: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
@@ -463,7 +431,13 @@ def _apply_role_workers(order: RoleOrder, record: staff.StaffSnapshot,
         (peer if machine and not unit_machine_is_local(machine) else here).add(identity)
     result = _role_worker_groups(record, frozenset(here), order)
     if peer or order.action == "pause":
-        code, output = run_remote(["_role-order-workers", order.key, *sorted(peer)])
+        try:
+            seconds = operation_deadline.remaining(remote.STANDARD_TIME_LIMIT["seconds"])
+            arguments = ["_role-order-workers", order.key, *sorted(peer)]
+            code, output = (run_remote(arguments) if seconds == remote.STANDARD_TIME_LIMIT["seconds"] else
+                            run_remote(arguments, limit={"kind": "time limit", "seconds": seconds}))
+        except TimeoutError:
+            code, output = 255, ""
         if code:
             result.failures.append(output or f"Worker {order.action} is incomplete on {other_machine()}.")
             if order.action == "resume":
@@ -501,8 +475,11 @@ def run_role_order(action: str, role: str, *, expected: str | None = None, key: 
         raise ValueError("The studio role order key is invalid.")
     if not staff.is_owner():
         arguments = [action, "--role", role] if expected is None else ["_role-order-confirm", action, role, expected]
-        code, output = (run_remote(arguments) if key is None else
-                        run_remote([*arguments, key], limit={"kind": "while link alive"}))
+        if key is None:
+            code, output = run_remote(arguments)
+        else:
+            seconds = operation_deadline.remaining(remote.STANDARD_TIME_LIMIT["seconds"])
+            code, output = run_remote([*arguments, key, str(seconds)], limit={"kind": "time limit", "seconds": seconds})
         if expected is not None and code == 0:
             result = cast(dict[str, object], json.loads(output))
             response_code, detail = result.get("code"), result.get("detail")
@@ -528,8 +505,8 @@ def run_role_order(action: str, role: str, *, expected: str | None = None, key: 
                                   and isinstance(row.paused, staff.Paused) and not isinstance(row.exited, staff.Exited))
         order = RoleOrder(action, role, key or uuid4().hex, datetime.now(timezone.utc).isoformat(),
                           tuple(sorted(resume_workers)), applying=True)
-        with exclusive(_role_order_delivery_lock()):
-            write_text_atomic(path, order.encode() + "\n")
+        operation_deadline.check()
+        write_text_atomic(path, order.encode() + "\n")
         rows = {row.id: row for row in selected}
         rows.update((row.id, row) for row in record.rows if _has_studio_hold(row))
         return _finish_role_order(path, order, rows, selected, affected)
@@ -1514,16 +1491,14 @@ def main(argv: list[str] | None = None) -> int:
         if order is not None:
             print(order.encode())
         return 0
-    if arguments == ["_role-order-hook"] and staff.is_owner():
-        with studio_hook_order() as current:
-            print(json.dumps(current), flush=True)
-            _ = sys.stdin.read(1)
-        return 0
-    if len(arguments) in (4, 5) and arguments[0] == "_role-order-confirm" and staff.is_owner():
+    if len(arguments) in (4, 6) and arguments[0] == "_role-order-confirm" and staff.is_owner():
         try:
-            with redirect_stdout(sys.stderr):
+            seconds = float(arguments[5]) if len(arguments) == 6 else remote.STANDARD_TIME_LIMIT["seconds"]
+            if not 0 < seconds <= remote.STANDARD_TIME_LIMIT["seconds"]:
+                raise ValueError("The studio role order time limit is invalid.")
+            with redirect_stdout(sys.stderr), worker_lifecycle.operation_deadline(timeout=seconds):
                 result = run_role_order(arguments[1], arguments[2], expected=arguments[3],
-                                        key=arguments[4] if len(arguments) == 5 else None)
+                                        key=arguments[4] if len(arguments) == 6 else None)
             print(json.dumps({"code": result.code, "detail": result.detail,
                               "order": result.order.fields() if result.order is not None else None}))
             return 0

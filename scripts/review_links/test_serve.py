@@ -61,13 +61,13 @@ from scripts.agents import remote, shutdown
 from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files
 from scripts.for_you.action import ActionStore, review_place
-from scripts.message import send_result, session_send
+from scripts.message import roster, send_result, session_send
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.browser_test_support import Chrome, Firefox, browser_stall_text, shared_chrome
 from scripts.review_links.server_test_support import started_review_server
 from scripts.production import (
-    list_exchange,
+    broadcast, list_exchange,
     change_review, change_routing, delivery_state, investigation, log_backup, next_item, proposal_issue,
     record_store, staff, the_list, tidy_wrapped, unrouted_alert, update_registration,
 )
@@ -17687,40 +17687,31 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.post(accounts_page.PAGE_PATH, form)[0], 200)
         self.assertEqual(json.loads(state.read_text()), receipt)
 
-    def test_accounts_order_returns_a_key_before_delivery_and_reports_failures_by_key(self) -> None:
-        warning = "Fixture worker could not receive the announcement."
-        body = urlencode({"role_order": "pause", "role": "units", "previous_order": "a" * 32})
+    def test_accounts_order_returns_the_session_that_times_out_in_one_post(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "studio_order_seconds=2\nstudio_order_reply_seconds=0.5\n")
+        _ = write_config_fixture(conf.path("machines"))
+        stalled = self.root / "stalled-send.py"
+        _ = stalled.write_text("import signal\nsignal.pause()\n", encoding="utf-8")
+        entry = roster.RosterEntry("natedev", "codex", "freestanding", "fixture-session", "running",
+                                  roster.Messageable("codex:fixture"), str(self.root), roster.NoShowrunner(),
+                                  roster.NoDirector(), roster.NotAWorker(), thread=roster.CodexThread("fixture"),
+                                  registry_name=roster.RegistryName("fixture-session"))
+        body = urlencode({"role_order": "pause", "role": "units", "previous_order": ""})
         origin = f"http://127.0.0.1:{self.port}"
-        release_delivery = threading.Event()
-
-        def deliver(action: str, role: str, *, expected: str, key: str) -> shutdown.RoleOrderResult:
-            self.assertTrue(release_delivery.wait(TEST_HANG_GUARD_SECS), expected)
-            order = shutdown.RoleOrder(action, role, key, "2026-12-03T16:00:00+00:00")
-            return shutdown.RoleOrderResult(1, warning, order)
-
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(serve, "builds_operator", return_value=True),
-              patch.object(shutdown, "run_role_order", side_effect=deliver) as run):
-            try:
-                status, content = self.post(accounts_page.PAGE_PATH, body, origin=origin)
-                self.assertEqual(status, 202)
-                accepted = cast(dict[str, str], json.loads(content))
-                self.assertEqual(accepted["state"], "running")
-                key = accepted["key"]
-                path = accounts_page.PAGE_PATH + "?role_order_result="
-                waiting = self.request(path + key)
-                self.assertEqual((waiting.status, json.loads(waiting.body)), (202, {"state": "running"}))
-                self.assertEqual(self.request(path + "c" * 32).status, 404)
-            finally:
-                release_delivery.set()
-            with self.server.accounts_role_order_lock:
-                report = self.server.accounts_role_orders[key]
-            order = report.result(timeout=TEST_HANG_GUARD_SECS).order
-            assert order is not None
-            finished = self.request(path + key)
-        self.assertEqual((finished.status, json.loads(finished.body)),
-                         (200, {"state": "saved", "order": json.loads(order.encode()), "warning": warning}))
-        run.assert_called_once_with("pause", "units", expected="a" * 32, key=key)
+              patch.object(roster, "roster", return_value=roster.Roster([entry], [])),
+              patch.object(shutdown, "run_remote", return_value=(0, '{"pending": [], "failures": []}')),
+              patch.object(broadcast, "_remote_broadcast", return_value=[]),
+              patch.object(broadcast, "SEND", stalled)):
+            started = time.monotonic()
+            status, content = self.post(accounts_page.PAGE_PATH, body, origin=origin)
+            self.assertLess(time.monotonic() - started, 2.5)
+        self.assertEqual(status, 200, content)
+        order = shutdown.current_role_order()
+        assert order is not None
+        self.assertEqual(json.loads(content), {"state": "saved", "order": json.loads(order.encode()),
+            "warning": "codex:fixture - not reached; it gets the order at its next start. Delivery timed out."})
 
     def test_accounts_post_saves_and_clears_a_producers_next_move(self) -> None:
         from scripts.accounts import accounts, next_moves

@@ -3386,21 +3386,6 @@ def _pending_owner_is_current(session: sessions.SessionRecord) -> bool:
 def pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             output: PendingTextFormat | CodexHookContext = PendingTextFormat.TEXT) -> str:
     """Drain native session keys and the current member's fixed staff key."""
-    if emit and isinstance(to, CodexQueueOwner) and isinstance(output, CodexHookContext):
-        delivered = False
-
-        def emit_context(text: str, state_locked: bool) -> str:
-            nonlocal delivered
-            with studio_order_context(to.thread_id, "codex", state_locked=state_locked) as order:
-                result = _emit_pending("\n\n".join(part for part in (order, text) if part), output, True)
-                delivered = bool(result)
-                return result
-
-        try:
-            return _pending(to, emit=emit, output=output, emit_context=emit_context)
-        except (OSError, ValueError, staff.StaffRefused) as error:
-            print(f"Codex message queue: {error}", file=sys.stderr)
-            return "" if delivered else emit_context("", False)
     return _pending(to, emit=emit, output=output)
 
 
@@ -3414,8 +3399,7 @@ def _emit_pending(text: str, output: PendingTextFormat | CodexHookContext, emit:
 
 def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
              output: PendingTextFormat | CodexHookContext = PendingTextFormat.TEXT,
-             transfer: PauseQueueTransfer | None = None,
-             emit_context: Callable[[str, bool], str] | None = None) -> str:
+             transfer: PauseQueueTransfer | None = None) -> str:
     if isinstance(to, str) and to.startswith("codex:"):
         to = CodexQueueOwner(to.removeprefix("codex:"))
     membership = staff.local_snapshot() if isinstance(to, CodexQueueOwner) else staff.snapshot()
@@ -3462,7 +3446,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
         elif isinstance(director, staff.StaffRow):
             if isinstance(output, CodexHookContext) or to is None:
                 if not locks.enter_context(review_hold.try_pause_lock(director.id)):
-                    return emit_context("", False) if emit_context is not None else ""
+                    return ""
             else:
                 _ = locks.enter_context(review_hold.pause_lock(director.id))
             hold = current_director_hold(director.id)
@@ -3577,7 +3561,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             review_batch=entry.get("review_batch", False))
             for index, entry in enumerate(entries, 1))
         record_once_locked(entry["key"] for entry in entries if entry["key"] is not None and queued_once(entry))
-        text = emit_context(text, True) if emit_context is not None else _emit_pending(text, output, emit)
+        _ = _emit_pending(text, output, emit)
         for path, kept in rewrites:
             _rewrite_queue(path, kept)
         return text
@@ -6277,43 +6261,56 @@ def switched_off(options: Options) -> Result | None:
     return Result("skipped", f"the Alerts page switched alert {number} off")
 
 
-def _current_studio_message() -> tuple[str, str] | None:
-    read = cast(Callable[[], tuple[str, str] | None],
+def _current_studio_message(deadline: float | None = None) -> tuple[str, str] | None:
+    read = cast(Callable[[float | None], tuple[str, str] | None],
                 cast(object, import_module("scripts.agents.shutdown").studio_order_message))
-    return read()
+    return read(deadline)
 
 
 def _studio_delivery_key(order: str, address: str) -> str:
     return f"studio-order:{order}:{address}"
 
 
-@contextmanager
-def studio_order_context(identity: str, family: Literal["claude", "codex"], *, state_locked: bool = False) -> Generator[str]:
-    """Keep the current order locked until the caller emits it."""
-    read = cast(Callable[[], AbstractContextManager[tuple[str, str] | None]],
-                cast(object, import_module("scripts.agents.shutdown").studio_hook_order))
-    text = ""
-    key = ""
-    with ExitStack() as locks:
-        try:
-            if not state_locked:
-                _ = locks.enter_context(locked())
-            current = locks.enter_context(read())
-            if current is not None:
-                order, body = current
-                address = (CODEX_PREFIX if family == "codex" else SESSION_PREFIX) + identity
-                key = _studio_delivery_key(order, address)
-                state = read_key_states().get(key, {"last": {}})
-                if not (state.get("once_accepted") or state.get("once_confirmed")):
-                    text = body
-        except (OSError, ValueError, staff.StaffRefused) as error:
-            print(f"studio role order: {error}", file=sys.stderr)
-        yield text
-        if text:
-            try:
-                record_once_locked((key,))
-            except (OSError, ValueError) as error:
-                print(f"studio role order: {error}", file=sys.stderr)
+def _studio_receipt(address: str) -> Path:
+    return STATE / "studio-orders" / hashlib.sha256(address.encode()).hexdigest()
+
+
+def _studio_received(address: str, key: str) -> bool:
+    try:
+        return _studio_receipt(address).read_text(encoding="utf-8").strip() == key
+    except FileNotFoundError:
+        return False
+
+
+def _record_studio_receipt(address: str, key: str) -> None:
+    try:
+        receipt = _studio_receipt(address)
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(receipt, key + "\n")
+    except OSError as error:
+        print(f"studio role order receipt: {error}", file=sys.stderr)
+
+
+def emit_studio_order(identity: str, family: Literal["claude", "codex"], output: CodexHookContext) -> str:
+    """Emit one hook context with the latest order last."""
+    address = (CODEX_PREFIX if family == "codex" else SESSION_PREFIX) + identity
+    try:
+        read_seconds = cast(Callable[[], float],
+                            cast(object, import_module("scripts.agents.shutdown").studio_order_read_seconds))
+        deadline = time.monotonic() + read_seconds()
+        current = _current_studio_message(deadline)
+        messages: list[str] = []
+        while current is not None and not _studio_received(address, current[0]):
+            key, message = current
+            messages.append(message)
+            current = _current_studio_message(deadline)
+            if current is not None and current[0] == key:
+                text = _emit_pending("\n\n".join(messages), output, True)
+                _record_studio_receipt(address, key)
+                return text
+    except (OSError, ValueError, staff.StaffRefused) as error:
+        print(f"studio role order: {error}", file=sys.stderr)
+    return ""
 
 
 def _studio_send_options(options: Options) -> Options | Result:
@@ -6323,12 +6320,14 @@ def _studio_send_options(options: Options) -> Options | Result:
         return Result("refused", "Use the current studio order and a local native session.")
     try:
         current = _current_studio_message()
+        if current == (options.studio_order, body_text(options).rstrip("\n")):
+            if _studio_received(options.to, options.studio_order):
+                return Result("skipped", ONCE_ACCEPTED)
+            return options._replace(key=_studio_delivery_key(options.studio_order, options.to), repeat_minutes=None,
+                                    once_per_key=True, urgent=False)
     except (OSError, ValueError, staff.StaffRefused) as error:
         return Result("failed", f"Cannot read the studio role order. {error}")
-    if current is None or current != (options.studio_order, body_text(options).rstrip("\n")):
-        return Result("refused", "The studio role order changed.")
-    return options._replace(key=_studio_delivery_key(options.studio_order, options.to), repeat_minutes=None,
-                            once_per_key=True, urgent=False)
+    return Result("refused", "The studio role order changed.")
 
 
 def send(options: Options) -> Result:
@@ -6351,6 +6350,9 @@ def send(options: Options) -> Result:
             if not acquired:
                 return Result("retry", f"key {once!r} has a delivery in progress")
             result = send_once(options, once)
+            if options.studio_order and (result.outcome == "sent" or
+                                         result.outcome == "skipped" and is_once_accepted_skip(result.detail)):
+                _record_studio_receipt(options.to, options.studio_order)
             files = pause_files_for_key(once)
             if (options.message_kind is not review_hold.SessionMessageKind.USER_ANNOUNCEMENT
                     and files is not None and once == files.continuation_key

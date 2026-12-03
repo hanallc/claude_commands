@@ -1932,6 +1932,7 @@ def page() -> bytes:
     move_refresh_seconds = settings.number(MOVE_REFRESH_KEY)
     request_timeout = settings.whole("page_request_timeout_seconds")
     stop_timeout = request_timeout + conf.read("accounts").whole("group_stop_drain_seconds")
+    role_order_timeout = request_timeout + settings.whole("studio_order_seconds")
     retry_failure = html.escape(move_failure_text(moves.MoveFailureKind.OTHER), quote=True)
     retry_refusals = html.escape(json.dumps([reason.value for reason in moves.MoveRetryRefusal]), quote=True)
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
@@ -1939,6 +1940,7 @@ def page() -> bytes:
             + f'{STYLE}</head><body><main data-refresh-seconds="{refresh_seconds}"'
             + f' data-move-refresh-seconds="{move_refresh_seconds}"'
             + f' data-request-timeout-seconds="{request_timeout}" data-stop-timeout-seconds="{stop_timeout}"'
+            + f' data-role-order-timeout-seconds="{role_order_timeout}"'
             + f' data-retry-failure="{retry_failure}" data-retry-refusals="{retry_refusals}">'
             + page_frame.title("Accounts", "accounts", SCRIPT_VERSION)
             + f'<div data-accounts>{body}</div></main>' + POPUP + MOVE_DIALOG + QUOTA_PANEL
@@ -2497,20 +2499,6 @@ document.addEventListener('click',event=>{
  roleOrderCancel.focus({preventScroll:true});
  updates.abandon();
 });
-async function readRoleOrderReport(key,seconds){
- const path=location.pathname+'?'+new URLSearchParams({role_order_result:key});
- for(;;){
-  const response=await fetch(path,{cache:'no-store',signal:AbortSignal.timeout(seconds*1000)});
-  const report=await response.json();
-  if(response.ok && report.state==='running'){
-   await new Promise(resolve=>setTimeout(resolve,1000));
-   continue;
-  }
-  if(!response.ok || report.state!=='saved' || report.order?.key!==key)
-   throw new Error(report.reason || 'The studio role order could not be confirmed.');
-  return report;
- }
-}
 roleOrderGo.addEventListener('click',async ()=>{
  if(!roleOrderButton || roleOrderSaving) return;
  const button=roleOrderButton;
@@ -2518,7 +2506,7 @@ roleOrderGo.addEventListener('click',async ()=>{
  const body=new URLSearchParams({role_order,role:button.dataset.rolePauseRequest,
   previous_order:button.closest('[data-role-pause-card]').dataset.roleOrder});
  const buttons=roleOrderDialog.querySelectorAll('button');
- const seconds=Number(document.querySelector('main').dataset.requestTimeoutSeconds);
+ const seconds=Number(document.querySelector('main').dataset.roleOrderTimeoutSeconds);
  showActionFailure(roleOrderError);
  roleOrderSaving=true;
  buttons.forEach(control=>control.disabled=true);
@@ -2527,10 +2515,9 @@ roleOrderGo.addEventListener('click',async ()=>{
  try{
   const response=await fetch(location.pathname,{method:'POST',body,signal:AbortSignal.timeout(seconds*1000)});
   const result=await response.json();
-  if(!response.ok || result.state!=='running' || !result.key)
+  if(!response.ok || result.state!=='saved' || !result.order?.key)
    throw new Error(result.reason || 'The studio role order could not be confirmed.');
-  const report=await readRoleOrderReport(result.key,seconds);
-  roleOrderWarning={key:result.key,text:report.warning || ''};
+  roleOrderWarning={key:result.order.key,text:result.warning || ''};
   saved=true;
  }catch(error){
   showActionFailure(roleOrderError,saveTimeoutWords(error,seconds) || error.message);

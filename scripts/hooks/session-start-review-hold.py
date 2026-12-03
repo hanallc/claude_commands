@@ -22,11 +22,7 @@ def main() -> None:
     if not isinstance(session, str) or not session:
         return
     if payload.get("hook_event_name") == "SessionStart":
-        with send.studio_order_context(session, "claude") as order:
-            if order:
-                print(json.dumps({"hookSpecificOutput": {
-                    "hookEventName": "SessionStart", "additionalContext": order,
-                }}), flush=True)
+        _ = send.emit_studio_order(session, "claude", send.CodexHookContext("SessionStart"))
     try:
         record = staff.local_snapshot()
     except staff.StaffAbsent:

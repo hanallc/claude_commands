@@ -2610,12 +2610,6 @@ window.fetch=(url,options)=>{
         setup = setup.replace("const realFetch=fetch;", "const realFetch=fetch;const nextPage="
                               + json.dumps(fresh).replace("</", "<\\/") + ";const replacementPage="
                               + json.dumps(later).replace("</", "<\\/") + ";")
-        setup = setup.replace("</script>", """const pageFetch=window.fetch, reports=[];
-window.fetch=(path,options)=>String(path).includes('?role_order_result=')
- ? new Promise(resolve=>reports.push({path,resolve})) : pageFetch(path,options);
-const realTimeout=window.setTimeout;
-window.setTimeout=(fn,delay,...args)=>realTimeout(fn,delay===1000 ? 0 : delay,...args);
-</script>""")
         probe = r"""<script>
 (async()=>{
  const failures=[],check=(ok,message)=>{if(!ok) throw new Error(message);};
@@ -2639,15 +2633,10 @@ window.setTimeout=(fn,delay,...args)=>realTimeout(fn,delay===1000 ? 0 : delay,..
   const warning='The director could not receive the continuation.';
   freshPage=nextPage;
   const key='b'.repeat(32);
-  saves[0].resolve({ok:true,json:async()=>({state:'running',key})});
   await flush();
-  check(dialog.open && go.disabled && cancel.disabled,'The dialog waits after receiving the key.');
-  check(new URLSearchParams(reports[0].path.split('?')[1]).get('role_order_result')===key,
-   'The dialog requests the report for the accepted order.');
-  reports[0].resolve({ok:true,json:async()=>({state:'running'})});
-  await flush();await flush();
-  check(dialog.open && reports.length===2,'The dialog requests the report again while delivery runs.');
-  reports[1].resolve({ok:true,json:async()=>({state:'saved',order:{key},warning})});
+  check(dialog.open && go.disabled && cancel.disabled,'The dialog waits for the POST result.');
+  check(reads===0,'The dialog sends no report request.');
+  saves[0].resolve({ok:true,json:async()=>({state:'saved',order:{key},warning})});
   await flush();await flush();
   check(!dialog.open && reads>0,'The applied order closes the confirmation and refreshes Roles.');
   check(!button('workers').disabled && button('workers').getAttribute('aria-checked')==='false','Workers show the new state.');
