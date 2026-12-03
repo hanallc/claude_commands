@@ -2803,11 +2803,11 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         escaped = (record_table.identity_attribute(value) if name in ("key", "owner", "producer")
                    else html.escape(value, quote=True))
         attrs += f' data-{name}="{escaped}"'
-    row_id = html.escape(key.replace("/", "-"))
-    panel = f'list-detail-{row_id}'
-    number = (f'<button type="button" class="list-toggle" aria-expanded="false" aria-controls="{panel}" '
-              + f'aria-label="Show item {item.number}" id="list-toggle-{row_id}">'
-              + f'<span class="list-chevron" aria-hidden="true">›</span>{item.number}</button>')
+    row_id = key.replace("/", "-")
+    panel = f"list-detail-{row_id}"
+    number = page_frame.list_row_toggle(str(item.number), f"Show item {item.number}",
+                                        aria_controls=panel, id=f"list-toggle-{row_id}")
+    row_id, panel = html.escape(row_id), html.escape(panel)
     title = type_icon(the_list.item_type(item)) + '<strong>' + html.escape(item.title) + '</strong>'
     if mark is TopPriorityMark.TOP_ITEM:
         title = TOP_ITEM_MARK + title
@@ -4280,18 +4280,20 @@ TOP_ITEM_BAND_TEMPLATE = top_band("none", '<div class="list-top-what">'
 @record_store.shared_record_folders()
 def render(root: Path, *, include_counts: bool = True, defer_counts: bool = False,
            status: change_page.DeliveryStatus | Literal["standalone"] = "standalone",
-           review_records: ReviewRecords | LinkedReviewRead = LinkedReviewRead.FROM_DISK, query: str = "") -> bytes:
+           review_records: ReviewRecords | LinkedReviewRead = LinkedReviewRead.FROM_DISK, query: str = "",
+           inline_item: ListRecord | None = None) -> bytes:
     started, read_at = time.perf_counter(), time.time()
     members = staff.snapshot()
     names = staff_names.StaffNames(members)
     folder_aliases: dict[Path, list[staff.StaffId]] = {}
     failures = record_store.RecordReadFailures()
-    snapshot = records(include_closed=True, sources=failures, aliases=folder_aliases)
+    snapshot = (records(include_closed=True, sources=failures, aliases=folder_aliases)
+                if inline_item is None else [inline_item])
     shared_folders = {keeper: keepers for keepers in folder_aliases.values() if len(keepers) > 1
                       for keeper in keepers}
     aliases = {f"{alias}/{entry.item.id}": entry.key for entry in snapshot
                for alias in shared_folders.get(entry.keeper, ()) if alias != entry.keeper}
-    closed = closed_entries(snapshot)
+    closed = closed_entries(snapshot) if inline_item is None else []
     hidden_closed_keys = {entry.key for entry in closed}
     items = [entry for entry in snapshot if entry.key not in hidden_closed_keys]
     targets = {(the_list.list_folder_identity(entry.keeper), number)
@@ -4299,6 +4301,9 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     folder_links = ListLinks.of_records(snapshot)
     linked_records = {key: entry for entry in snapshot
                       if targets and (key := the_list.destination_key(entry.destination)) in targets}
+    if inline_item is not None:
+        folder_links[the_list.list_folder_identity(inline_item.keeper)] = ListLinks.loaded(inline_item.keeper)
+        linked_records = related_records(inline_item)
     if status == "standalone":
         status = change_page.DeliveryStatus(root)
     reviews: ReviewDisplay = {}
@@ -4406,7 +4411,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             rows.append(row)
     # The Closed rows load after the first paint, but All, Closed and the other filters count them now.
     # Item 1009: with the Settings switch off, the Studio hides closed items and counts none.
-    show_closed = settings_page.studio_shows_closed(root)
+    show_closed = inline_item is not None or settings_page.studio_shows_closed(root)
     for index, entry in enumerate(closed):
         owners.add(entry.item.owner)
         tags = {tag.text for tag in entry.item.tags}
@@ -4476,9 +4481,11 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     frozen_controls = (studio_page.tabs(producer_chips, producer_selected) + '<div class="studio-side">'
                        + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
                        + '<div data-list-count role="status" aria-live="polite"></div></div>')
-    content = (STYLE + studio_page.STYLE + page_frame.item_type_symbols() + TITLE_EDITOR_TEMPLATE
+    inline_style = INLINE_ITEM_STYLE if inline_item is not None else ""
+    content = (STYLE + studio_page.STYLE + inline_style + page_frame.item_type_symbols() + TITLE_EDITOR_TEMPLATE
                + '<p data-review-refresh-error role="status" hidden></p>'
                + f'<div data-list data-list-path="{studio_page.PAGE_PATH}" data-refresh-seconds="{seconds}"'
+               + (' data-inline-list-item' if inline_item is not None else '')
                + f' {SELECTED_PRODUCER}="{html.escape(producer_selected, quote=True)}"'
                + f' data-zone="{html.escape(zone.key, quote=True)}"'
                + f' data-request-timeout-seconds="{request_timeout}" data-delivery-window-seconds="{delivery_window}"'
@@ -4491,7 +4498,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-show-closed="{str(show_closed).lower()}"'
                + f' data-closed-rows="{html.escape(closed_rows, quote=True)}"'
                + f' data-closed-version="{closed_version(closed_rows, today)}"'
-               + f' data-closed-rows-url="{studio_page.PAGE_PATH}?{CLOSED_ROWS_QUERY}"'
+               + (f' data-closed-rows-url="{studio_page.PAGE_PATH}?{CLOSED_ROWS_QUERY}"' if inline_item is None else '')
                + f' data-parking="{parking}" style="--list-log-max-height:{log_max_height}rem{producer_property}">'
                + page_frame.title(studio_page.TITLE, "studio", SCRIPT_VERSION, frozen_controls=frozen_controls,
                                   status_companion=studio_page.view_switch())
@@ -4518,6 +4525,15 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + counts + '</div>' + studio_page.LIST_END + studio_page.ORG_VIEW
                + DIALOGS + SCHEDULE_TEMPLATES + '<script>' + SCRIPT + '</script>')
     return page_frame.rendered(change_page.document(content, studio_page.TITLE), started, read_at)
+
+
+INLINE_ITEM_STYLE = """<style>
+:root,body{background:transparent}
+main{max-width:none;margin:0;padding:0}
+[data-list]>.page-top,[data-list]>[data-record-filters],[data-list]>.list-top-band,
+[data-list]>.list-table thead,[data-list]>.list-table .list-row{display:none}
+[data-list]>.list-table{margin:0}
+</style>"""
 
 
 DIALOGS = (tag_templates() + '<div id="list-tag-notices" aria-live="polite"></div>'
@@ -5537,7 +5553,7 @@ function offerListUndo({key,fixed=false,text,ariaLabel,restore,failure,row=null}
  undoItems.set(notice,{key,fixed,row});
  placeUndoNotices();
  const fade=notice.animate([{opacity:1},{opacity:1,offset:.5},{opacity:0}],{duration,fill:'forwards'});
- const remove=()=>{undoItems.delete(notice);notice.remove();row?.remove();};
+ const remove=()=>{undoItems.delete(notice);notice.remove();row?.remove();publishListItemIdle();};
  void fade.finished.then(remove,remove);
  button.addEventListener('click',async()=>{
   if(button.disabled || fade.playState==='finished') return;
@@ -5766,6 +5782,7 @@ function decodeListKeys(list){
   row.dataset.key=decodeURIComponent(row.dataset.key);
 }
 decodeListKeys(content);
+const inlineHost=content.hasAttribute('data-inline-list-item') ? window.frameElement : null;
 
 
 const actionPath=content.dataset.listPath || location.pathname;
@@ -6036,6 +6053,7 @@ function refreshAfterOverlayPark(){
  void pageRefresh.refresh(true);
 }
 function refreshAfterListSave(needed){
+ publishListItemIdle();
  refreshNeeded ||= needed;
  if(saving) return;
  if(listOverlayBlocksRefresh()){refreshAfterOverlayPark();return;}
@@ -6073,7 +6091,7 @@ function scheduleParkExpiry({readAt},requestStarted){
  };
  schedule();
 }
-const drafts=new Map();
+const drafts=inlineHost?.listDrafts ?? new Map();
 const repairRequests=(()=>{
  const records=new Map(),active=new Set();
  const namespace=location.origin+'/console/list-not-fixed-v1/';
@@ -7613,7 +7631,10 @@ function bindFeedbackForm(form,view=tableView){
    const scheduleWrite=['schedule','unschedule','start-now'].includes(action);
    const parkingReceipt=parks || scheduleWrite;
    const changesParking=parks || action==='unpark' || scheduleWrite;
-   const closeSavedCard=()=>view.closeCard(key,{focusShow:parkForDelivery});
+   const closeSavedCard=()=>{
+    view.closeCard(key,{focusShow:parkForDelivery});
+    if(view===tableView) inlineHost?.dispatchEvent(new Event('list-item-closed'));
+   };
    const focusUnpark=buttonAction==='unpark' && document.activeElement===unpark;
    const rejectsRepair=action==='not works';
    const usesWords=action==='tell' || action==='question' || rejectsRepair;
@@ -8837,6 +8858,12 @@ function hideReviewCard(card){
 function reopenReturnedReview(){
  if(!activeReview && !activeListCard && returnedReviews.length) showReviewCard(returnedReviews.shift());
 }
+function listItemHasWork(){
+ return Boolean(saving || undoItems.size || reviewDialog.querySelector('iframe[data-saving]'));
+}
+function publishListItemIdle(){
+ if(inlineHost?.hidden && !listItemHasWork()) inlineHost.dispatchEvent(new Event('list-item-idle'));
+}
 function closeReviewCard(){
  const card=activeReview;
  if(!card || card.frame.hasAttribute('data-saving')) return;
@@ -9568,6 +9595,12 @@ document.addEventListener('click',event=>{
 });
 tableView.place();
 tableView.bind();bindListControls();tableView.apply(true);
+if(inlineHost){
+ document.listItemHasWork=listItemHasWork;
+ new MutationObserver(publishListItemIdle).observe(reviewDialog,{
+  subtree:true,childList:true,attributes:true,attributeFilter:['data-saving'],
+ });
+}
 content.addEventListener('keydown',event=>{
  if(event.key!=='Escape' || event.defaultPrevented || event.isComposing || event.target.closest('[data-title-editor],[data-description-editor]') ||
     document.querySelector('dialog[open]') ||
@@ -9593,5 +9626,5 @@ scheduleParkExpiry(pageRefreshFacts(),performance.getEntriesByType('navigation')
 void loadListCounts();
 watchClosedRowsEnd();loadClosedRowsWhenShown();
 ''' + studio_page.ORG_SCRIPT + '''})();''')
-VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, studio_page.STYLE, DIALOGS, SCHEDULE_TEMPLATES, SCRIPT)
+VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, studio_page.STYLE, INLINE_ITEM_STYLE, DIALOGS, SCHEDULE_TEMPLATES, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)

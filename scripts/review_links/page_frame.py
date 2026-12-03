@@ -27,6 +27,16 @@ LIST_PAGE_PATH = "/console/list.html"
 STUDIO_PAGE_PATH = "/console/studio.html"
 
 
+def list_row_toggle(number: str, label: str, **attributes: str) -> str:
+    """Render the button that opens and closes a List row."""
+    fields = "".join(f' {key.replace("_", "-")}="{html.escape(value, quote=True)}"'
+                     for key, value in attributes.items())
+    return ('<button type="button" class="list-toggle" aria-expanded="false"'
+            + f' aria-label="{html.escape(label, quote=True)}"{fields}>'
+            + '<span class="list-chevron" aria-hidden="true">›</span>'
+            + f'<span class="list-toggle-number">{html.escape(number)}</span></button>')
+
+
 def list_item_fragment(keeper: str, number: int, *, only_item: bool = False) -> str:
     key = f"{keeper}/L{number}"
     fields = {"item": key}
@@ -581,7 +591,12 @@ function restoreFocusAfterRefresh(){
 function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  const line=document.querySelector('[data-page-status]');
  const options=line ? JSON.parse(line.dataset.statusOptions) : {};
- const hidden=()=>document.visibilityState!=='visible' || window.frameElement?.hidden===true;
+ const hidden=()=>{
+  if(document.visibilityState!=='visible') return true;
+  for(let frame=window.frameElement;frame;frame=frame.ownerDocument.defaultView?.frameElement)
+   if(frame.hidden) return true;
+  return false;
+ };
  const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  const typingPause=pageTypingPause(options.typingQuietSeconds || 0);
  let last=null,failure='',reading=false,busy='',heldBeforeData='';

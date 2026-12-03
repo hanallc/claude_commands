@@ -48,7 +48,7 @@ from unittest.mock import ANY, Mock, ThreadingMock, call, patch
 
 
 from typing import IO, BinaryIO, ClassVar, Literal, NamedTuple, Self, TextIO, TypedDict, cast, override
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 from xml.etree import ElementTree
@@ -7973,9 +7973,10 @@ addEventListener('DOMContentLoaded', async () => {
             header = form.partition("</header>")[0]
             self.assertEqual(re.findall(r'data-delivered-count="([^"]+)" role="img" aria-label="([^"]+)"', header),
                              [("bug", "Bug: 1"), ("enhancement", "Enhancement: 1")])
-            place = studio_page.PAGE_PATH + "?" + urlencode({"item": changes[1].key, "reveal": "1"})
-            self.assertIn('/console/' + console.place_query("studio", place).replace("&", "&amp;"), first)
-            self.assertIn('target="_top">#499</a>', first)
+            key = quote(changes[1].key, safe="")
+            self.assertIn(f'data-delivered-toggle="{delivered_page.ITEM_PATH}{key}#item={key}&amp;reveal=1"', first)
+            self.assertIn('class="list-toggle" aria-expanded="false" aria-label="Open item #499"', first)
+            self.assertIn('<span class="list-toggle-number">#499</span></button>', first)
             atomic_file.write_text_atomic(state, json.dumps(asdict(replace(old, changes=()))))
             empty = delivered_page.render(self.root, "token")
             self.assertIn(b'<p class="delivered-empty">No delivered items.</p>', empty)
@@ -8201,12 +8202,11 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(version_notice.read(self.root), newer)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
-    def test_browser_delivered_opens_a_scrollable_studio_item_and_clears_in_place(self) -> None:
+    def test_browser_delivered_toggles_an_inline_item_and_clears_it_in_place(self) -> None:
         notice, root = self.check_console_browser(console_probe(br"""
  const frame=document.querySelector('iframe[data-console-page="delivered"]');
- const itemLink=()=>[...frame.contentDocument.querySelectorAll('[data-delivered] li a')]
-  .find(link=>link.textContent==='#504');
- await until(itemLink,'Delivered did not show item 504.');
+ const row=()=>frame?.contentDocument.querySelector('[data-delivered-key] [name="clear"][value="504"]')?.closest('li');
+ await until(row,'Delivered did not show item 504.');
  const page=frame.contentDocument;
  await until(()=>page.querySelector('[data-page-status][data-state="Live"]'),'Delivered did not show Live.');
  check(page.querySelector('[data-delivered-new]').textContent==='1 new','Delivered shows the new item.');
@@ -8237,22 +8237,57 @@ addEventListener('DOMContentLoaded', async () => {
   }
   return flagCleared;
  },'The focused page did not save the displayed keys.');
- itemLink().click();
- const studio=()=>document.querySelector('iframe[data-console-page="studio"]:not([hidden])');
- const panel=()=>studio()?.contentDocument.querySelector('[data-number="504"] [data-detail]:not([hidden]) .list-panel');
+ const title=()=>row().querySelector('.delivered-title');
+ const toggle=()=>row().querySelector('[data-delivered-toggle]');
+ const expanded=()=>toggle().getAttribute('aria-expanded');
+ const chevron=()=>toggle().querySelector('.list-chevron');
+ const transform=()=>frame.contentWindow.getComputedStyle(chevron()).transform;
+ const pointsDown=()=>transform()!=='none' && new frame.contentWindow.DOMMatrixReadOnly(transform()).b>0.99;
+ const toggles=[...page.querySelectorAll('[data-delivered-key] .list-toggle')];
+ check(toggles.length===3 && toggles.every(control=>control.firstElementChild?.matches('.list-chevron[aria-hidden=true]')),
+  'Each row starts with the Studio chevron.');
+ check(expanded()==='false' && transform()==='none','The closed chevron points right.');
+ const item=()=>row()?.querySelector('iframe.delivered-item');
+ const locationBefore=location.href;
+ title().click();
+ const panel=()=>item()?.contentDocument.querySelector('[data-number="504"] [data-detail]:not([hidden]) .list-panel');
+ const words=()=>panel()?.querySelector('[data-feedback-form] textarea[name="words"]');
  const button=()=>panel()?.querySelector('[data-log-toggle]');
- await until(button,'Studio did not open item 504 in the console.');
- const child=studio().contentDocument,win=child.defaultView;
+ await until(()=>words()?.getBoundingClientRect().height>0 && button()?.getBoundingClientRect().height>0,
+  'Delivered did not open item 504 with its words box and Log button.');
+ const child=item().contentDocument;
+ check(location.href===locationBefore && frame.contentDocument===page &&
+  !document.querySelector('iframe[data-console-page="studio"]') &&
+  child.location.pathname.startsWith('/console/delivered-item/'),'Opening the row keeps the browser on Delivered.');
+ check(expanded()==='true' && item().getBoundingClientRect().top>=title().getBoundingClientRect().bottom,
+  'The item opens below the row.');
+ await until(pointsDown,'The open chevron did not point down.');
  const box=panel().getBoundingClientRect();
- check(box.width>0 && box.left>=0 && box.right<=child.documentElement.clientWidth+1,'The panel fits the Studio viewport.');
+ check(box.width>0 && box.left>=0 && box.right<=child.documentElement.clientWidth+1,'The panel fits the item frame.');
+ for(const action of ['remove','question','tell']){
+  check(words().form.querySelector('button[value="'+action+'"]')?.getBoundingClientRect().height>0,
+   'The words box shows the '+action+' button.');
+ }
+ await until(()=>button().getBoundingClientRect().bottom<=item().clientHeight,
+  'The inline item did not size to show its lower buttons.');
  button().scrollIntoView({block:'center',behavior:'instant'});
  const control=button().getBoundingClientRect();
- check(win.scrollY>0 && control.top>=child.querySelector('.page-top').getBoundingClientRect().bottom
-  && control.bottom<=win.innerHeight,'The Studio page scrolls to the lower buttons.');
+ const itemTop=item().getBoundingClientRect().top;
+ check(frame.contentWindow.scrollY>0 && itemTop+control.top>=0 &&
+  itemTop+control.bottom<=frame.contentWindow.innerHeight,'Delivered scrolls to the lower buttons.');
+ chevron().click();
+ check(expanded()==='false' && item()?.getClientRects().length===0,'Clicking the chevron closes the item.');
+ await until(()=>transform()==='none','The closed chevron did not point right.');
+ chevron().click();
+ check(expanded()==='true' && item().contentDocument===child,'Clicking the chevron opens the same item again.');
+ await until(pointsDown,'The reopened chevron did not point down.');
+ document.querySelector('[data-page="studio"]').click();
  document.querySelector('[data-page="delivered"]').click();
- await until(()=>!frame.hidden && !itemLink()?.closest('li').querySelector('[data-delivered-mark]:not([hidden])'),
+ await until(()=>!frame.hidden && row()?.querySelector('[data-delivered-mark]').hidden,
   'Delivered did not refresh its new marks after reopening.');
- const clear=()=>itemLink()?.closest('li').querySelector('button');
+ check(expanded()==='true' && item().contentDocument===child,'A refresh keeps the open item.');
+ await until(pointsDown,'The refreshed chevron did not point down.');
+ const clear=()=>row()?.querySelector('button[name="clear"]');
  const failure=page.querySelector('#delivered-failure');
  const token=()=>page.querySelector('[data-delivered]').elements.token;
  const savedToken=token().value;
@@ -8262,7 +8297,7 @@ addEventListener('DOMContentLoaded', async () => {
   await until(()=>!failure.hidden,'The refused Clear did not show an error.');
   check(failure.getClientRects().length &&
    failure.textContent.includes('The clear token expired.'),'The Clear error is visible.');
-  check(page.querySelectorAll('[data-delivered-key]').length===3 && itemLink(),'A refused Clear keeps all rows.');
+  check(page.querySelectorAll('[data-delivered-key]').length===3 && row(),'A refused Clear keeps all rows.');
  }
  token().value=savedToken;
  clear().click();
@@ -8273,8 +8308,10 @@ addEventListener('DOMContentLoaded', async () => {
  undo().click();
  await until(()=>!undo() && clear() && !clear().disabled,'Undo did not keep the row.');
  check(counts()==='bug:1,enhancement:1,task:1','Undo keeps the counts.');
+ check(expanded()==='true' && !item().hidden,'The item stays open until Clear completes.');
  clear().click();
- await until(()=>!itemLink(),'The confirmed Clear did not remove the row.');
+ await until(()=>!row(),'The confirmed Clear did not remove the row.');
+ check(!page.querySelector('iframe.delivered-item'),'Clear removes the open item with its row.');
  check(counts()==='enhancement:1,task:1','Clear removes the count for an empty type.');
  const form=page.querySelector('[data-delivered]');
  const fields=new URLSearchParams(new frame.contentWindow.FormData(form));
@@ -8291,6 +8328,104 @@ addEventListener('DOMContentLoaded', async () => {
 """), undo_seconds=2, console_page="delivered")
         self.assertEqual(version_notice.read(root).changes,
                          tuple(replace(change, cleared=True) for change in notice.changes))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
+    def test_browser_delivered_keeps_drafts_and_undo_and_reopens_saved_items(self) -> None:
+        render = delivered_page.render_item
+        fail_first_load = True
+
+        def render_item(root: Path, key: str, *, status: change_page.DeliveryStatus,
+                        review_records: list_page.ImmediateReviewRecords) -> bytes:
+            nonlocal fail_first_load
+            if key.endswith("/L504") and fail_first_load:
+                fail_first_load = False
+                raise OSError("The fixture interrupts the first item load.")
+            return render(root, key, status=status, review_records=review_records)
+
+        with (capture_sender("send_to_staff") as send,
+              patch.object(delivered_page, "render_item", side_effect=render_item)):
+            notice, _ = self.check_console_browser(console_probe(br"""
+ const frame=document.querySelector('iframe[data-console-page="delivered"]');
+ const row=number=>frame.contentDocument.querySelector('[name="clear"][value="'+number+'"]')?.closest('li');
+ const toggle=(number=504)=>row(number)?.querySelector('[data-delivered-toggle]');
+ const item=(number=504)=>row(number)?.querySelector('.delivered-item:not([hidden])');
+ const panel=(number=504)=>item(number)?.contentDocument.querySelector('[data-detail]:not([hidden]) .list-panel');
+ const words=()=>panel()?.querySelector('[data-feedback-form] textarea[name="words"]');
+ const action=name=>words()?.form.querySelector('button[value="'+name+'"]:enabled');
+ const expanded=()=>toggle()?.getAttribute('aria-expanded')==='true';
+ const undo=()=>document.querySelector('[data-send-undo]:not([hidden]) button');
+ const write=text=>{
+  const input=words();
+  input.value=text;
+  input.dispatchEvent(new input.ownerDocument.defaultView.Event('input',{bubbles:true}));
+ };
+ await until(()=>frame.contentDocument.readyState==='complete' && toggle(),'Delivered did not show item 504.');
+ toggle().click();
+ await until(()=>item()?.contentDocument.readyState==='complete' &&
+  item().contentDocument.body.textContent.includes('The List item could not open.'),'The failed load did not show its error.');
+ toggle().click();
+ toggle().click();
+ await until(words,'Reopening the row did not retry the failed load.');
+
+ const child=item().contentDocument,win=child.defaultView;
+ const fetchItem=win.fetch.bind(win);
+ let reads=0;
+ win.fetch=(url,...options)=>{
+  if(String(url).startsWith(child.location.pathname)) reads++;
+  return fetchItem(url,...options);
+ };
+ document.querySelector('[data-page="studio"]').click();
+ const before=reads;
+ child.dispatchEvent(new win.Event('visibilitychange'));
+ await new Promise(resolve=>requestAnimationFrame(resolve));
+ check(frame.hidden && reads===before,'The item pauses refresh when the console hides Delivered.');
+ document.querySelector('[data-page="delivered"]').click();
+ await until(()=>reads>before,'The item did not refresh when the console showed Delivered.');
+
+ write('Keep this draft across rows.');
+ toggle(499).click();
+ await until(()=>panel(499),'The other item did not open.');
+ toggle().click();
+ await until(()=>words()?.value==='Keep this draft across rows.','Switching rows did not preserve the draft.');
+ action('tell').click();
+ await until(undo,'Tell did not show Undo.');
+ const pending=item();
+ toggle(499).click();
+ check(pending.isConnected && pending.hidden && undo(),'Switching rows keeps the pending Undo.');
+ undo().click();
+ await until(()=>!undo(),'Undo did not finish.');
+ toggle().click();
+ await until(()=>words()?.value==='Keep this draft across rows.','Undo did not preserve the draft.');
+
+ write('Tell from Delivered.');
+ action('tell').click();
+ await until(undo,'The second Tell did not show Undo.');
+ await until(()=>words()?.value==='' && panel()?.textContent.includes('Tell from Delivered.'),
+  'Tell did not save the words in the item.');
+ words().form.querySelector('[data-later-toggle]').click();
+ words().form.querySelector('[data-later-preset="soon"]').click();
+ await until(()=>!expanded(),'Park did not collapse the row.');
+ toggle().click();
+ await until(()=>action('unpark')?.getClientRects().length,'Reopening the row did not show the saved Park.');
+ write('Close from Delivered.');
+ action('remove').click();
+ await until(()=>!expanded(),'Close item did not collapse the row.');
+ toggle().click();
+ await until(()=>panel()?.closest('[data-list-item]')?.dataset.state==='Closed' &&
+  panel().textContent.includes('Close from Delivered.'),'Reopening the row did not show the closed item.');
+"""), undo_seconds=2, console_page="delivered")
+        item = next(change for change in notice.changes if change.number == 504)
+        keeper, identity = item.key.split("/")
+        saved = the_list.load(staff.StaffId(keeper), identity)
+        feedback = tuple(the_list.feedback_requests(saved).values())
+        self.assertEqual([(entry.action, entry.state) for entry in feedback],
+                         [("tell", "sent"), ("park", "sent"), ("remove", "sent")])
+        tell, park, close = feedback
+        self.assertEqual(tell.words, "Tell from Delivered.")
+        self.assertEqual(saved.state, the_list.ItemState.CLOSED)
+        self.assertEqual(saved.closing_words, "Close from Delivered.")
+        self.assertEqual([cast(str, sent.args[2]) for sent in send.call_args_list],
+                         [f"{tell.origin}: nate's words for item 504\n{tell.words}", park.words, close.words])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
     def test_browser_studio_tell_saves_in_a_filtered_row(self) -> None:
@@ -8611,7 +8746,7 @@ addEventListener('DOMContentLoaded', async () => {
                 if console_page == "delivered":
                     _ = the_list.update(keeper.id, item.id, {"description": "Read this line.\n\n" * 52}, source="nate")
                     _ = the_list.deliver(keeper.id, item.id, the_list.DeliveryFacts(
-                        "Open Studio", "The console", "The item is visible"), source="morty")
+                        "Open the delivered item", "The console", "The item is visible"), source="morty")
             changes.append(version_notice.Change(number, f"{keeper.id}/{item.id}", title))
         if show_closed:
             _ = settings_page.save_studio_closed(case.root, "on")
