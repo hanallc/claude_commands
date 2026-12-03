@@ -6,6 +6,7 @@ except FileNotFoundError:
     pass
 
 import argparse
+from importlib import import_module
 import inspect
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, ExitStack, redirect_stdout, suppress
@@ -16,6 +17,7 @@ from email.utils import parsedate_to_datetime
 import fcntl
 from functools import cache
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -27,11 +29,14 @@ import stat
 import subprocess
 import sys
 import tarfile
-from tempfile import TemporaryDirectory
+from tempfile import mkstemp, TemporaryDirectory
+from threading import Event, Thread
 import time
 import tomllib
-from typing import cast, final, Literal
+from typing import cast, final, Literal, Protocol
+from urllib.parse import quote
 from uuid import uuid4
+from xml.etree import ElementTree
 
 from scripts.aws_target import cloud_gate, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_cli import AwsExecutor, aws_error_code, execute_command
@@ -43,6 +48,7 @@ from scripts.aws_target.gate_box import BOX_CURL_RETRY
 from scripts.aws_target.gpu_command_policy import nextest_allows_empty, nextest_name_filters
 from scripts.aws_target.hana_placement import HanaStepRefused, gpu_setup, read_execution_transport
 from scripts.aws_target.gate_pin import REGION_FLAG, REGION_PIN, UNPINNED, PinValue, Pinned, saved_pin
+from scripts.aws_target.quota_requests import GPU_SPOT_QUOTA, STANDARD_SPOT_QUOTA
 from scripts.build_queue import admission_records, admission_wire, step_estimator
 from scripts.build_queue.admission_client import AdmissionHoldCheck
 from scripts.build_queue.queue_place import QueuePlace, QueuePlaceRefused, RepositoryProgramRow, queue_place
@@ -63,6 +69,13 @@ ARCHIVE_PROFILE = 'gpu-size-trial-archive'
 NEXTEST_INFRASTRUCTURE_EXIT = 125
 NEXTEST_LOG_TAIL_CHUNK_BYTES = 64 * 1024
 GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS = 20
+HANA_ARCHIVE_NAME = 'hana-tests.tar.zst'
+HANA_ARCHIVE = 'hana_archive'
+ARCHIVE_SINGLE_PUT_BYTES = 5_000_000_000
+ARCHIVE_PART_BYTES = 128 * 1024**2
+ARCHIVE_MULTIPART_STEP = 'archive multipart'
+ARCHIVE_BUILD_REPORT = 'archive-build.json'
+ARCHIVE_UPLOAD_INTERRUPTED = 'The archive upload did not finish'
 PENDING_END_NOTICE = 'end of the machine requested, not yet confirmed'
 SPOT_RECLAIMED_PREFIX = 'Spot reclaimed: '
 EARLIER_GPU_BOOKING_OPEN = 'An earlier GPU trial booking remains open. Complete cleanup for that run, then retry.'
@@ -80,6 +93,8 @@ HANA_EXPIRY_MARGIN_SECONDS = (
     + EVENTBRIDGE_DELIVERY_MARGIN_SECONDS
 )
 SPOT_QUOTA_REFUSALS = frozenset({'MaxSpotInstanceCountExceeded', 'VcpuLimitExceeded'})
+HANA_VCPU_LOOKUP_REFUSAL = 'DefaultVCpusUnavailable'
+HANA_REGIONAL_REFUSALS = SPOT_QUOTA_REFUSALS | {HANA_VCPU_LOOKUP_REFUSAL}
 CAPACITY_REFUSALS = frozenset({'InsufficientInstanceCapacity'})
 HANA_GPU_OFFER_REFUSALS = SPOT_QUOTA_REFUSALS | CAPACITY_REFUSALS
 # Use EC2 errors that reject the request.
@@ -97,8 +112,32 @@ GPU_TRIAL_REQUEST_PREFIX = 'requests/gpu-size-trial/'
 GPU_SHARED_INPUTS = {'closure.export': ('closure', '.export'),
                      'source.tar': ('source', '.tar'),
                      'cargo-home.tar': ('cargo-home', '.tar')}
-GPU_SPOT_FILTERS = ('Name=instance-lifecycle,Values=spot', 'Name=instance-state-name,Values=pending,running',
-                    'Name=instance-type,Values=g*.*,vt*.*')
+SPOT_USAGE_FILTERS = ('Name=instance-lifecycle,Values=spot', 'Name=instance-state-name,Values=pending,running')
+GPU_SPOT_FILTERS = (*SPOT_USAGE_FILTERS, 'Name=instance-type,Values=g*.*,vt*.*')
+# The letters in the Standard quota name identify these numbered families.
+STANDARD_SPOT_TYPE = re.compile(r'(?:[acdhimrtz]|im|is)[0-9][^.]*\.[^.]+')
+# These families use the standard large and xlarge vCPU counts.
+STANDARD_SPOT_SIZED_FAMILIES = frozenset('''
+    c5 c5a c5ad c5d c5n c6a c6g c6gd c6gn c6i c6id c6in c7a c7g c7gd c7gn c7i c7i-flex
+    c8a c8g c8gb c8gd c8gn c8i c8id c8i-flex c8in c8ine c8ib c9g c9gd
+    m5 m5a m5ad m5d m5dn m5n m5zn m6a m6g m6gd m6i m6id m6idn m6in m7a m7g m7gd m7i m7i-flex
+    m8a m8azn m8g m8gb m8gd m8gn m8i m8id m8i-flex m8in m8idn m8ine m8ib m8idb m9g m9gd
+    r5 r5a r5ad r5b r5d r5dn r5n r6a r6g r6gd r6i r6id r6idn r6in r7a r7g r7gd r7i r7iz
+    r8a r8g r8gb r8gd r8gn r8i r8id r8i-flex r8in r8idn r8ib r8idb r9g r9gd i7i i7ie i8g i8ge
+'''.split())
+BURSTABLE_VCPUS = {'nano': 2, 'micro': 2, 'small': 2, 'medium': 2, 'large': 2, 'xlarge': 4, '2xlarge': 8}
+
+
+def standard_spot_vcpus(instance_type: str) -> int:
+    """Return zero when the type needs an EC2 lookup."""
+    family, _, size = instance_type.partition('.')
+    if family == 't2' and size in ('nano', 'micro', 'small'):
+        return 1
+    if family in ('t2', 't3', 't3a', 't4g'):
+        return BURSTABLE_VCPUS.get(size, 0)
+    if family in STANDARD_SPOT_SIZED_FAMILIES:
+        return largest_gate_vcpus((instance_type,))
+    return 0
 
 
 @dataclass(frozen=True)
@@ -120,12 +159,14 @@ GPU_SIZE_COMPARISON = GpuSizeComparison()
 HANA_CARGO_VERBS = ('check', 'build', 'doc', 'clippy')
 # The saved key of a cargo judgment in the Hana GPU request; its value is the cargo subcommand.
 HANA_CARGO = 'hana_cargo'
+HANA_GPU_TEST_MODE = 'gpu_test_mode'
 HANA_TEST_ENVIRONMENT = 'test_environment'
 
 
 @dataclass(frozen=True)
 class NextestStep:
     """The box runs cargo nextest; a pass needs evidence that each selected test passed."""
+    gpu_test_mode: Literal['all', 'only', 'none'] = 'all'
 
 
 @dataclass(frozen=True)
@@ -134,13 +175,18 @@ class CargoStep:
     verb: str
 
 
+@dataclass(frozen=True)
+class ArchiveStep:
+    """Build the Hana workspace test archive on Standard Spot."""
+
+
 NEXTEST_STEP = NextestStep()
-type HanaGpuStep = NextestStep | CargoStep
+type HanaGpuStep = NextestStep | CargoStep | ArchiveStep
 
 
 @dataclass(frozen=True)
 class HanaGpuRequest:
-    """One Hana step on one GPU Spot box; arguments follow the cargo subcommand of the step."""
+    """One Hana step on one Spot box. The arguments follow the Cargo subcommand."""
     arguments: tuple[str, ...]
     instance_types: tuple[str, ...]
     region: PinValue = UNPINNED
@@ -151,23 +197,42 @@ class HanaGpuRequest:
     def __post_init__(self) -> None:
         if not self.instance_types or len(set(self.instance_types)) != len(self.instance_types):
             raise ValueError('Supply a list of distinct Hana GPU types')
+        if isinstance(self.step, ArchiveStep):
+            if any(ledger.spot_quota_class(size) is not ledger.SpotQuotaClass.STANDARD for size in self.instance_types):
+                raise ValueError('Hana archive requires standard Spot instance types')
+            if self.arguments or self.test_environment:
+                raise ValueError('Hana archive uses the workspace and accepts no extra arguments')
+            return
+        if any(ledger.spot_quota_class(size) is not self.quota_class for size in self.instance_types):
+            raise ValueError('A Hana request cannot mix standard and GPU Spot types')
         if isinstance(self.step, CargoStep):
             if self.step.verb not in HANA_CARGO_VERBS:
                 raise ValueError('The Hana GPU box runs only cargo ' + ', '.join(HANA_CARGO_VERBS))
             if self.test_environment:
                 raise ValueError('The Hana GPU test environment requires a nextest step')
+        elif self.step.gpu_test_mode == 'none' and self.quota_class is not ledger.SpotQuotaClass.STANDARD:
+            raise ValueError('Hana nextest without GPU tests requires standard Spot instance types')
+        elif self.step.gpu_test_mode != 'none' and self.quota_class is not ledger.SpotQuotaClass.G_AND_VT:
+            raise ValueError('Hana nextest requires GPU instance types')
         elif not self.arguments:
             raise ValueError('Supply nextest arguments')
         else:
             _ = nextest_name_filters(self.arguments)
             _ = read_test_environment(dict(self.test_environment))
 
+    @property
+    def quota_class(self) -> ledger.SpotQuotaClass:
+        return ledger.spot_quota_class(self.instance_types[0])
+
     def fields(self) -> dict[str, object]:
-        """Give the saved fields of the request; an unpinned region, a counted run and nextest have no field."""
+        """Save the request and omit default fields."""
         return {'arguments': list(self.arguments), 'instance_types': list(self.instance_types),
                 **({REGION_PIN: self.region.value} if isinstance(self.region, Pinned) else {}),
                 **({OUTSIDE_DAILY_LIMIT: self.daily_limit.words} if isinstance(self.daily_limit, OutsideDailyLimit) else {}),
                 **({HANA_CARGO: self.step.verb} if isinstance(self.step, CargoStep) else {}),
+                **({HANA_GPU_TEST_MODE: self.step.gpu_test_mode}
+                   if isinstance(self.step, NextestStep) and self.step.gpu_test_mode != 'all' else {}),
+                **({HANA_ARCHIVE: True} if isinstance(self.step, ArchiveStep) else {}),
                 **({HANA_TEST_ENVIRONMENT: dict(self.test_environment)} if self.test_environment else {})}
 
     def regions(self, candidates: Sequence[str]) -> tuple[str, ...]:
@@ -183,6 +248,16 @@ class HanaGpuNextestResult:
     exit_code: int
     stdout: str
     stderr: str
+
+
+@dataclass(frozen=True)
+class HanaArchiveResult(HanaGpuNextestResult):
+    archive_bytes: int
+    archive_gb: float
+    archive_minutes: float
+    archive_s3_key: str
+    archive_region: str
+    archive_upload_error: str
 
 
 def mapping(value: object) -> dict[str, object]:
@@ -202,17 +277,24 @@ def write_json(path: Path, value: object) -> None:
     _ = path.write_text(json.dumps(value, indent=2, sort_keys=True) + '\n')
 
 
+class _HanaSpotPlacement(Protocol):
+    def gpu_setup(self, transport: HanaGpuNextestTransport, *, standard_spot: bool
+                  ) -> tuple[str, ...] | HanaStepRefused:
+        ...
+
+    def price_caps(self, text: str) -> dict[str, Decimal]:
+        ...
+
+    def hana_cpu_spot_caps(self, settings: conf.ConfigRead) -> dict[str, Decimal]:
+        ...
+
+
+def _hana_spot_placement() -> _HanaSpotPlacement:
+    return cast(_HanaSpotPlacement, cast(object, import_module('scripts.aws_target.hana_placement_adapter')))
+
+
 def price_caps(text: str) -> dict[str, Decimal]:
-    prices = mapping(cast(object, json.loads(text)))
-    maximums: dict[str, Decimal] = {}
-    for name, value in prices.items():
-        price = conf.decimal(str(value))
-        if not 0 < price <= 10:
-            raise ValueError('GPU trial prices must be greater than zero and at most 10 USD/hour')
-        maximums[name] = price
-    if not maximums:
-        raise ValueError('The GPU trial needs at least one type')
-    return maximums
+    return _hana_spot_placement().price_caps(text)
 
 
 def settings() -> TrialLimits:
@@ -227,12 +309,18 @@ def settings() -> TrialLimits:
 
 def hana_nextest_limits(request: HanaGpuRequest) -> TrialLimits:
     source = conf.read_or_repository('cloud_gate')
-    types = source.words('hana_gpu_instance_types')
-    maximums = price_caps(source.text('hana_gpu_spot_max_usd_per_hour'))
-    for size in request.instance_types:
-        if (size not in types or not re.fullmatch(r'(?:g4dn|g5|g6|g6e)\.[1-9][0-9]*xlarge', size)
-                or largest_gate_vcpus((size,)) < 8 or size not in maximums):
-            raise ValueError('No eligible Hana GPU type and price cap for ' + size)
+    if request.quota_class is ledger.SpotQuotaClass.STANDARD:
+        maximums = _hana_spot_placement().hana_cpu_spot_caps(source)
+        for size in request.instance_types:
+            if size not in maximums:
+                raise ValueError('No Hana standard Spot price cap for ' + size)
+    else:
+        types = source.words('hana_gpu_instance_types')
+        maximums = price_caps(source.text('hana_gpu_spot_max_usd_per_hour'))
+        for size in request.instance_types:
+            if (size not in types or not re.fullmatch(r'(?:g4dn|g5|g6|g6e)\.[1-9][0-9]*xlarge', size)
+                    or largest_gate_vcpus((size,)) < 8 or size not in maximums):
+                raise ValueError('No eligible Hana GPU type and price cap for ' + size)
     return TrialLimits(conf.decimal(source.text('gpu_size_trial_limit_usd')),
                        source.whole('hana_gpu_lifetime_minutes'),
                        {size: maximums[size] for size in request.instance_types})
@@ -260,11 +348,53 @@ def nextest_request(document: dict[str, object]) -> GpuSizeComparison | HanaGpuR
     if 'hana_nextest' not in document:
         return GPU_SIZE_COMPARISON
     request = mapping(document['hana_nextest'])
+    mode = request.get(HANA_GPU_TEST_MODE, 'all')
+    step: HanaGpuStep
+    if HANA_ARCHIVE in request:
+        if request[HANA_ARCHIVE] is not True or HANA_CARGO in request or HANA_GPU_TEST_MODE in request:
+            raise ValueError('The Hana archive request has an invalid step')
+        step = ArchiveStep()
+    elif HANA_CARGO in request:
+        if HANA_GPU_TEST_MODE in request:
+            raise ValueError('The Hana GPU test mode requires a nextest step')
+        step = CargoStep(str(request[HANA_CARGO]))
+    elif isinstance(mode, str) and (mode == 'all' or mode == 'only' or mode == 'none'):
+        step = NextestStep(mode)
+    else:
+        raise ValueError('The saved Hana GPU test mode is invalid')
     return HanaGpuRequest(string_list(request['arguments']), string_list(request['instance_types']),
                                  saved_pin(request).region,
                                  daily_limit_scope(str(request.get(OUTSIDE_DAILY_LIMIT, ''))),
-                                 CargoStep(str(request[HANA_CARGO])) if HANA_CARGO in request else NEXTEST_STEP,
+                                 step,
                                  tuple(read_test_environment(request.get(HANA_TEST_ENVIRONMENT, {})).items()))
+
+
+def require_standard_nextest_filter(arguments: tuple[str, ...]) -> None:
+    config = conf.read('build_targets')
+    groups = config.origin('gpu_test_filter', str)
+    if not isinstance(groups, conf.UsableLiveValue) or not groups.value.strip():
+        raise ValueError(f'{config.source}: gpu_test_filter requires a value')
+
+    options = arguments[:arguments.index('--')] if '--' in arguments else arguments
+    filters: list[str] = []
+    for index, option in enumerate(options):
+        if option in ('-E', '--filterset'):
+            filters.append(options[index + 1] if index + 1 < len(options) else '')
+        elif option.startswith('--filterset='):
+            filters.append(option.removeprefix('--filterset='))
+        elif option.startswith('-E'):
+            filters.append(option[2:].removeprefix('='))
+        elif option.startswith('-') and not option.startswith('--') and 'E' in option:
+            # Refuse a filter option mixed with other short options.
+            filters.append('')
+
+    # Filtersets form a union. Require one expression in the form that Verify uses.
+    package = r'package\([\w-]+\)'
+    test = r'test\([A-Za-z0-9_:]+\)'
+    selection = rf'(?:{package} & )?(?:(?:{test}|\({test}(?: \| {test})+\)) & )?'
+    exclusion = re.escape(f'not ({groups.value})')
+    if len(filters) != 1 or not re.fullmatch(selection + exclusion, filters[0]):
+        raise ValueError('Hana nextest on standard Spot requires one filter that excludes the configured GPU groups')
 
 
 def check_nextest_pass(stdout: str, stderr: str, arguments: Sequence[str]) -> None:
@@ -329,7 +459,28 @@ def nextest_result(document: dict[str, object], attempt: str, manifest: Mapping[
             raise ValueError('Cargo nextest selected no tests')
         if code == 0:
             check_nextest_pass(stdout, stderr, request.arguments)
+    if isinstance(request, HanaGpuRequest) and isinstance(request.step, ArchiveStep):
+        if 'archive' in result:
+            archive = mapping(result['archive'])
+            size = ledger.nonnegative_integer(archive, 'archive_bytes')
+            minutes = archive.get('archive_minutes')
+            key = ledger.text(archive, 'archive_s3_key')
+            region = ledger.text(archive, 'archive_region')
+            upload_error = archive.get('archive_upload_error')
+            if (isinstance(minutes, bool) or not isinstance(minutes, (float, int))
+                    or not math.isfinite(minutes) or minutes < 0 or size == 0
+                    or key != hana_archive_key(str(manifest['trial']), attempt) or not region
+                    or not isinstance(upload_error, str) or bool(code) != bool(upload_error)):
+                raise ValueError('The Hana archive result has invalid archive evidence')
+            return HanaArchiveResult(attempt, str(commit), str(tree), code, stdout, stderr,
+                                     size, size / 10**9, minutes, key, region, upload_error)
+        if code == 0:
+            raise ValueError('The Hana archive result has no archive evidence')
     return HanaGpuNextestResult(attempt, str(commit), str(tree), code, stdout, stderr)
+
+
+def hana_archive_key(trial_id: str, attempt: str) -> str:
+    return f'{GPU_TRIAL_REQUEST_PREFIX}{trial_id}/{attempt}/{HANA_ARCHIVE_NAME}'
 
 
 def required_vcpus(limits: TrialLimits) -> int:
@@ -955,8 +1106,8 @@ class BuiltGpuSystem:
 
 
 def build_system(folder: Path, source: Path, environment: Mapping[str, str], toolchain: str, *,
-                 hana_nextest: bool = False) -> BuiltGpuSystem:
-    """Build the GPU system from the deployment host's locked nixpkgs input."""
+                 hana_nextest: bool = False, with_nvidia: bool = True) -> BuiltGpuSystem:
+    """Build the trial system from the deployment host's locked nixpkgs input."""
     nix = environment.get('GPU_TRIAL_NIX', 'nix')
     nix_store = environment.get('GPU_TRIAL_NIX_STORE', 'nix-store')
     nixpkgs = checked([nix, 'eval', '--impure', '--raw', '--expr',
@@ -972,6 +1123,7 @@ def build_system(folder: Path, source: Path, environment: Mapping[str, str], too
                   + '(import (builtins.toPath ' + nix_string(str(module)) + ') { runtimeRoots = [ (builtins.toPath '
                   + nix_string(str(runtime.resolve())) + ') ]; toolchain = builtins.toPath '
                   + nix_string(toolchain) + '; hanaNextest = ' + ('true' if hana_nextest else 'false')
+                  + '; withNvidia = ' + ('true' if with_nvidia else 'false')
                   + '; }) ]; }).config.system.build.toplevel')
     system = checked([nix, 'build', '--impure', '--out-link', str(folder / 'system-profile'),
                       '--print-out-paths', '--expr', expression], folder,
@@ -1143,7 +1295,8 @@ def prepare_worker_locked(folder: Path) -> None:
     prefix = [tools['nix'], 'develop', '--no-write-lock-file', '.#default', '-c']
     inputs = ['source.tar', 'runtime.env', 'gpu-trial.nix']
     if isinstance(mode, HanaGpuRequest):
-        system = build_system(folder, source, environment, toolchain, hana_nextest=True)
+        system = build_system(folder, source, environment, toolchain, hana_nextest=True,
+                              with_nvidia=mode.quota_class is not ledger.SpotQuotaClass.STANDARD)
     else:
         # Require a hardware GPU before the expensive archive build.
         _ = hardware_vulkan(checked([*prefix, tools['vulkaninfo'], '--summary'], source, environment=environment))
@@ -1540,12 +1693,125 @@ def upload_gpu_progress(root: Path, links: dict[str, object], step: str, line: s
         pass
 
 
+def archive_transfer(operation: str, deadline: float, *arguments: str, body: str = '') -> str:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ValueError(operation + ': the upload reached its deadline')
+    try:
+        response = subprocess.run(['curl', '-q', '--fail', '--silent', '--max-time', str(remaining),
+                                   '--write-out', '\n%{response_code}', *arguments],
+                                  input=body, capture_output=True, text=True, check=True, timeout=remaining).stdout
+    except subprocess.TimeoutExpired:
+        raise ValueError(operation + ': the upload reached its deadline') from None
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f'{operation}: curl exited with status {error.returncode}') from None
+    except OSError as error:
+        raise ValueError(f'{operation}: {error.strerror}') from None
+    output, _, status = response.rpartition('\n')
+    if not re.fullmatch(r'2[0-9]{2}', status):
+        raise ValueError(f'{operation}: unexpected HTTP status {status}')
+    return output
+
+
+def upload_hana_archive(path: Path, size: int, links: dict[str, object]) -> None:
+    deadline = time.monotonic() + max(0, int(str(links['archive_stop_at'])) - time.time())
+    if size <= ARCHIVE_SINGLE_PUT_BYTES:
+        _ = archive_transfer('Upload the archive', deadline, '-T', str(path), str(links['archive_put']))
+    else:
+        upload_hana_archive_parts(path, size, links, deadline)
+    headers = archive_transfer('Check the stored archive', deadline, '--head', str(links['archive_head']))
+    response_headers = headers.rstrip().split('\n\n')[-1]
+    lengths = list(re.finditer(r'^content-length:[ \t]*([0-9]+)[ \t]*$', response_headers,
+                               re.IGNORECASE | re.MULTILINE))
+    if len(lengths) != 1 or int(lengths[0][1]) != size:
+        raise ValueError('The stored archive size differs from the local archive size')
+
+
+def archive_part_count(size: int) -> int:
+    return (size + ARCHIVE_PART_BYTES - 1) // ARCHIVE_PART_BYTES
+
+
+def upload_hana_archive_parts(path: Path, size: int, links: dict[str, object], deadline: float) -> None:
+    progress = path.with_name('progress.json')
+    write_json(progress, {'step': ARCHIVE_MULTIPART_STEP, 'at': int(time.time()), 'line': str(size)})
+    _ = archive_transfer('Request multipart links', deadline, '-T', str(progress), str(links['progress']))
+    # Leave time to publish the measurements if the worker cannot supply the links.
+    plan_deadline = min(deadline, time.monotonic() + int(str(links['archive_plan_wait_seconds'])))
+    plan_json = archive_transfer('Read multipart links', plan_deadline, '--retry', '30', '--retry-delay', '2',
+                                 '--retry-all-errors', '--retry-max-time', str(max(1, plan_deadline - time.monotonic())),
+                                 str(links['archive_plan']))
+    plan = mapping(cast(object, json.loads(plan_json)))
+    if 'error' in plan:
+        raise ValueError(str(plan['error']))
+    part_file = path.with_name('archive.part')
+    try:
+        parts = string_list(plan['parts'])
+        if len(parts) != archive_part_count(size):
+            raise ValueError('The archive multipart plan has the wrong number of parts')
+        completed = ElementTree.Element('CompleteMultipartUpload')
+        with path.open('rb') as archive:
+            for number, url in enumerate(parts, 1):
+                length = min(ARCHIVE_PART_BYTES, size - (number - 1) * ARCHIVE_PART_BYTES)
+                chunk = archive.read(length)
+                if len(chunk) != length:
+                    raise ValueError('The archive ended before all parts were read')
+                _ = part_file.write_bytes(chunk)
+                headers = archive_transfer(f'Upload archive part {number}', deadline, '-D', '-', '-o', '/dev/null',
+                                           '-T', str(part_file), url)
+                etag = re.search(r'^etag:[ \t]*(\S+)', headers, re.IGNORECASE | re.MULTILINE)
+                if etag is None:
+                    raise ValueError(f'Archive part {number} has no ETag')
+                part = ElementTree.SubElement(completed, 'Part')
+                ElementTree.SubElement(part, 'PartNumber').text = str(number)
+                ElementTree.SubElement(part, 'ETag').text = etag[1]
+        response = archive_transfer('Complete the archive upload', deadline, '-X', 'POST', '-H',
+                                    'Content-Type: application/xml', '--data-binary', '@-', str(plan['complete']),
+                                    body=ElementTree.tostring(completed, encoding='unicode'))
+        result = ElementTree.fromstring(response)
+        if result.tag.split('}')[-1] != 'CompleteMultipartUploadResult':
+            raise ValueError('S3 did not complete the archive upload (' + str(result.findtext('./{*}Code') or 'no code') + ')')
+    except (ValueError, OSError, KeyError, ElementTree.ParseError):
+        with suppress(ValueError, KeyError):
+            _ = archive_transfer('Abort the archive upload', time.monotonic() + 5, '-X', 'DELETE', str(plan['abort']))
+        raise
+    finally:
+        with suppress(OSError):
+            part_file.unlink(missing_ok=True)
+
+
+def wait_for_archive(process: subprocess.Popen[bytes], root: Path, links: dict[str, object],
+                     stderr_fd: int, started: float, progress_seconds: int) -> tuple[int, float]:
+    finished = Event()
+
+    def publish_progress() -> None:
+        while not finished.wait(progress_seconds):
+            try:
+                end = os.fstat(stderr_fd).st_size
+                tail = os.pread(stderr_fd, min(end, 4096), max(0, end - 4096))
+            except OSError:
+                tail = b''
+            lines = tail.decode('utf-8', errors='replace').splitlines()
+            line = next((line.strip()[:200] for line in reversed(lines) if line.strip()), '')
+            upload_gpu_progress(root, links, 'build start', line)
+
+    reporter = Thread(target=publish_progress)
+    reporter.start()
+    try:
+        status = process.wait()
+        return status, (time.monotonic() - started) / 60
+    finally:
+        finished.set()
+        reporter.join()
+
+
 def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], links: dict[str, object],
-                     environment: dict[str, str]) -> dict[str, object]:
-    _ = hardware_vulkan(checked(['vulkaninfo', '--summary'], source, environment=environment))
+                     environment: dict[str, str], *, require_hardware_vulkan: bool = True) -> dict[str, object]:
+    if require_hardware_vulkan:
+        _ = hardware_vulkan(checked(['vulkaninfo', '--summary'], source, environment=environment))
     request = mapping(manifest['hana_nextest'])
     arguments = string_list(request['arguments'])
     verb = str(request.get('hana_cargo', ''))
+    is_archive = request.get(HANA_ARCHIVE) is True
     build_options = arguments[:arguments.index('--')] if '--' in arguments else arguments
     locked = [] if '--locked' in build_options or '--frozen' in build_options else ['--locked']
     offline = [] if '--offline' in build_options or '--frozen' in build_options else ['--offline']
@@ -1553,7 +1819,11 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
     target.mkdir()
     environment.update(CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS='8', NEXTEST_EXPERIMENTAL_LIBTEST_JSON='1')
     cargo = environment.get('GPU_TRIAL_CARGO', 'cargo')
-    if verb:
+    archive = root / HANA_ARCHIVE_NAME
+    if is_archive:
+        command = [cargo, 'nextest', 'archive', '--workspace', '--archive-file', str(archive), *locked, *offline,
+                   '--color', 'never']
+    elif verb:
         if verb == 'doc':
             environment['RUSTDOCFLAGS'] = '-D warnings'
         command = [cargo, verb, *locked, *offline, '--color', 'never', *arguments]
@@ -1571,39 +1841,65 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
     partial_line = b''
     with (root / 'stdout').open('w+b') as stdout, (root / 'stderr').open('w+b') as stderr:
         upload_gpu_progress(root, links, step)
+        build_start = time.monotonic() if is_archive else 0.0
+        build_minutes = 0.0
         with subprocess.Popen(command, cwd=source, env=environment, stdout=stdout, stderr=stderr) as process:
-            while True:
-                try:
-                    status = process.wait(timeout=progress_seconds)
-                    break
-                except subprocess.TimeoutExpired:
+            if is_archive:
+                status, build_minutes = wait_for_archive(process, root, links, stderr.fileno(), build_start,
+                                                         progress_seconds)
+            else:
+                while True:
                     try:
-                        descriptor = stderr.fileno()
-                        end = os.fstat(descriptor).st_size
-                        # Read stderr without moving the cargo file position.
-                        if step == 'build start':
-                            new_stderr = os.pread(descriptor, end - stderr_offset, stderr_offset)
-                            stderr_offset += len(new_stderr)
-                            pending = partial_line + new_stderr
-                            if nextest_start.search(pending):
-                                step = 'test start'
-                            else:
-                                partial_line = pending[pending.rfind(b'\n') + 1:]
-                        tail = os.pread(descriptor, min(end, tail_bytes), max(0, end - tail_bytes))
-                    except OSError:
-                        tail = b''
-                    lines = tail.decode('utf-8', errors='replace').splitlines()
-                    line = next((line.strip()[:200] for line in reversed(lines) if line.strip()), '')
-                    upload_gpu_progress(root, links, step, line)
-        if status < 0:
+                        status = process.wait(timeout=progress_seconds)
+                        break
+                    except subprocess.TimeoutExpired:
+                        try:
+                            descriptor = stderr.fileno()
+                            end = os.fstat(descriptor).st_size
+                            # Read stderr without moving the cargo file position.
+                            if step == 'build start':
+                                new_stderr = os.pread(descriptor, end - stderr_offset, stderr_offset)
+                                stderr_offset += len(new_stderr)
+                                pending = partial_line + new_stderr
+                                if nextest_start.search(pending):
+                                    step = 'test start'
+                                else:
+                                    partial_line = pending[pending.rfind(b'\n') + 1:]
+                            tail = os.pread(descriptor, min(end, tail_bytes), max(0, end - tail_bytes))
+                        except OSError:
+                            tail = b''
+                        lines = tail.decode('utf-8', errors='replace').splitlines()
+                        line = next((line.strip()[:200] for line in reversed(lines) if line.strip()), '')
+                        upload_gpu_progress(root, links, step, line)
+        if status < 0 and not is_archive:
             raise ValueError(f'Cargo {verb or "nextest"} stopped on signal {-status}')
-        if status == 4 and not verb:
+        if status == 4 and not verb and not is_archive:
             raise ValueError('Cargo nextest selected no tests')
-        _ = stdout.seek(0)
-        _ = stderr.seek(0)
-        return {'attempt': links['attempt'], 'commit': manifest['commit'], 'tree': manifest['tree'],
-                'exit_code': status, 'stdout': stdout.read().decode('utf-8', errors='replace'),
-                'stderr': stderr.read().decode('utf-8', errors='replace')}
+        _ = stdout.seek(max(0, os.fstat(stdout.fileno()).st_size - tail_bytes) if is_archive else 0)
+        _ = stderr.seek(max(0, os.fstat(stderr.fileno()).st_size - tail_bytes) if is_archive else 0)
+        result: dict[str, object] = {'attempt': links['attempt'], 'commit': manifest['commit'], 'tree': manifest['tree'],
+            'exit_code': status if status >= 0 else 128 - status, 'stdout': stdout.read().decode('utf-8', errors='replace'),
+            'stderr': stderr.read().decode('utf-8', errors='replace')}
+    if is_archive and status == 0:
+        size = archive.stat().st_size
+        if size == 0:
+            raise ValueError('Cargo nextest made an empty archive')
+        evidence = {'archive_bytes': size, 'archive_gb': size / 10**9, 'archive_minutes': build_minutes,
+                    'archive_s3_key': links['archive_key'], 'archive_region': links['archive_region'],
+                    'archive_upload_error': ARCHIVE_UPLOAD_INTERRUPTED}
+        report = root / ARCHIVE_BUILD_REPORT
+        try:
+            write_json(report, {'status': 'complete', 'nextest': {**result, 'exit_code': 1, 'archive': evidence}})
+            _ = archive_transfer('Publish archive measurements', time.monotonic() + GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS,
+                                 '-T', str(report), str(links['archive_build']))
+            upload_hana_archive(archive, size, links)
+        except (ValueError, OSError, KeyError, ElementTree.ParseError) as error:
+            evidence['archive_upload_error'] = str(error)
+            result['exit_code'] = 1
+        else:
+            evidence['archive_upload_error'] = ''
+        result['archive'] = evidence
+    return result
 
 
 GUEST = r'''
@@ -1662,7 +1958,8 @@ try:
     environment['CARGO_HOME'] = str(root / 'cargo-home')
     if 'hana_nextest' in manifest:
         verify_hana_nextest(source, version)
-        result['nextest'] = run_hana_nextest(root, source, manifest, links, environment)
+        result['nextest'] = run_hana_nextest(root, source, manifest, links, environment,
+                                           require_hardware_vulkan=REQUIRE_HARDWARE_VULKAN)
     else:
         measure_machine(root, str(links['instance_type']), source, environment, prefix=(), publish=publish, host=False)
     status = 'complete'
@@ -1676,16 +1973,23 @@ finally:
 '''
 
 
-def guest_program() -> str:
+def guest_program(*, require_hardware_vulkan: bool = True) -> str:
     definitions = (mapping, read_json, write_json, open_regular_input, digest, checked, hardware_vulkan, trial_environment,
                    _trial_entry, remove_trial_folder, archive_arguments, junit_config, no_publish, measure_machine, string_list,
-                   verify_hana_nextest, upload_gpu_progress, read_test_environment, run_hana_nextest)
+                   verify_hana_nextest, upload_gpu_progress, read_test_environment, archive_transfer,
+                   archive_part_count, upload_hana_archive_parts, upload_hana_archive, wait_for_archive, run_hana_nextest)
     return ('from __future__ import annotations\n'
             + 'from pathlib import Path\nfrom collections.abc import Callable, Generator, Mapping, Sequence\n'
-            + 'from contextlib import contextmanager\n'
+            + 'from contextlib import contextmanager, suppress\nfrom xml.etree import ElementTree\n'
+            + 'from threading import Event, Thread\n'
             + 'from typing import cast\nimport hashlib, json, os, re, shlex, shutil, subprocess, sys, tarfile, time\n'
             + f'GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS = {GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS}\n'
             + f'HANA_TEST_ENVIRONMENT = {HANA_TEST_ENVIRONMENT!r}\n'
+            + f'HANA_ARCHIVE = {HANA_ARCHIVE!r}\nHANA_ARCHIVE_NAME = {HANA_ARCHIVE_NAME!r}\n'
+            + f'ARCHIVE_SINGLE_PUT_BYTES = {ARCHIVE_SINGLE_PUT_BYTES}\nARCHIVE_PART_BYTES = {ARCHIVE_PART_BYTES}\n'
+            + f'ARCHIVE_MULTIPART_STEP = {ARCHIVE_MULTIPART_STEP!r}\n'
+            + f'ARCHIVE_BUILD_REPORT = {ARCHIVE_BUILD_REPORT!r}\nARCHIVE_UPLOAD_INTERRUPTED = {ARCHIVE_UPLOAD_INTERRUPTED!r}\n'
+            + f'REQUIRE_HARDWARE_VULKAN = {require_hardware_vulkan!r}\n'
             + '\n'.join(inspect.getsource(definition) for definition in definitions) + GUEST)
 
 
@@ -1912,6 +2216,33 @@ def gpu_signing_key(api: AwsCli) -> s3_presign.SigningKey:
                                 str(reply.get('SessionToken', '')))
 
 
+def signed_archive_parts(bucket: str, region: str, key: str, upload_id: str, part_count: int,
+                         credentials: s3_presign.SigningKey, now: int, expires: int) -> dict[str, object]:
+    """Sign the operations for one multipart upload, including its query fields."""
+    host = f'{bucket}.s3.{region}.amazonaws.com'
+    path = '/' + quote(key, safe='/~')
+    stamp = datetime.fromtimestamp(now, UTC).strftime('%Y%m%dT%H%M%SZ')
+    scope = f'{stamp[:8]}/{region}/s3/aws4_request'
+    fields = {'X-Amz-Algorithm': 'AWS4-HMAC-SHA256', 'X-Amz-Credential': f'{credentials.access}/{scope}',
+              'X-Amz-Date': stamp, 'X-Amz-Expires': str(max(1, expires - now)), 'X-Amz-SignedHeaders': 'host',
+              'uploadId': upload_id}
+    if credentials.token:
+        fields['X-Amz-Security-Token'] = credentials.token
+    signing = ('AWS4' + credentials.secret).encode()
+    for value in (stamp[:8], region, 's3', 'aws4_request'):
+        signing = hmac.digest(signing, value.encode(), 'sha256')
+
+    def url(method: str, **query_fields: str) -> str:
+        query = '&'.join(f'{quote(name, safe="")}={quote(value, safe="")}'
+                         for name, value in sorted((fields | query_fields).items()))
+        canonical = f'{method}\n{path}\n{query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD'
+        content = f'AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{hashlib.sha256(canonical.encode()).hexdigest()}'
+        signature = hmac.new(signing, content.encode(), hashlib.sha256).hexdigest()
+        return f'https://{host}{path}?{query}&X-Amz-Signature={signature}'
+
+    return {'parts': [url('PUT', partNumber=str(number)) for number in range(1, part_count + 1)],
+            'complete': url('POST'), 'abort': url('DELETE')}
+
 @dataclass(frozen=True)
 class PricedSubnet:
     price: Decimal
@@ -1988,6 +2319,45 @@ def gpu_box_extra_cost(gate_settings: conf.ConfigRead, account: conf.ConfigRead,
     disk_cost = root_gib * gp3_price * booked_hours / (30 * 24)
     ipv4_cost = conf.decimal(account.text('ipv4_usd_per_month')) * booked_hours / 730
     return list_cost + disk_cost + ipv4_cost
+
+
+@dataclass(frozen=True)
+class ArchiveAllowance:
+    box_usd: Decimal
+    storage_usd_per_gib: Decimal
+    transfer_usd_per_gb: Decimal
+    write_usd: Decimal
+
+    def for_size(self, size: int) -> Decimal:
+        # Count the build report and the object PUT for a single PUT.
+        # For multipart, count the report, link request, upload creation, plan, and completion.
+        writes = 2 if size <= ARCHIVE_SINGLE_PUT_BYTES else 5 + archive_part_count(size)
+        return (self.box_usd + self.storage_usd_per_gib * size / 1024**3
+                + self.transfer_usd_per_gb * size / 10**9 + self.write_usd * writes)
+
+    def fields(self) -> dict[str, str]:
+        return {'box_usd': str(self.box_usd), 'storage_usd_per_gib': str(self.storage_usd_per_gib),
+                'transfer_usd_per_gb': str(self.transfer_usd_per_gb), 'write_usd': str(self.write_usd)}
+
+    @classmethod
+    def from_fields(cls, fields: object) -> ArchiveAllowance:
+        saved = mapping(fields)
+        return cls(*(money(ledger.text(saved, key)) for key in
+                     ('box_usd', 'storage_usd_per_gib', 'transfer_usd_per_gb', 'write_usd')))
+
+
+def archive_storage_rate(readings: Sequence[ledger.ChargeRead], now: int, region: str) -> Decimal:
+    for bill in sorted(readings, key=lambda bill: (bill.period_end, bill.at), reverse=True):
+        if not ledger.is_billed_day(bill) or bill.period_end > now:
+            continue
+        rows = [row for row in bill.usage_types if row.usage_type.endswith('TimedStorage-ByteHrs')
+                and ledger.usage_region(row.usage_type, 'TimedStorage-ByteHrs') == region
+                and row.unit == 'GB-Month' and row.quantity > 0 and row.usd > 0]
+        if rows:
+            return sum((row.usd for row in rows), Decimal(0)) / sum(row.quantity for row in rows)
+    # Use the S3 Standard rate when the bucket region has no usable bill.
+    # https://aws.amazon.com/s3/pricing/
+    return Decimal('0.023')
 
 
 def gpu_attempt_id(trial_id: str, size: str, region: str = '', zone: str = '') -> str:
@@ -2117,6 +2487,10 @@ class GpuBoxEnded(ValueError):
     """EC2 reports that the box is ending or ended before the worker received a result."""
 
 
+class HanaSpotVcpuLookupFailure(ValueError):
+    """EC2 did not confirm the default vCPU counts for this region."""
+
+
 @final
 class GpuTrialWorker:
     """Run sequential boxes with durable bookings and shared gate cleanup."""
@@ -2143,27 +2517,55 @@ class GpuTrialWorker:
         raise ValueError(f'No configured region has an applied G and VT Spot quota of at least {needed} vCPUs; '
                          + 'applied vCPUs: ' + ', '.join(applied))
 
-    def available_gpu_vcpus(self, region: str, needed: int) -> Decimal:
+    def hana_spot_types_with_quota(self, region: str, instance_types: Sequence[str],
+                                  quota_class: ledger.SpotQuotaClass) -> dict[str, int]:
+        """Return the default vCPU counts of offers that fit the regional quota."""
         api = self.gates.regional_api(region)
-        quota = spot_quota(api, 'L-3819A6DF')
-        if quota < needed:
-            return Decimal(0)
+        gpu = quota_class is ledger.SpotQuotaClass.G_AND_VT
+        quota = spot_quota(api, GPU_SPOT_QUOTA if gpu else STANDARD_SPOT_QUOTA)
+        count_vcpus = run_cost.gate_vcpus if gpu else standard_spot_vcpus
+        defaults = {size: count_vcpus(size) for size in instance_types}
+        if quota < min(vcpus or 1 for vcpus in defaults.values()):
+            return {}
         # A one-time RunInstances request launches or fails immediately and leaves no open request.
-        instances = api.call('describe-instances', '--filters', *GPU_SPOT_FILTERS)
+        instances = api.call('describe-instances', '--filters', *(GPU_SPOT_FILTERS if gpu else SPOT_USAGE_FILTERS))
+        pool = 'GPU' if gpu else 'standard'
         if instances.get('NextToken'):
-            raise ValueError('The regional GPU Spot usage is incomplete')
+            raise ValueError(f'The regional {pool} Spot usage is incomplete')
 
         sizes: dict[str, str] = {}
         for reservation in ledger.rows(instances, 'Reservations'):
             for instance in ledger.rows(reservation, 'Instances'):
-                sizes[ledger.text(instance, 'InstanceId')] = ledger.text(instance, 'InstanceType')
-        used = 0
-        for size in sizes.values():
-            vcpus = largest_gate_vcpus((size,))
-            if not vcpus:
-                raise ValueError('The regional GPU Spot usage has a type with an unknown vCPU count')
-            used += vcpus
-        return max(Decimal(0), quota - used)
+                size = ledger.text(instance, 'InstanceType')
+                if gpu or STANDARD_SPOT_TYPE.fullmatch(size):
+                    sizes[ledger.text(instance, 'InstanceId')] = size
+
+        defaults.update((size, count_vcpus(size)) for size in set(sizes.values()) if size not in defaults)
+        unknown = sorted(size for size, vcpus in defaults.items() if not vcpus)
+        if unknown:
+            if gpu:
+                raise ValueError(f'The regional {pool} Spot usage has a type with an unknown vCPU count')
+            try:
+                types = api.call('describe-instance-types', '--instance-types', *unknown)
+                for row in ledger.rows(types, 'InstanceTypes'):
+                    size = ledger.text(row, 'InstanceType')
+                    if size in unknown:
+                        info = ledger.mapping(row.get('VCpuInfo'))
+                        defaults[size] = ledger.nonnegative_integer(info, 'DefaultVCpus')
+            except (AwsUnavailable, ledger.LedgerUnavailable, ValueError) as error:
+                raise HanaSpotVcpuLookupFailure(f'Cannot check Standard Spot usage in {region}: {error}') from error
+            if any(not defaults[size] for size in unknown):
+                raise HanaSpotVcpuLookupFailure(f'Cannot check Standard Spot usage in {region}: missing default vCPU counts')
+        available = quota - sum(defaults[size] for size in sizes.values())
+        return {size: defaults[size] for size in instance_types if defaults[size] <= available}
+
+    def eligible_hana_spot_types(self, region: str, instance_types: Sequence[str],
+                                quota_class: ledger.SpotQuotaClass) -> dict[str, int]:
+        try:
+            return self.hana_spot_types_with_quota(region, instance_types, quota_class)
+        except HanaSpotVcpuLookupFailure as error:
+            print(error, file=sys.stderr)
+            return {}
 
     def earlier_gpu_bookings(self, trial_id: str, *, legacy_only: bool = False) -> tuple[ledger.GateReservation, ...]:
         directory = self.gates.book.directory
@@ -2222,12 +2624,13 @@ class GpuTrialWorker:
                         raise ValueError(f'The Hana GPU region {request.region.value} is busy')
 
                     @cache
-                    def available(region: str) -> Decimal:
-                        return self.available_gpu_vcpus(region, 1)
+                    def available(region: str) -> dict[str, int]:
+                        sizes = tuple(offer.instance_type for offer in offers if offer.region == region)
+                        return self.eligible_hana_spot_types(region, sizes, request.quota_class)
 
                     choice = next_hana_gpu_offer(offers, excluded_regions=(*excluded_regions, *blocked),
                         refused_offers=refused_offers,
-                        fits_quota=lambda offer: available(offer.region) >= largest_gate_vcpus((offer.instance_type,)))
+                        fits_quota=lambda offer: offer.instance_type in available(offer.region))
                     if isinstance(choice, EligibleHanaGpuOffer):
                         if (not record.get('cleanup_pending') and
                                 process_start.process_start(record['pid']) != process_start.Started(record['proc_start'])):
@@ -2246,7 +2649,6 @@ class GpuTrialWorker:
         offers: list[EligibleHanaGpuOffer] = []
         booked_seconds = lifetime_minutes * 60 + HANA_EXPIRY_MARGIN_SECONDS
         booked_hours = Decimal(booked_seconds) / 3600
-        smallest = min(largest_gate_vcpus((size,)) for size in prices)
         if isinstance(request.region, Pinned) and request.region.value not in regions:
             raise ValueError(f'{REGION_FLAG} {request.region.value} is not a gate deployment region ({", ".join(regions)})')
         for region in dict.fromkeys(request.regions(cloud_gate.settings().words('spot_candidate_regions'))):
@@ -2255,8 +2657,8 @@ class GpuTrialWorker:
             regional = regions[region]
             regional_prices = prices
             if check_quota:
-                quota = self.available_gpu_vcpus(region, smallest)
-                regional_prices = {size: cap for size, cap in prices.items() if largest_gate_vcpus((size,)) <= quota}
+                eligible = self.eligible_hana_spot_types(region, tuple(prices), request.quota_class)
+                regional_prices = {size: prices[size] for size in eligible}
             for size, cap in regional_prices.items():
                 subnets = self.offered_zones(regional, size)
                 if not subnets:
@@ -2370,10 +2772,12 @@ class GpuTrialWorker:
             return
         bucket_region = self.gates.api.region
         payload = folder / 'payload.tar'
-        _ = (folder / 'guest.py').write_text(guest_program())
         payload_names = ['runtime.env', 'gpu-trial.nix', 'closure.json', 'request.json', 'guest.py']
         manifest = read_json(folder / 'manifest.json')
-        comparison = isinstance(nextest_request(manifest), GpuSizeComparison)
+        mode = nextest_request(manifest)
+        standard_spot = isinstance(mode, HanaGpuRequest) and mode.quota_class is ledger.SpotQuotaClass.STANDARD
+        _ = (folder / 'guest.py').write_text(guest_program(require_hardware_vulkan=not standard_spot))
+        comparison = isinstance(mode, GpuSizeComparison)
         if comparison:
             payload_names += ['inventory.json', 'gpu_trial_wrapper.py']
         descriptor = os.open(payload, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -2481,12 +2885,48 @@ class GpuTrialWorker:
                          cargo_home_sha256=cargo_hash)
         if isinstance(nextest_request(manifest), HanaGpuRequest):
             links['attempt'] = str(request['attempt'])
+            if 'archive_key' in request:
+                key = ledger.text(request, 'archive_key')
+                poll_seconds = cloud_gate.settings().whole('gpu_size_trial_result_poll_s')
+                links.update(archive_key=key, archive_region=bucket_region, archive_put=url('PUT', key),
+                             archive_head=url('HEAD', key), archive_build=url('PUT', result_prefix + '/' + ARCHIVE_BUILD_REPORT),
+                             archive_plan=url('GET', key + '.upload.json'),
+                             archive_plan_wait_seconds=str(max(60, 2 * poll_seconds)),
+                             archive_stop_at=str(ledger.instant(request, 'stop_at') - GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS))
         else:
             links.update(archive=url('GET', prefix + '/hana-tests.tar.zst'),
                          archive_sha256=str(hashes['hana-tests.tar.zst']),
                          **{f'result-{number}': url('PUT', f'{result_prefix}/result-{number}.tar.gz')
                             for number in (1, 2)})
         return links
+
+    def offer_archive_multipart(self, box: Path, request: dict[str, object], online: dict[str, object], size: str) -> None:
+        key = ledger.text(request, 'archive_key')
+        bucket, region = ledger.text(online, 'bucket'), ledger.text(online, 'bucket_region')
+        location = ('--bucket', bucket, '--key', key)
+        api = self.gates.api
+        upload_id = ''
+        with TemporaryDirectory(prefix='archive-urls-', dir=box) as directory:
+            path = Path(directory) / 'upload.json'
+            try:
+                size_bytes = int(size)
+                part_count = archive_part_count(size_bytes)
+                if size_bytes <= ARCHIVE_SINGLE_PUT_BYTES or part_count > 10_000:
+                    raise ValueError('The archive size is outside the multipart limits')
+                credentials = gpu_signing_key(api)
+                started = api.call('create-multipart-upload', *location, service='s3api')
+                upload_id = ledger.text(started, 'UploadId')
+                plan = signed_archive_parts(bucket, region, key, upload_id, part_count, credentials,
+                                            int(self.gates.clock()), ledger.instant(request, 'expires'))
+                write_json(path, plan)
+                self.upload(bucket, key + '.upload.json', path, GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS)
+            except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
+                if upload_id:
+                    with suppress(AwsUnavailable, OSError, subprocess.SubprocessError):
+                        _ = api.call('abort-multipart-upload', *location, '--upload-id', upload_id, service='s3api')
+                with suppress(AwsUnavailable, OSError, subprocess.SubprocessError):
+                    write_json(path, {'error': 'Prepare the archive multipart upload: ' + type(error).__name__})
+                    self.upload(bucket, key + '.upload.json', path, GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS)
 
     def open_trial_bookings(self, trial_id: str) -> list[ledger.GateReservation]:
         return [reservation for reservation in self.gates.book.read_snapshot().gate_reservations
@@ -2555,7 +2995,18 @@ class GpuTrialWorker:
         return True
 
     def download_result(self, bucket: str, key: str, path: Path) -> bool:
-        return gpu_object_exists(self.gates.api, bucket, key) and self.gates.download(bucket, key, path)
+        if not gpu_object_exists(self.gates.api, bucket, key):
+            return False
+        descriptor, name = mkstemp(dir=path.parent, prefix=path.name + '.')
+        os.close(descriptor)
+        temporary = Path(name)
+        try:
+            if not self.gates.download(bucket, key, temporary):
+                return False
+            _ = temporary.replace(path)
+            return True
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def collect(self, folder: Path, box: Path, request: dict[str, object], online: dict[str, object],
                 poll_seconds: int) -> None:
@@ -2626,6 +3077,34 @@ class GpuTrialWorker:
         prefix = SPOT_RECLAIMED_PREFIX if code in cloud_gate.SPOT_INTERRUPTION_CODES else 'The GPU box ended: '
         raise GpuBoxEnded(prefix + (detail or code or state))
 
+    def recover_archive_build(self, box: Path, bucket: str, prefix: str, reason: str) -> bool:
+        report = box / ARCHIVE_BUILD_REPORT
+        if not self.download_result(bucket, prefix + '/' + ARCHIVE_BUILD_REPORT, report):
+            return False
+        document = read_json(report)
+        result = mapping(document['nextest'])
+        archive = mapping(result['archive'])
+        if result.get('exit_code') != 1 or archive.get('archive_upload_error') != ARCHIVE_UPLOAD_INTERRUPTED:
+            raise ValueError('The Hana archive build report has an invalid upload status')
+        archive['archive_upload_error'] = reason
+        cloud_gate.save(box / 'finished.json', document)
+        return True
+
+    def resume_archive_result(self, box: Path, bucket: str, attempt: str) -> None:
+        finished = box / 'finished.json'
+        try:
+            _ = read_json(finished)
+        except FileNotFoundError:
+            pass
+        except (ValueError, RecursionError):
+            finished.unlink(missing_ok=True)
+        else:
+            return
+        prefix = GPU_TRIAL_ARTIFACT_PREFIX + attempt
+        if not self.download_result(bucket, prefix + '/finished.json', finished):
+            _ = self.recover_archive_build(box, bucket, prefix,
+                'The archive has no final upload result after the worker restarted')
+
     def collect_nextest(self, box: Path, request: dict[str, object], online: dict[str, object],
                         poll_seconds: int, *, instance: str) -> None:
         attempt = ledger.text(request, 'attempt')
@@ -2637,13 +3116,24 @@ class GpuTrialWorker:
         boot_minutes = cloud_gate.settings().whole('gpu_size_trial.boot_report_minutes')
         boot_deadline = started + boot_minutes * 60
         boot_report_pending = True
+        multipart_offered = False
+        is_archive = 'archive_key' in request
         while True:
             poll_time = self.gates.clock()
             progress = self.read_nextest_progress(bucket, prefix + '/progress.json', box / 'progress.json')
-            if self.read_nextest_result(api, instance, bucket, prefix + '/finished.json', box / 'finished.json'):
-                return
+            try:
+                if self.read_nextest_result(api, instance, bucket, prefix + '/finished.json', box / 'finished.json'):
+                    return
+            except GpuBoxEnded as error:
+                if is_archive and self.recover_archive_build(box, bucket, prefix, str(error)):
+                    return
+                raise
             if poll_time >= stop_at:
                 break
+            if (not multipart_offered and is_archive and isinstance(progress, GpuProgressRecord)
+                    and progress.step == ARCHIVE_MULTIPART_STEP):
+                self.offer_archive_multipart(box, request, online, progress.line)
+                multipart_offered = True
             if isinstance(progress, GpuProgressRecord) and progress.step == 'start failed':
                 raise ValueError(f'The Hana GPU box start script failed {progress.launch_offset(started)}; '
                                  + 'the worker ended it early')
@@ -2664,7 +3154,18 @@ class GpuTrialWorker:
             detail = f'the progress record could not be read ({progress.reason})'
         else:
             detail = 'the box sent no progress'
-        raise ValueError(f'The Hana GPU box reached its stop time without a result; {detail}')
+        reason = f'The Hana GPU box reached its stop time without a result; {detail}'
+        if not (is_archive and self.recover_archive_build(box, bucket, prefix, reason)):
+            raise ValueError(reason)
+
+    def selected_hana_attempt_has_booking(self, folder: Path) -> bool:
+        try:
+            online = read_json(folder / 'online.json')
+        except FileNotFoundError:
+            return False
+        size, = string_list(online['types'])
+        attempt = online_gpu_attempt_id(online, size)
+        return any(row.attempt == attempt for row in self.gates.book.read_snapshot().gate_reservations)
 
     def execute(self, folder: Path, deployment: dict[str, object], *, assigned: bool = False) -> None:
         folder = host_trial_folder(folder)
@@ -2678,7 +3179,11 @@ class GpuTrialWorker:
             require_cleanup_trial(folder, trial_id)
             try:
                 receipt = folder / 'online-result.json'
-                if not regional and (not receipt.exists() or read_json(receipt).get('status') == 'cleanup pending'):
+                work_pending = not receipt.exists() or read_json(receipt).get('status') == 'cleanup pending'
+                if (work_pending and isinstance(mode, HanaGpuRequest) and isinstance(mode.step, NextestStep)
+                        and mode.step.gpu_test_mode == 'none' and not self.selected_hana_attempt_has_booking(folder)):
+                    require_standard_nextest_filter(mode.arguments)
+                if not regional and work_pending:
                     if (isinstance(mode, GpuSizeComparison) and (folder / 'online.json').is_file()
                             and self.open_trial_bookings(trial_id)):
                         with control_lock(lock_directory):
@@ -2712,7 +3217,10 @@ class GpuTrialWorker:
     def run_trial(self, folder: Path, deployment: dict[str, object], manifest: dict[str, object], *,
                   regional_claim: bool = False) -> None:
         mode = nextest_request(manifest)
-        allowed_types = string_list(deployment.get('gpu_instance_types', [])) if isinstance(mode, HanaGpuRequest) else ()
+        allowed_types: tuple[str, ...] = ()
+        if isinstance(mode, HanaGpuRequest):
+            key = 'instance_types' if mode.quota_class is ledger.SpotQuotaClass.STANDARD else 'gpu_instance_types'
+            allowed_types = string_list(deployment.get(key, []))
         path = folder / 'online.json'
         online: dict[str, object]
         starting_trial = not path.exists()
@@ -2797,26 +3305,33 @@ class GpuTrialWorker:
                 self.run_boxes(folder, deployment, manifest, mode, online, allowed_types,
                                ranked_offers=ranked_offers, regional_claim=regional_claim)
                 return
-            except cloud_gate.AwsServiceFailure as error:
-                if (not isinstance(mode, HanaGpuRequest) or not error.first_attempt
-                        or error.code not in HANA_GPU_OFFER_REFUSALS):
+            except (cloud_gate.AwsServiceFailure, HanaSpotVcpuLookupFailure) as error:
+                if not isinstance(mode, HanaGpuRequest):
                     raise
+                if isinstance(error, cloud_gate.AwsServiceFailure):
+                    if not error.first_attempt or error.code not in HANA_GPU_OFFER_REFUSALS:
+                        raise
+                    code = error.code
+                else:
+                    code = HANA_VCPU_LOOKUP_REFUSAL
                 refused_rows = ledger.rows(online, 'refused_offers') if 'refused_offers' in online else ()
                 refused_offers = [RefusedHanaGpuOffer.from_fields(row) for row in refused_rows]
                 size, = string_list(online['types'])
                 refusal = RefusedHanaGpuOffer(ledger.text(online, 'region'), ledger.text(online, 'selected_zone'),
-                                             size, error.code)
+                                             size, code)
                 if refusal not in refused_offers:
                     refused_offers.append(refusal)
                     online['refused_offers'] = [asdict(offer) for offer in refused_offers]
                 refused_regions = list(string_list(online.get('quota_refused_regions', [])))
-                if error.code in SPOT_QUOTA_REFUSALS and refusal.region not in refused_regions:
+                if code in HANA_REGIONAL_REFUSALS and refusal.region not in refused_regions:
                     online['selected_attempt'] = online_gpu_attempt_id(online, size)
                     refused_regions.append(refusal.region)
                     online['quota_refused_regions'] = refused_regions
                 save_online_trial(path, online)
                 if 'stop_at' in online and self.gates.clock() >= ledger.instant(online, 'stop_at'):
                     raise ValueError('The GPU trial reached its stop time before launch') from error
+                if isinstance(mode.step, NextestStep) and mode.step.gpu_test_mode == 'none':
+                    require_standard_nextest_filter(mode.arguments)
                 if 'ranked_offers' not in online:
                     ranked = rank_trial_offers(mode, refused_regions)
                     if not isinstance(ranked, NoEligibleHanaGpuOffer):
@@ -2873,12 +3388,17 @@ class GpuTrialWorker:
                 if isinstance(previous.state, (ledger.GateLaunchPending, ledger.GateAbsent)) and result_path.is_file():
                     result = read_json(result_path)
                     code = result.get('quota_refusal', result.get('capacity_refusal'))
-                    if isinstance(mode, HanaGpuRequest) and isinstance(code, str) and code in HANA_GPU_OFFER_REFUSALS:
+                    if (isinstance(mode, HanaGpuRequest) and isinstance(code, str)
+                            and code in HANA_GPU_OFFER_REFUSALS | HANA_REGIONAL_REFUSALS):
                         if isinstance(previous.state, ledger.GateLaunchPending):
                             self.gates.book.resolve_gate(attempt, ledger.GateAbsent(int(self.gates.clock())))
+                        if code == HANA_VCPU_LOOKUP_REFUSAL:
+                            raise HanaSpotVcpuLookupFailure(ledger.text(result, 'reason'))
                         raise cloud_gate.AwsServiceFailure('run-instances', code, first_attempt=True)
                 if not self.cleanup(folder):
                     raise ValueError('The previous GPU box termination remains unconfirmed')
+                if isinstance(mode, HanaGpuRequest) and isinstance(mode.step, ArchiveStep):
+                    self.resume_archive_result(box, ledger.text(online, 'bucket'), attempt)
                 self.finish_nextest(folder, box, size, attempt, manifest)
                 return
             maximum = conf.decimal(str(price))
@@ -2937,7 +3457,9 @@ class GpuTrialWorker:
             reservation_expires = expires if comparison else expires + HANA_EXPIRY_MARGIN_SECONDS
             account = conf.read(self.gates.settings_path)
             transfer: ledger.GpuBundleTransfer | ledger.NoGpuBundleTransfer = ledger.NoGpuBundleTransfer()
-            if region != ledger.text(online, 'bucket_region'):
+            bucket_region = ledger.text(online, 'bucket_region')
+            transfer_rate = Decimal(0)
+            if region != bucket_region:
                 if 'bundle_sizes' not in online:
                     raise ValueError('The uploaded GPU bundle has no saved sizes. Prepare a new trial for this region.')
                 sizes_bytes = mapping(online['bundle_sizes'])
@@ -2946,8 +3468,8 @@ class GpuTrialWorker:
                     bundle_names += ['source.tar', 'cargo-home.tar']
                 size_bytes = sum(ledger.nonnegative_integer(sizes_bytes, name) for name in bundle_names)
                 values = conf.read_or_repository('cloud_gate', missing_keys_from_repository=True)
-                rate = values.value('gpu_size_trial.transfer_usd_per_gb', money)
-                transfer = ledger.GpuBundleTransfer(size_bytes, Decimal(size_bytes) * rate / 10**9)
+                transfer_rate = values.value('gpu_size_trial.transfer_usd_per_gb', money)
+                transfer = ledger.GpuBundleTransfer(size_bytes, Decimal(size_bytes) * transfer_rate / 10**9)
             root_gib = int(str(online['root_gib']))
             poll_seconds = gate_settings.whole('gpu_size_trial_result_poll_s')
             booked_seconds = reservation_expires - now
@@ -2957,6 +3479,15 @@ class GpuTrialWorker:
                 (stop_at - now, 2) if isinstance(mode, HanaGpuRequest) else (booked_seconds, 3))
             extra_cost = gpu_box_extra_cost(gate_settings, account, region, root_gib=root_gib, booked_seconds=booked_seconds,
                 poll_window_seconds=poll_window_seconds, poll_seconds=poll_seconds, keys_per_check=keys_per_check)
+            if isinstance(mode, HanaGpuRequest) and isinstance(mode.step, ArchiveStep):
+                request['archive_key'] = hana_archive_key(trial_id, attempt)
+                storage_rate = archive_storage_rate(self.gates.book.read_bills(), now, bucket_region)
+                retention = gate_settings.whole('artifact_days')
+                allowance = ArchiveAllowance(extra_cost, storage_rate * retention / 30, transfer_rate,
+                    money(gate_settings.text('gpu_size_trial_s3_list_usd_per_1000')) / 1000)
+                request['archive_region'] = bucket_region
+                request['archive_allowance'] = allowance.fields()
+                extra_cost = allowance.for_size(root_gib * 1024**3)
             reservation = ledger.GateReservation(attempt, now, reservation_expires, maximum, extra_cost,
                 instance_type=size, region=region, mode='gpu-size-trial', root_gib=root_gib,
                 trial=ledger.GateTrialBudget(str(online['trial']), conf.decimal(str(online['limit_usd']))),
@@ -2990,8 +3521,15 @@ class GpuTrialWorker:
                            and isinstance(row.cleanup, ledger.GateCleanupNotStarted) for row in bookings):
                     raise ledger.LedgerUnavailable('The gate booking cannot launch a box')
                 if isinstance(mode, HanaGpuRequest):
-                    if self.available_gpu_vcpus(region, vcpus) < vcpus:
+                    try:
+                        eligible = self.hana_spot_types_with_quota(region, (size,), mode.quota_class)
+                    except HanaSpotVcpuLookupFailure as error:
+                        cloud_gate.save(result_path, {'quota_refusal': HANA_VCPU_LOOKUP_REFUSAL, 'reason': str(error)})
+                        self.gates.book.resolve_gate(attempt, ledger.GateAbsent(int(self.gates.clock())))
+                        raise
+                    if size not in eligible:
                         raise ValueError('The selected Hana GPU offer no longer fits the available Spot quota')
+                    vcpus = eligible[size]
                     offer = self.price_zone(regional, size, maximum, (subnet,))
                 if isinstance(offer, str):
                     raise ValueError('The selected Hana GPU Spot price is unavailable or above the cap')
@@ -3070,9 +3608,30 @@ class GpuTrialWorker:
         result = box / 'finished.json'
         if not result.is_file():
             raise ValueError('The booked Hana GPU attempt has no result')
-        _ = nextest_result(read_json(result), attempt, manifest)
+        finished = nextest_result(read_json(result), attempt, manifest)
+        if isinstance(finished, HanaArchiveResult) and finished.exit_code == 0:
+            self.settle_archive_allowance(box, finished)
         cloud_gate.save(folder / 'online-result.json', {'trial': manifest['trial'], 'status': 'complete',
                                                          'attempt': attempt, 'instance_type': size})
+
+    def settle_archive_allowance(self, box: Path, result: HanaArchiveResult) -> None:
+        request = read_json(box / 'request.json')
+        if 'archive_allowance' not in request:
+            return
+        if result.archive_region != ledger.text(request, 'archive_region'):
+            raise ValueError('The stored archive has the wrong bucket region')
+        allowance = ArchiveAllowance.from_fields(request['archive_allowance'])
+        with self.gates.book.transaction() as state:
+            for index, booking in enumerate(state.gate_reservations):
+                if booking.attempt == result.attempt:
+                    if result.archive_bytes > booking.root_gib * 1024**3:
+                        raise ValueError('The archive exceeds the booked root volume size')
+                    actual = allowance.for_size(result.archive_bytes)
+                    priced = (ledger.GateAllowance(actual, 'Hana archive measured size')
+                              if isinstance(booking.state, ledger.GateTerminated) else booking.booked_allowance)
+                    state.gate_reservations[index] = replace(booking, allowance_usd=actual, booked_allowance=priced)
+                    return
+            raise ValueError('The Hana archive has no booking')
 
 
 def online_main(arguments: Sequence[str]) -> int:
@@ -3151,12 +3710,15 @@ class StandaloneHanaGpuLaunch:
 STANDALONE_HANA_GPU_LAUNCH = StandaloneHanaGpuLaunch()
 
 
-def require_hana_gpu_setup() -> None:
+def require_hana_gpu_setup(request: HanaGpuRequest) -> None:
     """Refuse a hand run when AWS cannot take it, with the gpu_setup check of the queued path."""
     transport = read_execution_transport(target_config.configured_ssh_target('hana-gpu'))
     if not isinstance(transport, HanaGpuNextestTransport):
         raise ValueError('The hana-gpu target does not use the Hana GPU transport')
-    setup = gpu_setup(transport)
+    if request.quota_class is ledger.SpotQuotaClass.STANDARD:
+        setup = _hana_spot_placement().gpu_setup(transport, standard_spot=True)
+    else:
+        setup = gpu_setup(transport)
     if isinstance(setup, HanaStepRefused):
         raise ValueError(setup.reason)
 
@@ -3166,7 +3728,7 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
                 ) -> HanaGpuNextestResult:
     if isinstance(launch, StandaloneHanaGpuLaunch):
         # The queued path checks AWS before its claim; the hand command checks it here, before the preparation.
-        require_hana_gpu_setup()
+        require_hana_gpu_setup(request)
     folder = trial_root() / (launch.trial if isinstance(launch, AssignedHanaGpuLaunch) else uuid4().hex)
     with new_trial(folder, prune_previous=False, region=request.region):
         with redirect_stdout(sys.stderr):
@@ -3229,7 +3791,7 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
 
 
 def main(arguments: Sequence[str]) -> int:
-    if arguments and arguments[0] != 'nextest' and ('--worker' in arguments or '--cleanup' in arguments):
+    if arguments and arguments[0] not in ('nextest', 'archive') and ('--worker' in arguments or '--cleanup' in arguments):
         return online_main(arguments)
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument('--prepare-worker', type=Path, help=argparse.SUPPRESS)
@@ -3246,6 +3808,10 @@ def main(arguments: Sequence[str]) -> int:
     _ = nextest.add_argument('--commit', required=True)
     _ = nextest.add_argument('--instance-types', required=True, help='A comma-separated list of permitted GPU types')
     _ = nextest.add_argument('nextest_arguments', nargs=argparse.REMAINDER)
+    archive = commands.add_parser('archive', help='Build the Hana workspace test archive on Standard Spot')
+    _ = archive.add_argument('--repo', type=Path, required=True)
+    _ = archive.add_argument('--commit', required=True)
+    _ = archive.add_argument('--instance-types', required=True, help='A comma-separated list of permitted Standard Spot types')
     args = parser.parse_args(arguments)
     command = cast(str | None, args.command)
     try:
@@ -3257,16 +3823,21 @@ def main(arguments: Sequence[str]) -> int:
                     host_trial_folder(cast(Path, args.trial_folder)))
         elif command == 'compare':
             print(compare(host_trial_folder(cast(Path, args.trial_folder))), end='')
-        elif command == 'nextest':
-            arguments = cast(list[str], args.nextest_arguments)
-            if arguments[:1] != ['--']:
-                raise ValueError('Put -- before the nextest arguments')
-            request = HanaGpuRequest(tuple(arguments[1:]), tuple(cast(str, args.instance_types).split(',')))
+        elif command in ('nextest', 'archive'):
+            types = tuple(cast(str, args.instance_types).split(','))
+            if command == 'archive':
+                request = HanaGpuRequest((), types, step=ArchiveStep())
+                _ = hana_nextest_limits(request)
+            else:
+                arguments = cast(list[str], args.nextest_arguments)
+                if arguments[:1] != ['--']:
+                    raise ValueError('Put -- before the nextest arguments')
+                request = HanaGpuRequest(tuple(arguments[1:]), types)
             result = run_nextest(cast(Path, args.repo).expanduser().resolve(), cast(str, args.commit), request)
             print(json.dumps(asdict(result)))
             return result.exit_code
         else:
-            parser.error('Choose prepare, compare, or nextest')
+            parser.error('Choose prepare, compare, nextest, or archive')
     except (OSError, ValueError, KeyError, subprocess.SubprocessError, GateRefused) as error:
         if command == 'nextest':
             print('Hana GPU infrastructure failure: ' + str(error), file=sys.stderr)

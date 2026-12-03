@@ -1872,6 +1872,25 @@ The runner uploads each run's report and memory rows separately.
 The wrapper records `ru_maxrss` for the largest single process of each test.
 The report excludes GPU memory.
 
+`gpu_size_trial.py archive --repo PATH --commit SHA --instance-types TYPES` builds a Hana workspace test archive on a Standard Spot box.
+The command accepts only Standard Spot types with a `hana_cpu_spot_max_usd_per_hour` cap.
+The guest runs `cargo nextest archive --workspace --archive-file` in the prepared tree with the locked, offline Cargo environment.
+The guest measures build minutes from Cargo start to exit on its monotonic clock.
+The guest reads the archive size after Cargo exits and publishes both measurements before upload.
+It uploads the archive through a presigned PUT under the run's request prefix in the bucket that stores the inputs.
+For archives over 5 GB, the worker prepares URLs for a multipart upload in that bucket.
+The guest rejects redirects and checks the stored size through a presigned HEAD before it reports success.
+The bucket applies `GateArtifactDays` to the archive and aborts incomplete multipart uploads after one day.
+The result reports bytes, GB, build minutes, the S3 key, and the bucket region.
+A build failure returns Cargo's exit status and the last lines of output.
+An upload failure returns a failure status with the build measurements, the intended S3 key, and the upload error.
+The worker uses the published measurements if the box ends during upload.
+The worker downloads each result to a temporary file and renames it after the download completes.
+On restart, the worker removes a local archive result that it cannot parse.
+The worker then checks S3 for the final result and uses the build report if the final result is missing.
+The reservation uses the root volume size for S3 writes, retention, and transfer across regions.
+The worker replaces this allowance with an estimate based on the verified size after upload.
+
 The ledger stores the mode, trial budget, and root size with each reservation.
 The USD6 check includes completed costs and full open reservations under the accounting lock.
 The daily and monthly limits still apply.
@@ -2208,7 +2227,8 @@ The command shows verdicts only for a readable record that matches the current d
 It checks the recorded regions and instance types against `gate-deployment.json`.
 
 After the GPU setup probe passes, set `hana_gpu_route_enabled=on` in `config/cloud_gate.conf`.
-The route checks the deployment record for every type in `hana_gpu_instance_types`.
+The route checks `gpu_instance_types` in the deployment record for each GPU type.
+The route checks `instance_types` in the deployment record for each standard type.
 
 Run `verify.sh` with `--target hana-gpu` from the Hana checkout.
 
@@ -2238,11 +2258,24 @@ The gate's `launch.json` supplies the selected type before launch and the launch
 The kept Hana CPU row uses the type in `hana/setup.json` for the assigned instance.
 The Machine cell shows `—` when the type is unknown.
 
-- `check`, `build` and `doc` run `cargo check`, `cargo build` and `cargo doc` on the box.
-- `example` runs `cargo clippy` for the requested examples on the box.
-- `lint` runs the clippy judgment on the box. Mend, clippy repairs, rustfmt and Taplo run on natedev.
-- `test` runs `cargo nextest run` on the box. It accepts the whole workspace, a package, a test target, or test name filters.
-- `final` runs `cargo check` on one box. If that step passes, it runs `cargo nextest run` on a second box.
+- `check`, `build` and `doc` run `cargo check`, `cargo build` and `cargo doc` on a standard Spot box.
+- `example` runs `cargo clippy` for the requested examples on a standard Spot box.
+- `lint` runs the clippy judgment on a standard Spot box. Mend, clippy repairs, rustfmt and Taplo run on natedev.
+- `test --gpu-tests none` runs tests outside the GPU groups on a standard Spot box. Plain `test` and `test --gpu-tests only` use a GPU Spot box.
+- `final` runs `cargo check` on a standard Spot box. If that step passes, its nextest step uses the same box type rules as `test`.
+
+The test step accepts the whole workspace, a package, a test target, or test name filters.
+Both box types use the same nextest profile, test environment, and pass checks.
+The pass check uses nextest events for each test and requires no JUnit file.
+Before launch, the worker requires one filter that excludes the GPU groups for `--gpu-tests none`.
+The worker and `verify.sh` read the GPU groups from `gpu_test_filter` in `build_targets.conf`.
+
+The standard guest uses the Standard Spot quota. It omits the NVIDIA drivers and the hardware Vulkan check.
+The worker counts pending and running Standard Spot instances by their default vCPUs.
+The worker uses known vCPU counts for current families and supported burstable sizes. It requests other counts from EC2.
+The GPU trial scaler policy grants `ec2:DescribeInstanceTypes` after the next `deploy.py up`.
+If a lookup fails, the worker skips the region. A failure at the final quota check makes the worker try the next eligible offer.
+The GPU guest uses the G and VT Spot quota.
 
 `build` prints no binary path because the box ends with the step.
 The worker uses the selected nextest profile.
@@ -2256,7 +2289,8 @@ The lint repair check reads the box diagnostics and skips repairs after a compil
 The guest adds `--locked` and `--offline`. It sets `RUSTDOCFLAGS=-D warnings` for `doc`.
 The box refuses repair flags and path overrides such as `--manifest-path`, `--config` and `--target-dir`.
 
-- `--box-type <type>` selects one of the granted types in `hana_gpu_instance_types`.
+- `--box-type <type>` selects a granted type for the step. Standard types come from `hana_cpu_spot_max_usd_per_hour`. GPU types come from `hana_gpu_instance_types`.
+- `final` refuses `--box-type` before either step starts because the steps require different types.
 - `--region <region>` limits the search to one region in `gate-deployment.json`.
 - `--outside-daily-limit "<nate's words>"` excludes the booking from `daily_limit_usd`. The month and trial caps still count the booking.
 
