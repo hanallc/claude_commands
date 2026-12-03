@@ -1710,7 +1710,8 @@ The account swatch column is between **account** and **left**.
 Hover over an account name to see the email from its login record.
 When the record has no usable email, the title says **No email in the login record**.
 **left** shows the weekly percent left with one decimal place (List 605).
-The readings are whole numbers. Between two readings, the cell subtracts the **used / hour** rate for the time since the value last changed.
+The readings are whole numbers. Between two readings, **left** estimates usage from the calculated rate and the time since the last change.
+**left** uses the calculated rate even when **used / hour** shows a dash.
 It subtracts at most 0.9, so it never shows the next whole reading early, and the next reading corrects it by less than one point.
 With no rate or no current reading, the cell shows the whole reading, such as `60.0%`. The **left** sort uses the shown value.
 **Fable left** follows **left** and shows the weekly Fable percent for Claude accounts.
@@ -1726,6 +1727,12 @@ At desktop widths, the Accounts card can extend to the right of the main column.
 The **role** and **credits** cells can wrap to keep **enabled** visible.
 On a phone, the table scrolls inside the card.
 The **empty at** forecast uses the **left** percentage color from the same row.
+**used / hour** and **empty at** show dashes on an idle account.
+The values return when a reading is in or after the start second of the earliest session still running on the account.
+Standalone Codex processes count when the page can verify their process and account.
+Loaded Codex daemon threads count as running. If the daemon gives no load time, the page uses the first live observation.
+An unreadable daemon response preserves the recorded start. A successful response removes the start when the thread is absent.
+The page counts sessions in all Codex homes for the same login.
 After **next**, **weekly reset** shows the weekly reset time.
 A running account uses green. This includes a Claude account with an unassigned session.
 Claude accounts with weekly quota left use green. Codex accounts use green when current quota or enabled credits permit work.
