@@ -3158,11 +3158,9 @@ def _select_backfill_restore(pairs: Iterable[_BackfillPair], tables: _BackfillTa
 
 
 def _restore_backfill_list(backup: _BackfillBackup, journal_path: Path, journal: _BackfillJournal,
-                           tables: _BackfillTables, records: _BackfillListRecords,
-                           pairs: Sequence[_BackfillPair], cells: Mapping[str, str]) -> None:
+                           records: _BackfillListRecords, pairs: Sequence[_BackfillPair],
+                           cells: Mapping[str, str], referenced: Collection[str]) -> None:
     list_items = _list_items_api()
-    referenced = tables.referenced_items(cells)
-    referenced.update(f"L{number}" for number in list_items.change_backfill_referenced_numbers(records.items.values()))
     edits: dict[str, list[str]] = {}
     updates: dict[Path, bytes | None] = {}
     journal["removed"] = [identity for identity in journal["removed"] if identity not in records.items]
@@ -3207,12 +3205,15 @@ def _restore_backfill(backup: _BackfillBackup, journal_path: Path, tables: _Back
             selected = set(journal["restore_keys"])
             pairs = [pair for pair in pairs if pair.key in selected]
         cells = _select_backfill_restore(pairs, tables, records, backup, journal)
+        referenced = tables.referenced_items(cells)
+        numbers = _list_items_api().change_backfill_referenced_numbers(records.items.values())
+        referenced.update(f"L{number}" for number in numbers)
         journal["phase"] = "restoring"
         journal["restore_keys"] = list(cells)
         _save_backfill_journal(journal_path, journal)
         _publish_backfill_tables(tables, {key: value for key, value in cells.items()
                                          if key in tables.rows and tables.rows[key].item != value})
-        _restore_backfill_list(backup, journal_path, journal, tables, records, pairs, cells)
+        _restore_backfill_list(backup, journal_path, journal, records, pairs, cells, referenced)
         journal["phase"] = "restored"
         _save_backfill_journal(journal_path, journal)
     for message in journal["conflicts"].values():

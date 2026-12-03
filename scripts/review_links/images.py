@@ -11,6 +11,7 @@ import shutil
 import sys
 import time
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -26,7 +27,7 @@ from scripts.notify.review import CaptionLayout
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.user_zone import shown_time
 from scripts.production.delivery_state import QuestionSendState
-from scripts.production import new_item_answer, staff, the_list
+from scripts.production import new_item_answer, record_store, staff, the_list
 from scripts.review_links import pasted_image, staff_names
 from scripts.review_links import question_record
 from scripts.review_links import change_browser, change_page, console, image_store, page_frame, page_question, page_version
@@ -207,10 +208,11 @@ def register(image: Path, title: str, owner: staff.StaffId, subject: str,
     caption = "\n".join((title, *(f"Look for: {line}" for line in lines)))
     console_text.require(caption, "image caption", caption_layout=layout)
     console_text.require(names, "list field")
-    keeper = the_list.image_list_keeper(list_item) if list_item is not None else None
-    return image_store.register_file(image, images_root(review_link.review_root().resolve()),
-                                     title, str(owner), subject, look_for=lines, before=before,
-                                     list_item=list_item, list_keeper=keeper, sequence=sequence)
+    with record_store.list_destination_lock() if list_item is not None else nullcontext():
+        keeper = the_list.image_list_keeper(list_item) if list_item is not None else None
+        return image_store.register_file(image, images_root(review_link.review_root().resolve()),
+                                         title, str(owner), subject, look_for=lines, before=before,
+                                         list_item=list_item, list_keeper=keeper, sequence=sequence)
 
 
 def delete(root: Path, identity: str) -> None:
