@@ -944,25 +944,26 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
             GateRefused) as error:
         source_changed |= isinstance(error, copies.PreparationError) and str(error).startswith('SourceChanged:')
         result = HanaStepRefused(str(error))
-    service_started = False
-    settled = not claimed
-    cleanup_confirmed = False
-    if claimed:
-        # Keep the assignment pending if the exact claim cannot be read or released.
-        service_started = True
-        try:
-            with claim_state.locked(paths.lock):
-                current = claim_state.read_run(path)
-                if not isinstance(current, claim_state.NoRun) and 'gpu_region' in current:
-                    record['gpu_region'] = current['gpu_region']
-                service_started = current != record
-                cleanup_confirmed = (current == dict(record, cleanup_pending=True)
-                                     and gpu_size_trial.assigned_gpu_cleanup_confirmed(claim_id))
-                if current == record or cleanup_confirmed:
-                    path.unlink()
-                    settled = True
-        except (OSError, claim_state.StateReadError):
-            pass
+    finally:
+        service_started = False
+        settled = not claimed
+        cleanup_confirmed = False
+        if claimed:
+            # Keep the assignment pending if the exact claim cannot be read or released.
+            service_started = True
+            try:
+                with claim_state.locked(paths.lock):
+                    current = claim_state.read_run(path)
+                    if not isinstance(current, claim_state.NoRun) and 'gpu_region' in current:
+                        record['gpu_region'] = current['gpu_region']
+                    service_started = current != record
+                    cleanup_confirmed = (current == dict(record, cleanup_pending=True)
+                                         and gpu_size_trial.assigned_gpu_cleanup_confirmed(claim_id))
+                    if current == record or cleanup_confirmed:
+                        path.unlink()
+                        settled = True
+            except (OSError, claim_state.StateReadError):
+                pass
     dispatch = (placement.DispatchPathSettled() if settled else
                 placement.DispatchPathPending('The Hana GPU claim release remains pending'))
     if isinstance(result, HanaStepRefused):
