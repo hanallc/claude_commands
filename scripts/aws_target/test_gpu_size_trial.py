@@ -46,7 +46,7 @@ from scripts.build_queue.queue_place import RepositoryProgramRow
 from scripts.buildlog import repository
 from scripts.build_targets import build_targets, target_config
 from scripts.lib import conf, process_start
-from scripts.lib.file_lock import LockResult, exclusive
+from scripts.lib.file_lock import LockResult, exclusive, exclusive_within
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import admission_configuration_fixture, config_environment, write_config_fixture
@@ -316,7 +316,7 @@ elif name == 'curl':
                 assert ended.is_file()
                 time.sleep(4)
             if archive_mode == 'test deadline' and record['line'] == 'Waiting for the test deadline':
-                time.sleep(15)
+                time.sleep(6)
         elif source.name == 'hana-tests.tar.zst' and archive_mode == 'upload fails':
             sys.exit(22)
         elif source.name == 'hana-tests.tar.zst' and archive_mode == 'multipart':
@@ -351,14 +351,17 @@ elif name == 'cargo':
             assert os.environ['FIXTURE_TEST_SETTING'] == 'enabled'
             assert os.environ['WGPU_BACKEND'] == 'vulkan'
             target.mkdir()
-            if archive_mode == 'test group deadline':
+            if archive_mode in ('test group deadline', 'discovery deadline'):
                 child = subprocess.Popen([sys.executable, '-c',
-                    'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
-                    'print("ready", flush=True); time.sleep(25)'], process_group=0,
+                    'import fcntl, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+                    'lock = open(sys.argv[1], "a"); fcntl.flock(lock, fcntl.LOCK_EX); '
+                    'print("ready", flush=True); time.sleep(8)', str(target.parent / 'archive-child.lock')],
+                    process_group=0 if archive_mode == 'test group deadline' else None,
                     stdout=subprocess.PIPE, text=True)
                 assert child.stdout.readline() == 'ready\n'
                 child.stdout.close()
-
+                (target.parent / 'archive-test-pid').write_text(str(child.pid))
+            if archive_mode == 'test group deadline':
                 def kill_test(signum, frame):
                     child.kill()
                     child.wait()
@@ -369,12 +372,17 @@ elif name == 'cargo':
                     signal.signal(signal.SIGTERM, kill_test)
 
                 signal.signal(signal.SIGTERM, stop_test)
-                (target.parent / 'archive-test-pid').write_text(str(child.pid))
-            if archive_mode in ('test deadline', 'test group deadline'):
+            if archive_mode == 'discovery deadline':
+                def stop_discovery_parent(signum, frame):
+                    (target.parent / 'archive-discovery-term').write_text('SIGTERM\n')
+                    sys.exit(1)
+
+                signal.signal(signal.SIGTERM, stop_discovery_parent)
+            if archive_mode and archive_mode.endswith(' deadline'):
                 (target.parent / 'archive-nextest-pid').write_text(str(os.getpid()))
                 print('Waiting for the test deadline', file=sys.stderr, flush=True)
                 wait_for_progress('test start', 'Waiting for the test deadline')
-                time.sleep(8)
+                time.sleep(4)
             print(os.environ['FIXTURE_NEXTEST_PLAN'], end='', file=sys.stderr)
             print(os.environ['FIXTURE_NEXTEST_PASSED'], end='')
             sys.exit(0)
@@ -603,8 +611,14 @@ elif name == 'cargo':
             ('--profile', 'ci', '-E', '(group(gpu) | group(gpu-render))'), ('g6.2xlarge',),
             step=trial.ArchiveRunStep(stored), test_environment=(('FIXTURE_TEST_SETTING', 'enabled'),)).fields()}
         trial.write_json(folder / 'manifest.json', run_manifest)
-        _ = guest.write_text(trial.guest_program().replace(
-            "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1))
+        archive_guest = trial.guest_program().replace(
+            "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1)
+        archive_guest = archive_guest.replace(
+            f'ARCHIVE_RUN_RESULT_PREPARE_SECONDS = {trial.ARCHIVE_RUN_RESULT_PREPARE_SECONDS}\n',
+            'ARCHIVE_RUN_RESULT_PREPARE_SECONDS = 1\n', 1).replace(
+            f'ARCHIVE_RUN_SIGNAL_GRACE_SECONDS = {trial.ARCHIVE_RUN_SIGNAL_GRACE_SECONDS}\n',
+            'ARCHIVE_RUN_SIGNAL_GRACE_SECONDS = 0.2\n', 1)
+        _ = guest.write_text(archive_guest)
         _ = (tools / 'sitecustomize.py').write_text('''import hashlib, os, time
 from pathlib import Path
 
@@ -614,7 +628,7 @@ def slow_archive_checksum(content, algorithm):
     archive = Path(os.environ['FIXTURE_ARCHIVE_PATH'])
     if archive.is_file() and os.path.samestat(archive.stat(), os.fstat(content.fileno())):
         archive.with_name('archive-checksum-pid').write_text(str(os.getpid()))
-        time.sleep(13)
+        time.sleep(6)
     return file_digest(content, algorithm)
 
 hashlib.file_digest = slow_archive_checksum
@@ -626,6 +640,7 @@ hashlib.file_digest = slow_archive_checksum
             ('test deadline', b'fixture archive', 124, 'The Hana archive run reached its test deadline'),
             ('checksum deadline', b'fixture archive', 1, 'The Hana archive checksum reached its deadline'),
             ('test group deadline', b'fixture archive', 124, 'The Hana archive run reached its test deadline'),
+            ('discovery deadline', b'fixture archive', 124, 'The Hana archive run reached its test deadline'),
         ):
             with self.subTest(archive_run=mode), ExitStack() as cleanup:
                 calls = folder / 'cargo-invocations'
@@ -637,7 +652,7 @@ hashlib.file_digest = slow_archive_checksum
                 archive_path.unlink(missing_ok=True)
                 _ = upload.write_bytes(payload)
                 deadline_case = mode.endswith(' deadline')
-                stop_at = int(time.time()) + (11 if deadline_case else TEST_HANG_GUARD_SECS)
+                stop_at = int(time.time()) + (4 if deadline_case else TEST_HANG_GUARD_SECS)
                 trial.write_json(folder / 'links.json', {**links, 'archive_get': str(upload),
                     'archive_stop_at': str(stop_at), 'archive_storage_cost_usd': '0.0042'})
                 slow_checksum = ({'PYTHONPATH': str(tools), 'FIXTURE_ARCHIVE_PATH': str(archive_path)}
@@ -683,6 +698,13 @@ hashlib.file_digest = slow_archive_checksum
                         with suppress(ProcessLookupError):
                             os.kill(pid, signal.SIGKILL)
                         raise
+                if mode == 'discovery deadline':
+                    self.assertEqual((folder / 'archive-discovery-term').read_text(), 'SIGTERM\n')
+                    with exclusive_within(folder / 'archive-child.lock', 1) as status:
+                        if status is LockResult.BUSY:
+                            with suppress(ProcessLookupError):
+                                os.kill(int((folder / 'archive-test-pid').read_text()), signal.SIGKILL)
+                        self.assertIs(status, LockResult.ACQUIRED, 'The discovery child still holds its lock')
 
     def test_a_cargo_step_passes_on_its_exit_status_alone(self) -> None:
         cargo = trial.HanaGpuRequest(('--workspace',), ('g6.2xlarge',), step=trial.CargoStep('check'))

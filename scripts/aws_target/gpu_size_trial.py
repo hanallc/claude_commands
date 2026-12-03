@@ -1915,10 +1915,9 @@ def wait_for_measured_cargo(process: subprocess.Popen[bytes], root: Path, links:
                     break
                 except subprocess.TimeoutExpired:
                     pass
-            else:
-                with suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
-                _ = process.wait()
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            _ = process.wait()
             _ = os.write(stderr_fd, ('\n' + ARCHIVE_RUN_DEADLINE_REASON + '\n').encode())
             status = ARCHIVE_RUN_DEADLINE_EXIT
         return status, (time.monotonic() - started) / 60
