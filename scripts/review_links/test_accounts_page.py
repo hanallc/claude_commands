@@ -175,7 +175,7 @@ class MovesBoardTests(unittest.TestCase):
                 self.assertNotIn("data-stop-move", accounts_page.moves_dialog((individual,), timezone.utc, 75))
 
         moved = moves.MemberMoved(end, end - AT, "start", "claude5")
-        skipped = moves.MemberMoveFailed(end, timedelta(), "Stopped by nate", "claude5",
+        skipped = moves.MemberMoveFailed(end, end - AT, "Stopped by nate", "claude5",
                                          failure_kind=moves.MoveFailureKind.USER_STOP)
         finished = replace(original,
                            members=tuple(replace(row, state=moved if index < 2 else skipped)
@@ -191,6 +191,8 @@ class MovesBoardTests(unittest.TestCase):
             self.assertIn("The 2 units that did not move stay on claude6. New units start on claude6 again.", visible)
             self.assertIn("The 2 units that moved are on claude5.", visible)
             self.assertEqual(visible.count("not moved, stays on claude6"), 2)
+            self.assertIn('<td class="left">report</td><td class="left"><span class="next-muted">'
+                          + 'not moved, stays on claude6</span></td><td class="right"></td>', view)
 
         mixed = replace(finished, members=(*finished.members[:-1], replace(finished.members[-1], source_account="claude4")))
         for view in (accounts_page.moves_board((mixed,), end, timezone.utc, 75, (), shown_after_end=shown_after_end),
@@ -248,15 +250,17 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn("The move ended it after 1 min 15 s and moved lfo.", board)
         self.assertNotIn("Earlier moves", board)
 
-    def test_a_running_move_counts_stopped_members_apart_from_stopping_members(self) -> None:
+    def test_a_running_move_counts_starting_members_apart_from_stopping_members(self) -> None:
         move = move_progress_fixture()
         stopped = replace(move.members[2], state=moves.MemberMoving(AT, "claude1", stopped=True))
         stopping = replace(move.members[3], state=moves.MemberMoving(AT, "claude1"))
         move = replace(move, members=(*move.members[:2], stopped, stopping))
         board = accounts_page.moves_board((move,), AT + timedelta(seconds=60), timezone.utc, 75, (),
                                          shown_after_end=timedelta(minutes=10))
-        self.assertIn('aria-label="1 of 4 moved, 1 stopped"', board)
-        self.assertIn('<span class="next-muted">1 stopped</span>', board)
+        two_starting = replace(move, members=(*move.members[:3], replace(stopping, state=stopped.state)))
+        for summary, view in (("1 starts", board), ("2 start", accounts_page.moves_dialog((two_starting,), timezone.utc, 75))):
+            self.assertIn(f'aria-label="1 of 4 moved, {summary}"', view)
+            self.assertIn(f'<span class="next-muted">{summary}</span>', view)
         self.assertIn('class="mv-stopped" style="width:25.000%"', board)
         self.assertIn('class="mv-now" style="width:25.000%"', board)
         self.assertIn('<span class="next-muted">Now:</span> report stops.', board)

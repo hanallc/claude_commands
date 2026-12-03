@@ -1398,12 +1398,12 @@ def _move_cause(move: moves.MoveProgress) -> str:
     return f"by hand · {html.escape(source)}"
 
 
-def _move_result(moved: int, total: int, failed: int, already: int, stopped: int = 0) -> str:
+def _move_result(moved: int, total: int, failed: int, already: int, starting_summary: str = "") -> str:
     counts = f"{moved} of {total} moved"
     if moved == total:
         return f'<span class="success bold">{counts}</span>'
     return (f'<span class="bold">{counts}</span>'
-            + (f' · <span class="next-muted">{stopped} stopped</span>' if stopped else "")
+            + (f' · <span class="next-muted">{starting_summary}</span>' if starting_summary else "")
             + (f' · <span class="error">{failed} failed</span>' if failed else "")
             + (f' · <span class="next-muted">{already} already on target</span>' if already else ""))
 
@@ -1487,7 +1487,8 @@ def _move_members(move: moves.MoveProgress) -> str:
                 word = f'<span class="next-muted">{note}</span>'
             else:
                 word = f'<span class="error">{"did not start" if state.stopped else "did not move"}</span>'
-            elapsed = _move_duration(state.elapsed)
+            if move.stopped is None or state.failure_kind is not moves.MoveFailureKind.USER_STOP or state.stopped:
+                elapsed = _move_duration(state.elapsed)
         elif isinstance(state, moves.MemberMoving) and not state.stopped:
             word = '<span class="mv-starting">stops</span>'
         elif isinstance(state, moves.MemberMoving):
@@ -1591,13 +1592,15 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
             group = html.escape(move.group, quote=True)
             action = f' <button type="button" class="mv-action" data-stop-move="{group}">Stop move</button>'
     lines = [head]
+    start_verb = "starts" if len(starting) == 1 else "start"
     if any(row.kind is not moves.MoveMemberKind.REQUEST for row in move.members):
         segments = (("done", len(moved)), ("stopped", len(starting)), ("now", len(stopping)), ("failed", len(failed)))
         bar = "".join(f'<span class="mv-{state}" style="width:{count / total:.3%}"></span>'
                       for state, count in segments if count)
-        label = f"{len(moved)} of {total} moved" + (f", {len(starting)} stopped" if starting else "")
+        starting_summary = f"{len(starting)} {start_verb}" if starting else ""
+        label = f"{len(moved)} of {total} moved" + (f", {starting_summary}" if starting_summary else "")
         lines.extend((f'<div class="mv-bar" role="img" aria-label="{label}">{bar}</div>',
-                      f'<p class="mv-line">{_move_result(len(moved), total, len(failed), len(already), len(starting))}'
+                      f'<p class="mv-line">{_move_result(len(moved), total, len(failed), len(already), starting_summary)}'
                       + f'<span class="next-muted"> · {timing}</span>{action}</p>'))
     else:
         lines.append(f'<p class="mv-line"><span class="next-muted">{timing}</span>{action}</p>')
@@ -1610,10 +1613,9 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
         names = html.escape(_joined([row.member.name for row, _ in stopping]))
         lines.append(f'<p class="mv-line"><span class="next-muted">Now:</span> {names} {verb}.</p>')
     if starting:
-        verb = "starts" if len(starting) == 1 else "start"
         targets = {state.target if isinstance(state.target, str) else move.target for _, state in starting}
         destination = next(iter(targets)) if len(targets) == 1 else moves.MoveDestinationUnselected()
-        motion = f"{verb} on {html.escape(destination)}" if isinstance(destination, str) else (
+        motion = f"{start_verb} on {html.escape(destination)}" if isinstance(destination, str) else (
             "is moving" if len(starting) == 1 else "are moving")
         names = html.escape(_joined([row.member.name for row, _ in starting]))
         lines.append(f'<p class="mv-line"><span class="next-muted">Now:</span> {names} {motion}.</p>')
