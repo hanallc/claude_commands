@@ -3649,10 +3649,14 @@ The tab sends each request ID with the generation of the server that served its 
 A server restart loses the receipts.
 The new server acknowledges a request for an earlier generation when the request never reached it, so the snapshot shows its result.
 Mockups and Review check the script version before the snapshot sequence so a rollback can reload the page.
-A reload restores drafts to their live picture forms.
+A refresh or reload restores drafts to their live picture forms.
+An earlier answer leaves the words for the current round in the editor.
+If a card fails to render, the tab keeps its draft for the next good refresh.
 The tab discards drafts when the snapshot shows that a picture is removed or its answer is complete.
 A complete registration read identifies removed pictures without saved answer records.
+The tab clears these drafts from memory and session storage without sending a request.
 The tab shows saved answers for removed pictures when delivery still needs a retry or uses a pause hold.
+The card list keeps its width when it has no pictures.
 If draft storage fails, the page keeps the drafts in memory and blocks automatic reloads.
 While one request is active for a picture, its submit buttons are disabled.
 The buttons remain disabled until response handling and card removal finish.

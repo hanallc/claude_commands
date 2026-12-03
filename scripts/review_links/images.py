@@ -1187,11 +1187,12 @@ function restoreForms(root) {
   }
   let cleared = false;
   for (const [image, state] of pictureStates) {
+    const form = editable.get(image);
     if (state.draft) {
       const {words, token, retryAction, retryRound} = state.draft;
       if (discarded.has(token) || (registered && !registered.has(token)) ||
-        confirmed[token]?.some(([action, round, sent]) =>
-        retryAction === action && (retryRound ?? null) === round && words.trim() === sent)) {
+        (form && confirmed[token]?.some(([action, round, sent]) =>
+          retryAction === action && (retryRound ?? null) === round && words.trim() === sent))) {
         state.draft = null;
         state.draftError = '';
         cleared = true;
@@ -1202,7 +1203,7 @@ function restoreForms(root) {
       // A missing card does not confirm delivery.
       if (!attempts.has(key) && !error) state.attempts.delete(key);
     }
-    const draft = state.draft, form = editable.get(image);
+    const draft = state.draft;
     if (form) {
       if (draft) form.elements.feedback.value = draft.words;
       showActionFailure(formStatus(form), state.draftError);
