@@ -47,6 +47,8 @@ The push title is `<account> runs out <time>`, with the forecast time in the use
 Its action is `Type /agents move <role> <account>`, and it has no body.
 The quota check skips the expiry push during silence or when the Alerts switch is off.
 The check saves no attempt for those skips.
+An expiry check holds the account lock through reservation, delivery, and rollback.
+A check skips the account if another check holds its lock.
 A confirmed send failure releases the attempt so the next check can retry.
 If a previous attempt exists, the check restores it.
 A timeout or output error after the sender starts keeps the attempt.

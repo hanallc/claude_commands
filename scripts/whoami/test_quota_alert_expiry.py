@@ -7,14 +7,17 @@ import os
 import socket
 import subprocess
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from io import StringIO
-from typing import cast, final, override
+from threading import Event
+from typing import Never, cast, final, override
 from unittest import mock
 
 from scripts.accounts import accounts, next_moves, role_map
 from scripts.lib import conf
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import push_texts, pushover, review, silence
 from scripts.notify.user_action import ActionRequired
@@ -165,6 +168,67 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.assertEqual(self.expiry_accounts(), ["claude2"])
         with quota_alert.state_file() as state:
             self.assertEqual(state.get("claude_expiry", {})["claude2"], previous)
+
+    def test_overlapping_expiry_checks_skip_only_the_account_sending(self) -> None:
+        reset = datetime.fromisoformat(self.resets)
+        check_at = reset - timedelta(minutes=15)
+        next_reset = reset - timedelta(hours=2) + run_out.WEEK
+        self.save_rates(check_at, {"claude2": 30, "claude3": 30}, left=5)
+        _ = self.enterContext(mock.patch.object(quota_alert, "token_alerts", return_value=[]))
+        older = self.note("claude2.md", "active", "5", reset.isoformat())
+        newer = self.note("claude2.md", "active", "5", next_reset.isoformat())
+        other = self.note("claude3.md", "active", "5", reset.isoformat())
+
+        def check_during_delivery(push: push_texts.RenderedPush) -> quota_alert.PushDelivery:
+            with mock.patch.object(quota_alert, "tell_user", new=self.tell_user):
+                self.assertEqual(self.alert([newer], check_at), [])
+                self.assertEqual(self.alert([other], check_at), ["quota Claude expiry claude3 -> user: sent"])
+            return self.tell_user(push)
+
+        with mock.patch.object(quota_alert, "tell_user", side_effect=check_during_delivery):
+            self.assertEqual(self.alert([older], check_at), ["quota Claude expiry claude2 -> user: sent"])
+
+        self.assertEqual(self.alert([newer], check_at + timedelta(minutes=1)),
+                         ["quota Claude expiry claude2 -> user: sent"])
+
+    def test_two_sender_launch_failures_leave_the_older_reset_available(self) -> None:
+        reset = datetime.fromisoformat(self.resets)
+        check_at = reset - timedelta(minutes=15)
+        next_reset = reset - timedelta(hours=2) + run_out.WEEK
+        self.save_rates(check_at, {"claude2": 30}, left=5)
+        _ = self.enterContext(mock.patch.object(quota_alert, "token_alerts", return_value=[]))
+        older = self.note("claude2.md", "active", "5", reset.isoformat())
+        newer = self.note("claude2.md", "active", "5", next_reset.isoformat())
+        older_launch_started, fail_older_launch = Event(), Event()
+        failure = ["quota Claude expiry claude2 -> user: not delivered: fixture sender unavailable"]
+
+        def fail_launch(*arguments: object, **options: object) -> Never:
+            del arguments, options
+            if older_launch_started.is_set():
+                fail_older_launch.set()
+                self.assertEqual(older_check.result(timeout=TEST_HANG_GUARD_SECS), failure)
+            else:
+                older_launch_started.set()
+                self.assertTrue(fail_older_launch.wait(timeout=TEST_HANG_GUARD_SECS))
+            raise FileNotFoundError("fixture sender unavailable")
+
+        with (mock.patch.object(quota_alert, "tell_user", new=support.REAL_TELL_USER),
+              mock.patch.object(subprocess, "Popen", side_effect=fail_launch) as launch,
+              ThreadPoolExecutor(max_workers=1) as pool):
+            older_check = pool.submit(self.alert, [older], check_at)
+            try:
+                self.assertTrue(older_launch_started.wait(timeout=TEST_HANG_GUARD_SECS))
+                newer_log = self.alert([newer], check_at)
+            finally:
+                fail_older_launch.set()
+            self.assertEqual(older_check.result(timeout=TEST_HANG_GUARD_SECS), failure)
+            if not newer_log:
+                newer_log = self.alert([newer], check_at)
+            self.assertEqual(newer_log, failure)
+        self.assertEqual(launch.call_count, 2)
+
+        self.assertEqual(self.alert([older], check_at + timedelta(minutes=1)),
+                         ["quota Claude expiry claude2 -> user: sent"])
 
     def test_expiry_push_can_forecast_more_than_twelve_hours_ahead(self) -> None:
         self.check(self.now, left=10, rate=0.5)

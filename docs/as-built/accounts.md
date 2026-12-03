@@ -91,6 +91,8 @@ Its action is `Type /agents move <role> <account>`, and it has no body.
 The threshold and its host overrides require whole numbers from 1 to 100.
 The quota check skips expiry pushes during silence or when the Alerts switch is off.
 The check saves no attempt for those skips.
+An expiry check holds the account lock through reservation, delivery, and rollback.
+A check skips the account if another check holds its lock.
 Before sending, the check saves the attempt and its weekly reset under `claude_expiry`.
 A confirmed send failure releases the attempt so the next check can retry.
 If a previous attempt exists, the check restores it.

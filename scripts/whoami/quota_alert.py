@@ -3196,26 +3196,31 @@ def _send_claude_expiry(note: AgentNote, readings: list[run_out.Reading],
         return []
     display = forecast.empty_at.astimezone(user_zone()).strftime(WEEKLY_EMPTY_FORMAT)
     push = render("quota.claude_expiry", account=label, empty_at=display)
-    with state_file() as state:
-        attempts = state.setdefault("claude_expiry", {})
-        previous = attempts.get(label)
-        if previous is not None:
-            previous_reset = reset_time(previous["weekly_reset"])
-            if (isinstance(previous_reset, note_file.KnownReset)
-                    and reset.value - previous_reset.value < MIN_NEW_WEEKLY_RESET_SHIFT):
-                return []
-        attempt = ClaudeExpiryAttempt(weekly_reset=reset.value.isoformat(),
-                                      attempted_at=datetime.now(timezone.utc).isoformat())
-        attempts[label] = attempt
-    delivery = tell_user(push)
-    if isinstance(delivery, PushFailed):
+    lock_path = STATE.with_name(f".{STATE.name}.claude-expiry-{label}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(lock_path, wait=False) as held:
+        if held is file_lock.LockResult.BUSY:
+            return []
         with state_file() as state:
-            attempts = state.get("claude_expiry", {})
-            if attempts.get(label) == attempt:
-                if previous is None:
-                    del attempts[label]
-                else:
-                    attempts[label] = previous
+            attempts = state.setdefault("claude_expiry", {})
+            previous = attempts.get(label)
+            if previous is not None:
+                previous_reset = reset_time(previous["weekly_reset"])
+                if (isinstance(previous_reset, note_file.KnownReset)
+                        and reset.value - previous_reset.value < MIN_NEW_WEEKLY_RESET_SHIFT):
+                    return []
+            attempt = ClaudeExpiryAttempt(weekly_reset=reset.value.isoformat(),
+                                          attempted_at=datetime.now(timezone.utc).isoformat())
+            attempts[label] = attempt
+        delivery = tell_user(push)
+        if isinstance(delivery, PushFailed):
+            with state_file() as state:
+                attempts = state.get("claude_expiry", {})
+                if attempts.get(label) == attempt:
+                    if previous is None:
+                        del attempts[label]
+                    else:
+                        attempts[label] = previous
     return [f"quota Claude expiry {label} -> user: {_push_outcome(delivery)}"]
 
 
