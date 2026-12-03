@@ -20,7 +20,9 @@ Use the `agents` program.
   Choose `producers`, `showrunners`, `units`, or `workers`. The order includes all roles below the selected role.
   Show nate the exact message and wait for Go before sending the order. The Roles table shows the message.
   Each order replaces the earlier role settings. The command reports the send result for each session.
-  Stopped sessions receive queued messages in order at their next start.
+  A newer order replaces an older order in the same recipient's queue. Codex reads the queue at startup.
+  Claude reads pending messages through the ordinary message checks. A stopped worker's director can receive its order.
+  After rollout, set `CODEX_HOME` to each affected home and run `~/.claude/scripts/lib/py ~/.claude/scripts/hooks/codex_hooks.py install`.
 - A session, unit, or studio pause preserves each List item's state, Paused mark, and ETA status.
   An item owner sets its Paused mark when they set the item aside.
 - Use `agents resume --production SHOWRUNNER` to resume its units.

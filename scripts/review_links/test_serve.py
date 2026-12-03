@@ -17698,12 +17698,17 @@ addEventListener('DOMContentLoaded', async () => {
             + "if address == 'codex:slow': signal.pause()\n"
             + "status, code = {'codex:ok': ('SENT: fixture', 0), 'codex:queue': ('QUEUED: offline', 1),\n"
             + "                'codex:repeat': ('SKIPPED: repeat window', 0),\n"
-            + "                'codex:refused': ('REFUSED: no route', 2)}[address]\n"
+            + "                'codex:refused': ('REFUSED: no route', 2),\n"
+            + "                'codex:stopped': ('SENT: sent to tile', 0)}[address]\n"
             + "print(status)\nraise SystemExit(code)\n", encoding="utf-8")
         entries = [roster.RosterEntry("natedev", "codex", "freestanding", name, "running",
                                     roster.Messageable(f"codex:{name}"), str(self.root), roster.NoShowrunner(),
                                     roster.NoDirector(), roster.NotAWorker(), thread=roster.CodexThread(name))
                    for name in ("ok", "queue", "repeat", "refused", "slow")]
+        entries.append(roster.RosterEntry(
+            "natedev", "codex", "worker", "stopped", "stopped", roster.Messageable("codex:stopped"),
+            str(self.root), roster.NoShowrunner(), roster.UnderDirector("tile", "tile", "session:tile"),
+            roster.WorkerAssignment("impl", str(self.root)), thread=roster.CodexThread("stopped")))
         peer_done = threading.Event()
 
         def slow_roster(_record: staff.StaffSnapshot) -> roster.Roster:
@@ -17734,10 +17739,47 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual({row.session: row.outcome for row in deliveries}, {
             "codex:ok": "sent", "codex:queue": "kept", "codex:refused": "not reached",
             "codex:repeat": "skipped", "codex:slow": "not confirmed", "mac roster": "not confirmed",
+            "tile [codex:stopped]": "forwarded",
         })
         self.assertIn("codex:refused - not reached: refused: no route", str(payload["warning"]))
         self.assertIn("codex:slow - not confirmed", str(payload["warning"]))
         self.assertIn("mac roster - not confirmed: Roster read timed out.", str(payload["warning"]))
+        self.assertIn("tile [codex:stopped] - sent to tile", str(payload["warning"]))
+
+    def test_mac_accounts_order_returns_the_owner_report_after_ssh_start(self) -> None:
+        owner_seconds = 4
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "studio_order_seconds=4\nstudio_order_reply_seconds=0.5\n"
+                                 + "studio_order_ssh_start_seconds=3\n")
+        body = urlencode({"role_order": "pause", "role": "units", "previous_order": ""})
+        origin = f"http://127.0.0.1:{self.port}"
+        deliveries = (broadcast.SessionDelivery("ready", "sent"), broadcast.SessionDelivery("slow", "not confirmed"))
+
+        for startup, exit_status_delayed in ((0, False), (2, False), (2, True)):
+            with self.subTest(startup=startup, exit_status_delayed=exit_status_delayed):
+                def relay(arguments: list[str], *, limit: remote.TimeLimit, propagate_timeout: bool) -> tuple[int, str]:
+                    self.assertEqual(arguments[:4], ["_role-order-confirm", "pause", "units", ""])
+                    self.assertEqual(arguments[7], "codex:mac-caller")
+                    self.assertGreater(limit["seconds"], owner_seconds + startup)
+                    self.assertGreater(float(arguments[6]) - time.time(), startup + float(arguments[5]))
+                    order = shutdown.RoleOrder("pause", "units", arguments[4], "2026-12-03T16:00:00+00:00")
+                    output = json.dumps({"code": 1, "detail": deliveries[1].line(), "order": order.fields(),
+                                         "deliveries": [row._asdict() for row in deliveries]})
+                    if exit_status_delayed:
+                        self.assertTrue(propagate_timeout)
+                        raise subprocess.TimeoutExpired("ssh", limit["seconds"], output=output.encode() + b"\n")
+                    return 0, output
+
+                with (patch.object(staff, "is_owner", return_value=False),
+                      patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+                      patch.object(serve, "builds_operator", return_value=True),
+                      patch.object(roster, "sender_identity", return_value=roster.CodexThread("mac-caller")),
+                      patch.object(shutdown, "run_remote", side_effect=relay)):
+                    status, content = self.post(accounts_page.PAGE_PATH, body, origin=origin)
+                self.assertEqual(status, 200, content)
+                payload = cast(dict[str, object], json.loads(content))
+                self.assertEqual(payload["state"], "saved")
+                self.assertEqual(broadcast.decode_session_deliveries(payload["deliveries"]), deliveries)
 
     def test_accounts_post_saves_and_clears_a_producers_next_move(self) -> None:
         from scripts.accounts import accounts, next_moves

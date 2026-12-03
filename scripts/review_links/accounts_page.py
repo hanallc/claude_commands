@@ -1932,7 +1932,10 @@ def page() -> bytes:
     move_refresh_seconds = settings.number(MOVE_REFRESH_KEY)
     request_timeout = settings.whole("page_request_timeout_seconds")
     stop_timeout = request_timeout + conf.read("accounts").whole("group_stop_drain_seconds")
-    role_order_timeout = request_timeout + settings.whole("studio_order_seconds")
+    order_settings = conf.read_or_repository("review_links", missing_keys_from_repository=True)
+    order_seconds = order_settings.whole("studio_order_seconds")
+    role_order_timeout = (request_timeout + order_seconds + order_settings.whole("studio_order_ssh_start_seconds")
+                          + 2 * shutdown.studio_order_reply_time(order_seconds, order_settings))
     retry_failure = html.escape(move_failure_text(moves.MoveFailureKind.OTHER), quote=True)
     retry_refusals = html.escape(json.dumps([reason.value for reason in moves.MoveRetryRefusal]), quote=True)
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'

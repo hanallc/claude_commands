@@ -93,7 +93,7 @@ class TopLevel:
 
 BroadcastGroup = AllRoles | Producers | Showrunners | UnitDirectors | UnitsOfProduction | Agents | Workers | WorkersOfUnit | TopLevel
 Outcome = Literal["sent", "kept", "held", "skipped", "no live session", "NOT sent", "not reached"]
-SessionOutcome = Literal["sent", "kept", "skipped", "not reached", "not confirmed"]
+SessionOutcome = Literal["sent", "forwarded", "kept", "skipped", "not reached", "not confirmed"]
 NOT_REACHED_SUMMARY = "Sessions not reached - "
 NOT_REACHED_STATUS = " - not reached: "
 FLAGS: dict[str, BroadcastGroup] = {
@@ -136,6 +136,8 @@ class SessionDelivery(NamedTuple):
     detail: str = ""
 
     def line(self) -> str:
+        if self.outcome == "forwarded":
+            return f"{self.session} - sent to {self.detail}"
         return f"{self.session} - {self.outcome}" + (f": {self.detail}" if self.detail else "")
 
 
@@ -146,7 +148,7 @@ def decode_session_deliveries(value: object) -> tuple[SessionDelivery, ...]:
     for row in cast(list[object], value):
         match row:
             case {"session": str(session), "outcome": str(outcome), "detail": str(detail)} if outcome in (
-                    "sent", "kept", "skipped", "not reached", "not confirmed"):
+                    "sent", "forwarded", "kept", "skipped", "not reached", "not confirmed"):
                 deliveries.append(SessionDelivery(session, outcome, detail))
             case _:
                 raise ValueError("The broadcast reply has an invalid delivery.")
@@ -347,10 +349,11 @@ def broadcast(
 
 
 def _session_delivery(recipient: Recipient, sender: str, text: str, route: tuple[str, ...],
-                      deadline: float) -> SessionDelivery:
+                      deadline: float, *, address: str, message_key: str) -> SessionDelivery:
     label = recipient.label()
     try:
-        done = _run_send(recipient.address, sender, text, *route, deadline=deadline)
+        options = (*route, "--key", message_key) if message_key else route
+        done = _run_send(address, sender, text, *options, deadline=deadline)
     except (TimeoutError, subprocess.TimeoutExpired):
         return SessionDelivery(label, "not confirmed", "Delivery timed out.")
     except OSError as error:
@@ -359,6 +362,10 @@ def _session_delivery(recipient: Recipient, sender: str, text: str, route: tuple
     if isinstance(result, send_result.ConfirmedSendOutcome):
         outcome, detail = result.header.outcome, " ".join(result.header.detail.split())
         if outcome == "sent":
+            if detail.startswith("on "):
+                detail = detail.partition(": ")[2]
+            if detail.startswith("sent to "):
+                return SessionDelivery(label, "forwarded", detail.removeprefix("sent to "))
             return SessionDelivery(label, "sent")
         if outcome in ("queued", "kept"):
             return SessionDelivery(label, "kept", detail)
@@ -369,10 +376,11 @@ def _session_delivery(recipient: Recipient, sender: str, text: str, route: tuple
     return SessionDelivery(label, "not reached", detail)
 
 
-def _saved_recipients(membership: staff.StaffSnapshot) -> dict[str, dict[str, Recipient]]:
+def _saved_recipients(membership: staff.StaffSnapshot, sender_native: str) -> dict[str, dict[str, Recipient]]:
     targets: dict[str, dict[str, Recipient]] = {}
     for row in membership.find():
-        if not row.current_session or isinstance(row.exited, staff.Exited) or isinstance(row.worktree, staff.RemovedWorktree):
+        if (not row.current_session or row.current_session == sender_native or isinstance(row.exited, staff.Exited)
+                or isinstance(row.worktree, staff.RemovedWorktree)):
             continue
         parent = membership.parent_of(row) if row.kind == "worker" else None
         location = staff.member_machine(row) or (staff.member_machine(parent) if parent is not None else "")
@@ -387,10 +395,14 @@ def _peer_recipients(membership: staff.StaffSnapshot) -> roster.Roster:
 
 
 def broadcast_all(sender: str, text: str, membership: staff.StaffSnapshot, message_kind: SessionMessageKind,
-                  *, deadline: float) -> tuple[SessionDelivery, ...]:
+                  *, deadline: float, caller: roster.SenderIdentity | None = None,
+                  queue_key: str = "") -> tuple[SessionDelivery, ...]:
     """Send messages and report every known recipient within the time limit."""
     here, peer = roster.machine_name(), roster.remote.other_machine()
-    saved = _saved_recipients(membership)
+    identity = roster.sender_identity(os.environ) if caller is None else caller
+    sender_native = roster.sender_address(identity).partition(":")[2]
+    saved = _saved_recipients(membership, sender_native)
+    saved_addresses = {native: recipient.address for targets in saved.values() for native, recipient in targets.items()}
     deliveries: list[SessionDelivery] = []
     pool = ThreadPoolExecutor(max_workers=AT_ONCE)
     try:
@@ -412,6 +424,8 @@ def broadcast_all(sender: str, text: str, membership: staff.StaffSnapshot, messa
                 deliveries.extend(SessionDelivery(f"{machine} roster", "not confirmed", problem) for problem in found.problems)
                 targets = saved.pop(machine, {})
                 for entry in found.entries:
+                    if roster.is_sender(entry, identity):
+                        continue
                     shown = roster.shown_name(entry)
                     native = _native_id(entry)
                     _ = saved.get("", {}).pop(native, None)
@@ -423,8 +437,11 @@ def broadcast_all(sender: str, text: str, membership: staff.StaffSnapshot, messa
                 route = ("--here",) if machine == here else ("--machine", machine)
                 if message_kind is SessionMessageKind.USER_ANNOUNCEMENT:
                     route = (*route, "--announcement")
-                sends.update((pool.submit(_session_delivery, recipient, sender, text, route, deadline), recipient)
-                             for recipient in targets.values())
+                for native, recipient in targets.items():
+                    address = saved_addresses.get(native, recipient.address) if queue_key else recipient.address
+                    message_key = f"{queue_key}:{address}" if queue_key else ""
+                    sends[pool.submit(_session_delivery, recipient, sender, text, route, deadline,
+                                      address=address, message_key=message_key)] = recipient
             for sending in sends.keys() & ready:
                 del sends[sending]
                 deliveries.append(sending.result())

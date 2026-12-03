@@ -175,6 +175,27 @@ def sender_identity(environment: Mapping[str, str]) -> SenderIdentity:
     return NoSession()
 
 
+def sender_address(identity: SenderIdentity) -> str:
+    match identity:
+        case CodexThread(thread_id):
+            return f"codex:{thread_id}"
+        case ClaudeSession(session_id):
+            return f"session:{session_id}"
+        case NoSession():
+            return ""
+
+
+def sender_from_address(address: str) -> SenderIdentity:
+    kind, _, native = address.partition(":")
+    if not address:
+        return NoSession()
+    if native and kind == "codex":
+        return CodexThread(native)
+    if native and kind == "session":
+        return ClaudeSession(native)
+    raise ValueError("Invalid broadcast sender address.")
+
+
 @dataclass(frozen=True)
 class Messageable:
     address: str

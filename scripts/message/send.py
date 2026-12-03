@@ -6660,7 +6660,10 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
         address = f"session:{holder.current_session}"
         options = parse(["--here", "--to", address, "--from", sender, "--timeout", str(timeout),
                          "--text", f"Worker {worker.name}: {one_line(fallback_reason)}\n{body}"])
-        return _send(options._replace(selection=WorkerHolderRecipient(address, holder.id)), membership=membership)
+        result = _send(options._replace(selection=WorkerHolderRecipient(address, holder.id)), membership=membership)
+        if isinstance(receipt, OrdinaryWorkerMessage) and result.outcome == "sent":
+            return result._replace(detail=f"sent to {holder.name}")
+        return result
 
     if not reason:
         try:

@@ -6397,15 +6397,40 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         with (mock.patch.object(broadcast, "_read_roster", return_value=roster.Roster([], [])),
               mock.patch.object(broadcast, "_peer_recipients", return_value=roster.Roster([], [])),
               mock.patch.object(broadcast, "_run_send", side_effect=send_in_process)):
-            for message in messages:
-                result = broadcast.broadcast_all("nate", message, staff.StaffSnapshot((member,)),
-                                                 review_hold.SessionMessageKind.USER_ANNOUNCEMENT,
-                                                 deadline=time.monotonic() + TEST_HANG_GUARD_SECS)
-                self.assertEqual([(row.session, row.outcome) for row in result],
-                                 [("Stopped unit [staff:stopped-thread]", "kept")])
-        output = send.pending(send.CodexQueueOwner(identity), output=send.CodexHookContext("SessionStart"))
-        self.assertLess(output.index(messages[0]), output.index(messages[1]))
-        self.assertEqual(send.pending(send.CodexQueueOwner(identity)), "")
+            for key in ("", shutdown.STUDIO_ORDER_QUEUE_KEY):
+                with self.subTest(key=key):
+                    for message in messages:
+                        result = broadcast.broadcast_all("nate", message, staff.StaffSnapshot((member,)),
+                                                         review_hold.SessionMessageKind.USER_ANNOUNCEMENT,
+                                                         deadline=time.monotonic() + TEST_HANG_GUARD_SECS, queue_key=key)
+                        self.assertEqual([(row.session, row.outcome) for row in result],
+                                         [("Stopped unit [staff:stopped-thread]", "kept")])
+                    output = send.pending(send.CodexQueueOwner(identity), output=send.CodexHookContext("SessionStart"))
+                    if key:
+                        self.assertIn(messages[1], output)
+                        self.assertNotIn(messages[0], output)
+                    else:
+                        self.assertLess(output.index(messages[0]), output.index(messages[1]))
+                    self.assertEqual(send.pending(send.CodexQueueOwner(identity)), "")
+
+    def test_studio_broadcast_excludes_the_live_and_saved_caller(self) -> None:
+        identity = "fixture-caller"
+        self.staff_member(identity, "Caller")
+        member = replace(self.staff_rows[identity], worktree=staff.PresentWorktree("natedev", self.root))
+        entry = roster.RosterEntry("natedev", "codex", "unit director", "Caller", "running",
+                                   roster.Messageable(f"codex:{identity}"), str(self.root), roster.NoShowrunner(),
+                                   roster.NoDirector(), roster.NotAWorker(), thread=roster.CodexThread(identity))
+        for entries in ([], [entry]):
+            with (self.subTest(live=bool(entries)),
+                  mock.patch.object(roster, "sender_identity", return_value=roster.CodexThread(identity)),
+                  mock.patch.object(broadcast, "_read_roster", return_value=roster.Roster(entries, [])),
+                  mock.patch.object(broadcast, "_peer_recipients", return_value=roster.Roster([], [])),
+                  mock.patch.object(broadcast, "_run_send") as deliver):
+                self.assertEqual(broadcast.broadcast_all("nate", "Pause.", staff.StaffSnapshot((member,)),
+                                                         review_hold.SessionMessageKind.USER_ANNOUNCEMENT,
+                                                         deadline=time.monotonic() + TEST_HANG_GUARD_SECS,
+                                                         queue_key=shutdown.STUDIO_ORDER_QUEUE_KEY), ())
+                deliver.assert_not_called()
 
     def test_codex_pending_follows_the_stable_owner_after_a_thread_change(self) -> None:
         member = staff.StaffRow(staff.StaffId("fixed"), "producer", "Agent", staff.StaffRoot(),
@@ -10392,6 +10417,19 @@ class PaneWorkerMessageTests(unittest.TestCase):
                 self.assertIn(text, retained)
                 report.assert_not_called()
         self.assertFalse(any(command[:2] == ("agent", "prompt") for command in self.fixture.world.commands))
+
+    def test_a_stopped_worker_send_reports_delivery_to_the_director(self) -> None:
+        from scripts.herdr import worker_panes
+
+        worker = self.row
+        director = self.fixture.parent
+        stopped = worker_panes.StoppedWorker(worker, "w1:p1", "terminal-w1:p1")
+        with (mock.patch.object(worker_panes, "observe", return_value=[stopped]),
+              mock.patch.object(send, "_send", return_value=send.Result("sent", "fixture")) as forward):
+            result = send.deliver_worker_text(worker, staff.snapshot(), "Pause.", sender="nate", timeout=1)
+        self.assertEqual(result, send.Result("sent", f"sent to {director.name}"))
+        options = cast(send.Options, forward.call_args.args[0])
+        self.assertEqual(options.selection, send.WorkerHolderRecipient(f"session:{director.current_session}", director.id))
 
     def test_roster_problem_is_silent_while_a_usable_worker_still_succeeds(self) -> None:
         with (mock.patch.object(roster, "roster", return_value=roster.Roster([], ["one run was unreadable"])),

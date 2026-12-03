@@ -978,9 +978,12 @@ The lower switches are dimmed and disabled. Their tooltip names the role that pa
 Select an available switch to preview the exact studio message. Select Cancel to close the preview.
 Select Go to apply the order. The dialog shows any failure.
 Only the console operator can apply an order. A newer order requires a new preview.
-The current order sets the switches. Broadcast sends each order through the ordinary message queue.
-A stopped session receives its queued orders in order at the next start.
+The current order sets the switches. Broadcast sends each order through the ordinary message queue and excludes the caller.
+A newer order replaces an older order in the same recipient's queue. Codex reads the queue at startup.
+Claude reads pending messages through the ordinary message checks. A stopped worker's director can receive its order.
+After rollout, set `CODEX_HOME` to each affected home and run `~/.claude/scripts/lib/py ~/.claude/scripts/hooks/codex_hooks.py install`.
 The POST returns each known send result. At the time limit it reports unfinished results as `not confirmed`.
+The Mac allows time for SSH to start before the owner's order deadline.
 The Roles warning stays with the order that produced it. A server code reload waits for the order and its response.
 The order changes session state and preserves all List items.
 `agents pause --role ROLE` and `agents resume --role ROLE` apply the same order from a terminal.

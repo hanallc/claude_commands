@@ -100,7 +100,8 @@ class StudioRoleOrderTests(StaffTestCase):
         self.assertEqual(peer.call_args_list, [call(["_role-order-workers", order.key, member.id])
                                                for order in (first.order, second.order)])
         announce.assert_called_once_with("nate", second.order.message(), staff.initial_snapshot(),
-                                         review_hold.SessionMessageKind.USER_ANNOUNCEMENT, deadline=ANY)
+                                         review_hold.SessionMessageKind.USER_ANNOUNCEMENT, deadline=ANY,
+                                         caller=ANY, queue_key=shutdown.STUDIO_ORDER_QUEUE_KEY)
 
     def test_rejected_continuation_leaves_the_director_paused_and_suppresses_the_announcement(self) -> None:
         leader = fixture_member("showrunner", name="fixture")
@@ -122,7 +123,8 @@ class StudioRoleOrderTests(StaffTestCase):
         assert second.order is not None
         self.assertEqual(second.code, 0, second.detail)
         announce.assert_called_once_with("nate", second.order.message(), staff.initial_snapshot(),
-                                         review_hold.SessionMessageKind.USER_ANNOUNCEMENT, deadline=ANY)
+                                         review_hold.SessionMessageKind.USER_ANNOUNCEMENT, deadline=ANY,
+                                         caller=ANY, queue_key=shutdown.STUDIO_ORDER_QUEUE_KEY)
 
 
 class EnrolledProductionShutdownTests(StaffTestCase):

@@ -4219,6 +4219,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         """Return the result of the confirmed studio order."""
         settings = conf.read_or_repository("review_links", missing_keys_from_repository=True)
         seconds = settings.whole("studio_order_seconds")
+        reply = shutdown.studio_order_reply_time(seconds, settings)
         deadline = time.monotonic() + seconds
         if not builds_operator(self.client_address, deadline=deadline):
             self.json_response(403, {"reason": "Studio role orders require the operator's Tailscale account."})
@@ -4232,7 +4233,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if not allowed:
                 self.json_response(503, {"reason": "The server is reloading. Try again."})
                 return
-            self._apply_accounts_role_order(server, action, role, expected, deadline, shutdown.studio_order_reply_time(seconds))
+            if not staff.is_owner():
+                deadline = time.monotonic() + seconds + settings.whole("studio_order_ssh_start_seconds") + 2 * reply
+            self._apply_accounts_role_order(server, action, role, expected, deadline, reply)
 
     def _apply_accounts_role_order(self, server: ReviewLinksServer, action: str, role: str, expected: str,
                                    deadline: float, reply: float) -> None:
