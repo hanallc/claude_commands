@@ -28,7 +28,7 @@ import subprocess
 import sys
 import tempfile
 
-from scripts.lib import main_push_lock, public_items
+from scripts.lib import finished_output, main_push_lock, public_items
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import behavior_check
 
@@ -157,6 +157,23 @@ def checked_git(checkout: Path, *arguments: str,
                       arguments[0]).strip()
 
 
+def push_to_origin(checkout: Path, refspec: str, run_push: Callable[[Path, str, str, str], str]) -> str:
+    """Submit the sweep after a successful push to main."""
+    if refspec == "main":
+        refspec = "main:refs/heads/main"
+    output = run_push(checkout, "push", "origin", refspec)
+    source, separator, destination = refspec.removeprefix("+").partition(":")
+    if source and (destination if separator else source) in ("main", "refs/heads/main"):
+        finished_output.submit_unused_folder_sweep(checkout)
+    return output
+
+
+def direct_push(checkout: Path, _operation: str, remote: str, refspec: str) -> str:
+    """Preserve the Git output and status for a direct branch push."""
+    _ = subprocess.run(["git", "-C", str(checkout), "push", remote, refspec], check=True)
+    return ""
+
+
 def remote_branch_commit(checkout: Path, remote: str, branch: str, *,
                          time_limit: CommandTimeLimit | NoTimeLimit = UNLIMITED_GIT,
                          environment: dict[str, str] | None = None) -> str:
@@ -281,7 +298,11 @@ def land(checkout: Path, commit: str, branch: str = "main", *,
             return Landed(sha, branch, AlreadyLanded(), HookSkipped())
         pushed: Pushed | AlreadyLanded = AlreadyLanded()
         if needs_push:
-            _ = checked("push", *lease, "origin", f"{sha}:{ref}")
+            def push(path: Path, operation: str, remote: str, refspec: str) -> str:
+                return checked_git(path, operation, *lease, remote, refspec, time_limit=time_limit,
+                                   environment=environment)
+
+            _ = push_to_origin(checkout, f"{sha}:{ref}", push)
             pushed = Pushed()
         if branch != remote_default:
             return Landed(sha, branch, pushed, HookSkipped())
@@ -416,6 +437,7 @@ def hook_report(hook: HookAbsent | HookDone | HookSkipped | HookFailed) -> str:
 class LandCommand(argparse.Namespace):
     checkout: Path = Path()
     commit: str = ""
+    push_ref: str = ""
     branch: str = "main"
     retry_hook: bool = False
     hook_digest: str = ""
@@ -426,12 +448,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--checkout", type=Path, required=True)
     _ = parser.add_argument("--commit")
+    _ = parser.add_argument("--push-ref")
     _ = parser.add_argument("--retry-hook", action="store_true")
     _ = parser.add_argument("--hook-digest", default="")
     _ = parser.add_argument("--branch", default="main")
     _ = parser.add_argument("--git-config", action="append", default=[])
     args = parser.parse_args(namespace=LandCommand())
     try:
+        if args.push_ref:
+            _ = push_to_origin(args.checkout, args.push_ref, direct_push)
+            return 0
         if args.retry_hook:
             hook = retry_hook(args.checkout.resolve(), os.environ.get("LANDED_SHA", ""),
                               os.environ.get("LANDED_BRANCH", "main"), args.hook_digest, git_config=args.git_config)
@@ -440,6 +466,8 @@ def main() -> int:
         if not args.commit:
             parser.error("--commit is required to land a commit")
         result = land(args.checkout, args.commit, args.branch, git_config=args.git_config)
+    except subprocess.CalledProcessError as error:
+        return error.returncode
     except (LandError, OSError) as error:
         print(f"land_main: {error}", file=sys.stderr)
         return 1
