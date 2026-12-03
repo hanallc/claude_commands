@@ -27,6 +27,16 @@ LIST_PAGE_PATH = "/console/list.html"
 STUDIO_PAGE_PATH = "/console/studio.html"
 
 
+def list_row_toggle(number: str, label: str, **attributes: str) -> str:
+    """Render the button that opens and closes a List row."""
+    fields = "".join(f' {key.replace("_", "-")}="{html.escape(value, quote=True)}"'
+                     for key, value in attributes.items())
+    return ('<button type="button" class="list-toggle" aria-expanded="false"'
+            + f' aria-label="{html.escape(label, quote=True)}"{fields}>'
+            + '<span class="list-chevron" aria-hidden="true">›</span>'
+            + f'<span class="list-toggle-number">{html.escape(number)}</span></button>')
+
+
 def list_item_fragment(keeper: str, number: int, *, only_item: bool = False) -> str:
     key = f"{keeper}/L{number}"
     fields = {"item": key}
@@ -582,13 +592,20 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  const line=document.querySelector('[data-page-status]');
  const options=line ? JSON.parse(line.dataset.statusOptions) : {};
  const hidden=()=>document.visibilityState!=='visible' || window.frameElement?.hidden===true;
+ const hiddenAncestor=()=>{
+  for(let frame=window.frameElement?.ownerDocument?.defaultView?.frameElement;
+      frame;frame=frame.ownerDocument?.defaultView?.frameElement)
+   if(frame.hidden) return true;
+  return false;
+ };
+ const pageHidden=()=>hidden() || hiddenAncestor();
  const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  const typingPause=pageTypingPause(options.typingQuietSeconds || 0);
  let last=null,failure='',reading=false,busy='',heldBeforeData='';
  let request=0,active=false,started=0,pending=null,timer,clock,delay;
  let trip=null,state='',nextAt=0;
  const duration=value=>Number(value)<10 ? Number(value).toFixed(2) : Number(value).toFixed(0);
- const held=()=>hidden() ? 'This page is hidden.' : hold();
+ const held=()=>pageHidden() ? 'This page is hidden.' : hold();
  function draw(){
   if(!line) return;
   const reason=held(),age=last ? Math.max(0,Math.floor(Date.now()/1000-last.readAt)) : 0;
@@ -633,6 +650,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  }
  async function refresh(supersede=false){
   if(hidden()){draw();return;}
+  if(hiddenAncestor()){draw();return;}
   if(active && !supersede) return;
   const own=++request,current=()=>own===request;
   const pauseForTyping=()=>typingPause(current);
@@ -640,7 +658,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
   try{
    const pause=pauseForTyping();
    if(pause) await pause;
-   if(!current() || hidden()) return;
+   if(!current() || pageHidden()) return;
    const began=performance.now();started=began;
    if(!last) reading=true;
    delay=setTimeout(()=>{if(current()){reading=true;draw();}},options.readingDelay*1000);
@@ -667,7 +685,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
   clearInterval(timer);clearInterval(clock);
   const period=Number(seconds());nextAt=performance.now()+period*1000;
   clock=setInterval(changed,1000);
-  if(!hidden() && period>0) timer=setInterval(()=>{
+  if(!pageHidden() && period>0) timer=setInterval(()=>{
    if(performance.now()>=nextAt){nextAt=performance.now()+period*1000;void refresh();}
   },period*1000);
   draw();
