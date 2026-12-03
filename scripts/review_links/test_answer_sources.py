@@ -1561,11 +1561,11 @@ class AnswerSourceTests(unittest.TestCase):
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "close it", "", "closed source notice failure"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "close it", "", "closed source with legacy Added"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, KEEPER, "Close it.", wrong_caller, "closed source"),
-            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", ".pending"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", ".saved"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", "ordinary recovery"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", "source write"),
-            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", "refused retry"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, ASKER, "Question closed.", "", "withdraw filing recovery"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Question closed.", "", "withdraw filing recovery"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.",
              "Only the asker can close this question.", "answer filing"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.",
@@ -1593,13 +1593,15 @@ class AnswerSourceTests(unittest.TestCase):
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, ASKER, "Close it.",
              "The source asker differs from the List asker. Ask the List keeper to verify the asker on both records.",
              "different asker"),
-            (kinds.TO_NATE, states.WORKING, ASKER, OWNER, ASKER, "Keep the old decision.", "", "legacy withdrawal"),
+            (kinds.TO_NATE, states.WORKING, ASKER, OWNER, OWNER, "Keep the old decision.", "", "legacy withdrawal"),
             (kinds.TO_NATE, states.WORKING, ASKER, OWNER, ASKER, "Keep the old decision.", "", "legacy type edit"),
             (kinds.TO_NATE, states.WORKING, ASKER, OWNER, ASKER, "Keep the old decision.", "", "legacy producer retry"),
             (kinds.TO_NATE, states.WORKING, ASKER, OWNER, ASKER, "Keep the old decision.", "", "legacy source details"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, ASKER, "Close it.", "", "caller name in log"),
             (kinds.TO_NATE, states.WORKING, ASKER, OWNER, ASKER, "Close it.", "", "Needs me mark"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, ASKER, "Close it.", "", "unread reply"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", "missing asker row"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", ".pending"),
             *((kinds.TO_NATE, states.NEW, ASKER, OWNER, closer, "Close it.", "", case)
               for case, (_, closer, _) in invalid_sources.items()),
         )
@@ -1607,6 +1609,7 @@ class AnswerSourceTests(unittest.TestCase):
             with self.subTest(kind=kind, state=state, asker=asker.name, closer=closer.name, failure=failure):
                 legacy = failure.startswith("legacy ")
                 legacy_receipt_failure = failure in ("legacy type edit", "legacy producer retry")
+                missing_initial = failure == "missing initial"
                 legacy_added = failure == "closed source with legacy Added"
                 closed_source = legacy_added or failure in ("closed source", "closed source notice failure")
                 checks_notice_conversion = legacy_added or failure in (
@@ -1616,10 +1619,12 @@ class AnswerSourceTests(unittest.TestCase):
                 if state is states.NEW:
                     key = self.native(f"close-{index}", {"since": FILED, "text": title, "question": "Which plan?"},
                                       asker=asker.id)
-                    if checks_notice_conversion or failure == "producer type edit" or failure in invalid_sources:
+                    if checks_notice_conversion or failure in ("producer type edit", ".pending") or failure in invalid_sources:
                         answer_sources.file_saved_question(update_registration.read_question_record(source_path), MEMBERS)
                     else:
-                        self.assertEqual(self.migrate(apply=True)[0], 0)
+                        with patch.object(the_list, "_send_assignment_notice", side_effect=AssertionError(
+                                "A fixture sent a notice outside the close test.")):
+                            self.assertEqual(self.migrate(apply=True)[0], 0)
                     item, = (item for item in the_list.records(KEEPER.id) if item.native_question ==
                              the_list.NativeQuestionItem(kind, key))
                     row = investigation.ListDestination(KEEPER.id, item.number)
@@ -1738,7 +1743,8 @@ class AnswerSourceTests(unittest.TestCase):
                 notices: list[tuple[staff.StaffRow, str]] = []
                 notice_keys: list[str] = []
                 fails_notice_send = failure == "notice failure" or checks_notice_conversion
-                source = closer.name if failure in ("notice lock failure", "legacy type edit", "legacy producer retry") else "nate"
+                source = closer.name if failure in (
+                    "notice lock failure", "legacy type edit", "legacy producer retry", "legacy withdrawal") else "nate"
 
                 def send_notice(recipient: staff.StaffRow, text: str, *, once_key: str) -> None:
                     saved = the_list.load(row.keeper, item.id)
@@ -1757,7 +1763,8 @@ class AnswerSourceTests(unittest.TestCase):
                 def fail_exchange_write(path: Path, content: str, *, new_file_mode: int | None = None) -> None:
                     if (path.suffix == failure or (path.suffix == ".saved" and legacy_receipt_failure) or
                         (path.suffix == ".pending" and failure in (
-                            "answer filing", "ordinary recovery", "refused retry", "Studio conversion", "producer type edit"))):
+                            "answer filing", "ordinary recovery", "withdraw filing recovery", "Studio conversion",
+                            "producer type edit"))):
                         raise OSError("The exchange write failed.")
                     atomic_file.write_text_atomic(path, content, new_file_mode=new_file_mode)
 
@@ -1777,9 +1784,16 @@ class AnswerSourceTests(unittest.TestCase):
                         self.assertEqual(the_list.load(row.keeper, item.id), item)
                 argv = ["close", "--id", item.id, "--words", words, "--source", source]
                 errors = io.StringIO()
+                output = io.StringIO()
+                staff_file = self.root / "staff-without-asker.json"
+                if failure == "missing asker row":
+                    _ = staff_file.write_text(json.dumps({"schema": 1, "rows": [
+                        member.to_json() for member in MEMBERS.rows if member.id != asker.id]}), encoding="utf-8")
                 with (patch.object(staff, "caller_identity", return_value=closer.id),
                       patch.object(the_list, "_send_assignment_notice", send_notice),
-                      patch.object(console_text, "require"), redirect_stderr(errors), redirect_stdout(io.StringIO())):
+                      patch.object(console_text, "require"), redirect_stderr(errors), redirect_stdout(output),
+                      patch.dict(os.environ, {"STAFF_FILE": str(staff_file)})
+                      if failure == "missing asker row" else nullcontext()):
                     if failure in invalid_sources:
                         invalid_source, _, message = invalid_sources[failure]
                         before = source_path.read_bytes()
@@ -1812,24 +1826,9 @@ class AnswerSourceTests(unittest.TestCase):
                         self.assertEqual(initial.answer, list_exchange.ExchangeAnswer(
                             "Use plan A.", FIRST_REPLY, list_exchange.AnswerRead.NOT_TRACKED))
                         continue
-                    if failure == "refused retry":
-                        with patch.object(the_list, "write_text_atomic", fail_exchange_write), redirect_stderr(io.StringIO()):
-                            update_registration.withdraw(update_registration.ProducerQuestions(OWNER), title)
-                        self.assertEqual(the_list.load(row.keeper, item.id), item)
-                        with patch.object(staff, "caller_identity", return_value=KEEPER.id):
-                            self.assertEqual(the_list.main([*argv[:-1], KEEPER.name]), 1)
-                        self.assertEqual(the_list.load(row.keeper, item.id), item)
-                        with (redirect_stderr(io.StringIO()) as refused_words,
-                              patch.object(staff, "caller_identity", return_value=asker.id)):
-                            self.assertEqual(the_list.main(argv), 1)
-                        self.assertEqual(refused_words.getvalue(), "the_list: The source question was already withdrawn.\n")
-                        self.assertEqual(the_list.load(row.keeper, item.id), item)
-                        answer_sources.file_saved_question(update_registration.read_question_record(source_path), MEMBERS)
-                        self.assertEqual(the_list.load(row.keeper, item.id).closing_words, "Question closed.")
-                        continue
                     if refusal:
                         with (patch.object(answer_sources.ExchangeVerifier, "resolve", resolve_without_initial)
-                              if failure == "missing initial" else nullcontext()):
+                              if missing_initial else nullcontext()):
                             self.assertEqual(the_list.main(argv), 1)
                         self.assertEqual(errors.getvalue(), f"the_list: {refusal}\n")
                         self.assertEqual(the_list.load(row.keeper, item.id), item)
@@ -1842,12 +1841,21 @@ class AnswerSourceTests(unittest.TestCase):
                             self.assertEqual(initial.answer, list_exchange.ExchangeAnswer(
                                 "Use plan A.", FIRST_REPLY, list_exchange.AnswerRead.NOT_TRACKED))
                         continue
-                    if failure == "legacy withdrawal":
-                        with patch.object(staff, "caller_identity", return_value=producer.id):
-                            self.assertEqual(the_list.main([*argv[:-1], producer.name]), 1)
-                        self.assertEqual(errors.getvalue(), "the_list: Only the asker can close this question.\n")
+                    if failure == "withdraw filing recovery":
+                        with patch.object(the_list, "write_text_atomic", fail_exchange_write), redirect_stderr(io.StringIO()):
+                            update_registration.withdraw(update_registration.ProducerQuestions(OWNER), title)
                         self.assertEqual(the_list.load(row.keeper, item.id), item)
-                    elif legacy_receipt_failure:
+                        with patch.object(staff, "caller_identity", return_value=KEEPER.id):
+                            self.assertEqual(the_list.main([*argv[:-1], KEEPER.name]), 1)
+                        self.assertEqual(the_list.load(row.keeper, item.id), item)
+                        with redirect_stderr(io.StringIO()) as retry_error:
+                            self.assertEqual(the_list.main(argv), 0, retry_error.getvalue())
+                        self.assertEqual(retry_error.getvalue(), "")
+                        closed = the_list.load(row.keeper, item.id)
+                        self.assertEqual((closed.state, closed.closing_words), (states.CLOSED, words))
+                        answer_sources.file_saved_question(update_registration.read_question_record(source_path), MEMBERS)
+                        self.assertEqual(the_list.load(row.keeper, item.id).closing_words, "Question closed.")
+                    if legacy_receipt_failure:
                         with the_list.lock_exchange_source(key) as locked:
                             receipt = locked.reservation.with_suffix(".saved")
                         original_receipt = receipt.read_bytes()
@@ -1913,7 +1921,8 @@ class AnswerSourceTests(unittest.TestCase):
                         self.assertEqual(notices, [])
                         notice_lock.rmdir()
                     elif failure and failure not in ("producer notice", "closed source", "legacy source details",
-                                                      "caller name in log", "Needs me mark", "unread reply"):
+                                                      "caller name in log", "Needs me mark", "unread reply",
+                                                      "legacy withdrawal", "withdraw filing recovery", "missing asker row"):
                         with self.subTest(step="first close"), patch.object(the_list, "write_text_atomic", fail_exchange_write):
                             self.assertEqual(the_list.main(argv), 1)
                         self.assertEqual(notices, [])
@@ -1931,13 +1940,13 @@ class AnswerSourceTests(unittest.TestCase):
                             self.assertEqual(saved_close, item)
                         if failure == ".pending":
                             saved_source = source_path.read_bytes()
-                            with redirect_stderr(io.StringIO()) as refused_words:
+                            with redirect_stdout(io.StringIO()) as retry_output:
                                 self.assertEqual(the_list.main(["close", "--id", item.id, "--words", "Use plan B.",
-                                                                "--source", "nate"]), 1)
-                            self.assertEqual(refused_words.getvalue(),
-                                             "the_list: The source question is already withdrawn with different closing words.\n")
+                                                                "--source", "nate"]), 0, errors.getvalue())
+                            self.assertEqual(retry_output.getvalue(), f"{item.id} closed with saved words:\n{words}\n")
                             self.assertEqual(source_path.read_bytes(), saved_source)
-                            self.assertEqual(the_list.load(row.keeper, item.id), saved_close)
+                            retried = the_list.load(row.keeper, item.id)
+                            self.assertEqual((retried.state, retried.closing_words), (states.CLOSED, words))
                         if failure == "ordinary recovery":
                             answer_sources.file_saved_question(update_registration.read_question_record(source_path), MEMBERS)
                             self.assertEqual(len(notices), 1)
@@ -1978,10 +1987,11 @@ class AnswerSourceTests(unittest.TestCase):
                             "Two minutes.", READ, list_exchange.AnswerRead.READ))
                     self.assertEqual(the_list.main(argv), 0)
                     self.assertEqual(the_list.load(row.keeper, item.id), closed)
-                    if closer.id == asker.id:
+                    if closer.id == asker.id or failure == "missing asker row":
                         self.assertEqual(notices, [])
                     elif fails_notice_send or failure in (
-                            "closed source", "producer notice", "notice lock failure", ".saved", "ordinary recovery"):
+                            "closed source", "producer notice", "notice lock failure", ".saved", "ordinary recovery",
+                            "legacy withdrawal", "withdraw filing recovery", ".pending"):
                         message = f"{closer.name} closed List item {item.number}: {item.title}\n{source}'s closing words:\n{words}"
                         self.assertEqual(notices, [(asker, message)] * (2 if fails_notice_send else 1))
                         if fails_notice_send:
