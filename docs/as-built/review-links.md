@@ -3333,6 +3333,7 @@ If the source question is missing or the exchange ID or asker differs, ask the L
 If two questions claim the same initial answer, ask the List keeper to resolve which question the reply answers.
 On a retry with a matching receipt, the command syncs the receipt directory before it removes the recovery record.
 The command syncs the directory again to save the removal.
+If this sync fails, the command restores the recovery record with mode `0600`.
 The withdrawal records whether the item was **New** when the close passed authorization.
 The item's producer can retry their own matching saved close in any state.
 The item's producer can also finish a matching close that started in **New**, except for the asker's close of an earlier withdrawal.

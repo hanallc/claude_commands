@@ -4669,7 +4669,7 @@ def _file_locked_exchange_row(source: LockedExchangeSource, store: record_store.
         closed_prompts = tuple(exchange for exchange in candidate if _is_closed_initial_question(exchange))
         if (candidate != safe_history or closing
                 or (closed_prompts and not confirmed_exchanges(key, destination, closed_prompts))):
-            write_text_atomic(pending_path, list_exchange.encode(staged), new_file_mode=0o600)
+            write_bytes_atomic(pending_path, list_exchange.encode(staged).encode(), mode=0o600)
             pending = staged
     if isinstance(row, ExistingExchangeRow) and isinstance(changed, ExistingExchangeRow):
         item = _save_linked_exchanges(store, row.item, changed.item)
@@ -4686,19 +4686,23 @@ def _file_locked_exchange_row(source: LockedExchangeSource, store: record_store.
         sync_folder(reservation.parent)
     if disputed_pending:
         if disputed_pending != pending:
-            write_text_atomic(pending_path, list_exchange.encode(disputed_pending), new_file_mode=0o600)
+            write_bytes_atomic(pending_path, list_exchange.encode(disputed_pending).encode(), mode=0o600)
     else:
         _clear_exchange_journal(pending_path)
     return item
 
 
 def _clear_exchange_journal(path: Path) -> None:
-    with record_store.keep_file_on_error(path):
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            return
+    try:
+        journal = path.read_bytes()
+        path.unlink()
+    except FileNotFoundError:
+        return
+    try:
         sync_folder(path.parent)
+    except OSError:
+        write_bytes_atomic(path, journal, mode=0o600)
+        raise
 
 
 def _filed_question_withdrawal(key: str, exchanges: tuple[list_exchange.FiledExchange, ...],
@@ -9672,8 +9676,10 @@ def _question_close_notice_pending(item: ListItem, reservation: Path, close: upd
     if not _question_close_notice_due(item, close, asker) or members.by_id(asker) is None:
         return False
     receipt, once_key = _question_close_notice_receipt(reservation, close.closed_at)
-    return (record_store.saved_path_exists(receipt.with_suffix(".close-notice-pending"))
-            or not _saved_question_close_notice(receipt, once_key))
+    with suppress(FileNotFoundError):
+        _ = receipt.with_suffix(".close-notice-pending").stat()
+        return True
+    return not _saved_question_close_notice(receipt, once_key)
 
 
 def _notify_question_asker(item: ListItem, reservation: Path,
@@ -9695,7 +9701,7 @@ def _notify_question_asker(item: ListItem, reservation: Path,
             sent = _saved_question_close_notice(receipt, once_key)
             if not sent:
                 # Keep the journal until the notice receipt directory is durable.
-                write_text_atomic(pending, once_key + "\n", new_file_mode=0o600)
+                write_bytes_atomic(pending, (once_key + "\n").encode(), mode=0o600)
                 message = (f"{closer_name} closed List item {item.number}: {item.title}\n"
                            f"{close.source}'s closing words:\n{item.closing_words}")
                 _send_assignment_notice(recipient, message, once_key=once_key)
