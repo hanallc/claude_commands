@@ -1195,6 +1195,39 @@ done
         self.assertIn("Kept claims hold no work", line)
         self.assertEqual({path: path.read_bytes() for path in before}, before)
 
+    def test_kept_claim_counts_fresh_mac_work_after_its_holder_ends(self) -> None:
+        claim = self.claim(working=True)
+        row = mac_idle.read_record(claim)
+        row.update(proc_start="ended-owner", cleanup_pending=True)
+        mac_idle.write_record(claim, row)
+        paths = mac_test.StatePaths(self.paths.mac_state)
+        config = mac_test.read_config()
+        zone = ZoneInfo("UTC")
+
+        def sample(activity: mac_test.MacActivity, now: float) -> None:
+            with (mock.patch.object(mac_test, "check_mac_activity", return_value=activity),
+                  mock.patch.object(mac_test, "utc_now", return_value=datetime.fromtimestamp(now, timezone.utc))):
+                self.assertTrue(mac_test.claim_watch_pass(paths, config))
+
+        with mock.patch.object(mac_idle, "notify_showrunner", return_value=True):
+            sample(mac_test.MacIdle(), 1600)
+            mac_idle.watch_once(self.paths, 1600)
+            self.assertIn("1 claim kept for cleanup", mac_idle.view_alert_line(1600, zone) or "")
+
+            sample(mac_test.MacActive(1, 1), 1660)
+            self.assertIsNone(mac_idle.view_alert_line(1660, zone))
+            mac_idle.watch_once(self.paths, 1660)
+            saved = mac_idle.read_record(self.paths.state / "alert.json")
+            self.assertEqual((saved["state"], saved["since"]), ("busy", 0))
+
+            sample(mac_test.ActivityCheckFailed("no reply"), 1720)
+            self.assertIsInstance(mac_idle.mac_work(self.paths, 1720), mac_idle.NatedevJobOnMac)
+            self.assertEqual(mac_idle.mac_work(self.paths, 1961), mac_idle.FreeMac(1))
+            sample(mac_test.MacActive(1, 1), 2020)
+            self.assertIsInstance(mac_idle.mac_work(self.paths, 2020), mac_idle.NatedevJobOnMac)
+            sample(mac_test.MacActive(1, 0), 2080)
+            self.assertEqual(mac_idle.mac_work(self.paths, 2080), mac_idle.FreeMac(1))
+
     def test_dead_process_claim_is_free_and_live_remote_holder_is_busy(self) -> None:
         _ = self.claim(working=True, remote=False)
         self.assertIsInstance(mac_idle.mac_work(self.paths, 1180), mac_idle.FreeMac)

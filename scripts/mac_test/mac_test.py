@@ -308,6 +308,7 @@ class ActivityCheckFailed:
 
 
 MacActivity = MacActive | MacIdle | ActivityCheckFailed
+MAC_WORK_OBSERVATIONS = "work-observations.json"
 
 
 @dataclass(frozen=True)
@@ -1756,6 +1757,28 @@ def claim_watch_pass(paths: StatePaths, config: MacTestConfig, holds: KeptFenceH
             with transfer_bytes.measure_transfers(traffic[host]):
                 activity[host] = check_mac_activity(config, host)
     now = utc_now()
+    work_path = paths.directory / MAC_WORK_OBSERVATIONS
+    previous_work: dict[str, object] = {}
+    if any(isinstance(answer, ActivityCheckFailed) for answer in activity.values()):
+        try:
+            previous_work = read_json_object(work_path) or {}
+        except StateReadError:
+            pass
+    work: dict[str, object] = {}
+    for claim in claims:
+        answer = activity[claim_host(claim.record, config)]
+        key = claim_state.pending_start_key(claim_state.claim_identity(claim.record))
+        if isinstance(answer, MacActive) and answer.work > 0:
+            work[key] = now.timestamp()
+        elif isinstance(answer, ActivityCheckFailed) and key in previous_work:
+            work[key] = previous_work[key]
+    try:
+        if work:
+            write_json(work_path, work)
+        else:
+            work_path.unlink(missing_ok=True)
+    except OSError as error:
+        print(f"Mac work observation could not be saved: {error}", flush=True)
     for claim in claims:
         host = claim_host(claim.record, config)
         with transfer_bytes.measure_transfers(traffic[host]):

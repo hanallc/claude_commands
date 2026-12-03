@@ -316,11 +316,17 @@ class MacStateUnreadable:
 
 def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
              ) -> NatedevJobOnMac | IdleMac | MacUnreachable | MacStateUnreadable:
-    """Use the claim owner's live rule and its saved work reading; never contact the Mac."""
-    from scripts.mac_test import mac_test
+    """Read saved work before checking claim owners. Do not contact the Mac."""
+    from scripts.mac_test import claim_state, mac_test
 
     try:
         claims = tuple(mac_test.read_claims(mac_test.StatePaths(paths.mac_state)))
+        work = read_record(paths.mac_state / mac_test.MAC_WORK_OBSERVATIONS)
+        for claim in claims:
+            observed = work.get(claim_state.pending_start_key(claim_state.claim_identity(claim.record)))
+            if (mac_idle_alert.nonnegative_time(observed)
+                    and 0 <= now - cast(float, observed) <= mac_idle_alert.read_idle_config().stale_seconds):
+                return NatedevJobOnMac()
         live = tuple(claim for claim in claims
                      if mac_test.run_holds_work(claim.record))
         block = mac_test.read_block(paths.mac_state / "block.json")
