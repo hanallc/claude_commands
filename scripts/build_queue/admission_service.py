@@ -7833,19 +7833,11 @@ done
                     continue
                 hana_gpu = is_hana_gpu_destination(destination)
                 if hana_gpu:
-                    earlier_claim_ids: frozenset[str] = frozenset()
-                    if isinstance(request.run, wire.RunIdentity):
-                        earlier_claim_ids = frozenset(placement.assigned_claim_reference(saved.assignment).claim_id
-                            for saved in self.assignments.values()
-                            if saved.assignment.episode != request.episode
-                            and is_hana_gpu_destination(saved.assignment.destination)
-                            and (earlier := self.placement_requests.get(saved.assignment.episode)) is not None
-                            and earlier.run == request.run)
                     gpu_key = self.placement_host_keys.get((request.episode, destination))
+                    evidence = (self.host_evidence(gpu_key) if gpu_key is not None else
+                        placement.EvidenceNeeded(placement.TARGET_READING_UNAVAILABLE))
                     capacity = hana_gpu_capacity(request.constraints.hana_gpu_region, gpu_grants, policy.gpu_tests.slots,
-                        self.host_evidence(gpu_key) if gpu_key is not None else
-                        placement.EvidenceNeeded(placement.TARGET_READING_UNAVAILABLE),
-                        earlier_claim_ids=earlier_claim_ids)
+                        evidence, earlier_claim_ids=self._earlier_hana_gpu_claim_ids(request, evidence))
                     if not isinstance(capacity, placement.AllowedHost):
                         self.placement_eligibility[request.episode] = tuple(
                             replace(item, eligibility=capacity) if item.destination == destination else item
@@ -7897,6 +7889,23 @@ done
         return replace(inputs, ordered=[(path, row) for path, row in ordered
             if records.waiter_owner(row) in local_order], slots=tuple(self.slots.values()), cargo_folders=cargo_folders,
             pending_remote_starts=frozenset(pending_remote_starts), placement_candidates=named), deferred
+
+    def _earlier_hana_gpu_claim_ids(self, request: wire.PlacementRequest,
+                                   evidence: placement.HostEvidence | placement.EvidenceNeeded) -> frozenset[str]:
+        """Find earlier steps of the same live call that have no pending cleanup."""
+        run, verify = request.run, request.identity.verify
+        if not (isinstance(run, wire.RunIdentity) and isinstance(verify, records.VerifyCall) and self._run_alive(run)):
+            return frozenset()
+        earlier = frozenset(placement.assigned_claim_reference(saved.assignment).claim_id
+            for saved in self.assignments.values()
+            if is_hana_gpu_destination(saved.assignment.destination)
+            and (submitted := self.placement_requests.get(saved.assignment.episode)) is not None
+            and submitted.run == run and isinstance(step := submitted.identity.verify, records.VerifyCall)
+            and (step.verb, step.call, step.total) == (verify.verb, verify.call, verify.total)
+            and step.position < verify.position)
+        if isinstance(evidence, placement.FreshHostEvidence):
+            earlier -= {claim.reference.claim_id for claim in evidence.cleanup_claims}
+        return earlier
 
     def _mac_assignment_allows_handoff(self, saved: records.SavedPlacementAssignment, scope: ClaimScope,
                                        purpose: placement.PlacementPurpose, keys: PlacementEvidenceKeys) -> bool:

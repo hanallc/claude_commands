@@ -88,6 +88,7 @@ class HanaGpuPlacementTests(unittest.TestCase):
                 RepositoryScope("hana", HANA_REPOSITORY), 1)
 
             final = "verify final --target hana-gpu"
+            final_run = fixture.run_owner()
 
             def submit(region: str, *, final_check: bool = False) -> tuple[wire.PlacementRequest, wire.Reply]:
                 fixture.allow_next_start()
@@ -97,7 +98,8 @@ class HanaGpuPlacementTests(unittest.TestCase):
                 constraints = replace(initial.constraints, selection=placement.PinnedHost("hana-gpu"),
                                       candidates=(placement.PlacementCandidate(destination),))
                 if final_check:
-                    local = replace(local, identity=replace(local.identity, verify=records.VerifyCall("final", final, 1, 2)))
+                    local = replace(local, run=final_run,
+                        identity=replace(local.identity, verify=records.VerifyCall("final", final, 1, 2)))
                     constraints = replace(constraints, command=("cargo", "check", "--workspace"))
                 request_file = fixture.root / "request.json"
                 with (mock.patch.object(client, "step_request", return_value=local),
@@ -116,31 +118,50 @@ class HanaGpuPlacementTests(unittest.TestCase):
 
             first, reply = submit("us-east-1", final_check=True)
             self.assertIsInstance(reply, wire.Assignment)
-            first_claim = placement.assigned_claim_reference(cast(wire.Assignment, reply).assignment)
+            first_assignment = cast(wire.Assignment, reply).assignment
+            first_claim = placement.assigned_claim_reference(first_assignment)
             same_region, reply = submit("us-east-1")
             assert isinstance(reply, wire.PlacementWait), reply
             self.assertIsInstance(reply.eligibility[0].eligibility, placement.TemporaryExclusion)
+
+            pending = placement.RetainedCleanupClaim(first_claim, "Cleanup is pending")
+            adopted = placement.AdoptedProviderClaim(first_claim, coordinator_holder(first_assignment),
+                first_assignment.session, destination.host, "fixture")
+            for state, position, claims, cleanup_claims in (
+                ("concurrent step", 1, (), ()),
+                ("cleanup pending", 2, (), (pending,)),
+                ("run ended", 2, (adopted,), ()),
+            ):
+                with self.subTest(state=state):
+                    if state == "run ended":
+                        fixture.end_run(final_run)
+                    fixture.clock.advance(1)
+                    fixture.allow_next_start()
+                    initial = placement_request(fixture)
+                    next_step = replace(initial, run=final_run,
+                        identity=replace(initial.identity, verify=records.VerifyCall("final", final, position, 2)),
+                        constraints=replace(first.constraints, command=initial.constraints.command))
+                    key = fixture.server.host_evidence_key(next_step, destination)
+                    regions = ((first_claim.claim_id, Pinned("us-east-1")),) if claims or cleanup_claims else ()
+                    evidence = placement.HanaGpuHostEvidence(key, fixture.clock.now(), "fixture", ALLOWED_HOST,
+                        claims=claims, cleanup_claims=cleanup_claims, claim_regions=regions)
+                    fixture.provider_evidence[key] = evidence
+                    fixture.server.publish_host_evidence(evidence)
+                    reply, = fixture.connect(next_step).replies()
+                    assert isinstance(reply, wire.PlacementWait), reply
+                    self.assertEqual(reply.eligibility[0].eligibility, placement.TemporaryExclusion("busy"))
+                    if cleanup_claims:
+                        fixture.clock.advance(1)
+                        _ = publish_candidate(fixture, next_step)
+                        reply, = fixture.connect(next_step).replies()
+                        self.assertIsInstance(reply, wire.Assignment)
+                fixture.end_owner(wire.Owner(next_step.owner.pid, next_step.owner.start_time))
+
             _, reply = submit("us-east-2")
             self.assertIsInstance(reply, wire.Assignment)
             over_total, reply = submit("us-west-2")
             assert isinstance(reply, wire.PlacementWait), reply
             self.assertIsInstance(reply.eligibility[0].eligibility, placement.TemporaryExclusion)
-
-            fixture.allow_next_start()
-            initial = placement_request(fixture)
-            next_step = replace(initial, run=first.run,
-                identity=replace(initial.identity, verify=records.VerifyCall("final", final, 2, 2)),
-                constraints=replace(first.constraints, command=initial.constraints.command))
-            with self.subTest(step="nextest with the check grant and retained claim"):
-                key = fixture.server.host_evidence_key(next_step, destination)
-                evidence = placement.HanaGpuHostEvidence(key, fixture.clock.now(), "fixture", ALLOWED_HOST,
-                    cleanup_claims=(placement.RetainedCleanupClaim(first_claim, "Cleanup is pending"),),
-                    claim_regions=((first_claim.claim_id, Pinned("us-east-1")),))
-                fixture.provider_evidence[key] = evidence
-                fixture.server.publish_host_evidence(evidence)
-                reply, = fixture.connect(next_step).replies()
-                self.assertIsInstance(reply, wire.Assignment)
-            fixture.end_owner(wire.Owner(next_step.owner.pid, next_step.owner.start_time))
 
             fixture.end_owner(wire.Owner(first.owner.pid, first.owner.start_time))
             fixture.clock.advance(1)
