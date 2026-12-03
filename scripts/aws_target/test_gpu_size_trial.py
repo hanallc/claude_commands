@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import chdir, contextmanager, redirect_stderr, redirect_stdout, suppress
+from contextlib import chdir, contextmanager, ExitStack, redirect_stderr, redirect_stdout, suppress
 from dataclasses import asdict, replace
 from io import BytesIO, StringIO
 from datetime import UTC, datetime, timedelta
@@ -627,7 +627,11 @@ hashlib.file_digest = slow_archive_checksum
             ('checksum deadline', b'fixture archive', 1, 'The Hana archive checksum reached its deadline'),
             ('test group deadline', b'fixture archive', 124, 'The Hana archive run reached its test deadline'),
         ):
-            with self.subTest(archive_run=mode):
+            with self.subTest(archive_run=mode), ExitStack() as cleanup:
+                calls = folder / 'cargo-invocations'
+                _ = cleanup.callback(calls.unlink, missing_ok=True)
+                _ = cleanup.callback(shutil.rmtree, folder / 'source', ignore_errors=True)
+                _ = cleanup.callback(shutil.rmtree, folder / 'target', ignore_errors=True)
                 progress.unlink(missing_ok=True)
                 finished.unlink(missing_ok=True)
                 archive_path.unlink(missing_ok=True)
@@ -654,7 +658,6 @@ hashlib.file_digest = slow_archive_checksum
                 if mode == 'checksum deadline':
                     with self.assertRaises(ProcessLookupError):
                         os.kill(int((folder / 'archive-checksum-pid').read_text()), 0)
-                calls = folder / 'cargo-invocations'
                 if code == 1:
                     self.assertFalse(calls.exists())
                     self.assertEqual(actual.test_minutes, 0)
@@ -671,9 +674,6 @@ hashlib.file_digest = slow_archive_checksum
                         '--workspace-remap', str(folder / 'source'), '--extract-to', str(folder), '--no-tests', 'fail',
                         '--color', 'never', '--message-format', 'libtest-json', '--message-format-version', '0.1',
                         '--profile', 'ci', '-E', '(group(gpu) | group(gpu-render))'])
-                    calls.unlink()
-                    shutil.rmtree(folder / 'target')
-                shutil.rmtree(folder / 'source')
                 if mode == 'test group deadline':
                     pid = int((folder / 'archive-test-pid').read_text())
                     try:
