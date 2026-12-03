@@ -10,6 +10,7 @@ import math
 import os
 import argparse
 import json
+import re
 import select
 import socket
 import shlex
@@ -875,7 +876,7 @@ _detached_moves: ContextVar[bool] = ContextVar("detached_moves", default=False)
 
 
 class ResumeOutsideMove:
-    """This resume has no move deadline or confirmation."""
+    """This resume has no move confirmation."""
 
 
 class ResumeProcessUnproved:
@@ -887,7 +888,6 @@ _RESUME_PROCESS_UNPROVED = ResumeProcessUnproved()
 
 @dataclass
 class MoveResume:
-    deadline: float
     process: sessions.LiveSessionProcess | ResumeProcessUnproved = _RESUME_PROCESS_UNPROVED
 
 
@@ -1736,32 +1736,81 @@ def _strict_move_liveness(identity: str, deadline: float
 def _resume_liveness(identity: str, *, deadline: float = math.inf,
                      process: sessions.LiveSessionProcess | ResumeProcessUnproved = _RESUME_PROCESS_UNPROVED
                      ) -> sessions.LiveSessionProcess | sessions.SessionNotLive | sessions.SessionLivenessUnknown:
-    """Retry an incomplete registry read within the stop or start deadline."""
+    """Retry an incomplete registry read and read once at the deadline."""
     effective = worker_lifecycle.effective_deadline(deadline)
+    final_read = monotonic() >= effective
     if isinstance(process, sessions.LiveSessionProcess):
         live = session_records.session_liveness_at_process(identity, process, deadline=effective)
+    elif final_read:
+        return _strict_move_liveness(identity, effective)
     else:
         live = (sessions.session_liveness(identity) if deadline == math.inf
                 else sessions.session_liveness(identity, deadline=deadline))
-    if not isinstance(live, sessions.SessionLivenessUnknown) or not live.unreadable_registry:
+    if (final_read or not isinstance(live, sessions.SessionLivenessUnknown)
+            or (not live.unreadable_registry and monotonic() < effective)):
         return live
     delay = sessions.retry_policy().registry_delay_seconds
-    while monotonic() + delay < effective:
-        time.sleep(delay)
-        if monotonic() >= effective:
-            break
+    while True:
+        remaining = effective - monotonic()
+        if remaining > 0:
+            time.sleep(min(delay, remaining))
+        final_read = monotonic() >= effective
         try:
             if isinstance(process, sessions.LiveSessionProcess):
                 observed = session_records.session_liveness_at_process(identity, process, deadline=effective)
+            elif final_read:
+                observed = session_records.session_liveness_once(identity, process_deadline=effective + delay)
             else:
                 observed = _fresh_session_liveness(identity, effective)
         except TimeoutError:
+            if not final_read and monotonic() >= effective:
+                continue
             return live
-        if (effective == math.inf or not isinstance(observed, sessions.SessionLivenessUnknown)
-                or not observed.unreadable_registry):
+        if (final_read or effective == math.inf or not isinstance(observed, sessions.SessionLivenessUnknown)
+                or (not observed.unreadable_registry and monotonic() < effective)):
             return observed
         live = observed
-    return live
+
+
+def _deliver_move_prompt(identity: str, message: str) -> None:
+    """Send an unsent resume message through its normal delivery path."""
+    from scripts.message import send
+
+    address = f"session:{identity}"
+    sender = "shutdown"
+    summary = "account move resume"
+    try:
+        options = send.parse(["--here", "--to", address, "--from", sender, "--summary", summary, "--text", message])
+        try:
+            result = send.send(options._replace(timeout=operation_deadline.remaining(options.timeout)))
+        except send.RecipientNameMissing as error:
+            reason = error.reason
+        else:
+            if result.outcome == "sent":
+                return
+            if result.outcome in ("queued", "kept"):
+                print(f"{identity}: prompt anomaly: resume message {result.outcome}: {result.detail}", file=sys.stderr)
+                return
+            reason = result.detail
+            # send.py returns plain results for these routing failures.
+            routing_failure = reason in (
+                "the Claude registry is unreadable", "the current Claude registry record is unreadable",
+                "cannot list session records", "one or more session records could not be read",
+                f"recipient lookup failed for {address!r}",
+            ) or re.fullmatch(r"the session record of pid [0-9]+ could not be read", reason) is not None
+            if type(result) is not send.Result or result.outcome != "failed" or not routing_failure:
+                print(f"{identity}: prompt anomaly: resume message relay failed: {reason}", file=sys.stderr)
+                return
+        saved = send.Message(address, sender, summary, message, None, stamp=send.sender_stamp(), sent_header="")
+        send.enqueue(saved, reason, send.now(), mailbox=send.ConversationRecipient(send.machine(), identity))
+    except SystemExit as error:
+        reason = f"send.py exited with status {error.code}"
+    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        reason = str(error)
+    else:
+        print(f"{identity}: prompt anomaly: resume message queued: {reason}", file=sys.stderr)
+        return
+    print(f"{identity}: prompt anomaly: resume message relay failed: {reason}", file=sys.stderr)
 
 
 def _start_session(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, account: str, message: str, *,
@@ -1772,6 +1821,9 @@ def _start_session(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, a
     settings = conf.read("shutdown")
     start_seconds = settings.number("start_seconds")
     _ = settings.number("stay_seconds")
+    move_prompt = bool(message) and isinstance(_move_resume.get(), MoveResume)
+    prompt_limit = "opening_prompt_seconds" if move_prompt else "start_seconds"
+    prompt_seconds = settings.number(prompt_limit) if move_prompt else start_seconds
     home = str(_launch_home(entry).path)
     transcript = herdr.SessionTranscript(Path(home), entry["session_id"])
     cursor: herdr.TranscriptCursor | herdr.UnspecifiedPromptTranscript = herdr.UnspecifiedPromptTranscript()
@@ -1784,9 +1836,6 @@ def _start_session(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, a
     operation_deadline.check()
     client.run_in_pane(tab.pane_id, command)
     deadline = worker_lifecycle.effective_deadline(monotonic() + start_seconds)
-    if isinstance(move := _move_resume.get(), MoveResume):
-        deadline = min(deadline, move.deadline)
-        move.deadline = deadline
     while monotonic() < deadline:
         live = _resume_liveness(entry["session_id"], deadline=deadline)
         if not isinstance(live, sessions.SessionNotLive):
@@ -1802,21 +1851,39 @@ def _start_session(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, a
         raise herdr_types.HerdrFailure(live.reason)
     if not message:
         return live
+    began = monotonic()
+    prompt_deadline = worker_lifecycle.effective_deadline(began + prompt_seconds) if move_prompt else deadline
+    expected = entry["session_id"]
     try:
-        identity = wait_for_native_session(client, tab.pane_id, deadline, kind="claude")
+        identity = wait_for_native_session(client, tab.pane_id, prompt_deadline, kind="claude")
     except (OSError, ValueError, subprocess.SubprocessError, herdr_types.HerdrFailure) as error:
-        print(f"{entry['session_id']}: prompt identity anomaly: {error}", file=sys.stderr)
+        if move_prompt:
+            _deliver_move_prompt(expected, message)
+        else:
+            print(f"{expected}: prompt identity anomaly: {error}", file=sys.stderr)
         return live
-    if identity != entry["session_id"]:
-        print(f"{entry['session_id']}: prompt identity anomaly: observed {identity}", file=sys.stderr)
+    if identity != expected:
+        if move_prompt:
+            _deliver_move_prompt(expected, message)
+        else:
+            print(f"{expected}: prompt identity anomaly: observed {identity}", file=sys.stderr)
         return live
     opening = herdr.OpeningPrompt(message, transcript, cursor=cursor)
-    allowed = operation_deadline.remaining(start_seconds)
-    began = monotonic()
-    outcome = client.submit_opening_prompt(tab.pane_id, opening, launched_at, int(allowed * 1000))
+    if move_prompt:
+        budget = max(0.0, prompt_deadline - began)
+        allowed = max(0.0, prompt_deadline - monotonic())
+    else:
+        budget = allowed = operation_deadline.remaining(prompt_seconds)
+        began = monotonic()
+    outcome = (client.submit_opening_prompt(tab.pane_id, opening, launched_at, int(allowed * 1000)) if allowed > 0
+               else herdr.PromptNotSubmitted("opening prompt deadline elapsed", state="not_sent"))
     if isinstance(outcome, herdr.PromptNotSubmitted):
-        _record_start_spent(start_seconds, allowed, began, f"resume message to session {identity}: not confirmed")
-        print(f"{identity}: prompt anomaly: {outcome.reason}", file=sys.stderr)
+        limit_stops.record_spent(limit_stops.ConfigLimit("shutdown", prompt_limit), prompt_seconds, budget,
+                                 monotonic() - began, f"resume message to session {identity}: not confirmed")
+        if move_prompt and outcome.state == "not_sent":
+            _deliver_move_prompt(identity, message)
+        else:
+            print(f"{identity}: prompt anomaly: {outcome.reason}", file=sys.stderr)
     return live
 
 
@@ -2895,6 +2962,22 @@ def _record_move_outcome(request: moves.RequestedMove, result: ClaudeUp | StopFa
         print(f"{identity}: move log anomaly: {error}", file=sys.stderr)
 
 
+def _confirm_move_stay(result: ClaudeUp, live: sessions.LiveSessionProcess, deadline: float,
+                       requester: str, why: str) -> ClaudeUp | ResumeFailed:
+    """Check whether the confirmed process stays live."""
+    identity = result.session_id
+    try:
+        started = live.started if isinstance(live.started, str) else session_records.process_start_before(live.pid, deadline)
+        if not started:
+            print(f"{identity}: move confirmation anomaly: process start is unavailable for pid {live.pid}", file=sys.stderr)
+            return result
+        failure = _check_stay(identity, result.pane_id, result.account, live.pid, started, requester, why)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"{identity}: move confirmation anomaly: {error}", file=sys.stderr)
+        return result
+    return ResumeFailed(identity, failure) if failure else result
+
+
 def _confirm_move_start(result: ClaudeUp, requester: str, why: str) -> ClaudeUp | ResumeFailed:
     """Keep the existing stay observation inside the move's outcome."""
     identity = result.session_id
@@ -2902,48 +2985,51 @@ def _confirm_move_start(result: ClaudeUp, requester: str, why: str) -> ClaudeUp 
     if isinstance(account, note_file.NumberedAccountLabel) and account.tool == "codex":
         observed = running_on_account(identity, result.pane_id, kind="codex")
         if isinstance(observed, ClaudeUp) and observed.account == result.account and isinstance(observed.pid, int):
-            failure = _check_stay(identity, result.pane_id, result.account, observed.pid,
-                                  sessions.process_start(observed.pid) or "", requester, why)
-            return ResumeFailed(identity, failure) if failure else result
+            return _confirm_move_stay(result, sessions.LiveSessionProcess(observed.pid),
+                                      worker_lifecycle.effective_deadline(), requester, why)
         reason = (observed.reason if isinstance(observed, ResumeFailed) else
                   f"Codex did not start on {result.account}")
         failure = _early_exit(identity, result.pane_id, result.account, 0.0,
                               requester=requester, why=why, failure=reason)
         return ResumeFailed(identity, failure)
     scope = _move_resume.get()
-    deadline = _move_lookup_deadline(scope.deadline if isinstance(scope, MoveResume) else math.inf)
     process: sessions.LiveSessionProcess | ResumeProcessUnproved = _RESUME_PROCESS_UNPROVED
+    proved = False
     if isinstance(result.pid, int):
         if isinstance(scope, MoveResume) and isinstance(scope.process, sessions.LiveSessionProcess) and scope.process.pid == result.pid:
             process = scope.process
+            proved = True
         else:
             process = sessions.LiveSessionProcess(result.pid)
-    with operation_deadline.within(deadline):
-        live = _resume_liveness(identity, process=process)
+    deadline = math.inf
+    try:
+        with worker_lifecycle.operation_deadline(timeout=conf.read("shutdown").number("start_seconds")) as deadline:
+            live = _resume_liveness(identity, process=process)
+    except (OSError, ValueError) as error:
+        live = sessions.SessionLivenessUnknown(str(error))
     if isinstance(live, sessions.SessionLivenessUnknown):
+        if proved:
+            print(f"{identity}: move confirmation anomaly: {live.reason}", file=sys.stderr)
+            return result
         return ResumeFailed(identity, live.reason)
     if isinstance(live, sessions.LiveSessionProcess):
-        started = live.started if isinstance(live.started, str) else session_records.process_start_before(live.pid, deadline)
-        if not started:
-            return ResumeFailed(identity, f"process start is unavailable for pid {live.pid}")
-        failure = _check_stay(identity, result.pane_id, result.account, live.pid, started, requester, why)
-    else:
-        failure = _early_exit(identity, result.pane_id, result.account, 0.0, requester=requester, why=why)
+        return _confirm_move_stay(result, live, deadline, requester, why)
+    failure = _early_exit(identity, result.pane_id, result.account, 0.0, requester=requester, why=why)
     return ResumeFailed(identity, failure) if failure else result
 
 
 def _resume_move(identity: str, target: str, requester: str, why: str, began: float,
                  client: herdr.Herdr, deadline: float) -> ResumeResult:
-    token = _move_resume.set(MoveResume(deadline))
+    token = _move_resume.set(MoveResume())
     try:
-        try:
-            with operation_deadline.within(deadline):
+        with operation_deadline.within(deadline):
+            try:
                 result = (resume(identity, why=why, to=target, requester=requester, client=client) if requester else
                           resume(identity, why=why, to=target, client=client))
-        except Exception as error:
-            result = ResumeFailed(identity, str(error))
-        if isinstance(result, ClaudeUp):
-            return _confirm_move_start(replace(result, elapsed_seconds=monotonic() - began), requester, why)
+            except Exception as error:
+                result = ResumeFailed(identity, str(error))
+            if isinstance(result, ClaudeUp):
+                return _confirm_move_start(replace(result, elapsed_seconds=monotonic() - began), requester, why)
         reason = "session has no tab after stop" if isinstance(result, SessionNotFound) else result.reason
         _ = _early_exit(identity, "", target, 0.0, requester=requester, why=why, failure=reason)
         return result

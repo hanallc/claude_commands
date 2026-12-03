@@ -263,19 +263,18 @@ class MemoryHoverTests(unittest.TestCase):
             (limits_view.RepositoryRow("repo:example", natedev=cell),
              limits_view.RepositoryRow("hana", natedev=hana, mac=limits_view.Cell(waits=waits))), False, {})
         keys = ("limit:cell:natedev:repo:example", "limit:machine:natedev", "limit:metric:natedev:disk",
-                "limit:cell:natedev:hana", "limit:machine:mac", "limit:cell:mac:hana")
-        rendered, tooltip, heading, metric, hana_tip, mac_tip, mac_wait_tip = cast(list[str], self.page_expression("""(() => {
+                "limit:cell:natedev:hana", "limit:machine:mac", "limit:cell:mac:hana",
+                "limit:gpu:natedev:hana GPU tests")
+        rendered, tooltip, heading, metric, hana_tip, mac_tip, mac_wait_tip, gpu_tip = cast(list[str], self.page_expression("""(() => {
             renderBuildLimits(data.build_limits);
             return [$('build-limits-content').innerHTML, ...data.keys.map(key => pageTooltipHtml(key, data))];
         })()""", {"build_limits": snapshot_codec.snapshot_value(section), "keys": keys}, limits=True))
         table = ElementTree.fromstring(f"<root>{rendered}</root>")
         detail = table.find(f".//td[@data-tip='{keys[0]}']/span")
         assert detail is not None
-        self.assertEqual([mark.get("class") for mark in detail.findall("span/{http://www.w3.org/2000/svg}svg")],
-                         ["lucide lucide-loader-circle", "lucide lucide-hourglass"])
-        self.assertEqual([mark.get("class") for mark in detail.findall("span/span")],
-                         ["build-limit-mark free", "build-limit-mark line", None])
-        self.assertEqual(detail.findtext("span[2]"), "1 of 2")
+        self.assertIsNotNone(detail.find(".//span[@data-lane-mark='run']/{http://www.w3.org/2000/svg}svg"))
+        self.assertEqual(detail.findtext(".//span[@class='build-limit-value']"), "2")
+        self.assertEqual(len(detail.findall(".//button[@disabled]")), 2)
         self.assertNotIn("Test two", rendered)
         self.assertNotIn("wait for space", rendered)
         pending = table.find(f".//td[@data-tip='{keys[5]}']/span/span[@data-wait-count='2']")
@@ -283,11 +282,9 @@ class MemoryHoverTests(unittest.TestCase):
         self.assertEqual(pending.findtext("span"), "2")
         self.assertEqual([icon.get("class") for icon in pending.findall("{http://www.w3.org/2000/svg}svg")],
                          ["lucide lucide-hourglass"])
-        gpu = table.find(f".//td[@data-tip='{keys[3]}']/span/span[@class='build-limit-chip build-limit-gpu']")
+        gpu = table.find(f".//td[@data-tip='{keys[6]}']")
         assert gpu is not None
-        self.assertEqual(gpu.findtext("span"), "0 of 2")
-        self.assertEqual(len(table.findall(".//tbody//{http://www.w3.org/2000/svg}svg[@class='lucide lucide-microchip']")), 1)
-        self.assertIsNone(table.find(".//thead//{http://www.w3.org/2000/svg}svg[@class='lucide lucide-microchip']"))
+        self.assertEqual(gpu.findtext(".//span[@class='build-limit-value']"), "2")
         self.assertIsNotNone(table.find(".//th[@data-tip='limit:machine:mac']"))
         for value in (tooltip, heading, metric, mac_wait_tip):
             column = ElementTree.fromstring(value)
@@ -299,7 +296,7 @@ class MemoryHoverTests(unittest.TestCase):
         self.assertIn("Build &lt;one&gt;", tooltip)
         self.assertNotIn("Build &lt;one&gt;", rendered)
         self.assertIn("Verify runs", hana_tip)
-        self.assertIn("The GPU limit applies to tests for this repository on natedev.", hana_tip)
+        self.assertIn("The GPU limit applies to tests for this repository on natedev.", gpu_tip)
         self.assertIn("A Mac claim has no repository name that this page can show.", mac_tip)
 
     def test_decoded_work_names_match_the_table_chart_and_hover(self) -> None:
@@ -643,6 +640,17 @@ class MemoryHoverTests(unittest.TestCase):
         })()""", page))
         self.assertEqual(rows[0]["label"], "handler · nextest")
         self.assertNotIn("Showrunner", [field["label"] for field in rows])
+
+    def test_running_machine_shows_the_feed_value(self) -> None:
+        reading = {"total": 64, "read_at": 200, "walk": [
+            {"name": "gpu", "kind": "cloud", "machine": "hana-gpu", "machine_name": "g6.2xlarge"},
+            {"name": "cpu", "kind": "cloud", "machine": "aws-hana", "machine_name": "—"},
+            {"name": "fixture", "kind": "cloud", "machine": "aws", "machine_name": "Feed value"},
+            {"name": "mac", "kind": "mac-build", "machine": "mac", "machine_name": "Mac"}]}
+        rendered = self.page_expression("(renderWalk(data), $('walk').innerHTML)", reading, walk=True)
+        table = ElementTree.fromstring(f"<root>{rendered}</root>")
+        cells = table.findall(".//td[@class='machine-label']/span")
+        self.assertEqual([cell.text for cell in cells], ["g6.2xlarge", "—", "Feed value", "Mac"])
 
     def test_older_same_name_rows_omit_a_filtered_showrunner(self) -> None:
         cases: tuple[tuple[str, dict[str, object]], ...] = (
@@ -2326,7 +2334,7 @@ document.querySelector('#result').textContent = JSON.stringify(
             with self.subTest(state=state):
                 reading = {"total": 64, "read_at": 200, "walk": [{
                     "name": "phases: test affected", "title": {"unit": "phases", "step": "test affected"},
-                    "caller": "phases", "machine": "mac-linux", "started_at": 100,
+                    "caller": "phases", "machine": "mac-linux", "machine_name": "Mac", "started_at": 100,
                     "used": {"kind": "RunUseUnavailable", "reason": "remote memory is unavailable"},
                     "progress": {"kind": "NoProgress"}, **guest}]}
                 table, tip = cast(tuple[str, str], self.page_expression(

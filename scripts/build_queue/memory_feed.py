@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import html
 import importlib
+import io
 import json
 import os
 import re
@@ -20,7 +21,7 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, tzinfo
 from decimal import Decimal
@@ -49,16 +50,17 @@ from scripts.build_queue import admission_code
 # Preserve the schema check across the imports below.
 ADMISSION_VERSION_AT_IMPORT = admission_code.admission_code_version(installed.code_root / "scripts")
 
-from scripts.aws_target import gate_dispatch, ledger, run_cost
-from scripts.aws_target.config import money
+from scripts.aws_target import gate_dispatch, gpu_size_trial, hana_box, ledger, remote, run_cost
+from scripts.aws_target.config import account_settings_path, default_gate_types, money
 from scripts.aws_target.daily_limit import OutsideDailyLimit, command_daily_limit
+from scripts.aws_target.gate_pin import BOX_TYPE_FLAG, Pinned, command_pin
 from scripts.buildlog import aws_costs, charts, cost_actions, index, mac_idle, mac_idle_alert, machine_facts, parse
 from scripts.buildlog.store import host_name, root
 from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import remote_use, rustc_cpu
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue import cloud_progress, limits_view, person_actions, placement, program_memory_feed, queue_snapshot
-from scripts.build_targets import targets
+from scripts.build_targets import build_targets, targets
 from scripts.build_targets.mac_linux import TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_service, head_facts, kill_action, queue_view
@@ -92,7 +94,7 @@ from scripts.lib.proc_text import read_proc_text
 from scripts.lib.user_zone import user_zone
 from scripts.mac_test import claim_state
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
-from scripts.review_links import console_theme, page_frame, review_link
+from scripts.review_links import console_theme, page_frame, review_link, setting_controls
 from scripts.review_links import staff_names
 
 if TYPE_CHECKING:
@@ -355,7 +357,7 @@ def page_document(interval_seconds: float) -> str:
             .replace("__MEMORY_FEED_INTERVAL_SECONDS__", json.dumps(interval_seconds)))
     # The Kill send uses the console held send, so the page needs heldFetch even with no New item dialog.
     held_send = f'<script>{page_frame.HELD_SEND_SCRIPT}</script>'
-    return page.replace('</head>', staff_names.script({}) + held_send + '</head>', 1)
+    return page.replace('</head>', staff_names.script({}) + held_send + setting_controls.REQUEST_ASSET + '</head>', 1)
 
 
 page_html = page_document
@@ -706,6 +708,9 @@ class PageOwnerLabels(TypedDict):
 LOCAL_TARGET = "natedev"
 MAC_TARGET = "mac"
 TARGET_WORDS = {MAC_TARGET: "Mac"}
+HANA_CPU_MACHINES = {"hana-aws", "aws-hana"}
+AWS_MACHINE_TARGETS = {"aws", "claude-aws", "hana-gpu", *HANA_CPU_MACHINES}
+EC2_INSTANCE_TYPE = re.compile(r"[a-z0-9-]+\.(?:nano|micro|small|medium|large|[0-9]*xlarge|metal(?:-[0-9]+xl)?)")
 
 
 @dataclass(frozen=True)
@@ -725,9 +730,33 @@ def running_cost_state(admission: Path, _stamp: conf.ConfigurationStamp
 
 @lru_cache(maxsize=1)
 def running_cost_bookings(directory: Path, _stamp: conf.ConfigurationStamp) -> tuple[ledger.GateReservation, ...]:
-    """Read running bookings for this version of the cost ledger."""
+    """Read open bookings for this version of the cost ledger."""
     return tuple(row for row in ledger.CostLedger(directory).read_snapshot().gate_reservations
-                 if isinstance(row.state, ledger.GateRunning))
+                 if isinstance(row.state, (ledger.GateLaunchPending, ledger.GateRunning)))
+
+
+@lru_cache(maxsize=1)
+def gpu_runner_parser() -> argparse.ArgumentParser:
+    return build_targets.parser()
+
+
+def gpu_runner_type(holder: placement.ClaimHolderIdentity) -> str:
+    """Read the GPU runner type from the recorded process lifetime."""
+    try:
+        argv = read_proc_text(PROC / str(holder.pid) / "cmdline").removesuffix("\0").split("\0")
+    except OSError:
+        return ""
+    if process_start.proc_table_start(holder.pid, PROC) != process_start.Started(holder.start_time):
+        return ""
+    for index, word in enumerate(argv[:-1]):
+        if Path(word).name == "build_targets.py" and argv[index + 1] == "run-hana-gpu":
+            with redirect_stderr(io.StringIO()):
+                try:
+                    args = gpu_runner_parser().parse_args(argv[index + 1:], namespace=build_targets.CliArguments())
+                except SystemExit:
+                    return ""
+            return args.box_type.strip()
+    return ""
 
 
 @dataclass(frozen=True)
@@ -759,12 +788,13 @@ class RunningAwsPrices:
             return ()
 
     def assignment(self, step: admission_records.RunningStep, target: str,
-                   provider: Literal["scaler", "ssh"]) -> admission_records.SavedPlacementAssignment | None:
+                   provider: Literal["scaler", "ssh"]
+                   ) -> tuple[admission_records.SavedPlacementAssignment, wire.PlacementRequest] | None:
         run = step.owner_run
         if not isinstance(run, LiveBuildRun) or not isinstance(state := self.state, admission_service.ServiceState):
             return None
         owner = wire.RunIdentity(run.pid, run.start_time)
-        matches: list[admission_records.SavedPlacementAssignment] = []
+        matches: list[tuple[admission_records.SavedPlacementAssignment, wire.PlacementRequest]] = []
         for episode, key in state.current_assignments.items():
             saved = state.assignments[key]
             request = state.placement_requests.get(episode)
@@ -777,71 +807,125 @@ class RunningAwsPrices:
                     and (request.identity.folder or request.profile.worktree) == step.folder
                     and isinstance(saved.permission, placement.PermissionConsumed)
                     and saved.permission.consumed_at == step.started_at):
-                matches.append(saved)
+                matches.append((saved, request))
         return matches[0] if len(matches) == 1 else None
 
-    def scaler(self, step: admission_records.RunningStep, target: str) -> RunningMachineFields:
-        saved = self.assignment(step, target, "scaler")
-        if saved is None:
+    @cached_property
+    def default_gate_types(self) -> tuple[str, ...]:
+        try:
+            return tuple(dict.fromkeys(default_gate_types(conf.read_or_repository("cloud_gate"))))
+        except conf.Unusable:
+            return ()
+
+    @cached_property
+    def deployed_gate_variants(self) -> tuple[run_cost.GateLaunchVariant, ...]:
+        try:
+            return run_cost.read_deployed_gate_variants(self.directory, self.default_gate_types, "")
+        except RecursionError:
+            return ()
+
+    def requested_gate(self, command: Sequence[str]) -> RunningMachineFields:
+        if not command:
             return {}
+        pin = command_pin(command)
+        if isinstance(pin.box_type, Pinned):
+            return {"machine_name": pin.box_type.value}
+        types = self.default_gate_types
+        if len(types) > 1:
+            types = tuple(dict.fromkeys(row.instance_type for row in self.deployed_gate_variants if pin.admits(row)))
+        return {"machine_name": types[0]} if len(types) == 1 else {}
+
+    def scaler(self, step: admission_records.RunningStep, target: str) -> RunningMachineFields:
+        match = self.assignment(step, target, "scaler")
+        if match is None:
+            return {}
+        saved, request = match
         claim = placement.assigned_claim_reference(saved.assignment)
         journal = gate_dispatch.GateDispatchJournal(self.admission / f"aws-gate-{claim.claim_id}.json")
         try:
             dispatch = journal.read()
         except (OSError, ValueError, KeyError, TypeError):
-            return {}
-        if (dispatch.state != "prelaunch" or dispatch.binding.claim != claim
-                or dispatch.holder != saved.holder or not dispatch.folders):
-            return {}
-        return self.launched(dispatch.folders[-1], dispatch.binding.directory)
+            return self.requested_gate(request.constraints.command)
+        if (dispatch.state == "prelaunch" and dispatch.binding.claim == claim
+                and dispatch.holder == saved.holder and dispatch.folders
+                and (fields := self.gate_box(dispatch.folders[-1], dispatch.binding.directory))):
+            return fields
+        return self.requested_gate(request.constraints.command)
 
     def gpu(self, step: admission_records.RunningStep) -> RunningMachineFields:
-        saved = self.assignment(step, "hana-gpu", "ssh")
-        if saved is None:
-            return {}
-        from scripts.aws_target import gpu_size_trial
+        match = self.assignment(step, "hana-gpu", "ssh")
+        if match is not None:
+            saved, _request = match
+            claim = placement.assigned_claim_reference(saved.assignment)
+            trial = gpu_size_trial.trial_root() / claim.claim_id
+            if fields := self.gpu_box_fields(trial, claim.claim_id):
+                return fields
+            try:
+                request = gpu_size_trial.read_json(trial / "request.json")
+                sizes = gpu_size_trial.string_list(ledger.mapping(request.get("hana_nextest")).get("instance_types"))
+                size, = sizes
+                if EC2_INSTANCE_TYPE.fullmatch(size):
+                    return {"machine_name": size}
+            except (OSError, ValueError, RecursionError):
+                pass
+            if isinstance(saved.holder, placement.ClaimHolderIdentity) and (size := gpu_runner_type(saved.holder)):
+                return {"machine_name": size}
 
-        claim = placement.assigned_claim_reference(saved.assignment)
-        trial = gpu_size_trial.trial_root() / claim.claim_id
+        if isinstance(step.verify, admission_records.VerifyCall):
+            try:
+                call = command_parts(shlex.split(step.verify.call))
+            except ValueError:
+                return {}
+            for option in call["lists"]:
+                if option["flag"] == BOX_TYPE_FLAG:
+                    return {"machine_name": option["values"][-1]}
+            for flag, size in call["options"]:
+                if flag == BOX_TYPE_FLAG:
+                    return {"machine_name": size}
+        return {}
+
+    def gpu_box_fields(self, trial: Path, claim_id: str) -> RunningMachineFields:
+        """Read the box named by the online selection or its running booking."""
         fallback: ledger.GateReservation | None = None
         try:
-            online_path = trial / "online.json"
-            if online_path.is_file():
-                online = gpu_size_trial.read_json(online_path)
-                size, = gpu_size_trial.string_list(online.get("types"))
-                if online.get("trial") != claim.claim_id:
-                    return {}
-                attempt = gpu_size_trial.online_gpu_attempt_id(online, size)
-            else:
-                fallback, = (row for row in self.bookings if isinstance(row.trial, ledger.GateTrialBudget)
-                             and row.trial.trial_id == claim.claim_id)
+            try:
+                online = gpu_size_trial.read_json(trial / "online.json")
+            except FileNotFoundError:
+                fallback, = (row for row in self.bookings if isinstance(row.state, ledger.GateRunning)
+                             and isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == claim_id)
                 size, attempt = fallback.instance_type, fallback.attempt
-            if Path(size).name != size or size in ("", ".."):
+            else:
+                if online.get("trial") != claim_id:
+                    return {}
+                size, = gpu_size_trial.string_list(online.get("types"))
+                attempt = gpu_size_trial.online_gpu_attempt_id(online, size)
+            if not EC2_INSTANCE_TYPE.fullmatch(size):
                 return {}
-            box = gpu_size_trial.gpu_box(trial, claim.claim_id, size, attempt)
-            request = gpu_size_trial.read_json(box / "request.json")
-            fields: RunningMachineFields = {"machine_name": ledger.text(request, "instance_type")}
+            box = gpu_size_trial.gpu_box(trial, claim_id, size, attempt)
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             return {}
+
+        fields: RunningMachineFields = {"machine_name": size}
         try:
             launch = gpu_size_trial.read_json(box / "launch.json")
             region = ledger.text(launch, "region")
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
-            return fields if fallback is None else {}
+            return fields
         instance = launch.get("instance")
         if fallback is not None:
-            if (request.get("attempt") != fallback.attempt or fields["machine_name"] != fallback.instance_type
-                    or region != fallback.region or not isinstance(fallback.state, ledger.GateRunning)
+            if (not isinstance(fallback.state, ledger.GateRunning) or region != fallback.region
                     or instance and instance != fallback.state.instance_id):
-                return {}
+                return fields
             instance = fallback.state.instance_id
         if not isinstance(instance, str) or not instance:
             instance = next((row.state.instance_id for row in self.bookings
-                if isinstance(row.state, ledger.GateRunning) and row.attempt == request.get("attempt")
+                if isinstance(row.state, ledger.GateRunning) and row.attempt == attempt
                 and row.region == region and isinstance(row.trial, ledger.GateTrialBudget)
-                and row.trial.trial_id == claim.claim_id), "")
+                and row.trial.trial_id == claim_id), "")
         if instance:
             fields["launch"] = self.launch_timing(region, instance, launch.get("launched_at"))
+            if isinstance(launched_size := launch.get("instance_type"), str) and EC2_INSTANCE_TYPE.fullmatch(launched_size):
+                fields["machine_name"] = launched_size
         try:
             price = ledger.mapping(launch.get("spot_price"))
             rate = money(str(price.get("usd_per_hour")))
@@ -852,17 +936,17 @@ class RunningAwsPrices:
                                 "source": ledger.SAVED_SPOT_PRICE, "zone": zone}
         return fields
 
-    def legacy(self, cloud: wire.CloudRow) -> RunningMachineFields:
+    def legacy(self, cloud: wire.CloudRow, command: Sequence[str]) -> RunningMachineFields:
         if not isinstance(state := self.state, admission_service.ServiceState):
-            return {}
+            return self.requested_gate(command)
         sidecars = {row.sidecar for row in state.reservations.values()
                     if isinstance(row.place, wire.CloudPlace) and row.owner == cloud.owner and row.sidecar}
         if len(sidecars) != 1:
-            return {}
+            return self.requested_gate(command)
         workers: list[tuple[Path, str]] = []
         for row in self.bookings:
             if (row.placement_claim or not isinstance(row.owner, ledger.GateWorkerOwner)
-                    or not isinstance(row.state, ledger.GateRunning)):
+                    or not isinstance(row.state, (ledger.GateLaunchPending, ledger.GateRunning))):
                 continue
             argv = live_process_arguments(PROC / str(row.owner.pid), row.owner.start)
             if not isinstance(argv, list) or "--sidecar" not in argv or "--worker" not in argv:
@@ -870,13 +954,50 @@ class RunningAwsPrices:
             sidecar = argv[argv.index("--sidecar") + 1:][:1]
             folder = argv[argv.index("--worker") + 1:][:1]
             if sidecar and sidecar[0] in sidecars and folder == [row.owner.folder]:
-                workers.append((Path(row.owner.folder), row.state.instance_id))
-        if len(workers) != 1:
-            return {}
-        folder, instance = workers[0]
-        return self.launched(folder, self.directory, expected_instance=instance)
+                instance = row.state.instance_id if isinstance(row.state, ledger.GateRunning) else ""
+                workers.append((Path(row.owner.folder), instance))
+        if len(workers) == 1:
+            folder, instance = workers[0]
+            if fields := self.gate_box(folder, self.directory, expected_instance=instance):
+                return fields
+        return self.requested_gate(command)
 
-    def launched(self, folder: Path, directory: Path, *, expected_instance: str = "") -> RunningMachineFields:
+    @cached_property
+    def hana_setup(self) -> dict[str, object]:
+        try:
+            return remote.read_record(self.directory / "hana" / "setup.json")
+        except (OSError, ValueError, RecursionError):
+            return {}
+
+    @cached_property
+    def hana_lifecycle(self) -> hana_box.HanaLifecycleEvidence | hana_box.HanaUnprovisioned:
+        controller = hana_box.HanaController(self.directory, account_settings_path(),
+                                             conf.path("hana_aws"), hana_box.ProviderNotInstalled())
+        try:
+            return controller.read_saved_lifecycle()
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            return hana_box.HanaUnprovisioned()
+
+    def hana_cpu(self, step: admission_records.RunningStep) -> RunningMachineFields:
+        """Use the setup type when the row identifies the provisioned instance."""
+        size, instance = self.hana_setup.get("instance_type"), self.hana_setup.get("instance")
+        if not isinstance(size, str) or not isinstance(instance, str) or not instance:
+            return {}
+        evidence = step.execution
+        if isinstance(evidence, execution_identity.ObservedExecution) and isinstance(
+                observed := evidence.identity, execution_identity.CloudExecution):
+            return {"machine_name": size} if observed.instance == instance else {}
+        match = self.assignment(step, "hana-aws", "ssh")
+        if match is not None and isinstance(lifecycle := self.hana_lifecycle, hana_box.HanaLifecycleEvidence):
+            saved, _request = match
+            claim = placement.assigned_claim_reference(saved.assignment)
+            if (lifecycle.deployment.instance == instance
+                    and lifecycle.deployment.deployment == self.hana_setup.get("deployment")
+                    and any(work.execution == claim.claim_id and work.active for work in lifecycle.claims)):
+                return {"machine_name": size}
+        return {}
+
+    def gate_box(self, folder: Path, directory: Path, *, expected_instance: str = "") -> RunningMachineFields:
         try:
             outcome_path = folder / "outcome.json"
             if outcome_path.is_file():
@@ -884,12 +1005,19 @@ class RunningAwsPrices:
                 if outcome.get("status") != "pending":
                     return {}
             launch = ledger.mapping(cast(object, json.loads((folder / "launch.json").read_text())))
+            if not launch.get("instance") and not expected_instance:
+                if "arguments" in launch:
+                    size = ledger.text(ledger.mapping(launch["arguments"]), "InstanceType")
+                else:
+                    variants = ledger.rows(launch, "variants")
+                    size = ledger.text(variants[ledger.nonnegative_integer(launch, "variant")], "instance_type")
+                return {"machine_name": size}
             instance = ledger.text(launch, "instance")
             if not instance or expected_instance and expected_instance != instance:
                 return {}
             size = ledger.text(ledger.mapping(launch["arguments"]), "InstanceType")
             region, zone = ledger.text(launch, "region"), ledger.text(launch, "zone")
-        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
             return {}
         fields: RunningMachineFields = {"machine_name": size} if size else {}
         if not region:
@@ -1088,13 +1216,8 @@ def step_target_notes(step: admission_records.WaitingStep | admission_records.Ru
 
 def assigned_scaler_run(step: admission_records.RunningStep) -> ScalerRun | None:
     """Name the scaler target that holds the started step."""
-    if step.started_at <= 0 or not step.assignment_host:
-        return None
-    for candidate in step.placement_candidates:
-        destination = candidate.destination
-        if destination.provider == "scaler" and step.assignment_host in (destination.target, destination.host):
-            return {"target": destination.target}
-    return None
+    target = limits_view.running_scaler_target(step)
+    return {"target": target} if target else None
 
 
 def mac_only_route(route: target_config.StepRoute, routes: target_availability.MacRoutes) -> bool:
@@ -3192,6 +3315,27 @@ def tool_group_children(path: Path) -> list[Path]:
         return []
 
 
+def read_lane_settings() -> dict[str, dict[str, limits_view.LaneSetting]]:
+    """Reuse the cell map until the live file changes."""
+    path = conf.path(limits_view.ADMISSION_SETTINGS)
+    stamp = conf.file_stamp(path)
+    if isinstance(stamp, conf.ConfigurationStamp):
+        try:
+            return configured_lane_settings(path, stamp)
+        except conf.Unusable:
+            pass
+    return {}
+
+
+@lru_cache(maxsize=1)
+def configured_lane_settings(path: Path, stamp: conf.ConfigurationStamp) -> dict[str, dict[str, limits_view.LaneSetting]]:
+    """Build the map from the stamped version of the live file."""
+    config = conf.read(path, load=conf.read_bytes)
+    if config.stamp != stamp or not isinstance(config.settings, dict):
+        raise conf.Unusable("The lane settings file is unavailable or changed during the read.")
+    return limits_view.lane_settings(config)
+
+
 def direct_test_time_limit_seconds() -> float | None:
     """Check the live configuration stamp before reading the CPU limit."""
     path = conf.path("test_times")
@@ -4535,7 +4679,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     guest_placements.add(step.mac_placement)
             elif scaler is not None:
                 remote_row["scaler_run"] = scaler
-                remote_row.update(aws_prices.scaler(step, scaler["target"]))
+                remote_row = {**remote_row, **aws_prices.scaler(step, scaler["target"])}
                 if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.used, int):
                     remote_row["read_at"] = step.remote_use.at
                 if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(box_cpu := step.remote_use.cpu,
@@ -4554,8 +4698,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             elif not step.mac_placement and (step.started_at > 0
                     or isinstance(step.execution, execution_identity.ObservedExecution)):
                 remote_row["assignment_target"] = step.assignment_target or step.assignment_host
-                if remote_row["machine"] == "hana-gpu":
-                    remote_row.update(aws_prices.gpu(step))
+                if remote_row["machine"] == "hana-gpu" or remote_row["assignment_target"] == "hana-gpu":
+                    remote_row = {**remote_row, **aws_prices.gpu(step)}
+                elif (remote_row["machine"] in HANA_CPU_MACHINES
+                      or remote_row["assignment_target"] in HANA_CPU_MACHINES):
+                    remote_row = {**remote_row, **aws_prices.hana_cpu(step)}
             if reference := gate_kill_reference(step):
                 remote_row["kill_ref"] = reference
             if (remote_row.get("guest_run") or remote_row.get("guest_unconfirmed")
@@ -4844,7 +4991,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     "runs_on": CLOUD_RUNS_ON, "because": gate_reasons or "natedev when AWS cannot start", "targets": ["aws"]}
             else:
                 work_rows.append({**values, "started_at": cloud.started_at or cloud.since,
-                                  "run_folder": RunFolderNotReported(), **aws_prices.legacy(cloud)})
+                                  "run_folder": RunFolderNotReported(),
+                                  **aws_prices.legacy(cloud, owner_arguments if isinstance(owner_arguments, list) else ())})
         work_rows.sort(key=lambda row: row["started_at"])
     visible_waits = limits_view.visible_waits(model, {place: row["name"] for place, row in waiters.items()},
                                               {owner: row["name"] for owner, row in cloud_waiters.items()})
@@ -4886,11 +5034,15 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         wait_row["key"] = step_key(wait_row)
     for running_row in work_rows:
         running_row["key"] = step_key(running_row)
-        if "machine_name" not in running_row and shown_in_running_table(running_row):
+        if shown_in_running_table(running_row):
             host_label = running_row.get("machine") or LOCAL_TARGET
-            running_row["machine_name"] = {
-                MAC_TARGET: "Mac", MAC_LINUX_TARGET: "Mac", "aws": "AWS", "claude-aws": "AWS",
-            }.get(host_label, host_label)
+            if (running_row.get("kind") == "cloud" or running_row.get("scaler_run")
+                    or host_label in AWS_MACHINE_TARGETS or running_row.get("assignment_target") in AWS_MACHINE_TARGETS):
+                name = running_row.get("machine_name", "")
+                if name == host_label or not EC2_INSTANCE_TYPE.fullmatch(name):
+                    running_row["machine_name"] = "—"
+            elif "machine_name" not in running_row:
+                running_row["machine_name"] = "Mac" if host_label in (MAC_TARGET, MAC_LINUX_TARGET) else host_label
     pressure = explanation.decided_from.pressure
     policy = explanation.policy.pressure
     # Without the recorded builds and CI swap, the page reads host swap now instead of failing.
@@ -4950,9 +5102,13 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             outside_queue_inputs(parsed), members, outside_cpu, sampled_at=outside_sampled_at, for_table=True),
     }
     if limit_source is not None:
+        lane_read_at = time.time()
+        settings = read_lane_settings()
         page["build_limits"] = limits_view.build_limits(parsed, snapshots, visible_waits, limit_cloud_names,
             {session: identity.owner_text for session, identity in labels.items()}, limit_source(parsed), zone, mac=mac,
-            facts=machine_facts.read_facts(machine_facts.state_path()), cap_bytes=None if missing else ram["cap_bytes"])
+            facts=machine_facts.read_facts(machine_facts.state_path()), cap_bytes=None if missing else ram["cap_bytes"],
+            hana_gpu_runs=sum(row.get("assignment_target") == "hana-gpu" for row in work_rows),
+            settings=settings, lane_read_at=lane_read_at)
     shown_move_ids = {row["move"].row_id for row in waiting_rows if "move" in row}
     if (any(move_members[row_id].movable for row_id in shown_move_ids)
             and matched_move_ids == move_members.keys()

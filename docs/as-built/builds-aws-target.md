@@ -2208,7 +2208,8 @@ The command shows verdicts only for a readable record that matches the current d
 It checks the recorded regions and instance types against `gate-deployment.json`.
 
 After the GPU setup probe passes, set `hana_gpu_route_enabled=on` in `config/cloud_gate.conf`.
-The route checks the deployment record for every type in `hana_gpu_instance_types`.
+The route checks `gpu_instance_types` in the deployment record for each GPU type.
+The route checks `instance_types` in the deployment record for each standard type.
 
 Run `verify.sh` with `--target hana-gpu` from the Hana checkout.
 
@@ -2223,7 +2224,9 @@ Running shows the local preparation step on natedev while it has a reservation.
 After preparation releases the reservation, Running shows the repository, job and GPU machine.
 The held slot of the same run adds no row.
 The queue claim ID names the GPU trial folder under `~/.local/state/gpu-size-trial`.
-The box's `request.json` records its `instance_type` for the Machine cell.
+Before launch, the Machine cell uses the type from `online.json`, a single type in the trial's `request.json`, or the runner's `--box-type`.
+After launch, the feed uses the actual type from the selected box's `launch.json`.
+For older launch records, the feed uses the type from the online selection or the matching running booking.
 The box's `launch.json` supplies `launched_at` in epoch seconds and `spot_price` with `usd_per_hour` and `zone`.
 The feed uses those local records for the Cost cell.
 The feed uses the instance ID in `launch.json` when present.
@@ -2231,11 +2234,23 @@ For older journals, the feed finds the instance ID in the running booking.
 The feed caches successful ledger reads by file version.
 After a failed read, the feed tries again on the next reading.
 
-- `check`, `build` and `doc` run `cargo check`, `cargo build` and `cargo doc` on the box.
-- `example` runs `cargo clippy` for the requested examples on the box.
-- `lint` runs the clippy judgment on the box. Mend, clippy repairs, rustfmt and Taplo run on natedev.
-- `test` runs `cargo nextest run` on the box. It accepts the whole workspace, a package, a test target, or test name filters.
-- `final` runs `cargo check` on one box. If that step passes, it runs `cargo nextest run` on a second box.
+A CPU gate row shows the box type pin or the only eligible configured type before selection.
+The gate's `launch.json` supplies the selected type before launch and the launched type after launch.
+The kept Hana CPU row uses the type in `hana/setup.json` for the assigned instance.
+The Machine cell shows `—` when the type is unknown.
+
+- `check`, `build` and `doc` run `cargo check`, `cargo build` and `cargo doc` on a standard Spot box.
+- `example` runs `cargo clippy` for the requested examples on a standard Spot box.
+- `lint` runs the clippy judgment on a standard Spot box. Mend, clippy repairs, rustfmt and Taplo run on natedev.
+- `test` runs `cargo nextest run` on a GPU Spot box. It accepts the whole workspace, a package, a test target, or test name filters.
+- `final` runs `cargo check` on a standard Spot box. If that step passes, it runs `cargo nextest run` on a GPU Spot box.
+
+The standard guest uses the Standard Spot quota. It omits the NVIDIA drivers and the hardware Vulkan check.
+The worker counts pending and running Standard Spot instances by their default vCPUs.
+The worker uses known vCPU counts for current families and supported burstable sizes. It requests other counts from EC2.
+The GPU trial scaler policy grants `ec2:DescribeInstanceTypes` after the next `deploy.py up`.
+If a lookup fails, the worker skips the region. A failure at the final quota check makes the worker try the next eligible offer.
+The GPU guest uses the G and VT Spot quota.
 
 `build` prints no binary path because the box ends with the step.
 The worker uses the selected nextest profile.
@@ -2249,7 +2264,8 @@ The lint repair check reads the box diagnostics and skips repairs after a compil
 The guest adds `--locked` and `--offline`. It sets `RUSTDOCFLAGS=-D warnings` for `doc`.
 The box refuses repair flags and path overrides such as `--manifest-path`, `--config` and `--target-dir`.
 
-- `--box-type <type>` selects one of the granted types in `hana_gpu_instance_types`.
+- `--box-type <type>` selects a granted type for the step. Standard types come from `hana_cpu_spot_max_usd_per_hour`. GPU types come from `hana_gpu_instance_types`.
+- `final` refuses `--box-type` before either step starts because the steps require different types.
 - `--region <region>` limits the search to one region in `gate-deployment.json`.
 - `--outside-daily-limit "<nate's words>"` excludes the booking from `daily_limit_usd`. The month and trial caps still count the booking.
 
