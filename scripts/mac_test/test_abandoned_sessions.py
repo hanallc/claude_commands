@@ -4,6 +4,7 @@ from contextlib import suppress
 import fcntl
 import os
 from pathlib import Path
+import select
 import shlex
 import shutil
 import socket
@@ -15,6 +16,7 @@ import unittest
 from typing import override
 from unittest import mock
 
+from scripts.build_queue.program_start_test_support import FixtureChildPidPipe
 from scripts.buildlog import store
 from scripts.mac_test.abandoned_sessions import removal_script
 from scripts.mac_test.floor_claims import MIRROR_LEASE_FDS
@@ -248,22 +250,26 @@ class AbandonedSessionTests(unittest.TestCase):
         lease = self.target / "mirror.lease"
         recorder = self.home_directory / ".claude/scripts/lib/py"
         shim_body = recorder.read_text().removeprefix("#!/bin/sh\n")
+        ready = FixtureChildPidPipe()
         test_socket, shim_socket = socket.socketpair()
-        with test_socket, shim_socket:
+        with (test_socket, shim_socket, os.fdopen(ready.reader, "rb"), os.fdopen(ready.writer, "wb") as ready_writer):
             shim_fd = shim_socket.fileno()
             _ = recorder.write_text(
                 "#!/bin/sh\n"
-                + f"printf '%s\\n' \"$$\" >&{shim_fd}\n"
+                + f"printf '%s\\n' \"$$\" >&{ready.writer} || exit 98\n"
+                + f"exec {ready.writer}>&-\n"
                 + f"IFS= read -r resume <&{shim_fd} || exit 99\n"
                 + shim_body
             )
             with lease.open("wb") as owner:
                 fcntl.flock(owner.fileno(), fcntl.LOCK_EX)
-                self.run_removal(pass_fds=(owner.fileno(), shim_fd), lease_fds=f"invalid,,{owner.fileno()},*")
+                self.run_removal(pass_fds=(owner.fileno(), shim_fd, ready.writer),
+                                 lease_fds=f"invalid,,{owner.fileno()},*")
             shim_socket.close()
+            ready_writer.close()
             test_socket.settimeout(FIXTURE_WAIT_SECONDS)
-            with test_socket.makefile("rb") as ready:
-                pid = int(ready.readline())
+            self.assertTrue(select.select([ready.reader], [], [], FIXTURE_WAIT_SECONDS)[0], "the shim did not report its PID")
+            pid = ready.receive()
             with lease.open("r+b") as contender:
                 try:
                     fcntl.flock(contender.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
