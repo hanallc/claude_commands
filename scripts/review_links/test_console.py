@@ -31,7 +31,7 @@ from scripts.production.change_routing import UnavailableProduction
 from scripts.rebuild import need
 from scripts.review_links import (
     change_browser, change_page, console, for_you, investigations_page, item_links, list_page, page_frame, record_table, review_link,
-    review_submissions, serve,
+    review_items, review_submissions, serve,
 )
 from scripts.review_links.browser_test_support import firefox_probe_results, firefox_until_complete
 from scripts.review_links.test_page_frame import window_probe_results
@@ -573,13 +573,19 @@ addEventListener('load',async()=>{
                                             source="test", changes={"description": "The saved dialog description."})
                 second = the_list.add(keeper, "Check the second result", owner=keeper, number=2264, source="test",
                                       changes={})
+                dialog_draft = the_list.update(keeper, dialog_draft.id, {"related_to": (second.number,)}, source="test")
+                linked_review = investigation.file(keeper, "Check the result", "Read the review.", waiting_why="Work continues.")
+                review_key = review_items.investigation_record_key(linked_review)
+                second = the_list.link(keeper, second.id, (review_key,), source="test")
                 draft = the_list.update(keeper, draft.id, {"related_to": (closed.number, dialog_draft.number)},
                                          source="test")
                 status = change_page.DeliveryStatus(root)
+                review_records = {record.key: record for record in review_items.investigation_items(
+                    members, owners=(keeper,), sources=[])}
                 details = {f"{keeper}/{item.id}": list_page.render_item_detail(
-                    root, list_page.ListRecord(keeper, item), status=status, review_records={}).decode()
+                    root, list_page.ListRecord(keeper, item), status=status, review_records=review_records).decode()
                     for item in (draft, closed, dialog_draft, second)}
-                studio_page = list_page.render(root, include_counts=False, status=status)
+                studio_page = list_page.render(root, include_counts=False, status=status, review_records=review_records)
             second_target = item_links.ItemLinkTarget(str(keeper), second.number, second.title, False)
             second_link = item_links.link_html(
                 "Then check item 2264.", {second.number: second_target}.get, item_links.ItemLinkLocation.STUDIO_PAGE)
@@ -634,26 +640,66 @@ addEventListener('load',async()=>{
 
   document.querySelector('[data-page="studio"]').click();
   editor.querySelector('[data-cancel-description]').click();
-  const draftLink=[...detail().querySelectorAll('[data-list-linked-card]')].find(link=>link.textContent==='#2263');
-  draftLink.click();
+  const itemLink=(scope,number)=>[...scope.querySelectorAll('[data-list-linked-card]')]
+   .find(link=>link.textContent==='#'+number);
+  const draftLink=itemLink(detail(),2263),close=()=>dialog.querySelector('[data-close]').click();
   const dialogItem=number=>dialog.querySelector('[data-number="'+number+'"]');
   const editDialog=()=>dialogItem(2263)?.querySelector('[data-edit-description]');
-  await until(editDialog,'The dialog Description editor did not load.');
-  editDialog().click();
-  const dialogEditor=dialogItem(2263).querySelector('[data-description-editor]');
-  const dialogWords='Keep the unsaved Description in the dialog.';
-  dialogEditor.elements.description.value=dialogWords;
-  for(const [index,number] of [[0,2262],[1,2264]]){
-   document.querySelector('[data-page="review"]').click();
-   question.querySelectorAll('a')[index].click();
-   await until(()=>dialogItem(number) || page.querySelector('[data-list] [data-number="'+number+'"] .list-row.open'),
-    'Studio did not open item '+number+'.');
-   check(dialog.open && dialogItem(number),'Review link '+(index+1)+' must open its target in the dialog.');
-  }
-  if(dialog.open) dialog.querySelector('[data-close]').click();
+  const dialogWords='Keep the unsaved Description.\nKeep  the spaces.';
+  const openDialogEditor=async()=>{
+   draftLink.focus();draftLink.click();
+   await until(editDialog,'The dialog Description editor did not load.');
+   editDialog().click();
+   const form=dialogItem(2263).querySelector('[data-description-editor]');
+   form.elements.description.value=dialogWords;
+   return form;
+  };
+  const openReviewTargets=async()=>{
+   for(const [index,number] of [[0,2262],[1,2264]]){
+    document.querySelector('[data-page="review"]').click();
+    question.querySelectorAll('a')[index].click();
+    await until(()=>dialogItem(number) || page.querySelector('[data-list] [data-number="'+number+'"] .list-row.open'),
+     'Studio did not open item '+number+'.');
+    check(dialog.open && dialogItem(number),'Review link '+(index+1)+' must open its target in the dialog.');
+   }
+  };
+  const editorRestored=dialogEditor=>dialog.open && dialogItem(2263)?.contains(dialogEditor) && !dialogEditor.hidden &&
+    dialogEditor.elements.description.value===dialogWords && page.activeElement===dialogEditor.elements.description;
+  const dialogEditor=await openDialogEditor();
+  await openReviewTargets();
+  if(dialog.open) close();
   check(dialog.open && dialogItem(2263)?.contains(dialogEditor) && !dialogEditor.hidden &&
     dialogEditor.elements.description.value===dialogWords && page.activeElement===dialogEditor.elements.description,
     'Closing the last target must restore the dialog editor, its draft, and focus.');
+
+  itemLink(dialogItem(2263),2264).click();
+  check(dialog.open && dialogItem(2264),'The Studio link must open its target over the editor.');
+  close();
+  check(editorRestored(dialogEditor),'Closing the Studio target must restore the same editor, draft, and focus.');
+  if(dialog.open) close();
+
+  for(const action of ['Close','cancel','Escape']){
+   const form=await openDialogEditor();
+   await openReviewTargets();
+   const reviewLink=()=>dialogItem(2264)?.querySelector('[data-list-review-card]');
+   await until(reviewLink,'Item 2264 did not show its Review link.');
+   reviewLink().click();
+   const frame=dialog.querySelector('iframe');
+   await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
+   check(frame.contentWindow.location.search.includes('view=card'),'Studio must load a Review card.');
+   check(dialog.open && !frame.hidden && !dialogItem(2263) && !dialogItem(2264),
+    action+': the dialog must show only the Review card.');
+   if(action==='Close') close();
+   if(action==='cancel') dialog.dispatchEvent(new Event('cancel',{cancelable:true}));
+   if(action==='Escape') frame.contentDocument.body.dispatchEvent(new KeyboardEvent('keydown',
+    {key:'Escape',bubbles:true,cancelable:true}));
+   check(!frame.isConnected && editorRestored(form),
+    action+': dismissing Review must remove its frame and restore the same editor, draft, and focus.');
+   if(dialog.open) close();
+   check(!dialog.open && page.activeElement===draftLink,
+    action+': closing the editor card must focus the original Studio link.');
+   if(frame.isConnected) close();
+  }
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 },{once:true});

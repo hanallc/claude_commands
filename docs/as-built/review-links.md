@@ -2624,9 +2624,10 @@ In Studio, a link opens the item dialog and reads a closed item on demand.
 An open card updates its links and hover titles when the targets change.
 Filed questions use Review's item lookup for their links and card updates.
 In Review and its Questions filter, a link opens the Console Studio page and keeps the Review card open.
-When Studio has an unsaved Description, each Review link opens its target in the Studio dialog.
-Closing the last target restores the editor with its unsaved text.
-Closing a Review card opened from an item dialog returns focus to the Studio link that opened the item.
+Each Studio dialog shows one card. A new target replaces the current card.
+When a target covers a Description editor, closing the target restores the editor with its unsaved text and focus.
+This also applies when a Review card replaces the target.
+Closing the dialog returns focus to the Studio link that opened it.
 Other numbers, existing links, and code keep their original form.
 State shows **✓ on main** under the badge when the item is Repaired, Delivered or Done, or was one of those before it closed.
 `the_list.reached_main` is the one rule for this mark.
