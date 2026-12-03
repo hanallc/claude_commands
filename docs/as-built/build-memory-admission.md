@@ -2540,6 +2540,9 @@ A live run between steps that holds no memory is not in the Running table and ge
 A running Verify step on the Mac or Hana GPU uses the local Verify owner in `owner_run` (List 193).
 The server checks the owner's existing stop route before it offers Kill.
 Verify forwards TERM to the Mac offload or stops the assigned Hana GPU service.
+Kill saves the exact provider claim with the action.
+After the local run ends, Kill shows **Stop unconfirmed** until the GPU service unit is gone or the Mac claim is released.
+Kill sends the notice after it confirms the stop.
 The confirmation shows the row, process tree, progress, and recorded caller.
 The server identifies the caller from the recorded session ID and the current staff record.
 

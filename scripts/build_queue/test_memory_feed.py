@@ -3529,6 +3529,8 @@ process.stdout.write(JSON.stringify({
             admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
             pid=admission_records.PidNotRecorded(), started_at=now - 30, project="hana", owner_run=run, unit=name,
             assignment_target=target, assignment_host=target, mac_placement="episode/attempt" if target == "mac" else "",
+            remote_claim=placement.ProviderClaimReference("mac" if target == "mac" else "ssh", target, WHOLE_MAC,
+                execution_identity.assigned_claim_id("episode", "attempt"), "episode", "attempt"),
             verify=admission_records.VerifyCall("test", "verify test hana", 1, 1), job=StepJob("test"))
         candidate = kill_action.GateRunCandidate(run.pid, run.start_time, step.session_id, "verify.sh")
         stop = kill_action.GateKillTarget(candidate, kill_action.GateChild(run.pid, run.start_time, "verify.sh"),

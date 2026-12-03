@@ -8655,6 +8655,7 @@ class RoomAndSlotTests(unittest.TestCase):
                 remote, = (step for step in reading.view.running if step.assignment_host == destination.host)
                 self.assertEqual((remote.project, remote.job, remote.route, remote.assignment_target),
                                  ("hana", StepJob("test"), route, destination.target))
+                self.assertEqual(remote.remote_claim, saved.provider)
 
     def test_placement_job_uses_the_request_kind_when_other_job_facts_are_missing(self) -> None:
         from scripts.build_queue.placement_test_support import (

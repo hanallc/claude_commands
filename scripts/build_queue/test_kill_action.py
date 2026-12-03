@@ -26,9 +26,10 @@ from unittest.mock import ANY, call, patch
 from zoneinfo import ZoneInfo
 
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
-from scripts.aws_target import cloud_gate
+from scripts.aws_target import cloud_gate, gpu_size_trial
 from scripts.aws_target.ledger_test_support import install_aws_fixture_settings
-from scripts.build_queue import admission_client, admission_records as records, admission_wire, kill_action
+from scripts.build_queue import admission_client, admission_records as records, admission_wire
+from scripts.build_queue import execution_identity, kill_action, placement
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob, VerifyCall
 from scripts.build_queue.queue_fixture import write_process
 from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun
@@ -44,6 +45,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint import memory_admit
 from scripts.lint.memory_test_support import admission_policy_fixture
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.mac_test import claim_state
 from scripts.message import send, send_budget
 from scripts.production import staff
 
@@ -1176,15 +1178,38 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                           if process.parent == copies.pid and kill_action.program(pid, processes) == "verify.sh")
                 run = LiveBuildRun(child, processes[child].start, 0)
                 start = captured_reading().explanation.now - 30
+                claim = placement.ProviderClaimReference(
+                    "mac" if machine == "mac" else "ssh", machine, claim_state.WHOLE_MAC,
+                    execution_identity.assigned_claim_id("episode", "attempt"), "episode", "attempt")
                 step = replace(self.gate_step(run), step="nextest", job=StepJob("test"),
                                assignment_target=machine, assignment_host=machine, started_at=start,
                                mac_placement="episode/attempt" if machine == "mac" else "",
+                               remote_claim=claim,
                                verify=VerifyCall("test", "verify test hana", 1, 1))
                 reading = captured_reading(running=(step,))
                 actions = kill_action.KillActions(self.root)
+                paths = claim_state.StatePaths(self.root / "mac-claims")
+                paths.directory.mkdir(exist_ok=True)
+                paths.lock.touch()
+                if machine == "mac":
+                    _ = paths.run.write_text(json.dumps({
+                        "claim_id": claim.claim_id, "episode": claim.episode, "attempt": claim.attempt,
+                        "remote_host": "mac", "submitting_session": "session",
+                        "pid": run.pid, "proc_start": run.start_time, "what": "hana",
+                        "worktree": str(self.root), "since": datetime.now(timezone.utc).isoformat(),
+                    }))
+                expected_unit = gpu_size_trial.gpu_service_name(claim.claim_id) + ".service"
+                unit_state = process_stop.UserUnitState.LIVE
+
+                def read_user_unit(unit: str, _timeout: float) -> process_stop.UserUnitReading:
+                    self.assertEqual(unit, expected_unit)
+                    return process_stop.UserUnitReading(unit_state, "", "")
+
                 with (patch.object(admission_client, "view", return_value=reading),
                       patch.object(store, "host_name", return_value="natedev"),
                       patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((caller,))),
+                      patch.object(claim_state, "state_paths", return_value=paths),
+                      patch.object(process_stop, "read_user_unit", side_effect=read_user_unit),
                       patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as deliver):
                     offers, _ = actions.options(15)
                     self.assertEqual(len(offers), 1)
@@ -1195,9 +1220,26 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                     assert not isinstance(result, kill_action.NoStopRoute)
                     self.assertEqual(result["stop"], kill_action.StopState.STOPPING)
                     self.assertEqual(copies.wait(TEST_HANG_GUARD_SECS), 143)
-                    actions._recover((reference,))  # pyright: ignore[reportPrivateUsage]
+                    resumed = kill_action.KillActions(self.root)
+                    resumed._recover((reference,))  # pyright: ignore[reportPrivateUsage]
+                    saved = resumed._read(reference)  # pyright: ignore[reportPrivateUsage]
+                    self.assertEqual(saved.result["stop"], kill_action.StopState.UNCONFIRMED)
+                    deliver.assert_not_called()
+                    if machine == "mac":
+                        pending = claim_state.pending_start_path(paths,
+                            claim_state.ClaimIdentity(claim.claim_id, claim.episode, claim.attempt))
+                        pending.parent.mkdir()
+                        pending.touch()
+                        paths.run.unlink()
+                        resumed._recover((reference,))  # pyright: ignore[reportPrivateUsage]
+                        self.assertEqual(resumed._read(reference).result["stop"],  # pyright: ignore[reportPrivateUsage]
+                                         kill_action.StopState.UNCONFIRMED)
+                        deliver.assert_not_called()
+                        pending.unlink()
+                    unit_state = process_stop.UserUnitState.GONE
+                    resumed._recover((reference,))  # pyright: ignore[reportPrivateUsage]
                     deliver.assert_called_once()
-                    saved = actions._read(reference)  # pyright: ignore[reportPrivateUsage]
+                    saved = resumed._read(reference)  # pyright: ignore[reportPrivateUsage]
                     self.assertEqual((saved.result["stop"], saved.result["delivery"]),
                                      (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
 

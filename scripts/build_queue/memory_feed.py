@@ -4385,7 +4385,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
 
     def remote_verify_kill_reference(step: admission_records.RunningStep) -> str:
         owner = kill_action.remote_verify_owner(step, machine)
-        return verify_owner_kill_reference(*owner) if owner is not None else ""
+        return (verify_owner_kill_reference(owner.run, owner.session)
+                if isinstance(owner, kill_action.RemoteVerifyOwner) else "")
 
     def gate_kill_reference(step: admission_records.RunningStep) -> str:
         """A test run row gets Kill when its copies.py run has a checked gate.py child (List 1010)."""
