@@ -3016,7 +3016,20 @@ The CI summary and hand-made Mac Linux runs have no `Folder` field.
 The hover shows the machines that the step named under `Targets`, as the Machine column icons.
 A waiting row's `Machine` cell shows one icon at half opacity for each machine that can take the step, in the feed's order.
 A waiting CI step has one target: the host machine, where the CI runners run (`memory_feed.ci_target_notes`). The running CI row shows the same machine.
-Its hover names those machines in words under `Runs on`, after the `Waits for` reason.
+Hover a target in the Machine cell to see `Runs on`, `Place`, and `Waiting for`.
+Each line shows the target icon, the place in that target's queue, and the current wait.
+The feed counts placement waits in admission order for each target.
+The AWS slot queue uses its published order and its own count.
+An AWS launch with a reserved slot shows a dash for its place. It uses no place in the slot queue.
+The feed uses the admission reason for natedev and the placement reason for remote targets when available.
+The Mac line uses the hold for the step's repository when placement gives no reason.
+A hold or outage for the whole Mac applies to all repositories.
+The Machine tooltip shows a dash if the queue has no reason for a target.
+A target outside the step's route has no line in the Machine tooltip.
+The row tooltip keeps its Because field.
+A feed refresh updates the open Machine tooltip. The tooltip closes if the row has no machine entries.
+The Machine tooltip shows `Pending` for placement ranks while a queue move waits for confirmation from the feed.
+The row hover still shows the overall place and wait.
 A machine with no icon shows its name as text in its machine color.
 An icon keeps the 20 px text line, so it does not make a row taller, and a row of icons never wraps.
 `fitWalkDetails` measures the Step header and the running step names.
