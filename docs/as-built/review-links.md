@@ -1950,7 +1950,9 @@ If the row closes with an action result, the page notice keeps the result until 
 The footer gets fresh counts from the other pages on each refresh.
 The List discards a result if a newer snapshot has replaced its source.
 The open row's log scrolls in its own area.
-The log is folded under the buttons (List 1084). Select **Log N** to open or fold it.
+The log starts closed under the buttons (List 1084).
+Select **Log N** to open or close it.
+Studio and Mockups use the fold in `scripts/review_links/page_frame.py`.
 The open log is at most `list_log_max_height_rem` tall, which each render reads.
 A refresh or a save that replaces the item keeps an open log open.
 A refresh, a save result, a sort or a filter change keeps the log's first visible entry at the same place.
@@ -3586,6 +3588,11 @@ An image leaves the page while each open question has a live sender or confirmed
 The page also hides an image while the server recovers its verified delivery on startup.
 A failed or unconfirmed delivery returns the card.
 Only a confirmed failure shows the shared question failure line.
+Each card shows its newest question and its answer, if it has one.
+Select **Earlier questions N** to open or close the earlier questions.
+The fold starts closed and shows the earlier questions oldest first when open.
+A card refresh keeps the fold open.
+A card with one question has no fold.
 When the owner answers the last open question, the card returns and the console shows a new update.
 The first line names the answer: `From the user (via the Mockups page): ` and then `your image is approved.` or `your image is not approved. The feedback follows.`
 The Images command checks replies to questions before it takes the image write lock.
