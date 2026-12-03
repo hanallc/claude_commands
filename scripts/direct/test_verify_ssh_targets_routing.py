@@ -645,6 +645,78 @@ raise SystemExit(build_targets_status())
                         basis = "estimate" if case == "estimate" else "final"
                         self.assertRegex(detail, rf"^g6\.2xlarge in eu-west-3, {minutes}(?:\.0+)? min box time \({basis}\)$")
 
+    def test_pinned_gpu_sends_the_joined_filter_to_the_box(self) -> None:
+        self.configure_hana_gpu()
+        _ = copy_helpers(self.home, "scripts/for_you", "scripts/style")
+        with (self.root / "build_targets.conf").open("a") as settings:
+            _ = settings.write("gpu_test_filter=group(=gpu) | group(/^gpu-/)\ngpu_test_targets=mac natedev hana-gpu\n")
+        self.write_executable(self.bin_directory / "aws", "raise AssertionError('The fixture must not call AWS')\n")
+        git_stub = self.bin_directory / "git"
+        self.write_executable(git_stub, git_stub.read_text().replace("    wanted='HEAD^{tree}'",
+            """    if [[ "$*" == 'rev-parse HEAD' ]]; then printf '%s\\n' "$TEST_ROOT_COMMIT"; exit 0; fi
+    wanted='HEAD^{tree}'"""))
+        helper = self.root / "gpu-targets.py"
+        self.write_executable(helper, r'''
+import json
+import os
+from pathlib import Path
+import sys
+
+source = Path(os.environ["TEST_SOURCE_REPO"])
+with open(source / "scripts/lib/package_root.py") as package_root:
+    exec(package_root.read(), {"__file__": package_root.name})
+from scripts.aws_target import gpu_size_trial
+''' + support.BUILD_TARGETS_STATUS + r'''
+if sys.argv[1] == "run-hana-gpu":
+    words = sys.argv[sys.argv.index("--") + 1:]
+    with (Path(os.environ["TEST_RUNNER_STATE"]) / "gpu-commands.jsonl").open("a") as commands:
+        print(json.dumps(words), file=commands)
+    kind = sys.argv[sys.argv.index("--kind") + 1]
+    if kind == "test":
+        assert words[:2] in (["env", "HANA_GPU_TEST_MODE=only"], ["env", "HANA_GPU_TEST_MODE=none"]), words
+        cargo = words[2:]
+        assert cargo[:3] == ["cargo", "nextest", "run"], cargo
+        gpu_size_trial.check_nextest_pass("", "warning: no tests to run\n", cargo[3:])
+    else:
+        assert kind == "check" and words[:2] == ["cargo", "check"], words
+    Path(sys.argv[sys.argv.index("--result-file") + 1]).write_text("outcome=passed\nseconds=1\n")
+    raise SystemExit(0)
+raise SystemExit(build_targets_status())
+''')
+        requests: list[wire.PlacementRequest] = []
+        previous = self.admission.server.handle_request
+
+        def record_placement(request: wire.Request,
+                             connection: service.Connection | service.NoConnection = service.NO_CONNECTION
+                             ) -> list[wire.Reply]:
+            if isinstance(request, wire.PlacementRequest):
+                requests.append(request)
+            return previous(request, connection)
+
+        commands_path = self.runner_state / "gpu-commands.jsonl"
+        for invocation, mode, expected_filter in (
+            (("test", "sample"), "only", "package(sample) & (group(=gpu) | group(/^gpu-/))"),
+            (("test", "sample"), "none", "package(sample) & not (group(=gpu) | group(/^gpu-/))"),
+            (("final",), "none", "not (group(=gpu) | group(/^gpu-/))"),
+        ):
+            with self.subTest(invocation=invocation, mode=mode):
+                requests.clear()
+                commands_path.unlink(missing_ok=True)
+                with mock.patch.object(self.admission.server, "handle_request", side_effect=record_placement):
+                    result = self.verify(*invocation, "--gpu-tests", mode, "--target", "hana-gpu",
+                                         extra={"BUILD_TARGETS_SCRIPT": str(helper)})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                commands = [tuple(cast(list[str], json.loads(line))) for line in commands_path.read_text().splitlines()]
+                queued = [request.constraints.command for request in requests
+                          if request.constraints.selection == placement.PinnedHost("hana-gpu")]
+                self.assertEqual(list(dict.fromkeys(queued)), commands)
+                self.assertEqual(len(commands), 2 if invocation[0] == "final" else 1)
+                self.assertEqual(commands[-1][:2], ("env", f"HANA_GPU_TEST_MODE={mode}"))
+                arguments = commands[-1][5:]
+                expression = arguments.index("-E")
+                self.assertEqual(arguments[expression + 1], expected_filter)
+                self.assertIn("--no-tests=warn", arguments)
+
     def test_pinned_gpu_prints_the_placement_exclusion_once(self) -> None:
         self.configure_hana_gpu()
         settings = self.root / "cloud_gate.conf"
