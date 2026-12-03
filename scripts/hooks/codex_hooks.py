@@ -40,6 +40,7 @@ from typing import Literal, NamedTuple, NewType, NoReturn, TypedDict, cast
 from scripts.lib.agent_program import resolve_program
 
 RETIRED_COMMAND = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/post-tool-use-mul-add.py"'
+RETIRED_STUDIO_ORDER = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/codex_hooks.py" studio-order'
 
 
 class PythonHookScript(NamedTuple):
@@ -137,8 +138,6 @@ HOOKS: tuple[CodexHook, ...] = (
     CodexHook("queue-start", PythonHookScript("codex-queue-drain.py"), "SessionStart", matcher="*"),
     CodexHook("staff-start", PythonHookScript("codex_hooks.py", ("session-start",)), "SessionStart", matcher="*"),
     CodexHook("queue-tools", PythonHookScript("codex-queue-drain.py"), matcher="*"),
-    CodexHook("studio-order-start", PythonHookScript("codex_hooks.py", ("studio-order",)), "SessionStart", matcher="*"),
-    CodexHook("studio-order-tools", PythonHookScript("codex_hooks.py", ("studio-order",)), matcher="*"),
     CodexHook("compaction-marker", PythonHookScript("pre-compact-marker.py", ("--family", "codex")),
               "PreCompact", matcher="*"),
     CodexHook("compaction-clear-turn", PROMPT_COMMAND, "UserPromptSubmit", matcher="*"),
@@ -226,7 +225,8 @@ def _is_retired_handler(event: str, handler: object) -> bool:
     entry = cast(dict[str, object], handler)
     command = entry.get("command")
     return (entry.get("type") == "command" and isinstance(command, str)
-            and (command == RETIRED_COMMAND or event == "UserPromptSubmit" and command in RETIRED_PROMPT_COMMANDS))
+            and (command == RETIRED_COMMAND or event == "UserPromptSubmit" and command in RETIRED_PROMPT_COMMANDS
+                 or event in ("SessionStart", "PostToolUse") and command == RETIRED_STUDIO_ORDER))
 
 
 class RetiredHandlerRemoval(NamedTuple):
@@ -1426,16 +1426,6 @@ def _run(action: str) -> int:
 
 
 def main() -> int:
-    if sys.argv[1:] == ["studio-order"]:
-        from scripts.message import send
-
-        payload = cast(object, json.load(sys.stdin))
-        if isinstance(payload, dict):
-            fields = cast(dict[str, object], payload)
-            event, session = fields.get("hook_event_name"), fields.get("session_id")
-            if event in ("SessionStart", "PostToolUse") and isinstance(session, str) and session:
-                _ = send.emit_studio_order(session, "codex", send.CodexHookContext(event))
-        return 0
     if sys.argv[1:] == ["session-start"]:
         from scripts.hooks import staff_start
 

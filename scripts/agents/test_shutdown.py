@@ -17,7 +17,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast, override
-from unittest.mock import Mock, call, patch
+from unittest.mock import ANY, Mock, call, patch
 
 from scripts.agents import (
     pane_record, remote, restart, restart_support, shutdown, shutdown_record, stop_resume, test_stop_resume,
@@ -28,7 +28,7 @@ from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib import atomic_file, conf, git_exclude, process_group, process_stop, waiting_rows
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import roster, send as message_send, sessions
+from scripts.message import review_hold, roster, send as message_send, sessions
 from scripts.production import (
     broadcast, change_review, production_admission, production_doc, record_store, showrunners, staff, the_list, unit_move, worker,
 )
@@ -64,7 +64,7 @@ class StudioRoleOrderTests(StaffTestCase):
               patch.object(stop_resume, "_signal_process") as stop_review,
               patch.object(stop_resume, "stop_unit_workers", return_value=[]) as stop_workers,
               patch.object(shutdown, "run_remote", return_value=(0, '{"pending": [], "failures": []}')) as peer,
-              patch.object(broadcast, "studio_order_failures", return_value=[])):
+              patch.object(broadcast, "broadcast_all", return_value=())):
             result = shutdown.run_role_order("pause", "showrunners", expected="")
         self.assertEqual(result.code, 0, result.detail)
         assert result.order is not None
@@ -84,7 +84,7 @@ class StudioRoleOrderTests(StaffTestCase):
         with (patch.object(stop_resume, "member_machine", return_value="mac"),
               patch.object(shutdown, "run_remote", side_effect=[(255, "Mac did not answer."),
                            (0, '{"pending": [], "failures": []}')]) as peer,
-              patch.object(broadcast, "studio_order_failures", return_value=[]) as announce):
+              patch.object(broadcast, "broadcast_all", return_value=()) as announce):
             first = shutdown.run_role_order("resume", "workers", expected="")
             assert first.order is not None
             self.assertEqual(first.order.resume_workers, (member.id,))
@@ -99,7 +99,8 @@ class StudioRoleOrderTests(StaffTestCase):
         self.assertEqual(second.order.resume_workers, ())
         self.assertEqual(peer.call_args_list, [call(["_role-order-workers", order.key, member.id])
                                                for order in (first.order, second.order)])
-        announce.assert_called_once_with(second.order.key, second.order.message())
+        announce.assert_called_once_with("nate", second.order.message(), staff.initial_snapshot(),
+                                         review_hold.SessionMessageKind.USER_ANNOUNCEMENT, deadline=ANY)
 
     def test_rejected_continuation_leaves_the_director_paused_and_suppresses_the_announcement(self) -> None:
         leader = fixture_member("showrunner", name="fixture")
@@ -109,11 +110,10 @@ class StudioRoleOrderTests(StaffTestCase):
         with (patch.object(shutdown, "_paused_resume_needs_message", return_value=True),
               patch.object(shutdown, "_message", side_effect=[{"kind": "rejected", "reason": "Fixture"},
                                                               {"kind": "accepted"}]),
-              patch.object(broadcast, "studio_order_failures", return_value=[]) as announce):
+              patch.object(broadcast, "broadcast_all", return_value=()) as announce):
             first = shutdown.run_role_order("resume", "units", expected="")
             assert first.order is not None
             self.assertEqual(first.order.incomplete_roles, ("units",))
-            self.assertIsNone(shutdown.studio_order_message())
             current = staff.by_id(unit.id)
             assert current is not None
             self.assertEqual(current.paused, pause)
@@ -121,8 +121,8 @@ class StudioRoleOrderTests(StaffTestCase):
             second = shutdown.run_role_order("resume", "units", expected=first.order.key)
         assert second.order is not None
         self.assertEqual(second.code, 0, second.detail)
-        self.assertEqual(shutdown.studio_order_message(), (second.order.key, second.order.message()))
-        announce.assert_called_once_with(second.order.key, second.order.message())
+        announce.assert_called_once_with("nate", second.order.message(), staff.initial_snapshot(),
+                                         review_hold.SessionMessageKind.USER_ANNOUNCEMENT, deadline=ANY)
 
 
 class EnrolledProductionShutdownTests(StaffTestCase):

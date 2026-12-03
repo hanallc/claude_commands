@@ -19,7 +19,8 @@ Use the `agents` program.
 - Use `agents pause --role ROLE` or `agents resume --role ROLE` to set a studio order.
   Choose `producers`, `showrunners`, `units`, or `workers`. The order includes all roles below the selected role.
   Show nate the exact message and wait for Go before sending the order. The Roles table shows the message.
-  Each order replaces the earlier studio order. The command reports sessions it could not reach.
+  Each order replaces the earlier role settings. The command reports the send result for each session.
+  Stopped sessions receive queued messages in order at their next start.
 - A session, unit, or studio pause preserves each List item's state, Paused mark, and ETA status.
   An item owner sets its Paused mark when they set the item aside.
 - Use `agents resume --production SHOWRUNNER` to resume its units.

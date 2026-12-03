@@ -48,7 +48,7 @@ from scripts.lib import atomic_file, conf, scratch, session_folder, tailscale
 from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
 from scripts.lib.user_zone import user_zone
-from scripts.production import change_routing, change_review, investigation, record_store, staff, the_list, tidy_wrapped
+from scripts.production import broadcast, change_routing, change_review, investigation, record_store, staff, the_list, tidy_wrapped
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
@@ -4228,8 +4228,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(400, {"reason": "Choose pause or resume from the Roles table."})
             return
         server = cast(ReviewLinksServer, self.server)
+        with server.accounts_role_order_post() as allowed:
+            if not allowed:
+                self.json_response(503, {"reason": "The server is reloading. Try again."})
+                return
+            self._apply_accounts_role_order(server, action, role, expected, deadline, shutdown.studio_order_reply_time(seconds))
+
+    def _apply_accounts_role_order(self, server: ReviewLinksServer, action: str, role: str, expected: str,
+                                   deadline: float, reply: float) -> None:
         key = secrets.token_hex(16)
-        reply = min(seconds / 2, settings.number("studio_order_reply_seconds"))
         report: Future[shutdown.RoleOrderResult] = Future()
 
         def apply_order() -> None:
@@ -4242,20 +4249,27 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 report.set_result(result)
 
         try:
-            threading.Thread(target=apply_order, name="studio-role-order").start()
-            result = report.result(timeout=max(0, deadline - time.monotonic()))
+            server.track_accounts_role_order(report)
+            try:
+                threading.Thread(target=apply_order, name="studio-role-order").start()
+            except RuntimeError as error:
+                report.set_exception(error)
+                raise
+            result = report.result(timeout=max(0, deadline - reply / 2 - time.monotonic()))
         except TimeoutError:
             result = shutdown.RoleOrderResult(1, "The studio role order could not be confirmed before the time limit.")
             with suppress(OSError, ValueError, staff.StaffRefused):
-                order = shutdown.current_role_order(local=True) if staff.is_owner() else None
+                order = shutdown.current_role_order(deadline=deadline)
                 if order is not None and order.key == key and not order.applying:
-                    result = shutdown.RoleOrderResult(1, "Studio sessions not reached get the order at their next start.", order)
+                    delivery = broadcast.SessionDelivery("Studio roster", "not confirmed", "Delivery report timed out.")
+                    result = shutdown.RoleOrderResult(1, delivery.line(), order, (delivery,))
         except (OSError, RuntimeError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
             print(f"review-links studio role order: {error}", file=sys.stderr)
             result = shutdown.RoleOrderResult(1, "The studio role order could not be confirmed.")
         server.accounts_cache = AccountsPageCache()
         if result.order is not None:
-            self.json_response(200, {"state": "saved", "order": result.order.fields(), "warning": result.detail})
+            self.json_response(200, {"state": "saved", "order": result.order.fields(), "warning": result.detail,
+                                     "deliveries": [delivery._asdict() for delivery in result.deliveries]})
         else:
             status = 409 if result.code == shutdown.ROLE_ORDER_CHANGED else 503
             self.json_response(status, {"reason": result.detail or "The studio role order is incomplete."})
@@ -5238,6 +5252,10 @@ class ReviewLinksServer(ThreadingHTTPServer):
             except (OSError, ValueError) as error:
                 print(f"review-links move recovery: {error}", file=sys.stderr)
         self.accounts_cache: AccountsPageCache = AccountsPageCache()
+        self._accounts_role_order_lock: threading.Lock = threading.Lock()
+        self._accounts_role_order_posts: int = 0
+        self._accounts_role_orders: set[Future[shutdown.RoleOrderResult]] = set()
+        self._code_reload_started: bool = False
         self.review_cache: review_page.ReviewSnapshotCache = ConsoleReviewSnapshotCache(
             self.root, start_worker=False, initialize_on_start=initialize_review and mode is ServerMode.LIVE,
             staff_scope=self.staff_read_scope, report=journal_line if initialize_review and mode is ServerMode.LIVE
@@ -5761,6 +5779,30 @@ class ReviewLinksServer(ThreadingHTTPServer):
             print(f"review-links Review receipt expiry: {error}", file=sys.stderr)
 
     @override
+    @contextmanager
+    def accounts_role_order_post(self) -> Generator[bool]:
+        with self._accounts_role_order_lock:
+            allowed = not self._code_reload_started
+            if allowed:
+                self._accounts_role_order_posts += 1
+        try:
+            yield allowed
+        finally:
+            if allowed:
+                with self._accounts_role_order_lock:
+                    self._accounts_role_order_posts -= 1
+
+    def track_accounts_role_order(self, report: Future[shutdown.RoleOrderResult]) -> None:
+        with self._accounts_role_order_lock:
+            self._accounts_role_orders.add(report)
+
+        def finished(result: Future[shutdown.RoleOrderResult]) -> None:
+            with self._accounts_role_order_lock:
+                self._accounts_role_orders.discard(result)
+
+        report.add_done_callback(finished)
+
+    @override
     def service_actions(self) -> None:
         if self.mode is ServerMode.LIST_FIXTURE:
             try:
@@ -5807,9 +5849,12 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     with self.branch_deletions_lock:
                         if self.branch_deletions:
                             return
-                    # A restart waits for each replay, and no replay starts after this stop.
-                    if not self.send_holds.stop_if_idle():
-                        return
+                    with self._accounts_role_order_lock:
+                        if self._accounts_role_order_posts or any(not report.done() for report in self._accounts_role_orders):
+                            return
+                        if not self.send_holds.stop_if_idle():
+                            return
+                        self._code_reload_started = True
                     raise CodeChanged(f"code changed: {path}")
             self.module_stamps.update(stamps)
             if (self.delivery_status.has_deferred_questions()

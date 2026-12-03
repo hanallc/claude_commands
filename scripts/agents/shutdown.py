@@ -229,21 +229,18 @@ class RoleOrderResult:
     code: int
     detail: str = ""
     order: RoleOrder | None = None
+    deliveries: tuple[broadcast.SessionDelivery, ...] = ()
 
 
 def _role_order_path() -> Path:
     return staff.record_path().with_name("studio-role-order.json")
 
 
-def studio_order_read_seconds() -> float:
-    return conf.read_or_repository("accounts", missing_keys_from_repository=True).number("studio_order_read_seconds")
-
-
 def current_role_order(*, local: bool = False, deadline: float | None = None) -> RoleOrder | None:
     if deadline is not None and time.monotonic() >= deadline:
         raise TimeoutError("The studio role order read timed out.")
     if not local and not staff.is_owner():
-        seconds = studio_order_read_seconds()
+        seconds = operation_deadline.remaining(remote.STANDARD_TIME_LIMIT["seconds"])
         if deadline is not None:
             seconds = min(seconds, deadline - time.monotonic())
         if seconds <= 0:
@@ -261,13 +258,6 @@ def current_role_order(*, local: bool = False, deadline: float | None = None) ->
 def studio_workers_paused(local: bool) -> bool:
     order = current_role_order(local=local)
     return order is not None and order.action == "pause"
-
-
-def studio_order_message(deadline: float | None = None) -> tuple[str, str] | None:
-    order = current_role_order(deadline=deadline)
-    if order is None or order.applying or (order.action == "resume" and order.incomplete_roles):
-        return None
-    return order.key, order.message()
 
 
 def _role_order_rows(role: str, record: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
@@ -479,14 +469,16 @@ def run_role_order(action: str, role: str, *, expected: str | None = None, key: 
             code, output = run_remote(arguments)
         else:
             seconds = operation_deadline.remaining(remote.STANDARD_TIME_LIMIT["seconds"])
-            code, output = run_remote([*arguments, key, str(seconds)], limit={"kind": "time limit", "seconds": seconds})
+            code, output = run_remote([*arguments, key, str(seconds - studio_order_reply_time(seconds))],
+                                      limit={"kind": "time limit", "seconds": seconds})
         if expected is not None and code == 0:
             result = cast(dict[str, object], json.loads(output))
             response_code, detail = result.get("code"), result.get("detail")
             saved = result.get("order")
             if not isinstance(response_code, int) or not isinstance(detail, str):
                 raise ValueError("The studio role order reply is invalid.")
-            return RoleOrderResult(response_code, detail, RoleOrder.decode(json.dumps(saved)) if saved else None)
+            deliveries = broadcast.decode_session_deliveries(result.get("deliveries"))
+            return RoleOrderResult(response_code, detail, RoleOrder.decode(json.dumps(saved)) if saved else None, deliveries)
         return RoleOrderResult(code, output or ("Cannot reach the staff owner." if code else ""))
     path = _role_order_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -550,16 +542,29 @@ def _finish_role_order(path: Path, order: RoleOrder, rows: dict[staff.StaffId, s
         write_text_atomic(path, finished.encode() + "\n")
     except (OSError, ValueError, conf.Unusable, staff.StaffRefused, subprocess.SubprocessError) as error:
         return RoleOrderResult(1, f"The studio role order is incomplete. {error}", order)
+    deliveries: tuple[broadcast.SessionDelivery, ...] = ()
     if not finished.incomplete_roles or finished.action == "pause":
         try:
-            failures.extend(broadcast.studio_order_failures(finished.key, finished.message()))
+            seconds = conf.read_or_repository("review_links", missing_keys_from_repository=True).whole("studio_order_seconds")
+            deadline = worker_lifecycle.effective_deadline(time.monotonic() + seconds)
+            deliveries = broadcast.broadcast_all("nate", finished.message(), current,
+                                                 review_hold.SessionMessageKind.USER_ANNOUNCEMENT, deadline=deadline)
         except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
             failures.append(f"Studio announcement: {error}")
-    return RoleOrderResult(int(bool(failures)), "\n".join(failures), finished)
+    failures.extend(delivery.line() for delivery in deliveries if delivery.outcome not in ("sent", "kept"))
+    return RoleOrderResult(int(bool(failures)), "\n".join(failures), finished, deliveries)
+
+
+def studio_order_reply_time(seconds: float) -> float:
+    settings = conf.read_or_repository("review_links", missing_keys_from_repository=True)
+    return min(seconds / 2, settings.number("studio_order_reply_seconds"))
 
 
 def _role_order_command(action: str, role: str, *, expected: str | None = None) -> int:
     result = run_role_order(action, role, expected=expected)
+    for delivery in result.deliveries:
+        if delivery.outcome in ("sent", "kept"):
+            print(delivery.line())
     if result.detail:
         print(result.detail)
     return result.code
@@ -1500,7 +1505,8 @@ def main(argv: list[str] | None = None) -> int:
                 result = run_role_order(arguments[1], arguments[2], expected=arguments[3],
                                         key=arguments[4] if len(arguments) == 6 else None)
             print(json.dumps({"code": result.code, "detail": result.detail,
-                              "order": result.order.fields() if result.order is not None else None}))
+                              "order": result.order.fields() if result.order is not None else None,
+                              "deliveries": [delivery._asdict() for delivery in result.deliveries]}))
             return 0
         except (OSError, ValueError, conf.Unusable, staff.StaffRefused) as error:
             print(error)

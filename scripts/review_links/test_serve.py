@@ -17687,31 +17687,57 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.post(accounts_page.PAGE_PATH, form)[0], 200)
         self.assertEqual(json.loads(state.read_text()), receipt)
 
-    def test_accounts_order_returns_the_session_that_times_out_in_one_post(self) -> None:
+    def test_accounts_order_keeps_known_outcomes_at_the_post_limit(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "studio_order_seconds=2\nstudio_order_reply_seconds=0.5\n")
         _ = write_config_fixture(conf.path("machines"))
-        stalled = self.root / "stalled-send.py"
-        _ = stalled.write_text("import signal\nsignal.pause()\n", encoding="utf-8")
-        entry = roster.RosterEntry("natedev", "codex", "freestanding", "fixture-session", "running",
-                                  roster.Messageable("codex:fixture"), str(self.root), roster.NoShowrunner(),
-                                  roster.NoDirector(), roster.NotAWorker(), thread=roster.CodexThread("fixture"),
-                                  registry_name=roster.RegistryName("fixture-session"))
+        send = self.root / "send.py"
+        _ = send.write_text(
+            "import signal, sys\n"
+            + "assert '--announcement' in sys.argv\n"
+            + "address = sys.argv[sys.argv.index('--to') + 1]\n"
+            + "if address == 'codex:slow': signal.pause()\n"
+            + "status, code = {'codex:ok': ('SENT: fixture', 0), 'codex:queue': ('QUEUED: offline', 1),\n"
+            + "                'codex:repeat': ('SKIPPED: repeat window', 0),\n"
+            + "                'codex:refused': ('REFUSED: no route', 2)}[address]\n"
+            + "print(status)\nraise SystemExit(code)\n", encoding="utf-8")
+        entries = [roster.RosterEntry("natedev", "codex", "freestanding", name, "running",
+                                    roster.Messageable(f"codex:{name}"), str(self.root), roster.NoShowrunner(),
+                                    roster.NoDirector(), roster.NotAWorker(), thread=roster.CodexThread(name))
+                   for name in ("ok", "queue", "repeat", "refused", "slow")]
+        peer_done = threading.Event()
+
+        def slow_roster(_record: staff.StaffSnapshot) -> roster.Roster:
+            self.assertTrue(peer_done.wait(TEST_HANG_GUARD_SECS))
+            return roster.Roster([], [])
+
         body = urlencode({"role_order": "pause", "role": "units", "previous_order": ""})
         origin = f"http://127.0.0.1:{self.port}"
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(serve, "builds_operator", return_value=True),
-              patch.object(roster, "roster", return_value=roster.Roster([entry], [])),
+              patch.object(roster, "roster", return_value=roster.Roster(entries, [])),
               patch.object(shutdown, "run_remote", return_value=(0, '{"pending": [], "failures": []}')),
-              patch.object(broadcast, "_remote_broadcast", return_value=[]),
-              patch.object(broadcast, "SEND", stalled)):
+              patch.object(broadcast, "_peer_recipients", side_effect=slow_roster),
+              patch.object(broadcast, "SEND", send)):
             started = time.monotonic()
-            status, content = self.post(accounts_page.PAGE_PATH, body, origin=origin)
+            try:
+                status, content = self.post(accounts_page.PAGE_PATH, body, origin=origin)
+            finally:
+                peer_done.set()
             self.assertLess(time.monotonic() - started, 2.5)
         self.assertEqual(status, 200, content)
         order = shutdown.current_role_order()
         assert order is not None
-        self.assertEqual(json.loads(content), {"state": "saved", "order": json.loads(order.encode()),
-            "warning": "codex:fixture - not reached; it gets the order at its next start. Delivery timed out."})
+        payload = cast(dict[str, object], json.loads(content))
+        self.assertEqual(payload["state"], "saved")
+        self.assertEqual(payload["order"], json.loads(order.encode()))
+        deliveries = broadcast.decode_session_deliveries(payload["deliveries"])
+        self.assertEqual({row.session: row.outcome for row in deliveries}, {
+            "codex:ok": "sent", "codex:queue": "kept", "codex:refused": "not reached",
+            "codex:repeat": "skipped", "codex:slow": "not confirmed", "mac roster": "not confirmed",
+        })
+        self.assertIn("codex:refused - not reached: refused: no route", str(payload["warning"]))
+        self.assertIn("codex:slow - not confirmed", str(payload["warning"]))
+        self.assertIn("mac roster - not confirmed: Roster read timed out.", str(payload["warning"]))
 
     def test_accounts_post_saves_and_clears_a_producers_next_move(self) -> None:
         from scripts.accounts import accounts, next_moves
@@ -19360,6 +19386,49 @@ class ServerCodeHealthTests(unittest.TestCase):
         stop.assert_called_once_with()
         self.assertEqual(server.module_stamps, stamps)
         self.elapsed = 110.0
+        with self.assertRaises(serve.CodeChanged) as changed:
+            serve.ReviewLinksServer.service_actions(server)
+        self.assertIn(str(self.module_file), str(changed.exception))
+
+    def test_an_accounts_order_defers_reload_through_its_response(self) -> None:
+        server = self.start_server()
+        handler = object.__new__(serve.ReviewLinksHandler)
+        handler.server = server
+        handler.client_address = ("127.0.0.1", 1)
+        applying, finishing = threading.Event(), threading.Event()
+        replying, responded = threading.Event(), threading.Event()
+        order = shutdown.RoleOrder("pause", "units", "a" * 32, "2026-12-03T16:00:00+00:00")
+
+        def apply(*args: str, **kwargs: str) -> shutdown.RoleOrderResult:
+            del args, kwargs
+            applying.set()
+            self.assertTrue(finishing.wait(TEST_HANG_GUARD_SECS))
+            return shutdown.RoleOrderResult(0, order=order)
+
+        def respond(status: int, fields: Mapping[str, object]) -> None:
+            self.assertEqual((status, fields["state"]), (200, "saved"))
+            replying.set()
+            self.assertTrue(responded.wait(TEST_HANG_GUARD_SECS))
+
+        with (patch.object(serve, "builds_operator", return_value=True),
+              patch.object(shutdown, "run_role_order", side_effect=apply),
+              patch.object(handler, "json_response", side_effect=respond),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            post = pool.submit(handler.accounts_role_order, "pause", "units", "")
+            try:
+                self.assertTrue(applying.wait(TEST_HANG_GUARD_SECS))
+                self.module_file.unlink()
+                self.elapsed = 105.0
+                serve.ReviewLinksServer.service_actions(server)
+                finishing.set()
+                self.assertTrue(replying.wait(TEST_HANG_GUARD_SECS))
+                self.elapsed = 110.0
+                serve.ReviewLinksServer.service_actions(server)
+            finally:
+                finishing.set()
+                responded.set()
+            post.result(timeout=TEST_HANG_GUARD_SECS)
+        self.elapsed = 115.0
         with self.assertRaises(serve.CodeChanged) as changed:
             serve.ReviewLinksServer.service_actions(server)
         self.assertIn(str(self.module_file), str(changed.exception))
