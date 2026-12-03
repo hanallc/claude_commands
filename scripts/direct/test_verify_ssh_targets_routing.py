@@ -563,7 +563,7 @@ if command == "run-hana-gpu":
                 guest_environment = {"PATH": os.environ["PATH"], "GPU_TRIAL_CARGO": str(tools / "guest-cargo")}
                 manifest = {"commit": commit, "tree": "fixture-tree", "hana_nextest": request.fields()}
                 guest = gpu_size_trial.run_hana_nextest(Path(directory), repo, manifest,
-                    {"attempt": launch.trial, "progress_seconds": 1}, guest_environment)
+                    {"attempt": launch.trial, "progress_seconds": 1}, guest_environment, steps={})
             return gpu_size_trial.HanaGpuNextestResult(launch.trial, commit, "fixture-tree",
                 guest["exit_code"], guest["stdout"], guest["stderr"])
 
