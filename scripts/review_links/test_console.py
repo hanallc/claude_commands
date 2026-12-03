@@ -573,6 +573,9 @@ addEventListener('load',async()=>{
                                             source="test", changes={"description": "The saved dialog description."})
                 second = the_list.add(keeper, "Check the second result", owner=keeper, number=2264, source="test",
                                       changes={})
+                late = the_list.add(keeper, "Read the closed result", owner=keeper, number=2265, source="test",
+                                    changes={})
+                late = the_list.close(keeper, late.id, "The check passed.", source="test")
                 dialog_draft = the_list.update(keeper, dialog_draft.id, {"related_to": (second.number,)}, source="test")
                 linked_review = investigation.file(keeper, "Check the result", "Read item 2262.", waiting_why="Work continues.")
                 review_key = review_items.investigation_record_key(linked_review)
@@ -584,8 +587,9 @@ addEventListener('load',async()=>{
                     members, owners=(keeper,), sources=[])}
                 details = {f"{keeper}/{item.id}": list_page.render_item_detail(
                     root, list_page.ListRecord(keeper, item), status=status, review_records=review_records).decode()
-                    for item in (draft, closed, dialog_draft, second)}
+                    for item in (draft, closed, dialog_draft, second, late)}
                 studio_page = list_page.render(root, include_counts=False, status=status, review_records=review_records)
+                closed_rows = list_page.render_closed_rows(root)
                 with (patch.object(change_browser, "browser_manifest", return_value=("test-token", "")),
                       patch.object(review_items, "read", return_value=list(review_records.values()))):
                     review_card = review_page.build_snapshot(root).body(
@@ -797,6 +801,66 @@ addEventListener('load',async()=>{
                 "/console/": warm_shell, page_frame.STUDIO_PAGE_PATH: studio_page,
                 "/console/review": warm_question.encode(), review_page.PAGE_PATH: review_card,
             }, "/console/?page=studio", "firefox"), [[]])
+
+        with self.subTest(studio="open without an editor"):
+            late_target = item_links.ItemLinkTarget(str(keeper), late.number, late.title, True)
+            late_link = item_links.link_html("Read item 2265.", {late.number: late_target}.get,
+                                            item_links.ItemLinkLocation.STUDIO_PAGE)
+            reveal_question = f'<details open><summary>The question</summary>{second_link} {late_link}</details>'
+            reveal_page = studio_page.replace(b'data-show-closed="true"', b'data-show-closed="false"')
+            reveal_page = reveal_page.replace(
+                (page_frame.STUDIO_PAGE_PATH + "?" + list_page.CLOSED_ROWS_QUERY).encode(), b"/fixture-closed-rows")
+            reveal_page = reveal_page.replace(b"<head>", b"""<head><style>
+[data-number="2261"] .list-row{height:1400px}
+</style>""", 1)
+            reveal_probe = br"""<script>
+addEventListener('load',async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const until=async(predicate,label)=>{
+  const limit=performance.now()+8000;
+  while(!predicate()){
+   if(performance.now()>limit) throw new Error(label);
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+ };
+ try{
+  const studio=document.querySelector('[data-console-page="studio"]');
+  const page=studio.contentDocument,view=studio.contentWindow;
+  const row=number=>page.querySelector('[data-list] [data-number="'+number+'"] .list-row');
+  const place=()=>new URLSearchParams(view.location.hash.slice(1));
+  const reviewTab=document.querySelector('[data-page="review"]');
+  check(place().get('show')==='new' && place().get('q')==='Draft source','Studio starts with both filters.');
+  for(const [index,number] of [[0,2264],[1,2265]]){
+   reviewTab.click();
+   const review=document.querySelector('[data-console-page="review"]');
+   await until(()=>review.contentDocument.querySelector('details a'),'Review did not load.');
+   const historyLength=view.history.length;
+   if(number===2265) check(!row(number),'The closed row must wait for its link.');
+   review.contentDocument.querySelectorAll('details a')[index].click();
+   await until(()=>studio.contentDocument!==page || row(number)?.classList.contains('open'),
+    'Studio did not expand item '+number+'.');
+   await new Promise(resolve=>view.requestAnimationFrame(()=>view.requestAnimationFrame(resolve)));
+   check(!studio.hidden && studio.contentDocument===page,'Studio must keep its document for item '+number+'.');
+   check(view.history.length===historyLength+1,'Studio must add one history entry for item '+number+'.');
+   const box=row(number)?.getBoundingClientRect(),header=page.querySelector('.page-top').getBoundingClientRect();
+   check(box?.height>0 && box.top>=header.bottom && box.bottom<=view.innerHeight,
+    'Studio must show the row for item '+number+' between the frozen header and the viewport bottom.');
+   if(number===2264){
+    check(place().get('show')==='new','The matching Show filter must remain.');
+    check(place().get('q')==='','The conflicting search filter must clear.');
+   }
+  }
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+},{once:true});
+</script>"""
+            reveal_shell = console.render((studio, warm_review), console.UnavailablePage()).replace(
+                b"</body>", reveal_probe + b"</body>")
+            start = urlencode({"page": "studio", "at.studio": page_frame.STUDIO_PAGE_PATH + "#show=new&q=Draft+source"})
+            self.assertEqual(window_probe_results({
+                "/console/": reveal_shell, page_frame.STUDIO_PAGE_PATH: reveal_page,
+                "/console/review": reveal_question.encode(), "/fixture-closed-rows": closed_rows,
+            }, "/console/?" + start, "firefox"), [[]])
 
     def test_builds_url_resolves_from_its_public_function(self) -> None:
         folder = self.root / "snapshots/builds"

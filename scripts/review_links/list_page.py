@@ -78,6 +78,8 @@ def item_url_matches(text: str) -> Iterable[ItemUrlMatch]:
         return
     boundaries = ITEM_URL_BOUNDARY.finditer(text)
     boundary = next(boundaries, None)
+    closers = item_links.code_closing_offsets(text) if "`" in text else iter(())
+    closer = next(closers, None)
     while boundary is not None:
         piece, boundary = boundary, next(boundaries, None)
         scheme = piece["scheme"]
@@ -86,6 +88,10 @@ def item_url_matches(text: str) -> Iterable[ItemUrlMatch]:
         start, end = piece.start("scheme"), len(text)
         if boundary is not None:
             end = boundary.start("scheme" if boundary["scheme"] is not None else 0)
+        while closer is not None and closer < start:
+            closer = next(closers, None)
+        if closer is not None:
+            end = min(end, closer)
         candidate = text[start:end]
         url = candidate.rstrip(".,):!?;]*'")
         if "[" in url and "]" not in url:
@@ -10144,8 +10150,11 @@ window.consoleNavigate=place=>{
  }
  closeActiveDialogCard({resume:false});
  const address=target.pathname+'#'+params;
- if(address!==location.pathname+location.search+location.hash) history.pushState(null,'',address);
- tableView.restorePlace();
+ if(address!==location.pathname+location.search+location.hash){
+  tableView.saveDeparturePlace();
+  history.pushState(null,'',address);
+ }
+ if(!key || !tableView.followItemLink({inheritFilters:true,revealInView:true})) tableView.restorePlace();
 };
 const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds,undefined,
  studioStatus.dataset.studioEtag ? {...pageRefreshFacts(),answeredAt:Date.now()/1000} : undefined);

@@ -688,7 +688,7 @@ const contentProxy=()=>options.content();
 const defaultShow=options.defaultShow ?? 'open';
 let content=contentProxy(),owner='',show=defaultShow,query='',sort='',direction='asc',type='',sourceOwner='',keys=new Set();
 const pendingFilterIds=new Set();
-let linkedItem='',revealedLinkedItem='',pendingItem=false,awaitedJump='';
+let linkedItem='',revealedLinkedItem='',pendingItem=false,awaitedJump='',awaitedReveal='';
 let placeHash=location.hash;
 let highlightedRow,highlightTimer;
 const opened=new Set(),filterNames=options.filters || [],filters={};
@@ -1169,7 +1169,7 @@ function readPlace(params,{followingItemLink=false,keepKeys=false}={}){
  if(sharedWords()) filterControl.setWords(words(),query);
  return saved?.top;
 }
-function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump}={}){
+function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump,revealInView=false}={}){
  if(unappliedOnly && location.hash===placeHash) return false;
  const params=placeParams();
  const {key,pending}=recordItemLink(params,linkLookup);
@@ -1179,7 +1179,7 @@ function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump}={}
  if(motion){
   const hash=location.hash;
   void motion.finished.then(()=>{
-   if(location.hash===hash) followItemLink({inheritFilters,unappliedOnly:true,beforeJump});
+   if(location.hash===hash) followItemLink({inheritFilters,unappliedOnly:true,beforeJump,revealInView});
   });
   return true;
  }
@@ -1190,7 +1190,8 @@ function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump}={}
  }
  const hasKeyParams=['key','filter-key','filter-id'].some(name=>params.has(name));
  readPlace(params,{followingItemLink:true,keepKeys:inheritFilters && !hasKeyParams});
- jump(key,{pushPlace:false,focusTarget,keepMatchingFilters:true,unresolved:pending});
+ jump(key,{pushPlace:false,focusTarget,keepMatchingFilters:true,unresolved:pending,
+  revealInView:revealInView || resolveStoredItem(key)===awaitedReveal});
  return true;
 }
 function retryLinks(){
@@ -1534,12 +1535,13 @@ function saveDeparturePlace(){
  }else history.replaceState(placeState(scrollY),'');
 }
 function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,preserveFilters=false,unresolved=false,
- keepItemOnMissing=options.keepItemOnMissingLink}={}){
+ keepItemOnMissing=options.keepItemOnMissingLink,revealInView=false}={}){
  key=resolveStoredItem(key);
  if(pushPlace) saveDeparturePlace();
  const target=itemWithKey(key);
  // A clicked link to a row that loads later goes to that row when it arrives.
  awaitedJump=!target && focusTarget ? key : '';
+ awaitedReveal=!target && revealInView ? key : '';
  linkedItem=options.missingItem ? key : '';
  pendingItem=unresolved;
  if(target){
@@ -1571,7 +1573,20 @@ function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,pre
  }
  const row=mountedTarget.querySelector('.list-row');
  if(mountedTarget.hidden) return;
- if(!focusTarget) return;
+ if(!focusTarget){
+  if(revealInView && !options.mount){
+   const session=openSession;
+   // The Console shows Studio after it sends the destination.
+   requestAnimationFrame(()=>{
+    if(openSession!==session || openItem!==mountedTarget) return;
+    const inset=typeof stuckPageActionsBottom==='function' ? stuckPageActionsBottom() : 0;
+    const box=row.getBoundingClientRect();
+    if(box.height>0 && (box.top<inset || box.bottom>innerHeight))
+     scrollTo({top:scrollY+box.top-inset-16,behavior:'instant'});
+   });
+  }
+  return;
+ }
  highlightedRow?.removeAttribute('data-record-highlight');
  clearTimeout(highlightTimer);
  row.style.scrollMarginTop='16px';

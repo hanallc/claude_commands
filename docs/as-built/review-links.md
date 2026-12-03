@@ -2622,7 +2622,7 @@ Descriptions, questions, answers, and Review change text link existing item numb
 The forms are `item N`, `#N`, `List N`, and `LN`.
 The links use the Linked items number style and show the item title on hover.
 In Studio, an item link opens the item dialog and reads a closed item on demand.
-An item link inside a Studio Review card replaces that card in the same dialog.
+In the Console, an item link inside a Studio Review card replaces that card in the same dialog.
 An open card updates its links and hover titles when the targets change.
 Filed questions use Review's item lookup for their links and card updates.
 On the Review tab, a link selects Studio and keeps the Review card open.

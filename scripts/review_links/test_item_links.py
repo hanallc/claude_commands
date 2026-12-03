@@ -4,37 +4,10 @@ import re
 import unittest
 from time import process_time
 
-from scripts.review_links import item_links
+from scripts.review_links import item_links, list_page
 
 
 class ItemLinkTests(unittest.TestCase):
-    def test_context_controls_which_numbers_are_item_references(self) -> None:
-        targets = {number: item_links.ItemLinkTarget("keeper", number, f"Item {number}", False)
-                   for number in (1, 2, 3, 12, 22, 120, 333, 1079, 1112, 2257)}
-        cases = (
-            ("See item 2, #12, List 3, and (L120).", (2, 12, 3, 120)),
-            ("Choose item 2 of the 3 items", ()),
-            ("Choose item 2 of 3", ()),
-            ("Item 1: do X", ()),
-            ("color #333", ()),
-            ("PR #12", ()),
-            ("attempt #3", ()),
-            ("the L2 cache", ()),
-            ("list_page.py L120", ()),
-            ("check the list 3 times", ()),
-            ("ftp://host/x/#22 and item 2", (2,)),
-            ("/console/studio.html#item=morty/L2257 and #12", (12,)),
-            ("host.test/lookup(x)#22 and index.html?item=L120 and #12", (12,)),
-            ("items 1079 and 1112", (1079, 1112)),
-            ("items 1079, 9999 and 1112 took 3 runs", (1079, 9999, 1112)),
-        )
-        for markup, candidates in cases:
-            with self.subTest(markup=markup):
-                self.assertEqual(tuple(item_links.reference_numbers(markup)), candidates)
-                linked = item_links.link_html(markup, targets.get, item_links.ItemLinkLocation.STUDIO_DIALOG)
-                numbers = tuple(map(int, re.findall(r'href="#item=keeper%2FL([0-9]+)"', linked)))
-                self.assertEqual(numbers, tuple(number for number in candidates if number != 9999))
-
     def test_backtick_runs_match_only_delimiters_of_equal_length(self) -> None:
         target = item_links.ItemLinkTarget("keeper", 2262, "Compare the result", False)
         code = "``item 2262 `\n#2262``"
@@ -63,24 +36,67 @@ class ItemLinkTests(unittest.TestCase):
 
     def test_links_only_item_references_in_prose(self) -> None:
         target = item_links.ItemLinkTarget("keeper", 2262, 'Read <the> "target" & result', True)
-        lookup = {target.number: target}.get
+        targets = {number: item_links.ItemLinkTarget("keeper", number, f"Item {number}", False)
+                   for number in (1, 2, 3, 12, 22, 120, 333, 1079, 1112, 2257)}
+        targets[target.number] = target
         anchor = ('<a class="list-number-reference" data-list-linked-card aria-haspopup="dialog"'
                   ' href="#item=keeper%2FL2262&amp;reveal=1"'
                   ' title="Read &lt;the&gt; &quot;target&quot; &amp; result">')
+
+        def low_link(number: int, label: str) -> str:
+            return ('<a class="list-number-reference" data-list-linked-card aria-haspopup="dialog"'
+                    f' href="#item=keeper%2FL{number}" title="Item {number}">{label}</a>')
+
+        link2, link12 = low_link(2, "2"), low_link(12, "#12")
+        link1079, link1112 = low_link(1079, "1079"), low_link(1112, "1112")
+        address = '<a href="/proof">https://x.test/p</a>'
+        emphasis = '<em title="`">#3</em>'
+        url_link = '<a class="item-url" href="https://x.test/p" target="_blank" rel="noopener">https://x.test/p</a>'
+        plain_text = "`item 2262 https://x.test/p` and #12"
+        skipped = ("<!-- ` -->", *(f"<{tag}>`</{tag}>" for tag in ("a", "code", "pre", "script", "style")))
         cases = (
-            ("item 2262", f"item {anchor}2262</a>"),
-            ("#2262", f"{anchor}#2262</a>"),
-            ("List 2262", f"List {anchor}2262</a>"),
-            ("(L2262)", f"({anchor}L2262</a>)"),
-            ("<p>See &lt;item 2262&gt;.</p>", f"<p>See &lt;item {anchor}2262</a>&gt;.</p>"),
-            ("3 runs at 12:55", "3 runs at 12:55"),
-            ("item 9999", "item 9999"),
-            ("label_L2262 L2262x &#2262;", "label_L2262 L2262x &#2262;"),
-            ('<a href="/proof/#2262"><strong>item 2262</strong></a> L2262',
+            ("item 2262", (2262,), f"item {anchor}2262</a>"),
+            ("#2262", (2262,), f"{anchor}#2262</a>"),
+            ("List 2262", (2262,), f"List {anchor}2262</a>"),
+            ("(L2262)", (2262,), f"({anchor}L2262</a>)"),
+            ("<p>See &lt;item 2262&gt;.</p>", (2262,), f"<p>See &lt;item {anchor}2262</a>&gt;.</p>"),
+            ("item 9999", (9999,), "item 9999"),
+            ('<a href="/proof/#2262"><strong>item 2262</strong></a> L2262', (2262,),
              f'<a href="/proof/#2262"><strong>item 2262</strong></a> {anchor}L2262</a>'),
-            ("<pre><code>item 2262</code>\n#2262</pre>", "<pre><code>item 2262</code>\n#2262</pre>"),
-            ("<code>L2262</code> and `List 2262`", "<code>L2262</code> and `List 2262`"),
-            ('<span title="item 2262 > #2262">Plain text</span>', '<span title="item 2262 > #2262">Plain text</span>'),
+            ("See item 2, #12, List 3, and (L120).", (2, 12, 3, 120),
+             f"See item {link2}, {link12}, List {low_link(3, '3')}, and ({low_link(120, 'L120')})."),
+            ("ftp://host/x/#22 and item 2", (2,), f"ftp://host/x/#22 and item {link2}"),
+            ("/console/studio.html#item=morty/L2257 and #12", (12,),
+             f"/console/studio.html#item=morty/L2257 and {link12}"),
+            ("host.test/lookup(x)#22 and index.html?item=L120 and #12", (12,),
+             f"host.test/lookup(x)#22 and index.html?item=L120 and {link12}"),
+            ("items 1079 and 1112", (1079, 1112), f"items {link1079} and {link1112}"),
+            ("items 1079, 9999 and 1112 took 3 runs", (1079, 9999, 1112),
+             f"items {link1079}, 9999 and {link1112} took 3 runs"),
+            (f"`item 2262 {address}` #12", (12,), f"`item 2262 {address}` {link12}"),
+            (f"`item 2262 {emphasis}` #12", (12,), f"`item 2262 {emphasis}` {link12}"),
+            *((f"`item 2262 {element} #3` #12", (12,), f"`item 2262 {element} #3` {link12}")
+              for element in skipped),
+            *((f"{element} item 2262 `", (2262,), f"{element} item {anchor}2262</a> `") for element in skipped),
+            (list_page.item_text_html(plain_text), (12,), f"`item 2262 {url_link}` and {link12}"),
+            (list_page.item_text_html(plain_text, paragraphs=True), (12,),
+             f"<p><code>item 2262 {url_link}</code> and {link12}</p>"),
+        )
+        unchanged = (
+            "3 runs at 12:55",
+            "label_L2262 L2262x &#2262;",
+            "<pre><code>item 2262</code>\n#2262</pre>",
+            "<code>L2262</code> and `List 2262`",
+            '<span title="item 2262 > #2262">Plain text</span>',
+            "Choose item 2 of the 3 items",
+            "Choose item 2 of 3",
+            "Item 1: do X",
+            "color #333",
+            "PR #12",
+            "attempt #3",
+            "the L2 cache",
+            "list_page.py L120",
+            "check the list 3 times",
         )
         dialog = item_links.ItemLinkLocation.STUDIO_DIALOG
         studio = item_links.ItemLinkLocation.STUDIO_PAGE
@@ -88,9 +104,11 @@ class ItemLinkTests(unittest.TestCase):
                          ' href="/console/?page=studio&amp;at.studio=%2Fconsole%2Fstudio.html'
                          '%23item%3Dkeeper%252FL2262%26reveal%3D1"'
                          ' title="Read &lt;the&gt; &quot;target&quot; &amp; result">')
-        for markup, expected, location in (
-            *((markup, expected, dialog) for markup, expected in cases),
-            ("List 2262", f"List {studio_anchor}2262</a>", studio),
+        for markup, candidates, expected, location in (
+            *((markup, candidates, expected, dialog) for markup, candidates, expected in cases),
+            *((markup, (), markup, dialog) for markup in unchanged),
+            ("List 2262", (2262,), f"List {studio_anchor}2262</a>", studio),
         ):
             with self.subTest(markup=markup, location=location):
-                self.assertEqual(item_links.link_html(markup, lookup, location), expected)
+                self.assertEqual(tuple(item_links.reference_numbers(markup)), candidates)
+                self.assertEqual(item_links.link_html(markup, targets.get, location), expected)

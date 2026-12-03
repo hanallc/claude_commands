@@ -82,60 +82,78 @@ class ItemReference:
     number: int
 
 
-def _outside_code(text: str) -> Iterator[tuple[int, int]]:
-    runs = list(_BACKTICK_RUN.finditer(text))
+@dataclass(frozen=True)
+class BacktickSpan:
+    start: int
+    closing_start: int
+    end: int
+
+
+def _code_spans(runs: list[re.Match[str]]) -> Iterator[BacktickSpan]:
     # Match each run with the next complete run of the same length.
-    next_end: dict[int, int] = {}
-    closing_end: dict[int, int] = {}
+    next_run: dict[int, re.Match[str]] = {}
+    closing_run: dict[int, re.Match[str]] = {}
     for run in reversed(runs):
         length = run.end() - run.start()
-        if length in next_end:
-            closing_end[run.start()] = next_end[length]
-        next_end[length] = run.end()
-    start = 0
+        if length in next_run:
+            closing_run[run.start()] = next_run[length]
+        next_run[length] = run
+    end = 0
     for run in runs:
-        if run.start() >= start and (end := closing_end.get(run.start())) is not None:
-            yield start, run.start()
-            start = end
-    yield start, len(text)
+        if run.start() >= end and (closing := closing_run.get(run.start())) is not None:
+            end = closing.end()
+            yield BacktickSpan(run.start(), closing.start(), end)
 
 
-def _label_spans(text: str, starts_line: bool) -> Iterator[tuple[int, int]]:
-    for start, end in _outside_code(text):
-        addresses = (token for token in _ADDRESS_TOKEN.finditer(text, start, end)
-                     if _ADDRESS_MARKER.search(token[0]))
-        address = next(addresses, None)
-        for match in _REFERENCE.finditer(text, start, end):
-            while address is not None and address.end() <= match.start():
-                address = next(addresses, None)
-            if address is not None and address.start() < match.end():
-                continue
-            if match["sequence"] is not None:
-                for number in _DIGITS.finditer(text, *match.span("sequence")):
-                    yield number.span()
-            elif match["label"] is not None:
-                yield match.span("label")
-            elif match["number"] is not None:
-                yield match.span("number")
-            elif match["heading"] is not None and match.start() == 0 and not starts_line:
-                yield match.span("heading")
+def code_closing_offsets(text: str) -> Iterator[int]:
+    """Find the closing code delimiters in plain text."""
+    for span in _code_spans(list(_BACKTICK_RUN.finditer(text))):
+        yield span.closing_start
 
 
-def _text_references(text: str, offset: int, starts_line: bool) -> Iterator[ItemReference]:
-    for start, end in _label_spans(text, starts_line):
+def _label_spans(text: str, start: int, end: int, starts_line: bool) -> Iterator[tuple[int, int]]:
+    addresses = (token for token in _ADDRESS_TOKEN.finditer(text, start, end)
+                 if _ADDRESS_MARKER.search(token[0]))
+    address = next(addresses, None)
+    for match in _REFERENCE.finditer(text, start, end):
+        while address is not None and address.end() <= match.start():
+            address = next(addresses, None)
+        if address is not None and address.start() < match.end():
+            continue
+        if match["sequence"] is not None:
+            for number in _DIGITS.finditer(text, *match.span("sequence")):
+                yield number.span()
+        elif match["label"] is not None:
+            yield match.span("label")
+        elif match["number"] is not None:
+            yield match.span("number")
+        elif match["heading"] is not None and match.start() == 0 and not starts_line:
+            yield match.span("heading")
+
+
+@dataclass(frozen=True)
+class TextSegment:
+    start: int
+    end: int
+    starts_line: bool
+
+
+def _text_references(text: str, segment: TextSegment, start: int, end: int) -> Iterator[ItemReference]:
+    for first, last in _label_spans(text, start - segment.start, end - segment.start, segment.starts_line):
         try:
-            number = int(text[start:end].lstrip("#Ll"))
+            number = int(text[first:last].lstrip("#Ll"))
         except ValueError:
             continue
         if number:
-            yield ItemReference(offset + start, offset + end, number)
+            yield ItemReference(segment.start + first, segment.start + last, number)
 
 
-def _references(markup: str) -> Iterator[ItemReference]:
+def _text_segments(markup: str) -> Iterator[TextSegment]:
     start, starts_line = 0, True
     for tag in _MARKUP.finditer(markup):
         text = markup[start:tag.start()]
-        yield from _text_references(text, start, starts_line)
+        if text:
+            yield TextSegment(start, tag.start(), starts_line)
         if "\n" in text:
             starts_line = not text.rsplit("\n", 1)[1].strip()
         elif text.strip():
@@ -145,7 +163,27 @@ def _references(markup: str) -> Iterator[ItemReference]:
         elif tag["skip"]:
             starts_line = False
         start = tag.end()
-    yield from _text_references(markup[start:], start, starts_line)
+    if start < len(markup):
+        yield TextSegment(start, len(markup), starts_line)
+
+
+def _references(markup: str) -> Iterator[ItemReference]:
+    segments = list(_text_segments(markup))
+    spans = _code_spans([run for segment in segments
+                         for run in _BACKTICK_RUN.finditer(markup, segment.start, segment.end)])
+    code = next(spans, None)
+    for segment in segments:
+        text = markup[segment.start:segment.end]
+        start = segment.start
+        while code is not None and code.start < segment.end:
+            if start < code.start:
+                yield from _text_references(text, segment, start, code.start)
+            start = max(start, code.end)
+            if code.end > segment.end:
+                break
+            code = next(spans, None)
+        if start < segment.end:
+            yield from _text_references(text, segment, start, segment.end)
 
 
 def reference_numbers(markup: str) -> Iterator[int]:
