@@ -5117,13 +5117,12 @@ def relay(message: Message, timeout: float) -> Result:
             mac_fallback_token.record_relay(token_made, login, datetime.now(timezone.utc))
         except (OSError, ValueError):
             print("message relay: could not save the Mac token result", file=sys.stderr)
-    else:
-        try:
-            raw = STATE / "relay" / f"{file_name(message.to)}.jsonl"
-            raw.parent.mkdir(parents=True, exist_ok=True)
-            write_atomic(raw, out + err)
-        except OSError as error:
-            print(f"message relay log: {error}", file=sys.stderr)
+    try:
+        raw = STATE / "relay" / f"{file_name(message.to)}.jsonl"
+        raw.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(raw, out + err)
+    except OSError as error:
+        print(f"message relay log: {error}", file=sys.stderr)
     if isinstance(result, CheckedRelayAcceptance):
         if mac_token_relay:
             return Result("sent", "the relay confirmed delivery")
@@ -5134,6 +5133,11 @@ def relay(message: Message, timeout: float) -> Result:
                     if mac_token_relay and not mac_announcement else result)
         return _unaccepted_relay(observed.forward, f"relay timed out after {timeout:g} s")
     if mac_announcement:
+        events = (as_dict(loads(line)) for line in reversed(out.splitlines()))
+        error_text = one_line(next((as_str(event.get("result")) for event in events
+                                    if event.get("type") == "result" and event.get("is_error") is True), ""))
+        if error_text:
+            return result._replace(detail=f"relay exit {code}: {result.detail}: {error_text}")
         if login is mac_fallback_token.RelayLogin.FAILED and isinstance(observed.forward, RelayRequestNotForwarded):
             return result._replace(detail="Mac relay login failed")
         return result._replace(detail=f"relay exit {code}: {result.detail}") if code else result

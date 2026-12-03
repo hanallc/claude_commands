@@ -863,7 +863,10 @@ send._bound_relay(message, 2, [], {}, attempt)
             gpg.chmod(0o700)
             token_file = home / ".config/claude/oauth-token.gpg"
             token_file.parent.mkdir(parents=True)
-            private_result: dict[str, object] = {"type": "result", "result": "private relay output"}
+            private_result: dict[str, object] = {"type": "result", "is_error": False, "result": "private relay output"}
+            error_result: dict[str, object] = {"type": "result", "is_error": True,
+                                               "result": "API error: 503\n  Service unavailable"}
+            stderr = "relay stderr\n"
             for label, code, events, outcome, detail, mismatches in (
                 ("approved", 0, stream(INIT, call(STAND_IN), answer(OK)), "sent", "; verbatim;", []),
                 ("changed message", 0, stream(INIT, call(original), answer(OK)), "sent",
@@ -883,6 +886,8 @@ send._bound_relay(message, 2, [], {}, attempt)
                  "sent", "guard set the approved input; forwarded 1 of 2 SendMessage calls", [changed_message]),
                 ("Mac announcement without a call", 1, stream(INIT, private_result), "queued",
                  "relay exit 1: the relay made no SendMessage call", []),
+                ("Mac announcement with an error result", 1, stream(INIT, error_result), "queued",
+                 "relay exit 1: the relay made no SendMessage call: API error: 503 Service unavailable", []),
                 ("Mac announcement login failure", 1,
                  stream(INIT, {"type": "assistant", "error": "authentication_failed"}, private_result),
                  "queued", "Mac relay login failed", []),
@@ -900,7 +905,7 @@ send._bound_relay(message, 2, [], {}, attempt)
                     mock.patch.object(send, "_bound_relay", side_effect=transport),
                     mock.patch.object(send, "claude_binary", return_value="claude"),
                     mock.patch.object(send, "STATE", state),
-                    mock.patch.object(send, "run", return_value=(code, events, "")) as launch,
+                    mock.patch.object(send, "run", return_value=(code, events, stderr)) as launch,
                 ):
                     _ = write_send_config(config / "send.conf", "")
                     message = fixture_bound_message("uds:/recipient", "sender-address", "Preview", original,
@@ -910,9 +915,12 @@ send._bound_relay(message, 2, [], {}, attempt)
                     self.assertEqual(send.agent_text(message, via_relay=True), displayed)
                     result = send.relay(message, 10)
                     self.assertEqual(result.outcome, outcome, result.detail)
-                    self.assertIn(detail, result.detail)
                     if announcement:
-                        self.assertNotIn("private relay output", result.detail)
+                        self.assertEqual(result.detail, detail)
+                    else:
+                        self.assertIn(detail, result.detail)
+                    raw = state / "relay" / f"{send.file_name(message.to)}.jsonl"
+                    self.assertEqual(raw.read_text(), events + stderr)
                     self.assertEqual(relay_mismatches(state), mismatches)
                     if code is None:
                         self.assertIsInstance(result, send.UncertainRelayDelivery)
