@@ -4388,14 +4388,17 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     hide_empty = ' hidden' if shown or not query else ''
     hide_link = '' if linked_row else ' hidden'
     producer_label = FIELD_LABELS["producer"]
+    eta_label = FIELD_LABELS["eta"]
     producer_color = names.label_color("producer")
     headers = ''.join(
-        f'<th scope="col" aria-sort="none"{" data-list-producer" if label == producer_label else ""}>'
+        f'<th scope="col" aria-sort="none"{" data-list-producer" if label == producer_label else ""}'
+        f'{" data-list-eta" if label == eta_label else ""}>'
         + f'<button type="button" id="list-sort-{index}" data-sort="{index}">{label}'
         + '<span data-sort-mark aria-hidden="true"></span></button></th>' for index, label in enumerate(HEADERS)
     )
     colored_producer = names.role_label("producer", producer_label)
-    linked_headers = ''.join(f'<th scope="col">{colored_producer if label == producer_label else label}</th>'
+    linked_headers = ''.join(f'<th scope="col"{" data-list-eta" if label == eta_label else ""}>'
+                             f'{colored_producer if label == producer_label else label}</th>'
                              for label in HEADERS)
     columns = ('<colgroup><col class="list-number-column"><col class="list-owner-column"><col class="list-producer-column">'
                '<col class="list-eta-column"><col><col class="list-state-column"><col class="list-next-step-column">'
@@ -4993,7 +4996,7 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-table .list-row>td{padding:13px 8px 14px}
 .list-table .list-row>td:first-child{padding-left:20px}
 .list-table .list-row>td:last-child,.list-table thead th:last-child{padding-right:20px}
-.list-table td[data-label="ETA"]{text-align:center}
+.list-table th[data-list-eta],.list-table th[data-list-eta]>button,.list-table td[data-label="ETA"]{text-align:center}
 .list-table td[data-label="Item"] strong{font-size:15px;font-weight:600;line-height:22px;text-wrap:balance}
 .list-table td[data-label="State"] [data-new-answer]:not([data-item-mark]){
  display:block;margin-top:6px;font-weight:600;color:var(--working,#5aa8ff)}

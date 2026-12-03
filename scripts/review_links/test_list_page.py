@@ -5236,12 +5236,21 @@ window.fetch=()=>new Promise(resolve=>{
        'The row cells use the header order.');
  check(table.querySelector('colgroup').children[3].classList.contains('list-eta-column'),'The ETA column keeps its width.');
  const sort=table.querySelector('thead [data-sort="3"]');
+ const textCenter=node=>{
+  const range=document.createRange();range.selectNodeContents(node);
+  const bounds=range.getBoundingClientRect();
+  return (bounds.left+bounds.right)/2;
+ };
+ check(Math.abs(textCenter(sort)-textCenter(rows[0].querySelector('.list-eta-text b')))<1,
+       'The ETA heading centers over the ETA values.');
+ check(getComputedStyle(linked.querySelector('th[data-list-eta]')).textAlign==='center',
+       'The linked table also centers its ETA heading.');
  const order=()=>[...table.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>row.dataset.number).join(',');
  sort.click();
  check(order()==='2,1','The ETA button sorts by time.');
  sort.click();
  check(order()==='1,2','A second click reverses the ETA sort.');
-""")
+""", window_size=(1440, 900))
 
     def test_updated_log_shows_full_eta_and_shares_the_next_step_renderer(self) -> None:
         item = self.add("Log an update")
