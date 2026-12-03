@@ -27,6 +27,7 @@ SCALER_CALLS: dict[str, frozenset[tuple[str, str]]] = {
                                 ('ec2', 'terminate-instances'), ('s3api', 'get-object'),
                                 ('s3api', 'list-objects-v2'), ('s3api', 'put-object')}),
     'gpu_size_trial.py': frozenset({('configure', 'export-credentials'), ('ec2', 'describe-instance-type-offerings'),
+                                    ('ec2', 'describe-instance-types'),
                                     ('ec2', 'describe-instances'), ('ec2', 'describe-spot-price-history'),
                                     ('ec2', 'run-instances'), ('s3api', 'head-object'), ('s3api', 'list-objects-v2'),
                                     ('s3api', 'put-object'), ('service-quotas', 'get-service-quota')}),
