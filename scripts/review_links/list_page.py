@@ -44,6 +44,8 @@ REVIEW_UNAVAILABLE = "Linked review status unavailable"
 COUNTS_AND_LINKS_QUERY = COUNTS_QUERY + "&linked-reviews=1"
 # The page reads the Closed rows after its first paint.
 CLOSED_ROWS_QUERY = "closed-rows=1"
+DELIVERED_SEEN_QUERY = "delivered-seen=1"
+DELIVERED_NEWS_SCOPE = "studio-delivered"
 # Closed rows sort after every open row, and their panel ids never meet an open row's id.
 CLOSED_ROW_ORDER = 1_000_000
 NO_CHANGE_KEYS: frozenset[str] = frozenset()
@@ -382,6 +384,35 @@ def awaits_check(item: the_list.ListItem) -> bool:
 def parked_for_delivery(item: the_list.ListItem) -> bool:
     return (item.parked_until is the_list.ParkUntilDelivered.DELIVERED
             and item.state is not the_list.ItemState.CLOSED)
+
+
+def _delivered_item_keys(entries: Iterable[ListRecord]) -> frozenset[str]:
+    """Identify each current delivery by its item and delivery time."""
+    return frozenset(f"{entry.key}/{delivered.isoformat()}" for entry in entries
+                     if entry.item.state is the_list.ItemState.DELIVERED
+                     and isinstance(delivered := entry.item.last_delivery_time, datetime))
+
+
+@record_store.shared_record_folders()
+def mark_delivered_seen(root: Path, shown: frozenset[str]) -> None:
+    """Save the current deliveries from the displayed Studio snapshot."""
+    failures = record_store.RecordReadFailures()
+    read_errors: dict[Path, Exception] = {}
+    scanned = the_list.display_list_records(include_closed=False, sources=failures, on_read_error=read_errors.__setitem__)
+    current = _delivered_item_keys(ListRecord(row.keeper, row.item) for row in scanned)
+    if (failures.unavailable or read_errors) and shown - current:
+        raise OSError("Some displayed deliveries could not be read.") from next(iter(read_errors.values()), None)
+    console.remember_items_seen(root, DELIVERED_NEWS_SCOPE, shown & current)
+
+
+def _delivered_news_markup(root: Path, entries: Iterable[ListRecord]) -> str:
+    keys = _delivered_item_keys(entries)
+    if not keys or not (fresh := console.item_news(root, DELIVERED_NEWS_SCOPE, keys)):
+        return ''
+    stored = html.escape(json.dumps(sorted(fresh)), quote=True)
+    return (f'<template data-studio-delivery-news="{stored}">'
+            + '<span class="new-mark" role="img" aria-label="New">'
+            + page_frame.icon_svg("sparkle") + '</span></template>')
 
 
 def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
@@ -4507,6 +4538,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                        + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
                        + '<div data-list-count role="status" aria-live="polite"></div></div>')
     inline_style = INLINE_ITEM_STYLE if inline_item is not None else ""
+    delivery_news = _delivered_news_markup(root, items) if inline_item is None else ""
     content = (STYLE + studio_page.STYLE + inline_style + page_frame.item_type_symbols() + TITLE_EDITOR_TEMPLATE
                + '<p data-review-refresh-error role="status" hidden></p>'
                + f'<div data-list data-list-path="{studio_page.PAGE_PATH}" data-refresh-seconds="{seconds}"'
@@ -4532,7 +4564,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                              tag_selected_count)
                + record_table.chip_row('Type', type_chips(chip_totals["type"], untyped=untyped), selection.selected["type"] or "all")
                + '<div class="list-show-filter"><div class="list-show-controls">' + record_table.chip_row('Show', shows, show_selected)
-               + '</div>'
+               + delivery_news + '</div>'
+               + page_frame.action_failure("delivered-seen-failure")
                + '<p data-hidden-action-status role="status" hidden></p></div></div>'
                + top_bands(top_items, today, names, producers) + read_status
                + '<p data-list-linked-read-failure role="status" hidden>Linked Review records are unavailable. '
@@ -4768,7 +4801,8 @@ line-height:1.5;resize:vertical;background:var(--card);color:var(--ink);border:1
 DONE_COLORS = console_theme.palette("--done:#166534;--done-bg:#dcfce7", "--done:#3fb950;--done-bg:rgb(63 185 80 / 0.12)",
                                     "--done:#b9f8cf;--done-bg:transparent")
 STYLE = (record_table.STYLE + record_table.DATE_TIME_STYLE + '<style>' + DONE_COLORS + TAG_STYLE + review_page.QUESTION_COLOR_RULE
-         + review_page.SUBMISSION_EVIDENCE_STYLE + review_page.REVIEW_FORM_STYLE + page_frame.UNDO_TOAST_STYLE) + '''
+         + review_page.SUBMISSION_EVIDENCE_STYLE + review_page.REVIEW_FORM_STYLE + page_frame.UNDO_TOAST_STYLE
+         + page_frame.NEW_MARK_STYLE) + '''
 [data-list-review-dialog]{position:fixed;inset:0;margin:calc(var(--page-window-top,0px) + 16px) auto auto;
 width:min(1060px,calc(100% - 48px));
 max-width:none;max-height:calc(100dvh - 32px - var(--page-window-top,0px));padding:0;
@@ -7256,12 +7290,59 @@ function sizeListColumns(){
  content.style.setProperty('--list-next-width',room*.36+'px');
 }
 addEventListener('resize',sizeListColumns);
+const seenDeliveries=new Set();
+const pendingDeliveries=new Set();
+let savingDeliveredNews=false;
+let deliveredSaveFailure='';
+function unseenDeliveryKeys(){
+ const news=content.querySelector('[data-studio-delivery-news]');
+ return news ? JSON.parse(news.dataset.studioDeliveryNews).filter(key=>!seenDeliveries.has(key)) : [];
+}
+function drawDeliveredMark(){
+ const button=content.querySelector('#filter-show-delivered');
+ const mark=button?.querySelector('.new-mark');
+ if(unseenDeliveryKeys().length){
+  if(!mark) button?.append(content.querySelector('[data-studio-delivery-news]').content.cloneNode(true));
+ }else{
+  mark?.remove();
+  deliveredSaveFailure='';
+ }
+ const notice=content.querySelector('#delivered-seen-failure');
+ if(notice) showActionFailure(notice,deliveredSaveFailure);
+}
+async function markDeliveredSeen(){
+ for(const key of unseenDeliveryKeys()) pendingDeliveries.add(key);
+ if(savingDeliveredNews || !pendingDeliveries.size) return;
+ savingDeliveredNews=true;
+ while(pendingDeliveries.size){
+  const keys=[...pendingDeliveries].filter(key=>!seenDeliveries.has(key));
+  pendingDeliveries.clear();
+  if(!keys.length) break;
+  try{
+   const body=JSON.stringify({keys});
+   const response=await fetch(content.dataset.listPath+'?''' + DELIVERED_SEEN_QUERY + r'''',{
+    method:'POST',headers:{'Content-Type':'application/json'},body,keepalive:body.length<60000,
+    signal:listRequestSignal(),
+   });
+   if(!response.ok) throw Error();
+   for(const key of keys) seenDeliveries.add(key);
+   deliveredSaveFailure='';
+  }catch(error){
+   deliveredSaveFailure=(saveTimeoutWords(error) || saveFailureMessage)+' Click Delivered to retry.';
+  }
+  drawDeliveredMark();
+ }
+ savingDeliveredNews=false;
+}
 function bindListControls(){
  for(const retry of content.querySelectorAll('[data-retry-list-read]'))
   retry.onclick=()=>void pageRefresh.refresh(true);
  content.querySelector('[data-retry-linked-read]')?.addEventListener('click',()=>void loadListCounts());
  bindListTags();
  bindFilterPickers();
+ const delivered=content.querySelector('#filter-show-delivered');
+ if(delivered) delivered.onclick=()=>void markDeliveredSeen();
+ drawDeliveredMark();
  const ownerNames=content.querySelectorAll('.list-owner-name');
  ownerNameWidth=0;
  if(ownerNames.length){

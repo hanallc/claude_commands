@@ -379,6 +379,12 @@ ITEM_TYPE_STYLES = {"bug": ("bug", "#ed876b"), "enhancement": ("sparkles", "#efb
                     "investigation": ("microscope", "#1cc1b5"), "proposal": ("lamp", "#ed7da9"),
                     "question": ("circle-help", "#af90ed"), "task": ("list-checks", "#4fd1d9")}
 
+NEW_MARK_STYLE = """
+.new-mark{display:grid;place-items:center;margin-left:auto;color:light-dark(#2849a3,#c2d4ff)}
+.new-mark svg{width:14px;height:14px;fill:currentColor}
+:root[data-theme="contrast"] .new-mark{color:#8cd2ff}
+"""
+
 
 def icon_svg(name: str) -> str:
     """Read a vendored Lucide icon without a path outside the icon folder."""

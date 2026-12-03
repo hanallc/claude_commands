@@ -6168,7 +6168,8 @@ check(order()==='2','The Paused filter includes the item during a follow-up.');
         good = self.add("Valid item")
         bad = self.add("Invalid item")
         path = the_list.folder(MORTY.id) / f"{bad.id}.md"
-        _ = path.write_text(path.read_text().replace('state: "Working"', 'state: "bad"'))
+        valid_record = path.read_text()
+        _ = path.write_text(valid_record.replace('state: "Working"', 'state: "bad"'))
         errors = io.StringIO()
         with redirect_stderr(errors):
             body = self.render_card_fixture(self.root / "reviews").decode()
@@ -6177,6 +6178,45 @@ check(order()==='2','The Paused filter includes the item during a follow-up.');
         self.assertNotIn('<strong>Invalid item</strong>', body)
         self.assertEqual(news, frozenset({f"{MORTY.id}/{good.id}/{NOW.isoformat()}"}))
         self.assertEqual(len(errors.getvalue().splitlines()), 2)
+
+        with self.subTest(finding="F002", action="acknowledge a delivery during a partial read"):
+            root = self.root / "reviews"
+            seen = self.add("Seen delivery", the_list.ItemState.DELIVERED)
+            unseen = self.add("Unseen delivery", the_list.ItemState.DELIVERED)
+            seen_key, unseen_key = (f"{MORTY.id}/{entry.id}/{NOW.isoformat()}" for entry in (seen, unseen))
+            list_page.mark_delivered_seen(root, frozenset({seen_key}))
+            self.assertTrue(console.item_news(root, list_page.DELIVERED_NEWS_SCOPE, frozenset({unseen_key})))
+            seen_path = the_list.folder(MORTY.id) / f"{seen.id}.md"
+            original = seen_path.read_text()
+            _ = seen_path.write_text(original.replace('state: "Delivered"', 'state: "bad"', 1))
+            try:
+                with redirect_stderr(io.StringIO()):
+                    list_page.mark_delivered_seen(root, frozenset({unseen_key}))
+            finally:
+                _ = seen_path.write_text(original)
+            refreshed = self.render_card_fixture(root)
+            self.assertNotIn(b'<template data-studio-delivery-news=', refreshed)
+
+        with self.subTest(finding="F006", action="refuse a save when a shown delivery cannot be read"):
+            root = self.root / "reviews"
+            _ = path.write_text(valid_record)
+            delivery = self.add("Delivery with a read error", the_list.ItemState.DELIVERED)
+            shown = frozenset({f"{MORTY.id}/{delivery.id}/{NOW.isoformat()}"})
+            delivery_path = the_list.folder(MORTY.id) / f"{delivery.id}.md"
+            read_text = record_store.NumberedRecords.text
+
+            def read_record(store: record_store.NumberedRecords, identity: str, *,
+                            sources: list[Path] | None = None, path: Path | None = None) -> str:
+                if path == delivery_path:
+                    raise PermissionError(f"Cannot read {delivery_path}.")
+                return read_text(store, identity, sources=sources, path=path)
+
+            with (patch.object(record_store.NumberedRecords, "text", read_record), redirect_stderr(io.StringIO()),
+                  self.assertRaisesRegex(OSError, "Some displayed deliveries could not be read.")):
+                list_page.mark_delivered_seen(root, shown)
+            self.assertEqual(console.item_news(root, list_page.DELIVERED_NEWS_SCOPE, shown), shown)
+            list_page.mark_delivered_seen(root, shown)
+            self.assertFalse(console.item_news(root, list_page.DELIVERED_NEWS_SCOPE, shown))
 
     def test_nav_marks_new_update_times_and_keeps_read_operations_out_of_the_page(self) -> None:
         pages = tuple(page for page in console.read_pages() if page.identity == "studio")
@@ -6193,6 +6233,112 @@ check(order()==='2','The Paused filter includes the item during a follow-up.');
         _ = the_list.mark_read(MORTY.id, item.id, source="nate")
         self.assertEqual(console.news(root, pages, "changes"), ())
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Delivered pill checks")
+    def test_browser_delivered_mark_tracks_saves_and_live_deliveries(self) -> None:
+        item = self.add("First item to deliver")
+        later = self.add("Another item to deliver")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            button = "document.getElementById('filter-show-delivered')"
+            mark = f"{button}?.querySelector('.new-mark')"
+            self.assertIs(self.studio_evaluate(f"Boolean({mark})"), False)
+
+            def deliver_on_open_page(entry: the_list.ListItem, minute: int) -> None:
+                with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=minute)):
+                    _ = the_list.update(MORTY.id, entry.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
+                _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+
+            cases = (
+                ("new delivery", lambda: deliver_on_open_page(item, 2), True, "1"),
+                ("click", lambda: self.studio_click(button), False, "1"),
+                ("reload", lambda: self.open_studio_review_fixture(origin), False, "1"),
+                ("later delivery", lambda: deliver_on_open_page(later, 3), True, "2"),
+            )
+            for action, change, marked, count in cases:
+                with self.subTest(action=action):
+                    change()
+                    self.studio_wait(f"{'!!' if marked else '!'}{mark} && {button}.dataset.filterCount==='{count}'")
+                    if action == "click":
+                        self.assertEqual(self.studio_evaluate(f"{button}.getAttribute('aria-pressed')"), "true")
+
+            def click_during_save(entry: the_list.ListItem) -> None:
+                _ = self.studio_evaluate(r"""(()=>{
+ const fetchPage=window.fetch.bind(window);
+ window.fetch=async (path,options)=>{
+  if(options?.method!=='POST' || !String(path).includes('delivered-seen=1')) return fetchPage(path,options);
+  window.fetch=fetchPage;
+  const response=await fetchPage(path,options);
+  await new Promise(resolve=>{window.releaseDeliveredReceipt=resolve;});
+  return response;
+ };
+})()""")
+                self.studio_click(button)
+                self.studio_wait("typeof window.releaseDeliveredReceipt==='function'")
+                try:
+                    deliver_on_open_page(entry, 4)
+                    self.studio_wait(f"!!{mark} && {button}.dataset.filterCount==='3'")
+                    self.studio_click(button)
+                finally:
+                    _ = self.studio_evaluate("window.releaseDeliveredReceipt()")
+                self.studio_wait(f"!{mark}")
+                self.open_studio_review_fixture(origin)
+                self.studio_wait(f"!{mark} && {button}.dataset.filterCount==='3'")
+
+            def click_the_icon(entry: the_list.ListItem) -> None:
+                _ = self.studio_evaluate("document.getElementById('filter-show-all').click()")
+                deliver_on_open_page(entry, 5)
+                self.studio_wait(f"!!{mark} && {button}.getAttribute('aria-pressed')==='false'")
+                self.studio_click(mark + ".querySelector('svg')")
+                self.studio_wait(f"!{mark} && {button}.getAttribute('aria-pressed')==='true'")
+
+            def retry_refused_save(entry: the_list.ListItem) -> None:
+                deliver_on_open_page(entry, 6)
+                notice = "document.getElementById('delivered-seen-failure')"
+                self.studio_wait(f"!!{mark}")
+                seen = change_page.console_folder(self.root / "reviews") / console.SEEN_NAME
+                original = seen.read_bytes()
+                seen.unlink()
+                seen.mkdir()
+                try:
+                    self.studio_click(button)
+                    self.studio_wait(f"!!{mark} && {notice}?.textContent.includes('Not saved.') && !{notice}.hidden")
+                finally:
+                    seen.rmdir()
+                    _ = seen.write_bytes(original)
+                self.studio_click(button)
+                self.studio_wait(f"!{mark} && {notice}.hidden")
+
+            def refresh_after_late_save(entry: the_list.ListItem) -> None:
+                deliver_on_open_page(entry, 7)
+                notice = "document.getElementById('delivered-seen-failure')"
+                self.studio_wait(f"!!{mark}")
+                _ = self.studio_evaluate(r"""(()=>{
+ const fetchPage=window.fetch.bind(window);
+ window.fetch=async (path,options)=>{
+  if(options?.method!=='POST' || !String(path).includes('delivered-seen=1')) return fetchPage(path,options);
+  window.fetch=fetchPage;
+  window.completeDeliveredSave=async()=>(
+   await fetchPage(path,{...options,signal:undefined})
+  ).ok;
+  throw new DOMException('The save timed out.','TimeoutError');
+ };
+})()""")
+                self.studio_click(button)
+                self.studio_wait(f"!!{mark} && {notice}?.textContent.includes('The save can still finish.')")
+                self.assertIs(self.studio_evaluate("window.completeDeliveredSave()"), True)
+                _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+                self.studio_wait(f"!{mark} && {notice}.hidden && !{notice}.textContent")
+
+            repairs = (
+                ("F001", "click during a save", click_during_save),
+                ("F003", "click the New icon", click_the_icon),
+                ("F004", "retry a refused save", retry_refused_save),
+                ("F007", "refresh after a timed-out save succeeds", refresh_after_late_save),
+            )
+            for finding, action, check in repairs:
+                with self.subTest(finding=finding, action=action):
+                    check(self.add(action))
+
     def test_studio_news_keeps_the_seen_list_updates(self) -> None:
         root = self.root / "reviews"
         studio, = (page for page in console.read_pages() if page.identity == "studio")
@@ -6206,6 +6352,14 @@ check(order()==='2','The Paused filter includes the item during a follow-up.');
         self.assertEqual(console.news(root, (studio,), "studio"), ())
         self.assertIn(unread.id, saved.read_text())
         self.assertEqual(console.news(root, (studio,), "review"), ())
+
+        with self.subTest(finding="F005", action="run the navigation test without Chrome"):
+            nav_result = unittest.TestResult()
+            with patch.dict(os.environ, {"PATH": ""}):
+                case = type(self)("test_nav_marks_new_update_times_and_keeps_read_operations_out_of_the_page")
+                _ = case.run(nav_result)
+            self.assertTrue(nav_result.wasSuccessful(), nav_result)
+            self.assertEqual(nav_result.skipped, [])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_unread_excludes_legacy_closed_records(self) -> None:

@@ -2280,7 +2280,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == version_notice.PATH:
             self.version_notice_request(route.query)
             return
-        if route.path == delivered_page.PAGE_PATH:
+        if (route.path == delivered_page.PAGE_PATH
+                or (route.path == studio_page.PAGE_PATH and route.query == list_page.DELIVERED_SEEN_QUERY)):
             self.delivered_seen_post(route.query)
             return
         if route.path == review_page.NEW_ITEM_PATH:
@@ -2619,29 +2620,36 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def delivered_seen_post(self, query: str) -> None:
         """Save the Delivered keys that the browser displayed."""
         server = cast(ReviewLinksServer, self.server)
+        studio = urlsplit(self.path).path == studio_page.PAGE_PATH
+        source = "the Studio Delivered pill" if studio else "the Delivered page"
         if not self.same_origin(required=True):
-            self.json_response(403, {"reason": "Open the Delivered page."})
+            self.json_response(403, {"reason": f"Open {source}."})
             return
         try:
             lengths = self.headers.get_all("Content-Length", [])
-            if (query or len(lengths) != 1 or self.headers.get("Transfer-Encoding")
+            if ((query and not studio) or len(lengths) != 1 or self.headers.get("Transfer-Encoding")
                     or self.headers.get_content_type() != "application/json"
                     or not 0 < int(lengths[0]) <= new_item_dialog.read_new_item_limits().body_read_bytes):
-                raise ValueError("Use the Delivered page.")
+                raise ValueError(f"Use {source}.")
             payload = cast(object, json.loads(self.rfile.read(int(lengths[0]))))
             if not isinstance(payload, dict):
-                raise ValueError("Use the Delivered page.")
+                raise ValueError(f"Use {source}.")
             fields = cast(dict[str, object], payload)
-            if not self.valid_request_token(fields.get("token")):
+            if not studio and not self.valid_request_token(fields.get("token")):
                 self.json_response(403, {"reason": "The Delivered token expired. Refresh the page."})
                 return
             keys = fields.get("keys")
             if not isinstance(keys, list) or not all(isinstance(key, str) for key in cast(list[object], keys)):
                 raise ValueError("Use Delivered item keys.")
+            shown = frozenset(cast(list[str], keys))
             with server.list_store_access():
-                delivered_page.mark_seen(server.root, frozenset(cast(list[str], keys)))
+                if studio:
+                    with server.staff_read_scope():
+                        list_page.mark_delivered_seen(server.root, shown)
+                else:
+                    delivered_page.mark_seen(server.root, shown)
         except ValueError as error:
-            self.browser_failure(400, "Use the Delivered page.", error)
+            self.browser_failure(400, f"Use {source}.", error)
         except OSError as error:
             self.browser_failure(503, "The seen items could not save.", error)
         else:

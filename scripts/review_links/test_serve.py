@@ -8073,6 +8073,21 @@ addEventListener('DOMContentLoaded', async () => {
                                           json.dumps(asdict(replace(notice, revision="b" * 40))))
             self.assertEqual(self.post("/console/news", "open="), (200, b'{"new": ["delivered"]}'))
 
+    def test_studio_delivered_seen_refuses_invalid_posts(self) -> None:
+        self.server.verified_tailscale_address = "127.0.0.1"
+        path = f"{studio_page.PAGE_PATH}?{list_page.DELIVERED_SEEN_QUERY}"
+        origin = f"http://127.0.0.1:{self.port}"
+        cases = (
+            ("missing origin", "", {"keys": ["fixture/L499"]}, 403),
+            ("different origin", "http://example.invalid", {"keys": ["fixture/L499"]}, 403),
+            ("invalid keys", origin, {"keys": [499]}, 400),
+        )
+        for case, request_origin, payload, expected in cases:
+            with self.subTest(case=case):
+                status, body = self.post(path, json.dumps(payload), origin=request_origin,
+                                         headers={"Content-Type": "application/json"})
+                self.assertEqual(status, expected, body)
+
     def test_delivered_news_uses_keys_after_a_clear_and_a_seen_post(self) -> None:
         self.server.verified_tailscale_address = "127.0.0.1"
         self.delivered_fixture_navigation(fixture_member("producer", name="morty").id)

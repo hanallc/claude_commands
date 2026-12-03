@@ -239,22 +239,44 @@ def _write_seen(folder: Path, seen: dict[str, frozenset[str]]) -> None:
         {page: sorted(keys) for page, keys in seen.items()}, indent=1) + "\n")
 
 
-def delivered_news(root: Path, items: frozenset[str]) -> frozenset[str]:
+def _unseen_items(seen: NewsItemSets, scope: str, items: frozenset[str]) -> frozenset[str]:
+    return items - seen.get(scope, frozenset())
+
+
+def item_news(root: Path, scope: str, items: frozenset[str]) -> frozenset[str]:
     """Read the new rows without changing the seen record."""
     seen = _read_seen(root / change_page.CONSOLE_FOLDER)
-    return items - seen.get("delivered", frozenset())
+    return _unseen_items(seen, scope, items)
 
 
-def mark_delivered_seen(root: Path, shown: frozenset[str], current_items: Callable[[], frozenset[str]]) -> None:
-    """Save the shown keys that the version record still lists."""
+def delivered_news(root: Path, items: frozenset[str]) -> frozenset[str]:
+    return item_news(root, "delivered", items)
+
+
+def mark_items_seen(root: Path, scope: str, shown: frozenset[str],
+                    current_items: Callable[[], frozenset[str]]) -> None:
+    """Save the shown keys that still belong to this scope."""
+    _update_seen_items(root, scope, lambda previous: (previous | shown) & current_items())
+
+
+def remember_items_seen(root: Path, scope: str, shown: frozenset[str]) -> None:
+    """Add the confirmed keys and keep earlier keys."""
+    _update_seen_items(root, scope, lambda previous: previous | shown)
+
+
+def _update_seen_items(root: Path, scope: str, update: Callable[[frozenset[str]], frozenset[str]]) -> None:
     folder = change_page.console_folder(root)
     with file_lock.exclusive(folder / SEEN_LOCK):
         seen = _read_seen(folder)
-        previous = seen.get("delivered", frozenset())
-        items = (previous | shown) & current_items()
+        previous = seen.get(scope, frozenset())
+        items = update(previous)
         if items != previous:
-            seen["delivered"] = items
+            seen[scope] = items
             _write_seen(folder, seen)
+
+
+def mark_delivered_seen(root: Path, shown: frozenset[str], current_items: Callable[[], frozenset[str]]) -> None:
+    mark_items_seen(root, "delivered", shown, current_items)
 
 
 def _record_news(root: Path, pages: tuple[ConsolePage, ...], opened: str,
@@ -271,13 +293,13 @@ def _record_news(root: Path, pages: tuple[ConsolePage, ...], opened: str,
             _ = updated.setdefault("studio", updated.pop("list"))
         for identity, items in {**item_sets, **delivered}.items():
             if identity == "delivered":
-                if identity != opened and items - seen.get(identity, frozenset()):
+                if identity != opened and _unseen_items(seen, identity, items):
                     fresh.append(identity)
                 continue
             # A page with no record starts from its current item keys.
             if identity == opened or identity not in updated:
                 updated[identity] = items
-            elif items - updated[identity]:
+            elif _unseen_items(updated, identity, items):
                 fresh.append(identity)
         if updated != seen:
             _write_seen(folder, updated)
@@ -463,6 +485,7 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
                        + ('<span id="nav-quota" role="img" aria-label="" hidden></span>' if quota else '')
                        + ('<span id="nav-alerts" role="img" aria-label="" hidden></span>' if alerts else '') + '</a>')
     content = (DOCUMENT.replace("<!-- ENTRIES -->", "\n".join(entries))
+               .replace("/* New marks. */", page_frame.NEW_MARK_STYLE)
                .replace("/* Quota tokens. */", console_theme.QUOTA_TOKENS).replace("/* Shell tokens. */", SHELL_TOKENS))
     rebuilds_path = rebuilds.path if isinstance(rebuilds, AvailablePage) else ""
     settings = conf.read("review_links")
@@ -742,7 +765,7 @@ color:var(--muted);text-decoration:none;font-weight:550;white-space:nowrap}
 .nav-entry[aria-current=page]:before{content:"";position:absolute;left:-12px;top:13px;bottom:13px;width:3px;background:var(--accent);border-radius:0 3px 3px 0}
 :focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 .unavailable-dot{width:6px;height:6px;border-radius:50%;background:var(--muted);margin:0 4px 0 auto}
-.new-mark{display:grid;place-items:center;margin-left:auto;color:var(--accent)}.new-mark svg{width:14px;height:14px;fill:currentColor}
+/* New marks. */
 .collapsed .new-mark{position:absolute;top:7px;left:33px;margin:0}.collapsed .new-mark svg{width:11px;height:11px}
 #nav-quota{display:grid;place-items:center;margin-left:auto}
 #nav-quota svg{width:19px;height:19px;display:block}
