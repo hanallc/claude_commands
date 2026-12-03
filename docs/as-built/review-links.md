@@ -3307,12 +3307,15 @@ A question to Nate starts in **New** with the **Needs me** mark and appears unde
 **Answer question** opens the answer window in the item.
 After Nate answers, the item shows **Working** until it closes.
 The asker or the item's producer can use `the_list close` on a **New** question to Nate.
-The command checks the source under its lock before it grants permission for a **New** question.
+The producer can close a **New** question while the source has no initial answer.
 Only the asker can close a **Working** question to Nate.
 Clear the **Needs me** mark before you close a **Working** question.
-The command withdraws an open source question and saves the given words on the List item.
-The command confirms the withdrawal receipt before it returns success.
-Repeat the close with the same words to finish a withdrawal that lacks a receipt.
+The command checks permission under the source and List locks.
+One write to the source withdraws the question and saves the closing words, List destination, and caller.
+If that write fails, the List row stays open and Nate can still answer.
+After the source write, ordinary filing or a retry saves the closed exchange and the closing words together.
+Repeat the close with the same words if filing fails.
+The command returns success after it verifies the saved words and the receipt for the closed exchange.
 A filing that brings a closed original question with no open exchange closes a **Working** question to Nate.
 A question Nate sends from **New item** starts in **Working**.
 Send and restart recovery file the question with the stable request key from the locked submission.

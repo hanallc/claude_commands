@@ -33,7 +33,7 @@ from itertools import chain, dropwhile, islice, takewhile
 from pathlib import Path
 from tempfile import TemporaryFile
 from time import monotonic
-from typing import IO, TYPE_CHECKING, ClassVar, Literal, NewType, TypedDict, cast
+from typing import IO, TYPE_CHECKING, ClassVar, Literal, NewType, Protocol, TypedDict, cast
 from unicodedata import category
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -4593,52 +4593,86 @@ def file_exchanges(source: LockedExchangeSource, exchanges: tuple[list_exchange.
         identity = f"L{destination.number}"
         new_row = reserved.reserved_new_item and not record_store.saved_path_exists(store.path(identity))
         item = None if new_row else load(destination.keeper, identity)
-        if item is None:
-            history: tuple[list_exchange.FiledExchange, ...] = ()
-        else:
-            history = tuple(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
-            if reserved.reserved_new_item and not history:
-                raise ListError(f"{identity} holds a different source.")
-        pending_path = reservation.with_suffix(".pending")
-        pending = _read_pending_exchanges(reservation)
-        candidate = combine_exchange_history(combine_exchange_history(history, pending), filed)
-        conflicts = list_exchange.conflicting_reply_ids(candidate, members) | unresolved_reply_ids
-        candidate = tuple(exchange for exchange in candidate if exchange.exchange_id not in conflicts)
-        if not candidate:
-            raise ConflictingExchangeReplies("The exchanges claim the same reply.")
-        if isinstance(submission_question, NativeQuestionItem):
-            if ((item is not None and item.native_question not in (NoQuestionItem.ORDINARY, submission_question))
-                    or submission_question not in native_question_origins(candidate)):
-                raise ListError(f"{identity}: the filed question does not match the submission source.")
-        disputed_pending = tuple(exchange for exchange in pending if exchange.exchange_id in conflicts)
-        staged = (*candidate, *disputed_pending)
-        safe_history = tuple(exchange for exchange in history if exchange.exchange_id not in conflicts)
-        if candidate != safe_history and staged != pending:
-            write_text_atomic(pending_path, list_exchange.encode(staged), new_file_mode=0o600)
-            pending = staged
-        if item is None:
-            item = _save_new_exchanges(store, destination.number, title, owner, report_route(owner, members),
-                                       candidate, question_filing)
-        else:
-            item = _save_linked_exchanges(store, item, candidate, question_filing, submission_question)
-        saved = tuple(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
-        confirmed = confirmed_exchanges(key, destination, saved)
-        receipted = tuple(exchange for exchange in saved if exchange.exchange_id not in conflicts or exchange in confirmed)
-        if frozenset(receipted) != confirmed:
-            receipt = "".join(_exchange_receipt_line(destination, exchange) + "\n" for exchange in receipted)
-            write_text_atomic(reservation.with_suffix(".saved"), receipt, new_file_mode=0o600)
-        if disputed_pending:
-            if disputed_pending != pending:
-                write_text_atomic(pending_path, list_exchange.encode(disputed_pending), new_file_mode=0o600)
-        else:
-            pending_path.unlink(missing_ok=True)
+        if (item is not None and reserved.reserved_new_item
+                and not any(exchange.source_key == key for exchange in item.filed_exchanges)):
+            raise ListError(f"{identity} holds a different source.")
+        withdrawal = _filed_question_withdrawal(key, filed, members)
+        item = _file_locked_exchange_row(source, store, destination, item, filed, title, owner, members,
+                                         question_filing=question_filing, unresolved_reply_ids=unresolved_reply_ids,
+                                         submission_question=submission_question, withdrawal=withdrawal)
+    if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
+        _start_followers(destination.keeper, item)
     return destination
 
 
-def _save_linked_exchanges(store: record_store.NumberedRecords, item: ListItem,
-                          exchanges: tuple[list_exchange.FiledExchange, ...], filing: QuestionFiling,
-                          submission_question: NativeQuestionItem | NoQuestionItem) -> ListItem:
-    changed = _with_filed_exchanges(item, exchanges, filing, submission_question)
+def _file_locked_exchange_row(source: LockedExchangeSource, store: record_store.NumberedRecords,
+                              destination: investigation.ListDestination, item: ListItem | None,
+                              filed: tuple[list_exchange.FiledExchange, ...], title: str, owner: staff.StaffId,
+                              members: staff.StaffSnapshot, *, question_filing: QuestionFiling,
+                              unresolved_reply_ids: frozenset[str],
+                              submission_question: NativeQuestionItem | NoQuestionItem = NoQuestionItem.ORDINARY,
+                              withdrawal: update_registration.ListQuestionWithdrawal | update_registration.NoListQuestionWithdrawal
+                              ) -> ListItem:
+    """Save the exchange and close under the already held keeper lock."""
+    key, reservation = source.key, source.reservation
+    history = tuple(exchange for exchange in item.filed_exchanges if exchange.source_key == key) if item else ()
+    pending_path = reservation.with_suffix(".pending")
+    pending = _read_pending_exchanges(reservation)
+    candidate = combine_exchange_history(combine_exchange_history(history, pending), filed)
+    conflicts = list_exchange.conflicting_reply_ids(candidate, members) | unresolved_reply_ids
+    candidate = tuple(exchange for exchange in candidate if exchange.exchange_id not in conflicts)
+    if not candidate:
+        raise ConflictingExchangeReplies("The exchanges claim the same reply.")
+    if isinstance(submission_question, NativeQuestionItem):
+        if ((item is not None and item.native_question not in (NoQuestionItem.ORDINARY, submission_question))
+                or submission_question not in native_question_origins(candidate)):
+            raise ListError(f"L{destination.number}: the filed question does not match the submission source.")
+    disputed_pending = tuple(exchange for exchange in pending if exchange.exchange_id in conflicts)
+    staged = (*candidate, *disputed_pending)
+    safe_history = tuple(exchange for exchange in history if exchange.exchange_id not in conflicts)
+    if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
+        if item is None:
+            raise ListError("The List withdrawal has no matching row.")
+        closed = _apply_question_withdrawal(store.owner, item, candidate, withdrawal)
+    else:
+        closed = item
+    if candidate != safe_history and staged != pending:
+        write_text_atomic(pending_path, list_exchange.encode(staged), new_file_mode=0o600)
+        pending = staged
+    if item is None or closed is None:
+        item = _save_new_exchanges(store, destination.number, title, owner, report_route(owner, members),
+                                   candidate, question_filing)
+    else:
+        changed = _with_filed_exchanges(closed, candidate, question_filing, submission_question)
+        item = _save_linked_exchanges(store, item, changed)
+    saved = tuple(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
+    confirmed = confirmed_exchanges(key, destination, saved)
+    receipted = tuple(exchange for exchange in saved if exchange.exchange_id not in conflicts or exchange in confirmed)
+    if frozenset(receipted) != confirmed:
+        receipt = "".join(_exchange_receipt_line(destination, exchange) + "\n" for exchange in receipted)
+        write_text_atomic(reservation.with_suffix(".saved"), receipt, new_file_mode=0o600)
+    if disputed_pending:
+        if disputed_pending != pending:
+            write_text_atomic(pending_path, list_exchange.encode(disputed_pending), new_file_mode=0o600)
+    else:
+        pending_path.unlink(missing_ok=True)
+    return item
+
+
+def _filed_question_withdrawal(key: str, exchanges: tuple[list_exchange.FiledExchange, ...],
+                               members: staff.StaffSnapshot
+                               ) -> update_registration.ListQuestionWithdrawal | update_registration.NoListQuestionWithdrawal:
+    if any(exchange.source is list_exchange.Source.STAFF_QUESTION and exchange.exchange_id == "initial"
+           and exchange.answer is list_exchange.QuestionWithoutAnswer.CLOSED for exchange in exchanges):
+        if (parts := key.split("/", 2))[0] == "question" and len(parts) == 3:
+            _, owner, filename = parts
+            record = update_registration.read_filed_staff_question(staff_id(owner, "question owner"), filename, members)
+            if isinstance(record, update_registration.QuestionRecord):
+                return update_registration.list_question_withdrawal(record)
+    return update_registration.NoListQuestionWithdrawal.ABSENT
+
+
+def _save_linked_exchanges(store: record_store.NumberedRecords, item: ListItem, changed: ListItem) -> ListItem:
     if changed != item:
         with record_store.keep_file_on_error(store.path(item.id)):
             _save(store, changed)
@@ -7466,9 +7500,156 @@ class ListCloseCaller:
     all_items: bool
 
 
-def _confirmed_question_withdrawal(keeper: staff.StaffId, number: int, prompt: list_exchange.FiledExchange) -> bool:
-    return (prompt.answer is list_exchange.QuestionWithoutAnswer.CLOSED
-            and bool(confirmed_exchanges(prompt.source_key, investigation.ListDestination(keeper, number), (prompt,))))
+def _require_question_closer(item: ListItem, prompt: list_exchange.Exchange, caller: ListCloseCaller,
+                             words: str, *, new_unanswered: bool = False) -> None:
+    member = caller.member
+    saved_close = item.state is ItemState.CLOSED and item.closing_words == words
+    if prompt.asker == member.id or member.kind == "producer" and item.producer == member.id and (new_unanswered or saved_close):
+        return
+    raise ListError("Only the asker or the item's producer can close this New question."
+                    if new_unanswered else _QUESTION_CLOSE_REFUSAL)
+
+
+def _closed_item(item: ListItem, moment: datetime, words: str, source: str, schedule: Schedule) -> ListItem:
+    if isinstance(schedule, ScheduledSeries):
+        return replace(item, schedule=schedule)
+    if item.state is ItemState.CLOSED:
+        if item.closing_words == words:
+            return item
+        raise ListError("the item is already Closed with different closing words")
+    answered = tuple(question for question in item.questions if question.answer is not None)
+    closed_questions = tuple(ItemChange(moment, QuestionClosed(question), source)
+                             for question in item.questions if question.answer is None)
+    return replace(item, state=ItemState.CLOSED, closed=moment, closing_words=words,
+                   parked_until=NoTimestamp.UNSET, questions=answered, log=(*item.log, *closed_questions),
+                   schedule=schedule)
+
+
+def _apply_question_withdrawal(keeper: staff.StaffId, item: ListItem,
+                               exchanges: tuple[list_exchange.FiledExchange, ...],
+                               withdrawal: update_registration.ListQuestionWithdrawal) -> ListItem:
+    prompt = _native_prompt(exchanges)
+    if (not same_destination(withdrawal.destination, investigation.ListDestination(keeper, item.number))
+            or item.native_question != NativeQuestionItem(QuestionItemKind.TO_NATE, prompt.source_key)
+            or prompt.exchange_id != "initial" or native_question_kind(prompt) is not QuestionItemKind.TO_NATE
+            or prompt.answer is not list_exchange.QuestionWithoutAnswer.CLOSED):
+        raise ListError("The List withdrawal does not match the filed question.")
+    if item.state is ItemState.CLOSED and item.closing_words == withdrawal.words:
+        return item
+    _require_question_move(item, QuestionMove.ASKER_CLOSE, ItemState.CLOSED)
+    moment = withdrawal.closed_at
+    changed = _closed_item(item, moment, withdrawal.words, withdrawal.source, NoSchedule.UNSET)
+    changed = _settle_run_confirmations(changed, moment)
+    fields: LogFields = {"closing_words": withdrawal.words, **_mark_log_fields(item, changed)}
+    if item.schedule is not NoSchedule.UNSET:
+        fields["schedule"] = changed.schedule
+    event = ItemChange(moment, FieldChange("Closed", fields), withdrawal.source)
+    return replace(changed, updated=max(item.updated, moment), log=(*changed.log, event),
+                   unread_since=item.unread_since if unread_answer_ids(item) else NoTimestamp.UNSET)
+
+
+class _StaffQuestionExchangeReading(Protocol):
+    @property
+    def exchanges(self) -> tuple[list_exchange.Exchange, ...]: ...
+
+    @property
+    def conflicting_ids(self) -> frozenset[str]: ...
+
+
+class _StaffQuestionExchangeReader(Protocol):
+    def resolve(self, key: str, links: tuple[()], /) -> _StaffQuestionExchangeReading: ...
+
+
+def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words: str, source: str,
+                          caller: ListCloseCaller, schedule_scope: ScheduleScope,
+                          expected_schedule: ScheduleExpectation | UseCurrentSchedule,
+                          save_close: Callable[[str], ListItem]) -> ListItem:
+    verifier = cast(Callable[[update_registration.QuestionRecord, ZoneInfo, staff.StaffSnapshot,
+                             tuple[list_exchange.FiledExchange, ...]], _StaffQuestionExchangeReader],
+                    import_module("scripts.review_links.answer_sources").ExchangeVerifier)
+    _, owner_text, filename = key.split("/", 2)
+    owner = staff_id(owner_text, "question owner")
+    members = staff.snapshot()
+    store = _store(keeper)
+    with update_registration.outstanding_lock(update_registration.outstanding_path_for_owner(owner)), lock_exchange_source(key) as locked:
+        with store.locked():
+            item = load(keeper, identity)
+            native = question_item_exchanges(item)
+            if item.question_kind is not QuestionItemKind.TO_NATE or not native or _native_prompt(native).source_key != key:
+                raise ListError("The source question changed. Try the close again.")
+            cached = _native_prompt(native)
+            destination = investigation.ListDestination(keeper, item.number)
+            reserved = exchange_reservation(key)
+            linked = [row.destination for row in scan_list_records()
+                      if any(exchange.source_key == key for exchange in row.item.filed_exchanges)]
+            if (isinstance(reserved, ExchangeDestination) and not same_destination(reserved.destination, destination)
+                    or any(not same_destination(link, destination) for link in linked)):
+                raise ListError("The source question has a different List destination.")
+            record = update_registration.read_filed_staff_question(owner, filename, members)
+            if not isinstance(record, update_registration.QuestionRecord):
+                raise ListError(f"Cannot find one source question for {owner}/{filename}.")
+            history = exchange_history(key)
+            accepted = verifier(record, user_zone(), members, history).resolve(key, ())
+            initial = next((exchange for exchange in accepted.exchanges
+                            if exchange.direction is list_exchange.Direction.QUESTION_TO_NATE), None)
+            if initial is None or initial.exchange_id != cached.exchange_id or initial.asker != cached.asker:
+                raise ListError("Cannot confirm the source question's current state. Try the close again.")
+            withdrawal = update_registration.list_question_withdrawal(record)
+            answer = cached.updated(initial).answer
+            if history and (saved := _native_prompt(history)).exchange_id == cached.exchange_id:
+                if isinstance(saved.answer, list_exchange.ExchangeAnswer):
+                    answer = saved.answer
+            unanswered = answer is list_exchange.QuestionWithoutAnswer.OPEN
+            withdrawn_to_list = (answer is list_exchange.QuestionWithoutAnswer.CLOSED
+                                 and isinstance(withdrawal, update_registration.ListQuestionWithdrawal))
+            new_unanswered = (item.state is ItemState.NEW and cached.answer is list_exchange.QuestionWithoutAnswer.OPEN
+                              and (unanswered or withdrawn_to_list))
+            _require_question_closer(item, initial, caller, words, new_unanswered=new_unanswered)
+            saved_close = item.state is ItemState.CLOSED and item.closing_words == words
+            if isinstance(answer, list_exchange.ExchangeAnswer):
+                if item.state is ItemState.CLOSED:
+                    raise ListError("The source question has Nate's answer. The saved close conflicts with that answer.")
+                projected = _with_filed_exchanges(item, tuple(list_exchange.FiledExchange.from_exchange(exchange)
+                                                             for exchange in accepted.exchanges), QuestionFiling.LIVE)
+                _require_question_move(projected, QuestionMove.ASKER_CLOSE, ItemState.CLOSED)
+            else:
+                _require_question_move(item, QuestionMove.ASKER_CLOSE, ItemState.CLOSED)
+            schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
+            if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
+                if words != withdrawal.words:
+                    raise ListError("The source question is already withdrawn with different closing words.")
+                _ = _apply_question_withdrawal(keeper, item, (list_exchange.FiledExchange.from_exchange(initial),), withdrawal)
+            elif unanswered and not isinstance(schedule, ScheduledSeries):
+                moment = now()
+                _ = _closed_item(item, moment, words, source, schedule)
+                withdrawal = update_registration.ListQuestionWithdrawal(destination, caller.member.id, source, words, moment)
+                record = update_registration.save_list_question_withdrawal(record, withdrawal)
+                accepted = verifier(record, user_zone(), members, history).resolve(key, ())
+            elif answer is list_exchange.QuestionWithoutAnswer.CLOSED and not saved_close:
+                raise ListError("The source question was already withdrawn.")
+            skip_run = unanswered and isinstance(schedule, ScheduledSeries)
+            if skip_run:
+                changed = item
+            else:
+                if isinstance(reserved, NextNumber):
+                    _save_exchange_reservation(locked.reservation, destination, "linked")
+                filed = tuple(list_exchange.FiledExchange.from_exchange(exchange) for exchange in accepted.exchanges)
+                _ = _file_locked_exchange_row(locked, store, destination, item, filed, item.title, owner, members,
+                                              question_filing=QuestionFiling.LIVE,
+                                              unresolved_reply_ids=accepted.conflicting_ids, withdrawal=withdrawal)
+                changed = load(keeper, identity)
+        if skip_run:
+            return save_close(key)
+        if isinstance(answer, list_exchange.ExchangeAnswer):
+            return save_close("")
+        filed = question_item_exchanges(changed)
+        if (changed.state is not ItemState.CLOSED or changed.closing_words != words or not filed
+                or (prompt := _native_prompt(filed)).answer is not list_exchange.QuestionWithoutAnswer.CLOSED
+                or prompt not in confirmed_exchanges(key, destination, (prompt,))):
+            raise ListError("Cannot confirm the source question withdrawal. Repeat the close with the same words.")
+        if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
+            _start_followers(keeper, changed)
+        return changed
 
 
 def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
@@ -7477,100 +7658,61 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
           schedule_scope: ScheduleScope = ScheduleScope.UNSPECIFIED,
           expected_schedule: ScheduleExpectation | UseCurrentSchedule = UseCurrentSchedule.AT_WRITE) -> ListItem:
     _validate_closing_words(words)
-    question_source_key = ""
-    if isinstance(assigned_to, ListCloseCaller) and not (isinstance(notice, PageItemNotice) and notice.action == "remove"):
-        current = load(keeper, identity)
-        if current.question_kind is QuestionItemKind.TO_NATE and (native := question_item_exchanges(current)):
-            prompt = _native_prompt(native)
-            if (prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN
-                    or (current.state is ItemState.CLOSED and current.closing_words == words
-                        and prompt.answer is list_exchange.QuestionWithoutAnswer.CLOSED
-                        and not _confirmed_question_withdrawal(keeper, current.number, prompt))):
-                question_source_key = prompt.source_key
+    studio_remove = isinstance(notice, PageItemNotice) and notice.action == "remove"
 
-    def edit(item: ListItem, moment: datetime) -> ListItem:
-        if isinstance(item.question_kind, QuestionItemKind):
-            if isinstance(notice, PageItemNotice) and notice.action == "remove":
-                raise ListError("You cannot close a question from the Studio.")
-            if item.question_kind is QuestionItemKind.FROM_NATE:
-                raise ListError("A question from nate cannot be closed this way.")
-            native = question_item_exchanges(item)
-            refusal = ("Only the asker or the item's producer can close this New question."
-                       if item.state is ItemState.NEW and (source_question is None or source_question.is_open)
-                       else _QUESTION_CLOSE_REFUSAL)
-            if not native or not isinstance(assigned_to, ListCloseCaller):
-                raise ListError(refusal)
-            caller = assigned_to.member
-            prompt = _native_prompt(native)
-            saved_close = item.state is ItemState.CLOSED and item.closing_words == words
-            new_source = (item.state is ItemState.NEW and prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN
-                          and source_question is not None and source_question.is_open)
-            producer_close = (caller.kind == "producer" and item.producer == caller.id
-                              and (new_source or saved_close))
-            if prompt.asker != caller.id and not producer_close:
-                raise ListError(refusal)
-            _require_question_move(item, QuestionMove.ASKER_CLOSE, ItemState.CLOSED)
-            if ((question_source_key or prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN)
-                    and prompt.source_key != question_source_key):
+    def save_close(unanswered_key: str = "") -> ListItem:
+        def edit(item: ListItem, moment: datetime) -> ListItem:
+            if isinstance(item.question_kind, QuestionItemKind):
+                if studio_remove:
+                    raise ListError("You cannot close a question from the Studio.")
+                if item.question_kind is QuestionItemKind.FROM_NATE:
+                    raise ListError("A question from nate cannot be closed this way.")
+                native = question_item_exchanges(item)
+                if not native or not isinstance(assigned_to, ListCloseCaller):
+                    raise ListError(_QUESTION_CLOSE_REFUSAL)
+                prompt = _native_prompt(native)
+                _require_question_closer(item, prompt, assigned_to, words,
+                                         new_unanswered=item.state is ItemState.NEW and unanswered_key == prompt.source_key)
+                _require_question_move(item, QuestionMove.ASKER_CLOSE, ItemState.CLOSED)
+                if prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN and not unanswered_key:
+                    raise ListError("The source question changed. Try the close again.")
+                if (isinstance(prompt.answer, list_exchange.ExchangeAnswer) and item.state is ItemState.CLOSED
+                        and isinstance(item.closed, datetime) and isinstance(prompt.answer.time, datetime)
+                        and prompt.answer.time > item.closed):
+                    raise ListError("The source question has Nate's answer. The saved close conflicts with that answer.")
+            elif isinstance(assigned_to, ListCloseCaller) and not assigned_to.all_items:
+                caller = assigned_to.member
+                if caller.kind != "producer" or item.producer != caller.id:
+                    if caller.kind != "producer":
+                        raise ListError("the current session must be a producer")
+                    raise ListError(f"{identity} is assigned to another producer. A producer can change only its own items.")
+            schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
+            if unanswered_key and not isinstance(schedule, ScheduledSeries):
                 raise ListError("The source question changed. Try the close again.")
-            if (source_question is not None and not source_question.is_open and not saved_close
-                    and prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN):
-                raise ListError("Cannot confirm the source question's current state. Try the close again.")
-        elif isinstance(assigned_to, ListCloseCaller) and not assigned_to.all_items:
-            caller = assigned_to.member
-            if caller.kind != "producer" or item.producer != caller.id:
-                if caller.kind != "producer":
-                    raise ListError("the current session must be a producer")
-                raise ListError(f"{identity} is assigned to another producer. A producer can change only its own items.")
-        if question_source_key and item.question_kind is not QuestionItemKind.TO_NATE:
-            raise ListError("The source question changed. Try the close again.")
-        schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
-        if isinstance(schedule, ScheduledSeries):
-            return replace(item, schedule=schedule)
-        if item.state == ItemState.CLOSED:
-            if item.closing_words == words:
-                return item
-            raise ListError("the item is already Closed with different closing words")
-        answered = tuple(question for question in item.questions if question.answer is not None)
-        closed_questions = tuple(ItemChange(moment, QuestionClosed(question), source)
-                                 for question in item.questions if question.answer is None)
-        return replace(item, state=ItemState.CLOSED, closed=moment, closing_words=words,
-                       parked_until=NoTimestamp.UNSET, questions=answered, log=(*item.log, *closed_questions),
-                       schedule=schedule)
+            return _closed_item(item, moment, words, source, schedule)
 
-    def close_event(changed: ListItem) -> FieldChange:
-        if changed.state is not ItemState.CLOSED:
-            return FieldChange("Updated", {})
-        return FieldChange("Closed", {"closing_words": words})
+        def close_event(changed: ListItem) -> FieldChange:
+            if changed.state is not ItemState.CLOSED:
+                return FieldChange("Updated", {})
+            return FieldChange("Closed", {"closing_words": words})
 
-    producer_access = AllItems.INCLUDED if isinstance(assigned_to, ListCloseCaller) else assigned_to
-    if question_source_key:
-        _, owner, filename = question_source_key.split("/", 2)
-        question_lock = update_registration.locked_filed_question(staff_id(owner, "question owner"), filename)
-    else:
-        question_lock = nullcontext()
-    try:
-        with question_lock as source_question:
-            refreshed_source = False
-            if (source_question is not None and not source_question.is_open
-                    and load(keeper, identity).state is not ItemState.CLOSED):
-                source_question.file()
-                refreshed_source = True
-            result = _change(keeper, identity, edit, close_event, source, unread=False, page_action=notice,
-                             assigned_to=producer_access, question_move=QuestionMove.ASKER_CLOSE)
-            if source_question is not None and result.item.state is ItemState.CLOSED:
-                native = question_item_exchanges(result.item)
-                if refreshed_source and native and isinstance(_native_prompt(native).answer, list_exchange.ExchangeAnswer):
-                    return _record_decision(result).item
-                source_question.withdraw()
-                closed = load(keeper, identity)
-                native = question_item_exchanges(closed)
-                if not native or not _confirmed_question_withdrawal(keeper, closed.number, _native_prompt(native)):
-                    raise ListError("Cannot confirm the source question withdrawal. Repeat the close with the same words.")
-                result = replace(result, item=closed)
-    except update_registration.RegistrationFailure as error:
-        raise ListError(str(error)) from error
-    return _record_decision(result).item
+        access = AllItems.INCLUDED if isinstance(assigned_to, ListCloseCaller) else assigned_to
+        result = _change(keeper, identity, edit, close_event, source, unread=False, page_action=notice,
+                         assigned_to=access, question_move=QuestionMove.ASKER_CLOSE)
+        return _record_decision(result).item
+
+    if isinstance(assigned_to, ListCloseCaller) and not studio_remove:
+        current = load(keeper, identity)
+        native = question_item_exchanges(current)
+        if current.question_kind is QuestionItemKind.TO_NATE and native:
+            prompt = _native_prompt(native)
+            if isinstance(prompt.answer, list_exchange.QuestionWithoutAnswer):
+                try:
+                    return _close_staff_question(keeper, identity, prompt.source_key, words, source, assigned_to,
+                                                 schedule_scope, expected_schedule, save_close)
+                except update_registration.RegistrationFailure as error:
+                    raise ListError(str(error)) from error
+    return save_close()
 
 
 def _record_decision(edit: ListEdit) -> ListEdit:

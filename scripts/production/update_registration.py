@@ -27,6 +27,7 @@ from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from enum import Enum
 from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, TypedDict, cast, overload
 from zoneinfo import ZoneInfo
 
@@ -41,7 +42,7 @@ from scripts.production.production_doc import (
 from scripts.production import change_routing, delivery_state, showrunners, session_staff, showrunner_tree, staff, unit_lookup
 from scripts.production.proposals_folder import issues_folder
 from scripts.production.store_owner import showrunner_id
-from scripts.production import new_item_answer, production_log, record_store
+from scripts.production import investigation, new_item_answer, production_log, record_store
 from scripts.production.record_store import has_line_break, state_root
 from scripts.production.issues import Issue, frontmatter, issue_text_header
 from scripts.lib import urgency
@@ -310,7 +311,7 @@ def parse_outstanding_entries(entries: object, path: Path) -> list[Outstanding]:
         fields = cast(dict[str, object], entry)
         check_keys(fields, {"since", "text", "after", "question", "parts", "reviewed", "review_unavailable", "urgency",
                             "due", "marked", "follows", "asked_by", "followup", "followups", "review_id", "review_log", "waiting_why",
-                            "review_submission", "reply_log_positions", "answered_at", "request_key"}, where)
+                            "review_submission", "reply_log_positions", "answered_at", "request_key", "list_withdrawal"}, where)
         details: new_item_dialog.SubmissionOrigin = new_item_dialog.NoReviewSubmission()
         if "review_submission" in fields:
             try:
@@ -424,6 +425,14 @@ class FollowupExchange(TypedDict):
     review_unavailable: NotRequired[str]
 
 
+class ListQuestionWithdrawalFields(TypedDict):
+    destination: str
+    caller: str
+    source: str
+    words: str
+    closed_at: str
+
+
 class OutstandingItem(TypedDict):
     waiting_why: NotRequired[str]
     review_id: NotRequired[str]
@@ -445,6 +454,7 @@ class OutstandingItem(TypedDict):
     followups: NotRequired[list[FollowupExchange]]
     reply_log_positions: NotRequired[dict[str, int]]
     answered_at: NotRequired[str]
+    list_withdrawal: NotRequired[ListQuestionWithdrawalFields]
 
 
 class QuestionRegistration(TypedDict):
@@ -1617,6 +1627,8 @@ def record_review_log(source: Path | QuestionRecord, words: str, who: str = "nat
         if check is not None:
             _ = check()
         record = _current_question(record, "questions")
+        if "list_withdrawal" in record.item and who == "nate" and words.startswith("answer: "):
+            raise RegistrationFailure("answer", "This question is no longer open.")
         events = review_events.decode(record.item.get("review_log", ""))
         event = review_events.ReviewLog(datetime.now().astimezone(user_zone()), who, words)
         record.item["review_log"] = review_events.encode(review_events.append(events, event))
@@ -2585,36 +2597,63 @@ def _withdraw_selected_item(selected: OpenItemRecord, zone: ZoneInfo,
 
 
 @dataclass(frozen=True)
-class LockedFiledQuestion:
-    record: QuestionRecord
-    members: staff.StaffSnapshot
-
-    @property
-    def is_open(self) -> bool:
-        return self.record.status == "open"
-
-    def file(self) -> None:
-        _file_list_exchange(self.record, self.members)
-
-    def withdraw(self) -> None:
-        if self.is_open:
-            _withdraw_selected_item(self.record, user_zone(), lambda item: item.update(asked_by=self.record.asker))
-        else:
-            self.file()
+class ListQuestionWithdrawal:
+    destination: investigation.ListDestination
+    caller: staff.StaffId
+    source: str
+    words: str
+    closed_at: datetime
 
 
-@contextmanager
-def locked_filed_question(owner: staff.StaffId, filename: str) -> Generator[LockedFiledQuestion]:
-    """Read the source under its lock and keep the lock during the List close."""
-    with outstanding_lock(outstanding_path_for_owner(owner)):
-        members = staff.snapshot()
-        document = record_store.local_document(members.by_id(owner))
-        paths = [path for path in _known_question_paths(owner, document=document, strict=True) if path.name == filename]
-        records = selected_question_records(paths, (), None, owner=owner)
-        if len(records) != 1 or "review_submission" in records[0].item:
-            raise RegistrationFailure("withdraw", f"Cannot find one source question for {owner}/{filename}.")
-        selected, = records
-        yield LockedFiledQuestion(selected, members)
+class NoListQuestionWithdrawal(Enum):
+    ABSENT = "no List close saved on the source"
+
+
+class MissingStaffQuestion(Enum):
+    ABSENT = "no staff question with this source key"
+
+
+def read_filed_staff_question(owner: staff.StaffId, filename: str, members: staff.StaffSnapshot
+                              ) -> QuestionRecord | MissingStaffQuestion:
+    """Find the source question while the caller holds the owner's lock."""
+    document = record_store.local_document(members.by_id(owner))
+    paths = [path for path in _known_question_paths(owner, document=document, strict=True) if path.name == filename]
+    records = selected_question_records(paths, (), None, owner=owner, strict=True)
+    if len(records) > 1:
+        raise ValueError(f"Cannot find one source question for {owner}/{filename}.")
+    if not records or "review_submission" in records[0].item:
+        return MissingStaffQuestion.ABSENT
+    return records[0]
+
+
+def list_question_withdrawal(record: QuestionRecord) -> ListQuestionWithdrawal | NoListQuestionWithdrawal:
+    if "list_withdrawal" not in record.item:
+        return NoListQuestionWithdrawal.ABSENT
+    match cast(object, record.item["list_withdrawal"]):
+        case {"destination": str(address), "caller": str(caller), "source": str(source),
+              "words": str(words), "closed_at": str(stamp)} if record.status == "closed" and caller and words.strip():
+            moment = datetime.fromisoformat(stamp)
+            if moment.utcoffset() is not None:
+                return ListQuestionWithdrawal(investigation.ListDestination.decode(address), staff.StaffId(caller),
+                                              source, words, moment)
+        case _:
+            pass
+    raise ValueError(f"{record.path}: invalid List withdrawal")
+
+
+def save_list_question_withdrawal(record: QuestionRecord, withdrawal: ListQuestionWithdrawal) -> QuestionRecord:
+    """Publish the withdrawal before filing. The caller holds the owner's lock."""
+    path = outstanding_path_for_owner(record.owner)
+    with _question_number_lock(record.owner), record_store.keep_file_on_error(path.with_suffix(".history.jsonl")):
+        current = current_open_question(record, "withdraw")
+        item = current.item
+        item["list_withdrawal"] = ListQuestionWithdrawalFields(
+            destination=withdrawal.destination.encode(), caller=withdrawal.caller, source=withdrawal.source,
+            words=withdrawal.words, closed_at=withdrawal.closed_at.isoformat())
+        saved = replace(current, status="closed")
+        _ = _publish_question(saved, record_history=lambda: record_question_history(
+            path, [item], withdrawal.closed_at, withdrawn=True))
+        return saved
 
 
 def followup(production: QuestionScope, text: str | ByQuestionKey, words: str, *,
