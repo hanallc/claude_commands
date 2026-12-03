@@ -2270,15 +2270,18 @@ When Spot capacity is unavailable, the worker checks prices and quota again afte
 It keeps the prepared trial and reuses its uploaded inputs.
 It refreshes shared inputs when their validity does not cover the planned box stop.
 The first booking fixes the stop time for all later attempts. A wait before the first booking uses the same lifetime limit.
-The worker checks that the remaining time covers the uploads and launch. It limits each upload timeout to that time.
+The worker reserves time for the S3 checks, credentials, quota, usage, price, and launch before it uploads inputs.
+It limits each upload to the remaining time after that reserve.
 If a price or quota change makes an offer ineligible before launch, the worker tries the next offer or round.
 The worker closes each refused booking before it waits. It excludes regions that return a Spot quota refusal.
 Each `capacity-round-<number>.json` file records the offers and codes from one round.
 The guest records launch, import, build start, test start, and end times in `finished.json`.
 The guest uses its first boot time when cached EC2 metadata does not give a launch time.
+The guest reads the test start time from the JUnit report for this run.
 The worker saves those times in `steps.json` when it processes the result or resumes a saved result.
 The report uses the result times for the setup, compile, and test durations in minutes.
-The guest uploads the Cargo target and nextest archive sizes in bytes with the result.
+The guest uploads `finished.json` before it measures the Cargo target and nextest archive.
+The guest limits the measurement time and uploads the byte counts in `sizes.json`.
 The report shows the sizes in GB. It shows `—` for an unavailable size.
 The guest shuts down by the booking start time plus `hana_gpu_lifetime_minutes`.
 The expiry job uses the same deadline. The reservation allows 67 additional minutes for delivery and retries.
