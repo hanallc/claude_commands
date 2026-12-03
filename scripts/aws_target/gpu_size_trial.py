@@ -36,13 +36,14 @@ from uuid import uuid4
 from scripts.aws_target import cloud_gate, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_cli import AwsExecutor, aws_error_code, execute_command
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, largest_gate_vcpus, spot_quota
-from scripts.aws_target.config import SpendingSettings, gate_deployment, money, read_settings
+from scripts.aws_target.config import AwsOn, SpendingSettings, aws_switch, cloud_gate_off_reason, gate_deployment, money, read_settings
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
                                            daily_limit_scope)
 from scripts.aws_target.gate_box import BOX_CURL_RETRY
 from scripts.aws_target.gpu_command_policy import nextest_allows_empty, nextest_name_filters
-from scripts.aws_target.hana_placement import HanaStepRefused, gpu_setup, read_execution_transport
+from scripts.aws_target.hana_placement import HanaStepRefused, read_execution_transport
 from scripts.aws_target.gate_pin import REGION_FLAG, REGION_PIN, UNPINNED, PinValue, Pinned, saved_pin
+from scripts.aws_target.quota_requests import GPU_SPOT_QUOTA, STANDARD_SPOT_QUOTA
 from scripts.build_queue import admission_records, admission_wire, step_estimator
 from scripts.build_queue.admission_client import AdmissionHoldCheck
 from scripts.build_queue.queue_place import QueuePlace, QueuePlaceRefused, RepositoryProgramRow, queue_place
@@ -66,6 +67,7 @@ GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS = 20
 PENDING_END_NOTICE = 'end of the machine requested, not yet confirmed'
 SPOT_RECLAIMED_PREFIX = 'Spot reclaimed: '
 EARLIER_GPU_BOOKING_OPEN = 'An earlier GPU trial booking remains open. Complete cleanup for that run, then retry.'
+GPU_SETUP_REQUIRED = 'Hana GPU setup is required. On natedev, run deploy.py up --workload gates --approve-resources'
 # Use the upper limits for expiry_schedule_minutes and expiry_timeout_s in cloud_gate.conf.
 MAX_GATE_EXPIRY_INTERVAL_MINUTES = 60
 MAX_GATE_EXPIRY_FUNCTION_SECONDS = 60
@@ -97,8 +99,8 @@ GPU_TRIAL_REQUEST_PREFIX = 'requests/gpu-size-trial/'
 GPU_SHARED_INPUTS = {'closure.export': ('closure', '.export'),
                      'source.tar': ('source', '.tar'),
                      'cargo-home.tar': ('cargo-home', '.tar')}
-GPU_SPOT_FILTERS = ('Name=instance-lifecycle,Values=spot', 'Name=instance-state-name,Values=pending,running',
-                    'Name=instance-type,Values=g*.*,vt*.*')
+SPOT_USAGE_FILTERS = ('Name=instance-lifecycle,Values=spot', 'Name=instance-state-name,Values=pending,running')
+GPU_SPOT_FILTERS = (*SPOT_USAGE_FILTERS, 'Name=instance-type,Values=g*.*,vt*.*')
 
 
 @dataclass(frozen=True)
@@ -140,7 +142,7 @@ type HanaGpuStep = NextestStep | CargoStep
 
 @dataclass(frozen=True)
 class HanaGpuRequest:
-    """One Hana step on one GPU Spot box; arguments follow the cargo subcommand of the step."""
+    """One Hana step on one Spot box. The arguments follow the Cargo subcommand."""
     arguments: tuple[str, ...]
     instance_types: tuple[str, ...]
     region: PinValue = UNPINNED
@@ -151,6 +153,8 @@ class HanaGpuRequest:
     def __post_init__(self) -> None:
         if not self.instance_types or len(set(self.instance_types)) != len(self.instance_types):
             raise ValueError('Supply a list of distinct Hana GPU types')
+        if any(ledger.spot_quota_class(size) is not self.quota_class for size in self.instance_types):
+            raise ValueError('A Hana request cannot mix standard and GPU Spot types')
         if isinstance(self.step, CargoStep):
             if self.step.verb not in HANA_CARGO_VERBS:
                 raise ValueError('The Hana GPU box runs only cargo ' + ', '.join(HANA_CARGO_VERBS))
@@ -161,6 +165,10 @@ class HanaGpuRequest:
         else:
             _ = nextest_name_filters(self.arguments)
             _ = read_test_environment(dict(self.test_environment))
+
+    @property
+    def quota_class(self) -> ledger.SpotQuotaClass:
+        return ledger.spot_quota_class(self.instance_types[0])
 
     def fields(self) -> dict[str, object]:
         """Give the saved fields of the request; an unpinned region, a counted run and nextest have no field."""
@@ -225,14 +233,51 @@ def settings() -> TrialLimits:
                        source.whole('gpu_size_trial_lifetime_minutes'), maximums)
 
 
+def hana_cpu_spot_caps(source: conf.ConfigRead) -> dict[str, Decimal]:
+    caps = source.value('hana_cpu_spot_max_usd_per_hour', price_caps, default={}, recover_invalid=False)
+    for size in caps:
+        if ledger.spot_quota_class(size) is not ledger.SpotQuotaClass.STANDARD or not largest_gate_vcpus((size,)):
+            raise ValueError('Unsupported Hana standard Spot type: ' + size)
+    return caps
+
+
+def hana_spot_setup(source: conf.ConfigRead, *, standard_spot: bool) -> tuple[str, ...] | HanaStepRefused:
+    """Check the route and the saved grants for one Spot pool."""
+    switch = aws_switch(source)
+    if not isinstance(switch, AwsOn):
+        return HanaStepRefused(cloud_gate_off_reason(switch))
+    try:
+        if source.text('hana_gpu_route_enabled') != 'on':
+            return HanaStepRefused(GPU_SETUP_REQUIRED)
+        if standard_spot:
+            sizes = tuple(hana_cpu_spot_caps(source))
+            key = 'instance_types'
+        else:
+            sizes = tuple(source.words('hana_gpu_instance_types'))
+            key = 'gpu_instance_types'
+        record = claim_state.read_json_object(target_config.ssh_target_state_directory('aws') / 'gate-deployment.json')
+        granted = record.get(key) if record else None
+        if sizes and isinstance(granted, list) and all(size in granted for size in sizes):
+            return sizes
+    except (OSError, ValueError):
+        pass
+    return HanaStepRefused(GPU_SETUP_REQUIRED)
+
+
 def hana_nextest_limits(request: HanaGpuRequest) -> TrialLimits:
     source = conf.read_or_repository('cloud_gate')
-    types = source.words('hana_gpu_instance_types')
-    maximums = price_caps(source.text('hana_gpu_spot_max_usd_per_hour'))
-    for size in request.instance_types:
-        if (size not in types or not re.fullmatch(r'(?:g4dn|g5|g6|g6e)\.[1-9][0-9]*xlarge', size)
-                or largest_gate_vcpus((size,)) < 8 or size not in maximums):
-            raise ValueError('No eligible Hana GPU type and price cap for ' + size)
+    if request.quota_class is ledger.SpotQuotaClass.STANDARD:
+        maximums = hana_cpu_spot_caps(source)
+        for size in request.instance_types:
+            if size not in maximums:
+                raise ValueError('No Hana standard Spot price cap for ' + size)
+    else:
+        types = source.words('hana_gpu_instance_types')
+        maximums = price_caps(source.text('hana_gpu_spot_max_usd_per_hour'))
+        for size in request.instance_types:
+            if (size not in types or not re.fullmatch(r'(?:g4dn|g5|g6|g6e)\.[1-9][0-9]*xlarge', size)
+                    or largest_gate_vcpus((size,)) < 8 or size not in maximums):
+                raise ValueError('No eligible Hana GPU type and price cap for ' + size)
     return TrialLimits(conf.decimal(source.text('gpu_size_trial_limit_usd')),
                        source.whole('hana_gpu_lifetime_minutes'),
                        {size: maximums[size] for size in request.instance_types})
@@ -955,8 +1000,8 @@ class BuiltGpuSystem:
 
 
 def build_system(folder: Path, source: Path, environment: Mapping[str, str], toolchain: str, *,
-                 hana_nextest: bool = False) -> BuiltGpuSystem:
-    """Build the GPU system from the deployment host's locked nixpkgs input."""
+                 hana_nextest: bool = False, with_nvidia: bool = True) -> BuiltGpuSystem:
+    """Build the trial system from the deployment host's locked nixpkgs input."""
     nix = environment.get('GPU_TRIAL_NIX', 'nix')
     nix_store = environment.get('GPU_TRIAL_NIX_STORE', 'nix-store')
     nixpkgs = checked([nix, 'eval', '--impure', '--raw', '--expr',
@@ -972,6 +1017,7 @@ def build_system(folder: Path, source: Path, environment: Mapping[str, str], too
                   + '(import (builtins.toPath ' + nix_string(str(module)) + ') { runtimeRoots = [ (builtins.toPath '
                   + nix_string(str(runtime.resolve())) + ') ]; toolchain = builtins.toPath '
                   + nix_string(toolchain) + '; hanaNextest = ' + ('true' if hana_nextest else 'false')
+                  + '; withNvidia = ' + ('true' if with_nvidia else 'false')
                   + '; }) ]; }).config.system.build.toplevel')
     system = checked([nix, 'build', '--impure', '--out-link', str(folder / 'system-profile'),
                       '--print-out-paths', '--expr', expression], folder,
@@ -1143,7 +1189,8 @@ def prepare_worker_locked(folder: Path) -> None:
     prefix = [tools['nix'], 'develop', '--no-write-lock-file', '.#default', '-c']
     inputs = ['source.tar', 'runtime.env', 'gpu-trial.nix']
     if isinstance(mode, HanaGpuRequest):
-        system = build_system(folder, source, environment, toolchain, hana_nextest=True)
+        system = build_system(folder, source, environment, toolchain, hana_nextest=True,
+                              with_nvidia=mode.quota_class is not ledger.SpotQuotaClass.STANDARD)
     else:
         # Require a hardware GPU before the expensive archive build.
         _ = hardware_vulkan(checked([*prefix, tools['vulkaninfo'], '--summary'], source, environment=environment))
@@ -1541,8 +1588,9 @@ def upload_gpu_progress(root: Path, links: dict[str, object], step: str, line: s
 
 
 def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], links: dict[str, object],
-                     environment: dict[str, str]) -> dict[str, object]:
-    _ = hardware_vulkan(checked(['vulkaninfo', '--summary'], source, environment=environment))
+                     environment: dict[str, str], *, require_hardware_vulkan: bool = True) -> dict[str, object]:
+    if require_hardware_vulkan:
+        _ = hardware_vulkan(checked(['vulkaninfo', '--summary'], source, environment=environment))
     request = mapping(manifest['hana_nextest'])
     arguments = string_list(request['arguments'])
     verb = str(request.get('hana_cargo', ''))
@@ -1662,7 +1710,8 @@ try:
     environment['CARGO_HOME'] = str(root / 'cargo-home')
     if 'hana_nextest' in manifest:
         verify_hana_nextest(source, version)
-        result['nextest'] = run_hana_nextest(root, source, manifest, links, environment)
+        result['nextest'] = run_hana_nextest(root, source, manifest, links, environment,
+                                           require_hardware_vulkan=REQUIRE_HARDWARE_VULKAN)
     else:
         measure_machine(root, str(links['instance_type']), source, environment, prefix=(), publish=publish, host=False)
     status = 'complete'
@@ -1676,7 +1725,7 @@ finally:
 '''
 
 
-def guest_program() -> str:
+def guest_program(*, require_hardware_vulkan: bool = True) -> str:
     definitions = (mapping, read_json, write_json, open_regular_input, digest, checked, hardware_vulkan, trial_environment,
                    _trial_entry, remove_trial_folder, archive_arguments, junit_config, no_publish, measure_machine, string_list,
                    verify_hana_nextest, upload_gpu_progress, read_test_environment, run_hana_nextest)
@@ -1686,6 +1735,7 @@ def guest_program() -> str:
             + 'from typing import cast\nimport hashlib, json, os, re, shlex, shutil, subprocess, sys, tarfile, time\n'
             + f'GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS = {GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS}\n'
             + f'HANA_TEST_ENVIRONMENT = {HANA_TEST_ENVIRONMENT!r}\n'
+            + f'REQUIRE_HARDWARE_VULKAN = {require_hardware_vulkan!r}\n'
             + '\n'.join(inspect.getsource(definition) for definition in definitions) + GUEST)
 
 
@@ -2142,25 +2192,29 @@ class GpuTrialWorker:
         raise ValueError(f'No configured region has an applied G and VT Spot quota of at least {needed} vCPUs; '
                          + 'applied vCPUs: ' + ', '.join(applied))
 
-    def available_gpu_vcpus(self, region: str, needed: int) -> Decimal:
+    def available_hana_spot_vcpus(self, region: str, needed: int, quota_class: ledger.SpotQuotaClass) -> Decimal:
         api = self.gates.regional_api(region)
-        quota = spot_quota(api, 'L-3819A6DF')
+        gpu = quota_class is ledger.SpotQuotaClass.G_AND_VT
+        quota = spot_quota(api, GPU_SPOT_QUOTA if gpu else STANDARD_SPOT_QUOTA)
         if quota < needed:
             return Decimal(0)
         # A one-time RunInstances request launches or fails immediately and leaves no open request.
-        instances = api.call('describe-instances', '--filters', *GPU_SPOT_FILTERS)
+        instances = api.call('describe-instances', '--filters', *(GPU_SPOT_FILTERS if gpu else SPOT_USAGE_FILTERS))
+        pool = 'GPU' if gpu else 'standard'
         if instances.get('NextToken'):
-            raise ValueError('The regional GPU Spot usage is incomplete')
+            raise ValueError(f'The regional {pool} Spot usage is incomplete')
 
         sizes: dict[str, str] = {}
         for reservation in ledger.rows(instances, 'Reservations'):
             for instance in ledger.rows(reservation, 'Instances'):
-                sizes[ledger.text(instance, 'InstanceId')] = ledger.text(instance, 'InstanceType')
+                size = ledger.text(instance, 'InstanceType')
+                if gpu or ledger.spot_quota_class(size) is not ledger.SpotQuotaClass.G_AND_VT:
+                    sizes[ledger.text(instance, 'InstanceId')] = size
         used = 0
         for size in sizes.values():
             vcpus = largest_gate_vcpus((size,))
             if not vcpus:
-                raise ValueError('The regional GPU Spot usage has a type with an unknown vCPU count')
+                raise ValueError(f'The regional {pool} Spot usage has a type with an unknown vCPU count')
             used += vcpus
         return max(Decimal(0), quota - used)
 
@@ -2222,7 +2276,7 @@ class GpuTrialWorker:
 
                     @cache
                     def available(region: str) -> Decimal:
-                        return self.available_gpu_vcpus(region, 1)
+                        return self.available_hana_spot_vcpus(region, 1, request.quota_class)
 
                     choice = next_hana_gpu_offer(offers, excluded_regions=(*excluded_regions, *blocked),
                         refused_offers=refused_offers,
@@ -2254,7 +2308,7 @@ class GpuTrialWorker:
             regional = regions[region]
             regional_prices = prices
             if check_quota:
-                quota = self.available_gpu_vcpus(region, smallest)
+                quota = self.available_hana_spot_vcpus(region, smallest, request.quota_class)
                 regional_prices = {size: cap for size, cap in prices.items() if largest_gate_vcpus((size,)) <= quota}
             for size, cap in regional_prices.items():
                 subnets = self.offered_zones(regional, size)
@@ -2369,10 +2423,12 @@ class GpuTrialWorker:
             return
         bucket_region = self.gates.api.region
         payload = folder / 'payload.tar'
-        _ = (folder / 'guest.py').write_text(guest_program())
         payload_names = ['runtime.env', 'gpu-trial.nix', 'closure.json', 'request.json', 'guest.py']
         manifest = read_json(folder / 'manifest.json')
-        comparison = isinstance(nextest_request(manifest), GpuSizeComparison)
+        mode = nextest_request(manifest)
+        standard_spot = isinstance(mode, HanaGpuRequest) and mode.quota_class is ledger.SpotQuotaClass.STANDARD
+        _ = (folder / 'guest.py').write_text(guest_program(require_hardware_vulkan=not standard_spot))
+        comparison = isinstance(mode, GpuSizeComparison)
         if comparison:
             payload_names += ['inventory.json', 'gpu_trial_wrapper.py']
         descriptor = os.open(payload, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -2711,7 +2767,10 @@ class GpuTrialWorker:
     def run_trial(self, folder: Path, deployment: dict[str, object], manifest: dict[str, object], *,
                   regional_claim: bool = False) -> None:
         mode = nextest_request(manifest)
-        allowed_types = string_list(deployment.get('gpu_instance_types', [])) if isinstance(mode, HanaGpuRequest) else ()
+        allowed_types: tuple[str, ...] = ()
+        if isinstance(mode, HanaGpuRequest):
+            key = 'instance_types' if mode.quota_class is ledger.SpotQuotaClass.STANDARD else 'gpu_instance_types'
+            allowed_types = string_list(deployment.get(key, []))
         path = folder / 'online.json'
         online: dict[str, object]
         starting_trial = not path.exists()
@@ -2989,7 +3048,7 @@ class GpuTrialWorker:
                            and isinstance(row.cleanup, ledger.GateCleanupNotStarted) for row in bookings):
                     raise ledger.LedgerUnavailable('The gate booking cannot launch a box')
                 if isinstance(mode, HanaGpuRequest):
-                    if self.available_gpu_vcpus(region, vcpus) < vcpus:
+                    if self.available_hana_spot_vcpus(region, vcpus, mode.quota_class) < vcpus:
                         raise ValueError('The selected Hana GPU offer no longer fits the available Spot quota')
                     offer = self.price_zone(regional, size, maximum, (subnet,))
                 if isinstance(offer, str):
@@ -3150,12 +3209,13 @@ class StandaloneHanaGpuLaunch:
 STANDALONE_HANA_GPU_LAUNCH = StandaloneHanaGpuLaunch()
 
 
-def require_hana_gpu_setup() -> None:
+def require_hana_gpu_setup(request: HanaGpuRequest) -> None:
     """Refuse a hand run when AWS cannot take it, with the gpu_setup check of the queued path."""
     transport = read_execution_transport(target_config.configured_ssh_target('hana-gpu'))
     if not isinstance(transport, HanaGpuNextestTransport):
         raise ValueError('The hana-gpu target does not use the Hana GPU transport')
-    setup = gpu_setup(transport)
+    setup = hana_spot_setup(conf.read(transport.settings),
+                            standard_spot=request.quota_class is ledger.SpotQuotaClass.STANDARD)
     if isinstance(setup, HanaStepRefused):
         raise ValueError(setup.reason)
 
@@ -3165,7 +3225,7 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
                 ) -> HanaGpuNextestResult:
     if isinstance(launch, StandaloneHanaGpuLaunch):
         # The queued path checks AWS before its claim; the hand command checks it here, before the preparation.
-        require_hana_gpu_setup()
+        require_hana_gpu_setup(request)
     folder = trial_root() / (launch.trial if isinstance(launch, AssignedHanaGpuLaunch) else uuid4().hex)
     with new_trial(folder, prune_previous=False, region=request.region):
         with redirect_stdout(sys.stderr):
