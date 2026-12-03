@@ -463,14 +463,17 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .walk-table .step { width: var(--step); min-width: var(--step); }
 /* List 1060: a running row shows one machine icon, so vCPU sits close to Machine. */
 .walk-table .machine:is(th, td) { min-width: calc(var(--machine-icon-width) + var(--machine-badge-outset)); }
-/* A waiting row has no vCPU, CPU or Tokens cells: its machine cell spans their columns and holds every icon. */
+/* The Waiting icon cell spans the Running icon, Machine, Cost, vCPU and CPU columns. */
 .walk-table .machine[colspan] {
   min-width: calc(var(--machine-icon-count) * (var(--machine-icon-width) + var(--machine-icon-gap))
     - var(--machine-icon-gap) + max(var(--column-gap), var(--machine-badge-outset)));
 }
 .walk-table td.machine > * + * { margin-left: var(--machine-icon-gap); }
-.walk-table :is(.duration, .done, .vcpus, .cpu, .tokens) { font-variant-numeric: tabular-nums; }
-.walk-table :is(.duration, .done, .vcpus, .cpu, .tokens, :is(.queue-head, .wait, .held) > .place) { text-align: right; }
+.walk-table :is(.duration, .done, .vcpus, .cpu, .run-cost) { font-variant-numeric: tabular-nums; }
+.walk-table :is(.duration, .done, .vcpus, .cpu, .run-cost, :is(.queue-head, .wait, .held) > .place) { text-align: right; }
+.walk-table .run-cost { min-width: 4ch; }
+.walk-table td.run-cost[data-tip] { cursor: help; }
+.walk-table td.cost-missing { color: var(--ink-2); }
 /* List 1024: the run's mean CPU share shows small under its current share. */
 .walk-table .cpu-average { display: block; font-size: 0.75em; line-height: 1; color: var(--ink-3); }
 .walk-table .kill { padding-inline: 6px 0; text-align: right; }
@@ -2086,8 +2089,7 @@ const STEP_TABLE_HEADERS = {machine: "Machine", duration: "Dur", waiting: "Waiti
 // nate, 12-01 (List 1080): the Machine header is a server icon; its title and label keep the word.
 const SERVER_ICON = '<svg aria-hidden="true" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/>' +
   '<rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>';
-// List 1060: the waiting table has no vCPU; its Machine cell spans the running Machine, vCPU, CPU and Tokens columns.
-const WAITING_MACHINE_SPAN = 4;
+const WAITING_MACHINE_SPAN = 5;
 function ownerText(text) {
   const shown = publicText(text || '');
   return /not recorded/.test(shown) || /^(?:session:)?[a-f0-9]{8}(?:-?[a-f0-9]{4}){3}-?[a-f0-9]{12}$/i.test(shown)
@@ -2235,6 +2237,9 @@ function stepTooltip(key, data) {
   if (row.changes) rows.push(field('Changes', row.changes));
   const detail = waiting ? '' : visibleDetail(row);
   const detailFields = detail && detail !== ownerText(row.unit) ? [field('Detail', detail)] : [];
+  if (!waiting && shownInRunningTable(row) && !row.between_steps && row.kind !== 'mac-unavailable') {
+    detailFields.push(field('Tokens', Number.isInteger(row.tokens) ? String(row.tokens) : '—'));
+  }
   if (macRow(row) && row.gate_label && !row.gate_label.startsWith('placement ')) {
     detailFields.push(field('Mac build', row.gate_label));
   }
@@ -2313,6 +2318,10 @@ function tooltipRows(key, rawData) {
   const data = shownReading(rawData);
   const [kind, index] = key.split(':');
   if (kind === 'aws-cost') return awsCostTip(index);
+  if (kind === 'run-cost') {
+    const price = runningRows.displays.get(key.slice('run-cost:'.length))?.price;
+    return price ? [field('Spot price', `$${price.usd_per_hour} / hr`)] : [];
+  }
   if (kind === 'row' || kind === 'wait') return stepTooltip(key, data);
   if (kind === 'held') {
     const row = data.held_places?.find(place => place.key === index);
@@ -2609,6 +2618,11 @@ function hoverTips(tip, content, fit, getAnchor, clearOf) {
   return {show, hide, refresh, key: () => shown?.key};
 }
 // shared:step-tip:end
+const runningTableRule = __RUNNING_TABLE_RULE__;
+function shownInRunningTable(row) {
+  return runningTableRule.kinds.includes(row.kind) || Object.entries(runningTableRule.flags)
+    .some(([flag, exclusions]) => row[flag] && !exclusions.some(exclusion => row[exclusion]));
+}
 const programMemoryMarkup = new WeakMap();
 // nate, 12-01 (List 1086): the charts fill the width of the tooltip text. fitProgramCharts draws them at that width,
 // so their text keeps its size; the first draw of a tooltip uses the last width.
@@ -3640,6 +3654,12 @@ function finishQueueDrag(commit, message = "") {
     queueMessage(message);
     if (latest) showQueue(latest);
   }
+  for (const key of runningRows.previewOnly) {
+    runningRows.displays.delete(key);
+    runningRows.origins.delete(key);
+  }
+  runningRows.previewOnly.clear();
+  restartRunningCostTimer();
 }
 
 function queueRequestId() {
@@ -4092,7 +4112,110 @@ $("kill-form").addEventListener("submit", async event => {
   await refreshKill();
 });
 
+const RUN_COST_FORMAT = new Intl.NumberFormat("en-US", {style:"currency", currency:"USD"});
+let runningCostTimer;
+let runningRows = {origins:new Map(), displays:new Map(), previewOnly:new Set()};
+function runningCostsAreLive() {
+  return document.querySelector("[data-page-status]")?.dataset.state === "Live";
+}
+function runningMachine(row) {
+  const target = row.machine ?? "";
+  const name = row.machine_name || ({mac:"Mac", "mac-linux":"Mac", aws:"AWS", "claude-aws":"AWS"}[target] || target || "natedev");
+  const state = row.guest_unconfirmed === true ? "not confirmed" : row.guest_unconfirmed;
+  return {target, name, state, destination:row.preparation_target ?? ""};
+}
+function runningRowsFor(d, live, now, preview) {
+  const origins = live ? new Map() : new Map(runningRows.origins);
+  const displays = live ? new Map() : new Map(runningRows.displays);
+  const rows = d.walk.filter(shownInRunningTable);
+  for (const row of rows) {
+    const {launch_id:launchId, elapsed_seconds:elapsed} = row.launch ?? {};
+    let launches = runningRows.origins.get(row.key);
+    const timed = launchId && Number.isFinite(elapsed) && elapsed >= 0;
+    if (timed) {
+      const candidate = now - elapsed * 1000;
+      const origin = Math.min(launches?.get(launchId) ?? candidate, candidate);
+      if (origin !== launches?.get(launchId)) launches = new Map(launches).set(launchId, origin);
+    }
+    if (launches) origins.set(row.key, launches);
+    if (!live && displays.has(row.key)) continue;
+    const price = row.spot_price;
+    const rate = price?.usd_per_hour ? Number(price.usd_per_hour) : NaN;
+    const hasRate = Number.isFinite(rate) && rate >= 0;
+    const seconds = timed && live ? (now - launches.get(launchId)) / 1000 : elapsed;
+    const shownCost = timed && hasRate ? rate * seconds / 3600 : null;
+    displays.set(row.key, {launchId, machine:runningMachine(row), price:hasRate ? price : null, shownCost});
+  }
+  const previewOnly = new Set();
+  if (preview) {
+    const keys = new Set(rows.map(row => row.key));
+    for (const row of preview.walk.filter(shownInRunningTable)) {
+      if (keys.has(row.key)) continue;
+      const display = runningRows.displays.get(row.key);
+      if (!display) continue;
+      displays.set(row.key, display);
+      const launches = runningRows.origins.get(row.key);
+      if (launches) origins.set(row.key, launches);
+      previewOnly.add(row.key);
+    }
+  }
+  return {origins, displays, previewOnly};
+}
+function restartRunningCostTimer() {
+  if ([...runningRows.displays.values()].some(display => display.shownCost !== null)) {
+    runningCostTimer ??= setInterval(refreshRunningCosts, SECONDS * 1000);
+  } else if (runningCostTimer !== undefined) {
+    clearInterval(runningCostTimer);
+    runningCostTimer = undefined;
+  }
+}
+function runningMachineHtml(machine) {
+  if (!machine) return "—";
+  return `<span class="machine" data-machine="${esc(machine.target)}">${esc(machine.name)}</span>` +
+    (machine.destination ? ` <span>→ ${machineName(machine.destination)}</span>` : "") +
+    (machine.state ? ` ${esc(machine.state)}` : "");
+}
+function runningCostText(display) {
+  return display?.shownCost == null ? "—" : RUN_COST_FORMAT.format(display.shownCost);
+}
+function runCostCell(key, display) {
+  const tip = display?.price ? ` data-tip="run-cost:${esc(key)}"` : "";
+  const text = runningCostText(display);
+  return `<td class="run-cost${text === "—" ? " cost-missing" : ""}"${tip} data-cost-row="${esc(key)}">${text}</td>`;
+}
+function refreshRunningCosts() {
+  if (!runningCostsAreLive()) return;
+  const now = performance.now();
+  for (const [key, display] of runningRows.displays) {
+    if (display.shownCost === null || runningRows.previewOnly.has(key)) continue;
+    const origin = runningRows.origins.get(key).get(display.launchId);
+    display.shownCost = Number(display.price.usd_per_hour) * (now - origin) / 3600000;
+  }
+  for (const cell of $("walk").querySelectorAll("td[data-cost-row]")) {
+    const text = runningCostText(runningRows.displays.get(cell.dataset.costRow));
+    if (cell.textContent !== text) cell.textContent = text;
+  }
+}
+function showRunningDisplays() {
+  for (const cell of $("walk").querySelectorAll("td[data-cost-row]")) {
+    const display = runningRows.displays.get(cell.dataset.costRow);
+    const machine = runningMachineHtml(display?.machine);
+    if (cell.previousElementSibling.innerHTML !== machine) cell.previousElementSibling.innerHTML = machine;
+    const text = runningCostText(display);
+    const tip = display?.price ? `run-cost:${cell.dataset.costRow}` : undefined;
+    if (tip !== cell.dataset.tip) {
+      if (tip) cell.dataset.tip = tip;
+      else delete cell.dataset.tip;
+    }
+    if (cell.textContent !== text) {
+      cell.textContent = text;
+      cell.classList.toggle("cost-missing", text === "—");
+    }
+  }
+}
+
 function renderWalk(d) {
+  const ordered = d.walk.filter(shownInRunningTable);
   const scale = d.total;
   const pct = (v) => `${v / scale * 100}%`;
   const tableRows = [];
@@ -4107,19 +4230,19 @@ function renderWalk(d) {
   };
   const columns = (place, duration, running = false) => `<th scope="col" class="place">${place}</th><th scope="col" class="done">Done</th><th scope="col" class="duration">${duration}</th>` +
     `<th scope="col" class="step">Step</th><th scope="col" class="machine" title="${STEP_TABLE_HEADERS.machine}" aria-label="${STEP_TABLE_HEADERS.machine}"${running ? "" : ` colspan="${WAITING_MACHINE_SPAN}"`}>${SERVER_ICON}</th>` +
-    (running ? '<th scope="col" class="vcpus">vCPU</th><th scope="col" class="cpu">CPU</th><th scope="col" class="tokens">Tokens</th>' : "") + '<th scope="col" class="row-action"></th><th scope="col" class="kill"></th>';
+    (running ? '<th scope="col" class="machine-label">Machine</th><th scope="col" class="run-cost">Cost</th>' +
+      '<th scope="col" class="vcpus">vCPU</th><th scope="col" class="cpu">CPU</th>' : "") + '<th scope="col" class="row-action"></th><th scope="col" class="kill"></th>';
   // A step that runs shows the bright icon of its machine; the row tooltip names the other targets.
   // A step that waits shows a dim icon for each machine that can take it.
-  const targetCell = (machine, named, state, waiting = false, destination = "") => {
+  const targetCell = (machine, named, state, waiting = false) => {
     const icons = machine ? machineIcon(machine, "run") : (named || []).map(name => machineIcon(name, "dim")).join("");
     const span = waiting ? ` colspan="${WAITING_MACHINE_SPAN}"` : "";
-    const goingTo = destination ? `<span>→ ${machineName(destination)}</span>` : "";
-    return `<td class="machine"${span}>${icons || "—"}${goingTo}${state ? ` ${esc(state)}` : ""}</td>`;
+    return `<td class="machine"${span}>${icons || "—"}${state ? ` ${esc(state)}` : ""}</td>`;
   };
   const stepText = (step, waiting) => waiting
     ? step.split(" ").map(word => word.includes("-") ? `<span class="word">${esc(word)}</span>` : esc(word)).join(" ")
     : esc(step);
-  const cells = (place, labels, duration, pid, target, vcpus, tip, className = "", done = "—", tokens = "—", actionName = "", killRef = "",
+  const cells = (place, labels, duration, pid, target, vcpus, tip, className = "", done = "—", actionName = "", killRef = "",
                  cpu = "—", look = {}) => {
     const kept = className.startsWith("held"), waiting = kept || className.startsWith("wait");
     const hint = tip ? ` data-tip="${esc(tip)}" tabindex="0"` : "";
@@ -4128,19 +4251,19 @@ function renderWalk(d) {
     tableRows.push(`<tr class="${className}"${hint}><td class="place"${look.stage ?? ""}>${esc(place)}</td><td class="done"${look.done ?? ""}>${esc(done)}</td>` +
       `<td class="duration"${look.duration ?? ""}>${esc(duration || "—")}</td><th scope="row" class="step"${labels.command && tip ? ` data-tip="call:${esc(tip)}"` : ""}><span class="cell-text">${stepText(labels.step, waiting)}</span></th>` +
       target + (waiting ? "" : `<td class="vcpus">${typeof vcpus === "number" ? vcpus : "—"}</td>` +
-        `<td class="cpu">${cpu}</td><td class="tokens">${Number.isInteger(tokens) ? tokens : "—"}</td>`) +
+        `<td class="cpu">${cpu}</td>`) +
       `<td class="row-action">${actionName ? rowAdd(actionName) : ""}</td>` +
       `<td class="kill"${kill}${!kept && typeof pid === "number" ? ` data-pid="${pid}"` : ""}></td></tr>`);
   };
-  const ordered = d.walk.filter(row => row.kind === "cloud" || macRow(row) || placedRow(row) || row.queued && !row.ci);
   const runningCount = ordered.filter(row => row.kind !== "mac-unavailable").length;
   $("walk-title").textContent = `Running, in start order (${runningCount})`;
   const rows = ordered.map(r => {
     const labels = queueRowLabels(r);
-    const target = targetCell(r.machine, undefined, r.guest_unconfirmed === true ? "not confirmed" : r.guest_unconfirmed,
-      false, r.preparation_target);
+    const display = runningRows.displays.get(r.key);
+    const target = targetCell(r.machine) +
+      `<td class="machine-label">${runningMachineHtml(display?.machine)}</td>` + runCostCell(r.key, display);
     cells(stageText(r), labels, r.started_at ? ago(r.started_at, d.read_at) : r.state || "",
-      r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.tokens, r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref,
+      r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref,
       cpuShareText(r.cpu_share), runningRowLook(r, d.read_at));
     const memoryNote = !recorded(r.used) ? unsampledState(r) : "";
     return `<div class="wrow${r.kind === "cloud" ? " cloud-work" : ""}" data-tip="row:${r.key}" data-run="${r.key}" data-motion-key="${r.run_key ?? r.key}">${rowLabel(labels)}` +
@@ -4185,7 +4308,7 @@ function renderWalk(d) {
     const rowClass = `wait${i === 0 ? " wait-first" : ""}${state}`;
     const target = targetCell("", w.targets?.length ? w.targets : w.machine ? [w.machine] : [], "", true);
     const labels = queueRowLabels(w);
-    cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", "—", w.name);
+    cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", w.name);
     const reason = w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
     rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, reason)}` +
@@ -4340,11 +4463,11 @@ const MIN_TRACK_WIDTH = 160;
 const TABLE_CAP_GAP = 12;
 const MIN_TABLE_CAP_GAP = 4;
 const PREFERRED_STEP_REM = 10;
-function fitWalkDetails() {
+function fitWalkDetails(reading) {
   const walk = $("walk");
   const table = walk.querySelector(".walk-table");
   const track = walk.querySelector(".track");
-  if (!latest || !table || !track || document.body.classList.contains("queue-unavailable")) return;
+  if (!reading || !table || !track || document.body.classList.contains("queue-unavailable")) return;
   const root = document.documentElement;
   // A custom property inherits, so a write on :root recalculates the style of the whole page.
   // The measure passes write on the chart and the table; :root gets each final value once.
@@ -4353,10 +4476,10 @@ function fitWalkDetails() {
   walk.classList.remove("beside", "tight");
   walk.style.minWidth = "";
   walk.classList.add("measuring");
-  const capFraction = capEnd(latest);
+  const capFraction = capEnd(reading);
   const action = table.querySelector("thead .row-action");
   // With no cap, the action uses the horizontal scroll and the data columns keep their positions.
-  const tableWidth = () => table.getBoundingClientRect().width - (hasCap(latest) ? 0 : action.getBoundingClientRect().width);
+  const tableWidth = () => table.getBoundingClientRect().width - (hasCap(reading) ? 0 : action.getBoundingClientRect().width);
   let tableCapGap = TABLE_CAP_GAP;
   function measure(labelWidth) {
     // The table starts half the cap line plus the gap after the cap.
@@ -4397,12 +4520,12 @@ function fitWalkDetails() {
     return width;
   }
   context.font = canvasFont(walk.querySelector(".queue-head .amounts"));
-  const shown = shownReading(latest);
-  const amountGroups = latest.walk.filter(row => row.kind !== "cloud" && (row.queued || row.kind === "mac-build"))
+  const shown = shownReading(reading);
+  const amountGroups = reading.walk.filter(row => row.kind !== "cloud" && (row.queued || row.kind === "mac-build"))
     .map(row => [useValue(row) > 0 ? shown.stepReadings.get(row).used.text : "", row.reserved > 0 ? shown.stepReadings.get(row).reserve.text : ""].filter(Boolean));
   const {room} = shown.memory;
   amountGroups.push([`Free ${room.text}`],
-    ...latest.waiters.filter(row => row.kind !== "cloud" && row.why !== "target").map(row => [shown.waitReadings.get(row).need.text]));
+    ...reading.waiters.filter(row => row.kind !== "cloud" && row.why !== "target").map(row => [shown.waitReadings.get(row).need.text]));
   const amountWidth = Math.max(...amountGroups.map(labels => labels.reduce((sum, label) =>
     sum + context.measureText(label).width, 0) + LABEL_GAP * Math.max(0, labels.length - 1)));
   // A cloud status shows before the cap on one or two lines, so it never wraps one letter to a line.
@@ -4426,7 +4549,8 @@ function fitWalkDetails() {
     return context.measureText(text).width + handle;
   }))) + 1;
   const rem = parseFloat(getComputedStyle(root).fontSize);
-  const preferredStepWidth = PREFERRED_STEP_REM * rem;
+  // Keep extra Step width proportional to the panel so the cap can move beside the table.
+  const preferredStepWidth = Math.min(PREFERRED_STEP_REM * rem, Math.floor(walk.clientWidth * 0.09));
   const labelWidth = limit => `${Math.min(textWidth, limit * rem)}px`;
   root.classList.remove("layout-measuring");
   function layout(tight, label) {
@@ -4480,7 +4604,7 @@ function fitWalkDetails() {
       + parseFloat(getComputedStyle(walk).getPropertyValue("--queue-heading-gap"));
   }
   const capLeft = range.left + range.width * capFraction + 0.5 + tableCapGap;
-  const tableLeft = !hasCap(latest) ? tableRight : Math.max(capLeft, Math.min(tableRight, headingRight));
+  const tableLeft = !hasCap(reading) ? tableRight : Math.max(capLeft, Math.min(tableRight, headingRight));
   walk.style.setProperty("--table-left", `${tableLeft - walk.getBoundingClientRect().left}px`);
   // Each pass reads or writes all rows, so the rows share one style and layout pass.
   const pairs = [...walk.querySelectorAll(".wrow[data-tip]")].map(row =>
@@ -4759,8 +4883,9 @@ function fitWaitNotes() {
 }
 
 function fitLabels(before = beginCapUpdate()) {
-  fitWalkDetails();
-  if (latest) placeMemoryBars(latest);
+  const reading = (queueDrag && displayedQueue) || latest;
+  fitWalkDetails(reading);
+  if (reading) placeMemoryBars(reading);
   fitQueueEmphasis();
   fitWaitNotes();
   const line = $("walk").querySelector(".walk-bud");
@@ -4819,6 +4944,7 @@ const consoleHidden = () => window.frameElement?.hidden === true;
 let paused = false;
 function setPaused(on) {
   paused = on;
+  if (on) reportPauseGeneration++;
   $("paused").hidden = !on;
   pageRefresh.abandon();
   pageRefresh.restart();
@@ -4841,36 +4967,54 @@ async function tick(supersede=false,current=()=>true) {
   const d = await r.json();
   if (!current() || paused) return;
   if (!d.ok || d.error) throw new Error(d.error || "The queue did not answer.");
-  try {
-    render(d);
-  } finally {
-    const body = document.body;
-    if (body?.classList.contains("memory-first-paint")) {
-      // Apply the first label styles before enabling transitions.
-      void body.offsetWidth;
-      body.classList.remove("memory-first-paint");
-    }
-  }
-  if (performance.now() >= nextKillRead && (!killRead || d.walk.some(row => row.kill_ref) || d.outside_queue?.some(row => row.kill_ref)
-      || killInfo?.results.length || killItems.size)) void refreshKill();
-  if (d.report_version !== reportVersion) await loadReport(d.report_version,current);
-  if (!current() || paused) return;
-  const lv=level(latest);
-  $("pill").className=`pill ${lv}`;
-  $("pill-t").textContent=({ok:"no memory pressure",warn:"memory pressure near limit",
-    hold:"pressure: queue holds",neutral:"stall not recorded"})[lv];
   return {readAt:d.read_at,answeredAt:d.fresh_until,renderSeconds:d.render_seconds,
-    failure:d.read_error ? "The queue did not answer." : ""};
+    failure:d.read_error ? "The queue did not answer." : "",
+    aroundStatusDraw(draw) {
+      draw();
+      const previous = runningRows;
+      runningRows = runningRowsFor(d, runningCostsAreLive(), performance.now(), queueDrag?.reading);
+      try {
+        render(d);
+        if (queueDrag) showRunningDisplays();
+      } catch (error) {
+        runningRows = previous;
+        showRunningDisplays();
+        throw error;
+      } finally {
+        const body = document.body;
+        if (body?.classList.contains("memory-first-paint")) {
+          // Apply the first label styles before enabling transitions.
+          void body.offsetWidth;
+          body.classList.remove("memory-first-paint");
+        }
+      }
+      if (performance.now() >= nextKillRead && (!killRead || d.walk.some(row => row.kill_ref) || d.outside_queue?.some(row => row.kill_ref)
+          || killInfo?.results.length || killItems.size)) void refreshKill();
+      const lv=level(d);
+      $("pill").className=`pill ${lv}`;
+      $("pill-t").textContent=({ok:"no memory pressure",warn:"memory pressure near limit",
+        hold:"pressure: queue holds",neutral:"stall not recorded"})[lv];
+      restartRunningCostTimer();
+      void loadReport(d.report_version);
+    }};
 }
 // Read the costs only when the feed names a new report version.
 let reportVersion = null;
-async function loadReport(version,current) {
+let reportRequest;
+let reportPauseGeneration = 0;
+function loadReport(version) {
+  if (reportRequest || version === reportVersion || paused) return reportRequest;
+  reportRequest = readReport(version).finally(() => { reportRequest = undefined; });
+  return reportRequest;
+}
+async function readReport(version) {
+  const generation = reportPauseGeneration;
   try {
     const r = await fetch(`report.json?v=${encodeURIComponent(version)}`, { cache: "no-store" });
     if (!r.ok) return;
     const report = await r.json();
-    // A paused page keeps its costs until the next reading after resume.
-    if (!current() || paused) return;
+    // Discard a report if the page paused during its request.
+    if (paused || generation !== reportPauseGeneration) return;
     renderReport(report);
     reportVersion = version;
   } catch (e) { /* The next reading tries again. */ }
