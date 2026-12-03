@@ -161,7 +161,7 @@ buildlog_wait_sample_tick() { return 1; }
 buildlog_memory_python() { "$PYTHON" "$@"; }
 buildlog_sample_anon "$1" "$2" "$$" "${@:3}"
 '''
-    environment.update(PYTHON=sys.executable, BUILDLOG_RECORD=str(Path(buildlog_record.__file__)))
+    environment.update(OSTYPE="linux-gnu", PYTHON=sys.executable, BUILDLOG_RECORD=str(Path(buildlog_record.__file__)))
     return subprocess.run(["bash", "-c", shell, "sampler-test", str(sidecar), str(maximum), *phase_args],
         env=environment, capture_output=True, text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
 
@@ -2370,15 +2370,25 @@ class TestPhaseChargeTests(MemoryQueueFixture):
         _ = (proc / "100/cmdline").write_bytes(os.fsencode(wrapper) + b"\0" + os.fsencode(executable) + b"\0")
         phase = gate.test_phase_path(row)
         assert isinstance(phase, Path)
-        for args, need in ((b"--list\0--format\0terse\0", 12 * GIB),
-                           (b"--exact\0test_name\0--nocapture\0", math.ceil(3 * GIB * 1.2))):
+        profile = progress.ProgressProfile((progress.PhaseProfile("test:1", (4 * GIB,) * 20),))
+        policy = admission_policy_fixture()
+        for args, need, counter, adjusted_need in (
+            (b"--list\0--format\0terse\0", 12 * GIB, progress.NoCounter(), 12 * GIB),
+            (b"--exact\0test_name\0--nocapture\0", math.ceil(3 * GIB * 1.2),
+             progress.ProgressCounter("test:1", 0, 100), math.ceil(4 * GIB * 1.2)),
+        ):
             with self.subTest(args=args):
                 _ = (proc / "101/cmdline").write_bytes(os.fsencode(executable) + b"\0" + args)
                 result = sample_anon_once(sidecar, path.with_suffix(".max"), str(phase),
                                           json.dumps(gate.sampling_context(row)),
                                           "cargo", "nextest", "run", "--test-threads", "8", proc=proc)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(gate.reservation_need(row, self.memory(path)), need)
+                reading = self.memory(path)
+                assert isinstance(reading, admission_records.MeasuredMemory)
+                self.assertEqual(gate.reservation_need(row, reading), need)
+                adjusted = gate.progress_memory(row, reading, gate.AttributedStepUse(reading.anonymous, True),
+                                                counter, profile, policy)
+                self.assertEqual(gate.reservation_need(row, adjusted), adjusted_need)
 
     def test_full_step_need_remains_before_tests_or_without_history_or_an_observed_window(self) -> None:
         for missing in ("before tests", "stored need", "window"):
