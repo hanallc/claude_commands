@@ -1040,6 +1040,7 @@ def draft_sentences(body: str) -> list[ConsoleDraftLine]:
 class ConsoleLineReview:
     lines: tuple[str, ...] = ()
     passed: frozenset[int] = frozenset()
+    title_to_recheck: str = ""
 
     @classmethod
     def from_record(cls, value: object, rules: str) -> ConsoleLineReview:
@@ -1073,11 +1074,7 @@ class ConsoleLineReview:
         return bool(title_sentences) and self.lines[:len(title_sentences)] == title_sentences
 
     def reopen_title(self, title: str) -> ConsoleLineReview:
-        title_sentences = {line.text for line in draft_sentences(title)}
-        heading = f"## {title}"
-        approved = frozenset(index for index in self.passed
-                             if self.lines[index] not in title_sentences and self.lines[index] != heading)
-        return replace(self, passed=approved)
+        return replace(self, title_to_recheck=title)
 
     def apply(self, body: str, verdict: QuestionPartVerdict) -> tuple[QuestionPartVerdict, ConsoleLineReview]:
         # Keep each passed sentence, so that a change to one sentence reopens only that sentence (List 2237).
@@ -1085,6 +1082,14 @@ class ConsoleLineReview:
         text = tuple(line.text for line in lines)
         previous = {line for index, line in enumerate(line_occurrences(self.lines)) if index in self.passed}
         passed_before = {index for index, line in enumerate(line_occurrences(text)) if line in previous}
+        if self.title_to_recheck:
+            start = 0
+            for raw in body.splitlines(keepends=True):
+                end = start + len(raw)
+                if raw.splitlines()[0].removeprefix("## ") == self.title_to_recheck:
+                    passed_before -= {index for index in passed_before if start <= lines[index].start
+                                      and lines[index].end <= end}
+                start = end
         passed_now = set(range(len(lines)))
         failures: list[RuleFailure] = []
         for failure in verdict.failures:
@@ -1263,8 +1268,12 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
                 return Approved(draft, metadata())
             line_review = ConsoleLineReview.from_record(saved.get("line_review", {}), line_rules)
             if title := key.console_title:
-                same_title = (saved["console_title"] == title if "console_title" in saved
-                              else line_review.starts_with_title(title))
+                if "console_title" in saved:
+                    same_title = saved["console_title"] == title
+                elif isinstance(key.title_change, QuestionTitleChange):
+                    same_title = key.title_change.former_title == title
+                else:
+                    same_title = line_review.starts_with_title(title)
                 if not same_title:
                     line_review = line_review.reopen_title(title)
             read_verdict = part_verdict if whole else independent_verdict

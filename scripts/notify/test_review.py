@@ -637,32 +637,45 @@ class LocalReviewTests(unittest.TestCase):
 
         title = "Retry the download?"
         cases = (
-            (title, "Keep the partial file?"),
-            (title, "Retry at 4 p.m. EST?"),
-            (title, "Keep the partial file? It is 4 MB."),
-            ("", "Retry at 4 p.m. EST?"),
+            (title, "", "Keep the partial file?", False),
+            (title, "", "Retry at 4 p.m. EST?", False),
+            (title, "", "Keep the partial file? It is 4 MB.", False),
+            ("", "", "Retry at 4 p.m. EST?", False),
+            (title, "The backup is ready. It is 4 MB.", "Keep this file? It is 4 MB.", False),
+            ("Keep the partial file?", "It is 4 MB.", "Keep the partial file? It is 4 MB.", True),
         )
-        for index, (previous_title, revised_title) in enumerate(cases):
-            with self.subTest(previous_title=previous_title, revised_title=revised_title):
-                draft = f"{revised_title}\n\nRecommended: Yes."
-                if previous_title:
-                    draft = f"{previous_title}\n\n{draft}"
-                key = review.QuestionKey("demo", "download", request_key=f"download-{index}")
+        for index, (previous_title, body_line, revised_title, legacy) in enumerate(cases):
+            with self.subTest(previous_title=previous_title, body_line=body_line, revised_title=revised_title):
+                shared_sentence = bool(body_line) and not legacy
+                revised_line = f"## {revised_title}" if shared_sentence else revised_title
+                draft = "\n\n".join(part for part in (previous_title, body_line, revised_line, "Recommended: Yes.") if part)
+                key = (review.QuestionKey("demo", previous_title) if legacy
+                       else review.QuestionKey("demo", "download", request_key=f"download-{index}"))
+                revised_key = (replace(key, text=revised_title, title_change=review.QuestionTitleChange(previous_title))
+                               if legacy else key)
                 requests: list[QuestionReviewRequest] = []
+                title_failure = review.RuleFailureRecord(rule="console-standard-3", quote=revised_title)
 
                 def judge(*_args: object, prompt: str, **_options: object) -> review.StructuredCall:
                     request = question_request(prompt)
                     requests.append(request)
-                    asked = [ConsoleQuestionJSON(text=questions[0], quote=revised_title)]
-                    return question_batch(request, questions=asked if len(requests) > 1 else ())
+                    if len(requests) == 1:
+                        return question_batch(request)
+                    if shared_sentence:
+                        return question_batch(request, failures=[
+                            {"rule": "console-standard-10", "quote": body_line}, title_failure,
+                        ])
+                    return question_batch(request, questions=[ConsoleQuestionJSON(text=questions[0], quote=revised_title)])
 
                 with (mock.patch.object(review, "review_question", side_effect=run),
                       mock.patch.object(review, "structured_call", side_effect=judge)):
-                    self.assertEqual(console_text.check(draft, "question", key=key, title=previous_title),
+                    self.assertEqual(console_text.check(draft, "question", key=key, title="" if legacy else previous_title),
                                      review.QuestionAccepted(draft))
                     expected = (review.QuestionAwaitingFacts(draft, questions) if previous_title
                                 else review.QuestionAccepted(draft))
-                    self.assertEqual(console_text.check(draft, "question", key=key, title=revised_title),
+                    if shared_sentence:
+                        expected = review.QuestionReviewFailed(draft, (), (review.RuleFailure(**title_failure),))
+                    self.assertEqual(console_text.check(draft, "question", key=revised_key, title=revised_title),
                                      expected)
                 self.assertEqual([request["draft"] for request in requests], [draft, draft])
 
