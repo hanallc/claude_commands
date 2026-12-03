@@ -2567,14 +2567,18 @@ buildlog_memory_event() {
             fi
             ;;
         provider\ *)
-            local diagnostic target name eligibility reason settings platform
+            local diagnostic target holder name eligibility reason settings platform
             diagnostic="$(phase_wait_holder_flags provider "${1#provider }")" || return $?
             target=${diagnostic%%$'\n'*}
+            holder=${diagnostic#*$'\n'}
             while IFS=$'\t' read -r name eligibility reason settings platform; do
                 if [[ "$name" == "$target" && "$platform" == macos ]]; then
-                    [[ "$BUILDLOG_MAC_HOLDER" == 'mirror processes: '* ]] && break
+                    if [[ "$BUILDLOG_MAC_HOLDER" == 'mirror processes: '* &&
+                        "$holder" == "$MAC_VERB ${PKG:-workspace} (kept for cleanup)" ]]; then
+                        break
+                    fi
                     BUILDLOG_MAC=declined BUILDLOG_MAC_REASON=busy BUILDLOG_MAC_S=0
-                    BUILDLOG_MAC_HOLDER=${diagnostic#*$'\n'}
+                    BUILDLOG_MAC_HOLDER=$holder
                     break
                 fi
             done <<< "$STEP_TARGET_TABLE"

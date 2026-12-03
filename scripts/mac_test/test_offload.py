@@ -1434,9 +1434,17 @@ printf '%s\\n' "$BUILDLOG_MAC_HOLDER"
 BUILDLOG_MAC_HOLDER='mirror processes: pid 314 cargo (written file)'
 buildlog_memory_event 'provider {"target":"mac","what":"nextest sample (kept for cleanup)"}'
 printf '%s\\n' "$BUILDLOG_MAC_HOLDER"
+buildlog_memory_event 'provider {"target":"mac","what":"nextest other-repository"}'
+printf '%s\\n' "$BUILDLOG_MAC_HOLDER"
+BUILDLOG_MAC_HOLDER='mirror processes: pid 314 cargo (written file)'
+buildlog_memory_event 'provider {"target":"mac","what":"nextest other-repository (kept for cleanup)"}'
+printf '%s\\n' "$BUILDLOG_MAC_HOLDER"
 ''')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stdout.splitlines(), ["nextest sample", "mirror processes: pid 314 cargo (written file)"])
+        self.assertEqual(result.stdout.splitlines(), [
+            "nextest sample", "mirror processes: pid 314 cargo (written file)",
+            "nextest other-repository", "nextest other-repository (kept for cleanup)",
+        ])
 
 
 class HanaCleanupEvidenceTests(unittest.TestCase):

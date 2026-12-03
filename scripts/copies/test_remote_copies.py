@@ -16,6 +16,7 @@ import shlex
 import shutil
 from pathlib import Path
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1277,33 +1278,64 @@ signal.pause()
     def test_mac_mirror_launch_ignores_only_a_verified_system_executable(self) -> None:
         self.mirror.mkdir(parents=True)
         arguments = mirror_arguments(self.remote(path=str(self.mirror)), "mirror-use")
-        pid = os.getpid() + 1
         mapped_path = self.mirror / "index"
         tools = self.root / "lsof-tools"
         tools.mkdir()
         lsof = tools / "lsof"
-        fields = f"p{pid}\ncmdworker\nftxt\nn/System/Library/example\nftxt\nn{mapped_path}\n"
-        _ = lsof.write_text("#!/bin/sh\nprintf '%s' " + shlex.quote(fields) + "\n")
-        lsof.chmod(0o755)
 
-        def executable(_pid: int, buffer: ctypes.Array[ctypes.c_char], _size: int) -> int:
-            path = b"/System/Library/mdworker"
-            _ = ctypes.memmove(buffer, path, len(path))
-            return len(path)
-
-        sessions = {0: pid + 1, 1: 1, pid: 1}
+        path = b"/System/Library/mdworker"
+        receiver = 96903
+        worker = 94721
+        cases = (
+            ("mds_stores", 502, 502, 1, 308, path, receiver, "", False),
+            ("fseventsd", 363, 363, 1, 0, path, receiver, "", False),
+            ("mdworker_shared", worker, 1, 1, 501, path, receiver, "", False),
+            ("another SSH session", worker, 96908, 1, 501, path, receiver, "", True),
+            ("receiver SSH session", worker, receiver, 1, 501, path, receiver, "", True),
+            ("receiver UID and new session", worker, worker, 1, 501, path, receiver, "", True),
+            ("live parent", worker, 1, 388, 501, path, receiver, "", True),
+            ("non-system executable", worker, 1, 1, 501, b"/usr/bin/example", receiver, "", True),
+            ("receiver in launchd session", worker, 1, 1, 501, path, 1, "", True),
+            ("executable read fails", worker, 1, 1, 501, b"", receiver, "", True),
+            ("parent and UID read fails", worker, 1, 1, 501, path, receiver, "info", True),
+            ("launchd session read fails", worker, 1, 1, 501, path, receiver, "launchd", True),
+            ("receiver session read fails", worker, 1, 1, 501, path, receiver, "receiver", True),
+            ("writer session read fails", worker, 1, 1, 501, path, receiver, "writer", True),
+        )
         with (mock.patch.object(sys, "platform", "darwin"),
-              mock.patch.object(os, "getsid", side_effect=sessions.__getitem__),
+              mock.patch.object(os, "geteuid", return_value=501),
               mock.patch.dict(os.environ, {"PATH": str(tools) + os.pathsep + os.environ["PATH"]})):
-            with mock.patch.object(ctypes, "CDLL", return_value=mock.Mock(proc_pidpath=executable)):
-                self.assertEqual(copies.mirror_run(arguments), 0)
-                sessions[pid] = sessions[0]
-                with self.assertRaisesRegex(copies.MirrorClaimRefused, rf"pid {pid} mdworker \(mapped file\)"):
-                    _ = copies.mirror_run(arguments)
-                sessions[pid] = sessions[1]
-            with mock.patch.object(ctypes, "CDLL", return_value=mock.Mock(proc_pidpath=mock.Mock(return_value=0))):
-                with self.assertRaisesRegex(copies.MirrorClaimRefused, rf"pid {pid} mdworker \(mapped file\)"):
-                    _ = copies.mirror_run(arguments)
+            for label, pid, session, parent, uid, executable, receiver_session, failed_read, keep in cases:
+                fields = f"p{pid}\ncmdworker\nftxt\nn/System/Library/example\nftxt\nn{mapped_path}\n"
+                _ = lsof.write_text("#!/bin/sh\nprintf '%s' " + shlex.quote(fields) + "\n")
+                lsof.chmod(0o755)
+                sessions = {0: receiver_session, 1: 1, pid: session}
+                failed_pid = {"launchd": 1, "receiver": 0, "writer": pid}.get(failed_read, -1)
+                info = b"" if failed_read == "info" else struct.pack("=12xIII112x", pid, parent, uid)
+
+                def read_session(process: int) -> int:
+                    if process == failed_pid:
+                        raise ProcessLookupError(process)
+                    return sessions[process]
+
+                def read_path(_pid: int, buffer: ctypes.Array[ctypes.c_char], _size: int) -> int:
+                    _ = ctypes.memmove(buffer, executable, len(executable))
+                    return len(executable)
+
+                def read_info(_pid: int, _flavor: int, _flags: ctypes.c_uint64,
+                              buffer: ctypes.Array[ctypes.c_char], _size: int) -> int:
+                    _ = ctypes.memmove(buffer, info, len(info))
+                    return len(info)
+
+                with (self.subTest(case=label),
+                      mock.patch.object(os, "getsid", side_effect=read_session),
+                      mock.patch.object(ctypes, "CDLL",
+                                        return_value=mock.Mock(proc_pidpath=read_path, proc_pidinfo=read_info))):
+                    if keep:
+                        with self.assertRaisesRegex(copies.MirrorClaimRefused, rf"pid {pid} mdworker \(mapped file\)"):
+                            _ = copies.mirror_run(arguments)
+                    else:
+                        self.assertEqual(copies.mirror_run(arguments), 0)
 
     @contextmanager
     def mac_system_writer(self, pid: int, group: int, session: int) -> Generator[None]:
@@ -1316,10 +1348,16 @@ signal.pause()
             _ = ctypes.memmove(buffer, path, len(path))
             return len(path)
 
+        def process_info(_pid: int, _flavor: int, _flags: ctypes.c_uint64,
+                         buffer: ctypes.Array[ctypes.c_char], _size: int) -> int:
+            info = struct.pack("=12xIII112x", pid, 1, os.geteuid())
+            _ = ctypes.memmove(buffer, info, len(info))
+            return len(info)
+
         with (mock.patch.object(sys, "platform", "darwin"),
               mock.patch.object(os, "getsid", side_effect=sessions.__getitem__),
               mock.patch.object(os, "getpgid", return_value=group),
-              mock.patch.object(ctypes, "CDLL", return_value=mock.Mock(proc_pidpath=executable)),
+              mock.patch.object(ctypes, "CDLL", return_value=mock.Mock(proc_pidpath=executable, proc_pidinfo=process_info)),
               mock.patch.object(copies, "scan_mirror_processes",
                                 return_value=copies.MirrorProcessScan(uses, frozenset()))):
             yield

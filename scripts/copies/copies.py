@@ -2970,15 +2970,22 @@ class _MacMirrorHolder(Enum):
 
 
 def _mac_mirror_holder(pid: int) -> _MacMirrorHolder:
-    """Identify a verified system executable in the launchd session."""
-    from scripts.lib.mac_process_executable import MacProcessExecutable
+    """Identify a system process that launchd started outside the SSH session."""
+    from scripts.lib.mac_process_executable import MacProcessExecutable, mac_process_parent_and_user
 
     try:
-        # Reparenting to launchd keeps the process in its SSH session.
-        system_session = os.getsid(1)
-        if os.getsid(0) != system_session and os.getsid(pid) == system_session:
-            if MacProcessExecutable()(pid).startswith("/System/") and os.getsid(pid) == system_session:
-                return _MacMirrorHolder.SYSTEM_SESSION
+        launchd_session = os.getsid(1)
+        if os.getsid(0) == launchd_session:
+            return _MacMirrorHolder.KEEP
+        session = os.getsid(pid)
+        if not MacProcessExecutable()(pid).startswith("/System/"):
+            return _MacMirrorHolder.KEEP
+        process = mac_process_parent_and_user(pid)
+        if process.parent_pid != 1 or os.getsid(pid) != session:
+            return _MacMirrorHolder.KEEP
+        # Reparenting keeps the SSH session. A new session keeps the receiver's UID.
+        if session == launchd_session or (session == pid and process.effective_uid != os.geteuid()):
+            return _MacMirrorHolder.SYSTEM_SESSION
     except (AttributeError, OSError, OverflowError):
         pass
     return _MacMirrorHolder.KEEP
