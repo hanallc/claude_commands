@@ -1372,7 +1372,9 @@ async function attachCrop(){
   const box=currentFeedback();
   if(!box) throw new Error('The feedback box is unavailable.');
   const file=new File([png],'Crop.png',{type:png.type});
-  const attached=await document.pastedImageAttachments.attach(box,[file],true);
+  const attached=await document.pastedImageAttachments.attach(box,[file],{
+   append:true, failureText:()=> 'The crop did not upload.', discardLabel:'Discard crop'
+  });
   if(!stillOpen()) return;
   const target=currentFeedback();
   if(!target) throw new Error('The feedback box is unavailable.');

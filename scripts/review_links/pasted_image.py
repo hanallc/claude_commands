@@ -26,6 +26,11 @@ window.pasteImageReady = true;
 const {path: PATH, prefix: PREFIX, imageBytes: LIMIT, types: TYPES} = __SETTINGS__;
 const NAME = /\/([0-9a-f]{20}\.(?:png|jpeg|gif|webp))$/;
 const BOX = 'textarea[__ATTRIBUTE__]';
+const PASTE_UPLOAD = {
+ append: false,
+ failureText: pasteFailureText,
+ discardLabel: 'Delete image',
+};
 const parts = new WeakMap();
 const shown = new Set();
 const uploadsByBox = new WeakMap();
@@ -124,6 +129,9 @@ document.restorePastedImagePreviews = (root, previous) => {
  }
  if (hadPending && !pendingUploads) document.dispatchEvent(new Event('paste-image-idle'));
 };
+function pasteFailureText(file, reason) {
+ return file.name + ': ' + reason;
+}
 function showUploads(upload) {
  const {box, active, failed} = upload;
  const {status, errors} = partsOf(box);
@@ -137,12 +145,12 @@ function showUploads(upload) {
   row.className = 'paste-image-error';
   const detail = document.createElement('span');
   detail.setAttribute('role', 'status');
-  detail.textContent = sharedRefusal ? failure.file.name : failure.file.name + ': ' + failure.reason;
+  detail.textContent = sharedRefusal ? failure.file.name : failure.text;
   row.append(detail);
   if (box.readOnly || box.disabled) return row;
   const remove = document.createElement('button');
   remove.type = 'button';
-  remove.textContent = 'Delete image';
+  remove.textContent = failure.options.discardLabel;
   const discard = () => { upload.failed = upload.failed.filter(entry => entry !== failure); };
   remove.addEventListener('click', () => {
    discard();
@@ -155,7 +163,7 @@ function showUploads(upload) {
    retry.textContent = 'Retry';
    retry.addEventListener('click', () => {
     discard();
-    void uploadImages(upload, [failure.file], failure.append);
+    void uploadImages(upload, [failure.file], failure.options);
     box.focus();
    });
    row.append(retry);
@@ -194,7 +202,7 @@ function imageRefusal(file) {
  if (!file.size || file.size > LIMIT) return `Paste an image of at most ${LIMIT} bytes.`;
  return '';
 }
-async function uploadImages(upload, files, append) {
+async function uploadImages(upload, files, options) {
  const {signal} = upload.controller;
  let succeeded = true;
  upload.active++;
@@ -204,7 +212,7 @@ async function uploadImages(upload, files, append) {
   for (const file of files) {
    const reason = imageRefusal(file);
    if (reason) {
-    upload.failed.push({file, reason, canRetry: false});
+    upload.failed.push({file, reason, text: pasteFailureText(file, reason), canRetry: false, options});
     succeeded = false;
     continue;
    }
@@ -216,10 +224,10 @@ async function uploadImages(upload, files, append) {
     const reply = await response.json().catch(() => null);
     signal.throwIfAborted();
     if (!response.ok || typeof reply?.path !== 'string') throw new Error(reply?.error || 'The image was not saved.');
-    insert(upload.box, PREFIX + reply.path, append);
+    insert(upload.box, PREFIX + reply.path, options.append);
    } catch (error) {
     if (signal.aborted) return false;
-    upload.failed.push({file, reason: error.message, canRetry: true, append});
+    upload.failed.push({file, text: options.failureText(file, error.message), canRetry: true, options});
     succeeded = false;
    }
   }
@@ -237,11 +245,11 @@ async function uploadImages(upload, files, append) {
 function accepts(box) {
  return box instanceof HTMLTextAreaElement && box.matches(BOX) && !box.matches(':disabled,[readonly]');
 }
-function attach(box, files, append = false) {
+function attach(box, files, options = PASTE_UPLOAD) {
  if (!accepts(box)) return Promise.resolve(false);
  const upload = uploadsByBox.get(box) ?? {box, active: 0, failed: [], controller: new AbortController()};
  uploadsByBox.set(box, upload);
- return uploadImages(upload, files, append);
+ return uploadImages(upload, files, options);
 }
 document.pastedImageAttachments = {accepts, attach, preview};
 document.addEventListener('input', event => {

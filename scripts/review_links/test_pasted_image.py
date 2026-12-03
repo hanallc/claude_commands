@@ -73,9 +73,11 @@ class PastedImageTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the paste behavior")
     def test_a_paste_adds_the_image_line_and_a_preview_that_zooms_and_deletes(self) -> None:
         path = "/srv/attachments/pasted/" + "a" * 20 + ".png"
-        setup = ("<script>const realFetch=window.fetch.bind(window);const posts=[];"
+        setup = ("<script>const realFetch=window.fetch.bind(window);const posts=[];let rejectUpload=false;"
                  + "window.fetch=(url,options)=>{if(url!=='" + pasted_image.PATH + "') return realFetch(url,options);"
                  + "posts.push(JSON.parse(options.body));"
+                 + "if(rejectUpload) return Promise.resolve(new Response("
+                 + "JSON.stringify({error:'The image was not saved. Try again.'}),{status:503}));"
                  + "return Promise.resolve(new Response(JSON.stringify({path:'" + path + "'}),{status:200}));};</script>")
         probe = r"""<textarea id="words" data-paste-image>Look at this.</textarea><textarea id="title"></textarea>
 <script>(async () => {
@@ -132,6 +134,15 @@ class PastedImageTests(unittest.TestCase):
  words.value = '';
  await new Promise(r => setTimeout(r, 1200));
  check(previews.hidden && !previews.children.length, 'a cleared box hides its previews');
+ rejectUpload = true;
+ const idle = new Promise(resolve => document.addEventListener('paste-image-idle', resolve, {once:true}));
+ paste(words, png);
+ await idle;
+ const error = words.parentElement.querySelector('.paste-image-error:last-child');
+ check(error?.querySelector('span').textContent === 'shot.png: The image was not saved. Try again.',
+       'a failed paste shows the file name and the server error');
+ check([...error?.querySelectorAll('button') || []].map(button => button.textContent).join(',') === 'Retry,Delete image',
+       'a failed paste shows Retry and Delete image');
  await fetch('/accounts', {method: 'POST', body: JSON.stringify(failures)});
 })();</script>"""
         url = pasted_image.PATH + "?name=" + "a" * 20 + ".png"

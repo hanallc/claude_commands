@@ -3189,8 +3189,16 @@ const observer=new MutationObserver(()=>{
 });
 observer.observe(use,{attributes:true,attributeFilter:['disabled']});
 use.click();
-"""}), {"value": [False, "Keep this feedback.", "Crop.png: The image was not saved. Try again.",
-                                  ["Retry", "Delete image"], True]})
+"""}), {"value": [False, "Keep this feedback.", "The crop did not upload.", ["Retry", "Discard crop"], True]})
+                self.assertEqual(browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": """
+const done=arguments[0];
+document.addEventListener('paste-image-idle',()=>{
+ const failure=document.querySelector('[data-images] .paste-image-error');
+ done([failure.querySelector('span').textContent,
+       [...failure.querySelectorAll('button')].map(button=>button.textContent)]);
+},{once:true});
+document.querySelector('[data-images] .paste-image-error button').click();
+"""}), {"value": ["The crop did not upload.", ["Retry", "Discard crop"]]})
             self.assertEqual(browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": r"""
 const done=arguments[0], field=document.querySelector('[data-images] textarea[name=feedback]');
 field.setSelectionRange(0,field.value.length);
