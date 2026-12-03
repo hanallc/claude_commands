@@ -908,15 +908,43 @@ elif name == 'cargo':
         changed = ('/nix/store/' + 'c' * 32 + '-fixture-c',)
         public = '/nix/store/' + 'd' * 32 + '-public'
         other_public = '/nix/store/' + 'f' * 32 + '-other-public'
-        signature = 'Sig: cache.nixos.org-1:' + base64.b64encode(bytes(64)).decode() + '\n'
         public_request, other_request = ('/' + char * 32 + '.narinfo' for char in 'df')
-        public_answers = {public_request: f'StorePath: {public}\n{signature}',
-                          other_request: f'StorePath: {other_public}\n{signature}'}
+        fixture_store = self.root / 'binary-cache'
+        fixture_store.mkdir()
+        cache_info = 'StoreDir: /nix/store\nWantMassQuery: 0\nPriority: 40\n'
+        _ = (fixture_store / 'nix-cache-info').write_text(cache_info)
+        key_file = self.root / 'fixture-key'
+        nix = ['nix', '--extra-experimental-features', 'nix-command']
+        secret = subprocess.check_output([*nix, 'key', 'generate-secret', '--key-name', 'fixture-cache'], timeout=5)
+        _ = key_file.write_bytes(secret)
+        key = subprocess.run([*nix, 'key', 'convert-secret-to-public'], input=secret, capture_output=True,
+                             check=True, timeout=5).stdout.decode().strip()
+        public_answers: dict[str, str] = {}
+        for request, path in ((public_request, public), (other_request, other_public)):
+            narinfo = fixture_store / request.removeprefix('/')
+            hash_field = 'sha256:' + '0' * 52
+            _ = narinfo.write_text(f'StorePath: {path}\nURL: nar/fixture.nar\nCompression: none\n' +
+                                   f'FileHash: {hash_field}\nFileSize: 32\nNarHash: {hash_field}\nNarSize: 32\n')
+            _ = subprocess.run([*nix, 'store', 'sign', '--store', fixture_store.as_uri(), '--key-file',
+                                str(key_file), '--', path], capture_output=True, check=True, timeout=5)
+            public_answers[request] = narinfo.read_text()
         queries: list[str] = []
 
         class NarinfoHandler(BaseHTTPRequestHandler):
+            def do_HEAD(self) -> None:
+                if self.path not in public_answers:
+                    queries.append(self.path)
+                self.send_response(200 if self.path in public_answers else 404)
+                self.end_headers()
+
             def do_GET(self) -> None:
-                queries.append(self.path)
+                if self.path == '/nix-cache-info':
+                    self.send_response(200)
+                    self.end_headers()
+                    _ = self.wfile.write(cache_info.encode())
+                    return
+                if self.path in public_answers:
+                    queries.append(self.path)
                 self.send_response(200 if self.path in public_answers else 404)
                 self.end_headers()
                 _ = self.wfile.write(public_answers.get(self.path, '').encode())
@@ -929,12 +957,15 @@ elif name == 'cargo':
         cache = root / trial.CLOSURE_CACHE
         entry = cache / trial.closure_root_key(roots)
         shared = entry / 'closure.export'
+        export = mock.Mock(side_effect=write_fixture_closure)
         with (mock.patch.object(trial, 'PUBLIC_NIX_CACHE', f'http://127.0.0.1:{server.server_port}'),
-              mock.patch.object(subprocess, 'run', side_effect=write_fixture_closure) as export):
-            first_paths = trial.classify_closure_paths(first, (*roots, public))
-            checksum = trial.cache_closure_export(first, 'nix-store', first_paths.export_paths, {})
-            second_paths = trial.classify_closure_paths(second, (*reversed(roots), roots[0], public, other_public))
-            self.assertEqual(trial.cache_closure_export(second, 'nix-store', second_paths.export_paths, {}), checksum)
+              mock.patch.object(trial, 'PUBLIC_NIX_KEY', key)):
+            first_paths = trial.classify_closure_paths(first, (*roots, public), 'nix', os.environ)
+            second_paths = trial.classify_closure_paths(second, (*reversed(roots), roots[0], public, other_public),
+                                                       'nix', os.environ)
+            with mock.patch.object(subprocess, 'run', export):
+                checksum = trial.cache_closure_export(first, 'nix-store', first_paths.export_paths, {})
+                self.assertEqual(trial.cache_closure_export(second, 'nix-store', second_paths.export_paths, {}), checksum)
             self.assertEqual(first_paths.public_paths, (public,))
             self.assertEqual(second_paths.public_paths, (public, other_public))
             private_requests = ['/' + 'a' * 32 + '.narinfo', '/' + 'b' * 32 + '.narinfo']
@@ -954,22 +985,33 @@ elif name == 'cargo':
                 self.assertFalse(closure.exists())
                 self.assertTrue(shared.is_file())
             self.assertEqual(shared.stat().st_nlink, 1)
-            _ = trial.cache_closure_export(third, 'nix-store', changed, {})
+            with mock.patch.object(subprocess, 'run', export):
+                _ = trial.cache_closure_export(third, 'nix-store', changed, {})
             self.assertEqual(export.call_count, 2)
             answer_file = cache / trial.NARINFO_CACHE
             saved = trial.read_json(answer_file)
             self.assertCountEqual(saved, [public, other_public])
             expired = max(ledger.instant(saved, path) for path in saved) + 86400
-            public_answers[public_request] = f'StorePath: {other_public}\n{signature}'
-            public_answers[other_request] = f'StorePath: {other_public}\n' + signature.replace('cache.nixos.org', 'fixture')
+            valid = public_answers[other_request]
+            public_answers[public_request] = valid
+            public_answers[other_request] = valid.replace('Sig: fixture-cache:', 'Sig: different-key:')
             queries.clear()
             with mock.patch.object(time, 'time', return_value=expired):
                 for path in (public, other_public):
                     with self.subTest(path=path):
-                        classified = trial.classify_closure_paths(third, (path,))
+                        classified = trial.classify_closure_paths(third, (path,), 'nix', os.environ)
                         self.assertEqual(classified.export_paths, (path,))
                 self.assertEqual(trial.read_json(answer_file), {})
             self.assertCountEqual(queries, public_answers)
+            for label, invalid in (
+                ('no URL', valid.replace('URL: nar/fixture.nar\n', '')),
+                ('zero-filled signature', re.sub(r'(?m)^Sig: fixture-cache:.*$',
+                    'Sig: fixture-cache:' + base64.b64encode(bytes(64)).decode(), valid)),
+            ):
+                with self.subTest(reply=label):
+                    public_answers[other_request] = invalid
+                    classified = trial.classify_closure_paths(third, (other_public,), 'nix', os.environ)
+                    self.assertEqual(classified.export_paths, (other_public,))
         self.assertEqual(trial.digest(shared), checksum)
         self.assertTrue((third / 'closure.export').samefile(cache / trial.closure_root_key(changed) / 'closure.export'))
 
@@ -1556,7 +1598,7 @@ elif name == 'cargo':
 
         with (mock.patch.object(trial, 'checked', side_effect=checked),
               mock.patch.object(subprocess, 'run', side_effect=execute),
-              mock.patch.object(trial, 'public_narinfo_exists', return_value=False),
+              mock.patch.object(trial, 'nix_accepts_public_path', return_value=False),
               mock.patch.object(trial, 'scan_toolchain_wrappers'),
               mock.patch('shutil.which', side_effect=tool_path),
               mock.patch.dict(os.environ, {'CARGO_HOME': str(cache)})):
@@ -4553,6 +4595,16 @@ sys.exit(status)
             self.worker.run_trial(self.folder, self.deployment, trial.read_json(self.folder / 'manifest.json'))
 
     def test_resumed_comparison_refuses_trial_inputs_that_expire_before_the_box_stops(self) -> None:
+        closure_path = self.folder / 'closure.json'
+        closure = trial.read_json(closure_path)
+        public_path = '/nix/store/' + 'a' * 32 + '-public'
+        closure['public_paths'] = [public_path]
+        trial.write_json(closure_path, closure)
+        manifest_path = self.folder / 'manifest.json'
+        manifest = trial.read_json(manifest_path)
+        hashes = trial.mapping(manifest['sha256'])
+        hashes['closure.json'] = trial.digest(closure_path)
+        trial.write_json(manifest_path, manifest)
         self.upload_before_comparison_resume()
         prefix = trial.GPU_TRIAL_REQUEST_PREFIX + self.folder.name + '/'
         expiry = format_datetime(datetime.fromtimestamp(self.fake.now + 60, UTC), usegmt=True)
@@ -4565,6 +4617,57 @@ sys.exit(status)
                 self.assertEqual(self.book.read_snapshot().gate_reservations, [])
                 self.assertEqual(self.fake.launches, [])
                 del self.fake.expirations[prefix + name]
+
+        with self.subTest(name='old payload missing closure checksums'):
+            old_key = prefix + 'payload.tar'
+            old_upload = BytesIO()
+            with (tarfile.open(fileobj=BytesIO(self.fake.objects[old_key])) as current,
+                  tarfile.open(fileobj=old_upload, mode='w') as old):
+                for member in current:
+                    content = current.extractfile(member)
+                    if member.name == 'manifest.json':
+                        assert content is not None
+                        uploaded = trial.mapping(cast(object, json.load(content)))
+                        del trial.mapping(uploaded['sha256'])['closure.json']
+                        data = json.dumps(uploaded).encode()
+                        member.size = len(data)
+                        content = BytesIO(data)
+                    old.addfile(member, content)
+            self.fake.objects[old_key] = old_upload.getvalue()
+            del trial.mapping(manifest['sha256'])['closure.json']
+            trial.write_json(manifest_path, manifest)
+            online_path = self.folder / 'online.json'
+            online = trial.read_json(online_path)
+            online['types'] = [self.fake.types[0]]
+            online['payload_sha256'] = hashlib.sha256(old_upload.getvalue()).hexdigest()
+            del online['closure_json_sha256'], online['public_paths_sha256']
+            trial.write_json(online_path, online)
+            uploaded_at_launch: list[list[str]] = []
+            upload_start = len(self.fake.put_keys)
+
+            def record_uploads(_attempt: str) -> None:
+                uploaded_at_launch.append(self.fake.put_keys[upload_start:])
+
+            self.fake.on_launch = record_uploads
+            self.execute()
+
+            launch, = self.fake.launches
+            replacement_key, replacement_manifest = self.fake.put_keys[upload_start:]
+            self.assertEqual(uploaded_at_launch, [[replacement_key, replacement_manifest]])
+            self.assertIn('/' + replacement_key + '?', ledger.text(launch, 'UserData'))
+            self.assertEqual(self.fake.objects[old_key], old_upload.getvalue())
+            with tarfile.open(fileobj=BytesIO(self.fake.objects[replacement_key])) as payload:
+                saved_closure = payload.extractfile('closure.json')
+                saved_manifest = payload.extractfile('manifest.json')
+                saved_paths = payload.extractfile('public-paths')
+                assert saved_closure is not None and saved_manifest is not None and saved_paths is not None
+                checksum = hashlib.sha256(saved_closure.read()).hexdigest()
+                manifest_bytes = saved_manifest.read()
+                self.assertEqual(self.fake.objects[replacement_manifest], manifest_bytes)
+                record = trial.mapping(cast(object, json.loads(manifest_bytes)))
+                self.assertEqual(trial.mapping(record['sha256'])['closure.json'], checksum)
+                self.assertEqual(saved_paths.read(), (public_path + '\n').encode())
+                self.assertIn('check_input closure.json ' + checksum, ledger.text(launch, 'UserData'))
 
     def test_comparison_booking_uses_the_time_after_a_slow_refresh(self) -> None:
         self.upload_before_comparison_resume()

@@ -16,9 +16,8 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
 import fcntl
-from functools import cache
+from functools import cache, partial
 import hashlib
-from http.client import HTTPException, HTTPResponse
 from io import BytesIO
 import json
 import math
@@ -35,9 +34,7 @@ from tempfile import TemporaryDirectory
 import time
 import tomllib
 from typing import cast, final, Literal
-from urllib.error import HTTPError
 from urllib.parse import quote
-from urllib.request import urlopen
 from uuid import uuid4
 
 from scripts.aws_target import cloud_gate, ledger, run_cost, s3_presign
@@ -103,9 +100,8 @@ RUN_INPUT_NAMES = ('hana-tests.tar.zst', 'closure.export', 'source.tar', 'payloa
 CLOSURE_CACHE = '.closure-cache'
 PUBLIC_NIX_CACHE = 'https://cache.nixos.org'
 PUBLIC_NIX_KEY = 'cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY='
-NARINFO_CACHE = 'narinfo.json'
+NARINFO_CACHE = 'verified-narinfo.json'
 NARINFO_MAX_AGE_SECONDS = 86400
-NARINFO_MAX_BYTES = 64 * 1024
 STORE_PATH_PATTERN = r'/nix/store/([0-9abcdfghijklmnpqrsvwxyz]{32})-[A-Za-z0-9+._?=-]+'
 GPU_TRIAL_ARTIFACT_PREFIX = 'artifacts/gpu-size-trial/'
 GPU_TRIAL_REQUEST_PREFIX = 'requests/gpu-size-trial/'
@@ -981,26 +977,28 @@ def closure_cache_directory(folder: Path) -> Path:
     return cache
 
 
-def public_narinfo_exists(path: str) -> bool:
-    """Check whether the public cache advertises the exact store path."""
-    match = re.fullmatch(STORE_PATH_PATTERN, path)
-    if match is None:
+def nix_accepts_public_path(path: str, nix: str, environment: Mapping[str, str]) -> bool:
+    """Ask Nix to check the public metadata and its signature."""
+    if re.fullmatch(STORE_PATH_PATTERN, path) is None:
         raise ValueError(f'Invalid GPU closure store path: {path}')
+    command = [nix, '--extra-experimental-features', 'nix-command', '--store', PUBLIC_NIX_CACHE,
+               '--option', 'trusted-public-keys', PUBLIC_NIX_KEY, '--option', 'secret-key-files', '',
+               '--option', 'narinfo-cache-positive-ttl', '60', '--option', 'narinfo-cache-negative-ttl', '0',
+               '--option', 'download-attempts', '1']
     try:
-        with cast(HTTPResponse, urlopen(f'{PUBLIC_NIX_CACHE}/{match[1]}.narinfo', timeout=15)) as response:
-            if response.status != 200:
-                return False
-            document = response.read(NARINFO_MAX_BYTES + 1)
-    except HTTPError as error:
-        error.close()
+        reply = subprocess.run([*command, 'path-info', '--json', '--json-format', '1', '--', path],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+                               env=environment, timeout=15)
+        info = mapping(mapping(cast(object, json.loads(reply.stdout))).get(path))
+        # Nix can trust content-addressed paths without a signature.
+        if info.get('ca') is not None:
+            return False
+        _ = subprocess.run([*command, 'store', 'verify', '--no-contents', '--sigs-needed', '1', '--', path],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+                           env=environment, timeout=15)
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
         return False
-    except (OSError, HTTPException):
-        return False
-    if len(document) > NARINFO_MAX_BYTES:
-        return False
-    lines = document.splitlines()
-    return ([line for line in lines if line.startswith(b'StorePath:')] == [b'StorePath: ' + path.encode()]
-            and any(re.fullmatch(rb'Sig: cache\.nixos\.org-1:[A-Za-z0-9+/]{86}==', line) for line in lines))
+    return True
 
 
 @dataclass(frozen=True)
@@ -1009,7 +1007,8 @@ class GpuClosurePaths:
     export_paths: tuple[str, ...]
 
 
-def classify_closure_paths(folder: Path, paths: Sequence[str]) -> GpuClosurePaths:
+def classify_closure_paths(folder: Path, paths: Sequence[str], nix: str,
+                           environment: Mapping[str, str]) -> GpuClosurePaths:
     """Cache public answers for the store paths in this closure."""
     cache = closure_cache_directory(folder)
     answer_file = cache / NARINFO_CACHE
@@ -1028,9 +1027,12 @@ def classify_closure_paths(folder: Path, paths: Sequence[str]) -> GpuClosurePath
         answers = read_answers(checked_at)
     missing = [path for path in ordered if path not in answers]
     if missing:
-        with ThreadPoolExecutor(max_workers=16) as queries:
-            fresh = {path: checked_at for path, public in zip(missing, queries.map(public_narinfo_exists, missing),
-                                                              strict=True) if public}
+        with TemporaryDirectory(prefix='narinfo-', dir=folder) as directory:
+            query_environment = {**environment, 'XDG_CACHE_HOME': directory}
+            with ThreadPoolExecutor(max_workers=16) as queries:
+                verify = partial(nix_accepts_public_path, nix=nix, environment=query_environment)
+                verified = queries.map(verify, missing)
+                fresh = {path: checked_at for path, public in zip(missing, verified, strict=True) if public}
         answers.update(fresh)
         with control_lock(cache):
             saved = {**fresh, **read_answers(int(time.time()))}
@@ -1104,7 +1106,7 @@ def build_system(folder: Path, source: Path, environment: Mapping[str, str], too
                      environment=environment)
     roots = checked([nix_store, '--query', '--requisites', system, str(runtime.resolve()), toolchain], folder,
                     environment=environment).splitlines()
-    paths = classify_closure_paths(folder, roots)
+    paths = classify_closure_paths(folder, roots, nix, environment)
     checksum = cache_closure_export(folder, nix_store, paths.export_paths, environment)
     write_json(folder / 'closure.json', {'system': system, 'toolchain': toolchain,
                                         'nixpkgs': nixpkgs, 'roots': roots, **asdict(paths)})
@@ -2054,6 +2056,19 @@ def gpu_input_bucket(online: dict[str, object]) -> GpuTrialBucket:
     return GpuTrialBucket(ledger.text(online, 'bucket'), ledger.text(online, 'bucket_region'))
 
 
+def gpu_trial_input_key(online: dict[str, object], name: str) -> str:
+    if online.get('repacked_payload') is True and name in ('payload.tar', 'manifest.json'):
+        stem, suffix = name.split('.')
+        name = f'{stem}-{ledger.text(online, "payload_sha256")}.{suffix}'
+    return GPU_TRIAL_REQUEST_PREFIX + ledger.text(online, 'trial') + '/' + name
+
+
+def add_payload_member(archive: tarfile.TarFile, name: str, contents: bytes) -> None:
+    member = tarfile.TarInfo(name)
+    member.size = len(contents)
+    archive.addfile(member, BytesIO(contents))
+
+
 def gpu_result_bucket(online: dict[str, object]) -> GpuTrialBucket:
     if 'result_bucket' in online:
         return GpuTrialBucket(ledger.text(online, 'result_bucket'), ledger.text(online, 'result_bucket_region'))
@@ -2719,28 +2734,34 @@ class GpuTrialWorker:
 
     def artifacts(self, folder: Path, online: dict[str, object]) -> None:
         folder = host_trial_folder(folder)
-        if online.get('uploaded'):
-            if 'bucket_region' not in online:
-                online['bucket_region'] = self.gates.api.region
-                save_online_trial(folder / 'online.json', online)
-            return
-        bucket = gpu_input_bucket(online)
-        payload = folder / 'payload.tar'
-        payload_names = ['runtime.env', 'gpu-trial.nix', 'request.json', 'guest.py']
         manifest = read_json(folder / 'manifest.json')
         hashes = mapping(manifest['sha256'])
         with (open_regular_input(folder / 'closure.json') as descriptor,
               os.fdopen(descriptor, 'rb', closefd=False) as record):
             closure_bytes = record.read()
-        if 'closure.json' in hashes and hashlib.sha256(closure_bytes).hexdigest() != hashes['closure.json']:
+        closure_hash = hashlib.sha256(closure_bytes).hexdigest()
+        if 'closure.json' in hashes and closure_hash != hashes['closure.json']:
             raise ValueError('The GPU trial input closure.json differs from its saved SHA-256')
         closure = mapping(cast(object, json.loads(closure_bytes)))
-        if 'public_paths' in closure and 'closure.json' not in hashes:
-            raise ValueError('The GPU closure has no saved SHA-256. Prepare the trial again.')
         public_paths = string_list(closure.get('public_paths', []))
         if any(re.fullmatch(STORE_PATH_PATTERN, path) is None for path in public_paths):
             raise ValueError('The GPU closure has an invalid public store path')
         public_bytes = ''.join(path + '\n' for path in public_paths).encode()
+        public_hash = hashlib.sha256(public_bytes).hexdigest() if public_bytes else None
+        if online.get('uploaded'):
+            missing_region = 'bucket_region' not in online
+            _ = online.setdefault('bucket_region', self.gates.api.region)
+            if (online.get('closure_json_sha256', hashes.get('closure.json')) != closure_hash
+                    or online.get('public_paths_sha256') != public_hash):
+                self.repack_uploaded_payload(folder, online, closure_bytes, public_bytes)
+            elif missing_region:
+                save_online_trial(folder / 'online.json', online)
+            return
+        if 'public_paths' in closure and 'closure.json' not in hashes:
+            raise ValueError('The GPU closure has no saved SHA-256. Prepare the trial again.')
+        bucket = gpu_input_bucket(online)
+        payload = folder / 'payload.tar'
+        payload_names = ['runtime.env', 'gpu-trial.nix', 'request.json', 'guest.py']
         mode = nextest_request(manifest)
         standard_spot = isinstance(mode, HanaGpuRequest) and mode.quota_class is ledger.SpotQuotaClass.STANDARD
         _ = (folder / 'guest.py').write_text(guest_program(require_hardware_vulkan=not standard_spot))
@@ -2757,18 +2778,15 @@ class GpuTrialWorker:
                     archive_cargo_home(folder / 'cargo-home', cargo)
                     cargo_hash = digest(cargo)
                     hashes['cargo-home.tar'] = cargo_hash
+                    hashes['closure.json'] = closure_hash
                     # Keep the prepared manifest identity for local input cleanup.
                     write_json(staging / 'manifest.json', manifest)
                     with tarfile.open(fileobj=stream, mode='w') as archive:
                         for name in payload_names:
                             archive.add(folder / name, arcname=name)
-                        members = {'closure.json': closure_bytes}
+                        add_payload_member(archive, 'closure.json', closure_bytes)
                         if public_bytes:
-                            members['public-paths'] = public_bytes
-                        for name, contents in members.items():
-                            member = tarfile.TarInfo(name)
-                            member.size = len(contents)
-                            archive.addfile(member, BytesIO(contents))
+                            add_payload_member(archive, 'public-paths', public_bytes)
                         archive.add(staging / 'manifest.json', arcname='manifest.json')
                     stream.flush()
                     prefix = GPU_TRIAL_REQUEST_PREFIX + str(online['trial'])
@@ -2788,9 +2806,11 @@ class GpuTrialWorker:
                     bundle_sizes['payload.tar'] = os.fstat(stream.fileno()).st_size
                     online.update(uploaded=True, bundle_sizes=bundle_sizes,
                                   closure_by_sha256=True, cargo_home_sha256=cargo_hash,
-                                  payload_sha256=digest(payload), shared_inputs_valid_through=last_stop_at)
-                    if public_bytes:
-                        online['public_paths_sha256'] = hashlib.sha256(public_bytes).hexdigest()
+                                  payload_sha256=digest(payload), shared_inputs_valid_through=last_stop_at,
+                                  closure_json_sha256=closure_hash)
+                    _ = online.pop('repacked_payload', None)
+                    if public_hash is not None:
+                        online['public_paths_sha256'] = public_hash
                     else:
                         _ = online.pop('public_paths_sha256', None)
                     save_online_trial(folder / 'online.json', online)
@@ -2806,6 +2826,54 @@ class GpuTrialWorker:
                     else:
                         print(f'kept for a manual removal list: {payload} (gpu_size_trial, payload changed)',
                               file=sys.stderr)
+
+    def repack_uploaded_payload(self, folder: Path, online: dict[str, object],
+                                closure_bytes: bytes, public_bytes: bytes) -> None:
+        bucket = gpu_input_bucket(online)
+        timeout = ledger.instant(online, 'lifetime_minutes') * 60
+        with TemporaryDirectory(prefix='repack-', dir=folder) as directory:
+            old_payload = Path(directory) / 'saved.tar'
+            payload = Path(directory) / 'payload.tar'
+            manifest_path = Path(directory) / 'manifest.json'
+            api = self.gates.regional_api(bucket.region)
+            _ = api.call('get-object', '--bucket', bucket.name, '--key', gpu_trial_input_key(online, 'payload.tar'),
+                         str(old_payload), service='s3api', timeout_s=timeout)
+            if digest(old_payload) != ledger.text(online, 'payload_sha256'):
+                raise ValueError('The uploaded GPU payload differs from its saved SHA-256')
+            closure_hash = hashlib.sha256(closure_bytes).hexdigest()
+            with tarfile.open(old_payload, mode='r:') as saved, tarfile.open(payload, mode='w') as updated:
+                original = saved.extractfile('closure.json')
+                if original is None or original.read() != closure_bytes:
+                    raise ValueError('The GPU closure differs from the saved payload. Prepare the trial again.')
+                record = saved.extractfile('manifest.json')
+                if record is None:
+                    raise ValueError('The saved GPU payload has no manifest. Prepare the trial again.')
+                manifest = mapping(cast(object, json.load(record)))
+                hashes = mapping(manifest['sha256'])
+                if hashes.get('closure.json', closure_hash) != closure_hash:
+                    raise ValueError('The GPU closure differs from the saved payload manifest')
+                hashes['closure.json'] = closure_hash
+                for member in saved:
+                    if member.name not in ('manifest.json', 'public-paths'):
+                        updated.addfile(member, saved.extractfile(member) if member.isfile() else None)
+                write_json(manifest_path, manifest)
+                add_payload_member(updated, 'manifest.json', manifest_path.read_bytes())
+                if public_bytes:
+                    add_payload_member(updated, 'public-paths', public_bytes)
+            replacement = {**online, 'repacked_payload': True, 'payload_sha256': digest(payload),
+                           'closure_json_sha256': closure_hash}
+            if public_bytes:
+                replacement['public_paths_sha256'] = hashlib.sha256(public_bytes).hexdigest()
+            else:
+                _ = replacement.pop('public_paths_sha256', None)
+            if 'bundle_sizes' in online:
+                replacement['bundle_sizes'] = {**mapping(online['bundle_sizes']), 'payload.tar': payload.stat().st_size}
+            # Keep the saved payload usable until the new upload record is saved.
+            self.upload(bucket, gpu_trial_input_key(replacement, 'payload.tar'), payload, timeout)
+            self.upload(bucket, gpu_trial_input_key(replacement, 'manifest.json'), manifest_path, timeout)
+            save_online_trial(folder / 'online.json', replacement)
+            online.clear()
+            online.update(replacement)
 
     def refresh_shared_inputs(self, folder: Path, online: dict[str, object], manifest: dict[str, object], *,
                               stop_at: int, last_stop_at: int, lifetime_s: int) -> None:
@@ -2824,14 +2892,13 @@ class GpuTrialWorker:
         save_online_trial(folder / 'online.json', online)
 
     def trial_input_expirations(self, online: dict[str, object], *, comparison: bool) -> dict[str, float]:
-        prefix = GPU_TRIAL_REQUEST_PREFIX + ledger.text(online, 'trial') + '/'
         bucket = gpu_input_bucket(online)
         names = ['payload.tar', 'manifest.json']
         if comparison:
             names.append('hana-tests.tar.zst')
         if not online.get('closure_by_sha256'):
             names.append('closure.export')
-        return {name: self.required_input_expiration(bucket, prefix + name) for name in names}
+        return {name: self.required_input_expiration(bucket, gpu_trial_input_key(online, name)) for name in names}
 
     def signed_links(self, folder: Path, online: dict[str, object], request: dict[str, object]) -> dict[str, str]:
         signing = gpu_signing_key(self.gates.api)
@@ -2851,7 +2918,7 @@ class GpuTrialWorker:
         # Older trials uploaded the closure under the trial prefix.
         closure_key = (gpu_shared_input_key('closure.export', closure_hash) if online.get('closure_by_sha256')
                        else prefix + '/closure.export')
-        links = {'payload': url('GET', prefix + '/payload.tar'), 'closure': url('GET', closure_key),
+        links = {'payload': url('GET', gpu_trial_input_key(online, 'payload.tar')), 'closure': url('GET', closure_key),
                  'finished': url('PUT', result_prefix + '/finished.json'),
                  'progress': url('PUT', result_prefix + '/progress.json'),
                  'progress_seconds': str(cloud_gate.settings().whole('gpu_size_trial.progress_seconds')),
@@ -2859,6 +2926,8 @@ class GpuTrialWorker:
                  'instance_type': str(request['instance_type']), 'started': str(request['started'])}
         if 'closure.json' in hashes:
             links['closure_json_sha256'] = ledger.text(hashes, 'closure.json')
+        elif 'closure_json_sha256' in online:
+            links['closure_json_sha256'] = ledger.text(online, 'closure_json_sha256')
         if 'public_paths_sha256' in online:
             links['public_paths_sha256'] = ledger.text(online, 'public_paths_sha256')
         if 'cargo_home_sha256' in online:

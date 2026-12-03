@@ -1875,8 +1875,9 @@ Setup prints one result per operation and one advice line per error kind.
 Setup directs the user to check the grant for authorization failures or repeat setup for transient failures.
 The probe creates no EC2 instance. The pilot still checks capacity and guest boot.
 
-Preparation requests each closure path's narinfo from `cache.nixos.org`.
-It accepts a narinfo only when `StorePath` matches and the reply carries the NixOS cache signature.
+Preparation asks Nix to read each closure path's metadata from `cache.nixos.org`.
+It accepts an exact path only when Nix verifies its signature with the NixOS cache key.
+Preparation keeps content-addressed paths in the export because Nix can trust them without a signature.
 It saves successful answers for one day.
 The export contains every path without an accepted answer.
 The export keeps the Rust overlay, NVIDIA driver, and NVIDIA kernel modules when the public cache lacks them.
@@ -1887,6 +1888,8 @@ Each box substitutes the public paths with the NixOS cache signing key.
 The prepared manifest records the checksum of `closure.json`.
 The worker checks those bytes before it creates the public path list for upload.
 The box checks both files before it substitutes any path.
+When a saved payload lacks the required checksums, the worker verifies the old upload and repacks it before launch.
+A checksum in the new object name lets the worker keep the old upload until it saves the new record.
 A failed substitute ends bootstrap and prints the last Nix output lines.
 Both run kinds report the failed start and request box termination on the next poll.
 The box imports the private export, activates the prepared system, and reboots once.
