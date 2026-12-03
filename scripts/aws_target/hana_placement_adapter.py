@@ -625,6 +625,7 @@ def read_gpu_evidence(transport: HanaGpuNextestTransport, key: placement.HostEvi
     """Publish exact adopted claims and retain any unconfirmed GPU cleanup."""
     import time
     from scripts.aws_target import gpu_size_trial
+    from scripts.aws_target.gate_pin import Pinned
     from scripts.build_hold.owning_session import NoOwningSession, OwningSession
     from scripts.build_queue import placement
     from scripts.buildlog import store
@@ -643,6 +644,7 @@ def read_gpu_evidence(transport: HanaGpuNextestTransport, key: placement.HostEvi
     paths = claim_state.state_paths(destination.target)
     adopted: list[placement.AdoptedProviderClaim] = []
     cleanup: list[placement.RetainedCleanupClaim] = []
+    claim_regions: list[tuple[str, Pinned]] = []
     reconcile_trials: set[str] = set()
     with claim_state.locked(paths.lock):
         claims = gpu_size_trial.live_gpu_claims(paths)
@@ -651,6 +653,8 @@ def read_gpu_evidence(transport: HanaGpuNextestTransport, key: placement.HostEvi
             cleanup_pending = record.get('cleanup_pending')
             reference = placement.ProviderClaimReference('ssh', destination.target, held.scope,
                 record['claim_id'], record['episode'], record['attempt'])
+            if region := record.get('gpu_region'):
+                claim_regions.append((reference.claim_id, Pinned(region)))
             if cleanup_pending:
                 cleanup.append(placement.RetainedCleanupClaim(reference, 'Hana GPU cleanup is pending'))
                 if gpu_size_trial.gpu_claim_owner_ended(record):
@@ -668,7 +672,8 @@ def read_gpu_evidence(transport: HanaGpuNextestTransport, key: placement.HostEvi
             policy = placement.TemporaryExclusion('blocked')
         elif any(held.record.get('cleanup_pending') and not held.record.get('gpu_region') for held in claims):
             policy = placement.TemporaryExclusion('busy')
-    return placement.FreshHostEvidence(key, time.time(), generation, policy, tuple(adopted), tuple(cleanup))
+    return placement.HanaGpuHostEvidence(key, time.time(), generation, policy, tuple(adopted), tuple(cleanup),
+        claim_regions=tuple(claim_regions))
 
 
 def gpu_command_generation(command: tuple[str, ...]) -> str:

@@ -74,6 +74,48 @@ def setUpModule() -> None:
 
 
 class HanaGpuPlacementTests(unittest.TestCase):
+    def test_hana_gpu_waits_for_both_assignment_limits(self) -> None:
+        with PlacementFixture() as fixture:
+            write_memory_config(fixture.root / "build_admission.conf", gpu_test_slots="2")
+            _ = (fixture.root / "build_targets.conf").write_text(
+                "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                + "pinned_targets=hana-gpu\nkind.hana-gpu=ssh\nplatform.hana-gpu=linux\n"
+                + "settings.hana-gpu=cloud_gate.conf\n" + UNREACHABLE_WAIT_FIXTURE)
+            _ = (fixture.root / "cloud_gate.conf").write_text(
+                "execution_transport=hana-gpu\nspot_candidate_regions=us-east-1 us-east-2 us-west-2\n"
+                + "# range: 1..60\napi_timeout_s=30\n# whole: 1..\nhana_gpu_runs_per_region=1\n")
+            destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu",
+                RepositoryScope("hana", HANA_REPOSITORY), 1)
+
+            def submit(region: str) -> tuple[wire.PlacementRequest, wire.Reply]:
+                fixture.allow_next_start()
+                initial = placement_request(fixture)
+                request = replace(initial, route=target_config.PinnedTarget("hana-gpu"),
+                    constraints=replace(initial.constraints, selection=placement.PinnedHost("hana-gpu"),
+                        candidates=(placement.PlacementCandidate(destination),), hana_gpu_region=gate_pin("", region).region))
+                _ = publish_candidate(fixture, request)
+                reply, = fixture.connect(request).replies()
+                return request, reply
+
+            first, reply = submit("us-east-1")
+            self.assertIsInstance(reply, wire.Assignment)
+            same_region, reply = submit("us-east-1")
+            assert isinstance(reply, wire.PlacementWait), reply
+            self.assertIsInstance(reply.eligibility[0].eligibility, placement.TemporaryExclusion)
+            _, reply = submit("us-east-2")
+            self.assertIsInstance(reply, wire.Assignment)
+            over_total, reply = submit("us-west-2")
+            assert isinstance(reply, wire.PlacementWait), reply
+            self.assertIsInstance(reply.eligibility[0].eligibility, placement.TemporaryExclusion)
+
+            fixture.end_owner(wire.Owner(first.owner.pid, first.owner.start_time))
+            fixture.allow_next_start()
+            _ = fixture.run_pass()
+            resumed, = fixture.connect(same_region).replies()
+            self.assertIsInstance(resumed, wire.Assignment)
+            waiting, = fixture.connect(over_total).replies()
+            self.assertIsInstance(waiting, wire.PlacementWait)
+
     def test_a_retained_hana_gpu_claim_leaves_other_runs_eligible(self) -> None:
         with PlacementFixture() as fixture:
             request = placement_request(fixture)

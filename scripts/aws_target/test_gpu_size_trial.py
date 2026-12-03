@@ -27,6 +27,7 @@ from uuid import UUID
 
 from scripts.aws_target import cloud_gate, gpu_size_trial as trial, ledger
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, largest_gate_vcpus
+from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
 from scripts.aws_target.gate_box import BOX_CURL_RETRY
 from scripts.aws_target.gate_pin import REGION_PIN, UNPINNED, Pinned, PinValue
@@ -1996,7 +1997,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertTrue(ledger.gate_is_open(booking))
         self.assertTrue(cloud_gate.cleanup_due(booking, int(self.fake.now)))
 
-    def test_assigned_worker_skips_a_held_region_and_cleans_only_its_own_booking(self) -> None:
+    def prepare_regional_trials(self) -> tuple[str, str]:
         override_fixture_settings(conf.path('cloud_gate'), '# whole: 1..\nhana_gpu_runs_per_region=1')
         self.folder = self.folder.rename(self.folder.with_name('a' * 32))
         claim = self.prepare_assigned_trial()
@@ -2014,6 +2015,84 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 'pid': os.getpid(), 'proc_start': owner.start, 'submitting_session': '', 'what': 'Hana GPU nextest',
                 'worktree': str(self.root), 'since': datetime.now(UTC).isoformat(), 'remote_host': 'hana-gpu',
                 'gpu_region': region})
+        return claim, earlier
+
+    def test_dead_prebooking_claim_releases_only_after_the_worker_ends(self) -> None:
+        claim, booked = self.prepare_regional_trials()
+        paths = claim_state.state_paths('hana-gpu')
+        path = paths.claims / f'{claim}.json'
+        trial.write_json(path, {**trial.read_json(path), 'gpu_region': self.fake.region, 'cleanup_pending': True})
+        controller = self.state / 'gpu-size-trial'
+
+        def held_ids() -> set[str]:
+            with claim_state.locked(paths.lock):
+                return {held.record['claim_id'] for held in trial.live_gpu_claims(paths)}
+
+        with mock.patch.object(target_config, 'ssh_target_state_directory', return_value=self.state):
+            now = int(self.fake.clock())
+            booking = ledger.GateReservation('live-box', now, now + 600, Decimal('.18'), Decimal(0),
+                region=self.fake.region, instance_type='g6.2xlarge', mode='gpu-size-trial',
+                trial=ledger.GateTrialBudget(booked, Decimal(6)))
+            with trial.regional_gpu_controller(controller, booked):
+                booked_path = paths.claims / f'{booked}.json'
+                trial.write_json(booked_path, {**trial.read_json(booked_path), 'cleanup_pending': True})
+                self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateReserved)
+                self.book.resolve_gate(booking.attempt, ledger.GateRunning('i-running'))
+            with trial.regional_gpu_controller(controller, claim):
+                self.assertEqual(held_ids(), {claim, booked})
+            self.assertEqual(held_ids(), {claim, booked})
+            with mock.patch.object(trial, 'gpu_claim_owner_ended', return_value=True):
+                with trial.regional_gpu_controller(controller, claim):
+                    self.assertEqual(held_ids(), {claim, booked})
+                self.assertFalse(trial.cleanup_receipt(self.folder).exists())
+                self.assertEqual(held_ids(), {booked})
+        self.assertFalse(path.exists())
+
+    def test_regional_worker_cannot_launch_with_an_open_legacy_booking(self) -> None:
+        claim, legacy = self.prepare_regional_trials()
+        (claim_state.state_paths('hana-gpu').claims / f'{legacy}.json').unlink()
+        size = 'g6.2xlarge'
+        self.fake.quotas = {self.fake.region: 8, 'us-east-2': 8}
+        self.fake.live_prices = {(self.fake.region, size): Decimal('.18'), ('us-east-2', size): Decimal('.22')}
+        now = int(self.fake.clock())
+        booking = ledger.GateReservation('legacy-box', now, now + 600, Decimal('.18'), Decimal(0),
+            region=self.fake.region, instance_type=size, mode='gpu-size-trial',
+            trial=ledger.GateTrialBudget(legacy, Decimal(6)))
+        with control_lock(self.state / 'gpu-size-trial'):
+            self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateReserved)
+            self.book.resolve_gate(booking.attempt, ledger.GateRunning('i-legacy'))
+        with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, trial.EARLIER_GPU_BOOKING_OPEN):
+            self.worker.execute(self.folder, self.deployment, assigned=True)
+        self.assertEqual(self.fake.launch_requests, [])
+        self.assertEqual(self.book.read_snapshot().gate_reservations[0].state, ledger.GateRunning('i-legacy'))
+        self.assertFalse(trial.assigned_gpu_cleanup_pending(claim))
+
+    def test_regional_worker_can_choose_the_region_freed_before_the_claim_lock(self) -> None:
+        _, earlier = self.prepare_regional_trials()
+        cheap, expensive = self.fake.region, 'us-east-2'
+        size = 'g6.2xlarge'
+        self.fake.quotas = {cheap: 8, expensive: 8}
+        self.fake.live_prices = {(cheap, size): Decimal('.18'), (expensive, size): Decimal('.22')}
+        paths = claim_state.state_paths('hana-gpu')
+        select = self.worker.select_and_claim_gpu_offer
+
+        def release_then_select(claim: str, request: trial.HanaGpuRequest,
+                               offers: Sequence[trial.EligibleHanaGpuOffer]
+                               ) -> trial.EligibleHanaGpuOffer | trial.NoEligibleHanaGpuOffer:
+            with claim_state.locked(paths.lock):
+                (paths.claims / f'{earlier}.json').unlink()
+            return select(claim, request, offers)
+
+        with (mock.patch.object(self.worker, 'select_and_claim_gpu_offer', new=release_then_select),
+              redirect_stdout(StringIO())):
+            self.worker.execute(self.folder, self.deployment, assigned=True)
+        self.assertEqual([row[:3] for row in self.fake.launch_requests], [(cheap, size, cheap + 'a')])
+
+    def test_assigned_worker_skips_a_held_region_and_cleans_only_its_own_booking(self) -> None:
+        claim, earlier = self.prepare_regional_trials()
+        held_region, free_region = self.fake.region, 'us-east-2'
+        size = 'g6.2xlarge'
+        paths = claim_state.state_paths('hana-gpu')
         now = int(self.fake.clock())
         reservation = ledger.GateReservation('earlier-attempt', now, now + 600, Decimal('.18'), Decimal(0),
             region=held_region, instance_type=size, mode='gpu-size-trial', trial=ledger.GateTrialBudget(earlier, Decimal(6)))
