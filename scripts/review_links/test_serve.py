@@ -8384,6 +8384,128 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(version_notice.read(root).changes,
                          tuple(replace(change, cleared=True) for change in notice.changes))
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
+    def test_browser_delivered_opens_the_next_row_after_clear_undo_fades(self) -> None:
+        def click_next(_keeper: staff.StaffRow, _status: change_page.DeliveryStatus) -> None:
+            browser, _ = console_firefox()
+            x, y = cast(list[int], browser.script("""
+const frame=document.querySelector('iframe[data-console-page="delivered"]');
+const title=frame.contentDocument.querySelector('[name="clear"][value="499"]').closest('li')
+ .querySelector('.delivered-title');
+const pane=frame.getBoundingClientRect(),box=title.getBoundingClientRect();
+return [Math.floor(pane.left+box.left+box.width/2),Math.floor(pane.top+box.top+box.height/2)];
+""", []))
+            _ = browser.command("WebDriver:PerformActions", {"actions": [{
+                "type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"},
+                "actions": [{"type": "pointerMove", "origin": "viewport", "x": x, "y": y, "duration": 0},
+                            {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}],
+            }]})
+
+        notice, root = self.check_console_browser(console_probe(br"""
+ const frame=document.querySelector('iframe[data-console-page="delivered"]');
+ const row=number=>frame.contentDocument.querySelector('[name="clear"][value="'+number+'"]')?.closest('li');
+ await until(()=>row(504) && row(499) && row(493),'Delivered did not show three rows.');
+ const page=frame.contentDocument,win=frame.contentWindow;
+ const next=row(499),title=next.querySelector('.delivered-title');
+ const toggle=next.querySelector('[data-delivered-toggle]');
+ const fetchPage=win.fetch.bind(win);
+ let releaseReceipt,clearSent=false,clicks=0;
+ const receipt=new Promise(resolve=>{releaseReceipt=resolve;});
+ win.fetch=async(url,options)=>{
+  const response=await fetchPage(url,options);
+  if(String(url).startsWith('/send-hold/') && !options?.method &&
+     response.ok && response.headers.get('X-Send-Hold')!=='pending'){
+   clearSent=true;
+   await receipt;
+  }
+  return response;
+ };
+ title.addEventListener('click',event=>{if(event.isTrusted) clicks++;});
+ const undo=()=>document.querySelector('[data-send-undo]:not([hidden]) button');
+ try{
+  row(504).querySelector('[name="clear"]').click();
+  await until(undo,'Clear did not show Undo.');
+  await until(()=>clearSent && !undo(),'Undo did not fade before the Clear receipt arrived.');
+  await step('Click the next row once.');
+  check(clicks===1 && title.isConnected && next===row(499) && !next.querySelector('[data-send-held]') &&
+   !next.hasAttribute('data-send-held'),'The click must reach the same row with no hold.');
+  check(toggle.getAttribute('aria-expanded')==='true','The first click after Undo faded did not open the next row.');
+  check(!toggle.disabled && next.querySelector('[name="clear"]').disabled,
+   'The pending Clear disables Clear buttons and keeps row toggles available.');
+ }finally{
+  releaseReceipt();
+ }
+ await until(()=>!row(504) && row(499).querySelector('[name="clear"]:enabled') &&
+  row(499).querySelector('iframe.delivered-item:not([hidden])'),
+  'Clear did not remove item 504 and keep item 499 open.');
+ check(page.activeElement===toggle,'The Clear receipt did not focus the newly opened row toggle.');
+"""), undo_seconds=2, console_page="delivered", on_step={"Click the next row once.": click_next})
+        self.assertEqual(version_notice.read(root).changes,
+                         tuple(replace(change, cleared=change.number == 504) for change in notice.changes))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
+    def test_browser_delivered_keeps_the_next_row_during_a_clear_refresh(self) -> None:
+        def pointer(actions: list[dict[str, object]]) -> None:
+            browser, _ = console_firefox()
+            _ = browser.command("WebDriver:PerformActions", {"actions": [{
+                "type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"}, "actions": actions,
+            }]})
+
+        def press_next(_keeper: staff.StaffRow, _status: change_page.DeliveryStatus) -> None:
+            browser, _ = console_firefox()
+            x, y = cast(list[int], browser.script("""
+const frame=document.querySelector('iframe[data-console-page="delivered"]');
+const title=frame.contentDocument.querySelector('[name="clear"][value="499"]').closest('li')
+ .querySelector('.delivered-title');
+const pane=frame.getBoundingClientRect(),box=title.getBoundingClientRect();
+return [Math.floor(pane.left+box.left+box.width/2),Math.floor(pane.top+box.top+box.height/2)];
+""", []))
+            pointer([{"type": "pointerMove", "origin": "viewport", "x": x, "y": y, "duration": 0},
+                     {"type": "pointerDown", "button": 0}])
+
+        def release_next(_keeper: staff.StaffRow, _status: change_page.DeliveryStatus) -> None:
+            pointer([{"type": "pointerUp", "button": 0}])
+
+        _ = self.check_console_browser(console_probe(br"""
+ const frame=document.querySelector('iframe[data-console-page="delivered"]');
+ const row=number=>frame.contentDocument.querySelector('[name="clear"][value="'+number+'"]')?.closest('li');
+ await until(()=>row(504) && row(499),'Delivered did not show both rows.');
+ const page=frame.contentDocument,win=frame.contentWindow;
+ const form=()=>page.querySelector('[data-delivered]');
+ const next=row(499),title=next.querySelector('.delivered-title');
+ const fetchPage=win.fetch.bind(win);
+ let releaseReceipt,clearSent=false,refreshRead=false,pressed=false;
+ const receipt=new Promise(resolve=>{releaseReceipt=resolve;});
+ win.fetch=async(url,options)=>{
+  const response=await fetchPage(url,options);
+  if(String(url).startsWith('/send-hold/') && !options?.method &&
+     response.ok && response.headers.get('X-Send-Hold')!=='pending'){
+   clearSent=true;
+   await receipt;
+  }
+  if(url===win.location.pathname && !options?.method && clearSent && response.ok) refreshRead=true;
+  return response;
+ };
+ title.addEventListener('pointerdown',event=>{pressed=event.isTrusted;});
+ const undo=()=>document.querySelector('[data-send-undo]:not([hidden]) button');
+ try{
+  row(504).querySelector('[name="clear"]').click();
+  await until(undo,'Clear did not show Undo.');
+  await until(()=>clearSent && !undo(),'Undo did not fade before the Clear receipt arrived.');
+  await step('Press the next row.');
+  check(pressed,'The pointer press did not reach the next row.');
+ }finally{
+  releaseReceipt();
+ }
+ await until(()=>!row(504) && refreshRead && !form().dataset.sending,
+  'The receipt refresh did not update Delivered before the pointer release.');
+ await step('Release the next row.');
+ check(row(499)?.querySelector('[data-delivered-toggle]').getAttribute('aria-expanded')==='true',
+  'The receipt refresh lost the click on the next row.');
+ check(next===row(499) && title.isConnected,'The receipt refresh replaced the unchanged row.');
+"""), undo_seconds=2, console_page="delivered",
+            on_step={"Press the next row.": press_next, "Release the next row.": release_next})
+
     def delivered_repair_fixture(self, keeper: staff.StaffRow, title: str = "Repair for Undo") -> the_list.ListItem:
         native = investigation.file(keeper.id, title, "The menu hides a choice.",
                                     waiting_why="Check the menu.")
@@ -8680,12 +8802,14 @@ addEventListener('DOMContentLoaded', async () => {
  const delivered=frame.contentDocument,deliveredWin=delivered.defaultView;
  const refreshDelivered=()=>delivered.dispatchEvent(new deliveredWin.Event('visibilitychange'));
  const fetchDelivered=deliveredWin.fetch.bind(deliveredWin);
- let newerScript=false;
+ let newerScript=false,changedTitle='';
  deliveredWin.fetch=async(url,options)=>{
   const response=await fetchDelivered(url,options);
-  if(!newerScript || url!==delivered.location.pathname || options?.method || !response.ok) return response;
+  if(!(newerScript || changedTitle) || url!==delivered.location.pathname || options?.method || !response.ok) return response;
   const next=new deliveredWin.DOMParser().parseFromString(await response.text(),'text/html');
-  next.querySelector('[data-page-status]').dataset.scriptVersion='new-fixture-script';
+  if(newerScript) next.querySelector('[data-page-status]').dataset.scriptVersion='new-fixture-script';
+  if(changedTitle) next.querySelector('[name="clear"][value="493"]').closest('li')
+   .querySelector('.delivered-title').textContent=changedTitle;
   return new deliveredWin.Response(next.documentElement.outerHTML);
  };
  const reloadHeld=()=>deliveredWin.eval('Boolean(pageReloadHeld)');
@@ -8740,10 +8864,13 @@ addEventListener('DOMContentLoaded', async () => {
  toggle(499).click();
  await until(()=>panel(499),'The other item did not open.');
  const secondDocument=item(499).contentDocument,secondToggle=toggle(499);
+ changedTitle='Updated title for item 493.';
  refreshDelivered();
- await until(()=>toggle(499)!==secondToggle,'Delivered did not refresh the second row.');
- check(domOrder()===initialOrder && item(499).contentDocument===secondDocument,
-  'Refresh keeps the row order and the open item document.');
+ await until(()=>row(493).querySelector('.delivered-title').textContent===changedTitle,
+  'Delivered did not refresh the changed title.');
+ changedTitle='';
+ check(domOrder()===initialOrder && toggle(499)===secondToggle && item(499).contentDocument===secondDocument,
+  'Refresh keeps the row order and the unchanged toggle and item document.');
 
  await checkReloadHold('A draft in another row holds the script reload.');
  await restoreScript();
@@ -8789,7 +8916,7 @@ addEventListener('DOMContentLoaded', async () => {
  toggle().click();
  await until(panel,'The closed item did not reopen before Clear.');
  row(504).querySelector('[name="clear"]').click();
- await until(()=>!row(504) && !toggle(499).disabled,
+ await until(()=>!row(504) && row(499)?.querySelector('[name="clear"]:enabled'),
   'The confirmed Clear did not remove the row while the reload was held.');
  check(frame.contentDocument===delivered && reloadHeld(),'The other draft still holds the script reload.');
  check(delivered.querySelector('[data-delivered-total]').textContent==='2','Clear updates the total during the hold.');
