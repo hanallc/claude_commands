@@ -8349,10 +8349,16 @@ addEventListener('DOMContentLoaded', async () => {
    return page.readyState==='complete' && row && item.querySelector('[data-detail]:not([hidden]) .list-panel');
   },'Studio did not open '+label+'.');
   check(row.getBoundingClientRect().top+win.scrollY>20*win.innerHeight,label+' has a long list above it.');
+  const header=page.querySelector('.page-top');
   await until(()=>{
    const box=row.getBoundingClientRect();
-   return box.top>=page.querySelector('.page-top').getBoundingClientRect().bottom && box.bottom<=win.innerHeight;
-  },'Studio did not scroll '+label+' below the frozen header.');
+   const gap=box.top-header.getBoundingClientRect().bottom;
+   return gap>=0 && gap<1 && box.bottom<=win.innerHeight;
+  },'Studio did not align '+label+' with the frozen header.');
+  const items=[...page.querySelectorAll('tbody[data-list-item]:not([hidden])')];
+  const preceding=items[items.indexOf(row.closest('tbody'))-1];
+  check(preceding && preceding.getBoundingClientRect().bottom-header.getBoundingClientRect().bottom<1,
+   'Part of the preceding row shows below the frozen header for '+label+'.');
   previous=page;
   win.scrollTo(0,0);
   document.querySelector('[data-page="delivered"]').click();

@@ -5782,9 +5782,8 @@ function scheduleStudioReveal(){
   const row=visibleRecordRow(item);
   if(!row) return;
   studioRevealItem='';
-  const inset=stuckPageActionsBottom(),box=row.getBoundingClientRect();
-  if(box.top<inset || box.bottom>innerHeight)
-   scrollTo({top:scrollY+box.top-inset-16,behavior:'instant'});
+  // The last row can need more scroll space before its card loads.
+  alignRecordRowTop(row,stuckPageActionsBottom(),0);
  });
 }
 
