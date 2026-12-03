@@ -3626,13 +3626,13 @@ class GpuTrialWorker:
         payload_names = ['runtime.env', 'gpu-trial.nix', 'request.json']
         if comparison:
             payload_names += ['inventory.json', 'gpu_trial_wrapper.py']
-        lifetime_s = ledger.instant(online, 'lifetime_minutes') * 60
-        prefix = GPU_TRIAL_REQUEST_PREFIX + ledger.text(online, 'trial')
         legacy = uploaded and 'cargo_home_sha256' not in online
         before_upload = partial(record_upload_attempt, online_path, online)
         with TemporaryDirectory(prefix='upload-', dir=folder) as directory, ExitStack() as transfers:
             staging = Path(directory)
             with trial_payload(folder, staging, replacement=uploaded) as (payload, stream):
+                lifetime_s = ledger.instant(online, 'lifetime_minutes') * 60
+                prefix = GPU_TRIAL_REQUEST_PREFIX + ledger.text(online, 'trial')
                 inputs_to_upload: list[tuple[str, Path]] = []
                 shared_fields: dict[str, object] = {}
                 confirmation: dict[str, object] = {}
