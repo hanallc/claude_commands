@@ -7553,6 +7553,53 @@ class MacOrderTests(unittest.TestCase):
             self.assertEqual(self.assigned(fixture, older, younger), [older.episode])
 
     @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
+    def test_a_mac_only_waiter_names_the_ended_run_until_cleanup_settles(self) -> None:
+        with PlacementFixture() as fixture:
+            older = placement_request(fixture, scope=RepositoryScope("hana", HANA_REPOSITORY))
+            authorized = authorize_mac(fixture, older)
+            key = self.write_kept_mac_claim(fixture, authorized.assignment, authorized.claim)
+            report = placement.TerminalAttemptReport(placement.AttemptCompleted(100),
+                placement.DispatchPathPending("cleanup not confirmed"), fixture.clock.now())
+            fixture.server.assignments[key] = replace(fixture.server.assignments[key], terminal_report=report)
+            pending = self.write_pending_mac_start(authorized.claim)
+            fixture.proc.kill(wire.Owner(older.owner.pid, older.owner.start_time))
+            fixture.clock.advance(1)
+
+            waiter = placement_request(fixture, session=OwningSession("waiting-session"),
+                                       scope=authorized.assignment.destination.scope)
+            waiter = replace(waiter, constraints=replace(waiter.constraints, selection=placement.MacOnlyHost()))
+            other = placement_request(fixture, session=OwningSession("other-session"), scope=RepositoryScope("other"))
+            _ = publish_candidate(fixture, waiter)
+            _ = publish_candidate(fixture, other)
+            reply, = fixture.connect(waiter).replies()
+            assert isinstance(reply, wire.PlacementWait), reply
+            self.assertEqual(fixture.server.assignments[key].state, placement.CurrentAssignment())
+            self.assertNotIn(waiter.episode, fixture.server.current_assignments)
+            self.assertIsInstance(fixture.connect(other).replies()[0], wire.Assignment)
+
+            expected = placement.CandidateEligibility(waiter.constraints.candidates[0].destination,
+                placement.TemporaryExclusion("held by submitting-session hana run (cleanup)"))
+            self.assertEqual(reply.eligibility, (expected,))
+            view, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(view, wire.ViewReply)
+            row = next(row for row in view.reading.view.waiting if row.pid == waiter.owner.pid)
+            self.assertEqual(row.placement_candidates, (expected,))
+
+            pending.unlink()
+            fixture.clock.advance(1)
+            _ = publish_candidate(fixture, waiter, placement.TemporaryExclusion("busy"))
+            _ = fixture.run_pass()
+            self.assertIsInstance(fixture.server.assignments[key].state, placement.ClosedAssignment)
+            waiting, = fixture.connect(waiter).replies()
+            assert isinstance(waiting, wire.PlacementWait), waiting
+            self.assertEqual(waiting.eligibility, (replace(expected, eligibility=placement.TemporaryExclusion("busy")),))
+            view, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(view, wire.ViewReply)
+            row = next(row for row in view.reading.view.waiting if row.pid == waiter.owner.pid)
+            self.assertEqual(row.placement_candidates,
+                             (replace(expected, eligibility=placement.TemporaryExclusion("the target is busy")),))
+
+    @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
     def test_a_settled_decline_blocks_the_next_hana_grant_until_release_evidence(self) -> None:
         with PlacementFixture() as fixture:
             older, younger, assignment, claim = self.consumed_hana_pair(fixture)

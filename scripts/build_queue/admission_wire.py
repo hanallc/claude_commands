@@ -759,6 +759,9 @@ class PlacementResourceWait:
     holder: placement.ResourceHolder = field(default_factory=lambda: placement.ResourceHolderUnknown())
 
 
+MAC_ASSIGNMENT_HOLD_PREFIX = "held by "
+
+
 @dataclass(frozen=True)
 class PlacementWait:
     """The wait holds candidate eligibility, queue position, and provider diagnostics."""

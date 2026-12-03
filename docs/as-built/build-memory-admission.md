@@ -692,6 +692,10 @@ A local step shows `natedev or Mac`, `natedev only`, or `natedev only (Mac state
 A waiting row with several candidates shows each candidate's reason in its note and hover.
 The feed reads the published placement evidence and uses the local memory decision only for a candidate with the `local` provider.
 For example, the row shows `natedev: memory pressure · mac: busy` when both conditions apply.
+When a current Mac assignment blocks a candidate with an overlapping scope, the candidate names the run that holds the assignment.
+The reason marks cleanup when the submitting owner has ended or the final report shows pending cleanup.
+The queue sends the same reason to `PlacementWait` and the waiting row, including rows with only a Mac candidate.
+The reason clears after settlement. Retry decisions and Mac busy holds use the original eligibility.
 Claude gate rows show the reason for each excluded machine in the existing Because field.
 The feed reads the gate's target selection and the queue's eligibility for each candidate.
 The feed keeps a busy candidate in the waiting row and shows its reason.

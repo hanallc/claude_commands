@@ -1484,6 +1484,18 @@ process.stdout.write($("leftover-rows").innerHTML);
                 tips, _table = self.render_assignment_table(payload)
                 self.assertIn(because, "\n".join(tips["waiters"][0]))
 
+    def test_mac_only_wait_row_names_the_run_that_holds_cleanup(self) -> None:
+        reason = "held by submitting-session hana run (cleanup)"
+        candidate = placement.CandidateEligibility(
+            placement.PlacementDestination("mac", "mac", "fixture-mac", RepositoryScope("hana")),
+            placement.TemporaryExclusion(reason))
+        page = self.placement_wait_page("/fixture/hana", (candidate,), remote=("mac",))
+        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+        tips, table = self.render_assignment_table(payload)
+        expected = f"mac: {reason}"
+        self.assertIn(f'<span class="wait-note">{expected}</span>', table)
+        self.assertIn(expected, "\n".join(tips["waiters"][0]))
+
     def test_running_gate_reasons_use_saved_eligibility_and_the_actual_machine(self) -> None:
         local, guest, scaler = gate_candidates(placement.AllowedHost())
         aws = replace(scaler, destination=replace(scaler.destination, target="claude-aws"),

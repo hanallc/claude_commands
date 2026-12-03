@@ -3017,6 +3017,7 @@ class AdmissionServer:
         self.execution_evidence: dict[str, execution_identity.ExecutionEvidence] = {}
         self.prerequisites: dict[str, placement.LocalExecutionPrerequisite] = {}
         self.placement_eligibility: dict[str, tuple[placement.CandidateEligibility, ...]] = {}
+        self.mac_assignment_waits: dict[str, dict[placement.PlacementDestination, str]] = {}
         self.local_hold_holders: dict[str, placement.ResourceHolder] = {}
         self.provider_hold_holders: dict[str, dict[placement.PlacementDestination, placement.ResourceHolder]] = {}
         self.host_probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] = (
@@ -4768,6 +4769,7 @@ class AdmissionServer:
         self._prune_verify_run_slots()
         self.configuration = configuration
         self.pass_stale = False
+        self.mac_assignment_waits.clear()
         if isinstance(self.configuration, gate.UnusableAdmissionConfiguration):
             if self._reload_for_unusable_configuration(self.configuration):
                 return self.configuration
@@ -7604,6 +7606,7 @@ done
                 if isinstance(candidate.eligibility, placement.FixedExclusion))
             return wire.DispatchStatus(placement.UnknownAssignment(request.episode, ""), placement.ClosedAssignment(reason),
                 placement.NoLaunchPermission(reason), reason, placement.DoNotRetry(reason))
+        reading = self._with_mac_assignment_waits(request.episode, candidates)
         waiting = self.waiters.get(request.episode)
         wait = waiting.last_reply if waiting is not None else NO_WAIT_REPLY
         if isinstance(wait, wire.Wait):
@@ -7612,10 +7615,11 @@ done
             reason = wait.reason
             cause = reason.cause if isinstance(reason, records.HeadAdmissionStatus) else reason
             if isinstance(cause, placement.CargoFolderWait | records.BuildSpaceHold | records.EstimateExpired | records.RunLimitWait):
-                return wire.PlacementWait(request.episode, request.since, position, candidates,
+                return wire.PlacementWait(request.episode, request.since, position, reading,
                     wait, diagnostics, disk_exclusions, retry_notices)
         if any(isinstance(candidate.eligibility, placement.EvidenceNeeded) for candidate in candidates):
-            return wire.PlacementWait(request.episode, request.since, position, candidates, provider_diagnostics=diagnostics, mac_disk_exclusions=disk_exclusions, retry_notices=retry_notices)
+            return wire.PlacementWait(request.episode, request.since, position, reading,
+                provider_diagnostics=diagnostics, mac_disk_exclusions=disk_exclusions, retry_notices=retry_notices)
         blocked = [candidate for candidate in candidates
             if isinstance(candidate.eligibility, placement.TemporaryExclusion)
             and (candidate.eligibility.reason in ("blocked", "busy", "starting", placement.MAC_OUTAGE_WAIT)
@@ -7633,13 +7637,13 @@ done
                 holder = self.provider_hold_holders.get(request.episode, {}).get(
                     candidate.destination, placement.ResourceHolderUnknown())
             assert isinstance(candidate.eligibility, placement.TemporaryExclusion)
-            return wire.PlacementWait(request.episode, request.since, position, candidates,
+            return wire.PlacementWait(request.episode, request.since, position, reading,
                 wire.PlacementResourceWait(candidate.destination.target, candidate.eligibility.reason, holder), diagnostics, disk_exclusions, retry_notices)
         if isinstance(wait, wire.Wait):
             return wire.PlacementWait(request.episode, request.since, position,
-                candidates, wait, diagnostics, disk_exclusions, retry_notices)
-        return wire.PlacementWait(request.episode, request.since, position,
-            self.placement_eligibility.get(request.episode, ()), provider_diagnostics=diagnostics, mac_disk_exclusions=disk_exclusions, retry_notices=retry_notices)
+                reading, wait, diagnostics, disk_exclusions, retry_notices)
+        return wire.PlacementWait(request.episode, request.since, position, reading,
+            provider_diagnostics=diagnostics, mac_disk_exclusions=disk_exclusions, retry_notices=retry_notices)
 
     def _occupied_local_cargo_folders(self) -> frozenset[placement.CargoFolder]:
         """Keep each local folder occupied until its reservation ends."""
@@ -7661,6 +7665,16 @@ done
         return tuple(replace(candidate, eligibility=replace(state, reason=reason))
                      if not isinstance(state := candidate.eligibility, placement.AllowedHost)
                      and (reason := placement.PLACEMENT_REASON_TEXT.get(state.reason)) is not None else candidate
+                     for candidate in candidates)
+
+    def _with_mac_assignment_waits(self, episode: str, candidates: tuple[placement.CandidateEligibility, ...]
+                                   ) -> tuple[placement.CandidateEligibility, ...]:
+        """Publish the hold without changing refusals, retries, or busy holds."""
+        reasons = self.mac_assignment_waits.get(episode)
+        if not reasons:
+            return candidates
+        return tuple(replace(candidate, eligibility=placement.TemporaryExclusion(reason))
+                     if (reason := reasons.get(candidate.destination)) is not None else candidate
                      for candidate in candidates)
 
     def _newer_remote_free_readings(self, queued: list[wire.PlacementRequest]
@@ -7866,10 +7880,12 @@ done
                         if held_for_older:
                             continue
                 mac = destination.provider == "mac"
-                if mac and any(
-                        same_remote_resource(saved.assignment.destination, destination)
-                        and not self._mac_assignment_allows_handoff(saved, destination.scope, request.purpose, keys)
-                        for saved in open_mac_assignments):
+                if mac and (blocker := next((saved for saved in open_mac_assignments
+                        if same_remote_resource(saved.assignment.destination, destination)
+                        and not self._mac_assignment_allows_handoff(saved, destination.scope, request.purpose, keys)),
+                        None)) is not None:
+                    self.mac_assignment_waits.setdefault(request.episode, {})[destination] = (
+                        self._mac_assignment_wait_reason(blocker))
                     continue
                 hana_gpu = is_hana_gpu_destination(destination)
                 if hana_gpu:
@@ -7924,11 +7940,27 @@ done
         self.placement_holds = holds
         self.placement_hold_answers = answers
         local_order = (preview_inputs.waiter_orders.keys() | pending_remote_starts) - removed
-        named = {owner: candidates for owner, request in owners.items()
+        named = {owner: self._with_mac_assignment_waits(request.episode, candidates) for owner, request in owners.items()
                  if self._placement_waiting(request) and (candidates := self._placement_candidate_reading(request))}
         return replace(inputs, ordered=[(path, row) for path, row in ordered
             if records.waiter_owner(row) in local_order], slots=tuple(self.slots.values()), cargo_folders=cargo_folders,
             pending_remote_starts=frozenset(pending_remote_starts), placement_candidates=named), deferred
+
+    def _mac_assignment_wait_reason(self, saved: records.SavedPlacementAssignment) -> str:
+        """Name the run whose Mac assignment holds the candidate."""
+        from scripts.mac_test.claim_state import RepositoryScope
+
+        assignment = saved.assignment
+        claim = (saved.provider if isinstance(saved.provider, placement.ProviderClaimReference)
+                 else placement.assigned_claim_reference(assignment))
+        session = assignment.session
+        holder = session.session_id if isinstance(session, OwningSession) else f"PID {assignment.owner.pid}"
+        run = f"{claim.scope.name} run" if isinstance(claim.scope, RepositoryScope) else "run"
+        report = saved.terminal_report
+        cleanup = (not self._placement_owner_live(assignment.owner)
+                   or isinstance(report, placement.TerminalAttemptReport)
+                   and isinstance(report.path, placement.DispatchPathPending))
+        return f"{status_wire.MAC_ASSIGNMENT_HOLD_PREFIX}{holder} {run}" + (" (cleanup)" if cleanup else "")
 
     def _earlier_hana_gpu_grant_ids(self, request: wire.PlacementRequest,
                                    evidence: placement.HostEvidence | placement.EvidenceNeeded) -> frozenset[str]:
