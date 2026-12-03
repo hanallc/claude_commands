@@ -10,6 +10,7 @@ import io
 import json
 import os
 import shlex
+import subprocess
 import tempfile
 import time
 import unittest
@@ -50,6 +51,12 @@ if to == os.environ.get("REFUSED") or len(list(root.glob("started-*"))) < int(os
 if to == os.environ.get("RELAY_UNCONFIRMED"):
     print("QUEUED: relay exit 1: the relay made no SendMessage call")
     raise SystemExit(1)
+if to == os.environ.get("SKIPPED_FOR"):
+    print("SKIPPED: inside the repeat window")
+    raise SystemExit(0)
+if to == os.environ.get("REPLACED_FOR"):
+    print("REPLACED: a newer message took its place")
+    raise SystemExit(0)
 if to in os.environ.get("KEPT_FOR", "").split():
     print(f"KEPT: {to} is in a review; delivered at its end")
 else:
@@ -415,6 +422,56 @@ class BroadcastTests(unittest.TestCase):
                 self.assertEqual([line for line in output.splitlines() if "Sessions not reached" in line],
                                  ["Sessions not reached - " + missing])
                 self.assertNotIn("mac: NOT sent: exit 1", output)
+
+    def test_skipped_and_replaced_messages_do_not_increase_the_sent_count(self) -> None:
+        self.rows = [entry("Local Claude", "session:local-claude")]
+        self.peer_rows = [replace(entry("Mac Claude", "session:mac-claude"), machine="mac")]
+        for flags, expected_exit in (((), 0), (("--announcement",), 1)):
+            with self.subTest(flags=flags):
+                result, output, errors = self.run_main(
+                    *flags, "--all", "The build is ready.", here=False,
+                    SKIPPED_FOR="session:local-claude", REPLACED_FOR="session:mac-claude",
+                )
+                self.assertEqual((result, errors), (expected_exit, ""), output)
+                lines = output.splitlines()
+                self.assertRegex(lines[-2], r"^0 sent in \d+ s$")
+                self.assertRegex(output, r"(?m)^mac: 0 sent in \d+ s$")
+                if flags:
+                    self.assertEqual(lines[:2], [
+                        "session:local-claude - not reached: skipped: inside the repeat window",
+                        "mac: session:mac-claude - not reached: replaced: a newer message took its place",
+                    ])
+                    self.assertEqual([line for line in lines if line.startswith(broadcast.NOT_REACHED_SUMMARY)], [
+                        "Sessions not reached - session:local-claude (skipped: inside the repeat window) | "
+                        "mac: session:mac-claude (replaced: a newer message took its place)",
+                    ])
+                else:
+                    self.assertEqual(lines[:2], [
+                        "session:local-claude - skipped: inside the repeat window",
+                        "mac: session:mac-claude - skipped: a newer message took its place",
+                    ])
+
+    def test_library_send_returns_the_skip_reason(self) -> None:
+        for reason, expected in (("inside the repeat window", "inside the repeat window"), ("", "skipped")):
+            with self.subTest(reason=reason):
+                done = subprocess.CompletedProcess(["send.py"], 0, f"SKIPPED: {reason}\n", "")
+                with patch.object(broadcast.subprocess, "run", return_value=done):
+                    self.assertEqual(broadcast.send("session:claude", "natedev", "The build is ready."), expected)
+
+    def test_peer_outcomes_survive_colons_in_session_names(self) -> None:
+        output = [
+            "Build: Mac [session:build] - skipped: inside the repeat window - retry later",
+            "Test - held: Mac [session:test] - sent",
+            "Review: Mac [session:review] - kept: in a review",
+            "Producer: Mac [session:producer] - held: in a review",
+            "Release: Mac [session:release] - NOT sent: relay failed",
+        ]
+        done = subprocess.CompletedProcess(["ssh"], 1, "\n".join(output), "")
+        with patch.object(broadcast.subprocess, "run", return_value=done):
+            deliveries = broadcast._remote_broadcast(
+                "natedev", {broadcast.AllRoles(): "The build is ready."}, broadcast.SessionMessageKind.ORDINARY,
+            )
+        self.assertEqual([delivery.outcome for delivery in deliveries], ["skipped", "sent", "kept", "held", "NOT sent"])
 
     def test_showrunners_with_no_members_say_none_and_send_nothing(self) -> None:
         self.rows = [row for row in self.rows if row.role != "showrunner"]
