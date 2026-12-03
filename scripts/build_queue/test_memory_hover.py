@@ -1252,7 +1252,8 @@ class MemoryHoverTests(unittest.TestCase):
                 tokens = [("Tokens", "—")] if state == "running" else []
                 self.assertEqual([(row["label"], row["value"]) for row in rows],
                                  [("demo nextest", state), ("", "Checks the workspace targets and runs the selected tests"),
-                                  *tokens, ("Step", "nextest (2 of 2)"), *location])
+                                  *tokens, ("Step", "nextest (2 of 2)"), *location,
+                                  *([("Memory", "no memory reading")] if state == "running" else [])])
                 self.assertNotIn("unavailable", str(rows))
 
     def test_the_done_column_uses_each_counter_and_preserves_unknown_progress(self) -> None:
@@ -1400,7 +1401,7 @@ class MemoryHoverTests(unittest.TestCase):
         self.assertIsNone(root.find(".//*[@class='tokens']"))
         tips = self.page_expression(
             "[...data.walk.map(row => 'row:'+row.key), ...data.waiters.map(row => 'wait:'+row.key)]"
-            ".map(key => tooltipRows(key,data).find(field => field.label === 'Tokens')?.value)", data, walk=True)
+            + ".map(key => tooltipRows(key,data).find(field => field.label === 'Tokens')?.value)", data, walk=True)
         self.assertEqual(tips, ["3", "—", None, None, None])
         gib = 1024 ** 3
         for pool, expected in (({"kind": "TokenPool", "total": 31, "free": 4, "memory_floor_bytes": 12 * gib, "paused": True},
@@ -2267,7 +2268,7 @@ document.querySelector('#result').textContent = JSON.stringify(
             memory = chart.find(f".//div[@data-run='{key}']/div[@class='row-memory']")
             assert memory is not None
             self.assertEqual([(cell.get("class"), cell.text) for cell in memory],
-                             [("track", None), ("amounts", None)])
+                             [("track", None), ("amounts", "no memory reading")])
 
     def test_guest_shows_one_running_icon_and_names_targets_in_the_hover(self) -> None:
         targets = ["natedev", "mac-linux"]

@@ -76,9 +76,8 @@ if [[ $callback_mode == cleanup ]]; then
   if [[ ${MAC_QUEUE_RECOVER_SMOKE:-} == 1 && -f $argv_file.fixed-smoke ]]; then
     episode=${argv_file:h:t}
     [[ ${#episode} == 32 && $episode != *[^0-9a-f]* ]] || exit 4
-    load_ssh_options || exit 4
-    ssh "${ssh_options[@]}" "${MAC_QUEUE_HOST:?}" \
-      'exec "$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/mac_test/mac_queue_run.py" smoke-recover '"$episode" || exit 4
+    "$lib/py" -c 'import sys; from scripts.mac_test.mac_transport import recover_smoke_over_ssh; sys.exit(recover_smoke_over_ssh(*sys.argv[2:]))' \
+      "$lib/../mac_test/mac_transport.py" "${MAC_QUEUE_HOST:?}" "$episode" || exit 4
   fi
   if [[ -e $argv_file.state || -h $argv_file.state ]]; then
     cleanup_legacy_scratch "$argv_file.state"

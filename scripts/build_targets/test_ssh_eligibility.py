@@ -120,7 +120,8 @@ class SshEligibilityTests(unittest.TestCase):
         self.assertNotIn("probe_remote_folder", script)
         self.assertIn(free_space.IMPORTANT_USAGE_KEY, script)
         self.assertIn('$(hostname -s)', script)
-        self.assertIn(r"free_gib=%s\nhost=%s\nrc=0\n", script)
+        self.assertIn(r"free_gib=%s\nhost=%s\n", script)
+        self.assertTrue(script.endswith(r"""printf '\nrc=%s\n' "$?" """.rstrip()), script)
         return offload.CommandOutput(0, "free_gib=100\nhost=fixture\nrc=0\n", "") if self.reachable else (
             offload.CommandOutput(255, "", "fixture connection failed"))
 

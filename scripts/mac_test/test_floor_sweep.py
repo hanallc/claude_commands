@@ -122,7 +122,7 @@ class FloorSweepTests(unittest.TestCase):
             entered.set()
             if not release.wait(10):
                 raise AssertionError("The sweep did not receive its release.")
-            return offload.CommandOutput(0, "", "")
+            return offload.CommandOutput(0, "rc=0\n", "")
 
         with (mock.patch.object(self.controller, "capture", side_effect=capture) as command,
               mock.patch.object(offload, "probe_mac", return_value=offload.ProbeSnapshot(100, "fake-mac")) as probe,
@@ -150,13 +150,13 @@ class FloorSweepTests(unittest.TestCase):
         def capture(arguments: list[str], deadline: offload.CommandDeadline) -> offload.CommandOutput:
             self.assertEqual(deadline, offload.CommandTimeLimit(3))
             self.assertEqual(arguments[-2], "mac")
-            self.assertEqual(shlex.split(arguments[-1]), [
+            self.assertEqual(shlex.split(arguments[-1].splitlines()[1]), [
                 "~/.claude/scripts/lib/py", "~/.claude/scripts/lint/sweep.py",
                 "--mac-floor-deadline", str(sent_at + 1.5), "--floor-only", "--host", "mac",
             ])
             with (state / "state.lock").open("a+") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return offload.CommandOutput(0, "", "")
+            return offload.CommandOutput(0, "rc=0\n", "")
 
         sent_at = time.time()
         with (mock.patch.object(time, "time", return_value=sent_at),
@@ -167,18 +167,19 @@ class FloorSweepTests(unittest.TestCase):
 
     def test_failed_sweep_result_keeps_its_cause(self) -> None:
         for result, cause in (
-            (offload.CommandOutput(7, "mac_floor_cleanup=complete\n", "cannot sweep"),
+            (offload.CommandOutput(0, "mac_floor_cleanup=complete\n\nrc=7\n", "cannot sweep"),
              "floor sweep exited with status 7: cannot sweep"),
-            (offload.CommandOutput(137, "discovery blocked\n", ""),
+            (offload.CommandOutput(0, "discovery blocked\n\nrc=137\n", ""),
              "floor sweep exited with status 137: discovery blocked. Mac floor cleanup is unconfirmed"),
-            (offload.CommandOutput(143, "mac_floor_cleanup=complete\n", "floor sweep stopped by SIGTERM"),
+            (offload.CommandOutput(0, "mac_floor_cleanup=complete\n\nrc=143\n", "floor sweep stopped by SIGTERM"),
              "floor sweep exited with status 143: floor sweep stopped by SIGTERM"),
-            (offload.CommandOutput(124, "mac_floor_cleanup=complete\n", "floor sweep timed out"),
+            (offload.CommandOutput(0, "mac_floor_cleanup=complete\n\nrc=124\n", "floor sweep timed out"),
              "floor sweep timed out on the Mac"),
-            (offload.CommandOutput(124, "", "floor sweep timed out"),
+            (offload.CommandOutput(0, "rc=124\n", "floor sweep timed out"),
              "floor sweep timed out on the Mac. Mac floor cleanup is unconfirmed"),
             (offload.COMMAND_TIMED_OUT, "floor sweep timed out after 9 s. Mac floor cleanup is unconfirmed"),
             (offload.COMMAND_COULD_NOT_START, "floor sweep could not start"),
+            (offload.CommandOutput(0, "", ""), "floor sweep returned no valid status. Mac floor cleanup is unconfirmed"),
         ):
             errors = io.StringIO()
             with (self.subTest(cause=cause),
@@ -190,14 +191,14 @@ class FloorSweepTests(unittest.TestCase):
                 probe.assert_called_once()
 
     def test_recheck_failure_keeps_the_disk_exclusion(self) -> None:
-        with (mock.patch.object(self.controller, "capture", return_value=offload.CommandOutput(0, "", "")),
+        with (mock.patch.object(self.controller, "capture", return_value=offload.CommandOutput(0, "rc=0\n", "")),
               mock.patch.object(offload, "probe_mac", return_value=offload.UNAVAILABLE_PROBE)):
             self.assertEqual(self.sweep(), offload.SweepFailed("Mac disk reading failed after the floor sweep"))
 
     def test_a_sweep_error_allows_the_step_when_the_fresh_read_meets_the_minimum(self) -> None:
         errors = io.StringIO()
         with (mock.patch.object(self.controller, "capture",
-                  return_value=offload.CommandOutput(7, "mac_floor_cleanup=complete\n", "cannot remove old output")),
+                  return_value=offload.CommandOutput(0, "mac_floor_cleanup=complete\n\nrc=7\n", "cannot remove old output")),
               mock.patch.object(offload, "probe_mac", return_value=offload.ProbeSnapshot(120, "fake-mac")) as probe,
               redirect_stderr(errors)):
             self.assertEqual(self.sweep(), offload.MacDiskReady(120))
@@ -444,7 +445,7 @@ class FloorSweepCommandTests(OffloadCommandFixture):
                 _ = process.communicate(timeout=20)
         self.assertEqual(process.returncode, 128 + signal.SIGTERM, output)
         self.assertNotIn("mac_test: floor sweep", output)
-        self.assertFalse(self.claim_file.exists())
+        self.assertFalse(self.claim_file.exists(), output)
         locks = list(self.state_directory.glob("floor-sweep-*.lock"))
         self.assertEqual(len(locks), 1)
         for path in [*locks, state_lock]:
