@@ -3683,6 +3683,12 @@ placement_once() {
     fi
     if [[ -n "${PINNED_TARGET:-}" ]]; then
         placement_args+=(--target "$PINNED_TARGET")
+        if [[ "$PINNED_TARGET" == hana-gpu ]]; then
+            local gpu_flag
+            for ((gpu_flag = 0; gpu_flag < ${#GPU_RUN_FLAGS[@]}; gpu_flag += 2)); do
+                [[ "${GPU_RUN_FLAGS[gpu_flag]}" != --region ]] || placement_args+=(--region "${GPU_RUN_FLAGS[gpu_flag+1]}")
+            done
+        fi
     elif [[ "${STEP_FORCE_MAC:-0}" != 0 ]]; then
         placement_args+=(--target mac)
     fi
