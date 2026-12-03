@@ -314,16 +314,20 @@ if(orgSwitch && orgView){{
  async function loadOrgChart(){{
   clearTimeout(orgTimer);
   const read=++orgRead;
+  const current=()=>read===orgRead && !orgDrag && !orgSaves && orgShown();
   const query=new URLSearchParams({{'{CHART_QUERY}':'1'}});
   if(orgPerson) query.set('{PERSON_QUERY}',orgPerson);
   try{{
    const response=await fetch(actionPath+'?'+query,{{cache:'no-store',signal:listRequestSignal()}});
    if(!response.ok) throw new Error('HTTP '+response.status);
    const markup=await response.text();
-   if(read===orgRead && !orgDrag && !orgSaves && orgShown()) applyOrgChart(markup);
+   if(current()) applyOrgChart(markup);
   }}catch(_){{
-   if(read===orgRead && !orgView.firstElementChild)
-    orgView.innerHTML='<p class="org-failure" role="status">The org chart could not be read. It tries again.</p>';
+   if(current()){{
+    orgView.querySelector('.org-queue,.org-failure')?.remove();
+    const part=orgPerson ? 'queue' : 'org chart';
+    orgView.insertAdjacentHTML('beforeend','<p class="org-failure" role="status">The '+part+' could not be read. It tries again.</p>');
+   }}
   }}finally{{
    if(read===orgRead && orgShown()) orgTimer=setTimeout(()=>{{
     if(orgDrag || orgSaves) orgTimer=setTimeout(loadOrgChart,1000); else void loadOrgChart();
@@ -336,7 +340,7 @@ if(orgSwitch && orgView){{
   try{{localStorage.setItem('studio-org-person',person);}}catch(_){{}}
   for(const node of orgView.querySelectorAll('[data-org-person]'))
    node.setAttribute('aria-expanded',String(node.dataset.orgPerson===person));
-  if(!person) orgView.querySelector('.org-queue')?.remove();
+  orgView.querySelector('.org-queue,.org-failure')?.remove();
   void loadOrgChart();
  }}
  function orgPlaces(list){{
