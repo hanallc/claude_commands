@@ -47,6 +47,7 @@ from scripts.lib.user_zone import shown_time, user_zone, zone_label
 from scripts.message import send_budget, send_result, session_send
 from scripts.production import issues, list_exchange, new_item_answer
 from scripts.production import delivery_state, goal, investigation, queue_order, record_store, repeat_rule, session_pane, staff
+from scripts.production import update_registration
 from scripts.review_links import list_draft, new_item_dialog, page_frame, question_path, question_record
 from scripts.review_links.review_items import LegacyValidationLog, ValidationLogStart
 
@@ -4093,13 +4094,13 @@ _QUESTION_CLOSE_REFUSAL = "Only the asker can close this question."
 def _require_question_move(item: ListItem, move: QuestionMove, state: ItemState) -> None:
     if state is ItemState.ANSWERED and state is not item.state and not _is_question_type(item):
         raise ListError("Only a question can be Answered.")
-    if (move is QuestionMove.ASKER_CLOSE and ItemMark.NEEDS_ME in item.marks and _is_question_type(item)
-            and (item.question_kind, item.state) != (QuestionItemKind.TO_NATE, ItemState.NEW)):
-        raise ListError("Clear the Needs me mark before you close this question.")
     if (isinstance(kind := item.question_kind, QuestionItemKind) and state is not item.state
             and (kind, item.state, move, state) not in _QUESTION_TRANSITIONS):
         raise ListError("Close a question only from New or Working state." if move is QuestionMove.ASKER_CLOSE
                         else "You cannot set a question's state directly.")
+    if (move is QuestionMove.ASKER_CLOSE and ItemMark.NEEDS_ME in item.marks and _is_question_type(item)
+            and (item.question_kind, item.state) != (QuestionItemKind.TO_NATE, ItemState.NEW)):
+        raise ListError("Clear the Needs me mark before you close this question.")
 
 
 def _move_question(item: ListItem, move: QuestionMove, state: ItemState, moment: datetime,
@@ -7471,24 +7472,44 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
           schedule_scope: ScheduleScope = ScheduleScope.UNSPECIFIED,
           expected_schedule: ScheduleExpectation | UseCurrentSchedule = UseCurrentSchedule.AT_WRITE) -> ListItem:
     _validate_closing_words(words)
+    question_to_withdraw = ""
+    if isinstance(assigned_to, ListCloseCaller) and not (isinstance(notice, PageItemNotice) and notice.action == "remove"):
+        current = load(keeper, identity)
+        if current.question_kind is QuestionItemKind.TO_NATE and (native := question_item_exchanges(current)):
+            prompt = _native_prompt(native)
+            if prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN:
+                question_to_withdraw = prompt.source_key
+
     def edit(item: ListItem, moment: datetime) -> ListItem:
         if isinstance(item.question_kind, QuestionItemKind):
             if isinstance(notice, PageItemNotice) and notice.action == "remove":
                 raise ListError("You cannot close a question from the Studio.")
-            if item.question_kind is not QuestionItemKind.TO_NATE or not isinstance(assigned_to, ListCloseCaller):
-                raise ListError(_QUESTION_CLOSE_REFUSAL)
-            caller = assigned_to.member
+            if item.question_kind is QuestionItemKind.FROM_NATE:
+                raise ListError("A question from nate cannot be closed this way.")
             native = question_item_exchanges(item)
-            if not native or (_native_prompt(native).asker != caller.id
-                              and (caller.kind != "producer" or item.producer != caller.id)):
-                raise ListError(_QUESTION_CLOSE_REFUSAL)
+            refusal = ("Only the asker or the item's producer can close this New question."
+                       if item.state is ItemState.NEW else _QUESTION_CLOSE_REFUSAL)
+            if not native or not isinstance(assigned_to, ListCloseCaller):
+                raise ListError(refusal)
+            caller = assigned_to.member
+            prompt = _native_prompt(native)
+            saved_close = item.state is ItemState.CLOSED and item.closing_words == words
+            producer_close = (caller.kind == "producer" and item.producer == caller.id
+                              and (item.state is ItemState.NEW or saved_close))
+            if prompt.asker != caller.id and not producer_close:
+                raise ListError(refusal)
             _require_question_move(item, QuestionMove.ASKER_CLOSE, ItemState.CLOSED)
+            if ((question_to_withdraw or prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN)
+                    and prompt.source_key != question_to_withdraw):
+                raise ListError("The source question changed. Try the close again.")
         elif isinstance(assigned_to, ListCloseCaller) and not assigned_to.all_items:
             caller = assigned_to.member
             if caller.kind != "producer" or item.producer != caller.id:
                 if caller.kind != "producer":
                     raise ListError("the current session must be a producer")
                 raise ListError(f"{identity} is assigned to another producer. A producer can change only its own items.")
+        if question_to_withdraw and item.question_kind is not QuestionItemKind.TO_NATE:
+            raise ListError("The source question changed. Try the close again.")
         schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
         if isinstance(schedule, ScheduledSeries):
             return replace(item, schedule=schedule)
@@ -7509,8 +7530,21 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
         return FieldChange("Closed", {"closing_words": words})
 
     producer_access = AllItems.INCLUDED if isinstance(assigned_to, ListCloseCaller) else assigned_to
-    return _record_decision(_change(keeper, identity, edit, close_event, source, unread=False, page_action=notice,
-                                    assigned_to=producer_access, question_move=QuestionMove.ASKER_CLOSE)).item
+    if question_to_withdraw:
+        _, owner, filename = question_to_withdraw.split("/", 2)
+        withdrawal = update_registration.filed_question_withdrawal(staff_id(owner, "question owner"), filename)
+    else:
+        withdrawal = nullcontext()
+    try:
+        with withdrawal as withdraw:
+            result = _change(keeper, identity, edit, close_event, source, unread=False, page_action=notice,
+                             assigned_to=producer_access, question_move=QuestionMove.ASKER_CLOSE)
+            if withdraw is not None and result.item.state is ItemState.CLOSED:
+                withdraw()
+                result = replace(result, item=load(keeper, identity))
+    except update_registration.RegistrationFailure as error:
+        raise ListError(str(error)) from error
+    return _record_decision(result).item
 
 
 def _record_decision(edit: ListEdit) -> ListEdit:

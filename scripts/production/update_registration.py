@@ -2415,12 +2415,18 @@ def write_selected_item(selected: OpenItemRecord, production: QuestionScope, act
                         change: Callable[[OutstandingItem, datetime], None], *, close: bool = False,
                         history: Callable[[Path, OutstandingItem, datetime], None] | None = None) -> OutstandingItem:
     """Write one selected Question or reminder under its owner's lock."""
+    return _write_selected_item(selected, production.zone, action, change, close=close, history=history)
+
+
+def _write_selected_item(selected: OpenItemRecord, zone: ZoneInfo, action: QuestionAction,
+                         change: Callable[[OutstandingItem, datetime], None], *, close: bool,
+                         history: Callable[[Path, OutstandingItem, datetime], None] | None) -> OutstandingItem:
     path = state_root() / "outstanding" / f"{selected.owner}.json"
     suffix = ".answered.jsonl" if action == "answer" else ".history.jsonl"
     retained_history = (nullcontext() if history is None
                         else record_store.keep_file_on_error(path.with_suffix(suffix)))
     with outstanding_lock(path), retained_history:
-        now = datetime.now(production.zone)
+        now = datetime.now(zone)
         if isinstance(selected, QuestionRecord):
             with _question_number_lock(selected.owner):
                 current = current_open_question(selected, action)
@@ -2493,6 +2499,17 @@ def act_on_question(production: QuestionScope, selector: str | ByQuestionKey, ac
         row = identities.record.by_id(selected.owner)
         name = row.name if row is not None else str(selected.owner)
         title = selected.item["text"]
+
+        def record_asker(item: OutstandingItem) -> None:
+            if isinstance(selected, QuestionRecord):
+                scope = production if selected.owner == production.owner.id else question_scope(selected.owner, identities.record)
+                item["asked_by"] = question_member(scope, item, identities).id
+
+        if action == "withdraw":
+            _withdraw_selected_item(selected, production.zone, record_asker)
+            adopt_state()
+            report(action, "ok", f"{name}: {title}")
+            return _NO_QUESTION_RELAY
         if action in ("reply", "followup") and not isinstance(selected, QuestionRecord):
             raise RegistrationFailure(action, f"{title}: the selected item is a reminder")
         if action == "reply":
@@ -2506,10 +2523,8 @@ def act_on_question(production: QuestionScope, selector: str | ByQuestionKey, ac
         def change(item: OutstandingItem, now: datetime) -> None:
             nonlocal followup_relay
             match action:
-                case "answer" | "withdraw":
-                    if isinstance(selected, QuestionRecord):
-                        scope = production if selected.owner == production.owner.id else question_scope(selected.owner, identities.record)
-                        item["asked_by"] = question_member(scope, item, identities).id
+                case "answer":
+                    record_asker(item)
                 case "mark-important":
                     mark_item_important(item, now)
                 case "followup":
@@ -2525,15 +2540,10 @@ def act_on_question(production: QuestionScope, selector: str | ByQuestionKey, ac
                                                        recipient=recipient)
                     item["waiting_why"] = review_events.require_waiting_why(words)
 
-        def record_result(path: Path, item: OutstandingItem, now: datetime) -> None:
-            if action == "answer":
-                record_answer(path, name, item, now)
-            else:
-                record_question_history(path, [item], now, withdrawn=True)
-
-        close = action in ("answer", "withdraw")
+        close = action == "answer"
         updated = write_selected_item(selected, production, action, change, close=close,
-                                      history=record_result if close else None)
+                                      history=(lambda path, item, now: record_answer(path, name, item, now))
+                                      if close else None)
         adopt_state()
         if action == "followup":
             return followup_relay
@@ -2563,6 +2573,32 @@ def withdraw(production: QuestionScope, words: str | ByQuestionKey, *, identitie
     """Remove one selected item without an answer or relay."""
     identities = identities if identities is not None else QuestionStaff.read()
     _ = act_on_question(production, words, "withdraw", identities)
+
+
+def _withdraw_selected_item(selected: OpenItemRecord, zone: ZoneInfo,
+                            record_asker: Callable[[OutstandingItem], None]) -> None:
+    def history(path: Path, item: OutstandingItem, now: datetime) -> None:
+        record_question_history(path, [item], now, withdrawn=True)
+
+    _ = _write_selected_item(selected, zone, "withdraw", lambda item, now: record_asker(item),
+                             close=True, history=history)
+
+
+@contextmanager
+def filed_question_withdrawal(owner: staff.StaffId, filename: str) -> Generator[Callable[[], None]]:
+    """Keep the source locked while the List saves its closing words."""
+    with outstanding_lock(outstanding_path_for_owner(owner)):
+        members = staff.snapshot()
+        document = record_store.local_document(members.by_id(owner))
+        paths = [path for path in _known_question_paths(owner, document=document, strict=True) if path.name == filename]
+        records = selected_question_records(paths, (), None, owner=owner)
+        if len(records) != 1 or "review_submission" in records[0].item:
+            raise RegistrationFailure("withdraw", f"Cannot find one source question for {owner}/{filename}.")
+        selected, = records
+        if selected.status == "closed":
+            yield lambda: _file_list_exchange(selected, members)
+        else:
+            yield lambda: _withdraw_selected_item(selected, user_zone(), lambda item: item.update(asked_by=selected.asker))
 
 
 def followup(production: QuestionScope, text: str | ByQuestionKey, words: str, *,

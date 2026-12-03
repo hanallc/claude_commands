@@ -3306,8 +3306,11 @@ Replies on Changes, Bugs, and Investigations keep the ordinary List workflow.
 A question to Nate starts in **New** with the **Needs me** mark and appears under **Questions**.
 **Answer question** opens the answer window in the item.
 After Nate answers, the item shows **Working** until it closes.
-The asker or the item's producer can use `the_list close` on a **New** or **Working** question to Nate.
+The asker or the item's producer can use `the_list close` on a **New** question to Nate.
+Only the asker can close a **Working** question to Nate.
 Clear the **Needs me** mark before you close a **Working** question.
+The command withdraws an open source question and saves the given words on the List item.
+Repeat the close with the same words to keep the saved close.
 A filing that brings a closed original question with no open exchange closes a **Working** question to Nate.
 A question Nate sends from **New item** starts in **Working**.
 Send and restart recovery file the question with the stable request key from the locked submission.
