@@ -676,6 +676,11 @@ class AwsGatePlacementTests(unittest.TestCase):
                     _ = fixture.run_pass()
                     self.assertEqual(fixture.server.current_assignments, {})
                     self.assertNotIn(request.episode, fixture.server.reservations)
+                    view, = fixture.server.handle_request(wire.ViewRequest())
+                    assert isinstance(view, wire.ViewReply), view
+                    row = next(row for row in view.reading.view.waiting if row.pid == request.owner.pid)
+                    self.assertIn("natedev: waiting for the claude-aws answer",
+                                  memory_feed.waiting_candidate_reasons(row))
 
                     if answer == "aws":
                         if pending == "reading":

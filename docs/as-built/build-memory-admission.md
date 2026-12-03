@@ -691,6 +691,7 @@ A local step shows `natedev or Mac`, `natedev only`, or `natedev only (Mac state
 `MacRoutes.fit()` in `target_availability.py` gives the Mac answer, and `memory_feed.local_runs_on()` makes the line.
 A waiting row with several candidates shows each candidate's reason in its note and hover.
 The feed reads the published placement evidence and uses the local memory decision only for a candidate with the `local` provider.
+When natedev must wait for an AWS answer, the row shows that wait as the reason for natedev.
 For example, the row shows `natedev: memory pressure · mac: busy` when both conditions apply.
 When a current Mac assignment blocks a candidate with an overlapping scope, the candidate names the run that holds the assignment.
 The reason marks cleanup when the submitting owner has ended or the final report shows pending cleanup.
