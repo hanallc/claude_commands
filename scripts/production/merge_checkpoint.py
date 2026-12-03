@@ -2604,17 +2604,16 @@ class BatchResumeRecord:
             return
         try:
             saved = saved_batch_rows(self.path.read_text(encoding="utf-8"))
+            if saved.text != self.checkpoint_rows() or not saved.pending_without_drop():
+                return
+            production = self.checkpoints[0].production
+            published = fetch_gate_base(production, "batch")
+            if not saved.has_published_checkpoint(production.checkout, published):
+                self.retire()
         except FileNotFoundError:
             return
-        except (OSError, ValueError) as error:
-            checkpoint_gate.report("batch", "warning", f"{self.path}: could not read the batch record ({error})")
-            return
-        if saved.text != self.checkpoint_rows():
-            return
-        state = batch_merge_state(saved.suffix)
-        if (isinstance(state, (LegacyBatchMerge, InFlightBatchMerge))
-                or isinstance(state, PendingGateBatch) and isinstance(state.dropped_commit, NoBatchDrop)):
-            self.retire()
+        except (OSError, ValueError, checkpoint_gate.Stop) as error:
+            checkpoint_gate.report("batch", "warning", f"{self.path}: could not check the batch record ({error})")
 
 
 class BatchStopNotice(NamedTuple):
@@ -3154,17 +3153,6 @@ def batch_resume_path(production: ProductionDocument) -> Path:
     return checkpoint_record_path(production, filename, "batch")
 
 
-def retire_matching_stopped_batch(requests: tuple[MergeRequest, ...]) -> None:
-    """Under the merge lock, retire a pending record for these exact rows."""
-    try:
-        path = batch_resume_path(requests[0].production)
-        if path.exists():
-            resolved = tuple(resolved_checkpoint(request) for request in requests)
-            BatchResumeRecord(path, resolved, ()).retire_after_stop()
-    except (OSError, ValueError, checkpoint_gate.Stop) as error:
-        checkpoint_gate.report("batch", "warning", f"could not check the batch record after stopping ({error})")
-
-
 def batch_merge_state(suffix: str) -> (
         LegacyBatchMerge | InFlightBatchMerge | PendingGateBatch | GreenGateBatch | InvalidBatchMerge):
     saved_drop = rf"(?:dropped\t({MERGE_TARGET_ID.pattern})\n(?:drop-detail\t([^\n]+)\n)?)?"
@@ -3186,6 +3174,14 @@ class SavedBatchRows(NamedTuple):
     text: str
     commits: frozenset[str]
     suffix: str
+
+    def pending_without_drop(self) -> bool:
+        state = batch_merge_state(self.suffix)
+        return (isinstance(state, (LegacyBatchMerge, InFlightBatchMerge))
+                or isinstance(state, PendingGateBatch) and isinstance(state.dropped_commit, NoBatchDrop))
+
+    def has_published_checkpoint(self, checkout: Path, published: str) -> bool:
+        return any(batch_ancestor(checkout, commit, published) for commit in self.commits)
 
 
 def saved_batch_rows(data: str) -> SavedBatchRows:
@@ -3367,7 +3363,10 @@ def batch_resume_record(production: GateProduction, requests: tuple[MergeRequest
         saved = ""
     saved_rows = saved_batch_rows(saved)
     if saved_rows.text and saved_rows.text != rows:
-        raise Refusal("the queued batch arguments or checkpoint commits changed; resend the original batch")
+        if not saved_rows.pending_without_drop() or saved_rows.has_published_checkpoint(checkout, published):
+            raise Refusal("the queued batch arguments or checkpoint commits changed; resend the original batch")
+        path.unlink()
+        checkpoint_gate.report("batch", "retired", "the stale batch record has no green tip, saved drop, or published row")
     matching_rows = saved_rows.text == rows
     if matching_rows:
         state = batch_merge_state(saved_rows.suffix)
@@ -3899,17 +3898,12 @@ def main() -> int:
             parser.error("--batch is separate from positional item arguments")
         requests: tuple[MergeRequest, ...] = ()
         try:
-            with checkpoint_stop_signal():
-                requests = batch_requests(batch, cast(str, args.production), cast(str, args.daily_limit_words))
-                production = requests[0].production
-                with merge_lock(production.checkout, production.name):
-                    try:
-                        owners = [f"{item.unit.name} {item.phase}" for item in requests]
-                        with land_runs.landing([item.commit for item in requests], owners):
-                            return run_batch(requests)
-                    except BatchStopped:
-                        retire_matching_stopped_batch(requests)
-                        raise
+            requests = batch_requests(batch, cast(str, args.production), cast(str, args.daily_limit_words))
+            production = requests[0].production
+            owners = [f"{item.unit.name} {item.phase}" for item in requests]
+            with (checkpoint_stop_signal(), merge_lock(production.checkout, production.name),
+                  land_runs.landing([item.commit for item in requests], owners)):
+                return run_batch(requests)
         except (Refusal, staff.StaffRefused, OSError, ValueError, checkpoint_gate.Stop) as error:
             checkpoint_gate.report("input", "failed", str(error))
             return 1

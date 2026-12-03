@@ -1262,7 +1262,9 @@ A batch can contain one item.
    Refuse the batch and name the item if it cannot resolve to a commit.
    Record each item's argument line and resolved commit in Git's internal directory, in batch order.
    Normalize shell quoting and keep the argument order.
-   Refuse a resend unless it matches the full saved row list in order.
+   If the rows differ, retire a stale record under the merge lock and start the new batch.
+   A record is stale if it has no green tip, no saved drop, and no checkpoint on the refreshed origin merge branch.
+   For other records, refuse a resend unless it matches the full saved row list in order.
 4. Resume a push only when the batch record names `green\t<tested commit>` and the clean gate holds that commit.
    Identify unpublished checkpoint merges by their subjects and second parents.
    Otherwise, start the gate at the showrunner's current merge branch tip and merge and test the pending rows again.
@@ -1273,7 +1275,7 @@ A batch can contain one item.
    Retest if main changes the push tip, except for settings-only main moves.
    Fast-forward the showrunner checkout only after a push and only when the checkout is clean and its tip is an ancestor.
 7. Complete each item's branch cleanup, receipt, review record, scratch cleanup and director result.
-   Retire the batch record after completion, or after a stop with no green tip or saved drop.
+   Retire the batch record after completion or after a stop that leaves a stale record.
    Keep a green record after a failed push so the same gate can resume it.
    If record removal fails, report a warning and continue.
 
