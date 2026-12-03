@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from email.utils import format_datetime
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import tarfile
 import json
 import os
@@ -22,6 +23,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import tomllib
 from typing import BinaryIO, Literal, cast, final, override
 import unittest
@@ -900,23 +902,47 @@ elif name == 'cargo':
         first, second, third = (root / name for name in ('first', 'second', 'third'))
         for folder in (first, second, third):
             folder.mkdir(parents=True)
-        roots = ('/nix/store/fixture-b', '/nix/store/fixture-a')
-        changed = ('/nix/store/fixture-c',)
+        roots = ('/nix/store/' + 'b' * 32 + '-fixture-b', '/nix/store/' + 'a' * 32 + '-fixture-a')
+        changed = ('/nix/store/' + 'c' * 32 + '-fixture-c',)
+        public = '/nix/store/' + 'd' * 32 + '-public'
+        other_public = '/nix/store/' + 'f' * 32 + '-other-public'
+        public_answers = {'/' + 'd' * 32 + '.narinfo', '/' + 'f' * 32 + '.narinfo'}
+        queries: list[str] = []
+
+        class NarinfoHandler(BaseHTTPRequestHandler):
+            def do_HEAD(self) -> None:
+                queries.append(self.path)
+                self.send_response(200 if self.path in public_answers else 404)
+                self.end_headers()
+
+        server = self.enterContext(HTTPServer(('127.0.0.1', 0), NarinfoHandler))
+        serves = Thread(target=server.serve_forever)
+        serves.start()
+        self.addCleanup(serves.join)
+        self.addCleanup(server.shutdown)
         cache = root / trial.CLOSURE_CACHE
         entry = cache / trial.closure_root_key(roots)
         shared = entry / 'closure.export'
-        with mock.patch.object(subprocess, 'run', side_effect=write_fixture_closure) as export:
-            checksum = trial.cache_closure_export(first, 'nix-store', roots, {})
-            self.assertEqual(trial.cache_closure_export(second, 'nix-store', (*reversed(roots), roots[0]), {}), checksum)
+        with (mock.patch.object(trial, 'PUBLIC_NIX_CACHE', f'http://127.0.0.1:{server.server_port}'),
+              mock.patch.object(subprocess, 'run', side_effect=write_fixture_closure) as export):
+            first_paths = trial.classify_closure_paths(first, (*roots, public))
+            checksum = trial.cache_closure_export(first, 'nix-store', first_paths.export_paths, {})
+            second_paths = trial.classify_closure_paths(second, (*reversed(roots), roots[0], public, other_public))
+            self.assertEqual(trial.cache_closure_export(second, 'nix-store', second_paths.export_paths, {}), checksum)
+            self.assertEqual(first_paths.public_paths, (public,))
+            self.assertEqual(second_paths.public_paths, (public, other_public))
+            self.assertCountEqual(queries, [
+                '/' + 'a' * 32 + '.narinfo', '/' + 'b' * 32 + '.narinfo', *public_answers,
+            ])
             export.assert_called_once()
             assert export.call_args is not None
             self.assertEqual(export.call_args.args, (['nix-store', '--export', *sorted(roots)],))
             self.assertEqual((entry / 'sha256').read_text(), checksum + '\n')
             self.assertEqual(shared.stat().st_nlink, 3)
-            for folder in (first, second):
+            for folder, paths in ((first, first_paths), (second, second_paths)):
                 closure = folder / 'closure.export'
                 self.assertTrue(closure.samefile(shared))
-                trial.write_json(folder / 'closure.json', {'roots': list(roots)})
+                trial.write_json(folder / 'closure.json', {'roots': [*roots, *paths.public_paths], **asdict(paths)})
                 trial.write_json(folder / 'manifest.json', {'trial': folder.name, 'schema': 2, 'toolchain_source': 'nix',
                                  'state': 'prepared', 'sha256': {'closure.export': checksum}})
                 trial.remove_run_inputs(folder, 1, trial.validate_prepared(folder).identity)
@@ -1455,7 +1481,8 @@ elif name == 'cargo':
                     return '/nix/store/fixture-vulkan-tools'
                 return '/nix/store/fixture-system' if 'gpu-trial.nix' in argv[-1] else '/nix/store/fixture-rust'
             if argv[0] == 'nix-store':
-                return '/nix/store/fixture-system\n/nix/store/fixture-runtime\n/nix/store/fixture-rust'
+                return '\n'.join('/nix/store/' + character * 32 + '-fixture-' + name
+                                 for character, name in (('a', 'system'), ('b', 'runtime'), ('c', 'rust')))
             if 'command -v "$1"' in argv:
                 return argv[-1]
             if argv[0] == '/nix/store/fixture-rust/bin/cargo' and '--version' in argv:
@@ -1510,6 +1537,7 @@ elif name == 'cargo':
 
         with (mock.patch.object(trial, 'checked', side_effect=checked),
               mock.patch.object(subprocess, 'run', side_effect=execute),
+              mock.patch.object(trial, 'public_narinfo_exists', return_value=False),
               mock.patch.object(trial, 'scan_toolchain_wrappers'),
               mock.patch('shutil.which', side_effect=tool_path),
               mock.patch.dict(os.environ, {'CARGO_HOME': str(cache)})):
@@ -1940,6 +1968,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         for name in ('source.tar', 'runtime.env', 'gpu-trial.nix', 'closure.json', 'request.json', 'gpu_trial_wrapper.py',
                      'hana-tests.tar.zst', 'closure.export'):
             _ = (self.folder / name).write_text('fixture ' + name)
+        trial.write_json(self.folder / 'closure.json', {'roots': ['/nix/store/fixture-system']})
         (self.folder / 'cargo-home').mkdir()
         trial.write_json(self.folder / 'inventory.json', {'tests': [{'binary': 'fixture', 'test': 'test'}]})
         manifest: dict[str, object] = {'schema': 2, 'toolchain_source': 'nix', 'state': 'prepared', 'trial': self.folder.name, 'commit': 'a' * 40,
@@ -3716,6 +3745,10 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         override_fixture_settings(conf.path('cloud_gate'),
             f'expiry_schedule_minutes={schedule}\nexpiry_timeout_s={timeout}\ngpu_size_trial.progress_seconds={progress_seconds}')
         self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
+        public_paths = ['/nix/store/' + 'a' * 32 + '-public-a', '/nix/store/' + 'b' * 32 + '-public-b']
+        closure = self.folder / 'closure.json'
+        trial.write_json(closure, {'roots': ['/nix/store/fixture-system', *public_paths], 'public_paths': public_paths})
+        trial.mapping(self.fake.manifest['sha256'])['closure.json'] = trial.digest(closure)
         _ = (self.folder / 'cargo-home/dependency').write_text('fixture crate')
         self.fake.session_token = base64.b64encode(Random(0).randbytes(990)).decode()
         code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
@@ -3794,15 +3827,28 @@ elif name == 'sha256sum':
         status = subprocess.run([os.environ['FIXTURE_SHA256SUM'], *args], input=checksum, text=True).returncode
 elif name == 'tar':
     status = subprocess.run([os.environ['FIXTURE_TAR'], *args]).returncode
+elif name == 'nix':
+    paths = json.loads(os.environ['FIXTURE_PUBLIC_PATHS'])
+    assert args[:5] == ['--extra-experimental-features', 'nix-command', 'copy', '--from', 'https://cache.nixos.org']
+    assert args[5:11] == ['--option', 'trusted-public-keys', os.environ['FIXTURE_PUBLIC_KEY'],
+                          '--option', 'require-sigs', 'true']
+    assert args[11:] == ['--', *paths]
+    status = int(failure == 'substitute')
 elif name == 'nix-store':
-    assert args == ['--import'] and sys.stdin.buffer.read() == b'fixture closure.export'
+    if failure == 'substitute':
+        paths = json.loads(os.environ['FIXTURE_PUBLIC_PATHS'])
+        assert args == ['--check-validity', '--print-invalid', *paths]
+        print(paths[-1])
+        event = 'check public paths'
+    else:
+        assert args == ['--import'] and sys.stdin.buffer.read() == b'fixture closure.export'
 elif name == 'reboot' and failure == 'reboot':
     status = 77
 with Path(os.environ['FIXTURE_BOOT_LOG']).open('a') as log:
     print(event, file=log)
 sys.exit(status)
 """
-        for name in ('systemd-run', 'curl', 'sha256sum', 'tar', 'nix-store', 'switch-to-configuration', 'reboot'):
+        for name in ('systemd-run', 'curl', 'sha256sum', 'tar', 'nix', 'nix-store', 'switch-to-configuration', 'reboot'):
             command = tools / name
             _ = command.write_text('#!' + sys.executable + '\n' + fake)
             command.chmod(0o700)
@@ -3810,7 +3856,8 @@ sys.exit(status)
         curl_calls = self.root / 'curl-calls'
         environment = {**os.environ, 'FIXTURE_BOOT_LOG': str(commands), 'FIXTURE_CURL_CALLS': str(curl_calls),
                        'FIXTURE_DOWNLOADS': str(downloads), 'FIXTURE_SHA256SUM': checksum_command,
-                       'FIXTURE_TAR': tar_command}
+                       'FIXTURE_TAR': tar_command, 'FIXTURE_PUBLIC_PATHS': json.dumps(public_paths),
+                       'FIXTURE_PUBLIC_KEY': trial.PUBLIC_NIX_KEY}
         bootstrap = bootstrap.replace('/nix/store/fixture-system/bin/switch-to-configuration',
                                       shlex.quote(str(tools / 'switch-to-configuration')))
         result = subprocess.run(['sh'], input=bootstrap, capture_output=True, text=True, timeout=5,
@@ -3820,7 +3867,7 @@ sys.exit(status)
         self.assertEqual(commands.read_text().splitlines(), [
             'systemd-run', 'progress boot', 'download payload.tar', 'check payload.tar', 'tar',
             'download source.tar', 'check source.tar', 'download cargo-home.tar', 'check cargo-home.tar', 'tar',
-            'download closure.export', 'check closure.export', 'progress import', 'nix-store',
+            'download closure.export', 'check closure.export', 'nix', 'progress import', 'nix-store',
             'progress reboot', 'switch-to-configuration', 'reboot',
         ])
         self.assertEqual((root / 'source.tar').read_bytes(), (self.folder / 'source.tar').read_bytes())
@@ -3835,6 +3882,7 @@ sys.exit(status)
         for failure, status, step, line in (('payload', 1, 'start failed', 'Download GPU payload failed'),
                 ('checksum', 23, 'start failed', checksum_failure),
                 ('checksum-bytes', 23, 'start failed', 'Checksum failed at fixture'),
+                ('substitute', 1, 'start failed', 'GPU public substitute failed for ' + public_paths[-1]),
                 ('reboot', 77, 'reboot', '')):
             with self.subTest(failure=failure):
                 failed_root = self.root / f'guest-{failure}'
@@ -3850,6 +3898,9 @@ sys.exit(status)
                     self.assertNotIn('progress start failed', events)
                 else:
                     self.assertEqual(events[-1], 'progress start failed')
+                if failure == 'substitute':
+                    self.assertEqual(events[-3:], ['nix', 'check public paths', 'progress start failed'])
+                    self.assertNotIn('nix-store', events)
                 progress = trial.read_json(failed_root / 'progress.json')
                 self.assertEqual((progress['step'], progress['line']), (step, line))
 

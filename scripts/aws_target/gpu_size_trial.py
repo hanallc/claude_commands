@@ -9,6 +9,7 @@ import argparse
 import base64
 import inspect
 from collections.abc import Callable, Generator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack, redirect_stdout, suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
@@ -17,6 +18,8 @@ from email.utils import parsedate_to_datetime
 import fcntl
 from functools import cache
 import hashlib
+from http.client import HTTPResponse
+from io import BytesIO
 import json
 import math
 import os
@@ -32,7 +35,9 @@ from tempfile import TemporaryDirectory
 import time
 import tomllib
 from typing import cast, final, Literal
+from urllib.error import HTTPError
 from urllib.parse import quote
+from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from scripts.aws_target import cloud_gate, ledger, run_cost, s3_presign
@@ -96,6 +101,10 @@ PREPARED_NAMES = frozenset(('hana-tests.tar.zst', 'closure.export', 'source.tar'
     'gpu_trial_wrapper.py', 'machines', 'prepare.log'))
 RUN_INPUT_NAMES = ('hana-tests.tar.zst', 'closure.export', 'source.tar', 'payload.tar', 'cargo-home')
 CLOSURE_CACHE = '.closure-cache'
+PUBLIC_NIX_CACHE = 'https://cache.nixos.org'
+PUBLIC_NIX_KEY = 'cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY='
+NARINFO_CACHE = 'narinfo.json'
+STORE_PATH_PATTERN = r'/nix/store/([0-9abcdfghijklmnpqrsvwxyz]{32})-[A-Za-z0-9+._?=-]+'
 GPU_TRIAL_ARTIFACT_PREFIX = 'artifacts/gpu-size-trial/'
 GPU_TRIAL_REQUEST_PREFIX = 'requests/gpu-size-trial/'
 GPU_CLOSURE_COPY_PART_BYTES = 1024**3
@@ -708,11 +717,12 @@ def closure_root_key(roots: Sequence[str]) -> str:
 
 
 def is_cached_closure(folder: Path, status: os.stat_result) -> bool:
-    """Check that the trial links to the export for its saved roots."""
+    """Check that the trial links to the export for its saved export paths."""
     cache = folder.parent / CLOSURE_CACHE
     try:
-        roots = string_list(read_json(folder / 'closure.json')['roots'])
-        entry = cache / closure_root_key(roots)
+        closure = read_json(folder / 'closure.json')
+        paths = string_list(closure['export_paths'] if 'export_paths' in closure else closure['roots'])
+        entry = cache / closure_root_key(paths)
         if not stat.S_ISDIR(cache.lstat().st_mode) or not stat.S_ISDIR(entry.lstat().st_mode):
             return False
         return os.path.samestat(status, (entry / 'closure.export').lstat())
@@ -960,20 +970,81 @@ def nix_toolchain(folder: Path, source: Path, environment: Mapping[str, str], *,
     return toolchain
 
 
-def cache_closure_export(folder: Path, nix_store: str, roots: Sequence[str], environment: Mapping[str, str]) -> str:
-    """Publish an export with its checksum and link it into the trial."""
+def closure_cache_directory(folder: Path) -> Path:
+    """Find or create the directory shared by prepared trials."""
     cache = host_trial_folder(folder).parent / CLOSURE_CACHE
     cache.mkdir(mode=0o700, exist_ok=True)
     if not stat.S_ISDIR(cache.lstat().st_mode):
         raise ValueError('The closure cache must be a directory without links')
-    entry = cache / closure_root_key(roots)
+    return cache
+
+
+def public_narinfo_exists(path: str) -> bool:
+    """Check whether the public cache advertises the exact store path."""
+    match = re.fullmatch(STORE_PATH_PATTERN, path)
+    if match is None:
+        raise ValueError(f'Invalid GPU closure store path: {path}')
+    request = Request(f'{PUBLIC_NIX_CACHE}/{match[1]}.narinfo', method='HEAD')
+    try:
+        with cast(HTTPResponse, urlopen(request, timeout=15)) as response:
+            if response.status != 200:
+                raise ValueError(f'Public Nix cache returned HTTP {response.status} for {path}')
+    except HTTPError as error:
+        error.close()
+        if error.code == 404:
+            return False
+        raise ValueError(f'Public Nix cache returned HTTP {error.code} for {path}') from error
+    except OSError as error:
+        raise ValueError(f'Cannot check the public Nix cache for {path}: {error}') from error
+    return True
+
+
+@dataclass(frozen=True)
+class GpuClosurePaths:
+    public_paths: tuple[str, ...]
+    export_paths: tuple[str, ...]
+
+
+def classify_closure_paths(folder: Path, paths: Sequence[str]) -> GpuClosurePaths:
+    """Cache public answers for the store paths in this closure."""
+    cache = closure_cache_directory(folder)
+    answer_file = cache / NARINFO_CACHE
+
+    def read_answers() -> dict[str, bool]:
+        try:
+            saved = read_json(answer_file)
+        except FileNotFoundError:
+            return {}
+        if any(type(value) is not bool for value in saved.values()):
+            raise ValueError('The GPU narinfo cache has an invalid answer')
+        return cast(dict[str, bool], saved)
+
+    ordered = sorted(set(paths))
+    with control_lock(cache):
+        answers = read_answers()
+    missing = [path for path in ordered if path not in answers]
+    if missing:
+        with ThreadPoolExecutor(max_workers=16) as queries:
+            fresh = dict(zip(missing, queries.map(public_narinfo_exists, missing), strict=True))
+        with control_lock(cache):
+            answers = {**read_answers(), **fresh}
+            write_text_atomic(answer_file, json.dumps(answers, sort_keys=True) + '\n', new_file_mode=0o600)
+    return GpuClosurePaths(tuple(path for path in ordered if answers[path]),
+                           tuple(path for path in ordered if not answers[path]))
+
+
+def cache_closure_export(folder: Path, nix_store: str, export_paths: Sequence[str],
+                         environment: Mapping[str, str]) -> str:
+    """Publish an export with its checksum and link it into the trial."""
+    cache = closure_cache_directory(folder)
+    entry = cache / closure_root_key(export_paths)
     name = 'closure.export'
     with control_lock(cache):
         if not os.path.lexists(entry):
             with TemporaryDirectory(dir=cache, prefix='.partial-') as staging:
                 pending = Path(staging)
                 with (pending / name).open('xb') as output:
-                    _ = subprocess.run([nix_store, '--export', *sorted(set(roots))],
+                    _ = subprocess.run([nix_store, '--export', *sorted(set(export_paths))],
                                        stdout=output, check=True, env=environment)
                     output.flush()
                     os.fsync(output.fileno())
@@ -1027,9 +1098,10 @@ def build_system(folder: Path, source: Path, environment: Mapping[str, str], too
                      environment=environment)
     roots = checked([nix_store, '--query', '--requisites', system, str(runtime.resolve()), toolchain], folder,
                     environment=environment).splitlines()
-    checksum = cache_closure_export(folder, nix_store, roots, environment)
+    paths = classify_closure_paths(folder, roots)
+    checksum = cache_closure_export(folder, nix_store, paths.export_paths, environment)
     write_json(folder / 'closure.json', {'system': system, 'toolchain': toolchain,
-                                        'nixpkgs': nixpkgs, 'roots': roots})
+                                        'nixpkgs': nixpkgs, 'roots': roots, **asdict(paths)})
     return BuiltGpuSystem(system, checksum)
 
 
@@ -1801,10 +1873,24 @@ download() {{
         {{ echo "Download GPU $2 failed"; exit 1; }}
     printf '%s  %s\\n' "$3" "$root/$1" | sha256sum -c -
 }}
+substitute_public_paths() {{
+    set --
+    while IFS= read -r path; do
+        set -- "$@" "$path"
+    done < "$root/public-paths"
+    [ "$#" -gt 0 ] || return 0
+    if ! nix --extra-experimental-features nix-command copy --from {PUBLIC_NIX_CACHE} \\
+        --option trusted-public-keys {PUBLIC_NIX_KEY} --option require-sigs true -- "$@" >/dev/null 2>&1; then
+        missing=$(nix-store --check-validity --print-invalid "$@" 2>/dev/null | head -n 1)
+        printf 'GPU public substitute failed for %s\\n' "${{missing:-$1}}"
+        return 1
+    fi
+}}
 trap 'report_start_failure "$?"' EXIT
 boot=$(date +%s)
 progress boot
-{inputs}progress import
+{inputs}[ ! -f "$root/public-paths" ] || substitute_public_paths
+progress import
 import_start=$(date +%s)
 nix-store --import < "$root/closure.export"
 import_end=$(date +%s)
@@ -2620,6 +2706,10 @@ class GpuTrialWorker:
         bucket = gpu_input_bucket(online)
         payload = folder / 'payload.tar'
         payload_names = ['runtime.env', 'gpu-trial.nix', 'closure.json', 'request.json', 'guest.py']
+        closure = read_json(folder / 'closure.json')
+        public_paths = string_list(closure.get('public_paths', []))
+        if any(re.fullmatch(STORE_PATH_PATTERN, path) is None for path in public_paths):
+            raise ValueError('The GPU closure has an invalid public store path')
         manifest = read_json(folder / 'manifest.json')
         mode = nextest_request(manifest)
         standard_spot = isinstance(mode, HanaGpuRequest) and mode.quota_class is ledger.SpotQuotaClass.STANDARD
@@ -2643,6 +2733,11 @@ class GpuTrialWorker:
                     with tarfile.open(fileobj=stream, mode='w') as archive:
                         for name in payload_names:
                             archive.add(folder / name, arcname=name)
+                        if public_paths:
+                            contents = ''.join(path + '\n' for path in public_paths).encode()
+                            member = tarfile.TarInfo('public-paths')
+                            member.size = len(contents)
+                            archive.addfile(member, BytesIO(contents))
                         archive.add(staging / 'manifest.json', arcname='manifest.json')
                     stream.flush()
                     prefix = GPU_TRIAL_REQUEST_PREFIX + str(online['trial'])
