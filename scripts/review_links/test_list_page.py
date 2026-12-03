@@ -713,16 +713,24 @@ if(example.filterOn){
                          "Chrome or Firefox is required to check the Studio view.")
     def test_browser_studio_restores_and_switches_the_org_chart_view(self) -> None:
         item = self.add("Check the Studio view", number=41)
+        _ = self.add("Check the queue", the_list.ItemState.NEW, number=42)
         root = self.root / "reviews"
         markup = self.render_card_fixture(root, include_counts=False).decode()
-        org_markup = org_chart.fragment(root, OWNER.id)
+        org_markup = {person: org_chart.fragment(root, person) for person in ("", OWNER.id)}
         setup = '''<script>
 localStorage.setItem('studio-view','org-chart');
+localStorage.setItem('studio-org-person',OWNER_ID);
 const studioTestFetch=window.fetch.bind(window);
-window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-chart')
- ? Promise.resolve({ok:true,text:async()=>ORG_MARKUP})
- : studioTestFetch(path,options);
-</script>'''.replace('ORG_MARKUP', json.dumps(org_markup).replace('<', r'\u003c'))
+window.fetch=async(path,options)=>{
+ const query=new URL(path,location.href).searchParams;
+ if(!query.has('org-chart')) return studioTestFetch(path,options);
+ if([...query.keys()].some(key=>key!=='org-chart' && key!=='person')) return {ok:false,status:400};
+ const person=query.get('person') || '';
+ if(person===OTHER_ID) return {ok:false,status:503};
+ return {ok:true,text:async()=>(ORG_MARKUP)[person]};
+};
+</script>'''.replace('ORG_MARKUP', json.dumps(org_markup).replace('<', r'\u003c')).replace(
+            'OWNER_ID', json.dumps(OWNER.id)).replace('OTHER_ID', json.dumps(OTHER.id))
         probe = r'''<script>
 (async()=>{
  const failures=[];
@@ -733,20 +741,43 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
   .filter(node=>node.matches('[data-page-top-controls],[data-record-filters],.list-table'));
  const hidden=node=>getComputedStyle(node).display==='none';
  const shown=view=>button(view).getAttribute('aria-pressed')==='true';
+ const read=()=>new Promise(resolve=>setTimeout(resolve,0));
+ const person=id=>chart.querySelector('[data-org-person="'+id+'"]');
+ const snapshot=()=>JSON.stringify({
+  counts:[...chart.querySelectorAll('[data-org-person] .org-count')].map(node=>node.textContent),
+  rows:[...chart.querySelectorAll('[data-org-row]')].map(node=>node.dataset.orgRow)
+ });
  const checkActiveView=view=>check(document.body.dataset.studioActiveView===view,
   'The body names the active view '+view+'.');
  try{
   check(parts.length===3 && parts.every(hidden) && !hidden(chart) && !hidden(button('org-chart')) &&
    shown('org-chart') && !shown('list'),'The saved Org chart hides the List and keeps the switch visible.');
+  await read();
+  const original=chart.firstElementChild, unfiltered=snapshot();
+  check(person(OWNER_ID)?.querySelector('.org-count').textContent==='2' &&
+   chart.querySelectorAll('[data-org-row]').length===2,'The unfiltered chart shows both queue rows.');
   button('list').click();
   check(parts.every(node=>!hidden(node)) && hidden(chart) && shown('list') && !shown('org-chart'),
    'List restores the rows and controls.');
   checkActiveView('list');
+  document.querySelector('[data-filter-row="show"] [data-filter-value="working"]').click();
+  check(document.querySelector('[data-number="42"]').hidden,'The Working filter hides the New List row.');
   button('org-chart').click();
-  await new Promise(resolve=>setTimeout(resolve,0));
+  await read();
   check(parts.every(hidden) && !hidden(chart) && localStorage.getItem('studio-view')==='org-chart',
    'Org chart hides the rows and saves the view.');
   checkActiveView('org-chart');
+  check(chart.firstElementChild!==original && snapshot()===unfiltered,
+   'The filtered List keeps the same counts and queue rows in a fresh chart.');
+  person(OTHER_ID).click();
+  await read();
+  check(!chart.querySelector('.org-queue') && person(OTHER_ID)?.getAttribute('aria-expanded')==='true' &&
+   chart.querySelector('.org-failure[role="status"]')?.textContent.includes('The queue could not be read.'),
+   'A queue read failure clears the previous rows and shows an error for the selected person.');
+  person(OWNER_ID).click();
+  await read();
+  check(snapshot()===unfiltered && !chart.querySelector('.org-failure'),
+   'A successful queue read clears the error.');
   chart.querySelector('.org-num').click();
   check(parts.every(node=>!hidden(node)) && hidden(chart) && shown('list') &&
    localStorage.getItem('studio-view')==='list','An Org chart item link restores the List view.');
@@ -760,7 +791,8 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
   result.textContent=JSON.stringify(failures);parent.document.body.append(result);
  }else await studioTestFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
-</script>'''.replace('ITEM_KEY', json.dumps(list_page.ListRecord(MORTY.id, item).key))
+</script>'''.replace('ITEM_KEY', json.dumps(list_page.ListRecord(MORTY.id, item).key)).replace(
+            'OWNER_ID', json.dumps(OWNER.id)).replace('OTHER_ID', json.dumps(OTHER.id))
         if shutil.which("google-chrome"):
             with self.subTest(browser="Chrome"):
                 self.browser_actions(markup, setup, probe)

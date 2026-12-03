@@ -156,21 +156,34 @@ class OrgChartTests(ListPageFixture):
         self.assertEqual(words, f"Studio: nate started item {dated.number} from your queue.")
 
     def test_fragment_renders_the_open_queue_in_parts(self) -> None:
+        root = self.root / "reviews"
         working = self.item("Bug: Fix the page", ALPHA, the_list.ItemState.WORKING)
+        answered = self.item("Check the new reply", ALPHA, the_list.ItemState.WORKING)
+        _ = list_page.submit(root, urlencode(self.fields(answered, "question", words="Is it ready?")))
+        self.answer_studio_question(answered)
+        answered = the_list.load(MORTY.id, answered.id)
+        self.assertIn(the_list.ItemMark.NEW_ANSWER, answered.marks)
+        self.assertTrue(the_list.unread_answer_ids(answered))
         queued, new = self.item("Queued one", ALPHA), self.item("New one", ALPHA)
         _ = self.post(queued, "queue-top")
-        markup = org_chart.fragment(self.root / "reviews", ALPHA.id)
+        _ = the_list.update(MORTY.id, working.id, {"marks": frozenset({the_list.ItemMark.NEEDS_ME})}, source="nate")
+        _ = the_list.update(MORTY.id, new.id, {"marks": frozenset({the_list.ItemMark.BLOCKED})}, source="nate")
+        markup = org_chart.fragment(root, ALPHA.id)
         parts = re.findall(r'data-org-part="([A-Za-z]+)"', markup)
         self.assertEqual(parts, ["Working", "Queued", "New"])
-        self.assertIn('<span class="org-count">3</span>', markup)
+        self.assertIn('<span class="org-count">4</span>', markup)
         rows = {found[1]: found[2] for found in re.finditer(r'data-org-row="(L\d+)"(.*?)</li>', markup, re.DOTALL)}
         self.assertIn('class="org-eta"', rows[working.id])
         self.assertRegex(rows[working.id], r'<span class="list-type"[^>]+aria-label="Bug"[^>]*><svg[^>]*>\s*<path\b')
+        self.assertIn('<span class="list-state state-needs-me">Needs me</span>', rows[working.id])
+        self.assertIn('<span class="list-state state-answered">New answer</span>', rows[answered.id])
+        self.assertEqual(rows[answered.id].count('>New answer</span>'), 1)
         self.assertIn('data-org-grip', rows[queued.id])
         self.assertIn('<span class="org-place">1</span>', rows[queued.id])
+        self.assertIn('<span class="list-state state-blocked">Blocked</span>', rows[new.id])
         self.assertEqual(re.findall(r'data-org-action="([a-z-]+)"', rows[new.id]),
                          ["queue-bottom", "queue-top", "queue-start"])
-        self.assertNotIn('class="org-queue"', org_chart.fragment(self.root / "reviews", ""))
+        self.assertNotIn('class="org-queue"', org_chart.fragment(root, ""))
 
     def test_an_empty_queue_says_so(self) -> None:
         context = org_chart.QueueContext({}, staff_names.StaffNames(MEMBERS), MEMBERS, "", NOW)

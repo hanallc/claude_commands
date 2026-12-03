@@ -202,9 +202,9 @@ class QueueContext:
 def _pills(row: QueueItem, item: the_list.ListItem | None, today: datetime) -> str:
     pills: list[str] = []
     if row["mark"]:
-        tone = list_page.STATE_TONES.get(the_list.ItemState(row["mark"]), "state-new")
+        tone = list_page.MARK_TONES[the_list.ItemMark(row["mark"])]
         pills.append(f'<span class="list-state {tone}">{html.escape(row["mark"])}</span>')
-    if item is not None and the_list.unread_answer_ids(item):
+    if row["mark"] != the_list.ItemMark.NEW_ANSWER and item is not None and the_list.unread_answer_ids(item):
         pills.append('<span class="list-state state-working">New answer</span>')
     if item is not None and the_list.parking_active(item.parked_until, today):
         pills.append('<span class="list-state muted">Parked</span>')
