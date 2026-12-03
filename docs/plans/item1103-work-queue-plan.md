@@ -44,7 +44,7 @@ All times assume the queue rate of Dec 1 (about 2.6 starts per hour). Each unit 
 
 ### Phase 2: Org chart and queue view (unit-board)
 
-- Studio: the view switch "List" / "Org chart", the chart, and the open queue, as the approved picture shows (notes 1-13).
+- The Studio has **List** and **Org** buttons, the org chart, and the open queue. See notes 1-13 for the chart and queue design.
 - Reporting lines: read from the producer map that exists (`producer_map.py lookup`). No new staff field. A showrunner shows under each producer of its units, with only the units of that producer. If the map cannot give an answer, the unit tells morty why before it adds anything.
 - Count: Working + Queued + New of the person's own queue, from the Phase 1 read.
 - Drag to reorder the Queued part; New rows have Bottom of queue, Top of queue and Start now. All use the Phase 1 commands.
