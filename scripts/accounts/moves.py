@@ -20,7 +20,6 @@ from uuid import uuid4
 from typing import TYPE_CHECKING, Literal, NotRequired, ReadOnly, TypedDict, Protocol, cast, override, assert_never
 
 from scripts.accounts import role_map, worker_names
-from scripts.agents import shutdown_record
 from scripts.agents.stop_results import MoveHandedOff, StopFailed
 from scripts.lib import conf, file_lock, process_start
 from scripts.lib.atomic_file import write_text_atomic
@@ -1713,6 +1712,8 @@ class MoveRetryAllowed:
 def local_move_retry_checks(history: Sequence[MoveProgress], live: Collection[tuple[str, str]],
                             batch_ids: Collection[str]) -> dict[tuple[str, str], MoveRetryAllowed | MoveRetryRefusal]:
     """Check retry eligibility on the machine that ran the move."""
+    from scripts.agents import shutdown_record
+
     failed = _failed_move_retries(history, batch_ids)
     if not failed:
         return {}
