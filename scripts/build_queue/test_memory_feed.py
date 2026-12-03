@@ -1938,6 +1938,31 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertEqual(table.count(f'data-tip="row:{row.get("key")}" tabindex="0"'), 1)
         self.assertIn('<span class="cell-text">hana · test</span>', table)
 
+    def gpu_preparation_page(self) -> memory_feed.MemoryPage:
+        base = reservation_reading(project="hana")
+        local, = base.view.running
+        entry, = base.explanation.running
+        step = replace(local, step="build", session_name="builds", job=StepJob("test"),
+            route=target_config.PinnedTarget("hana-gpu"), assignment_target="hana-gpu",
+            started_at=base.explanation.now - 90)
+        reading = replace(base, view=replace(base.view, running=(step,)),
+            explanation=replace(base.explanation, running=(replace(entry, step=step),)))
+        now = reading.explanation.now
+        directory = self.root / "buildlog" / "admission"
+        publish_fixture_view(directory, reading, now)
+        with (mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(now, ())),
+              mock.patch.object(memory_feed, "host_name", return_value="natedev")):
+            return memory_feed.reading()
+
+    def test_local_gpu_preparation_shows_the_remote_job_and_destination(self) -> None:
+        page = self.gpu_preparation_page()
+        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+        _tips, table = self.render_assignment_table(payload)
+        self.assertIn('<span class="cell-text">hana · test</span>', table)
+        self.assertIn('→ <span class="machine" data-machine="hana-gpu">hana-gpu</span>', table)
+        self.assertIn('class="machine machine-icon run" data-machine="natedev"', table)
+        self.assertEqual(len(re.findall(r'<tr[^>]* data-tip="row:[^"]+"', table)), 1)
+
     def test_remote_gpu_row_replaces_its_released_preparation_hold(self) -> None:
         with AdmissionFixture() as fixture:
             run = fixture.run_owner()

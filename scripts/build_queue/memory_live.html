@@ -4073,10 +4073,11 @@ function renderWalk(d) {
     (running ? '<th scope="col" class="vcpus">vCPU</th><th scope="col" class="cpu">CPU</th><th scope="col" class="tokens">Tokens</th>' : "") + '<th scope="col" class="row-action"></th><th scope="col" class="kill"></th>';
   // A step that runs shows the bright icon of its machine; the row tooltip names the other targets.
   // A step that waits shows a dim icon for each machine that can take it.
-  const targetCell = (machine, named, state, waiting = false) => {
+  const targetCell = (machine, named, state, waiting = false, destination = "") => {
     const icons = machine ? machineIcon(machine, "run") : (named || []).map(name => machineIcon(name, "dim")).join("");
     const span = waiting ? ` colspan="${WAITING_MACHINE_SPAN}"` : "";
-    return `<td class="machine"${span}>${icons || "—"}${state ? ` ${esc(state)}` : ""}</td>`;
+    const goingTo = destination ? `<span>→ ${machineName(destination)}</span>` : "";
+    return `<td class="machine"${span}>${icons || "—"}${goingTo}${state ? ` ${esc(state)}` : ""}</td>`;
   };
   const stepText = (step, waiting) => waiting
     ? step.split(" ").map(word => word.includes("-") ? `<span class="word">${esc(word)}</span>` : esc(word)).join(" ")
@@ -4099,7 +4100,8 @@ function renderWalk(d) {
   $("walk-title").textContent = `Running, in start order (${runningCount})`;
   const rows = ordered.map(r => {
     const labels = queueRowLabels(r);
-    const target = targetCell(r.machine, undefined, r.guest_unconfirmed === true ? "not confirmed" : r.guest_unconfirmed);
+    const target = targetCell(r.machine, undefined, r.guest_unconfirmed === true ? "not confirmed" : r.guest_unconfirmed,
+      false, r.preparation_target);
     cells(stageText(r), labels, r.started_at ? ago(r.started_at, d.read_at) : r.state || "",
       r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.tokens, r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref,
       cpuShareText(r.cpu_share), runningRowLook(r, d.read_at));

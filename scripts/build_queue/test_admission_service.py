@@ -8583,9 +8583,12 @@ class RoomAndSlotTests(unittest.TestCase):
 
             with self.subTest(phase="local preparation"):
                 reading = server._placement_reading(preparing.reading)  # pyright: ignore[reportPrivateUsage]
-                places = [(step.step, step.assignment_host) for step in reading.view.running
-                          if step.pid == prep.owner.pid or step.assignment_host == destination.host]
-                self.assertEqual(places, [("build", "")])
+                local, = (step for step in reading.view.running
+                          if step.pid == prep.owner.pid or step.assignment_host == destination.host)
+                self.assertEqual((local.step, local.assignment_host), ("build", ""))
+                self.assertEqual((local.project, local.job, local.route, local.assignment_target),
+                                 ("hana", StepJob("test"), route, destination.target))
+                self.assertIn(local, [entry.step for entry in reading.explanation.running])
 
             with self.subTest(phase="remote execution"):
                 evidence = execution_identity.ProcessExecution(destination.host, "fixture-boot", 710002, "fixture-start")

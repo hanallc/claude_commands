@@ -390,11 +390,12 @@ One run has one box, so the box memory is the memory of the run (List 864).
 
 The queue keeps the route, job and target on each remote step.
 Without a recorded job, the queue uses the Verify verb or the request kind, in that order.
-While an SSH claim holder does local preparation, Running shows the local step once.
+While an SSH claim holder does local preparation, Running shows one row with the repository and remote job.
+The Machine cell shows the local machine icon and an arrow to the assigned target.
 After the local reservation ends, Running shows the remote assignment and hides the same run’s held slot.
 The slot still counts toward the memory totals. Launch permission alone gives no proof that the remote worker started.
 The feed uses the recorded session when the run has no unit. The step name can stand alone when the owner is unknown.
-The local Step cell keeps the current step name. A remote Step cell can show the repository and job.
+Other local rows show the current step name. A remote row can show the repository and job.
 The Machine cell shows the execution host.
 Without a memory sample, the chart shows the Stage word when available.
 For a remote row with no sample or Stage word, the chart and tooltip show **no memory reading**.
