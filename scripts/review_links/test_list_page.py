@@ -44,6 +44,7 @@ from scripts.review_links import answer_sources, change_browser, change_page, im
 from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions
 from scripts.review_links.browser_test_support import Chrome, assert_status_states, firefox_probe_results
 from scripts.review_links.server_test_support import started_review_server
+from scripts.review_links.test_setting_controls import assert_shared_switches
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import (ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW,
                                                          STATE_CHIPS, LAYOUT_PROOF_FONT, without_scripts,
@@ -5609,8 +5610,9 @@ check(order()==='2','The Paused filter includes the item during a follow-up.');
         items = self.fixture_items()
         _ = the_list.update(MORTY.id, items[0].id, {"related_to": (106,),
             "blocked_by": (the_list.ItemDependency(105, "The status page reaches main"),)}, source="morty")
-        markup = self.render_card_fixture(self.root / "reviews").decode()
-        body = without_role_colors(markup)
+        markup = self.render_card_fixture(self.root / "reviews")
+        assert_shared_switches(self, markup, has_switches=False)
+        body = without_role_colors(markup.decode())
         self.assertEqual(body.count(page_frame.BUTTON_STATES), 1)
         self.assertEqual(body.count('<tbody data-list-item'), 5)
         for label in list_page.SORTED_HEADERS:
