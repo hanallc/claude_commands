@@ -638,10 +638,9 @@ def _producer_saves(configuration: models_registry.RegistryEditBase, selection: 
 
 
 def _model_updates(configuration: models_registry.RegistryEditBase, role: Role | NamedProducer,
-                   rows: list[staff.StaffRow], model: str, effort: str,
+                   rows: list[staff.StaffRow], model: str, target: models_registry.LaunchSettings,
                    checks: ScreenChecks, description: str, requested: dict[tuple[str, str], str]
                    ) -> Iterator[RegistrySave | ModelUpdateResults]:
-    target = models_registry.requested_model(model, effort, configuration)
     if isinstance(role, NamedProducer) or role.kind == "producer":
         yield from _producer_saves(configuration, role, rows, model, target, checks, description, requested)
         return
@@ -662,20 +661,14 @@ def run(role_name: str, model: str, effort: str) -> int:
     rows = role_rows(staff.initial_snapshot(), Role("producer") if isinstance(role, NamedProducer) else role)
     path = models_registry.registry_path()
     requested: dict[tuple[str, str], str] = {}
+    producers = isinstance(role, Role) and role.kind == "producer"
     if isinstance(role, NamedProducer):
         requested[("producers", role.name)] = role.name
-    elif role.kind == "producer":
+    elif producers:
         requested[("producer_defaults", "model")] = "role default"
         requested.update({("producers", row.name): row.name for row in rows})
     checks = _checks(settings)
-    try:
-        configuration = models_registry.edit_base({**os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""})
-    except (OSError, UnicodeError, json.JSONDecodeError, conf.Unusable, subprocess.SubprocessError) as error:
-        _ = _registry_failure(path, requested, [("registry", str(error))],
-                              include_stored_producers=isinstance(role, Role) and role.kind == "producer")
-        return 1
-    updates = _model_updates(configuration, role, rows, model, effort, checks,
-                             f"set {role_name} to {model} {effort}", requested)
+    updates: Iterator[RegistrySave | ModelUpdateResults] | Literal["load registry"] = "load registry"
     errors: list[tuple[str, str]] = []
     result = ModelUpdateResults([], {})
     observed: dict[tuple[str, str], str] | Literal["unreadable"] = "unreadable"
@@ -684,6 +677,11 @@ def run(role_name: str, model: str, effort: str) -> int:
         # Run each save outside the iterator so a failed save leaves the next save available.
         step: RegistrySave | ModelUpdateResults | None = None
         try:
+            if updates == "load registry":
+                configuration = models_registry.edit_base({**os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""})
+                target = models_registry.requested_model(model, effort, configuration)
+                updates = _model_updates(configuration, role, rows, model, target, checks,
+                                         f"set {role_name} to {model} {effort}", requested)
             step = next(updates)
             if isinstance(step, RegistrySave):
                 _ = step.apply()
@@ -693,21 +691,21 @@ def run(role_name: str, model: str, effort: str) -> int:
                 observed = registry_rows.values(models_registry.registry_text(path))
                 mismatch = any(observed.get(address) != result.expected_profile for address in requested)
             break
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
+        except (OSError, UnicodeError, json.JSONDecodeError, conf.Unusable, models_registry.InvalidModelRegistryValue,
+                subprocess.SubprocessError) as error:
             if isinstance(step, RegistrySave):
                 detail = str(error)
                 if step.label == "role default" and not isinstance(error, DefaultPublicationFailed):
                     detail = f"local save failed: {detail}"
                 errors.append((step.label, detail))
                 continue
-            if isinstance(error, ValueError) and not isinstance(error, (UnicodeError, json.JSONDecodeError, conf.Unusable)):
-                raise
             errors.append(("registry", str(error)))
             break
     registry_ok = not result.refused
     if errors or mismatch:
         registry_ok = _registry_failure(path, requested, errors, observed=observed,
-                                        expected=result.expected_profile if mismatch else "")
+                                        expected=result.expected_profile if mismatch else "",
+                                        include_stored_producers=producers)
     return _report_results(result.rows, result.sessions, registry_ok)
 
 

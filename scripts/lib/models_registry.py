@@ -136,6 +136,14 @@ class LaunchSettings(NamedTuple):
     service_tier: str
 
 
+class InvalidModelRegistryValue(ValueError):
+    """The registry contains or would receive an invalid model value."""
+
+
+class RegistryResolverFailed(OSError):
+    """The shell could not load the registry or return a settings record."""
+
+
 def codex_model_arguments(settings: LaunchSettings) -> list[str]:
     """Build the Codex arguments for model, effort, and service tier."""
     arguments = ["--model", settings.model] if settings.model else []
@@ -188,7 +196,7 @@ def parse_producer_profile(value: str) -> ProducerProfile:
         case ["claude" | "codex" as family, model, effort] if model and effort:
             return ProducerProfile(family, model, effort)
         case _:
-            raise ValueError("expected <family>:<model>:<effort>")
+            raise InvalidModelRegistryValue("expected <family>:<model>:<effort>")
 
 
 def producer_defaults() -> ProducerProfile:
@@ -247,15 +255,15 @@ def launch_settings(section: str, key: str, family: Literal["claude", "codex", "
                       if row.section == section and row.key == key), "")
         try:
             profile = parse_producer_profile(value)
-        except ValueError as error:
-            raise ValueError(f"invalid launch settings for {section}.{key}: {error}") from error
+        except InvalidModelRegistryValue as error:
+            raise InvalidModelRegistryValue(f"invalid launch settings for {section}.{key}: {error}") from error
         resolver_arguments = [profile.family, f"{profile.model}:{profile.effort}"]
         resolver = ('AGENT_FAMILY="$4"; _agents_validate_pair "$2.$3" "$4" "$5" && '
                     '_agents_resolve_service_tier "$2.$3" "$4"')
     settings = _resolve_settings(configuration, resolver, [section, key, *resolver_arguments],
                                  f"{section}.{key}")
     if not settings.effort or settings.effort == "unset":
-        raise ValueError(f"{configuration.path}: {section}.{key}: missing effort")
+        raise InvalidModelRegistryValue(f"{configuration.path}: {section}.{key}: missing effort")
     return settings
 
 
@@ -273,7 +281,7 @@ def _cli_launch_settings(key: str, family: Literal["claude", "codex", "assigned"
         assignments = {row.key: row.value for row in reversed(configuration.rows) if row.section == "assignments"}
         selected = assignments.get(f"cli.{key}") or assignments.get("cli", "")
     if selected not in ("claude", "codex"):
-        raise ValueError(f"cli.{key}: no valid CLI family in {configuration.path}")
+        raise InvalidModelRegistryValue(f"cli.{key}: no valid CLI family in {configuration.path}")
     setting = f"{key}.{selected}.model"
     from scripts.lib import conf
     token = _cli_launch_catalog.set(configuration)
@@ -348,7 +356,7 @@ def requested_model(word: str, effort: str, configuration: RegistryEditBase) -> 
                 '"$(_agents_section_keys_inline codex.agents)" >&2; exit 1 ;; esac; '
                 '_agents_validate_pair model "$AGENT_FAMILY" "$2:$3" && '
                 'AGENT_SERVICE_TIER=""')
-    return _resolve_settings(configuration, resolver, [word, effort], word)
+    return _resolve_settings(configuration, resolver, [word, effort], word, validation_error=ValueError)
 
 
 def check_agent_value(registry: Path, context: str, family: Literal["claude", "codex"], value: str) -> None:
@@ -366,9 +374,12 @@ def check_agent_value(registry: Path, context: str, family: Literal["claude", "c
 
 
 def _resolve_settings(configuration: LaunchModelConfiguration | RegistryEditBase, resolver: str,
-                      arguments: list[str], context: str) -> LaunchSettings:
+                      arguments: list[str], context: str, *,
+                      validation_error: type[ValueError] = InvalidModelRegistryValue) -> LaunchSettings:
+    if "\0" in configuration.text:
+        raise RegistryResolverFailed(f"{configuration.path}: the model registry contains a NUL byte")
     result = subprocess.run(
-        ["bash", "-c", 'source "$1" && { IFS= read -r -d "" table; _models_table_load "$table"; } && '
+        ["bash", "-c", 'source "$1" || exit 2; IFS= read -r -d "" table; _models_table_load "$table" || exit 2; '
          + '{ ' + resolver + '; } && '
          + 'printf "%s\\n%s\\n%s\\n%s\\n" "$AGENT_FAMILY" "$AGENT_MODEL" "$AGENT_EFFORT" "$AGENT_SERVICE_TIER"',
          "launch-settings", str(Path(__file__).resolve().parents[1] / "agents/models_config.sh"), *arguments],
@@ -376,8 +387,10 @@ def _resolve_settings(configuration: LaunchModelConfiguration | RegistryEditBase
         env={**os.environ, "MODELS_CONFIG_TIER_ONLY": "1"})
     values = result.stdout.splitlines()
     kind = values[0] if values else ""
+    if result.returncode == 1:
+        raise validation_error(result.stderr.strip() or f"invalid launch settings for {context}")
     if result.returncode or len(values) != 4 or kind not in ("claude", "codex") or not values[1]:
-        raise ValueError(result.stderr.strip() or f"invalid launch settings for {context}")
+        raise RegistryResolverFailed(result.stderr.strip() or f"invalid launch settings for {context}")
     if result.stderr:
         print(result.stderr, end="", file=sys.stderr)
     return LaunchSettings(kind, values[1], values[2], values[3])

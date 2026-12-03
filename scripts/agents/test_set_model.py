@@ -585,6 +585,33 @@ class SetModelTests(unittest.TestCase):
         ])
         self.assertEqual(self.registry.read_text(), REGISTRY)
 
+    def test_producers_reports_stored_rows_when_bash_cannot_start(self) -> None:
+        with patch.dict(os.environ, {"PATH": str(self.root), "MODELS_CONFIG_TIER_ONLY": "1"}):
+            code, out, err = self.invoke("producers", "opus", "high")
+        self.assertEqual((code, out), (1, ""))
+        first, *rows = err.splitlines()
+        self.assertTrue(first.startswith("registry: "))
+        self.assertIn("'bash'", first)
+        self.assertEqual(rows, [
+            "role default: local registry holds claude:fable:high.",
+            "brain: local registry holds claude:fable:high.",
+            "morty: local registry holds claude:opus:medium.",
+            "Run the command again.",
+        ])
+        self.assertEqual(self.registry.read_text(), REGISTRY)
+
+    def test_registry_nul_byte_reports_local_row_and_retry(self) -> None:
+        damaged = REGISTRY + "# Incomplete registry row\0\n"
+        _ = self.registry.write_text(damaged)
+        code, out, err = self.invoke("brain", "opus", "high")
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(err.splitlines(), [
+            f"registry: {self.registry}: the model registry contains a NUL byte",
+            "brain: local registry holds claude:fable:high.",
+            "Run the command again.",
+        ])
+        self.assertEqual(self.registry.read_text(), damaged)
+
     def test_final_registry_read_failure_reports_unreadable_row_and_retry(self) -> None:
         save = models_registry.save_registry
         read = models_registry.registry_text

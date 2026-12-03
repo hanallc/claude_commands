@@ -167,7 +167,9 @@ It starts one `bash`, which sources `models_config.sh` and reads `configuration_
 Bash loads that table with `_models_table_load` and runs the real `agents_resolve`. No Python registry process starts.
 The child environment sets `MODELS_CONFIG_TIER_ONLY=1`, so this path never synchronizes the Codex catalog.
 The result is four lines: family, model, effort, and service tier.
-A resolver failure or bad output raises `ValueError`. A missing registry raises `OSError` before bash starts.
+A rejected model or effort raises `ValueError`.
+A table load failure or an invalid settings record raises `RegistryResolverFailed`, an `OSError`.
+A missing registry raises `OSError` before Bash starts.
 
 ### Claude family resolution
 
@@ -381,9 +383,9 @@ The producer commands select profiles from a fresh registry read and use `models
 Each save assigns the requested model and effort to the local producer row.
 Publication applies the same assignment after each fetch.
 After a lost push reply, the recovery record saves the requested row with the accepted commit.
-One handler reports registry discovery, lock, read, write, and restore errors.
+One handler reports errors during registry discovery, reads, model resolution, locks, writes, and recovery.
 The handler reports each requested local row once and asks for a retry.
-If the initial read fails, `producers` uses the recovery read to find stored producer rows.
+On failure, `producers` uses the local registry to report all stored producer rows.
 It marks rows as unreadable when it cannot read the local registry.
 When publication is deferred, the command checks for the requested row in the shared registry or in the pending local edits.
 If neither holds the requested row, the command reports a failure and asks for a retry.
