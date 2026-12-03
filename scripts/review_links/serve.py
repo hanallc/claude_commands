@@ -1853,12 +1853,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.json_response(200, {**payload, **extra})
             return None
         if route.path == accounts_page.PAGE_PATH:
+            server = cast(ReviewLinksServer, self.server)
             try:
-                content = cast(ReviewLinksServer, self.server).accounts_cache.get()
+                content = server.accounts_cache.get()
             except (OSError, ValueError) as error:
                 print(f"review-links accounts: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>The Accounts page is not available.</p>"))
                 return None
+            content = accounts_page.with_role_models(content, server.role_model_changes.snapshot())
             self.html_response(200, owned_document(content, "accounts", accounts_page.page_actions()), cache_gzip=True)
             return None
         if route.path in (investigations_page.PAGE_PATH, "/console/questions.html", "/console/changes.html"):
@@ -4222,6 +4224,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         credit_fields = {"credit_account", "credit_use"}
         login_fields = {"read_logins"}
         clear_moves_fields = {"clear_moves"}
+        model_fields = {"role", "model", "effort"}
         try:
             if query or self.headers.get_content_type() != "application/x-www-form-urlencoded":
                 raise ValueError("Use the Accounts form without a query.")
@@ -4234,7 +4237,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         action = set(fields)
         if (action not in (color_fields, quota_fields, retry_fields, save_fields, reset_fields, clear_fields, move_fields,
-                           credit_fields, login_fields, clear_moves_fields)
+                           credit_fields, login_fields, clear_moves_fields, model_fields)
                 or any(len(values) != 1 for values in fields.values())
                 or (action == clear_fields and fields["clear"] != ["first"])
                 or (action == login_fields and fields["read_logins"] != ["now"])):
@@ -4244,13 +4247,23 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             else:
                 self.accounts_post_failure(400, reason, {"reason": reason})
             return
-        if not self.same_origin(required=action in (retry_fields, move_fields, login_fields, clear_moves_fields)):
+        if not self.same_origin(required=action in (retry_fields, move_fields, login_fields, clear_moves_fields, model_fields)):
             if action == retry_fields:
                 self.json_response(403, {"reason": _retry_failure_text("Open the retry button on this console.")})
             else:
                 self.accounts_post_failure(403, "Invalid Accounts form origin.", {})
             return
         server = cast(ReviewLinksServer, self.server)
+        if action == model_fields:
+            change = server.role_model_changes.start(fields["role"][0], fields["model"][0], fields["effort"][0])
+            if isinstance(change, accounts_page.Saved):
+                self.json_response(202, {"state": "started"})
+            elif isinstance(change, accounts_page.RoleModelChangeBusy):
+                self.json_response(409, {"reason": change.value})
+            else:
+                self.json_response(400 if isinstance(change, accounts_page.Refused) else 503,
+                                   {"reason": change.reason})
+            return
         if action == retry_fields:
             result = retry_account_move(fields["retry_move"][0], fields["member"][0])
         elif action == quota_fields:
@@ -5184,6 +5197,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             except (OSError, ValueError) as error:
                 print(f"review-links move recovery: {error}", file=sys.stderr)
         self.accounts_cache: AccountsPageCache = AccountsPageCache()
+        self.role_model_changes: accounts_page.RoleModelChanges = accounts_page.RoleModelChanges()
         self.review_cache: review_page.ReviewSnapshotCache = ConsoleReviewSnapshotCache(
             self.root, start_worker=False, initialize_on_start=initialize_review and mode is ServerMode.LIVE,
             staff_scope=self.staff_read_scope, report=journal_line if initialize_review and mode is ServerMode.LIVE

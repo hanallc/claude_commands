@@ -33,9 +33,9 @@ from zoneinfo import ZoneInfo
 from scripts.review_links.browser_test_support import assert_status_states, firefox_probe_results, newer_script_reload_results
 from scripts.accounts import accounts, login_sittings, moves, next_moves, role_activity, role_map
 from scripts.accounts.home_test_support import scratch_account_home
-from scripts.agents import remote, shutdown_record, stop_resume
+from scripts.agents import remote, set_model, shutdown_record, stop_resume
 from scripts.agents.test_support import write_machine_config
-from scripts.lib import atomic_file, conf, live_settings, machines, main_publish, tune, waiting_rows
+from scripts.lib import atomic_file, conf, live_settings, machines, main_publish, models_registry, tune, waiting_rows
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import session_records
 from scripts.production import staff
@@ -771,6 +771,122 @@ class AccountsPageTests(unittest.TestCase):
         self.assertNotIn(b'<summary>Earlier moves</summary>', page)
         self.assertIn(b'<dialog id="accounts-moves-dialog"', page)
         self.assertLess(page.index(b'</main>'), page.index(b'<dialog id="accounts-moves-dialog"'))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
+    def test_role_model_edit_starts_inline_progress_and_show_opens_the_card(self) -> None:
+        registry = models_registry.registry_path()
+        settings = ("[assignments]\nproduction=claude\ndirect=codex\ndesign_roles=codex\n"
+                    + "[producer_defaults]\nmodel=claude:fable:medium\n"
+                    + "[production.claude]\ndirector=opus:high\nshowrunner=opus:high\n"
+                    + "[direct.codex]\nimpl=sol:medium\ntest=sol:medium\nreview=sol:medium\nfix=sol:medium\n"
+                    + "[design_roles.codex]\ndesigner=astra:high\nreviewer=astra:high\n"
+                    + "[claude.agents]\nopus=high\nfable=medium,high,max\n"
+                    + "[codex.agents]\nsol=medium,high\nastra=medium,high\n")
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        _ = registry.write_text(settings)
+        reading = sort_reading()
+        reading = replace(reading, rows=tuple(replace(row, login="") for row in reading.rows))
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(moves, "read_move_progress", return_value=())):
+            base = accounts_page.AccountsRender(accounts_page.page(), .1, time.time()).with_recent_times((.1,))
+        previous = accounts_page.RoleModelChoice("opus", "high", {"opus": ("high",), "fable": ("medium", "high", "max")})
+        success = set_model.SessionResult(set_model.SessionState.CONFIRMED)
+        failed = set_model.SessionResult(set_model.SessionState.FAILED, "The pane has a draft <fixture>.")
+        sessions = tuple((staff.StaffId(name), accounts_page.ModelChangeSession(name, state)) for name, state in (
+            ("Alpha", success), ("Bravo", accounts_page.ModelSessionSetting.SETTING), ("Charlie", failed)))
+        active = accounts_page.RoleModelChange("fixture-model-change", accounts_page.ModelRole.UNITS, "fable", "max",
+                                              previous, sessions)
+        finished = replace(active, running=False, sessions=(
+            sessions[0], (sessions[1][0], replace(sessions[1][1], state=success)), sessions[2]))
+        initial = accounts_page.with_role_models(base, accounts_page.NoRoleModelChange.YET)
+        _ = registry.write_text(settings.replace("director=opus:high", "director=fable:max"))
+        pages = [accounts_page.with_role_models(base, change).decode() for change in (active, finished)]
+        initial = page_frame.with_owner(initial, "accounts", page_frame.NoShownOwner(), staff.StaffSnapshot(()),
+                                        lambda: "", recipient=page_frame.OwnerNewItem.UNAVAILABLE,
+                                        actions=accounts_page.page_actions())
+        setup = r"""<script>
+const modelPages=PAGES, realFetch=fetch, saves=[];
+let modelPage=0;
+window.fetch=(path,options)=>{
+ if(path!==location.pathname) return realFetch(path,options);
+ if(options?.method==='POST'){
+  saves.push(Object.fromEntries(options.body));
+  return Promise.resolve(new Response('{"state":"started"}',{status:202}));
+ }
+ return Promise.resolve(new Response(modelPages[modelPage]));
+};
+</script>""".replace("PAGES", json.dumps(pages).replace("</", "<\\/"))
+        probe = """<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const form=()=>document.getElementById('role-model-units');
+ const value=(select)=>select.parentElement.querySelector('[data-role-model-value]');
+ const card=()=>document.querySelector('[data-role-model-progress]');
+ const show=()=>document.querySelector('[data-inline-role-model-progress]');
+ const icon=document.querySelector('[data-role-model-shortcut]');
+ const refresh=()=>new Promise((resolve,reject)=>{
+  const view=document.querySelector('[data-accounts]');
+  const observer=new MutationObserver(()=>{
+   if(view.isConnected) return;
+   observer.disconnect();clearTimeout(deadline);resolve();
+  });
+  const deadline=setTimeout(()=>{observer.disconnect();reject(new Error('The page did not refresh.'));},4000);
+  observer.observe(view.parentElement,{childList:true});
+ });
+ try{
+  const model=form().elements.namedItem('model'), effort=form().elements.namedItem('effort');
+  const save=form().querySelector('button');
+  check(value(model).textContent==='Opus' && value(effort).textContent==='high','Read the current values.');
+  check(!model.getClientRects().length && !effort.getClientRects().length && !save.getClientRects().length,
+   'Hide both selects and Save until edit mode.');
+  const worker=document.getElementById('role-model-workers');
+  check(value(worker.elements.namedItem('model')).textContent==='Mixed' &&
+   value(worker.elements.namedItem('effort')).textContent==='Mixed','Show Mixed for different worker defaults.');
+  for(const column of ['effort','model']){
+   const pencil=document.querySelector('[data-edit-role-model="'+column+'"]');
+   pencil.click();
+   check(model.getClientRects().length && effort.getClientRects().length && save.getClientRects().length,
+    'Each pencil opens the table editor.');
+   check(save.disabled,'Disable Save until the selection changes.');
+   if(column==='effort') pencil.click();
+  }
+  model.value='fable';model.dispatchEvent(new Event('change',{bubbles:true}));
+  effort.value='max';effort.dispatchEvent(new Event('change',{bubbles:true}));
+  const started=refresh();save.click();await started;
+  check(saves.length===1 && saves[0].role==='units' && saves[0].model==='fable' && saves[0].effort==='max',
+   'Post the selected role, model, and effort once.');
+  check(card().hidden && !form().getClientRects().length,'End edit mode and keep the card closed.');
+  check(show().parentElement.textContent.includes('1 of 3 set') && show().parentElement.querySelector('.mv-bar'),
+   'Show the count and bar in the role row.');
+  check(value(form().elements.namedItem('model')).textContent==='Opus','Keep the previous model while the change runs.');
+  check(icon.title==='Models: 1 change running' && icon.hasAttribute('data-running') &&
+   getComputedStyle(icon,'::after').width==='6px','Show the running dot on Models.');
+  show().click();
+  const rows=[...card().querySelectorAll('tbody tr')];
+  check(!card().hidden && rows[0].cells[0].textContent==='Bravo' &&
+   rows[0].cells[1].textContent==='setting','Show opens the card with sessions in progress first.');
+  const scroll=card().querySelector('[data-role-model-sessions]');
+  check(scroll.scrollHeight>scroll.clientHeight && rows[1].getBoundingClientRect().top>=scroll.getBoundingClientRect().bottom-1,
+   'Keep finished sessions below the visible rows.');
+  check(rows[2].cells[1].textContent==='failed The pane has a draft <fixture>.','Show a failed session with its reason.');
+  card().querySelector('[data-close-role-model-progress]').click();
+  check(card().hidden && icon.hasAttribute('data-running'),'Close hides the card and keeps the change running.');
+  icon.click();
+  check(!card().hidden,'Models opens the card.');
+  modelPage=1;
+  const ended=refresh();
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  await ended;
+  check(!show() && icon.title==='Models' && !icon.hasAttribute('data-running'),'Remove inline progress and the dot at the end.');
+  check(value(form().elements.namedItem('model')).textContent==='Fable' &&
+   value(form().elements.namedItem('effort')).textContent==='max','Show the new default after the change.');
+  check(!card().hidden && card().textContent.includes('2 of 3 set'),'Keep the open card and show the final result.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        page = initial.decode().replace("</head>", setup + "</head>").replace("</body>", probe + "</body>")
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
     def test_moves_card_and_dialog_reveal_members_after_nine_rows(self) -> None:

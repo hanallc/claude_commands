@@ -455,6 +455,19 @@ A cutover applies to earlier records for the same tool on that machine.
 These records stay unresolved until they have evidence from the same period.
 A resolved resume uses the numbered account's folder.
 
+## Change a role model
+
+The Roles table shows the configured model and effort for each role.
+The workers row shows **Mixed** when the worker defaults differ.
+Select the pencil next to **model** or **effort** to edit the table.
+Choose a model and effort in the role row, then select **Save**.
+Save uses `agents set-model` to update the role default and each live session.
+Choose a Codex model for workers so the same change applies to the held design roles.
+The role row shows progress while the change runs.
+Select **Show** or the **Models** button to inspect individual sessions.
+The card lists sessions in progress first. Scroll to see the finished sessions.
+Select **Close** to hide the card while the change continues.
+
 ## Move a session
 
 In this terminal:

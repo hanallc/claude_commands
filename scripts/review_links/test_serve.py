@@ -57,7 +57,7 @@ from xml.etree import ElementTree
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.accounts import login_sittings, moves
 from scripts.alerts import switch
-from scripts.agents import remote
+from scripts.agents import remote, set_model
 from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files
 from scripts.for_you.action import ActionStore, review_place
@@ -17824,6 +17824,61 @@ addEventListener('DOMContentLoaded', async () => {
             clear.return_value = accounts_page.Refused("A running move cannot be cleared.")
             status, content = self.post(accounts_page.PAGE_PATH, f"clear_moves={'a' * 32}", origin=origin)
         self.assertEqual((status, json.loads(content)), (400, {"reason": "A running move cannot be cleared."}))
+
+    def test_accounts_post_starts_the_standard_model_change_once(self) -> None:
+        registry = self.root / "fixture-models.conf"
+        _ = registry.write_text("[assignments]\nproduction=claude\n"
+                                + "[production.claude]\ndirector=opus:high\n"
+                                + "[claude.agents]\nopus=high\nfable=high,max\n")
+        origin = f"http://127.0.0.1:{self.port}"
+        path = accounts_page.PAGE_PATH
+        form = "role=units&model=fable&effort=max"
+        row = staff.StaffRow(staff.StaffId("fixture-unit"), "unit", "Fixture unit", staff.StaffRoot(),
+                             current_session=staff.StaffId("fixture-session"))
+        started, release = threading.Event(), threading.Event()
+        workers: list[threading.Thread] = []
+        requests: list[tuple[str, str, str]] = []
+
+        def run_model(role: str, model: str, effort: str, *, progress: set_model.ModelProgress) -> int:
+            requests.append((role, model, effort))
+            workers.append(threading.current_thread())
+            progress(set_model.SessionsSetting((row,)))
+            started.set()
+            if not release.wait(TEST_HANG_GUARD_SECS):
+                raise RuntimeError("The fixture did not release the model change.")
+            progress(set_model.SessionUpdate(row, set_model.SessionResult(set_model.SessionState.FAILED,
+                                                                          "The pane has a draft.")))
+            return 1
+
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(set_model, "run", side_effect=run_model)):
+            try:
+                self.assertEqual(self.post(path, form)[0], 403)
+                for rejected in (form + "&role=workers", "role=fixture&model=fable&effort=max",
+                                 "role=units&model=fable&effort=ultra", "role=workers&model=fable&effort=max"):
+                    with self.subTest(rejected=rejected):
+                        self.assertEqual(self.post(path, rejected, origin=origin)[0], 400)
+                self.assertEqual(requests, [])
+                status, body = self.post(path, form, origin=origin)
+                self.assertEqual((status, json.loads(body)), (202, {"state": "started"}))
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                self.assertEqual(requests, [("units", "fable", "max")])
+                active = self.server.role_model_changes.snapshot()
+                assert isinstance(active, accounts_page.RoleModelChange)
+                self.assertTrue(active.running)
+                self.assertEqual(active.sessions, ((row.id, accounts_page.ModelChangeSession(
+                    row.name, accounts_page.ModelSessionSetting.SETTING)),))
+                self.assertEqual(self.post(path, form, origin=origin)[0], 409)
+            finally:
+                release.set()
+                for worker in workers:
+                    worker.join(TEST_HANG_GUARD_SECS)
+        finished = self.server.role_model_changes.snapshot()
+        assert isinstance(finished, accounts_page.RoleModelChange)
+        self.assertFalse(finished.running)
+        self.assertEqual(finished.sessions, ((row.id, accounts_page.ModelChangeSession(
+            row.name, set_model.SessionResult(set_model.SessionState.FAILED, "The pane has a draft."))),))
 
     def test_accounts_post_reads_login_dates_once_and_refuses_a_busy_lock(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "login_sitting_machine=natedev\n")

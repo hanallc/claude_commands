@@ -14,11 +14,15 @@ from pathlib import Path
 from statistics import median
 import subprocess
 import sys
+import threading
 import time
 from typing import Literal, TypedDict, cast
+from uuid import uuid4
 
 from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, role_activity
-from scripts.lib import atomic_file, conf, file_lock, live_settings, waiting_rows
+from scripts.agents import set_model
+from scripts.lib import atomic_file, conf, file_lock, live_settings, models_registry, waiting_rows
+from scripts.production import staff
 from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link
 from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
 from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry
@@ -533,6 +537,149 @@ ROLE_COLUMNS = (
       for key in ("role", "", BUSY_LINE_HEADING, "account", "next")),
     *(accounts.BoardColumn(key=key, heading=key, align="right") for key in ROLE_COUNT_COLUMNS),
 )
+ROLE_MODEL_HEADINGS = "<!--role-model-headings-->"
+ROLE_MODEL_CARD = "<!--role-model-card-->"
+ROLE_MODEL_EMPTY_CELLS = "<!--role-model-empty-->"
+
+
+class ModelRole(StrEnum):
+    PRODUCERS = "producers"
+    SHOWRUNNERS = "showrunners"
+    UNITS = "units"
+    WORKERS = "workers"
+
+
+@dataclass(frozen=True)
+class RoleModelChoice:
+    model: str
+    effort: str
+    options: Mapping[str, tuple[str, ...]]
+
+
+class ModelSessionSetting(StrEnum):
+    SETTING = "setting"
+
+
+@dataclass(frozen=True)
+class ModelChangeSession:
+    name: str
+    state: ModelSessionSetting | set_model.SessionResult
+
+
+@dataclass(frozen=True)
+class RoleModelChange:
+    identity: str
+    role: ModelRole
+    model: str
+    effort: str
+    previous: RoleModelChoice
+    sessions: tuple[tuple[staff.StaffId, ModelChangeSession], ...] = ()
+    running: bool = True
+    failure: str = ""
+
+
+class NoRoleModelChange(StrEnum):
+    YET = "no model change"
+
+
+class RoleModelChangeBusy(StrEnum):
+    RUNNING = "A model change is already running."
+
+
+def _role_model_choices() -> dict[ModelRole, RoleModelChoice]:
+    registry = models_registry.parse_registry(models_registry.registry_text())
+    assignments = registry.get("assignments", {})
+    catalog: dict[str, dict[str, tuple[str, ...]]] = {}
+    for family in ("claude", "codex"):
+        model_options = {model: tuple(effort.strip() for effort in efforts.split(",") if effort.strip())
+                         for model, efforts in registry.get(f"{family}.agents", {}).items()}
+        catalog[family] = {**model_options, **{name: model_options[target]
+            for name, target in registry.get(f"{family}.families", {}).items() if target in model_options}}
+
+    def assigned_pair(section: str, key: str) -> tuple[str, str]:
+        family = assignments.get(f"{section}.{key}", assignments.get(section, ""))
+        return family, registry.get(f"{section}.{family}", {}).get(key, "")
+
+    choices: dict[ModelRole, RoleModelChoice] = {}
+    producer = registry.get("producer_defaults", {}).get("model", "")
+    producer_family, _, producer_pair = producer.partition(":")
+    for role, family, pair in ((ModelRole.PRODUCERS, producer_family, producer_pair),
+                               (ModelRole.SHOWRUNNERS, *assigned_pair("production", "showrunner")),
+                               (ModelRole.UNITS, *assigned_pair("production", "director"))):
+        model, _, effort = pair.partition(":")
+        choices[role] = RoleModelChoice(model, effort, catalog.get(family, {}))
+    worker_pairs = [assigned_pair("design_roles", role.removeprefix("astra-"))[1]
+                    if role in set_model.DESIGN_TASKS else assigned_pair("direct", role)[1]
+                    for role in staff.WORKER_ROLES]
+    models = {pair.partition(":")[0] for pair in worker_pairs}
+    efforts = {pair.partition(":")[2] for pair in worker_pairs}
+    # A single model for all workers must support the held design roles.
+    choices[ModelRole.WORKERS] = RoleModelChoice(next(iter(models)) if len(models) == 1 else "Mixed",
+                                               next(iter(efforts)) if len(efforts) == 1 else "Mixed", catalog["codex"])
+    return choices
+
+
+class RoleModelChanges:
+    """Track the current or latest change in this console process."""
+
+    def __init__(self) -> None:
+        self._lock: threading.Lock = threading.Lock()
+        self._change: RoleModelChange | NoRoleModelChange = NoRoleModelChange.YET
+
+    def snapshot(self) -> RoleModelChange | NoRoleModelChange:
+        with self._lock:
+            return self._change
+
+    def start(self, role: str, model: str, effort: str) -> Saved | Refused | SaveFailed | RoleModelChangeBusy:
+        try:
+            selected = ModelRole(role)
+        except ValueError:
+            return Refused("Choose a listed role.")
+        try:
+            choice = _role_model_choices()[selected]
+        except (OSError, ValueError) as error:
+            print(f"review-links models: {error}", file=sys.stderr)
+            return SaveFailed("The model settings could not be read.")
+        if effort not in choice.options.get(model, ()):
+            return Refused("Choose a model and effort for this role.")
+        with self._lock:
+            previous = self._change
+            if isinstance(previous, RoleModelChange) and previous.running:
+                return RoleModelChangeBusy.RUNNING
+            change = RoleModelChange(uuid4().hex, selected, model, effort, choice)
+            self._change = change
+            try:
+                threading.Thread(target=self._run, args=(change,), daemon=True).start()
+            except RuntimeError:
+                self._change = previous
+                return SaveFailed("The model change could not start.")
+        return Saved()
+
+    def _run(self, request: RoleModelChange) -> None:
+        sessions: dict[staff.StaffId, ModelChangeSession] = {}
+
+        def publish(event: set_model.SessionsSetting | set_model.SessionUpdate) -> None:
+            if isinstance(event, set_model.SessionsSetting):
+                sessions.update((row.id, ModelChangeSession(row.name, ModelSessionSetting.SETTING)) for row in event.rows)
+            else:
+                sessions[event.row.id] = ModelChangeSession(event.row.name, event.result)
+            with self._lock:
+                self._change = replace(request, sessions=tuple(sessions.items()))
+
+        failure = "The model change failed."
+        try:
+            result = set_model.run(request.role, request.model, request.effort, progress=publish)
+            failure = "" if result == 0 else "The model change did not complete for every session or default."
+        except (OSError, ValueError, subprocess.SubprocessError, staff.StaffRefused) as error:
+            failure = str(error)
+        finally:
+            for identity, session in sessions.items():
+                if session.state == ModelSessionSetting.SETTING:
+                    sessions[identity] = replace(session, state=set_model.SessionResult(set_model.SessionState.FAILED, failure))
+            with self._lock:
+                self._change = replace(request, sessions=tuple(sessions.items()), running=False, failure=failure)
+
+
 # The busy line of each role, in SVG pixels: the line area, then the hour labels under it.
 BUSY_LINE_WIDTH = 288
 BUSY_LINE_HEIGHT = 22
@@ -562,9 +709,12 @@ def _sort_orders(values: list[SortValues], descending: tuple[str, ...]) -> dict[
 def _split_card(title: str, name: str, default: str, columns: Sequence[accounts.BoardColumn],
                 rows: list[str], orders: dict[str, list[int]] | dict[str, list[accounts.AccountRowPlacement]],
                 *, descending: tuple[str, ...] = (), unsorted: tuple[str, ...] = (),
-                sort_field: str = "", attributes: str = "", after: str = "") -> str:
-    head = "".join(f'<th class="{column["align"]}">{html.escape(column["heading"])}</th>' if column["key"] in unsorted
-                   else _sort_heading(column, default, descending, sort_field=sort_field) for column in columns)
+                sort_field: str = "", attributes: str = "", after: str = "",
+                heading_before: Mapping[str, str] | None = None) -> str:
+    before = heading_before or {}
+    head = "".join(before.get(column["key"], "") + (
+        f'<th class="{column["align"]}">{html.escape(column["heading"])}</th>' if column["key"] in unsorted
+        else _sort_heading(column, default, descending, sort_field=sort_field)) for column in columns)
     orders_json = html.escape(json.dumps(orders), quote=True)
     return (f'<section class="card" data-sort-table="{name}" data-sort-default="{default}" '
             f'data-sort-orders="{orders_json}"{attributes}><h2>{title}</h2><div class="scroll">'
@@ -1159,6 +1309,46 @@ def _busy_line(role: str, color: str, samples: Sequence[role_activity.RoleBusySa
             f'stroke-linecap="round">{lines}</g>{"".join(marks)}</svg>')
 
 
+def _model_display(model: str) -> str:
+    return model.title() if model in ("fable", "opus", "sonnet", "haiku", "sol", "astra", "luna", "terra") else model
+
+
+def _role_model_slot(role: str) -> str:
+    return f"<!--role-model-cells:{role}-->"
+
+
+def _role_model_cells(role: ModelRole, choice: RoleModelChoice, change: RoleModelChange | NoRoleModelChange) -> str:
+    form_id = f"role-model-{role}"
+
+    def select(name: str, current: str, options: Mapping[str, str]) -> str:
+        display = _model_display(current) if name == "model" else current
+        markup = ""
+        if current not in options:
+            markup = f'<option value="" selected disabled>{html.escape(display or "Choose")}</option>'
+        for option, attributes in options.items():
+            value = html.escape(option, quote=True)
+            label = _model_display(option) if name == "model" else option
+            selected = " selected" if option == current else ""
+            markup += f'<option value="{value}"{selected}{attributes}>{html.escape(label)}</option>'
+        return (f'<span data-role-model-value>{html.escape(display or "—")}</span>'
+                + f'<select form="{form_id}" name="{name}" aria-label="{name.title()} for {role}" data-role-model-input>'
+                + markup + '</select>')
+
+    model = select("model", choice.model, {
+        name: f' data-efforts="{html.escape(" ".join(efforts), quote=True)}"' for name, efforts in choice.options.items()
+    })
+    if isinstance(change, RoleModelChange) and change.role == role and change.running:
+        label, bar = _role_model_bar(change)
+        model += (f'<div class="role-model-inline" role="group" aria-label="Model change progress">{bar}'
+                  + f'<span>{label}</span><button type="button" class="mv-action" data-inline-role-model-progress'
+                  + ' aria-controls="role-model-progress" aria-expanded="false">Show</button></div>')
+    effort = select("effort", choice.effort, {effort: "" for efforts in choice.options.values() for effort in efforts})
+    effort += (f'<form id="{form_id}" method="post" data-role-model-form data-role-model-input>'
+               + f'<input type="hidden" name="role" value="{role}">'
+               + '<button type="submit" class="mv-action" disabled>Save</button></form>')
+    return _cell(model) + _cell(effort)
+
+
 def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[str, accounts.BoardRow]]],
                  labels: dict[str, accounts.BoardSpan], selected: dict[str, tuple[str, ...]],
                  total: accounts.BoardRow, colors: dict[str, str],
@@ -1187,6 +1377,7 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
             zero = "".join(_cell("0" + (_not_running_slot(f"role-not-running-{role}", "", icon) if key == "total" else ""),
                                  "right") for key in ROLE_COUNT_COLUMNS)
             rows.append("<tr>" + _cell(_spans(role_span)) + _cell(_swatch(role_span))
+                        + _role_model_slot(role)
                         + _cell(_busy_line(role, color.css if isinstance(color, accounts.AccountColor) else "", samples,
                                            reading.checked_at, reading.zone), "left busy-cell")
                         + _cell('<span class="next-muted">no capacity</span>') + _cell(DASH, "left next-cell")
@@ -1226,6 +1417,7 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
         group_rows = [accounts.AccountRowPlacement(index=len(rows), details=True)]
         placements.append(group_rows)
         rows.append("<tr>" + _cell(_spans(role_span)) + _cell(_swatch(role_span))
+                    + _role_model_slot(role)
                     + _cell(_busy_line(role, line_color, samples, reading.checked_at, reading.zone), "left busy-cell")
                     + _cell(name) + _cell(next_text, "left next-cell") + count_cells + "</tr>")
         for label, line in sorted(other_accounts, key=_role_assignment_order):
@@ -1236,11 +1428,11 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
             count_cells = _role_counts(row_id, detail, _not_running_text(*_not_running(role, detail, facts)), icon,
                                        show_breakdown=line["cells"]["total"][0]["text"] == "unknown")
             group_rows.append(accounts.AccountRowPlacement(index=len(rows), details=False))
-            rows.append("<tr>" + _cell("") * 3 + _cell(_spans([account_span]))
+            rows.append("<tr>" + _cell("") * 3 + ROLE_MODEL_EMPTY_CELLS + _cell(_spans([account_span]))
                         + _cell(_next_text("none", labels, reading.zone), "left next-cell") + count_cells + "</tr>")
     cells = total["cells"]
     left_out = groups.get(accounts.CODEX_ROLE, []) if no_workers else []
-    rows.append('<tr data-summary>' + _cell(_spans(cells["label"])) + _cell("") * 4
+    rows.append('<tr data-summary>' + _cell(_spans(cells["label"])) + _cell("") + ROLE_MODEL_EMPTY_CELLS + _cell("") * 3
                 + "".join(_cell(_spans(_less(cells[key], _role_count_total(left_out, key)))
                                 + (_not_running_slot("role-not-running-total", all_text, icon)
                                    if key == "total" else ""), "right")
@@ -1248,7 +1440,8 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
     orders = {key: [row for index in order for row in placements[index]]
               for key, order in _sort_orders(values, ROLE_COUNT_COLUMNS).items()}
     return _split_card("Roles", "roles", "role", ROLE_COLUMNS, rows, orders,
-                       descending=ROLE_COUNT_COLUMNS, unsorted=(BUSY_LINE_HEADING,), attributes=' data-detail-columns="0,1,2"')
+                       descending=ROLE_COUNT_COLUMNS, unsorted=(BUSY_LINE_HEADING,),
+                       attributes=' data-detail-columns="0,1,2"', heading_before={BUSY_LINE_HEADING: ROLE_MODEL_HEADINGS})
 
 
 def board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | None = None, *,
@@ -1727,10 +1920,87 @@ MOVES_SHOWN_AFTER_END_KEY = "accounts_moves_shown_after_end_minutes"
 MOVE_REFRESH_KEY = "accounts_move_refresh_seconds"
 
 
+def _role_model_progress(change: RoleModelChange | NoRoleModelChange) -> str:
+    identity = change.identity if isinstance(change, RoleModelChange) else ""
+    running = " data-model-change-running" if isinstance(change, RoleModelChange) and change.running else ""
+    header = (f'<section class="card mv-card" id="role-model-progress" data-role-model-progress="{identity}"'
+            + f'{running} aria-label="Model changes" hidden>'
+            + '<header class="lg-heading"><h2>Model changes</h2>'
+            + '<button type="button" class="console-close" data-close-role-model-progress'
+            + ' aria-label="Close" title="Close">×</button></header>')
+    if isinstance(change, NoRoleModelChange):
+        return header + '<p class="mv-line">No model changes.</p></section>'
+    label, bar = _role_model_bar(change)
+    sessions = sorted((session for _, session in change.sessions),
+                      key=lambda session: session.state != ModelSessionSetting.SETTING)
+    current = sum(session.state == ModelSessionSetting.SETTING for session in sessions)
+    total = len(sessions)
+    visible_rows = min(current or total, MOVE_MEMBER_PREVIEW)
+    rows: list[str] = []
+    for session in sessions:
+        state = session.state
+        if state == ModelSessionSetting.SETTING:
+            result = '<span class="mv-starting">setting</span>'
+        elif state.state == set_model.SessionState.CONFIRMED:
+            result = '<span class="success">set</span>'
+        else:
+            result = '<span class="error">failed</span>'
+            if state.reason:
+                result += f' <span class="next-muted">{html.escape(state.reason)}</span>'
+        rows.append("<tr>" + _cell(html.escape(session.name)) + _cell(result) + "</tr>")
+    target = html.escape(f"{change.role} → {_model_display(change.model)} · {change.effort}")
+    body = f'<p class="mv-head bold">{target}</p>{bar}<p class="mv-line bold" role="status">{label}</p>'
+    if change.failure:
+        body += f'<p class="mv-line error" role="status">{html.escape(change.failure)}</p>'
+    if rows:
+        body += (f'<details class="mv-units" open><summary>All {total} {change.role}</summary>'
+            + f'<div class="scroll role-model-sessions" style="--visible-rows:{visible_rows}" tabindex="0"'
+            + ' role="region" aria-label="Session progress" data-role-model-sessions>'
+            + '<table aria-label="Session progress"><thead><tr>'
+            + '<th class="left">session</th><th class="left">state</th></tr></thead>'
+            + f'<tbody>{"".join(rows)}</tbody></table></div></details>')
+    return header + body + "</section>"
+
+
+def _role_model_bar(change: RoleModelChange) -> tuple[str, str]:
+    total = len(change.sessions)
+    confirmed = set_model.SessionResult(set_model.SessionState.CONFIRMED)
+    done = sum(session.state == confirmed for _, session in change.sessions)
+    label = "Finding sessions" if change.running and not total else f"{done} of {total} set"
+    width = done / total if total else 0
+    bar = (f'<span class="mv-bar" aria-hidden="true"><span class="mv-done"'
+           + f' style="width:{width:.3%}"></span></span>')
+    return label, bar
+
+
+def with_role_models(content: bytes, change: RoleModelChange | NoRoleModelChange) -> bytes:
+    if ROLE_MODEL_HEADINGS.encode() not in content:
+        return content
+    try:
+        choices = _role_model_choices()
+    except (OSError, ValueError):
+        choices = {role: RoleModelChoice("", "", {}) for role in ModelRole}
+    if isinstance(change, RoleModelChange) and change.running:
+        choices[change.role] = change.previous
+    headings = "".join(
+        f'<th class="left">{name} <button type="button" data-edit-role-model="{name}" aria-label="Edit {name}"'
+        + f' title="Edit {name}" aria-pressed="false"><span aria-hidden="true">✎</span></button></th>'
+        for name in ("model", "effort"))
+    content = content.replace(ROLE_MODEL_HEADINGS.encode(), headings.encode(), 1)
+    content = content.replace(ROLE_MODEL_EMPTY_CELLS.encode(), (_cell("") * 2).encode())
+    content = content.replace(b'data-detail-columns="0,1,2"', b'data-detail-columns="0,1,2,3,4" data-role-model-controls', 1)
+    for role, choice in choices.items():
+        content = content.replace(_role_model_slot(role).encode(), _role_model_cells(role, choice, change).encode(), 1)
+    panel = page_frame.action_failure("role-model-failure") + _role_model_progress(change)
+    return content.replace(ROLE_MODEL_CARD.encode(), panel.encode(), 1)
+
+
 def page_actions() -> tuple[str, ...]:
     """The page action buttons of the Accounts page heading."""
     return (page_frame.page_action_button("accounts-moves", "arrow-right-left", "Moves", MOVES_DIALOG),
-            page_frame.page_action_button("accounts-faults", "bug", "Active faults", FAULTS_DIALOG))
+            page_frame.page_action_button("accounts-faults", "bug", "Active faults", FAULTS_DIALOG),
+            '<button type="button" class="page-action" data-role-model-shortcut title="Models"'
+            + ' aria-controls="role-model-progress" aria-expanded="false">Models</button>')
 
 
 def _fault_time(at: datetime, now: datetime, zone: tzinfo) -> str:
@@ -1877,6 +2147,7 @@ def page() -> bytes:
     history = moves.read_move_progress()
     retryable = _retryable_members(history, reading)
     body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable)
+            + ROLE_MODEL_CARD
             + logins_board(reading)
             + github_unlock_board(reading, notice_days=accounts.github_unlock_notice_days())
             + board(reading, alerts, role_arrivals=accounts.read_role_arrivals(history, reading.checked_at))
@@ -1950,6 +2221,39 @@ content:"";position:absolute;inset-block:0;inset-inline-end:100%;width:2px;backg
 .mv-fault button,.mv-action,[data-read-logins]{margin-left:8px;border:0;border-radius:7px;padding:3px 12px;background:var(--filter-selected-bg);
 color:var(--filter-selected-ink);font:inherit;font-weight:600;cursor:pointer}
 .mv-card :is(.mv-action,.mv-fault button){border:1px solid var(--accent)}
+.mv-card[data-role-model-progress]{width:min(100%,496px)}
+[data-role-model-progress][hidden]{display:none}
+[data-role-model-progress] .lg-heading{margin-bottom:8px}
+[data-role-model-progress] [data-close-role-model-progress]{border:2px solid var(--ink-2);border-radius:8px}
+.page-owner [data-role-model-shortcut]{position:relative;width:auto;padding-inline:10px}
+[data-role-model-shortcut][data-running]::after{content:"";position:absolute;top:4px;right:4px;
+width:6px;height:6px;border-radius:50%;background:var(--accent)}
+.role-model-inline{display:flex;align-items:center;gap:8px;margin-top:4px;
+color:var(--ink-2);font:600 .8rem/1.3 system-ui,sans-serif}
+.role-model-inline .mv-bar{width:62px;height:6px;margin:0}
+.role-model-inline .mv-action{margin:0;padding:3px 8px}
+[data-edit-role-model]{vertical-align:middle;width:21px;height:21px;padding:0;border:0;border-radius:4px;
+background:none;color:var(--ink-2);font:17px/1 system-ui,sans-serif;cursor:pointer}
+[data-edit-role-model]:is(:hover,[aria-pressed=true]){background:var(--hover);color:var(--ink)}
+[data-edit-role-model]:focus-visible,[data-inline-role-model-progress]:focus-visible{
+outline:2px solid var(--accent);outline-offset:2px}
+[data-sort-table=roles]:not([data-edit-role-models]) [data-role-model-input],
+[data-edit-role-models] [data-role-model-value]{display:none}
+.card[data-role-model-controls]{--column-gap:.85rem}
+[data-role-model-controls] td:nth-child(3){min-width:205px}
+[data-role-model-controls] td:nth-child(4){min-width:165px}
+select[data-role-model-input]{min-height:30px;padding:3px 8px}
+select[data-role-model-input]:has(option:checked:not([selected])){border-color:var(--accent)}
+[data-role-model-form]{display:inline}
+[data-role-model-form] .mv-action{margin-left:5px;min-height:30px}
+[data-role-model-form] .mv-action:disabled{opacity:1;background:var(--card);color:var(--ink-3);border:1px solid var(--line)}
+.role-model-sessions{--session-row-height:27px;max-height:calc((var(--visible-rows) + 1) * var(--session-row-height));
+overflow:auto;scrollbar-width:thin;scrollbar-color:var(--ink-3) var(--line)}
+.card .scroll.role-model-sessions{margin-right:0;padding-right:8px}
+.role-model-sessions table{width:100%}
+.role-model-sessions :is(th,td):last-child{width:35%}
+.role-model-sessions :is(th,td){box-sizing:border-box;height:var(--session-row-height);padding-block:0}
+.role-model-sessions th{position:sticky;top:0;background:var(--card)}
 .fable-dim{opacity:.4}
 .mv-fault button:disabled,.mv-action:disabled,[data-read-logins]:disabled{opacity:.5;cursor:default}
 .mv-card summary{width:fit-content;margin-left:-6px;padding:2px 6px;border-radius:4px;font-weight:700;cursor:pointer}
@@ -2027,7 +2331,8 @@ left:calc(100% + var(--sort-arrow-gap));transform:translateY(-50%);width:var(--t
 th.right .sort-arrow{left:auto;right:calc(100% + var(--sort-arrow-gap))}
 th[aria-sort=ascending] .sort-arrow,th[aria-sort=descending] .sort-arrow{visibility:visible}
 @media(min-width:1124px){
- .card[data-sort-table=accounts]{width:max-content;max-width:calc(100% + (100vw - 1124px) / 2)}
+ .card:is([data-sort-table=accounts],[data-role-model-controls]){
+ width:max-content;max-width:calc(100% + (100vw - 1124px) / 2)}
  .accounts-table{--column-gap:clamp(.625rem,2vw - .875rem,.85rem)}
  /* Let the role and credits cells wrap at desktop widths. */
  .accounts-table td:is(:nth-child(8),:nth-last-child(2)){white-space:normal}
@@ -2200,6 +2505,99 @@ QUOTA_PANEL = ('<div class="quota-panel" id="quota-panel" role="dialog" aria-lab
 
 SCRIPT = page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + r"""(() => {
 let view = document.querySelector('[data-accounts]');
+const roleModelCard='[data-role-model-progress]', roleModelShow='[data-inline-role-model-progress]';
+const roleModelShortcut='[data-role-model-shortcut]';
+let editingRoleModels=false, savingRoleModel=false, restoreModelFocus=roleModelShortcut;
+function updateRoleModelForm(form){
+ const model=form.elements.namedItem('model'), effort=form.elements.namedItem('effort');
+ const valid=model.selectedOptions[0]?.dataset.efforts?.split(' ') ?? [];
+ for(const option of effort.options) option.disabled=!valid.includes(option.value);
+ if(effort.selectedOptions[0]?.disabled) effort.value='';
+ form.querySelector('button').disabled=savingRoleModel || !model.value || !effort.value ||
+  (model.selectedOptions[0].defaultSelected && effort.selectedOptions[0].defaultSelected);
+}
+function editRoleModels(table,edit){
+ editingRoleModels=edit;
+ table.toggleAttribute('data-edit-role-models',edit);
+ for(const pencil of table.querySelectorAll('[data-edit-role-model]')) pencil.setAttribute('aria-pressed',String(edit));
+ for(const form of table.querySelectorAll('[data-role-model-form]')){
+  if(!edit) form.reset();
+  updateRoleModelForm(form);
+ }
+ if(edit) updates.abandon();
+ else updates.changed();
+}
+function updateRoleModelButtons(){
+ const card=view.querySelector(roleModelCard);
+ const running=card?.hasAttribute('data-model-change-running') ?? false;
+ const label=running ? 'Models: 1 change running' : 'Models';
+ for(const button of document.querySelectorAll(roleModelShortcut)){
+  button.title=label;
+  button.setAttribute('aria-label',label);
+  button.toggleAttribute('data-running',running);
+ }
+ for(const button of document.querySelectorAll(roleModelShortcut+','+roleModelShow)){
+  button.setAttribute('aria-expanded',String(Boolean(card && !card.hidden)));
+ }
+}
+updateRoleModelButtons();
+document.addEventListener('change',event=>{
+ const form=event.target instanceof HTMLSelectElement ? event.target.form : null;
+ if(form?.matches('[data-role-model-form]')) updateRoleModelForm(form);
+});
+document.addEventListener('click',event=>{
+ const button=event.target instanceof Element ? event.target.closest(
+  '[data-edit-role-model],[data-close-role-model-progress],'+roleModelShow+','+roleModelShortcut) : null;
+ if(!button) return;
+ if(button.hasAttribute('data-edit-role-model')){
+  if(savingRoleModel) return;
+  const table=button.closest('[data-role-model-controls]');
+  editRoleModels(table,!editingRoleModels);
+  if(editingRoleModels) table.querySelector(`select[name="${button.dataset.editRoleModel}"]`)?.focus();
+  return;
+ }
+ const card=view.querySelector(roleModelCard);
+ if(!card) return;
+ if(button.hasAttribute('data-close-role-model-progress')){
+  card.hidden=true;
+  (document.querySelector(restoreModelFocus) ?? document.querySelector(roleModelShortcut))?.focus({preventScroll:true});
+ }else{
+  restoreModelFocus=button.matches(roleModelShow) ? roleModelShow : roleModelShortcut;
+  card.hidden=false;
+  card.scrollIntoView({block:'nearest'});
+  card.querySelector('[data-close-role-model-progress]').focus({preventScroll:true});
+ }
+ updateRoleModelButtons();
+});
+document.addEventListener('submit',async event=>{
+ const form=event.target;
+ if(!(form instanceof HTMLFormElement) || !form.matches('[data-role-model-form]')) return;
+ event.preventDefault();
+ if(savingRoleModel || !editingRoleModels || form.querySelector('button').disabled) return;
+ const table=form.closest('[data-role-model-controls]');
+ const failure=document.getElementById('role-model-failure');
+ const body=new URLSearchParams(new FormData(form));
+ savingRoleModel=true;
+ updates.abandon();
+ updateRoleModelForm(form);
+ showActionFailure(failure);
+ let started=false;
+ try{
+  const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
+   headers:{'Content-Type':'application/x-www-form-urlencoded'},body});
+  const result=await response.json().catch(()=>({}));
+  if(!response.ok || result.state!=='started') throw new Error(result.reason || 'The model change could not start.');
+  started=true;
+ }catch(error){
+  showActionFailure(failure,saveTimeoutWords(error) || error.message || 'The model change could not start.');
+ }finally{
+  savingRoleModel=false;
+  if(started){
+   editRoleModels(table,false);
+   await updates.refresh(true);
+  }else updateRoleModelForm(form);
+ }
+});
 let newestRequest = 0;
 const modelTooltip=document.querySelector('.model-tooltip');
 const countCell=node=>node instanceof Element ? node.closest('[data-model-sessions],[data-role-counts],[data-tip]') : null;
@@ -2340,6 +2738,7 @@ let loginReading=false, loginReadError='';
 const quotaPanel=document.querySelector('#quota-panel'), quotaClear=quotaPanel.querySelector('[data-quota-clear]');
 let quotaButton=null, quotaSaving=false;
 const hold=()=>selected ? 'A color is being edited.' : moveButton ? 'An account move is being chosen.'
+ : savingRoleModel ? 'A model change is starting.' : editingRoleModels ? 'Role models are being edited.'
  : pendingSaves.size ? 'Colors are being saved.' : pendingMoves.size ? 'An account move is being saved.'
  : pendingCreditChanges.size ? 'Credit use is being saved.'
  : loginReading ? 'Login dates are being read.'
@@ -2496,6 +2895,18 @@ function refreshMovesHistory(page){
  const faults=document.querySelector('[data-faults]'), freshFaults=page.querySelector('[data-faults]');
  if(faults && freshFaults) faults.replaceWith(freshFaults);
 }
+function keepRoleModelCard(fresh){
+ const old=view.querySelector(roleModelCard), card=fresh.querySelector(roleModelCard);
+ if(!old || !card || old.dataset.roleModelProgress!==card.dataset.roleModelProgress) return null;
+ card.hidden=old.hidden;
+ const previous=old.querySelector('[data-role-model-sessions]');
+ const sessions=card.querySelector('[data-role-model-sessions]');
+ const scroll=previous?.scrollTop ?? 0;
+ if(previous && sessions) sessions.closest('details').open=previous.closest('details').open;
+ return ()=>{
+  if(sessions) sessions.scrollTop=scroll;
+ };
+}
 // A refresh keeps focus on the same summary or command of a token's renewal steps.
 function keepStepFocus(){
  const steps=document.activeElement?.closest('details[data-token]');
@@ -2531,11 +2942,14 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   const restoreFocus = countCell(document.activeElement) ? restoreFocusAfterRefresh() : keepStepFocus() || keepMoveFocus();
   keepOpenSteps(fresh);
   keepMoveDetails(fresh);
+  const restoreModelScroll=keepRoleModelCard(fresh);
   const moving = movePeriod();
   view.replaceWith(fresh);view = fresh;
   if (movePeriod() !== moving) updates.restart();
   refreshMovesHistory(page);
   applySorts();
+  updateRoleModelButtons();
+  restoreModelScroll?.();
   scrollTo({top, behavior: 'instant'});
   hoveredCountCell=null;
   restoreFocus?.();
@@ -2545,9 +2959,10 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   showCountTooltip(countCell(document.activeElement));
   return pageRefreshFacts(page);
 }
-// A running move asks the server more often, so each stop and start shows at once.
+// A running change uses the short refresh period.
 function movePeriod(){
  const main=document.querySelector('main');
+ if(view.querySelector('[data-model-change-running]')) return main.dataset.moveRefreshSeconds;
  return view.querySelector('[data-move-active]') ? main.dataset.moveRefreshSeconds : main.dataset.refreshSeconds;
 }
 const updates=createPageRefresh(refresh, movePeriod, hold);
@@ -2736,6 +3151,14 @@ function openMoveDialog(button){
 }
 function keepMoveFocus(){
  const focused=document.activeElement;
+ const modelControl=['[data-close-role-model-progress]',roleModelShow,'[data-role-model-sessions]',roleModelCard+' summary']
+  .find(selector=>focused?.matches(selector));
+ if(modelControl){
+  return ()=>{
+   const control=view.querySelector(modelControl);
+   (control?.getClientRects().length ? control : document.querySelector(roleModelShortcut))?.focus({preventScroll:true});
+  };
+ }
  if(focused?.matches('[data-next-button]')){
   const group=focused.dataset.moveGroup;
   return ()=>[...view.querySelectorAll('[data-next-button]')].find(button=>button.dataset.moveGroup===group)

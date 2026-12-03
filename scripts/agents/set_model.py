@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -337,6 +338,20 @@ class SessionResult:
     reason: str = ""
 
 
+@dataclass(frozen=True)
+class SessionsSetting:
+    rows: tuple[staff.StaffRow, ...]
+
+
+@dataclass(frozen=True)
+class SessionUpdate:
+    row: staff.StaffRow
+    result: SessionResult
+
+
+ModelProgress = Callable[[SessionsSetting | SessionUpdate], None]
+
+
 def _observe(rows: list[staff.StaffRow]) -> dict[staff.StaffId, unit_lookup.LabeledSession | SessionResult]:
     if not rows:
         return {}
@@ -490,13 +505,17 @@ def on_remote(arguments: list[str]) -> int:
     return 0
 
 
-def _update_sessions(rows: list[staff.StaffRow], target: models_registry.LaunchSettings, checks: ScreenChecks
+def _update_sessions(rows: list[staff.StaffRow], target: models_registry.LaunchSettings, checks: ScreenChecks,
+                     progress: ModelProgress | None = None
                      ) -> dict[staff.StaffId, SessionResult]:
     local = _observe(rows)
     peer = _peer_results(rows, ["observe"],
                          (SessionState.PANE, SessionState.NO_PANE, SessionState.ABSENT, SessionState.UNKNOWN))
     results: dict[staff.StaffId, SessionResult] = {}
     remote_rows: list[staff.StaffRow] = []
+    absent = SessionResult(SessionState.ABSENT)
+    if progress is not None:
+        progress(SessionsSetting(tuple(row for row in rows if local[row.id] != absent or peer[row.id] != absent)))
     for row in rows:
         here, there = local[row.id], peer[row.id]
         if isinstance(here, unit_lookup.LabeledSession):
@@ -506,15 +525,22 @@ def _update_sessions(rows: list[staff.StaffRow], target: models_registry.LaunchS
                 results[row.id] = _apply(row, here, target, checks)
         elif there.state == SessionState.PANE:
             remote_rows.append(row)
+            continue
         elif here.state == SessionState.NO_PANE:
             results[row.id] = here
         elif here.state == SessionState.UNKNOWN and there.state != SessionState.NO_PANE:
             results[row.id] = here
         else:
             results[row.id] = there
-    return {**results, **_peer_results(remote_rows, ["apply", target.kind, target.model, target.effort],
-                                       (SessionState.CONFIRMED, SessionState.FAILED, SessionState.UNKNOWN,
-                                        SessionState.NO_PANE), limit={"kind": "while link alive"})}
+        if progress is not None and results[row.id].state != SessionState.ABSENT:
+            progress(SessionUpdate(row, results[row.id]))
+    remote_results = _peer_results(remote_rows, ["apply", target.kind, target.model, target.effort],
+                                   (SessionState.CONFIRMED, SessionState.FAILED, SessionState.UNKNOWN,
+                                    SessionState.NO_PANE), limit={"kind": "while link alive"})
+    if progress is not None:
+        for row in remote_rows:
+            progress(SessionUpdate(row, remote_results[row.id]))
+    return {**results, **remote_results}
 
 
 def _save(path: Path, before: str, after: str, description: str, label: str, *,
@@ -533,7 +559,7 @@ def _save(path: Path, before: str, after: str, description: str, label: str, *,
     return saved.text, saved.publication != models_registry.RegistryPublication.UNCONFIRMED
 
 
-def run(role_name: str, model: str, effort: str) -> int:
+def run(role_name: str, model: str, effort: str, *, progress: ModelProgress | None = None) -> int:
     role = select_role(role_name)
     settings = conf.read("set_model")
     effort = effort or settings.text("default_effort")
@@ -548,7 +574,7 @@ def run(role_name: str, model: str, effort: str) -> int:
     registry_ok = True
     if registry_rows.values(before) != registry_rows.values(after):
         after, registry_ok = _save(path, before, after, description, "role default")
-    results = _update_sessions(rows, target, _checks(settings))
+    results = _update_sessions(rows, target, _checks(settings), progress)
     if role.kind == "producer":
         profiles = models_registry.parse_registry(after).get("producers", {})
         missing = [_change("producers", row.name, f"{target.kind}:{model}:{target.effort}") for row in rows

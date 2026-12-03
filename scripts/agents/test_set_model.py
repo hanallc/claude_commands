@@ -265,7 +265,8 @@ class SetModelTests(unittest.TestCase):
 
     def invoke(self, *arguments: str, panes: tuple[tuple[staff.StaffRow, unit_lookup.LabeledSession], ...] = (),
                absent: tuple[staff.StaffRow, ...] = (),
-               on_wait: Callable[[float], None] = lambda _: None) -> tuple[int, str, str]:
+               on_wait: Callable[[float], None] = lambda _: None,
+               progress: set_model.ModelProgress | None = None) -> tuple[int, str, str]:
         record = staff.StaffSnapshot((*absent, *(row for row, _ in panes)))
         observations = session_staff.SessionLabelObservations(tuple(pane for _, pane in panes))
         out, err = io.StringIO(), io.StringIO()
@@ -289,7 +290,11 @@ class SetModelTests(unittest.TestCase):
               patch.object(unit_lookup, "observed_session_labels", return_value=observations),
               patch.object(set_model, "time", SimpleNamespace(monotonic=monotonic, sleep=sleep)),
               redirect_stdout(out), redirect_stderr(err)):
-            code = shutdown.main([set_model.COMMAND, *arguments])
+            if progress is None:
+                code = shutdown.main([set_model.COMMAND, *arguments])
+            else:
+                role, model, effort = arguments
+                code = set_model.run(role, model, effort, progress=progress)
         return code, out.getvalue(), err.getvalue()
 
     def assert_panes(self, result: tuple[int, str, str], expected_code: int, expected_output: str) -> None:
@@ -446,6 +451,21 @@ class SetModelTests(unittest.TestCase):
                       for name, refuses in (("brain", False), ("morty", True)))
         self.assert_panes(self.invoke("producers", "opus", "high", panes=panes), 1, "morty: the screen did not confirm the model\n")
 
+    def test_model_progress_reports_live_sessions_and_each_result(self) -> None:
+        panes = tuple(self.row(name, FakePane("claude", "Set model to Fable 5.2", refuses=refuses))
+                      for name, refuses in (("alpha", False), ("bravo", True)))
+        alpha, bravo = (row for row, _ in panes)
+        events: list[set_model.SessionsSetting | set_model.SessionUpdate] = []
+        self.assert_panes(self.invoke("producers", "opus", "high", panes=panes,
+                                      absent=(self.member("closed"),), progress=events.append),
+                          1, "bravo: the screen did not confirm the model\n")
+        self.assertEqual(events, [
+            set_model.SessionsSetting((alpha, bravo)),
+            set_model.SessionUpdate(alpha, set_model.SessionResult(set_model.SessionState.CONFIRMED)),
+            set_model.SessionUpdate(bravo, set_model.SessionResult(set_model.SessionState.FAILED,
+                                                                  "the screen did not confirm the model")),
+        ])
+
     def test_no_running_session_changes_only_the_default(self) -> None:
         self.assert_panes(self.invoke("producers", "opus"), 0, "100 percent\n")
         self.assertEqual(models_registry.producer_defaults().value(), "claude:opus:high")
@@ -468,6 +488,10 @@ class SetModelTests(unittest.TestCase):
                 resolved = models_registry.launch_settings(section, key)
                 self.assertEqual((resolved.kind, resolved.model, resolved.effort), (kind, slug, "high"))
         self.assertEqual(models_registry.launch_settings("direct", "test").effort, "medium")
+        self.assert_panes(self.invoke("workers", "sol", "high"), 0, "100 percent\n")
+        rows = models_registry.parse_registry(self.registry.read_text())
+        self.assertEqual(rows["direct.codex"], {task: "sol:high" for task in ("impl", "test", "fix", "review")})
+        self.assertEqual(rows["design_roles.codex"], {"designer": "sol:high", "reviewer": "sol:high"})
 
     def test_other_harness_is_named_and_receives_no_input(self) -> None:
         pane = self.row("brain", FakePane("codex", "Fixture history"))
