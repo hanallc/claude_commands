@@ -4610,6 +4610,40 @@ class HerdrTests(unittest.TestCase):
                 self.assertEqual([step[0] for step in transport.mock_calls],
                                  ["run", "conversation", "terminal", "run"] + ([] if draft else ["run"]))
 
+    def test_idle_command_still_requires_idle_by_default(self) -> None:
+        client = self.herdr
+        with (patch.object(client, "readiness",
+                           return_value={"agent_status": herdr.AgentStatus.WORKING, "interactive_ready": True}),
+              patch.object(client, "run") as run):
+            with self.assertRaisesRegex(herdr_types.HerdrFailure, "the pane is not idle"):
+                _ = client.idle_command("w1:p1", "terminal-1", "/resume", target="fixture-submission", codex=True)
+        run.assert_not_called()
+
+    def test_working_command_refuses_a_draft_that_appears_after_the_first_composer_read(self) -> None:
+        client = self.herdr
+        pane, terminal, session = "w1:p1", "terminal-1", "fixture-submission"
+        empty = "Earlier output\n  › \n\n  gpt-6.1-sol medium"
+        screen = empty
+
+        def read_composer(_pane: str) -> str:
+            nonlocal screen
+            observed = screen
+            screen = empty.replace("› ", "› typed text")
+            return observed
+
+        with (patch.object(client, "readiness",
+                           return_value={"agent_status": herdr.AgentStatus.WORKING, "interactive_ready": True}),
+              patch.object(client, "read", return_value=empty),
+              patch.object(client, "native_session", return_value=session),
+              patch.object(client, "command_terminal", return_value=terminal),
+              patch.object(client, "_visible_screen", side_effect=read_composer) as visible,
+              patch.object(client, "_prompt") as submit):
+            with self.assertRaisesRegex(herdr_types.HerdrFailure, "^has unsent text$"):
+                _ = client.idle_command(pane, terminal, "/model gpt-6.2-sol --reasoning=high",
+                                        target=session, codex=True, allow_working=True)
+        self.assertEqual(visible.call_args_list, [call(pane), call(pane)])
+        submit.assert_not_called()
+
     def test_idle_command_refuses_a_conversation_that_changes_during_the_history_read(self) -> None:
         client = self.herdr
         pane, terminal, session = "w1:p1", "terminal-1", "fixture-submission"

@@ -3353,7 +3353,15 @@ class Herdr:
         footer = self.command_footer(pane, terminal, target=target, codex=False)
         return CommandScreen(_command_history(recent, codex=False), footer)
 
-    def idle_command(self, pane: str, terminal: str, text: str, *, target: str, codex: bool) -> tuple[str, ...]:
+    def _check_empty_command_composer(self, pane: str, *, codex: bool) -> None:
+        region = _composer_region(self._visible_screen(pane), codex=codex)
+        if isinstance(region, NoComposer):
+            raise HerdrFailure(f"{pane}: the native composer is unknown", "wrong_target")
+        if region.input.text:
+            raise HerdrFailure("has unsent text", "wrong_target")
+
+    def idle_command(self, pane: str, terminal: str, text: str, *, target: str, codex: bool,
+                     allow_working: bool = False) -> tuple[str, ...]:
         """Submit to an empty composer and return the history before submission."""
         record = (script_prompts.prepare_record(pane, text, deadline=worker_lifecycle.effective_deadline())
                   if script_prompts.needs_record(text) else None)
@@ -3362,15 +3370,16 @@ class Herdr:
         sent = False
         try:
             ready = self.readiness(pane)
-            if not ready["interactive_ready"] or not ready["agent_status"].idle:
+            status = ready["agent_status"]
+            if not ready["interactive_ready"] or not (status.idle or allow_working and status == AgentStatus.WORKING):
+                if allow_working:
+                    raise HerdrFailure(f"{pane}: the pane is not ready for a model command", "wrong_target")
                 raise HerdrFailure(f"{pane}: the pane is not idle", "wrong_target")
             history = _command_history(self.read(pane, 60, joined=True, ansi=False), codex=codex)
+            if allow_working:
+                self._check_empty_command_composer(pane, codex=codex)
             self.check_command_target(pane, terminal, target=target, codex=codex)
-            region = _composer_region(self._visible_screen(pane), codex=codex)
-            if isinstance(region, NoComposer):
-                raise HerdrFailure(f"{pane}: the native composer is unknown", "wrong_target")
-            if region.input.text:
-                raise HerdrFailure("has unsent text", "wrong_target")
+            self._check_empty_command_composer(pane, codex=codex)
             sent = True
             self._prompt(pane, text)
         except HerdrCommandNotStarted:
