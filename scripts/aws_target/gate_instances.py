@@ -9,7 +9,7 @@ import sys
 
 from scripts.aws_target import cloud_gate, ledger
 from scripts.aws_target.aws_cli import AwsCli, AwsExecutor, AwsUnavailable, execute_command
-from scripts.aws_target.config import account_settings_path
+from scripts.aws_target.config import account_settings_path, configured_regions
 from scripts.lib import conf, user_zone
 
 
@@ -71,7 +71,7 @@ def read_region(api: AwsCli) -> RegionRead | RegionNotRead:
 def main(*, execute: AwsExecutor = execute_command) -> int:
     try:
         settings = cloud_gate.settings()
-        regions = tuple(dict.fromkeys(settings.words('regions')))
+        regions = tuple(dict.fromkeys(configured_regions(settings)))
         if not regions:
             raise ValueError('No AWS regions configured')
         profile = conf.read(account_settings_path()).text('credentials_profile')

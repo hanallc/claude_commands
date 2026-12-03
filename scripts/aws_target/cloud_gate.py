@@ -37,7 +37,7 @@ from scripts.aws_target import admin_secrets, gate_box, gate_dispatch, gate_sour
 from scripts.aws_target.aws_cli import aws_error_code
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock
 from scripts.aws_target.config import (AwsOn, account_settings_path, allowed_gate_types, aws_switch, cloud_gate_off_reason,
-    gate_deployment, gate_regions, read_settings)
+    configured_regions, gate_deployment, gate_regions, read_settings)
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
                                            daily_limit_scope)
 from scripts.aws_target.gate_pin import BOX_TYPE_PIN, NO_PIN, REGION_PIN, GatePin, saved_pin
@@ -254,7 +254,8 @@ def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE, daily_limit: DailyL
             deployment = {**deployment, 'regions': [{**deployment, 'region': deployment.get('region', policy.text('region'))}]}
         regions = [{**row, 'subnets': row.get('subnets', [])} for row in ledger.rows(deployment, 'regions')
                    if row.get('image') and row.get('template')]
-        variants = run_cost.deployed_gate_variants({**deployment, 'regions': regions}, pin.gate_types(values)).variants
+        variants = run_cost.deployed_gate_variants({**deployment, 'regions': regions}, pin.gate_types(values),
+                                                  configured_regions(values)).variants
         if not variants:
             return Unavailable('image or stack is absent for configured gate types')
         variants = tuple(variant for variant in variants if pin.admits(variant))
@@ -693,7 +694,7 @@ def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker)
                 worker.book.resolve_gate(reservation.attempt, ledger.GateAbsent(int(worker.clock())),
                                          expected_owner=reservation.owner)
             else:
-                regions = (reservation.region,) if reservation.region else tuple(settings().words('regions'))
+                regions = (reservation.region,) if reservation.region else configured_regions(settings())
                 uncertain.append(UncertainGateLaunch(reservation, regions, 'Name=tag:GateAttempt,Values=' + reservation.attempt))
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             print('gate cleanup: ' + str(error), file=sys.stderr)
@@ -1343,8 +1344,10 @@ class GateWorker:
             return ledger.text(launch, 'instance') if launch.get('instance') else self._recover_launch(path, launch, request)
         private_source = request.get('source_form') == gate_source.SOURCE_FORM
         pin = saved_pin(request)
-        sizes = pin.gate_types(settings())
-        deployed = run_cost.deployed_gate_variants(deployment, sizes)
+        values = settings()
+        sizes = pin.gate_types(values)
+        allowed_regions = set(configured_regions(values))
+        deployed = run_cost.deployed_gate_variants(deployment, sizes, allowed_regions)
         if 'instance_types' in deployment:
             if deployed.unsupported_types:
                 print(f'Cloud gate skips {" ".join(deployed.unsupported_types)}: the stack does not allow it. Run deploy.py up.',
@@ -1408,7 +1411,8 @@ class GateWorker:
             earlier_call_may_have_launched = False
             variant = variants[offset]
             pool = ledger.SpotQuotaPool(variant.region, ledger.spot_quota_class(variant.instance_type))
-            if variant.instance_type in unauthorized or variant.region in unreachable or pool in refused_pools:
+            if (variant.region not in allowed_regions or variant.instance_type in unauthorized
+                    or variant.region in unreachable or pool in refused_pools):
                 continue
             regional = regional_rows[variant.region]
             size = variant.instance_type

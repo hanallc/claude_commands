@@ -1,6 +1,7 @@
 """Tests for the per-run box type and region pin (List 931)."""
 from __future__ import annotations
 
+from collections.abc import Collection
 from pathlib import Path
 import tempfile
 from typing import override
@@ -95,9 +96,11 @@ class GateTypeListTest(unittest.TestCase):
         """Return the refusal and the types of each deployment read."""
         reads: list[tuple[str, ...]] = []
 
-        def deployed(_directory: Path, types: tuple[str, ...], _home: str) -> tuple[GateLaunchVariant, ...]:
+        def deployed(_directory: Path, types: tuple[str, ...], home: str, regions: Collection[str]
+                     ) -> tuple[GateLaunchVariant, ...]:
+            self.assertEqual(tuple(regions), (home,))
             reads.append(types)
-            return tuple(GateLaunchVariant('us-east-2', size, 'subnet-a', 'us-east-2a') for size in types)
+            return tuple(GateLaunchVariant(home, size, 'subnet-a', 'us-east-2a') for size in types)
 
         with (mock.patch.object(config, 'account_settings_path', return_value=self.account),
               mock.patch.object(config, 'gate_regions', return_value=('us-east-2',)),

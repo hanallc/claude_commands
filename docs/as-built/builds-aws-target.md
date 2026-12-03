@@ -8,8 +8,8 @@ Hana placement has been enabled since 2026-11-17.
 The queue tries `hana-aws` first for eligible Hana check and clippy steps.
 The former permanent `aws-build` target is absent.
 Cloud gates use `~/.local/state/build-targets/aws` without an `aws` target registration.
-`regions` in `cloud_gate.conf` holds all 19 regions of `spot_candidate_regions`.
-The saved deployment record identifies the regions available for launch.
+`regions` and `spot_candidate_regions` in `cloud_gate.conf` list the same 11 US and EU regions.
+A gate can launch only where the current configuration and saved deployment both permit it.
 Boxes boot the official NixOS image and fetch their tools at boot.
 GPU trial boxes then import the prepared GPU system and reboot.
 
@@ -927,10 +927,10 @@ The paired trial uses the existing `cloud_gate.conf` settings.
 
 The deployed region list comes from `regions` in `cloud_gate.conf`.
 The list must start with the home region and must not repeat a region.
-The list holds every region of `spot_candidate_regions`, so a region that becomes the cheapest gets the next gate.
-The user, 2026-11-15: "i want all regions availble so if one becomes cheaper then it will immediatelyh start being used".
-`us-east-2` remains the home region for shared artifacts.
-The list can include other regions that the account policy permits.
+The readers use entries with a `us-` or `eu-` prefix.
+`us-east-2` is the home region for shared artifacts.
+The gate skips removed regions when it reads saved launch variants.
+The gate uses saved instance and stack records to complete recovery and cleanup.
 The gate ranks deployed types and public zones by the Spot USD per hour before launch.
 Equal prices retain the configured region, type, and zone order.
 Capacity refusals and unsupported types select the next variant.
@@ -1275,7 +1275,7 @@ On a day with marked runs, its note gives the count of runs inside and outside, 
 European deployment needs account and policy changes before the regional stacks can start.
 Enable `eu-south-1` and `eu-south-2` on the AWS Account page and wait until each status is `ENABLED`.
 See [AWS Region activation](https://docs.aws.amazon.com/accounts/latest/reference/manage-acct-regions.html).
-Allow every region in `regions` and `spot_candidate_regions` in the `RegionFloor` statement of the Organizations policy `AdvancedModeRegionRestrictionSecurityControlPolicy` before deployment; the runbook names all 19.
+Before deployment, allow the configured regions in the Organizations policy `AdvancedModeRegionRestrictionSecurityControlPolicy` under `RegionFloor`.
 No other statement in that policy may deny EC2 in these regions.
 Keep the existing home and US region permissions.
 The runbook gives the preparation steps.
@@ -1648,7 +1648,7 @@ It also includes regional extra seconds times `gate_wait_usd_per_minute`, divide
 Missing regions contribute zero extra seconds.
 `unmeasured_region_extra_seconds` holds a JSON map from region names to seconds.
 A region without its own runs borrows box time from the other regions and adds its seconds from this map.
-The seeds come from the 2026-11-14 runs: Europe 15 s, Canada 10 s, South America and Asia Pacific 30 s.
+The map adds 15 s for the EU regions it lists.
 After the first run in a region, its own median box time replaces the borrowed time and the extra.
 `gate_wait_usd_per_minute=0` disables the wait cost until the delay trial and builds review set it.
 It also includes the expected refusals: refused requests per launch for the type and region, times the median wait of one refusal, times `gate_wait_usd_per_minute`.

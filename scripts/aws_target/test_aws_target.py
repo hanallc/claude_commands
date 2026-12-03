@@ -256,7 +256,7 @@ class HanaDiskCheckTests(CostFixture):
 
 class SpotPlacementTests(CostFixture):
     now: int = 1768478400
-    regions: tuple[str, ...] = tuple(f'fixture-region-{index}' for index in range(19))
+    regions: tuple[str, ...] = tuple(f'us-fixture-{index}' for index in range(19))
     types: tuple[str, ...] = ('c7a.4xlarge', 'c7a.8xlarge', 'm7a.4xlarge', 'm7a.8xlarge')
 
     def __init__(self, methodName: str = 'runTest') -> None:

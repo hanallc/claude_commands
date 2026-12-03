@@ -438,6 +438,7 @@ class AwsCombinedTableTests(PageCostFixture):
         config = self.root / 'cloud_gate.conf'
         self.configure_gate('max_gate_minutes=60\n')
         for key, value in (
+            ('regions', 'us-east-2 us-east-1 eu-west-1'),
             ('spot_candidate_regions', ' '.join(reversed(regions))), ('instance_types.default', ' '.join(standard)),
             ('price_compare_instance_types', standard[1]), ('gpu_instance_types', gpu),
             ('hana_gpu_instance_types', gpu),
@@ -1204,7 +1205,7 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
             api = AwsCli('fixture', east, 1, execute=mock.Mock(side_effect=AssertionError('Unexpected AWS call')))
             worker = cloud_gate.GateWorker(api, ledger.CostLedger(self.state), self.settings, self.root / 'sidecar',
                                            clock=lambda: now)
-            variants = run_cost.read_deployed_gate_variants(self.state, deployed_types, east)
+            variants = run_cost.read_deployed_gate_variants(self.state, deployed_types, east, (east, west, north))
             ranked = worker.rank_variants([row for row in variants if row.region == east
                                            and row.instance_type in (size, slow_type)], 'gate')
             self.assertEqual(ranked[0].instance_type, size)

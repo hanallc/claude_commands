@@ -33,7 +33,7 @@ from scripts.alerts import switch
 from scripts.aws_target import hana_spend, key_refusal, ledger, measurement, price_days, quota_requests, run_cost
 from scripts.aws_target.aws_cli import KEY_REFUSED_CODES, aws_error_code
 from scripts.aws_target.aws_cli import AwsCli as AwsCli, AwsExecutor as AwsExecutor, AwsUnavailable as AwsUnavailable, execute_command as execute_command
-from scripts.aws_target.config import AwsOff, AwsOn, allowed_gate_types, aws_switch, default_gate_types, read_settings
+from scripts.aws_target.config import AwsOff, AwsOn, allowed_gate_types, aws_switch, configured_regions, default_gate_types, read_settings
 from scripts.aws_target.controller_lock import control_lock as control_lock
 from scripts.build_targets.target_config import ssh_target_state_directory
 from scripts.for_you.action import ActionStore, ActionStoreError, PRICE_READ_REQUESTER, action_id
@@ -214,7 +214,7 @@ def hours_check_scope(gate: conf.ConfigRead) -> run_cost.SpotHoursScope:
 
 def spot_placement_requests(values: conf.ConfigRead) -> tuple[ledger.SpotPlacementRequest, ...]:
     """Use the same ordered batches for each hour of the collection."""
-    regions = tuple(dict.fromkeys(values.words('regions')))
+    regions = tuple(dict.fromkeys(configured_regions(values)))
     batches = tuple(regions[start:start + 10] for start in range(0, len(regions), 10))
     gate_types = tuple(dict.fromkeys(default_gate_types(values)))
     gate_32_vcpu = tuple(size for size in gate_types if ledger.gate_vcpus(size) == 32)
@@ -483,7 +483,7 @@ def snapshot(settings_path: Path, directory: Path, *, execute: AwsExecutor = exe
 
     configuration = conf.read(settings_path)
     values = conf.read_or_repository('cloud_gate')
-    regions = tuple(dict.fromkeys(values.words('spot_candidate_regions')))
+    regions = tuple(dict.fromkeys(configured_regions(values, 'spot_candidate_regions')))
     sizes = gate_sizes(values)
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / 'spot-prices.lock').open('a+') as lock:

@@ -36,7 +36,7 @@ from uuid import uuid4
 from scripts.aws_target import cloud_gate, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_cli import AwsExecutor, aws_error_code, execute_command
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, largest_gate_vcpus, spot_quota
-from scripts.aws_target.config import SpendingSettings, gate_deployment, money, read_settings
+from scripts.aws_target.config import SpendingSettings, configured_regions, gate_deployment, money, read_settings
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
                                            daily_limit_scope)
 from scripts.aws_target.gate_box import BOX_CURL_RETRY
@@ -170,9 +170,14 @@ class HanaGpuRequest:
                 **({HANA_CARGO: self.step.verb} if isinstance(self.step, CargoStep) else {}),
                 **({HANA_TEST_ENVIRONMENT: dict(self.test_environment)} if self.test_environment else {})}
 
-    def regions(self, candidates: Sequence[str]) -> tuple[str, ...]:
-        """Give the regions to search: the pinned region alone, else the candidate regions."""
-        return (self.region.value,) if isinstance(self.region, Pinned) else tuple(candidates)
+    def regions(self, values: conf.ConfigRead) -> tuple[str, ...]:
+        """Read the configured regions that this request can use."""
+        candidates = configured_regions(values, 'spot_candidate_regions')
+        if isinstance(self.region, Pinned):
+            if self.region.value in candidates or self.region.value in configured_regions(values):
+                return (self.region.value,)
+            return ()
+        return candidates
 
 
 @dataclass(frozen=True)
@@ -2130,7 +2135,7 @@ class GpuTrialWorker:
         needed = required_vcpus(limits)
         regions = {str(row['region']): row for row in ledger.rows(deployment, 'regions')}
         applied: list[str] = []
-        for region in values.words('spot_candidate_regions'):
+        for region in configured_regions(values, 'spot_candidate_regions'):
             reply = self.gates.regional_api(region).call('get-service-quota', '--service-code', 'ec2',
                 '--quota-code', 'L-3819A6DF', service='service-quotas')
             quota = conf.decimal(str(mapping(reply['Quota'])['Value']))
@@ -2248,7 +2253,7 @@ class GpuTrialWorker:
         smallest = min(largest_gate_vcpus((size,)) for size in prices)
         if isinstance(request.region, Pinned) and request.region.value not in regions:
             raise ValueError(f'{REGION_FLAG} {request.region.value} is not a gate deployment region ({", ".join(regions)})')
-        for region in dict.fromkeys(request.regions(cloud_gate.settings().words('spot_candidate_regions'))):
+        for region in dict.fromkeys(request.regions(cloud_gate.settings())):
             if region in excluded_regions or region not in regions:
                 continue
             regional = regions[region]
@@ -2790,7 +2795,9 @@ class GpuTrialWorker:
                 online.update(region=candidate.region, types=[candidate.instance_type], selected_zone=candidate.zone)
                 save_online_trial(path, online)
             elif 'ranked_offers' in online:
-                ranked_offers = tuple(EligibleHanaGpuOffer.from_fields(row) for row in ledger.rows(online, 'ranked_offers'))
+                allowed_regions = set(mode.regions(cloud_gate.settings()))
+                ranked_offers = tuple(offer for row in ledger.rows(online, 'ranked_offers')
+                                      if (offer := EligibleHanaGpuOffer.from_fields(row)).region in allowed_regions)
         while True:
             try:
                 self.run_boxes(folder, deployment, manifest, mode, online, allowed_types,
@@ -2844,8 +2851,12 @@ class GpuTrialWorker:
         regional = next((row for row in ledger.rows(deployment, 'regions') if row['region'] == online['region']), empty)
         if not regional:
             raise ValueError('The saved GPU trial region has no gate deployment')
+        region = ledger.text(regional, 'region')
+        values = cloud_gate.settings()
+        allowed_regions = (mode.regions(values) if isinstance(mode, HanaGpuRequest)
+                           else configured_regions(values, 'spot_candidate_regions'))
         regional_subnets = ledger.rows(regional, 'subnets')
-        if isinstance(mode, GpuSizeComparison) and 'offerings' not in online:
+        if isinstance(mode, GpuSizeComparison) and 'offerings' not in online and region in allowed_regions:
             online['offerings'] = {size: [subnet['zone'] for subnet in self.offered_zones(regional, size)]
                                    for size in cast(list[str], online['types'])}
             cloud_gate.save(path, online)
@@ -2853,7 +2864,6 @@ class GpuTrialWorker:
         self.gates.charges()
         self.artifacts(folder, online)
         trial_id = ledger.text(online, 'trial')
-        region = ledger.text(regional, 'region')
         sizes = string_list(online['types'])
         for index, size in enumerate(sizes):
             price = mapping(online['prices'])[size]
@@ -2880,6 +2890,8 @@ class GpuTrialWorker:
                     raise ValueError('The previous GPU box termination remains unconfirmed')
                 self.finish_nextest(folder, box, size, attempt, manifest)
                 return
+            if region not in allowed_regions:
+                raise ValueError(f'The saved GPU trial region is outside the configured regions: {region}')
             maximum = conf.decimal(str(price))
             offer: PricedSubnet | str = 'price unavailable'
             if isinstance(mode, HanaGpuRequest):

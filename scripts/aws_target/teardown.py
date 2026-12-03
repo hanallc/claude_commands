@@ -539,7 +539,7 @@ def delete_gate_stack(api: AwsCli, stack: dict[str, object], identity: RemovalId
 
 def remove_regional_gates(api: AwsCli, directory: Path, *, include_home: bool = False) -> bool:
     """Remove regional stacks before deleting their copied images."""
-    from scripts.aws_target.config import gate_deployment
+    from scripts.aws_target.config import configured_regions, gate_deployment
     manifest_path = directory / 'gate-deployment.json'
     manifest = gate_deployment(manifest_path, api.region) if manifest_path.exists() else {}
     stack_path = directory / 'regional-stacks.json'
@@ -548,7 +548,7 @@ def remove_regional_gates(api: AwsCli, directory: Path, *, include_home: bool = 
         if row.get('stack'):
             stacks[ledger.text(row, 'region')] = row['stack']
     changed = bool(stacks)
-    sweep_regions = dict.fromkeys([*conf.read_or_repository('cloud_gate').words('regions'), *stacks,
+    sweep_regions = dict.fromkeys([*configured_regions(conf.read_or_repository('cloud_gate')), *stacks,
         *(ledger.text(row, 'region') for row in ledger.rows(manifest, 'regions'))]) if stacks or include_home and manifest else {}
     for region in sweep_regions:
         target = api.in_region(region)

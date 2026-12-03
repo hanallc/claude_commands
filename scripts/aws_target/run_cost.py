@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -41,7 +41,8 @@ class DeployedGateVariants:
     unsupported_types: tuple[str, ...]
 
 
-def deployed_gate_variants(deployment: dict[str, object], types: tuple[str, ...]) -> DeployedGateVariants:
+def deployed_gate_variants(deployment: dict[str, object], types: tuple[str, ...],
+                           regions: Collection[str]) -> DeployedGateVariants:
     """List each configured type that the stack allows in each deployed subnet."""
     allowed = cast(list[str], deployment['instance_types']) if 'instance_types' in deployment else types
     unsupported = tuple(size for size in types if size not in allowed)
@@ -50,18 +51,20 @@ def deployed_gate_variants(deployment: dict[str, object], types: tuple[str, ...]
         return DeployedGateVariants((), unsupported)
     variants = tuple(
         GateLaunchVariant(ledger.text(regional, 'region'), size, ledger.text(subnet, 'id'), ledger.text(subnet, 'zone'))
-        for regional in ledger.rows(deployment, 'regions') for size in sizes for subnet in ledger.rows(regional, 'subnets')
+        for regional in ledger.rows(deployment, 'regions') if ledger.text(regional, 'region') in regions
+        for size in sizes for subnet in ledger.rows(regional, 'subnets')
     )
     return DeployedGateVariants(variants, unsupported)
 
 
-def read_deployed_gate_variants(directory: Path, types: tuple[str, ...], home: str) -> tuple[GateLaunchVariant, ...]:
+def read_deployed_gate_variants(directory: Path, types: tuple[str, ...], home: str,
+                                regions: Collection[str]) -> tuple[GateLaunchVariant, ...]:
     """Read the local deployment. Return no variants if the deployment is unavailable."""
     try:
         deployment = ledger.mapping(cast(object, json.loads((directory / 'gate-deployment.json').read_text())))
         if 'regions' not in deployment:
             deployment = {**deployment, 'regions': [{**deployment, 'region': deployment.get('region', home)}]}
-        return deployed_gate_variants(deployment, types).variants
+        return deployed_gate_variants(deployment, types, regions).variants
     except (OSError, ValueError, TypeError):
         return ()
 
@@ -614,7 +617,8 @@ class GatePricingInputs:
 def read_gate_pricing_inputs(directory: Path, now: int, values: conf.ConfigRead,
                              policy: conf.ConfigRead) -> GatePricingInputs:
     home = policy.text('region')
-    deployed = read_deployed_gate_variants(directory, config.default_gate_types(values), home)
+    deployed = read_deployed_gate_variants(directory, config.default_gate_types(values), home,
+                                           config.configured_regions(values))
     zone_prices = current_zone_prices(directory, now, policy.whole('price_max_age_seconds')) if deployed else {}
     journal = ledger.GateSpendingReader(directory).read_launch_history()
     placement = read_placement_run_history(journal, now, values, policy, home)
@@ -654,7 +658,7 @@ def gate_comparisons(directory: Path, now: int, values: conf.ConfigRead,
                      policy: conf.ConfigRead, *, gate_pricing: GatePricingInputs | None = None,
                      ) -> tuple[GateTimeComparison, ...]:
     """Compare the lowest costs for 16-vCPU and 32-vCPU gates in each region."""
-    regions = tuple(dict.fromkeys(values.words('regions')))
+    regions = tuple(dict.fromkeys(config.configured_regions(values)))
     home = policy.text('region')
     missing = NoPricedGateVariant()
     inputs = gate_pricing if gate_pricing is not None else read_gate_pricing_inputs(directory, now, values, policy)
@@ -682,7 +686,7 @@ def region_numbers(values: conf.ConfigRead, key: str) -> dict[str, Decimal]:
                for region, value in ledger.mapping(cast(object, json.loads(values.text(key)))).items()}
     if any(not region or value < 0 for region, value in numbers.items()):
         raise ValueError(f'{key} needs region names and nonnegative numbers')
-    return numbers
+    return {region: value for region, value in numbers.items() if config.supported_region(region)}
 
 
 @dataclass(frozen=True)

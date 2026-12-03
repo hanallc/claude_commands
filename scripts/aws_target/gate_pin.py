@@ -124,8 +124,8 @@ def read_pin_refusal(pin: GatePin) -> str | None:
         return None
     try:
         home = conf.read(account_settings_path()).text('region')
-        regions = gate_regions(home)
         values = conf.read_or_repository('cloud_gate')
+        regions = gate_regions(home, values)
         lists = ((DEFAULT_GATE_TYPES, default_gate_types(values)), (TESTING_GATE_TYPES, testing_gate_types(values)))
         types = pin.gate_types(values)
     except (OSError, ValueError, conf.Unusable) as error:
@@ -133,5 +133,5 @@ def read_pin_refusal(pin: GatePin) -> str | None:
     if isinstance(pin.box_type, Pinned) and pin.box_type.value not in types:
         named = ' nor '.join(f'{key} ({" ".join(sizes) or "empty"})' for key, sizes in lists)
         return f'{BOX_TYPE_FLAG} {pin.box_type.value} is in neither cloud_gate {named}'
-    deployed = read_deployed_gate_variants(target_config.ssh_target_state_directory('aws'), types, home)
+    deployed = read_deployed_gate_variants(target_config.ssh_target_state_directory('aws'), types, home, regions)
     return pin_refusal(pin, deployed, regions)

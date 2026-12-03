@@ -229,7 +229,7 @@ def killed_worker_main() -> int:
             signal.raise_signal(number)
         return reply
 
-    api = AwsCli('build-scaler', 'fixture-region', 1, execute=execute)
+    api = AwsCli('build-scaler', 'us-east-2', 1, execute=execute)
     worker = cloud_gate.GateWorker(api, ledger.CostLedger(state), configuration, folder / 'reservation.cgroup',
                                    clock=lambda: at)
     with (mock.patch.object(cloud_gate, 'AwsCli', return_value=api),
@@ -399,11 +399,11 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             return reply
 
         # The hourly refresh saves the bill; the gate start reads only the saved bill.
-        reader = AwsCli('build-scaler', 'fixture-region', 1, execute=transport)
+        reader = AwsCli('build-scaler', 'us-east-2', 1, execute=transport)
         _ = self.book.refresh_charges(self.settings, int(self.now), lambda start, end: fetch_account_charges(
             reader, start, end, int(self.now), Decimal('.01')))
         self.fake.commands.clear()
-        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=self.fake),
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'us-east-2', 1, execute=self.fake),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
         outcome = worker.execute(self.folder, self.request, self.deployment)
         self.assertEqual(outcome['status'], 'fallback')
@@ -431,7 +431,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 numeric_settings(self.settings, {'daily_limit_usd': '0.01'})
             return reply
 
-        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=transport),
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'us-east-2', 1, execute=transport),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
         self.assertEqual(worker.execute(self.folder, self.request, self.deployment),
                          {'status': 'fallback', 'reason': 'daily_limit'})
@@ -489,7 +489,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.fake.launch_timeouts = 1
         self.assertEqual(self.execute()['status'], 'fallback')
         self.fake.commands.clear()
-        api = AwsCli('fixture', 'fixture-region', 1, execute=self.fake)
+        api = AwsCli('fixture', 'us-east-2', 1, execute=self.fake)
         cleanup = ['--cleanup', str(self.folder), '--directory', str(self.state),
                    '--sidecar', str(self.folder / 'reservation.cgroup'), '--settings', str(self.settings)]
         with (mock.patch.object(cloud_gate, 'AwsCli', return_value=api),
@@ -517,7 +517,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.fake.has_instance = False
         self.assertEqual(self.execute()['status'], 'fallback')
         self.fake.commands.clear()
-        api = AwsCli('fixture', 'fixture-region', 1, execute=self.fake)
+        api = AwsCli('fixture', 'us-east-2', 1, execute=self.fake)
         cleanup = ['--cleanup', str(self.folder), '--directory', str(self.state),
                    '--sidecar', str(self.folder / 'reservation.cgroup'), '--settings', str(self.settings)]
 
@@ -850,7 +850,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             'expires': int(self.now) + 1200, 'module_time_limit_s': 1800, 'source_key': 'source/private.bundle'}
         cloud_gate.save(self.folder / 'request.json', self.request)
         self.deployment = {'deployment_id': 'fixture', 'bucket': 'fixture-bucket', 'revision': 'fixture-revision',
-            'regions': [{'region': 'fixture-region', 'template': 'fixture-template', 'version': '1',
+            'regions': [{'region': 'us-east-2', 'template': 'fixture-template', 'version': '1',
                 'security_group': 'fixture-group',
                 'subnets': [{'id': 'fixture-a', 'zone': 'a'}, {'id': 'fixture-b', 'zone': 'b'}]}]}
         self.fake.result = self.result()
@@ -859,7 +859,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         import sqlite3
         started = self.now - 120
         cloud_gate.append_launch(self.state, {'attempt': 'startup-history', 'result': 'launched',
-            'time': started - seconds, 'region': 'fixture-region', 'instance_type': 'm7a.8xlarge', 'mode': 'gate'},
+            'time': started - seconds, 'region': 'us-east-2', 'instance_type': 'm7a.8xlarge', 'mode': 'gate'},
             gate_job=GATE_JOB_NOT_RECORDED)
         _ = index.update()
         with closing(sqlite3.connect(index.index_path())) as connection, connection:
@@ -870,7 +870,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         import sqlite3
         self.record_gate_startup()
         cloud_gate.append_launch(self.state, {'attempt': 'bad-startup', 'result': 'launched',
-            'time': self.now - 180, 'region': 'fixture-region', 'instance_type': 'm7a.8xlarge', 'mode': 'gate'},
+            'time': self.now - 180, 'region': 'us-east-2', 'instance_type': 'm7a.8xlarge', 'mode': 'gate'},
             gate_job=GATE_JOB_NOT_RECORDED)
         with closing(sqlite3.connect(index.index_path())) as connection, connection:
             connection.execute('INSERT INTO gate_runs (id, started_at) VALUES (?, ?)',
@@ -937,7 +937,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             if not appended and (status.st_dev, status.st_ino) == (journal.st_dev, journal.st_ino):
                 appended = True
                 store.append_line(path, {'time': self.now, 'result': 'refused',
-                    'region': 'fixture-region', 'instance_type': 'm7a.8xlarge', 'availability_zone': 'a',
+                    'region': 'us-east-2', 'instance_type': 'm7a.8xlarge', 'availability_zone': 'a',
                     'error_code': 'InsufficientInstanceCapacity'})
                 return fstat(fd)
             return status
@@ -1033,7 +1033,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         started = self.now
         self.request['expires'] = int(started + 420)
         self.request['retry_launch'] = {'variant': 0, 'variants': [
-            dict(region='fixture-region', instance_type=f'm7a.{size}xlarge', subnet_id='fixture-a', zone='a')
+            dict(region='us-east-2', instance_type=f'm7a.{size}xlarge', subnet_id='fixture-a', zone='a')
             for size in (16, 8, 4)]}
         cloud_gate.save(self.folder / 'request.json', self.request)
         history_limits = {64: 1200, 32: 580, 16: 400}
@@ -1046,7 +1046,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 self.advance(30)
             return self.fake(arguments, **options)
 
-        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=transport),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
         with mock.patch.object(gate, 'read_time_limit', side_effect=history) as read_history:
             self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
@@ -1058,7 +1058,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
     def test_gate_stops_when_a_history_read_crosses_request_expiry(self) -> None:
         started = self.now
         self.request['retry_launch'] = {'variant': 0, 'variants': [
-            dict(region='fixture-region', instance_type=f'm7a.{size}xlarge', subnet_id='fixture-a', zone='a')
+            dict(region='us-east-2', instance_type=f'm7a.{size}xlarge', subnet_id='fixture-a', zone='a')
             for size in (8, 4)]}
         cloud_gate.save(self.folder / 'request.json', self.request)
 
@@ -1080,7 +1080,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
     def test_refusal_wait_leaves_no_time_for_another_launch(self) -> None:
         self.record_gate_startup()
         regional = ledger.rows(self.deployment, 'regions')[0]
-        self.deployment['regions'] = [regional, {**regional, 'region': 'fixture-other-region'}]
+        self.deployment['regions'] = [regional, {**regional, 'region': 'us-west-2'}]
         self.fake.refusals = ['An error occurred (MaxSpotInstanceCountExceeded)']
 
         def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
@@ -1088,7 +1088,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 self.advance(800)
             return self.fake(arguments, **options)
 
-        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=transport),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
         with (mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(889, 2.0)) as history,
               redirect_stdout(StringIO())):
@@ -1162,7 +1162,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 created = self.now
                 request = {**self.request, 'attempt': name, 'source_key': '', 'expires': int(created) + 1200}
                 cloud_gate.save(folder / 'request.json', request)
-                worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 30, execute=self.fake),
+                worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 30, execute=self.fake),
                     self.book, self.settings, folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
                 self.now = created + 1200 - remaining
                 with (mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(limit, 5.0)),
@@ -1175,7 +1175,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def test_gate_reads_history_once_for_several_tries_of_each_vcpu_count(self) -> None:
         self.record_gate_startup()
-        variants = [dict(region='fixture-region', instance_type=f'm7a.{size}xlarge', subnet_id=f'fixture-{zone}', zone=zone)
+        variants = [dict(region='us-east-2', instance_type=f'm7a.{size}xlarge', subnet_id=f'fixture-{zone}', zone=zone)
                     for size in (8, 4) for zone in ('a', 'b')]
         self.request['retry_launch'] = {'variant': 0, 'variants': variants}
         self.fake.refusals = ['InsufficientInstanceCapacity'] * 3
@@ -1198,7 +1198,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 self.advance(800)
             return reply
 
-        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=transport),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
         with (mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(889, 2.0)),
               redirect_stdout(StringIO())):
@@ -1272,7 +1272,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                             return subprocess.CompletedProcess(list(arguments), 255, '', 'Could not connect to the endpoint')
                     return reply
 
-                worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=transport),
+                worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'us-east-2', 1, execute=transport),
                     self.book, self.settings, folder / 'reservation.cgroup', clock=lambda: self.now, pause=advance_to_deadline)
                 with (mock.patch.object(time, 'monotonic', side_effect=lambda: self.now),
                       mock.patch.object(limit_stops, 'record', wraps=limit_stops.record) as stop,
@@ -1319,7 +1319,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         fake = FakeGateAws()
         fake.has_result = False
         fake.log = 'Runner: 1 module, whole machine, 32 CPUs\n'
-        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=fake),
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'us-east-2', 1, execute=fake),
             self.book, self.settings, folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
         with mock.patch.object(time, 'monotonic', side_effect=lambda: self.now), redirect_stdout(StringIO()):
             outcome = worker.execute(folder, request, self.deployment)
@@ -1394,7 +1394,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                         self.now = float(ledger.instant(request, 'expires'))
                     return reply
 
-                worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=transport),
+                worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'us-east-2', 1, execute=transport),
                     self.book, self.settings, folder / 'reservation.cgroup', clock=lambda: self.now, pause=result_arrives)
                 read_time_limit = gate.read_time_limit
 
@@ -1447,7 +1447,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 'verdict': 'pass' if run.passed else 'fail', 'gate': gate_box.encode_run(run), 'record': record, 'gate_s': 1.0}
 
     def execute(self) -> dict[str, object]:
-        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=self.fake),
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'us-east-2', 1, execute=self.fake),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
         return worker.execute(self.folder, self.request, self.deployment)
 
@@ -1552,7 +1552,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 os.utime(path, ns=(acceptance_ns, acceptance_ns))
             return self.fake(arguments, **options)
 
-        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=transport),
             self.book, self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
         self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
         self.assertEqual(checks, 1)
@@ -2076,12 +2076,14 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def test_regions_try_home_types_and_zones_before_west_and_keep_home_transfers(self) -> None:
         self.deployment['regions'] = [{**ledger.rows(self.deployment, 'regions')[0], 'region': region, 'image': 'ami-' + suffix,
-            'template': 'template-' + suffix} for region, suffix in (('us-east-2', 'home'), ('us-west-2', 'west'))]
+            'template': 'template-' + suffix} for region, suffix in (
+                ('us-east-2', 'home'), ('ap-south-1', 'retired'), ('us-west-2', 'west'))]
         self.fake.refusals = ['InsufficientInstanceCapacity'] * 4
         worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake), self.book,
             self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
         reply = worker.execute(self.folder, self.request, self.deployment)
         self.assertEqual(reply['status'], 'complete')
+        self.assertFalse(any('ap-south-1' in command for command in self.fake.commands))
         launches = [command for command in self.fake.commands if 'run-instances' in command]
         self.assertEqual([command[command.index('--region') + 1] for command in launches], ['us-east-2'] * 4 + ['us-west-2'])
         self.assertEqual([row['InstanceType'] for row in self.fake.launches],
@@ -2419,7 +2421,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                         self.advance(16)
                     return self.fake(arguments, **options)
 
-                worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=transport),
+                worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'us-east-2', 1, execute=transport),
                     self.book, self.settings, folder / 'reservation', clock=lambda: self.now, pause=self.advance)
                 outcome = worker.execute(folder, request, self.deployment)
                 self.assertEqual(outcome['status'], 'complete' if result_state == 'valid' else 'fallback')
@@ -2462,7 +2464,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 return subprocess.CompletedProcess(list(arguments), 255, '',
                     f'Could not connect to the endpoint URL: "https://ec2.{region}.amazonaws.com/"')
             return self.fake(arguments, **options)
-        return cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=transport),
+        return cloud_gate.GateWorker(AwsCli('build-scaler', 'us-east-2', 1, execute=transport),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
 
     def test_short_poll_outage_keeps_the_box_and_completes(self) -> None:
@@ -2541,7 +2543,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     f'An error occurred ({code}) when calling the DescribeInstances operation: {private_detail}')
             return self.fake(arguments, **options)
 
-        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=transport),
             self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
         with redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors:
             outcome = worker.execute(self.folder, self.request, self.deployment)
@@ -2569,7 +2571,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 raise OSError('The launch record is unavailable')
             return read(path)
 
-        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=transport),
             self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
         with mock.patch.object(cloud_gate, 'read', side_effect=read_launch), redirect_stderr(StringIO()) as errors:
             try:
@@ -2600,7 +2602,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 raise OSError('The launch record is unavailable')
             return read(path)
 
-        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=transport),
             self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
         with mock.patch.object(cloud_gate, 'read', side_effect=read_launch), redirect_stderr(StringIO()) as errors:
             try:
@@ -2678,7 +2680,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     if progress.stage == 'launch':
                         override_fixture_settings(path, f'{switch}=off\n')
 
-                worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake),
+                worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake),
                     self.book, self.settings, folder / 'progress', clock=lambda: self.now, pause=self.advance,
                     dispatch=dispatch)
                 with mock.patch.object(cloud_progress, 'publish', side_effect=disable_at_launch):
@@ -2703,7 +2705,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         _ = registry.write_text('targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n'
                                 + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         execute = mock.Mock(side_effect=AssertionError('An absent scaler must make no AWS call'))
-        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=execute),
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=execute),
             self.book, self.settings, self.folder / 'progress', dispatch=journal.read())
         outcome = worker.execute(self.folder, self.request, self.deployment)
         self.assertEqual(outcome['status'], 'fallback')
@@ -2748,7 +2750,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 self.assertIsInstance(reservation.owner, ledger.GateWorkerOwner)
                 self.assertIsInstance(reservation.state, ledger.GateLaunchPending if during_launch else ledger.GateRunning)
                 fake = FakeGateAws()
-                api = AwsCli('fixture', 'fixture-region', 1, execute=fake)
+                api = AwsCli('fixture', 'us-east-2', 1, execute=fake)
                 worker = cloud_gate.GateWorker(api, self.book, self.settings, folder / 'reservation',
                     clock=lambda: self.now, pause=self.advance)
                 command = ['cloud-gate', '--cleanup', str(folder), '--directory', str(self.state),
@@ -2785,7 +2787,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         booking, = self.book.read_snapshot().gate_reservations
         self.fake.has_instance = False
         cloud_gate.save(self.folder / 'request.json', {'attempt': booking.attempt})
-        cloud_gate.save(self.folder / 'launch.json', {'region': 'fixture-region',
+        cloud_gate.save(self.folder / 'launch.json', {'region': 'us-east-2',
                         'arguments': {'ClientToken': 'fixture-token'}})
 
         def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
@@ -2794,7 +2796,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             return self.fake(arguments, **options)
 
         worker.apis.clear()
-        worker.api = AwsCli('fixture', 'fixture-region', 1, execute=transport)
+        worker.api = AwsCli('fixture', 'us-east-2', 1, execute=transport)
         self.advance(booking.expires - self.now - 1)
         self.assertFalse(cloud_gate.cleanup_folder(self.folder, worker))
         self.assertEqual(self.now, booking.expires)
@@ -2808,7 +2810,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.book.gate_owner('orphan', ledger.GateWorkerOwner(os.getpid(), 'fixture-start', str(self.folder)))
         path = self.folder / 'launch.json'
         _ = path.write_text('{"incomplete":')
-        self.record_running_gate('expired', 'm7a.8xlarge', 'fixture-region')
+        self.record_running_gate('expired', 'm7a.8xlarge', 'us-east-2')
         self.advance(1200)
         with (mock.patch.object(cloud_gate, 'process_start', return_value=Gone()),
               redirect_stderr(StringIO()) as errors):
@@ -2827,7 +2829,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         path = self.folder / 'launch.json'
         depth = 10_000
         _ = path.write_text('{"deep":' + '[' * depth + '0' + ']' * depth + '}')
-        self.record_running_gate('expired', 'm7a.8xlarge', 'fixture-region')
+        self.record_running_gate('expired', 'm7a.8xlarge', 'us-east-2')
         self.advance(1200)
         with (mock.patch.object(cloud_gate, 'process_start', return_value=Gone()),
               redirect_stderr(StringIO()) as errors):
@@ -2858,7 +2860,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 folder = self.root / attempt
                 folder.mkdir()
                 if launch_form == 'recorded':
-                    self.record_running_gate(attempt, 'm7a.8xlarge', 'fixture-region')
+                    self.record_running_gate(attempt, 'm7a.8xlarge', 'us-east-2')
                     launch: dict[str, object] = {'instance': 'i-' + attempt}
                 else:
                     reservation = ledger.GateReservation(attempt, int(self.now), int(self.now) + 1200,
@@ -2868,7 +2870,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 old_owner = ledger.GateWorkerOwner(101, 'old-start', str(folder))
                 new_owner = ledger.GateWorkerOwner(102, 'new-start', str(folder))
                 self.book.gate_owner(attempt, old_owner)
-                self.record_running_gate(other, 'm7a.8xlarge', 'fixture-region')
+                self.record_running_gate(other, 'm7a.8xlarge', 'us-east-2')
                 cloud_gate.save(folder / 'request.json', {'attempt': attempt})
                 journal = folder / 'launch.json'
                 cloud_gate.save(journal, launch)
@@ -2898,7 +2900,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 def owner_identity(pid: int) -> Gone | Started:
                     return Started(new_owner.start) if pid == new_owner.pid else Gone()
 
-                worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+                worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=transport),
                     self.book, self.settings, folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
                 with (mock.patch.object(cloud_gate, 'read', side_effect=read_launch),
                       mock.patch.object(cloud_gate, 'process_start', side_effect=owner_identity),
@@ -2915,11 +2917,11 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def test_cleanup_refuses_resume_while_aws_terminates_the_box(self) -> None:
         attempt = ledger.text(self.request, 'attempt')
-        self.record_running_gate(attempt, 'm7a.8xlarge', 'fixture-region')
+        self.record_running_gate(attempt, 'm7a.8xlarge', 'us-east-2')
         cloud_gate.save(self.folder / 'request.json', self.request)
-        cloud_gate.save(self.folder / 'launch.json', {'instance': 'i-' + attempt, 'region': 'fixture-region'})
+        cloud_gate.save(self.folder / 'launch.json', {'instance': 'i-' + attempt, 'region': 'us-east-2'})
         owner = ledger.GateWorkerOwner(os.getpid(), 'resume-start', str(self.folder))
-        resume = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake),
+        resume = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake),
             self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
         checked_resume = False
 
@@ -2934,7 +2936,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 checked_resume = True
             return self.fake(arguments, **options)
 
-        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=transport),
             self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
         self.assertTrue(cloud_gate.cleanup_folder(self.folder, worker))
         self.assertTrue(checked_resume)
@@ -2944,11 +2946,11 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def test_paired_cleanup_accepts_a_concurrent_confirmation_for_the_same_box(self) -> None:
         attempt = ledger.text(self.request, 'attempt')
-        self.record_running_gate(attempt, 'm7a.8xlarge', 'fixture-region')
+        self.record_running_gate(attempt, 'm7a.8xlarge', 'us-east-2')
         cloud_gate.save(self.folder / 'request.json', self.request)
         launch = self.folder / 'launch.json'
         cloud_gate.save(launch, {'instance': 'i-' + attempt})
-        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake),
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake),
             self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
         read = cloud_gate.read
 
@@ -2975,7 +2977,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 self.fake = FakeGateAws()
                 attempt = 'batch' if retry_in_batch else 'direct'
                 instance = 'i-' + attempt
-                region = 'fixture-region'
+                region = 'us-east-2'
                 owner = ledger.GateWorkerOwner(101, 'fixture-start', str(self.folder))
                 self.record_running_gate(attempt, 'm7a.8xlarge', region)
                 self.book.gate_owner(attempt, owner)
@@ -3015,12 +3017,12 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 self.assertEqual(self.fake.terminated_instances, {instance})
 
     def test_cleanup_confirmation_requires_the_same_region_and_instance_set(self) -> None:
-        self.record_running_gate('group', 'm7a.8xlarge', 'fixture-region')
-        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake),
+        self.record_running_gate('group', 'm7a.8xlarge', 'us-east-2')
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake),
             self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
         owner = ledger.GateOwnerUnknown()
         instances = ('i-group', 'i-extra')
-        targets = ledger.GateCleanupTargets('fixture-region', instances)
+        targets = ledger.GateCleanupTargets('us-east-2', instances)
         box = cloud_gate.GateTermination('group', targets, owner)
         deadline = self.now + 60
         progress = worker.request_terminations((box,), deadline)
@@ -3045,7 +3047,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                          ledger.GateTerminated(int(self.now), 'i-group', ('i-extra',)))
 
     def test_cleanup_reports_last_states_without_instance_ids(self) -> None:
-        region = 'fixture-region'
+        region = 'us-east-2'
         instances = ('i-shutting-down', 'i-stopping')
         box = cloud_gate.GateTermination('fixture', ledger.GateCleanupTargets(region, instances), ledger.GateOwnerUnknown())
         reads = 0
@@ -3069,7 +3071,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                          + 'last state: shutting-down, stopping\n')
 
     def test_cleanup_reports_unknown_when_describe_times_out(self) -> None:
-        region = 'fixture-region'
+        region = 'us-east-2'
         box = cloud_gate.GateTermination('fixture', ledger.GateCleanupTargets(region, ('i-private',)),
                                          ledger.GateOwnerUnknown())
 
@@ -3089,7 +3091,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertNotIn('i-private', errors.getvalue())
 
     def test_cleanup_does_not_describe_with_less_than_one_poll_left(self) -> None:
-        region = 'fixture-region'
+        region = 'us-east-2'
         box = cloud_gate.GateTermination('fixture', ledger.GateCleanupTargets(region, ('i-fixture',)),
                                          ledger.GateOwnerUnknown())
         worker = cloud_gate.GateWorker(AwsCli('fixture', region, 1, execute=self.fake),
@@ -3102,7 +3104,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
     def test_lost_launch_lookup_stops_with_less_than_one_poll_left(self) -> None:
         override_fixture_settings(self.root / 'cloud_gate.conf', 'termination_timeout_s=10\nresult_poll_s=2')
         reservations = [ledger.GateReservation(attempt, int(self.now) - 100, int(self.now) - 1,
-            Decimal('.8'), Decimal('.02'), region='fixture-region') for attempt in ('first', 'second')]
+            Decimal('.8'), Decimal('.02'), region='us-east-2') for attempt in ('first', 'second')]
         with self.book.transaction() as snapshot:
             snapshot.gate_reservations = reservations
         attempts = [cloud_gate.GateCleanupAttempt(row, {}, False) for row in reservations]
@@ -3116,7 +3118,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.advance(timeout - 1)
             return subprocess.CompletedProcess(arguments, 0, '{"Reservations":[]}', '')
 
-        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=transport),
             self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
         self.assertFalse(cloud_gate.cleanup_attempts(attempts, worker))
         self.assertEqual(lookups, ['Name=tag:GateAttempt,Values=first'])
@@ -3149,7 +3151,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def test_worker_termination_stops_with_less_than_one_poll_left(self) -> None:
         override_fixture_settings(self.root / 'cloud_gate.conf', 'termination_timeout_s=10\nresult_poll_s=2')
-        region, instance = 'fixture-region', 'i-private'
+        region, instance = 'us-east-2', 'i-private'
         self.assertIsInstance(self.book.reserve_gate(self.settings, ledger.GateReservation(
             'private', int(self.now), int(self.now) + 1200, Decimal('.8'), Decimal('.02'),
             region=region)), ledger.GateReserved)
@@ -3186,7 +3188,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 raise subprocess.TimeoutExpired('terminate-instances', 1)
             return result
 
-        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=lose_termination_reply),
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=lose_termination_reply),
             self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
         with mock.patch.object(cloud_gate, 'process_start', return_value=Started('fixture-start')):
             self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'fallback')
@@ -3196,7 +3198,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertLess(self.now, booking.expires)
         _ = (self.folder / 'launch.json').write_text('{')
 
-        recovered = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake),
+        recovered = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake),
             self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
         with mock.patch.object(cloud_gate, 'process_start', return_value=Unreadable('fixture outage')):
             recovered.reconcile()
@@ -3207,10 +3209,10 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         legacy = cloud_gate.read(self.book.path)
         cloud_gate.save(self.book.path, {**legacy, 'version': 1})
         attempt = ledger.text(self.request, 'attempt')
-        self.record_running_gate(attempt, 'm7a.8xlarge', 'fixture-region')
+        self.record_running_gate(attempt, 'm7a.8xlarge', 'us-east-2')
         cloud_gate.save(self.folder / 'launch.json', {'instance': 'i-' + attempt})
         self.fake.confirm_termination = False
-        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake),
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake),
             self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
 
         self.assertFalse(cloud_gate.cleanup_folder(self.folder, worker))
@@ -3222,11 +3224,11 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         inode = self.book.path.stat().st_ino
         with (mock.patch.object(ledger, 'LEDGER_VERSION', 1),
               self.assertRaisesRegex(ledger.LedgerUnavailable, 'unsupported ledger version')):
-            self.record_running_gate('old-writer', 'm7a.8xlarge', 'fixture-region')
+            self.record_running_gate('old-writer', 'm7a.8xlarge', 'us-east-2')
         self.assertEqual(self.book.path.stat().st_ino, inode)
         self.assertEqual(self.book.path.read_bytes(), saved)
 
-        self.record_running_gate('other', 'm7a.8xlarge', 'fixture-region')
+        self.record_running_gate('other', 'm7a.8xlarge', 'us-east-2')
         document = cloud_gate.read(self.book.path)
         self.assertEqual(document['version'], 2)
         self.assertEqual(ledger.rows(document, 'gate_reservations')[0]['cleanup'], pending)
@@ -3234,7 +3236,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
     def test_reconcile_first_confirm_preserves_the_valid_result_time(self) -> None:
         received_at = int(self.now)
         confirmed_ledgers: list[bytes] = []
-        recovery = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake),
+        recovery = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake),
             self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
 
         def confirm_through_reconcile(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
@@ -3248,7 +3250,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 self.advance(60)
             return reply
 
-        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=confirm_through_reconcile),
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=confirm_through_reconcile),
             self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
         with mock.patch.object(cloud_gate, 'process_start', return_value=Started('fixture-start')):
             self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
@@ -3257,7 +3259,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
     def test_reconcile_during_termination_describe_timeout_keeps_the_complete_result(self) -> None:
         received_at = int(self.now)
         confirmed_ledgers: list[bytes] = []
-        recovery = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake),
+        recovery = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake),
             self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
 
         def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
@@ -3271,7 +3273,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 raise subprocess.TimeoutExpired(arguments, timeout)
             return self.fake(arguments, **options)
 
-        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=transport),
             self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
         with (mock.patch.object(cloud_gate, 'process_start', return_value=Started('fixture-start')),
               redirect_stderr(StringIO()) as errors):
@@ -3407,7 +3409,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.fake.has_result = elapsed >= 10
 
         sidecar = self.folder / 'reservation.cgroup'
-        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=transport),
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'us-east-2', 1, execute=transport),
             self.book, self.settings, sidecar, clock=lambda: self.now, pause=advance_poll)
         with (mock.patch.object(time, 'monotonic', side_effect=lambda: self.now),
               mock.patch.object(progress_profile, 'publish_counter', wraps=progress_profile.publish_counter) as publish):
@@ -3452,7 +3454,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def test_the_row_counter_keeps_the_modules_that_passed_on_a_box_that_aws_ended(self) -> None:
         sidecar = self.root / 'kept-counter.cgroup'
-        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1), self.book, self.settings, sidecar)
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'us-east-2', 1), self.book, self.settings, sidecar)
         worker.kept_modules = 2
         _ = (self.folder / 'gate.log').write_text('Runner: 3 modules, whole machine, 8 CPUs\nfixture/test_ok.py exit=0 seconds=1.00\n')
         worker.publish_log(self.folder)
@@ -3525,12 +3527,12 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 self.assertIsInstance(cloud_progress.read(sidecar), cloud_progress.NoCloudProgress)
             return self.fake(arguments, **options)
 
-        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=transport),
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'us-east-2', 1, execute=transport),
             self.book, self.settings, sidecar, clock=lambda: self.now, pause=self.advance)
         with mock.patch.object(cloud_progress, 'publish', wraps=cloud_progress.publish) as publish:
             self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
         expected = cloud_progress.CloudProgress('uploading', 16, 1, self.now,
-            stage='uploading', region='fixture-region', zone='a')
+            stage='uploading', region='us-east-2', zone='a')
         self.assertEqual(cloud_progress.read(sidecar), expected)
         self.assertEqual(publish.call_args_list[-1], mock.call(sidecar, expected))
         states = [cast(cloud_progress.CloudProgress, call.args[1]).state for call in publish.call_args_list]
@@ -3608,7 +3610,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(self.execute()['status'], 'complete')
         # List 950: the gate makes no Cost Explorer read; the hourly refresh reads.
         self.assertFalse(any('get-cost-and-usage' in command for command in self.fake.commands))
-        reader = AwsCli('build-scaler', 'fixture-region', 1, execute=self.fake)
+        reader = AwsCli('build-scaler', 'us-east-2', 1, execute=self.fake)
         def hourly(at: int) -> None:
             _ = self.book.refresh_charges(self.settings, at, lambda start, end: fetch_account_charges(
                 reader, start, end, at, Decimal('.01')))
@@ -3657,7 +3659,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                                    ('m7a.4xlarge', 'fixture-a'), ('m7a.4xlarge', 'fixture-b')])
         self.assertEqual(self.book.launches()[-1], {'time': self.now, 'attempt': 'attempt',
             'instance_type': 'm7a.4xlarge', 'vcpus': 16, 'result': 'finished', 'gate_s': 1.0, 'mode': 'gate',
-            'region': 'fixture-region', 'gate_job': {'kind': 'GateJobNotRecorded'}})
+            'region': 'us-east-2', 'gate_job': {'kind': 'GateJobNotRecorded'}})
         spends = self.book.spend_days(read_settings(self.settings), int(self.now))
         self.assertEqual(sum(day.runs for day in spends), 1)
         self.assertEqual(self.book.read_snapshot().gate_reservations[0].instance_type, 'm7a.4xlarge')
@@ -3688,7 +3690,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 fake = FakeGateAws()
                 fake.result = {**self.result(), 'attempt': attempt}
                 ledger.mapping(fake.result['record'])['id'] = 'gate-' + attempt
-                worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=fake),
+                worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=fake),
                     self.book, self.settings, folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
                 with mock.patch.object(worker, 'reconcile', wraps=worker.reconcile) as reconcile:
                     self.assertEqual(worker.execute(folder, request, self.deployment)['status'], 'complete')
@@ -3722,7 +3724,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         evidence = cloud_gate.read(self.folder / 'launch.json')['spot_price_reads']
         self.assertEqual(rows, ({'time': self.now, 'attempt': 'attempt', 'instance_type': 'm7a.8xlarge',
             'vcpus': 32, 'availability_zone': 'a', 'result': 'refused', 'mode': 'gate', 'error_code': 'InvalidParameterValue',
-            'reason': reason, 'region': 'fixture-region', 'spot_price_reads': evidence,
+            'reason': reason, 'region': 'us-east-2', 'spot_price_reads': evidence,
             'gate_job': {'kind': 'GateJobNotRecorded'}},))
         self.assertEqual(output.getvalue(), 'Cloud gate refused: m7a.8xlarge in a: InvalidParameterValue\n')
         for private in ('123456789012', 'subnet-fixture', 'i-private', 'RED'):
@@ -3734,9 +3736,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         evidence = cloud_gate.read(self.folder / 'launch.json')['spot_price_reads']
         self.assertEqual(rows, ({'time': self.now, 'attempt': 'attempt', 'instance_type': 'm7a.8xlarge',
             'vcpus': 32, 'availability_zone': 'a', 'result': 'launched', 'error_code': '', 'reason': '', 'mode': 'gate',
-            'region': 'fixture-region', 'spot_price_reads': evidence, 'gate_job': {'kind': 'GateJobNotRecorded'}},
+            'region': 'us-east-2', 'spot_price_reads': evidence, 'gate_job': {'kind': 'GateJobNotRecorded'}},
             {'time': self.now, 'attempt': 'attempt', 'instance_type': 'm7a.8xlarge',
-             'vcpus': 32, 'result': 'finished', 'gate_s': 1.0, 'mode': 'gate', 'region': 'fixture-region',
+             'vcpus': 32, 'result': 'finished', 'gate_s': 1.0, 'mode': 'gate', 'region': 'us-east-2',
              'gate_job': {'kind': 'GateJobNotRecorded'}}))
         data = ledger.text(self.fake.launches[0], 'UserData')
         self.assertTrue(data.startswith('#!/bin/sh\n'))
@@ -3782,7 +3784,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 uploads[arguments[arguments.index('--key') + 1]] = Path(arguments[arguments.index('--body') + 1]).read_bytes()
             return self.fake(arguments, **options)
 
-        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=transport),
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'us-east-2', 1, execute=transport),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
         outcome = worker.execute(self.folder, self.request, self.deployment)
         self.assertIn('requests/attempt.module_seconds.json', uploads, outcome)
@@ -3842,7 +3844,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 self.advance(.125)
                 issued.append(ledger.GateAwsCliCall(arguments[5], arguments[6], started, self.now))
 
-        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 30, execute=transport),
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 30, execute=transport),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
         with mock.patch.object(cloud_gate, 'time', SimpleNamespace(monotonic=lambda: self.now)):
             self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
@@ -3875,7 +3877,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 _ = barrier.wait()
             return self.fake(arguments, **options)
 
-        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 30, execute=transport),
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 30, execute=transport),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
         self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
         self.assertEqual(len(writers), 3)
@@ -3891,7 +3893,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.advance(.5)
             return self.fake(arguments, **options)
 
-        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 30, execute=transport),
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 30, execute=transport),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
         reconcile = worker.reconcile
 
@@ -3915,7 +3917,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.advance(.5)
             return self.fake(arguments, **options)
 
-        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 30, execute=transport),
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 30, execute=transport),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
         reconcile = worker.reconcile
 
@@ -3948,7 +3950,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 monotonic += .375
             return self.fake(arguments, **options)
 
-        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=transport),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
         with mock.patch.object(cloud_gate, 'time', SimpleNamespace(monotonic=lambda: monotonic)):
             self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
@@ -3960,7 +3962,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(call.ended_at - call.started_at, .375)
 
     def test_cli_call_completed_during_append_goes_in_the_next_row(self) -> None:
-        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake),
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
         append_launch = cloud_gate.append_launch
 
@@ -4011,7 +4013,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 folder.mkdir()
                 request = {**self.request, 'attempt': folder.name}
                 cloud_gate.save(folder / 'request.json', request)
-                worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake), self.book,
+                worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake), self.book,
                     self.settings, folder / 'reservation', clock=lambda: self.now, pause=self.advance)
                 self.fake.refusals = [reason] * tries
                 self.fake.launches.clear()
@@ -4030,7 +4032,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 folder.mkdir()
                 request = {**self.request, 'attempt': folder.name}
                 cloud_gate.save(folder / 'request.json', request)
-                worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake), self.book,
+                worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake), self.book,
                     self.settings, folder / 'reservation', clock=lambda: self.now, pause=self.advance)
                 self.fake.launch_reply = reply
                 self.assertEqual(worker.execute(folder, request, self.deployment)['status'], 'fallback')
@@ -4056,7 +4058,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertTrue(all(row == self.fake.launches[0] for row in self.fake.launches))
         self.assertIsInstance(self.book.read_snapshot().gate_reservations[0].state, ledger.GateLaunchPending)
         self.advance(1200)
-        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=self.fake),
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'us-east-2', 1, execute=self.fake),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
         with mock.patch.object(cloud_gate, 'process_start', return_value=Gone()):
             worker.reconcile()
@@ -4070,7 +4072,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertIsInstance(self.book.read_snapshot().gate_reservations[0].state, ledger.GateLaunchPending)
         self.fake.has_instance = False
         self.advance(1200)
-        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=self.fake),
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'us-east-2', 1, execute=self.fake),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
         with mock.patch.object(cloud_gate, 'process_start', return_value=Gone()):
             worker.reconcile()
@@ -4162,7 +4164,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.fake.log += 'heartbeat\n'
             self.fake.has_result = self.now - started >= 90
 
-        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=self.fake),
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'us-east-2', 1, execute=self.fake),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=pause)
         with (mock.patch.object(time, 'monotonic', side_effect=lambda: self.now),
               redirect_stdout(StringIO())):
@@ -4189,7 +4191,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.now += seconds
             self.fake.has_result = self.now - started >= 90
 
-        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=self.fake),
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'us-east-2', 1, execute=self.fake),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=pause)
         with (mock.patch.object(time, 'monotonic', side_effect=lambda: self.now),
               redirect_stdout(StringIO())):
@@ -4212,7 +4214,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 self.fake.log += 'heartbeat\n'
                 self.fake.has_result = elapsed >= 80
 
-        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=self.fake),
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'us-east-2', 1, execute=self.fake),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=pause)
         with (mock.patch.object(time, 'monotonic', side_effect=lambda: self.now),
               redirect_stdout(StringIO())):
@@ -4290,7 +4292,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
     def worker_with_pending_gate(self) -> cloud_gate.GateWorker:
         reservation = ledger.GateReservation('orphan', int(self.now), int(self.now) + 1200, Decimal('.8'), Decimal(0))
         self.assertIsInstance(self.book.reserve_gate(self.settings, reservation), ledger.GateReserved)
-        return cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=self.fake),
+        return cloud_gate.GateWorker(AwsCli('build-scaler', 'us-east-2', 1, execute=self.fake),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
 
     def test_expired_pending_gate_without_instance_stops_charging(self) -> None:
@@ -4595,11 +4597,11 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                    'changed': {'commit': 'commit', 'tree': 'tree'}, 'module': 'fixture/test_ok.py', 'rounds': 1}
         cloud_gate.save(self.folder / 'request.json', request)
         cloud_gate.save(self.folder / 'deployment.json', self.deployment)
-        cloud_gate.save(self.folder / 'launch.json', {'instance': 'i-attempt', 'region': 'fixture-region',
+        cloud_gate.save(self.folder / 'launch.json', {'instance': 'i-attempt', 'region': 'us-east-2',
                                                        'arguments': {'InstanceType': 'm7a.8xlarge'}})
-        self.record_running_gate('attempt', 'm7a.8xlarge', 'fixture-region')
+        self.record_running_gate('attempt', 'm7a.8xlarge', 'us-east-2')
         self.fake.result = {**request, 'runs': [], 'verdict': 'error', 'gate_s': 1.0}
-        worker = cloud_gate.GateWorker(AwsCli('fixture-scaler', 'fixture-region', 1, execute=self.fake),
+        worker = cloud_gate.GateWorker(AwsCli('fixture-scaler', 'us-east-2', 1, execute=self.fake),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
         connection = mock.Mock(recv=mock.Mock(return_value='launch'))
         group = CloudGroup('fixture', 1, self.now, Owner(1, 'fixture'))
@@ -8189,7 +8191,7 @@ print('200', end='')
                     fake.result.update(host='fixture-guest', verdict='pass', gate=gate_box.encode_run(run),
                         record=gate_box.completion_record(run, ledger.text(request, 'attempt'),
                             ledger.text(request, 'commit'), ledger.text(request, 'tree'), 'fixture-guest', now, now + 1, 'gate'))
-                    api = AwsCli('build-scaler', 'fixture-region', 1, execute=fake)
+                    api = AwsCli('build-scaler', 'us-east-2', 1, execute=fake)
                     arguments = list(command[command.index('--worker'):])
                     with (mock.patch.object(cloud_gate, 'AwsCli', return_value=api),
                           mock.patch.object(sys, 'argv', ['cloud-gate', *arguments])):

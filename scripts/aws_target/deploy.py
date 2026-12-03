@@ -41,7 +41,7 @@ from scripts.aws_target.aws_cli import aws_error_code, command_arguments
 from scripts.aws_target.aws_target import AwsCli, AwsExecutor, AwsUnavailable, execute_command, fetch_account_charges, fetch_spot_prices, spot_quota, largest_gate_vcpus as largest_gate_vcpus, snapshot as read_price_snapshot
 from scripts.aws_target.hana_provider import AwsHanaProvider
 from scripts.aws_target.config import (AwsOn, BudgetNotificationAddress, DeploymentSettings, allowed_gate_types,
-    aws_switch, deployment_record, gate_deployment, gate_regions, money, positive_seconds,
+    aws_switch, configured_regions, deployment_record, gate_deployment, gate_regions, money, positive_seconds, supported_region,
     read_budget_notification_address, read_deployment_settings, read_settings)
 from scripts.lib import conf, process_stop
 from scripts.build_targets import target_config
@@ -2702,7 +2702,10 @@ class Deployment:
     def cloudtrail_export(self, *, dry_run: bool) -> None:
         account = conf.read(self.settings_path)
         home = account.text('region')
-        regions = tuple(dict.fromkeys((*conf.read_or_repository('cloud_gate').words('regions'), home)))
+        regions = configured_regions(conf.read_or_repository('cloud_gate'))
+        if supported_region(home):
+            regions = (*regions, home)
+        regions = tuple(dict.fromkeys(regions))
         end = datetime.fromtimestamp(self.clock(), UTC)
         start = end - timedelta(days=CLOUDTRAIL_HISTORY_DAYS)
         start_time, end_time = start.isoformat(timespec='seconds'), end.isoformat(timespec='seconds')
@@ -2759,7 +2762,8 @@ class Deployment:
         largest = largest_gate_vcpus(configured_types)
         sizes = tuple(dict.fromkeys([*configured_types,
                                     'r7a.8xlarge', 'm8a.8xlarge', 'c8a.8xlarge', *values.words('gpu_instance_types')]))
-        regions = tuple(dict.fromkeys([*gate_regions(settings.region), *values.words('spot_candidate_regions')]))
+        regions = tuple(dict.fromkeys((*gate_regions(settings.region, values),
+                                       *configured_regions(values, 'spot_candidate_regions'))))
         _ = self.admin.get()
         print('region type zone price')
         for region in regions:
@@ -3169,7 +3173,7 @@ class Deployment:
         api = self._gate_scaler_api(settings, values.number('api_timeout_s'))
         regions = ledger.rows(manifest, 'regions')
         home = regions[0]
-        candidates = set(values.words('spot_candidate_regions'))
+        candidates = set(configured_regions(values, 'spot_candidate_regions'))
         subnets = ledger.rows(home, 'subnets')
         types = gpu_size_trial.string_list(manifest['gpu_instance_types'])
         bucket = ledger.text(manifest, 'bucket')

@@ -9,7 +9,7 @@ The former permanent `aws-build` target is absent.
 
 Each gate reserves queue capacity and spending before it requests a box.
 The gate uses its own box and terminates that box after completion or failure.
-`regions` in `cloud_gate.conf` lists all 19 configured gate regions.
+`regions` in `cloud_gate.conf` lists the 11 US and EU gate regions.
 The home region, `us-east-2`, holds the shared artifact bucket and gate role.
 Regional stacks supply launch templates, public subnets, and expiry functions.
 The saved `gate-deployment.json` identifies deployed resources.

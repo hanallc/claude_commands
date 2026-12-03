@@ -2746,6 +2746,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
     def test_hana_ranks_by_spot_and_books_the_selected_regions_extra_cost(self) -> None:
         size = 'g6.2xlarge'
         ohio = 'us-east-2'
+        outside = 'ap-south-1'
         deployed = ledger.rows(self.deployment, 'regions')
         for region, gp3_rate, spot, compute, extra in (
             ('eu-south-2', 0.088, '.20', '0.523333', '0.050475'),
@@ -2754,13 +2755,15 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             with self.subTest(region=region):
                 self.deployment['regions'] = [
                     dict(row, region=candidate, subnets=[{'id': 'subnet-fixture', 'zone': candidate + 'a'}])
-                    for row, candidate in zip(deployed, (ohio, region))
+                    for row, candidate in zip(deployed, (ohio, region, outside))
                 ]
-                self.fake.quotas = {ohio: 8, region: 8}
+                self.fake.quotas = {ohio: 8, region: 8, outside: 8}
                 override_fixture_settings(conf.path('cloud_gate'),
-                    f'spot_candidate_regions={ohio} {region}\n'
+                    f'spot_candidate_regions={ohio} {region} {outside}\n'
                     + 'gpu_size_trial_gp3_usd_per_gib_month_by_region=' + json.dumps({region: gp3_rate}) + '\n')
-                self.fake.live_prices = {(ohio, size): Decimal('.44'), (region, size): Decimal(spot)}
+                self.fake.live_prices = {
+                    (ohio, size): Decimal('.44'), (region, size): Decimal(spot), (outside, size): Decimal('.10'),
+                }
 
                 code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
 
@@ -4107,7 +4110,7 @@ sys.exit(status)
         override_fixture_settings(conf.path('cloud_gate'),
             'gpu_size_trial_spot_max_usd_per_hour='
             + json.dumps({name: str(price) for name in types.split()}) + '\n'
-            + 'spot_candidate_regions=fixture-first fixture-second fixture-last')
+            + 'spot_candidate_regions=us-east-2 eu-south-2 us-west-2')
         values = conf.read('cloud_gate')
         regions = values.words('spot_candidate_regions')
         self.deployment['regions'] = [{'region': region} for region in regions]

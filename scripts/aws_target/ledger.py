@@ -33,7 +33,7 @@ from scripts.alerts import active, switch
 from scripts.aws_target import hana_result, remote
 from scripts.message import send_result, session_send
 from scripts.aws_target.config import (
-    LimitSettingEvidence, MeasurementUnavailable, SpendingConfigurationUnavailable, SpendingSettings, default_gate_types, money,
+    LimitSettingEvidence, MeasurementUnavailable, SpendingConfigurationUnavailable, SpendingSettings, configured_regions, default_gate_types, money,
     read_settings,
 )
 
@@ -2232,7 +2232,7 @@ def box_rate(readings: Sequence[ChargeRead], instance_type: str, fallback: Decim
 def gate_rate(readings: Sequence[ChargeRead], instance_type: str, fallback: Decimal, now: int, day: str,
               region: str = '') -> BoxRate:
     """Use the box region or reserve the highest configured regional rate for the day."""
-    regions = (region,) if region else conf.read_or_repository('cloud_gate').words('regions')
+    regions = (region,) if region else configured_regions(conf.read_or_repository('cloud_gate'))
     return max((box_rate(readings, instance_type, fallback, now, day, region=item) for item in regions),
                key=lambda rate: rate.usd_per_hour, default=cap_rate(fallback))
 
@@ -2978,10 +2978,10 @@ class CostLedger:
                               for reading in readings for row in reading.usage_types))
         configuration = conf.read_or_repository('cloud_gate') if needs_root or any(
             not row.region for row in state.gate_reservations) else None
-        configured_regions = configuration.words('regions') if configuration is not None else ()
+        regions_for_pricing = configured_regions(configuration) if configuration is not None else ()
         root_gib = configuration.whole('root_gib') if configuration is not None and needs_root else 0
         if memory is not None:
-            memory.select_pricing_inputs(readings, now, gate_counts, configured_regions, root_gib)
+            memory.select_pricing_inputs(readings, now, gate_counts, regions_for_pricing, root_gib)
         closed = memory.closed if memory is not None else {}
         indexes: dict[tuple[str, str], _BillRates] = {}
         allowance_indexes: dict[tuple[str, int], _BillRates] = {}
@@ -3004,7 +3004,7 @@ class CostLedger:
             at = launch.at if launch is not None else reservation.at
             days = tuple(datetime.fromtimestamp(left, ZoneInfo('UTC')).date().isoformat()
                          for left, _right in _days(at, max(at + 1, end), ZoneInfo('UTC')))
-            regions = (reservation.region,) if reservation.region else configured_regions
+            regions = (reservation.region,) if reservation.region else regions_for_pricing
             root = reservation.root_gib or root_gib
             for region in regions:
                 if (size, region) not in indexes:

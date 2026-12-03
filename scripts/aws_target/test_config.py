@@ -28,16 +28,22 @@ class GateRegionTests(TestCase):
     def test_region_order_starts_at_home_without_repeated_entries(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'cloud_gate.conf'
-            for value, home, valid in (
-                ('us-east-2 us-west-2', 'us-east-2', True), ('us-east-2', 'us-east-2', True),
-                ('us-west-2 us-east-2', 'us-east-2', False), ('us-east-2 us-east-2', 'us-east-2', False),
-                ('us-east-2 us-east-1', 'us-east-2', True), ('us-east-2 us-west-2', 'us-west-2', False),
-                ('us-west-2 us-east-2', 'us-west-2', True), ('eu-west-1 ap-south-1', 'eu-west-1', True),
-                ('eu-west-1', 'eu-west-1', True), ('', 'us-east-2', False)):
+            for value, home, expected in (
+                ('us-east-2 us-west-2', 'us-east-2', ('us-east-2', 'us-west-2')),
+                ('us-east-2', 'us-east-2', ('us-east-2',)),
+                ('us-west-2 us-east-2', 'us-east-2', ()),
+                ('us-east-2 us-east-2', 'us-east-2', ()),
+                ('us-east-2 us-east-1', 'us-east-2', ('us-east-2', 'us-east-1')),
+                ('us-east-2 us-west-2', 'us-west-2', ()),
+                ('us-west-2 us-east-2', 'us-west-2', ('us-west-2', 'us-east-2')),
+                ('eu-west-1 ap-south-1 ca-central-1 sa-east-1 us-east-2', 'eu-west-1', ('eu-west-1', 'us-east-2')),
+                ('eu-west-1', 'eu-west-1', ('eu-west-1',)),
+                ('ap-south-1 eu-west-1', 'ap-south-1', ()),
+                ('', 'us-east-2', ())):
                 with self.subTest(value=value, home=home):
                     _ = path.write_text('regions=' + value + '\n')
-                    if valid:
-                        self.assertEqual(gate_regions(home, conf.read(path)), tuple(value.split()))
+                    if expected:
+                        self.assertEqual(gate_regions(home, conf.read(path)), expected)
                     else:
                         with self.assertRaises(ValueError):
                             _ = gate_regions(home, conf.read(path))
