@@ -1119,17 +1119,13 @@ class SavedKillAction:
 
 
 def remote_claim_ended(claim: placement.ProviderClaimReference) -> bool:
-    """Confirm that the exact GPU service or Mac claim has ended."""
+    """Confirm that the exact GPU trial or Mac claim has ended."""
     try:
         if (claim.target, claim.provider) == ("hana-gpu", "ssh"):
-            from scripts.aws_target.gpu_size_trial import gpu_service_name
+            from scripts.aws_target.gpu_size_trial import assigned_gpu_cleanup_confirmed
 
             trial = execution_identity.assigned_claim_id(claim.episode, claim.attempt)
-            if trial != claim.claim_id:
-                return False
-            timeout = admission_records.read_memory_config().query_timeout_seconds
-            unit = process_stop.read_user_unit(gpu_service_name(trial) + ".service", timeout)
-            return unit.state == process_stop.UserUnitState.GONE
+            return trial == claim.claim_id and assigned_gpu_cleanup_confirmed(trial, require_cleanup_record=True)
         if (claim.target, claim.provider) == ("mac", "mac"):
             paths = claim_state.state_paths()
             identity = claim_state.ClaimIdentity(claim.claim_id, claim.episode, claim.attempt)
@@ -1678,7 +1674,8 @@ class KillActions:
                 return NoStopRoute()
             if isinstance(target, KillTarget) and isinstance(route, DetachedCommand) and isinstance(state, RunningDetachedRun):
                 queued = (resolved_target(target.candidate, staff.snapshot(), memory_admit.process_table(PROC))
-                          if isinstance(run, VerifiedVerifyCall) else live_targets().get(reference))
+                          if isinstance(run, VerifiedVerifyCall) and not target.remote_claims
+                          else live_targets().get(reference))
                 if not isinstance(queued, KillTarget) or self.handle(queued, kill_number) != handle:
                     state = detached_run_state(route, target.recipient)
                     if not isinstance(state, EndedDetachedRun):

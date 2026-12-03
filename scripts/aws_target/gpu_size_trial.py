@@ -1453,7 +1453,8 @@ def _read_assigned_gpu_bookings(directory: Path, trial: str) -> tuple[ledger.Gat
                  if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == trial)
 
 
-def assigned_gpu_cleanup_confirmed(trial: str, *, holder_ended: bool = False) -> bool:
+def assigned_gpu_cleanup_confirmed(trial: str, *, holder_ended: bool = False,
+                                  require_cleanup_record: bool = False) -> bool:
     """Read the exact trial's cleanup evidence without waiting for the worker."""
     if not re.fullmatch(r'[0-9a-f]{32}', trial):
         return False
@@ -1469,7 +1470,8 @@ def assigned_gpu_cleanup_confirmed(trial: str, *, holder_ended: bool = False) ->
             rows = _read_assigned_gpu_bookings(directory, trial)
             # The worker marks cleanup pending under its execution lock before it books a box.
             regional = lock_path.parent != directory / 'gpu-size-trial'
-            return (holder_ended or regional or bool(rows)) and all(not ledger.gate_is_open(row) for row in rows)
+            has_evidence = bool(rows) or (not require_cleanup_record and (holder_ended or regional))
+            return has_evidence and all(not ledger.gate_is_open(row) for row in rows)
     except (OSError, ValueError):
         return False
 

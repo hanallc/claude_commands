@@ -6,6 +6,7 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone, tzinfo
+from decimal import Decimal
 import fcntl
 from io import StringIO
 from itertools import count
@@ -26,7 +27,7 @@ from unittest.mock import ANY, call, patch
 from zoneinfo import ZoneInfo
 
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
-from scripts.aws_target import cloud_gate, gpu_size_trial
+from scripts.aws_target import cloud_gate, gpu_size_trial, ledger
 from scripts.aws_target.ledger_test_support import install_aws_fixture_settings
 from scripts.build_queue import admission_client, admission_records as records, admission_wire
 from scripts.build_queue import execution_identity, kill_action, placement
@@ -1200,6 +1201,14 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                     }))
                 expected_unit = gpu_size_trial.gpu_service_name(claim.claim_id) + ".service"
                 unit_state = process_stop.UserUnitState.LIVE
+                aws_state = self.root / "aws"
+                book = ledger.CostLedger(aws_state)
+                booking = ledger.GateReservation(
+                    "fixture-box", 100, 200, Decimal(1), Decimal(1), state=ledger.GateRunning("i-fixture"),
+                    trial=ledger.GateTrialBudget(claim.claim_id, Decimal(10)), region="us-east-1")
+                if machine == "hana-gpu":
+                    with book.transaction() as state:
+                        state.gate_reservations.append(booking)
 
                 def read_user_unit(unit: str, _timeout: float) -> process_stop.UserUnitReading:
                     self.assertEqual(unit, expected_unit)
@@ -1209,6 +1218,8 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                       patch.object(store, "host_name", return_value="natedev"),
                       patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((caller,))),
                       patch.object(claim_state, "state_paths", return_value=paths),
+                      patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(self.root)}),
+                      patch.object(gpu_size_trial, "trial_root", return_value=self.root / "trials"),
                       patch.object(process_stop, "read_user_unit", side_effect=read_user_unit),
                       patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as deliver):
                     offers, _ = actions.options(15)
@@ -1225,6 +1236,14 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                     saved = resumed._read(reference)  # pyright: ignore[reportPrivateUsage]
                     self.assertEqual(saved.result["stop"], kill_action.StopState.UNCONFIRMED)
                     deliver.assert_not_called()
+                    unit_state = process_stop.UserUnitState.GONE
+                    if machine == "hana-gpu":
+                        resumed._recover((reference,))  # pyright: ignore[reportPrivateUsage]
+                        self.assertEqual(resumed._read(reference).result["stop"],  # pyright: ignore[reportPrivateUsage]
+                                         kill_action.StopState.UNCONFIRMED)
+                        deliver.assert_not_called()
+                        with book.transaction() as state:
+                            state.gate_reservations[0] = replace(booking, state=ledger.GateTerminated(180, "i-fixture"))
                     if machine == "mac":
                         pending = claim_state.pending_start_path(paths,
                             claim_state.ClaimIdentity(claim.claim_id, claim.episode, claim.attempt))
@@ -1236,7 +1255,6 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                                          kill_action.StopState.UNCONFIRMED)
                         deliver.assert_not_called()
                         pending.unlink()
-                    unit_state = process_stop.UserUnitState.GONE
                     resumed._recover((reference,))  # pyright: ignore[reportPrivateUsage]
                     deliver.assert_called_once()
                     saved = resumed._read(reference)  # pyright: ignore[reportPrivateUsage]
@@ -1914,6 +1932,44 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             self.assertEqual(pending["stop"], kill_action.StopState.STOPPING)
             stop.assert_called_once_with(target.route.run_slice, 2, 5)
             send.assert_not_called()
+
+    def test_a_detached_verify_accepts_its_kill_offer_with_a_remote_claim(self) -> None:
+        target, _, scope = self.scoped_target(verify=True, kind="unit")
+        route = target.route
+        events = process_stop.CGROUP_ROOT / scope.parent.relative_to("/") / "cgroup.events"
+        _ = events.write_text("populated 1\n")
+        _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=5")
+        actions = kill_action.KillActions(self.root)
+        claim = placement.ProviderClaimReference(
+            "ssh", "hana-gpu", claim_state.RepositoryScope("hana"),
+            execution_identity.assigned_claim_id("episode", "attempt"), "episode", "attempt")
+        owner = LiveBuildRun(route.group, route.started, 0)
+        step = replace(self.gate_step(owner), step="nextest", job=StepJob("test"),
+                       assignment_target="hana-gpu", started_at=captured_reading().explanation.now - 30,
+                       session_id=target.candidate.session, remote_claim=claim,
+                       verify=VerifyCall("test", "verify test hana", 1, 1))
+        remote = captured_reading(running=(step,))
+
+        with (patch.object(admission_client, "view", return_value=remote) as view,
+              patch.object(detached_runs, "stop_builds_slice",
+                           side_effect=process_stop.SliceStopFailed("The verify step is still stopping")) as stop,
+              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as send):
+            offers, _ = actions.options(15)
+            reference, = offers
+            handle = offers[reference]["handle"]
+            replacement = replace(claim, attempt="next", claim_id=execution_identity.assigned_claim_id("episode", "next"))
+            view.return_value = captured_reading(running=(replace(step, remote_claim=replacement),))
+            self.assertIsInstance(actions.stop(reference, handle, ""), kill_action.NoStopRoute)
+            stop.assert_not_called()
+            view.return_value = remote
+            pending = actions.stop(reference, handle, "")
+            assert not isinstance(pending, kill_action.NoStopRoute), "The offered remote claim is still current."
+            self.assertEqual(pending["stop"], kill_action.StopState.STOPPING)
+            stop.assert_called_once_with(route.run_slice, 2, 5)
+            send.assert_not_called()
+            current = kill_action.live_targets()[reference]
+            assert isinstance(current, kill_action.KillTarget)
+            self.assertEqual(self.saved_action(current).remote_claims, (claim,))
 
     def test_verify_kill_waits_for_the_later_step_in_the_same_run_slice(self) -> None:
         target, table, first_scope = self.scoped_target(verify=True)
