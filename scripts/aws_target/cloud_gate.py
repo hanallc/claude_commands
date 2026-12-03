@@ -724,19 +724,25 @@ def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker)
         reservation = launch.reservation
         try:
             found = False
-            all_lookups_after_expiry = True
+            can_mark_absent = True
             if not launch.regions and not discovery_regions:
                 discovery_regions = cleanup_regions(worker)
             for region in launch.regions or discovery_regions:
                 lookup_started = worker.clock()
-                reply = worker.cleanup_call(region, 'describe-instances', '--filters', launch.filter, deadline=deadline)
-                if reply == 'deadline reached':
-                    all_lookups_after_expiry = False
-                    break
-                all_lookups_after_expiry = all_lookups_after_expiry and lookup_started >= reservation.expires
-                instances = [row for group in ledger.rows(reply, 'Reservations') for row in ledger.rows(group, 'Instances')]
-                if instances:
-                    targets = tuple(sorted({ledger.text(row, 'InstanceId') for row in instances}))
+                try:
+                    reply = worker.cleanup_call(region, 'describe-instances', '--filters', launch.filter, deadline=deadline)
+                    if reply == 'deadline reached':
+                        can_mark_absent = False
+                        break
+                    targets = tuple(sorted({ledger.text(row, 'InstanceId')
+                                            for group in ledger.rows(reply, 'Reservations')
+                                            for row in ledger.rows(group, 'Instances')}))
+                except (OSError, ValueError, KeyError, TypeError, AwsUnavailable, subprocess.SubprocessError) as error:
+                    print(f"{cleanup_error_message('describe-instances', error)} in {region}", file=sys.stderr)
+                    can_mark_absent = False
+                    continue
+                can_mark_absent = can_mark_absent and lookup_started >= reservation.expires
+                if targets:
                     discovered = GateTermination(reservation.attempt, ledger.GateCleanupTargets(region, targets),
                                                  reservation.owner)
                     progress = worker.request_terminations((discovered,), deadline)
@@ -745,7 +751,7 @@ def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker)
                     found = True
                     break
             if not found:
-                if not all_lookups_after_expiry:
+                if not can_mark_absent:
                     complete = False
                 else:
                     worker.book.resolve_gate(reservation.attempt, ledger.GateAbsent(int(worker.clock())),

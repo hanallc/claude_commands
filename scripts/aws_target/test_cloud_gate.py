@@ -2429,6 +2429,42 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertIsInstance(booking.state, ledger.GateTerminated)
         self.assertTrue(self.fake.terminated)
 
+    def test_expired_pending_sweep_continues_after_a_region_lookup_fails(self) -> None:
+        first_region, later_region = 'us-east-2', 'ap-south-1'
+        text_setting(self.root / 'cloud_gate.conf', 'regions', first_region)
+        cloud_gate.save(self.state / 'regional-stacks.json', {later_region: 'fixture-retired'})
+        with self.book.transaction() as snapshot:
+            snapshot.gate_reservations = [ledger.GateReservation(
+                attempt, int(self.now) - 100, int(self.now) - 1, Decimal('.8'), Decimal('.02'))
+                for attempt in ('found', 'unknown')]
+        lookups: list[tuple[str, str]] = []
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            region = arguments[arguments.index('--region') + 1]
+            if '--filters' in arguments:
+                attempt_filter = arguments[arguments.index('--filters') + 1]
+                lookups.append((region, attempt_filter))
+                if region == first_region:
+                    raise cloud_gate.AwsServiceFailure('describe-instances', 'ServiceUnavailable', first_attempt=False)
+                self.fake.has_instance = attempt_filter == 'Name=tag:GateAttempt,Values=found'
+            else:
+                self.fake.has_instance = True
+            return self.fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', first_region, 1, execute=transport), self.book,
+            self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+        with redirect_stderr(StringIO()) as errors:
+            worker.reconcile()
+
+        found, unknown = self.book.read_snapshot().gate_reservations
+        self.assertEqual(found.state, ledger.GateTerminated(int(self.now), 'i-fixture'))
+        self.assertIsInstance(unknown.state, ledger.GateLaunchPending)
+        self.assertEqual(self.fake.terminated_instances, {'i-fixture'})
+        self.assertEqual(lookups, [(region, 'Name=tag:GateAttempt,Values=' + attempt)
+                                  for attempt in ('found', 'unknown') for region in (first_region, later_region)])
+        self.assertEqual(errors.getvalue().splitlines(),
+                         ['paired cleanup: describe-instances: ServiceUnavailable in us-east-2'] * 2)
+
     def test_complete_result_keeps_log_and_confirms_termination(self) -> None:
         outcome = self.execute()
         self.assertEqual(outcome['status'], 'complete')
@@ -3164,6 +3200,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertIsInstance(second.state, ledger.GateLaunchPending)
 
     def test_lost_launch_lookup_error_omits_aws_response_text(self) -> None:
+        text_setting(self.root / 'cloud_gate.conf', 'regions', 'us-east-2')
         worker = self.worker_with_pending_gate()
         self.fake.describe_errors = [AwsUnavailable(
             'An error occurred (UnauthorizedOperation) when calling the DescribeInstances operation: '
@@ -3173,10 +3210,11 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         with redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors:
             self.assertFalse(cloud_gate.cleanup_attempts((attempt,), worker))
         self.assertEqual(output.getvalue(), '')
-        self.assertEqual(errors.getvalue(), 'paired cleanup: describe-instances: UnauthorizedOperation\n')
+        self.assertEqual(errors.getvalue(), 'paired cleanup: describe-instances: UnauthorizedOperation in us-east-2\n')
         self.assertEqual(self.book.read_snapshot().gate_reservations, [reservation])
 
     def test_lost_launch_lookup_reports_the_parsed_service_error_code(self) -> None:
+        text_setting(self.root / 'cloud_gate.conf', 'regions', 'us-east-2')
         worker = self.worker_with_pending_gate()
         self.fake.describe_errors = [cloud_gate.AwsServiceFailure(
             'describe-instances', 'UnauthorizedOperation', first_attempt=False)]
@@ -3184,7 +3222,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         attempt = cloud_gate.GateCleanupAttempt(reservation, {}, False)
         with redirect_stderr(StringIO()) as errors:
             self.assertFalse(cloud_gate.cleanup_attempts((attempt,), worker))
-        self.assertEqual(errors.getvalue(), 'paired cleanup: describe-instances: UnauthorizedOperation\n')
+        self.assertEqual(errors.getvalue(), 'paired cleanup: describe-instances: UnauthorizedOperation in us-east-2\n')
 
     def test_worker_termination_stops_with_less_than_one_poll_left(self) -> None:
         override_fixture_settings(self.root / 'cloud_gate.conf', 'termination_timeout_s=10\nresult_poll_s=2')
