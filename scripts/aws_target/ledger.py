@@ -3810,11 +3810,12 @@ class CostLedger:
                         fetch: Callable[[int, int], Sequence[ChargeRead]]) -> ChargeRead | MeasurementUnavailable:
         """Refresh account bills at a time supplied by the caller."""
         return self.refresh_account_charges(settings_path, now, clock=lambda: now,
-                                            fetch=lambda start, end, _at: fetch(start, end))
+                                            fetch=lambda start, end, _at, _fee: fetch(start, end))
 
     def refresh_account_charges(self, settings_path: Path, notice_at: int, *, clock: Callable[[], float],
-                                fetch: Callable[[int, int, int], Sequence[ChargeRead]]) -> ChargeRead | MeasurementUnavailable:
-        """Refresh account bills when the notice sender leaves the tick free."""
+                                fetch: Callable[[int, int, int, Decimal], Sequence[ChargeRead]],
+                                ) -> ChargeRead | MeasurementUnavailable:
+        """Refresh account bills when the tick can make a paid read."""
         delivery = self._deliver_pending(settings_path, _notice_clock(notice_at, time.monotonic), send_limit_event)
         if delivery is not _LimitNoticeDelivery.NO_ATTEMPT:
             return self.saved_charges(settings_path)
@@ -3841,7 +3842,7 @@ class CostLedger:
             lookback_day = (day - timedelta(days=settings.cost_explorer_lookback_days - 1)).isoformat()
             start -= (settings.cost_explorer_watch_days - 1) * 86400
             with self._read_cost_explorer(settings, now, last_good, pending_limits,
-                                         lambda: fetch(start, end, now)) as (state, readings):
+                                         lambda: fetch(start, end, now, settings.cost_explorer_read_usd)) as (state, readings):
                 estimate_state = replace(state)
                 saved_recent = [self._save_account_charge(estimate_state, settings, now, reading)
                                 for reading in readings if reading.day >= lookback_day]

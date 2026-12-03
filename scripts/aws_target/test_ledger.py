@@ -3153,20 +3153,29 @@ class LedgerTests(CostFixture):
         self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [at + 1])
 
     def test_account_refresh_counts_the_read_on_the_utc_day_at_request_time(self) -> None:
-        self.costs({'cost_explorer_lookback_days': '1', 'cost_explorer_watch_days': '1'})
+        self.configure_gate('enabled=on')
+        self.costs({'cost_explorer_lookback_days': '1', 'cost_explorer_watch_days': '1',
+                    'cost_explorer_read_usd': '.01'})
         midnight = self.start + 86400
+        times = iter((midnight - 1, midnight))
 
         def clock() -> float:
-            with (self.state / 'cost-refresh.lock').open('a') as lock, self.assertRaises(BlockingIOError):
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return midnight
+            at = next(times)
+            if at == midnight:
+                with (self.state / 'cost-refresh.lock').open('a') as lock, self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return at
 
-        def fetch(start: int, end: int, at: int) -> tuple[ledger.ChargeRead, ...]:
-            self.assertEqual((start, end, at), (self.start, midnight, midnight))
-            self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [midnight])
-            return charge_readings(start, end, Decimal(1), Decimal(0))
+        def fetch(_api: aws_target.AwsCli, start: int, end: int, _at: int,
+                  fee: Decimal) -> tuple[ledger.ChargeRead, ...]:
+            return charge_readings(start, end, Decimal(1), fee)
 
-        _ = self.book.refresh_account_charges(self.settings, midnight - 1, clock=clock, fetch=fetch)
+        refresh = aws_target.AccountRefresh(self.settings, self.state, clock=clock)
+        with mock.patch.object(aws_target, 'fetch_account_charges', side_effect=fetch) as request:
+            refresh.tick()
+
+        self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [midnight])
+        request.assert_called_once_with(mock.ANY, self.start, midnight, midnight, Decimal('.01'))
         reading, = self.book.read_bills()
         self.assertEqual(reading.at, midnight)
 
