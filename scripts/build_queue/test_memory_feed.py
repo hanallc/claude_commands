@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from scripts.review_links.browser_test_support import assert_status_states
 from scripts.build_queue import admission_records, admission_service, execution_identity, limits_view, placement, queue_evidence, queue_wait
-from scripts.build_queue.remote_use import BoxCpu, CpuNotReported
+from scripts.build_queue.remote_use import BoxCpu, CpuNotReported, NOT_READ
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue.test_queue_view import with_converted_executions
 
@@ -1863,6 +1863,35 @@ process.stdout.write($("leftover-rows").innerHTML);
               mock.patch.object(memory_feed, "mac_build_units", return_value={}),
               mock.patch.object(time, "time", return_value=now)):
             return memory_feed.reading()
+
+    def test_unitless_ssh_run_without_memory_shows_in_running(self) -> None:
+        now = captured_reading().explanation.now
+        candidates = (placement.CandidateEligibility(placement.PlacementDestination(
+            "ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana")), placement.AllowedHost()),)
+        step = admission_records.RunningStep("fixture-gpu", "builds", "nextest", "/fixture/hana/gpu", 0,
+            admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
+            pid=admission_records.PidNotRecorded(), project="hana", started_at=now - 30,
+            assignment_host="hana-gpu", placement_candidates=candidates,
+            execution=execution_identity.ExecutionEvidenceUnavailable("execution evidence is unavailable", now),
+            remote_use=NOT_READ, route=admission_records.DIRECT_CARGO, job=GATE_JOB_NOT_RECORDED)
+        reading = captured_reading(running=(step,))
+        directory = self.root / "buildlog" / "admission"
+        directory.mkdir(parents=True)
+        reply = wire.encode_reply(wire.ViewReply(reading))
+        queue_snapshot.write_view_snapshot(directory, now, now, reply.encode())
+        with mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(now, ())):
+            page = memory_feed.reading()
+        row, = (row for row in page["walk"] if row.get("machine") == "hana-gpu")
+        self.assertEqual((row["unit"], row["name"]), ("", "builds: nextest"))
+        self.assertEqual(row.get("counted"), 0.0)
+        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+        tips, table = self.render_assignment_table(payload)
+        self.assertEqual(table.count(f'data-tip="row:{row.get("key")}" tabindex="0"'), 1)
+        self.assertIn('class="machine machine-icon run" data-machine="hana-gpu"', table)
+        self.assertIn('<div class="amounts">no memory reading</div>', table)
+        hover = "\n".join(tips["walk"][page["walk"].index(row)])
+        self.assertIn("Memory  no memory reading", hover)
+        self.assertNotIn("Targets", hover)
 
     def test_scaler_run_shows_as_a_running_row_on_its_target(self) -> None:
         base = captured_reading()

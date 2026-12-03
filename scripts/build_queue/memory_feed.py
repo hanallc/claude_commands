@@ -1032,6 +1032,7 @@ class MachineRun(TypedDict):
 
 
 class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField):
+    remote_run: NotRequired[Literal[True]]
     run_key: NotRequired[str]
     machine_runs: NotRequired[list[MachineRun]]
     kill_ref: NotRequired[str]
@@ -4253,6 +4254,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     guest_start_limit_seconds = TRANSFER_ALLOWANCE_SECONDS + report_timeout
                 deadline = step.started_at + guest_start_limit_seconds
                 remote_row["guest_unconfirmed"] = "starting" if published.written_at < deadline else "not confirmed"
+            elif not step.mac_placement and (step.started_at > 0
+                    or isinstance(step.execution, execution_identity.ObservedExecution)):
+                remote_row["remote_run"] = True
             if reference := gate_kill_reference(step):
                 remote_row["kill_ref"] = reference
             walk.append(remote_row)
