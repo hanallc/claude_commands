@@ -722,6 +722,11 @@ Active claims can report completion after a switch or a lane turns off.
 Each SSH target names its platform and settings file.
 Natedev reads the SSH host from each active target's settings file before each record exchange.
 
+`gpu_test_filter` selects the Hana nextest groups `gpu` and names that start with `gpu-`.
+The Hana gpu-gate wrapper uses the same rule.
+`gpu_test_targets` lists the targets that Verify can use with `--gpu-tests only`.
+Verify keeps the routing order from `targets`. Separate entries with spaces.
+
 `notices.<machine>` controls the phone push when that machine does not answer.
 Set `notices.mac=off` to disable the Mac push.
 The allowed values are `on` and `off`.

@@ -525,6 +525,8 @@ finishes, report its result and current progress header.
 
 A `conversation-pause:` message asks you to put its question to the user word for
 word. Never answer it for them.
+
+A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 </ProgressContract>
 
 <AuthorizationContract>

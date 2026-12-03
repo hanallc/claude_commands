@@ -715,6 +715,8 @@ class HanaGpuPlacementTests(CostFixture):
         cases: tuple[tuple[str, placement.CommandKind, tuple[str, ...]], ...] = (
             ('workspace', 'test', (*workspace, '--tests', '--no-tests=warn')),
             ('package', 'test', (*workspace, '--lib', '-E', package, '--no-tests=warn')),
+            ('GPU groups', 'test', (*workspace, '--lib', '-E',
+                f'{package} & (group(=gpu) | group(/^gpu-/))', '--no-tests=warn')),
             ('integration target', 'test', (*workspace, '--test', 'another_test', '-E', package)),
             ('names, ignored tests and features', 'test', (
                 *workspace, '--lib', '-E', f'{package} & (test(draws) | test(loads))',
