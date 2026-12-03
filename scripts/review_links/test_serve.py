@@ -8216,10 +8216,49 @@ addEventListener('DOMContentLoaded', async () => {
  const typeCounts=()=>[...page.querySelectorAll('[data-delivered-count]')];
  const counts=()=>typeCounts().map(count=>count.dataset.deliveredCount+':'+count.textContent).join(',');
  check(counts()==='bug:1,enhancement:1,task:1','The header counts the types in Studio order.');
+ check(typeCounts().map(count=>count.title).join(',')==='Bug,Enhancement,Task',
+  'Each count has a tooltip with the Studio type name.');
  check(typeCounts().every(count=>{
   const icon=count.querySelector('.list-type'),row=page.querySelector('li [data-item-type="'+icon.dataset.itemType+'"]');
   return icon.querySelector('use').getBBox().width>0 && icon.style.color===row.style.color;
  }),'The counts use the Studio type icons and colors.');
+ const buttons=[...page.querySelectorAll('[data-owner-new],[data-delivered] button[name="clear"]')];
+ check(buttons.length===5,'Delivered shows the New item button and the four Clear buttons.');
+ const canvas=page.createElement('canvas').getContext('2d');
+ const luminance=color=>{
+  canvas.fillStyle=color;
+  canvas.fillRect(0,0,1,1);
+  const channels=Array.from(canvas.getImageData(0,0,1,1).data.slice(0,3),value=>{
+   const channel=value/255;
+   return channel<=0.04045 ? channel/12.92 : ((channel+0.055)/1.055)**2.4;
+  });
+  return channels[0]*0.2126+channels[1]*0.7152+channels[2]*0.0722;
+ };
+ const contrast=(first,second)=>(Math.max(first,second)+0.05)/(Math.min(first,second)+0.05);
+ const roots=[document.documentElement,page.documentElement];
+ const savedThemes=roots.map(root=>root.getAttribute('data-theme'));
+ const sidebar=document.querySelector('.sidebar');
+ for(const theme of ['dark','light']){
+  roots.forEach(root=>root.dataset.theme=theme);
+  check(buttons.every(button=>{
+   const style=frame.contentWindow.getComputedStyle(button);
+   const fill=luminance(style.backgroundColor);
+   const border=luminance(style.borderTopColor);
+   return contrast(fill,border)>=3;
+  }),'Button outlines have at least 3:1 contrast in '+theme+' mode.');
+  const style=getComputedStyle(sidebar);
+  const track=style.backgroundColor;
+  check(style.scrollbarColor.endsWith(' '+track),
+   'The scrollbar track uses the sidebar color in '+theme+' mode.');
+  const thumb=style.scrollbarColor.slice(0,-track.length-1);
+  const ratio=contrast(luminance(track),luminance(thumb));
+  check(ratio>=3,'The scrollbar thumb has '+ratio.toFixed(2)+':1 contrast in '+theme+' mode.');
+ }
+ roots.forEach((root,index)=>{
+  const theme=savedThemes[index];
+  if(theme===null) root.removeAttribute('data-theme');
+  else root.setAttribute('data-theme',theme);
+ });
  const times=[...page.querySelectorAll('.delivered-time')];
  const timeColumn=times[0].getBoundingClientRect();
  check(times.every(time=>{
