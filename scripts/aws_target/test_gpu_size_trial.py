@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import chdir, contextmanager, ExitStack, nullcontext, redirect_stderr, redirect_stdout, suppress
+from contextlib import chdir, contextmanager, ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from io import BytesIO, StringIO
 from datetime import UTC, datetime, timedelta
@@ -49,6 +49,7 @@ from scripts.buildlog import repository
 from scripts.build_targets import build_targets, target_config
 from scripts.lib import conf, process_start
 from scripts.lib.file_lock import LockResult, exclusive, exclusive_within
+from scripts.lib.process_group import fixture_process_lifeline
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import admission_configuration_fixture, config_environment, write_config_fixture
@@ -399,9 +400,11 @@ elif name == 'cargo':
             target.mkdir()
             if archive_mode in ('test group deadline', 'discovery deadline'):
                 child = subprocess.Popen([sys.executable, '-c',
-                    'import fcntl, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+                    'import fcntl, signal, sys; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+                    'control = open(sys.argv[2], "rb"); '
                     'lock = open(sys.argv[1], "a"); fcntl.flock(lock, fcntl.LOCK_EX); '
-                    'print("ready", flush=True); time.sleep(8)', str(target.parent / 'archive-child.lock')],
+                    'print("ready", flush=True); control.read(1)', str(target.parent / 'archive-child.lock'),
+                    os.environ['FIXTURE_ARCHIVE_LIFELINE']],
                     process_group=0 if archive_mode == 'test group deadline' else None,
                     stdout=subprocess.PIPE, text=True)
                 assert child.stdout.readline() == 'ready\n'
@@ -773,6 +776,8 @@ hashlib.file_digest = slow_archive_checksum
                 _ = cleanup.callback(calls.unlink, missing_ok=True)
                 _ = cleanup.callback(shutil.rmtree, folder / 'source', ignore_errors=True)
                 _ = cleanup.callback(shutil.rmtree, folder / 'target', ignore_errors=True)
+                lifeline = folder / f'archive-child-lifeline-{mode}'
+                cleanup.enter_context(fixture_process_lifeline(lifeline))
                 progress.unlink(missing_ok=True)
                 finished.unlink(missing_ok=True)
                 archive_path.unlink(missing_ok=True)
@@ -785,7 +790,8 @@ hashlib.file_digest = slow_archive_checksum
                                  if mode == 'checksum deadline' else {})
                 completed = subprocess.run([sys.executable, str(guest)], capture_output=True, text=True,
                     timeout=TEST_HANG_GUARD_SECS, env={**environment, **slow_checksum, 'FIXTURE_VULKAN': hardware,
-                        'FIXTURE_NEXTEST_VERSION': 'cargo-nextest 0.9.143', 'FIXTURE_ARCHIVE_MODE': mode})
+                        'FIXTURE_NEXTEST_VERSION': 'cargo-nextest 0.9.143', 'FIXTURE_ARCHIVE_MODE': mode,
+                        'FIXTURE_ARCHIVE_LIFELINE': str(lifeline)})
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 actual = trial.nextest_result(trial.read_json(finished), 'fixture-attempt', run_manifest)
                 assert isinstance(actual, trial.HanaArchiveRunResult)
@@ -817,19 +823,11 @@ hashlib.file_digest = slow_archive_checksum
                         '--profile', 'ci', '-E', '(group(gpu) | group(gpu-render))'])
                 if mode == 'test group deadline':
                     pid = int((folder / 'archive-test-pid').read_text())
-                    try:
-                        with self.assertRaises(ProcessLookupError):
-                            os.kill(pid, 0)
-                    except AssertionError:
-                        with suppress(ProcessLookupError):
-                            os.kill(pid, signal.SIGKILL)
-                        raise
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
                 if mode == 'discovery deadline':
                     self.assertEqual((folder / 'archive-discovery-term').read_text(), 'SIGTERM\n')
                     with exclusive_within(folder / 'archive-child.lock', 1) as status:
-                        if status is LockResult.BUSY:
-                            with suppress(ProcessLookupError):
-                                os.kill(int((folder / 'archive-test-pid').read_text()), signal.SIGKILL)
                         self.assertIs(status, LockResult.ACQUIRED, 'The discovery child still holds its lock')
 
     def test_a_cargo_step_passes_on_its_exit_status_alone(self) -> None:

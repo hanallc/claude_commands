@@ -61,6 +61,8 @@ from scripts.build_targets.execution_transport import HanaGpuNextestTransport
 from scripts.buildlog import repository
 from scripts.lib import conf, process_start, process_stop
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
+from scripts.lib.process_group import check_process_group, send_process_group
+from scripts.lib.process_group import _send_checked_group  # pyright: ignore[reportPrivateUsage]
 from scripts.mac_test import claim_state
 from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
@@ -2193,7 +2195,7 @@ def wait_for_measured_cargo(process: subprocess.Popen[bytes], root: Path, links:
                 except subprocess.TimeoutExpired:
                     pass
             with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
+                send_process_group(process.pid, signal.SIGKILL)
             _ = process.wait()
             _ = os.write(stderr_fd, ('\n' + ARCHIVE_RUN_DEADLINE_REASON + '\n').encode())
             status = ARCHIVE_RUN_DEADLINE_EXIT
@@ -2460,12 +2462,14 @@ finally:
 
 
 def guest_program(*, require_hardware_vulkan: bool = True) -> str:
+    # Include the shared signal check because the guest runs without the repository.
     definitions = (mapping, read_json, write_json, open_regular_input, digest, checked, hardware_vulkan, trial_environment,
                    _trial_entry, remove_trial_folder, archive_arguments, junit_config, no_publish, gpu_output_sizes,
                    measure_machine, string_list,
                    verify_hana_nextest, upload_gpu_progress, read_test_environment, aws_timestamp,
                    toml_value, hana_junit_arguments, record_junit_start, archive_transfer, archive_part_count,
-                   download_hana_archive, upload_hana_archive_parts, upload_hana_archive, wait_for_measured_cargo,
+                   download_hana_archive, upload_hana_archive_parts, upload_hana_archive,
+                   check_process_group, _send_checked_group, send_process_group, wait_for_measured_cargo,
                    run_hana_nextest)
     return ('from __future__ import annotations\n'
             + 'from pathlib import Path\nfrom collections.abc import Callable, Generator, Mapping, Sequence\n'
