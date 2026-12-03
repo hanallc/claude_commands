@@ -720,6 +720,7 @@ if command == "true":
     raise SystemExit(0)
 if command.startswith("printf") and ".build-target-script-commit" in command:
     (root / "remote-stamp").write_text("fixture")
+    print("rc=0")
     raise SystemExit(0)
 if "dispatch_start_settled=" in command and "leftovers=0" in command:
     raise SystemExit(subprocess.run(["bash", "-c", command], cwd=Path.home(), check=False).returncode)

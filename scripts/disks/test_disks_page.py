@@ -204,6 +204,14 @@ class DisksPageTests(unittest.TestCase):
         self.assertIn(tip.style, page)
         self.assertIn(tip.script, page)
         self.assertNotIn("__STEP_TIP_", page)
+        scripts = re.findall(r'<script\b[^>]*>(.*?)</script>', page, flags=re.DOTALL)
+        self.assertEqual(re.findall(r'\b__[A-Z][A-Z0-9_]*__\b', "\n".join(scripts)), [])
+        session_tip = cast(str, self.run_drive("""
+            data = {keep_bytes: KEEP};
+            sessionReport = input.sessions;
+            result = tipFor("session:fps");
+        """, extra={"sessions": SESSIONS}, page=page))
+        self.assertIn("28 GiB", [cell.text for cell in ElementTree.fromstring(session_tip).findall("dd")])
         with self.assertRaises(ValueError):
             _ = disks_page.shared_step_tip("no marked parts")
 

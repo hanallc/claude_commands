@@ -1048,20 +1048,20 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
                 if background:
                     with ThreadPoolExecutor(max_workers=1) as worker:
                         output, errors = worker.submit(
-                            self.floor_answer, 60, offload.CommandOutput(0, "", "")).result(timeout=30)
+                            self.floor_answer, 60, offload.CommandOutput(0, "rc=0\n", "")).result(timeout=30)
                 else:
-                    output, errors = self.floor_answer(60, offload.CommandOutput(0, "", ""))
+                    output, errors = self.floor_answer(60, offload.CommandOutput(0, "rc=0\n", ""))
                 self.assertEqual(output.splitlines()[0], "any_target")
                 self.assertIn("mac\teligible\t-", output)
                 self.assertEqual(errors, "")
 
     def test_floor_sweep_shortfall_keeps_the_disk_route(self) -> None:
-        output, _ = self.floor_answer(59, offload.CommandOutput(0, "", ""))
+        output, _ = self.floor_answer(59, offload.CommandOutput(0, "rc=0\n", ""))
         self.assertEqual(output.splitlines()[0], "any_target")
         self.assertIn("mac\texcluded\tdisk", output)
 
     def test_floor_sweep_failure_keeps_the_disk_route_and_names_the_cause(self) -> None:
-        for result, cause in ((offload.CommandOutput(7, "", "disk busy"), "status 7: disk busy"),
+        for result, cause in ((offload.CommandOutput(0, "rc=7\n", "disk busy"), "status 7: disk busy"),
                               (offload.COMMAND_TIMED_OUT, "timed out")):
             for free_gib, route in ((59, "mac\texcluded\tdisk"), (200, "mac\teligible\t-")):
                 with self.subTest(cause=cause, free_gib=free_gib):

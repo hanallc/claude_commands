@@ -7,7 +7,7 @@ import json
 import os
 import re
 from dataclasses import replace
-from typing import cast
+from typing import cast, override
 from unittest.mock import patch
 from scripts.direct.assign_claude_native_test_support import ClaudeLauncherFixture
 from scripts.direct.assign_claude_test_support import InProcessAssignClaudeLauncherFixture
@@ -17,6 +17,16 @@ from scripts.production.staff_test_support import CHECKOUT, fixture_worker, isol
 
 
 class AssignClaudeLauncherWorkerTests(InProcessAssignClaudeLauncherFixture, ClaudeLauncherFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        groups = self.root / ".local/state/accounts/groups.json"
+        groups.parent.mkdir(parents=True, exist_ok=True)
+        _ = groups.write_text('{"showrunners":"claude2"}')
+        home = self.root / ".claude2"
+        home.mkdir(exist_ok=True)
+        _ = (home / ".claude.json").write_text('{"oauthAccount":{"emailAddress":"worker@example.invalid"}}')
+
     @process_boundary
     def test_codex_slot_uses_claude_start_and_receives_the_extract_after_publication(self) -> None:
         run = self.start_phase("codex-to-claude")

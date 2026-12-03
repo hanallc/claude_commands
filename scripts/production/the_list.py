@@ -3042,10 +3042,9 @@ def _state_with_marks(item: ListItem) -> str:
     return " · ".join((item.state.value, *ordered_marks(item.marks)))
 
 
-def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_producer: staff.StaffId | None = None) -> None:
+def _item_record(item: ListItem) -> record_store.RecordText:
     _validate(item)
     _check_tag_count(item.tags)
-    before = _folder_stamp(store.folder())
     fields = {"id": item.id, "number": str(item.number), "title": item.title,
               "owner": item.owner, "producer": item.producer, "unit": item.unit, "state": item.state.value,
               "next_check": next_check_text(item.next_check), "eta": eta_text(item.eta),
@@ -3108,6 +3107,12 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
                                           ("done_when", item.done_when, "Log", log)):
         fields[key + "_length"] = str(len(text))
         body += record_store.section(heading) + following
+    return record_store.RecordText(fields, body)
+
+
+def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_producer: staff.StaffId | None = None) -> None:
+    before = _folder_stamp(store.folder())
+    fields, body = _item_record(item)
     store.record_list_publication()
     with goal.list_item_change(store.owner, item.id, item.producer, _goal_status(item), previous_producer,
                                same_item=_same_list_item):
@@ -3852,15 +3857,19 @@ def _new_item(number: int, title: str, owner: ItemOwner, keeper: staff.StaffId, 
     return item
 
 
+def _change_item(number: int, title: str, owner: staff.StaffId, review_key: str, source: str,
+                 kind: ItemType, route: ReportRoute) -> ListItem:
+    return _new_item(number, title, owner, route.keeper, source,
+                     {"producer": route.producer, "unit": route.unit, "item_type": kind}, reviews=(review_key,))
+
+
 def add_change_item(title: str, *, owner: staff.StaffId, review_key: str, source: str,
                     kind: ItemType = ItemType.TASK) -> str:
     """Create the item and its change review link in one List write. A new change to check is a Task."""
     route = report_route(owner, staff.authority_snapshot())
     store = _store(route.keeper)
     with _list_allocation(store):
-        item = _new_item(store.next_number(), title, owner, route.keeper, source,
-                         {"producer": route.producer, "unit": route.unit, "item_type": kind},
-                         reviews=(review_key,))
+        item = _change_item(store.next_number(), title, owner, review_key, source, kind, route)
         _require_active_producers((item.producer,), staff.authority_snapshot())
         with _assign_review_keys(store, item.id, item.reviews):
             store.reserve_number(item.number)
@@ -4386,7 +4395,11 @@ def _exchange_receipt_line(destination: investigation.ListDestination, exchange:
 
 
 def _exchange_receipts(key: str, sources: list[Path] | None = None) -> tuple[tuple[investigation.ListDestination, str], ...]:
-    path = _exchange_path(key).with_suffix(".saved")
+    return _read_exchange_receipts(_exchange_path(key).with_suffix(".saved"), sources)
+
+
+def _read_exchange_receipts(path: Path, sources: list[Path] | None = None
+                            ) -> tuple[tuple[investigation.ListDestination, str], ...]:
     if sources is not None:
         sources.append(path)
     try:
@@ -6932,15 +6945,201 @@ def link(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source
                        review_keys=chosen).item
 
 
+def change_item_records() -> dict[str, ScannedListRow]:
+    """Read each List number once and reject duplicate numbers."""
+    result: dict[str, ScannedListRow] = {}
+    for row in scan_list_records():
+        identity = row.item.id
+        if identity in result:
+            raise ListError(f"{identity}: this List number exists in two List folders.")
+        result[identity] = row
+    return result
+
+
 def change_item_links() -> dict[str, tuple[str, ...]]:
     """Index the List numbers and their existing review links."""
-    result: dict[str, tuple[str, ...]] = {}
-    for row in scan_list_records():
-        item = row.item
-        if item.id in result:
-            raise ListError(f"{item.id}: this List number exists in two List folders.")
-        result[item.id] = item.reviews
-    return result
+    return {identity: row.item.reviews for identity, row in change_item_records().items()}
+
+
+@contextmanager
+def lock_change_backfill() -> Generator[None]:
+    """Hold the number allocator and the existing List folder locks."""
+    with record_store.list_destination_lock(), ExitStack() as locks:
+        folders = {path.resolve() for path in record_store.state_root().glob("*/list") if path.is_dir()}
+        keeper = record_store.list_keeper(conf.read_or_repository("console"), staff.snapshot())
+        if keeper is not None:
+            folders.add(_store(keeper.id).folder().resolve())
+        for path in sorted(folders):
+            path.mkdir(parents=True, exist_ok=True)
+            _ = locks.enter_context(exclusive(path / ".lock"))
+        yield
+
+
+def change_backfill_keeper() -> staff.StaffId:
+    keeper = record_store.list_keeper(conf.read_or_repository("console"), staff.snapshot())
+    if keeper is None:
+        raise ListError("The List keeper is unavailable.")
+    journal = record_store.state_root() / ".list-exchange-allocation"
+    if record_store.saved_path_exists(journal):
+        raise ListError(f"{journal}: finish the pending List allocation before backfill")
+    return keeper.id
+
+
+def reserve_change_backfill_numbers(keeper: staff.StaffId, count: int, occupied: Collection[str]) -> list[int]:
+    """Reserve current numbers under the List locks."""
+    store = _store(keeper)
+    number = store.next_number()
+    numbers: list[int] = []
+    while len(numbers) < count:
+        if f"L{number}" not in occupied and not os.path.lexists(store.path(f"L{number}")):
+            numbers.append(number)
+        number += 1
+    store.reserve_number(numbers[-1])
+    return numbers
+
+
+def change_backfill_routes(owners: Iterable[staff.StaffId], keeper: staff.StaffId,
+                           members: staff.StaffSnapshot) -> dict[staff.StaffId, ReportRoute]:
+    routes = {owner: report_route(owner, members) for owner in owners}
+    if any(route.keeper != keeper for route in routes.values()):
+        raise ListError("The List keeper changed during backfill.")
+    _require_active_producers((route.producer for route in routes.values()), members)
+    return routes
+
+
+def prepare_change_backfill_item(number: int, title: str, owner: staff.StaffId, key: str, kind: ItemType,
+                                 source: str, route: ReportRoute) -> ListItem:
+    return replace(_change_item(number, title, owner, key, source, kind, route), unread_since=NoTimestamp.UNSET)
+
+
+def change_backfill_item_text(item: ListItem) -> str:
+    fields, body = _item_record(item)
+    header = "\n".join(f"{name}: {json.dumps(value, ensure_ascii=False)}" for name, value in fields.items())
+    return f"---\n{header}\n---\n\n{body}"
+
+
+def change_backfill_item_path(keeper: staff.StaffId, identity: str) -> Path:
+    path = _store(keeper).path(identity)
+    if path.is_symlink():
+        raise ListError(f"{path}: expected a regular List item")
+    return path
+
+
+def change_backfill_item_created(item: ListItem) -> str:
+    return _time_text(item.opened)
+
+
+@dataclass(frozen=True)
+class ChangeBackfillLinkStamp:
+    history: str
+    linked_by: str
+
+
+def change_backfill_link_stamp(item: ListItem, key: str) -> ChangeBackfillLinkStamp:
+    """Identify the last saved change to this reverse link."""
+    for entry in reversed(item.log):
+        if isinstance(entry.what, ReviewLinksChanged) and key in entry.what.keys:
+            return ChangeBackfillLinkStamp(_stored_log_line(entry),
+                                           entry.source if entry.what.action == "Linked reviews" else "")
+    return ChangeBackfillLinkStamp("", "")
+
+
+def change_backfill_reverse_text(row: ScannedListRow, keys: Sequence[str], source: str, *, restore: bool) -> bytes:
+    """Change only the selected reverse keys and their backfill log events."""
+    path = change_backfill_item_path(row.keeper, row.item.id)
+    before = path.read_bytes().decode()
+    note = issues.located_numbered_note(before)
+    if restore:
+        reviews = tuple(key for key in row.item.reviews if key not in keys)
+        _, log = _item_sections(note.decoded_fields(), note.body)
+        restored = set(keys)
+        removed = {_stored_log_line(entry) for entry in row.item.log
+                   if entry.source == source and isinstance(entry.what, ReviewLinksChanged)
+                   and restored.issuperset(entry.what.keys)}
+        after = before.removesuffix(log) + "".join(line for line in log.splitlines(keepends=True)
+                                                  if line.rstrip("\r\n") not in removed)
+    else:
+        reviews = (*row.item.reviews, *keys)
+        moment = now()
+        after = before.removesuffix("\n") + "\n" + "".join(
+            _stored_log_line(ItemChange(moment, ReviewLinksChanged("Linked reviews", (key,)), source)) + "\n"
+            for key in keys)
+    _validate_review_keys(reviews)
+    return _replace_list_fields(after, note, {"reviews": json.dumps(reviews, ensure_ascii=False)}).encode()
+
+
+def _picture_referenced_numbers() -> set[int]:
+    """Find List destinations in picture records and saved answers."""
+    from scripts.production import change_routing
+    from scripts.review_links import image_store
+
+    folder = change_routing.review_root() / image_store.IMAGES_FOLDER
+    try:
+        entries = tuple(folder.iterdir())
+    except FileNotFoundError:
+        return set()
+    numbers: set[int] = set()
+    missing_records: dict[str, FileNotFoundError] = {}
+    for entry in entries:
+        if image_store.IDENTITY.fullmatch(entry.name) and not entry.is_symlink() and entry.is_dir():
+            try:
+                record = image_store.read_record(entry)
+            except FileNotFoundError as error:
+                missing_records[entry.name] = error
+                continue
+            if "list_item" in record:
+                numbers.add(int(record["list_item"][1:]))
+    for identity in image_store.deleted_answer_ids(folder):
+        answers = image_store.read_answers(folder, identity)
+        if "list_item" in answers:
+            numbers.add(int(answers["list_item"][1:]))
+        _ = missing_records.pop(identity, None)
+    if missing_records:
+        raise next(iter(missing_records.values()))
+    return numbers
+
+
+def change_backfill_referenced_numbers(records: Iterable[ScannedListRow]) -> set[int]:
+    """Find the List numbers that saved records refer to."""
+    from scripts.review_links import review_submissions
+
+    numbers = {number for row in records
+               for number in (*row.item.related_to, *(edge.number for edge in row.item.blocked_by))}
+    root = record_store.state_root()
+    for path in record_store.owner_state_paths(root, "main-goal.json", strict=True):
+        saved = goal.load(staff.StaffId(path.parent.name))
+        if saved is not goal.NoGoal.UNSET and re.fullmatch(r"L[1-9][0-9]*", saved["item"]):
+            numbers.add(int(saved["item"][1:]))
+    for owner in record_store.store_owners(record_store.RecordKind.INVESTIGATION, strict=True):
+        for path in investigation.review_record_paths(owner, strict=True):
+            fields = issues.located_numbered_note(path.read_text(encoding="utf-8")).decoded_fields()
+            for field in ("list_destination", "list_move_destination"):
+                if value := fields.get(field):
+                    numbers.add(investigation.ListDestination.decode(value).number)
+    reservations = root / ".list-exchanges"
+    for path in reservations.iterdir() if reservations.is_dir() else ():
+        if re.fullmatch(r"[0-9a-f]{64}", path.name):
+            destination = _exchange_reservation(path)
+            if isinstance(destination, ExchangeDestination):
+                numbers.add(destination.destination.number)
+        elif re.fullmatch(r"[0-9a-f]{64}\.saved", path.name):
+            numbers.update(destination.number for destination, _ in _read_exchange_receipts(path))
+    allocation = _read_exchange_allocation(root / ".list-exchange-allocation")
+    if isinstance(allocation, ExchangeAllocation):
+        numbers.add(allocation.destination.number)
+    attachments = review_submissions._attachment_root()  # pyright: ignore[reportPrivateUsage]
+    for path in record_store.owner_state_paths(attachments, "list-number", strict=True):
+        value = path.read_text(encoding="utf-8").strip()
+        if re.fullmatch(r"[1-9][0-9]*", value):
+            numbers.add(int(value))
+        else:
+            numbers.add(investigation.ListDestination.decode(value).number)
+    numbers.update(_picture_referenced_numbers())
+    return numbers
+
+
+def mark_change_backfill_publication(keeper: staff.StaffId) -> None:
+    _store(keeper).record_list_publication()
 
 
 def closed_item_ids() -> frozenset[str]:

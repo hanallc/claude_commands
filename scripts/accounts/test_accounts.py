@@ -50,7 +50,7 @@ from scripts.accounts.home_test_support import clear_notes_directory_cache, scra
 from scripts.accounts.move_test_support import write_claude_move_credentials
 from scripts.accounts import accounts, next_moves, refusal_watch, refusals, role_map, session_state
 from scripts.accounts.nix_env_fake import FakeShellRefusal, fake_nix_loader, imports_with_nix_loader, installed_program
-from scripts.lib import atomic_file, conf, file_lock, unit_runs
+from scripts.lib import atomic_file, conf, file_lock, process_start, unit_runs
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.lib.test_models_registry import write_registry
 from scripts.lib import models_registry
@@ -60,7 +60,7 @@ from scripts.agents import stop_resume
 from scripts.agents import remote, stop_results
 from scripts.agents.test_support import write_machine_config
 from scripts.accounts import pane_moves
-from scripts.message import sessions
+from scripts.message import codex_daemon, process_table, sessions
 from scripts.herdr import herdr, worker_panes
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.accounts import moves, worker_names
@@ -83,7 +83,7 @@ decode_session_counts = cast(Callable[[str, str], accounts.MachineSessionCounts]
 machine_role_counts = cast(Callable[[tuple[accounts.StatusRow, ...], datetime],
     accounts.MachineRoleCounts], getattr(accounts, "_machine_role_counts"))
 fetch_session_counts = cast(Callable[[], int], getattr(accounts, "_fetch_session_counts"))
-local_codex_processes = cast(Callable[[], dict[str, accounts.CodexRoleProcess]],
+local_codex_processes = cast(Callable[[], dict[str | int, accounts.CodexRoleProcess]],
     getattr(accounts, "_local_codex_processes"))
 
 
@@ -1460,6 +1460,13 @@ class AccountsTests(unittest.TestCase):
             name=registry_name, messagingSocketPath="", updatedAt=1, tmux="", formerNames=[], status="busy")
             for index, (member, registry_name) in enumerate(zip(members,
                 ("old-producer", "old-runner", "old-unit", "A registry name", "", "old-worker"), strict=True))]
+        lives.append(sessions.SessionRecord(pid=999, sessionId="unassigned", name="unassigned",
+            messagingSocketPath="", updatedAt=1, tmux="", formerNames=[], procStart="verified-start"))
+        first_start = datetime(2026, 11, 15, tzinfo=timezone.utc)
+
+        def started_at(_pid: int, identity: str) -> datetime:
+            return first_start if identity == "verified-start" else first_start + timedelta(minutes=1)
+
         folder = self.home / ".claude1"
         known = accounts.ObservedSessionModel("claude-opus-5-5", "high")
         observe = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_read_local_role_sessions"))
@@ -1474,14 +1481,17 @@ class AccountsTests(unittest.TestCase):
               patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
               patch.object(accounts, "producer_settings", return_value=configuration),
               patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(folder)),
+              patch.object(accounts, "_session_started_at", new=started_at),
+              patch.object(codex_daemon, "read_daemons", return_value=[]),
               patch.object(accounts.SessionModelReader, "claude", side_effect=[
                   known, known, known, known, accounts.SessionModelUnknown(), known]) as model_read):
-            observed = observe({}, include_models=True)
+            observed = observe({}, include_models=True, include_session_starts=True)
         staff_read.assert_called_once_with()
         registry_read.assert_called_once_with(dependencies=ANY)
         self.assertEqual(model_read.call_count, len(members))
         row = replace(SharedStatusDocumentTests().row(), label="claude1", tool="claude", folder=str(folder))
         rows, _ = count((row,), observed)
+        self.assertEqual(rows[0].running_since, first_start)
         board = accounts.models_board(accounts.StatusReading(rows, (), (), timezone.utc, datetime.now(timezone.utc)), {})
         short_id = unnamed.current_session[:8]
         model, unknown, total = board.rows
@@ -1599,13 +1609,13 @@ class AccountsTests(unittest.TestCase):
 
         states = [("busy", "", "busy", "none"), ("idle", "", "idle", "none"), ("shell", "", "busy", "none"),
                   ("busy", "pause", "paused", "none"), ("", "pause", "paused", "none"),
-                  ("busy", "exit", "exited", "none"), ("", "exit", "exited", "none"),
-                  ("busy", "both", "exited", "none"), ("", "both", "exited", "none"), ("", "", "exited", "none"),
+                  ("busy", "exit", "busy", "none"), ("", "exit", "exited", "none"),
+                  ("busy", "both", "paused", "none"), ("", "both", "paused", "none"), ("", "", "exited", "none"),
                   ("idle", "", "busy", "live"), ("busy", "", "busy", "live"),
                   ("starting", "", "busy", "none"), ("starting", "", "busy", "live"),
-                  ("starting", "pause", "paused", "live"), ("starting", "exit", "exited", "live"),
+                  ("starting", "pause", "paused", "live"), ("starting", "exit", "busy", "live"),
                   ("idle", "", "idle", "dead"),
-                  ("idle", "pause", "paused", "live"), ("idle", "exit", "exited", "live")]
+                  ("idle", "pause", "paused", "live"), ("idle", "exit", "busy", "live")]
         for kind in ("unit", "showrunner"):
             for activity, hold, expected, supervisor in states:
                 with self.subTest(kind=kind, activity=activity, hold=hold, supervisor=supervisor):
@@ -1701,6 +1711,7 @@ class AccountsTests(unittest.TestCase):
                     self.assertNotIn(field, decoded)
 
     def test_native_codex_counts_share_one_conversation_and_activity_read(self) -> None:
+        from scripts.agents import pane_record
         from scripts.herdr import herdr
 
         agents = [herdr.AgentOccupant(pane_id="w1:p1", agent="codex", agent_status=herdr.AgentStatus.WORKING,
@@ -1709,16 +1720,138 @@ class AccountsTests(unittest.TestCase):
                      agent_session=herdr.ReportedAgentSession("idle-thread")),
                   herdr.AgentOccupant(pane_id="w1:p3", agent="codex", agent_status=herdr.AgentStatus.STARTING,
                      agent_session=herdr.ReportedAgentSession("starting-thread"))]
+        processes = {pid: process_table.Process(pid, 1, "codex", "/bin/codex") for pid in range(990, 993)}
+        processes[993] = process_table.Process(993, 1, "codex", "/bin/codex app-server --managed-daemon")
+        conversations = [herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "start", {})
+                         for identity in ("busy-thread", "idle-thread", "starting-thread")]
+
+        def arguments(pid: int) -> list[str]:
+            return processes[pid].arguments.split()
+
         with (patch.object(herdr, "herdr_binary", return_value=MISSING_HERDR_BIN),
               patch.object(herdr.Herdr, "agents", return_value=agents) as activity,
-              patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({
-                  "busy-thread": (990,), "idle-thread": (991,), "starting-thread": (992,)}, ())) as conversations):
+              patch.object(process_table, "snapshot", return_value=processes) as table,
+              patch.object(pane_record, "process_arguments", new=arguments),
+              patch.object(herdr, "native_process", side_effect=conversations) as native):
             observed = local_codex_processes()
         activity.assert_called_once_with()
-        conversations.assert_called_once_with(wanted="busy-thread")
-        self.assertEqual(observed, {"busy-thread": accounts.CodexRoleProcess(990, "busy"),
-                                    "idle-thread": accounts.CodexRoleProcess(991, "idle"),
-                                    "starting-thread": accounts.CodexRoleProcess(992, "starting")})
+        table.assert_called_once_with()
+        self.assertEqual(native.call_count, 3)
+        self.assertEqual(observed, {"busy-thread": accounts.CodexRoleProcess(990, "busy", "start"),
+                                    "idle-thread": accounts.CodexRoleProcess(991, "idle", "start"),
+                                    "starting-thread": accounts.CodexRoleProcess(992, "starting", "start")})
+
+    def test_standalone_codex_process_counts_without_a_proved_conversation_id(self) -> None:
+        from scripts.agents import pane_record
+
+        folder = self.home / ".codex2"
+        process = process_table.Process(990, 1, "codex", "/bin/codex --no-daemon resume thread")
+        native = herdr.NativeAgentProcess(herdr.LaunchArgument("thread"), "start", {})
+        started = datetime(2026, 11, 15, 14, tzinfo=timezone.utc)
+        observe = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_read_local_role_sessions"))
+        with (patch.object(accounts, "_local_codex_processes", new=local_codex_processes),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(sessions, "running_sessions", return_value=[]),
+              patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
+              patch.object(herdr.Herdr, "agents", return_value=[]),
+              patch.object(process_table, "snapshot", return_value={process.pid: process}),
+              patch.object(pane_record, "process_arguments", return_value=process.arguments.split()),
+              patch.object(herdr, "native_process", return_value=native),
+              patch.object(process_start, "process_start", side_effect=[
+                  process_start.Started("start"), process_start.Started("start"),
+                  process_start.Started("start"), process_start.Started("reused PID"), process_start.Started("start")]),
+              patch.object(account, "process_codex_home", side_effect=[account.ProcessCodexHome(folder),
+                  account.ProcessCodexHome(folder), account.ProcessEnvironmentUnread("denied")]),
+              patch.object(accounts, "_session_started_at", return_value=started) as start,
+              patch.object(codex_daemon, "read_daemons", return_value=[])):
+            self.assertEqual(observe({}, include_session_starts=True).running_since, {folder: started})
+            self.assertEqual(observe({}, include_session_starts=True).running_since, {})
+            self.assertEqual(observe({}, include_session_starts=True).running_since, {})
+        start.assert_called_once_with(process.pid, "start")
+
+    def test_codex_inventory_excludes_administrative_commands_without_a_conversation(self) -> None:
+        from scripts.agents import pane_record
+
+        proc = self.root / "codex-inventory-proc"
+        resume = "9d4d53df-794c-45f9-8093-2eda4da36955"
+        commands = {
+            990: ("--no-daemon", "resume", resume),
+            991: ("--model", "login", "--", "Review a file"),
+            992: ("login",),
+            993: ("--model", "fixture-model", "logout"),
+            994: ("mcp-server",),
+            995: ("--help",),
+        }
+        processes: dict[int, process_table.Process] = {}
+        for pid, arguments in commands.items():
+            words = ("/bin/codex", *arguments)
+            directory = proc / str(pid)
+            directory.mkdir(parents=True)
+            _ = (directory / "cmdline").write_bytes("\0".join(words).encode() + b"\0")
+            processes[pid] = process_table.Process(pid, 1, "codex", " ".join(words))
+
+        def arguments_for(pid: int) -> list[str]:
+            return ["/bin/codex", *commands[pid]]
+
+        with (patch.dict(os.environ, {"HERDR_PROC": str(proc), "HERDR_PLATFORM": "linux"}),
+              patch.object(herdr.Herdr, "agents", return_value=[]),
+              patch.object(process_table, "snapshot", return_value=processes),
+              patch.object(pane_record, "process_arguments", new=arguments_for),
+              patch.object(herdr, "native_process", side_effect=ValueError("no conversation report")),
+              patch.object(process_start, "process_start", return_value=process_start.Started("start"))):
+            observed = local_codex_processes()
+        self.assertEqual(observed, {pid: accounts.CodexRoleProcess(pid, "idle", "start") for pid in (990, 991)})
+
+    def test_loaded_codex_thread_uses_its_first_live_observation_as_its_start(self) -> None:
+        started = datetime(2026, 11, 15, 14, tzinfo=timezone.utc)
+        thread = str(UUID(int=(int(started.timestamp() * 1000) << 80) | (7 << 76) | (2 << 62)))
+        folder = self.home / ".codex2"
+        daemon = codex_daemon.CodexDaemon(folder, folder / "control.sock")
+        daemon_read = codex_daemon.DaemonRead(daemon, [codex_daemon.DaemonSession(thread, str(self.root), "idle")])
+        observe = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_read_local_role_sessions"))
+        count = cast(Callable[..., tuple[tuple[accounts.StatusRow, ...], tuple[str, ...]]],
+                     getattr(accounts, "_count_role_sessions"))
+        before = datetime.now(timezone.utc)
+        with (patch.object(accounts, "_local_codex_processes", return_value={}),
+              patch.object(accounts, "_codex_loaded_starts", accounts.CodexLoadedStarts()),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(sessions, "running_sessions", return_value=[]),
+              patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
+              patch.object(codex_daemon, "read_daemons", side_effect=[
+                  [daemon_read], [daemon_read], [codex_daemon.DaemonRead(daemon, [])], [daemon_read]]) as daemons,
+              patch.object(account, "process_codex_home", side_effect=AssertionError("The thread has no PID."))):
+            observed = observe({}, include_session_starts=True)
+            daemons.assert_called_once_with(os.environ)
+            self.assertEqual(observe({}, include_session_starts=True).running_since, observed.running_since)
+            self.assertEqual(observe({}, include_session_starts=True).running_since, {})
+            before_reload = datetime.now(timezone.utc)
+            reloaded = observe({}, include_session_starts=True)
+        self.assertEqual(daemons.call_count, 4)
+        self.assertGreaterEqual(observed.running_since[folder], before)
+        self.assertGreaterEqual(reloaded.running_since[folder], before_reload)
+        row = replace(SharedStatusDocumentTests().row(), label="codex2", tool="codex", folder=str(folder))
+        rows, _ = count((row,), observed)
+        self.assertEqual(rows[0].running_since, observed.running_since[folder])
+
+    def test_daemon_read_failure_keeps_the_first_live_observation(self) -> None:
+        folder = self.home / ".codex2"
+        daemon = codex_daemon.CodexDaemon(folder, folder / "control.sock")
+        live = codex_daemon.DaemonRead(daemon, [codex_daemon.DaemonSession("thread", str(self.root), "idle")])
+        unreadable = codex_daemon.DaemonRead(daemon, codex_daemon.DaemonUnreadable("timed out"))
+        initial = datetime(2026, 11, 15, 14, tzinfo=timezone.utc)
+        at = initial
+        starts = accounts.CodexLoadedStarts()
+
+        def now(zone: tzinfo) -> datetime:
+            return at.astimezone(zone)
+
+        with (patch.object(accounts, "datetime", SimpleNamespace(now=now)),
+              patch.object(codex_daemon, "read_daemons", side_effect=[[live], [unreadable], [live]])):
+            self.assertEqual(starts.read(), {(folder, "thread"): initial})
+            at = initial + timedelta(minutes=1)
+            self.assertEqual(starts.read(), {})
+            at = initial + timedelta(minutes=2)
+            self.assertEqual(starts.read(), {(folder, "thread"): initial})
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
     def test_exited_directors_use_selected_accounts_and_absent_codex_workers_do_not_count(self) -> None:
@@ -1780,14 +1913,14 @@ class AccountsTests(unittest.TestCase):
         run_records.mkdir(parents=True)
         run_path = run_records / "fixture.json"
         cases: tuple[tuple[Literal["busy", "idle", "starting"], str, str, str, str], ...] = (
-                 ("busy", "pause", "none", "paused", "recorded"), ("idle", "exit", "none", "exited", "recorded"),
+                 ("busy", "pause", "none", "paused", "recorded"), ("idle", "exit", "none", "idle", "recorded"),
                  ("idle", "", "live", "busy", "recorded"), ("busy", "", "live", "busy", "recorded"),
                  ("starting", "", "none", "busy", "recorded"), ("starting", "", "live", "busy", "recorded"),
-                 ("starting", "pause", "live", "paused", "recorded"), ("starting", "exit", "live", "exited", "recorded"),
+                 ("starting", "pause", "live", "paused", "recorded"), ("starting", "exit", "live", "busy", "recorded"),
                  ("starting", "", "none", "busy", "pane"), ("starting", "", "live", "busy", "pane"),
-                 ("starting", "pause", "live", "paused", "pane"), ("starting", "exit", "live", "exited", "pane"),
+                 ("starting", "pause", "live", "paused", "pane"), ("starting", "exit", "live", "busy", "pane"),
                  ("idle", "", "dead", "idle", "recorded"),
-                 ("idle", "pause", "live", "paused", "recorded"), ("idle", "exit", "live", "exited", "recorded"),
+                 ("idle", "pause", "live", "paused", "recorded"), ("idle", "exit", "live", "busy", "recorded"),
                  ("idle", "", "live", "busy", "renamed"), ("idle", "", "live", "busy", "fallback"),
                  ("idle", "", "live", "busy", "saved dispatch"))
         for family, target, label in (("claude", claude_worker, "claude4"), ("codex", worker, "codex1")):
@@ -1855,7 +1988,7 @@ class AccountsTests(unittest.TestCase):
                     worker_account = next(row for row in document["accounts"] if row["label"] == label)
                     self.assertEqual(worker_account["role_counts"][worker_account["roles"].index("workers")],
                                      {"busy": int(expected == "busy"), "idle": int(expected == "idle"),
-                                      "paused": int(expected == "paused"), "exited": int(expected == "exited"), "total": 1})
+                                      "paused": int(expected == "paused"), "exited": 0, "total": 1})
 
 
 
@@ -9377,7 +9510,7 @@ class PaneWorkerMoveTests(unittest.TestCase):
         _ = self.enterContext(patch.object(herdr, "_startup_processes", side_effect=self.world.descendants))
         _ = self.enterContext(patch.object(herdr, "launch_prepared_agent", side_effect=self.world.launch))
         self.stop = cast(MagicMock, self.enterContext(patch.object(restart, "stop_row", side_effect=self.stop_worker)))
-        _ = self.enterContext(patch.object(accounts, "_codex_move_target"))
+        _ = self.enterContext(patch.object(accounts, "_codex_move_target", side_effect=self.codex_target))
         _ = self.enterContext(patch.object(accounts, "check_move_target", return_value=accounts.MoveTargetReady(accounts.NamedAccount("claude2", self.root / ".claude2"))))
         _ = self.enterContext(patch.object(accounts, "_codex_account_home", side_effect=self.account_home))
         _ = self.enterContext(patch.object(accounts, "codex_home_label", side_effect=self.account_label))
@@ -9411,6 +9544,10 @@ class PaneWorkerMoveTests(unittest.TestCase):
 
     def codex_home(self, label: str) -> agent_accounts.CodexHomeHoldingLogin:
         return agent_accounts.CodexHomeHoldingLogin(label, self.account_home(label), "fixture")
+
+    def codex_target(self, label: str) -> accounts.SelectableCodexAccount:
+        home = self.codex_home(label)
+        return accounts.SelectableCodexAccount(home.home, home.login, home.label)
 
     def claude_process_home(self, pid: int) -> account.ConfiguredClaudeFolder:
         return account.ConfiguredClaudeFolder(self.process_home(pid, "CLAUDE_CONFIG_DIR", ".claude1"))
@@ -9542,12 +9679,12 @@ class PaneWorkerMoveTests(unittest.TestCase):
         from scripts.herdr import pane_launch
         from scripts.production import worker_admission
 
-        for name, pane, saved_model, role_effort, turn_model, turn_effort, expected_effort in (
-            ("implementer", "w1:p1", "", "", "", "", ""),
-            ("reviewer", "w1:p2", "", "high", "opus", "xhigh", "xhigh"),
-            ("tester", "w1:p3", "", "high", "opus", "", "high"),
-            ("saved-opus", "w1:p4", "opus", "high", "claude-opus-5-5", "", "high"),
-            ("empty-saved-model", "w1:p5", "", "medium", "opus", "", "medium"),
+        for name, pane, saved_model, role_effort, turn_model, turn_effort in (
+            ("implementer", "w1:p1", "", "", "", ""),
+            ("reviewer", "w1:p2", "", "high", "opus", "xhigh"),
+            ("tester", "w1:p3", "", "high", "opus", ""),
+            ("saved-opus", "w1:p4", "opus", "high", "claude-opus-5-5", ""),
+            ("empty-saved-model", "w1:p5", "", "medium", "opus", ""),
         ):
             with self.subTest(worker=name):
                 row = self.worker(name)
@@ -9590,8 +9727,8 @@ class PaneWorkerMoveTests(unittest.TestCase):
                 if final_turn:
                     arguments = self.world.requests[-1][1]
                     self.assertEqual(arguments[:2], ["--resume", row.current_session])
-                    self.assertEqual(arguments[arguments.index("--model") + 1], turn_model)
-                    self.assertEqual(arguments[arguments.index("--effort") + 1], expected_effort)
+                    self.assertEqual(arguments[arguments.index("--model") + 1], "sonnet")
+                    self.assertEqual(arguments[arguments.index("--effort") + 1], role_effort)
 
     def test_codex_move_reads_the_process_account_and_resumes_the_same_thread(self) -> None:
         row = self.worker(family="codex")
@@ -9642,7 +9779,7 @@ class PaneWorkerMoveTests(unittest.TestCase):
                     arguments = self.world.requests[-1][1]
                     self.assertEqual(arguments[:2], ["--resume", row.current_session])
                     self.assertEqual(arguments[arguments.index("--model") + 1], "opus")
-                    self.assertEqual(arguments[arguments.index("--effort") + 1], "xhigh")
+                    self.assertEqual(arguments[arguments.index("--effort") + 1], "high")
                 self.assertEqual(self.world.closed, [])
 
     def test_stopped_idle_worker_move_closes_the_pane_and_keeps_the_conversation(self) -> None:
@@ -9860,7 +9997,8 @@ class PaneWorkerMoveTests(unittest.TestCase):
                         self.assertEqual(kind, "claude")
                         self.assertEqual(arguments[:2], ["--resume", row.current_session])
                         model = arguments.index("--model")
-                        self.assertEqual(arguments[model:model + len(saved_options)], saved_options)
+                        expected = ["--model", "sonnet", "--permission-mode", "bypassPermissions", "--effort", "low"]
+                        self.assertEqual(arguments[model:model + len(expected)], expected)
                         self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["instance_id"], "dispatch-" + name)
                     prompt = next(command[-1] for command in reversed(self.world.commands)
                                   if command[:2] == ("agent", "prompt"))
@@ -10154,6 +10292,35 @@ class PaneWorkerMoveTests(unittest.TestCase):
         result = self.move("claude2")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("plan", self.world.requests[-1][1])
+
+    def test_codex_rollback_pins_the_former_account_before_the_launch(self) -> None:
+        from scripts.agents import member_launch
+        from scripts.herdr import worker_panes
+
+        row = self.worker(family="codex")
+        self.dispatch(row)
+        start = worker_panes.start_or_resume
+
+        def refuse_destination(parent: staff.StaffId, name: staff.WorkerName, role: staff.WorkerRole, *,
+                               account: worker_panes.DestinationWorkerAccount, lock: worker_panes.WorkerLockHold,
+                               policy: worker_panes.LaunchPolicy) -> worker_panes.WorkerStart:
+            if account.label == "codex2":
+                return worker_panes.StartRefused(worker_panes.StartRefusal.ACCOUNT_UNAVAILABLE, "target unavailable")
+            self.assertEqual(member_launch.configured_launch(row.id).account.label, "codex1")
+            return start(parent, name, role, account=account, lock=lock, policy=policy)
+
+        with patch.object(worker_panes, "start_or_resume", side_effect=refuse_destination):
+            failed = self.move("codex2")
+
+        self.assertIsInstance(failed, accounts.GroupMoveStartFailed)
+        self.assertIn("source resumed on codex1", failed.stderr)
+        self.assertEqual(role_map.read_role_map().workers, "codex2")
+        self.assertEqual(self.world.requests[-1][2]["CODEX_HOME"], str(self.account_home("codex1")))
+        self.assertEqual(member_launch.configured_launch(row.id).account.label, "codex1")
+
+        role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "fixture new selection",
+                                                      datetime.now(timezone.utc).isoformat(), move_id="next-move"))
+        self.assertEqual(member_launch.configured_launch(row.id).account.label, "codex2")
 
     def test_transcript_refusal_marks_the_same_open_pass_before_the_move(self) -> None:
         from scripts.direct import progress_history
@@ -12045,6 +12212,18 @@ class StatusProblemCauseTests(unittest.TestCase):
         lines = [line for line in reading.notes if "login is stored in two homes" in line]
         self.assertEqual(len(lines), 1)
         self.assertEqual(len(reading.notes), len(set(reading.notes)))
+
+    def test_duplicate_codex_home_supplies_the_earliest_running_session(self) -> None:
+        statuses = self.codex_inventory(duplicate=True)
+        preferred = self.home / ".codex1"
+        duplicate = self.home / ".codex2"
+        self.assertEqual([status.home for status in statuses], [preferred])
+        earliest = datetime(2026, 11, 15, tzinfo=timezone.utc)
+        for starts in ({duplicate: earliest}, {duplicate: earliest, preferred: earliest + timedelta(minutes=1)}):
+            live = accounts.LocalRoleSessions({}, {}, (), (), (), False, frozenset(), running_since=starts)
+            with self.subTest(starts=starts), patch.object(accounts, "_read_local_role_sessions", return_value=live):
+                reading = self.status_with([], statuses, usage_store.StoredUsage())
+            self.assertEqual([row.running_since for row in reading.rows], [earliest])
 
     def test_duplicate_pairs_are_complete_and_stable_across_three_homes_and_both_producers(self) -> None:
         notes = self.home / "notes"

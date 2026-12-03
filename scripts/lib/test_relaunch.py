@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 from scripts.lib.process_group import send_process_group
 from scripts.lib.sigint_test_support import with_default_sigint
+from scripts.accounts import accounts
 from scripts.agents.test_support import ShutdownTestCase
 from scripts.lib import relaunch
 from scripts.lib.state_home_test_support import isolate_state_home
@@ -288,13 +289,22 @@ class RelaunchTests(ShutdownTestCase):
             self.assertEqual(relaunch.run(["claude", "--resume", "conversation-id"]), 23)
             self.assertNotIn("RELAUNCH_SUPERVISED", os.environ)
         launch.assert_called_once()
-        self.assertEqual(launch.call_args.args[0], [str(program), "--resume", "conversation-id"])
+        command = cast(list[str], launch.call_args.args[0])
+        self.assertEqual(command[:4], [sys.executable, str(Path(accounts.__file__).resolve()),
+                                      "exec-prepared", "claude"])
         environment = cast(dict[str, str], launch.call_args.kwargs["env"])
-        self.assertEqual(environment["RELAUNCH_SUPERVISED"], "1")
-        self.assertEqual(environment["PRESERVED_MARKER"], "keep")
+        with (patch.dict(os.environ, environment, clear=True),
+              patch.object(os, "execvpe") as execute):
+            _ = accounts.main(command[2:])
+        execute.assert_called_once()
+        self.assertEqual(execute.call_args.args[0], str(program))
+        self.assertEqual(execute.call_args.args[1], [str(program), "--resume", "conversation-id"])
+        child_environment = cast(dict[str, str], execute.call_args.args[2])
+        self.assertEqual(child_environment["RELAUNCH_SUPERVISED"], "1")
+        self.assertEqual(child_environment["PRESERVED_MARKER"], "keep")
         folder = session_root / Path.cwd().name
-        self.assertEqual(environment["TMPDIR"], str(folder))
-        self.assertEqual(environment["CLAUDE_SESSION_FOLDER"], folder.name)
+        self.assertEqual(child_environment["TMPDIR"], str(folder))
+        self.assertEqual(child_environment["CLAUDE_SESSION_FOLDER"], folder.name)
         self.assertEqual(os.readlink(session_root / ".id" / "conversation-id"), folder.name)
 
     def test_agent_launch_inside_a_staff_operation_removes_its_descriptor(self) -> None:

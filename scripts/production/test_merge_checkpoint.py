@@ -1881,8 +1881,21 @@ class MacPromotionPathTests(unittest.TestCase):
         remote = self.remote_command("/home/natepiano/.claude, mac /Users/someone/my repo")
         self.assertTrue(remote.startswith(f"cd '/Users/someone/my repo' && {MAC_RECOVERY} && tip=$(git ls-remote"), remote)
 
+    def test_queued_mac_pull_requires_a_complete_receipt(self) -> None:
+        for output, expected in (("rc=0junk\n", main_publish.MacPullFailed),
+                                 ("rc=0", main_publish.MacPullFailed),
+                                 ("rc=0\nmore output\n", main_publish.MacPullFailed),
+                                 ("rc=0\n", main_publish.MacPulled)):
+            with self.subTest(output=output), mock.patch.object(
+                    main_publish, "ssh", return_value=subprocess.CompletedProcess(["ssh"], 0, output, "")):
+                self.assertIsInstance(main_publish.run_mac_pull("fixture pull", ssh_program="ssh"), expected)
+
     def test_mac_pull_queues_only_connection_failures_and_preserves_zone_notices(self) -> None:
         cases = (("offline", 255, "", "", main_publish.MacPullPending),
+                 ("partial offline receipt", 255, "rc=\n", "", main_publish.MacPullPending),
+                 ("receipt before output", 0, "rc=0\nunexpected output\n", "", checkpoint_gate.Stop),
+                 ("bare carriage return", 0, "diagnostic\rrc=0\n", "", checkpoint_gate.Stop),
+                 ("transport failed after success", 255, "rc=0\n", "", checkpoint_gate.Stop),
                  ("remote failure", 0, "rc=1\n", "", checkpoint_gate.Stop),
                  ("remote exit 255", 255, "rc=1\n", "", checkpoint_gate.Stop),
                  ("pulled", 0, "rc=0\n", "", main_publish.MacPulled),

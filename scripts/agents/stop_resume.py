@@ -10,6 +10,7 @@ import math
 import os
 import argparse
 import json
+import re
 import select
 import socket
 import shlex
@@ -23,7 +24,7 @@ from enum import Enum
 from pathlib import Path
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from collections.abc import Callable, Collection, Generator, Mapping
-from contextlib import ExitStack, contextmanager, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stdout
 from contextvars import ContextVar, copy_context
 from io import StringIO, TextIOWrapper
 from importlib import import_module
@@ -39,7 +40,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 
 from scripts.herdr import herdr
 from scripts.herdr import herdr_types
-from scripts.accounts import accounts, moves
+from scripts.accounts import accounts, moves, role_map
 from scripts.production.staff import STAFF_ROOT
 from scripts.whoami import account as account_reader
 from scripts.whoami import agent_accounts, note_file
@@ -49,7 +50,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.transcripts import open_transcript, transcript_paths
 from scripts.message import session_records, session_send
-from scripts.agents import code_mode, member_account, pane_record, producer_creation, remote, shutdown_record, worker_lifecycle
+from scripts.agents import code_mode, member_account, member_launch, pane_record, producer_creation, remote, shutdown_record, worker_lifecycle
 from scripts.agents.launch_names import LaunchNames, LaunchNamesNotRead
 from scripts.agents.codex_trust import trust_arguments
 from scripts.herdr import pane_launch
@@ -665,13 +666,18 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
         starter = cast(RowStarter, cast(object, import_module("scripts.agents.restart")))
         configuration = (request.configuration if isinstance(request, ProducerFamilyChange)
                          else models_registry.launch_snapshot())
+        configured = (member_launch.configured_launch(member.id, configuration=configuration)
+                      if isinstance(member, staff.StaffRow)
+                      else member_launch.producer_launch(request.name, configuration=configuration))
         settings = models_registry.launch_settings("producers", request.name, configuration=configuration)
+        settings = settings._replace(kind=configured.account.tool, model=configured.model, effort=configured.effort)
         kind = settings.kind
+        selected = accounts.configured_launch_account(configured)
+        configured_home = selected.dir if isinstance(selected, accounts.NamedAccount) else selected.home
         client = herdr.Herdr(herdr.shared_session()) if isinstance(client, herdr.LaunchClientSource) else client
         path = _producer_admission_path(request.name)
         recovering_admission = path.exists()
         if isinstance(request, ProducerFamilyChange) and not recovering_admission:
-            _ = member_account.producer_account(kind, to=to)
             _stop_producer_for_family_change(request)
         conflicts = producer_conflicts(request.name, client)
         if len(conflicts) > 1:
@@ -712,9 +718,7 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
             _check_producer_admission_account(pending, to)
             _write_producer_reservation(request, pending)
         else:
-            selected = member_account.producer_account(kind, to=to)
-            home = selected.dir if isinstance(selected, accounts.NamedAccount) else selected.home
-            pending = _reserve_producer_pane(request, kind, home, client)
+            pending = _reserve_producer_pane(request, kind, configured_home, client)
             _save_producer_reservation(request, pending, client)
         pane_row = client.pane_row(pending.pane)
         if isinstance(pane_row, herdr.NoPane) or pane_row.get("terminal_id") != pending.terminal:
@@ -746,6 +750,9 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
         if resend_opening and starting:
             raise ValueError("the reserved pane is at a shell. Run agents resume without the resend option.")
         if starting:
+            if pending.home.resolve() != configured_home.resolve():
+                pending = replace(pending, home=configured_home)
+                _write_producer_reservation(request, pending)
             retained = pane_record.read_strict(client.session).get(pending.pane)
             if retained is not None:
                 arguments = pane_record.configured_resume_arguments(retained, pane_record.resume_launch(retained)["session_id"], request.name,
@@ -760,19 +767,12 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                     if not isinstance(herdr.read_conversation(member.current_session, kind), herdr.StoppedConversation):
                         raise ValueError("the admitted producer conversation is not proved stopped")
             shell_setup = ":"
+            if recovering_admission:
+                selected_environment = accounts.configured_launch_environment(configured)
+                exports = shlex.join([f"{key}={value}" for key, value in selected_environment.items()])
+                shell_setup = f"export {exports}"
             if kind == "claude":
-                if recovering_admission:
-                    if not to and isinstance(opening, herdr.NoOpeningPrompt) and isinstance(pending.opening, ProducerOpeningUnconfirmed):
-                        selected = member_account.producer_account(kind)
-                        assert isinstance(selected, accounts.NamedAccount)
-                        if selected.dir.resolve() != pending.home.resolve():
-                            pending = replace(pending, home=selected.dir)
-                            _write_producer_reservation(request, pending)
                 accounts.check_claude_launch_credit(pending.home, datetime.now(timezone.utc))
-                if recovering_admission:
-                    # A retry can follow an interruption between the write and the shell update.
-                    exports = shlex.join([f"{key}={value}" for key, value in account_reader.named_account_environment(pending.home).items()])
-                    shell_setup = f"export {exports}"
                 herdr.trust_claude_launch(request.folder, pending.home)
                 arguments = models_registry.claude_arguments(arguments,
                     configuration.environment(herdr.agent_base_environment(
@@ -876,7 +876,7 @@ _detached_moves: ContextVar[bool] = ContextVar("detached_moves", default=False)
 
 
 class ResumeOutsideMove:
-    """This resume has no move deadline or confirmation."""
+    """This resume has no move confirmation."""
 
 
 class ResumeProcessUnproved:
@@ -888,12 +888,24 @@ _RESUME_PROCESS_UNPROVED = ResumeProcessUnproved()
 
 @dataclass
 class MoveResume:
-    deadline: float
     process: sessions.LiveSessionProcess | ResumeProcessUnproved = _RESUME_PROCESS_UNPROVED
 
 
+class ReportMoveFailureNow:
+    """Report the failure without waiting for a move lock."""
+
+
+@dataclass(frozen=True)
+class DeferredUnitMoveFailure:
+    """Report this unit's failure after the move releases its row lock."""
+
+    name: str
+
+
 _move_resume: ContextVar[MoveResume | ResumeOutsideMove] = ContextVar("move_resume", default=ResumeOutsideMove())
-_report_move_failure: ContextVar[bool] = ContextVar("report_move_failure", default=True)
+_REPORT_MOVE_FAILURE_NOW = ReportMoveFailureNow()
+_move_failure_reporting: ContextVar[ReportMoveFailureNow | DeferredUnitMoveFailure] = ContextVar(
+    "move_failure_reporting", default=_REPORT_MOVE_FAILURE_NOW)
 # A user command checks a held row again after this time. A poll is necessary: flock has no timeout, and the
 # wait also watches the restart activity lock.
 _ROW_POLL_SECONDS = 0.2
@@ -962,6 +974,13 @@ class MoveStopAttempt:
     target: MoveStopTarget
     build_request: Callable[[], moves.RequestedMove]
     request: moves.RequestedMove | MoveRequestNotRecorded = field(default_factory=MoveRequestNotRecorded)
+    group_intent: moves.SelectedGroupMove | None = None
+    batch_id: str = ""
+
+    def admission(self) -> AbstractContextManager[None]:
+        if self.group_intent is None:
+            return nullcontext()
+        return accounts.group_member_admission(self.group_intent, self.batch_id)
 
     @cached_property
     def _prepared_request(self) -> moves.RequestedMove:
@@ -974,6 +993,14 @@ class MoveStopAttempt:
             self.request = request
         except Exception as error:
             raise MoveRequestRefused(f"could not record the move request: {error}") from error
+
+    def record_group_admission(self) -> None:
+        if self.group_intent is None:
+            return
+        target = self._prepared_request["to"]
+        if (not isinstance(target, str)
+                or not moves.record_group_admission(self.batch_id, self.target.member.reference, self.target.identity, target)):
+            raise MoveRequestRefused("the group move no longer owns this request")
 
 
 class StopTargetAtUse:
@@ -1031,6 +1058,7 @@ class MoveBatch:
     destinations: dict[str, str] = field(default_factory=dict)
     initiator: moves.MoveInitiator = moves.MoveInitiator.HAND
     recovering: set[str] = field(default_factory=set)
+    source_accounts: dict[str, str] = field(default_factory=dict)
 
 
 _NEW_MOVE_REQUEST = NewMoveRequest()
@@ -1419,11 +1447,14 @@ def _stop(session: str, kind: str = "", *,
             return NotRunning(identity)
         if isinstance(attempt, MoveStopAttempt):
             attempt.record_request()
-        if not herdr.check_native_target(live.pid, kind, proved):
-            return StopFailed(identity, "process identity changed; no signal sent")
-        _signal_process(live.pid, signal.SIGTERM)
-        last_signal = "SIGTERM"
-        signal_pid = live.pid
+        with attempt.admission() if isinstance(attempt, MoveStopAttempt) else nullcontext():
+            if not herdr.check_native_target(live.pid, kind, proved):
+                return StopFailed(identity, "process identity changed; no signal sent")
+            if isinstance(attempt, MoveStopAttempt):
+                attempt.record_group_admission()
+            _signal_process(live.pid, signal.SIGTERM)
+            last_signal = "SIGTERM"
+            signal_pid = live.pid
         deadline = monotonic() + stop_grace
         while _same_process(live.pid, started):
             remaining = deadline - monotonic()
@@ -1454,6 +1485,10 @@ def _stop(session: str, kind: str = "", *,
                     return StopFailed(identity, f"pid {live.pid} is still running after {last_signal}")
                 _ = Event().wait(operation_deadline.remaining(min(0.1, remaining)))
         return Stopped(identity, live.pid)
+    except moves.GroupAdmissionClosed as error:
+        if str(error) == moves.USER_STOP_REASON:
+            return moves.MoveStoppedByUser(identity)
+        return StopFailed(identity, str(error))
     except ProcessLookupError:
         if isinstance(_move_stop_target.get(), MoveStopAttempt) and not last_signal:
             return StopFailed(identity, "the move source exited before the stop")
@@ -1519,22 +1554,6 @@ def resume_arguments(entry: pane_launch.NativePaneLaunch, *,
     if row is not None and row.kind == "producer":
         restart = cast(RowStarter, cast(object, import_module("scripts.agents.restart")))
         return restart.producer_resume(row, current, configuration=configuration, mode=mode)[2]
-    if (row is not None and row.kind == "worker" and isinstance(row.role, staff.KnownWorkerRole)
-            and pane_launch.saved_kind(current) == "claude"):
-        role = row.role.value
-        worker_configuration = models_registry.optional_launch_snapshot() if configuration is None else configuration
-
-        def claude_role_fallback() -> pane_record.ClaudeResumeSettings:
-            from scripts.herdr import worker_panes
-
-            try:
-                settings = worker_panes.role_launch_settings(role, "claude", worker_configuration)
-            except (OSError, ValueError, subprocess.SubprocessError):
-                return pane_record.NO_CLAUDE_RESUME_SETTINGS
-            return pane_record.ClaudeResumeSettings(settings.model, settings.effort)
-
-        return pane_record.resume_arguments(current, claude_role_fallback=claude_role_fallback, record=names.tab_record,
-                                            configuration=worker_configuration, mode=mode)
     return pane_record.resume_arguments(current, record=names.tab_record, configuration=configuration, mode=mode)
 
 
@@ -1597,7 +1616,8 @@ def _pane_command(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, ac
     program = [sys.executable, str(SCRIPTS / "accounts/accounts.py"), "exec", account]
     if kind == "codex":
         environment["CODEX_HOME"] = environment.get("CODEX_HOME") or str(_launch_home(entry).path)
-        program = [agent_program.resolve_program("codex", environment={**os.environ, **environment})]
+        binary = agent_program.resolve_program(kind, environment={**os.environ, **environment})
+        program = [sys.executable, str(SCRIPTS / "accounts/accounts.py"), "exec-prepared", kind, binary]
     if kind == "claude" and configuration is None:
         configuration = models_registry.optional_launch_snapshot()
     arguments = resume_arguments(entry, configuration=configuration, mode=mode)
@@ -1659,18 +1679,15 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
             print(f"anomaly: {row.id}: pane home is unavailable: {error}", file=sys.stderr)
     try:
         child_env = staff.child_environment(environment)
-        if kind == "claude":
-            member = session_folder.member_for(row, record) if row is not None else session_folder.FolderOwner.UNSTAFFED
-            launch = session_folder.claude_launch(command[1:])
-            with session_folder.prepare_launch(launch, child_env, Path(entry["cwd"]), member=member) as folder:
-                os.execvpe(program, [program, *launch.arguments], folder)
-        else:
-            os.execvpe(program, command, child_env)
-    except OSError:
+        member = session_folder.member_for(row, record) if row is not None else session_folder.FolderOwner.UNSTAFFED
+        raise SystemExit(accounts.exec_prepared_agent(kind, program, command[1:], child_env, member=member))
+    except (OSError, accounts.AccountsError) as error:
         if row is not None and row.home != selected_home and isinstance(row.home, staff.SessionHome):
             _ = staff.set_home(row.id, row.home)
         if row is not None and isinstance(row.exited, staff.Exited):
             _ = staff.set_hold(str(row.id), row.exited)
+        if isinstance(error, accounts.AccountsError) and isinstance(error.__cause__, OSError):
+            raise error.__cause__ from None
         raise
 
 
@@ -1719,32 +1736,81 @@ def _strict_move_liveness(identity: str, deadline: float
 def _resume_liveness(identity: str, *, deadline: float = math.inf,
                      process: sessions.LiveSessionProcess | ResumeProcessUnproved = _RESUME_PROCESS_UNPROVED
                      ) -> sessions.LiveSessionProcess | sessions.SessionNotLive | sessions.SessionLivenessUnknown:
-    """Retry an incomplete registry read within the stop or start deadline."""
+    """Retry an incomplete registry read and read once at the deadline."""
     effective = worker_lifecycle.effective_deadline(deadline)
+    final_read = monotonic() >= effective
     if isinstance(process, sessions.LiveSessionProcess):
         live = session_records.session_liveness_at_process(identity, process, deadline=effective)
+    elif final_read:
+        return _strict_move_liveness(identity, effective)
     else:
         live = (sessions.session_liveness(identity) if deadline == math.inf
                 else sessions.session_liveness(identity, deadline=deadline))
-    if not isinstance(live, sessions.SessionLivenessUnknown) or not live.unreadable_registry:
+    if (final_read or not isinstance(live, sessions.SessionLivenessUnknown)
+            or (not live.unreadable_registry and monotonic() < effective)):
         return live
     delay = sessions.retry_policy().registry_delay_seconds
-    while monotonic() + delay < effective:
-        time.sleep(delay)
-        if monotonic() >= effective:
-            break
+    while True:
+        remaining = effective - monotonic()
+        if remaining > 0:
+            time.sleep(min(delay, remaining))
+        final_read = monotonic() >= effective
         try:
             if isinstance(process, sessions.LiveSessionProcess):
                 observed = session_records.session_liveness_at_process(identity, process, deadline=effective)
+            elif final_read:
+                observed = session_records.session_liveness_once(identity, process_deadline=effective + delay)
             else:
                 observed = _fresh_session_liveness(identity, effective)
         except TimeoutError:
+            if not final_read and monotonic() >= effective:
+                continue
             return live
-        if (effective == math.inf or not isinstance(observed, sessions.SessionLivenessUnknown)
-                or not observed.unreadable_registry):
+        if (final_read or effective == math.inf or not isinstance(observed, sessions.SessionLivenessUnknown)
+                or (not observed.unreadable_registry and monotonic() < effective)):
             return observed
         live = observed
-    return live
+
+
+def _deliver_move_prompt(identity: str, message: str) -> None:
+    """Send an unsent resume message through its normal delivery path."""
+    from scripts.message import send
+
+    address = f"session:{identity}"
+    sender = "shutdown"
+    summary = "account move resume"
+    try:
+        options = send.parse(["--here", "--to", address, "--from", sender, "--summary", summary, "--text", message])
+        try:
+            result = send.send(options._replace(timeout=operation_deadline.remaining(options.timeout)))
+        except send.RecipientNameMissing as error:
+            reason = error.reason
+        else:
+            if result.outcome == "sent":
+                return
+            if result.outcome in ("queued", "kept"):
+                print(f"{identity}: prompt anomaly: resume message {result.outcome}: {result.detail}", file=sys.stderr)
+                return
+            reason = result.detail
+            # send.py returns plain results for these routing failures.
+            routing_failure = reason in (
+                "the Claude registry is unreadable", "the current Claude registry record is unreadable",
+                "cannot list session records", "one or more session records could not be read",
+                f"recipient lookup failed for {address!r}",
+            ) or re.fullmatch(r"the session record of pid [0-9]+ could not be read", reason) is not None
+            if type(result) is not send.Result or result.outcome != "failed" or not routing_failure:
+                print(f"{identity}: prompt anomaly: resume message relay failed: {reason}", file=sys.stderr)
+                return
+        saved = send.Message(address, sender, summary, message, None, stamp=send.sender_stamp(), sent_header="")
+        send.enqueue(saved, reason, send.now(), mailbox=send.ConversationRecipient(send.machine(), identity))
+    except SystemExit as error:
+        reason = f"send.py exited with status {error.code}"
+    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        reason = str(error)
+    else:
+        print(f"{identity}: prompt anomaly: resume message queued: {reason}", file=sys.stderr)
+        return
+    print(f"{identity}: prompt anomaly: resume message relay failed: {reason}", file=sys.stderr)
 
 
 def _start_session(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, account: str, message: str, *,
@@ -1755,6 +1821,9 @@ def _start_session(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, a
     settings = conf.read("shutdown")
     start_seconds = settings.number("start_seconds")
     _ = settings.number("stay_seconds")
+    move_prompt = bool(message) and isinstance(_move_resume.get(), MoveResume)
+    prompt_limit = "opening_prompt_seconds" if move_prompt else "start_seconds"
+    prompt_seconds = settings.number(prompt_limit) if move_prompt else start_seconds
     home = str(_launch_home(entry).path)
     transcript = herdr.SessionTranscript(Path(home), entry["session_id"])
     cursor: herdr.TranscriptCursor | herdr.UnspecifiedPromptTranscript = herdr.UnspecifiedPromptTranscript()
@@ -1767,9 +1836,6 @@ def _start_session(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, a
     operation_deadline.check()
     client.run_in_pane(tab.pane_id, command)
     deadline = worker_lifecycle.effective_deadline(monotonic() + start_seconds)
-    if isinstance(move := _move_resume.get(), MoveResume):
-        deadline = min(deadline, move.deadline)
-        move.deadline = deadline
     while monotonic() < deadline:
         live = _resume_liveness(entry["session_id"], deadline=deadline)
         if not isinstance(live, sessions.SessionNotLive):
@@ -1785,21 +1851,39 @@ def _start_session(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, a
         raise herdr_types.HerdrFailure(live.reason)
     if not message:
         return live
+    began = monotonic()
+    prompt_deadline = worker_lifecycle.effective_deadline(began + prompt_seconds) if move_prompt else deadline
+    expected = entry["session_id"]
     try:
-        identity = wait_for_native_session(client, tab.pane_id, deadline, kind="claude")
+        identity = wait_for_native_session(client, tab.pane_id, prompt_deadline, kind="claude")
     except (OSError, ValueError, subprocess.SubprocessError, herdr_types.HerdrFailure) as error:
-        print(f"{entry['session_id']}: prompt identity anomaly: {error}", file=sys.stderr)
+        if move_prompt:
+            _deliver_move_prompt(expected, message)
+        else:
+            print(f"{expected}: prompt identity anomaly: {error}", file=sys.stderr)
         return live
-    if identity != entry["session_id"]:
-        print(f"{entry['session_id']}: prompt identity anomaly: observed {identity}", file=sys.stderr)
+    if identity != expected:
+        if move_prompt:
+            _deliver_move_prompt(expected, message)
+        else:
+            print(f"{expected}: prompt identity anomaly: observed {identity}", file=sys.stderr)
         return live
     opening = herdr.OpeningPrompt(message, transcript, cursor=cursor)
-    allowed = operation_deadline.remaining(start_seconds)
-    began = monotonic()
-    outcome = client.submit_opening_prompt(tab.pane_id, opening, launched_at, int(allowed * 1000))
+    if move_prompt:
+        budget = max(0.0, prompt_deadline - began)
+        allowed = max(0.0, prompt_deadline - monotonic())
+    else:
+        budget = allowed = operation_deadline.remaining(prompt_seconds)
+        began = monotonic()
+    outcome = (client.submit_opening_prompt(tab.pane_id, opening, launched_at, int(allowed * 1000)) if allowed > 0
+               else herdr.PromptNotSubmitted("opening prompt deadline elapsed", state="not_sent"))
     if isinstance(outcome, herdr.PromptNotSubmitted):
-        _record_start_spent(start_seconds, allowed, began, f"resume message to session {identity}: not confirmed")
-        print(f"{identity}: prompt anomaly: {outcome.reason}", file=sys.stderr)
+        limit_stops.record_spent(limit_stops.ConfigLimit("shutdown", prompt_limit), prompt_seconds, budget,
+                                 monotonic() - began, f"resume message to session {identity}: not confirmed")
+        if move_prompt and outcome.state == "not_sent":
+            _deliver_move_prompt(identity, message)
+        else:
+            print(f"{identity}: prompt anomaly: {outcome.reason}", file=sys.stderr)
     return live
 
 
@@ -2261,6 +2345,10 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         if row is None and entry is None:
             return SessionNotFound(session)
         if row is not None:
+            if (row.kind != "session" and kind == "claude" and to
+                    and isinstance(_move_resume.get(), ResumeOutsideMove)):
+                _ = accounts.claude_account_dir(to)
+                moves.pin_member(row.id, moves.member_group(row), to)
             result = _resume_through_restart(row, names.tab_record, entry, client, kind, to=to or "",
                 configuration=configuration, keep_workers=keep_workers, pending=pending, began=began)
             if not isinstance(result, ResumeInPane):
@@ -2285,7 +2373,10 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             source_label = agent_accounts.codex_home_role_label(source.path) if kind == "codex" else accounts.claude_config_label(source.path)
         else:
             print(f"anomaly: {identity}: session home is unknown; select the normal account", file=sys.stderr)
-        selected = member_account.resume_account(kind, row if row is not None else SESSION_WITHOUT_STAFF_ROW, to=to or "")
+        configured = (member_launch.configured_launch(row.id, worker_family=kind) if row is not None and row.kind != "session"
+                      else member_launch.LaunchWithoutStaff())
+        selected = (accounts.configured_launch_account(configured) if isinstance(configured, member_launch.ConfiguredLaunch)
+                    else member_account.resume_account(kind, row if row is not None else SESSION_WITHOUT_STAFF_ROW, to=to or ""))
         implicit = member_account.implicit_claude_resume(
             row if row is not None else SESSION_WITHOUT_STAFF_ROW, entry, to or "")
         copied_from = ""
@@ -2402,7 +2493,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             try:
                 launched = herdr.launch_prepared_agent(client.session, herdr.ExistingPane(tab.pane_id, ""), prepared, kind,
                     trust_arguments(kind, entry["cwd"], resume_arguments(entry)), herdr.NoOpeningPrompt(),
-                    int(allowed * 1000), agent=entry["name"] or identity, client=client)
+                    int(allowed * 1000), agent=entry["name"] or identity, client=client, configured=configured)
             except Exception:
                 _record_start_spent(start_seconds, allowed, began, work)
                 raise
@@ -2658,6 +2749,8 @@ def _handoff_batch(selected: list[str], target: str, why: str, warn_seconds: int
     batch = _move_batch.get()
     identities = {session: batch.native_sessions[session] for session in selected}
     group = ("--group", batch.intent.group) if isinstance(batch.intent, moves.FollowGroupAccount) else ()
+    if isinstance(batch.intent, moves.SelectedGroupMove):
+        group += ("--selection-id", batch.intent.selection_id)
     group_scope = ("--explicit-group-scope",) if batch.intent is moves.ExplicitMoveTarget.GROUP_ACCOUNT else ()
     user = ("--user-command", "--move-deadline", str(batch.deadline)) if batch.user_command else ()
     logs = shutdown_state_root() / "logs"
@@ -2756,10 +2849,10 @@ def send_restart_failure(identity: str, notice: RestartFailureNotice) -> bool:
 def _early_exit(identity: str, pane: str, account: str, elapsed: float, *, requester: str = "",
                 why: str = "", failure: str = "", generation: str = "") -> str:
     """Build one actionable outcome for the showrunner, user push and stay log."""
+    reporting = _move_failure_reporting.get()
+    if isinstance(reporting, DeferredUnitMoveFailure):
+        return failure or f"{reporting.name} stopped {elapsed:.1f} s after its move to {account}"
     from scripts.production import showrunners, staff_sources
-    if not _report_move_failure.get():
-        # A move reports a unit's failed start once, after its row lock closes.
-        return failure or f"{identity} stopped {elapsed:.1f} s after its move to {account}"
     from scripts.accounts import unit_watchdog
 
     try:
@@ -2869,6 +2962,22 @@ def _record_move_outcome(request: moves.RequestedMove, result: ClaudeUp | StopFa
         print(f"{identity}: move log anomaly: {error}", file=sys.stderr)
 
 
+def _confirm_move_stay(result: ClaudeUp, live: sessions.LiveSessionProcess, deadline: float,
+                       requester: str, why: str) -> ClaudeUp | ResumeFailed:
+    """Check whether the confirmed process stays live."""
+    identity = result.session_id
+    try:
+        started = live.started if isinstance(live.started, str) else session_records.process_start_before(live.pid, deadline)
+        if not started:
+            print(f"{identity}: move confirmation anomaly: process start is unavailable for pid {live.pid}", file=sys.stderr)
+            return result
+        failure = _check_stay(identity, result.pane_id, result.account, live.pid, started, requester, why)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"{identity}: move confirmation anomaly: {error}", file=sys.stderr)
+        return result
+    return ResumeFailed(identity, failure) if failure else result
+
+
 def _confirm_move_start(result: ClaudeUp, requester: str, why: str) -> ClaudeUp | ResumeFailed:
     """Keep the existing stay observation inside the move's outcome."""
     identity = result.session_id
@@ -2876,48 +2985,51 @@ def _confirm_move_start(result: ClaudeUp, requester: str, why: str) -> ClaudeUp 
     if isinstance(account, note_file.NumberedAccountLabel) and account.tool == "codex":
         observed = running_on_account(identity, result.pane_id, kind="codex")
         if isinstance(observed, ClaudeUp) and observed.account == result.account and isinstance(observed.pid, int):
-            failure = _check_stay(identity, result.pane_id, result.account, observed.pid,
-                                  sessions.process_start(observed.pid) or "", requester, why)
-            return ResumeFailed(identity, failure) if failure else result
+            return _confirm_move_stay(result, sessions.LiveSessionProcess(observed.pid),
+                                      worker_lifecycle.effective_deadline(), requester, why)
         reason = (observed.reason if isinstance(observed, ResumeFailed) else
                   f"Codex did not start on {result.account}")
         failure = _early_exit(identity, result.pane_id, result.account, 0.0,
                               requester=requester, why=why, failure=reason)
         return ResumeFailed(identity, failure)
     scope = _move_resume.get()
-    deadline = _move_lookup_deadline(scope.deadline if isinstance(scope, MoveResume) else math.inf)
     process: sessions.LiveSessionProcess | ResumeProcessUnproved = _RESUME_PROCESS_UNPROVED
+    proved = False
     if isinstance(result.pid, int):
         if isinstance(scope, MoveResume) and isinstance(scope.process, sessions.LiveSessionProcess) and scope.process.pid == result.pid:
             process = scope.process
+            proved = True
         else:
             process = sessions.LiveSessionProcess(result.pid)
-    with operation_deadline.within(deadline):
-        live = _resume_liveness(identity, process=process)
+    deadline = math.inf
+    try:
+        with worker_lifecycle.operation_deadline(timeout=conf.read("shutdown").number("start_seconds")) as deadline:
+            live = _resume_liveness(identity, process=process)
+    except (OSError, ValueError) as error:
+        live = sessions.SessionLivenessUnknown(str(error))
     if isinstance(live, sessions.SessionLivenessUnknown):
+        if proved:
+            print(f"{identity}: move confirmation anomaly: {live.reason}", file=sys.stderr)
+            return result
         return ResumeFailed(identity, live.reason)
     if isinstance(live, sessions.LiveSessionProcess):
-        started = live.started if isinstance(live.started, str) else session_records.process_start_before(live.pid, deadline)
-        if not started:
-            return ResumeFailed(identity, f"process start is unavailable for pid {live.pid}")
-        failure = _check_stay(identity, result.pane_id, result.account, live.pid, started, requester, why)
-    else:
-        failure = _early_exit(identity, result.pane_id, result.account, 0.0, requester=requester, why=why)
+        return _confirm_move_stay(result, live, deadline, requester, why)
+    failure = _early_exit(identity, result.pane_id, result.account, 0.0, requester=requester, why=why)
     return ResumeFailed(identity, failure) if failure else result
 
 
 def _resume_move(identity: str, target: str, requester: str, why: str, began: float,
                  client: herdr.Herdr, deadline: float) -> ResumeResult:
-    token = _move_resume.set(MoveResume(deadline))
+    token = _move_resume.set(MoveResume())
     try:
-        try:
-            with operation_deadline.within(deadline):
+        with operation_deadline.within(deadline):
+            try:
                 result = (resume(identity, why=why, to=target, requester=requester, client=client) if requester else
                           resume(identity, why=why, to=target, client=client))
-        except Exception as error:
-            result = ResumeFailed(identity, str(error))
-        if isinstance(result, ClaudeUp):
-            return _confirm_move_start(replace(result, elapsed_seconds=monotonic() - began), requester, why)
+            except Exception as error:
+                result = ResumeFailed(identity, str(error))
+            if isinstance(result, ClaudeUp):
+                return _confirm_move_start(replace(result, elapsed_seconds=monotonic() - began), requester, why)
         reason = "session has no tab after stop" if isinstance(result, SessionNotFound) else result.reason
         _ = _early_exit(identity, "", target, 0.0, requester=requester, why=why, failure=reason)
         return result
@@ -2979,6 +3091,30 @@ def _move_claim(batch: MoveBatch, target: str) -> moves.LatestMoveRequest:
                                    owner=_own_claim_owner() if batch.user_command else None)
 
 
+@contextmanager
+def _group_claim_lock(batch: MoveBatch) -> Generator[None]:
+    intent = batch.intent
+    if isinstance(intent, moves.SelectedGroupMove) and role_map.is_role_map_host():
+        with moves.group_admission_lock(intent.group), moves.claim_lock():
+            if _group_stop_requested(batch):
+                raise moves.GroupAdmissionClosed(moves.USER_STOP_REASON)
+            yield
+    else:
+        with moves.claim_lock():
+            yield
+
+
+def _newer_mac_request(batch: MoveBatch, identity: str,
+                       current: moves.LatestMoveRequest | moves.NoLatestMoveRequest) -> bool:
+    """Keep a newer recovery request if the host stops this batch during a Mac claim."""
+    if (not isinstance(batch.intent, moves.SelectedGroupMove) or role_map.is_role_map_host()
+            or not isinstance(batch.progress, MoveBatchProgress) or not isinstance(current, moves.LatestMoveRequest)
+            or current.request_id == batch.request_id or moves.claim_is_live(current)):
+        return False
+    written = moves.latest_request_path(identity).stat().st_mtime
+    return written > batch.progress.record.progress.started.timestamp()
+
+
 @cache
 def _own_claim_owner() -> moves.ClaimOwner:
     return moves.own_claim_owner()
@@ -3016,7 +3152,7 @@ class RowHeld:
 
 def _hold_row(session: str, member: ResolvedMoveMember, identity: str, target: str, reason: str, holder: str,
               blocker: SlotLockHolder | RestartRowHolder | QueueClaim | UnprovedRowHolder
-              ) -> RowHeld | moves.MoveSuperseded:
+              ) -> RowHeld | moves.MoveSuperseded | moves.MoveStoppedByUser:
     """Claim a held row when the older hand move has finished."""
     batch = _move_batch.get()
     batch.native_sessions[session] = identity
@@ -3029,7 +3165,7 @@ def _hold_row(session: str, member: ResolvedMoveMember, identity: str, target: s
         # The child takes the claim of its parent before it waits.
         if isinstance(retry, DetachedMoveRequest) and not moves.set_claim_owner(identity, batch.request_id, _own_claim_owner()):
             return moves.MoveSuperseded(identity)
-        with moves.claim_lock():
+        with _group_claim_lock(batch):
             current = moves.read_latest_request(identity)
             if moves.hand_move_ahead(identity, batch.request_id) is not None:
                 return held
@@ -3037,9 +3173,14 @@ def _hold_row(session: str, member: ResolvedMoveMember, identity: str, target: s
                 return held
             if isinstance(retry, moves.PendingMoveRequest) and current != retry.request:
                 return moves.MoveSuperseded(identity)
+            if _newer_mac_request(batch, identity, current):
+                return moves.MoveSuperseded(identity)
             name = retry.member.name if isinstance(retry, moves.PendingMoveRequest) else member.name
             moves.write_latest_request(identity, claim, name=name)
         batch.claimed.add(identity)
+    except moves.GroupAdmissionClosed:
+        _remove_latest_move(identity, batch.request_id)
+        return moves.MoveStoppedByUser(identity)
     except (OSError, ValueError) as error:
         print(f"{identity}: cannot write or read the move request before the row is free: {error}", file=sys.stderr)
     return held
@@ -3051,7 +3192,7 @@ def _restart_holds(row_id: str) -> bool:
 
 
 def _restart_held_row(session: str, member: ResolvedMoveMember, identity: str, target: str, *, user_command: bool
-                      ) -> RowHeld | moves.MoveSuperseded | moves.MoveInProgress | moves.MoveWaitingForRow:
+                      ) -> RowHeld | moves.MoveSuperseded | moves.MoveStoppedByUser | moves.MoveInProgress | moves.MoveWaitingForRow:
     reason = "a restart holds this row"
     if user_command:
         row_id = member.row_key
@@ -3171,7 +3312,7 @@ def _lock_move_row(session: str, target: str, cleanup: ExitStack, admitted: Mapp
             if isinstance(detached, DetachedMoveRequest) and not _owns_detached_request(identity, detached.request_id):
                 claim_result = _hold_row(session, member, identity, target, "the hand move claim is pending", "",
                                          QueueClaim())
-                if isinstance(claim_result, moves.MoveSuperseded) or identity not in batch.claimed:
+                if not isinstance(claim_result, RowHeld) or identity not in batch.claimed:
                     lock.close()
                     return claim_result
         batch.members[session] = member
@@ -3246,17 +3387,32 @@ def _begin_move_progress(batch: MoveBatch, record: StaffSnapshot, entries: Mappi
             groups.add(row.kind + "s" if row.kind in ("unit", "showrunner", "producer", "worker") else "sessions")
         if request_only and isinstance(batch.intent, moves.FollowGroupAccount):
             name = batch.intent.group
+        source = batch.source_accounts.get(session)
+        if source is None and isinstance(batch.intent, moves.FollowGroupAccount) and not request_only:
+            source = accounts.claude_config_label(row.home.path) if row is not None and isinstance(row.home, staff.SessionHome) else ""
         members[session] = moves.MoveMemberProgress(moves.MoveMember(reference, name or "unnamed session"), moves.MoveQueued(),
-                                                   moves.MoveMemberKind.REQUEST if request_only else kind)
+                                                   moves.MoveMemberKind.REQUEST if request_only else kind, source)
     group = batch.intent.group if isinstance(batch.intent, moves.FollowGroupAccount) else (
         next(iter(groups)) if len(groups) == 1 else "sessions")
     owner = _own_claim_owner()
+    selected = batch.intent if isinstance(batch.intent, moves.SelectedGroupMove) else None
+    previous = selected.previous_selection if selected is not None else None
+    if selected is not None and previous is None and role_map.is_role_map_host():
+        previous = moves.read_previous_selection(selected.group, selected.selection_id)
     progress = moves.MoveProgress(batch.request_id, group, moves.move_destination(batch.target),
                                   moves.move_display_reason(cause, why), initiator, started,
-                                  tuple({row.member.reference: row for row in members.values()}.values()), cause=cause)
-    if isinstance(batch.origin, DetachedMoveRequest):
+                                  tuple({row.member.reference: row for row in members.values()}.values()), cause=cause,
+                                  selection_id=selected.selection_id if selected is not None else "",
+                                  stop_allowed=selected is not None, previous_selection=previous)
+    if isinstance(batch.origin, DetachedMoveRequest) or (
+            isinstance(batch.intent, moves.SelectedGroupMove) and batch.intent.initial_batch):
         try:
-            progress = moves.read_tracked_move(batch.request_id).progress
+            saved = moves.read_tracked_move(batch.request_id).progress
+            progress = saved if isinstance(batch.origin, DetachedMoveRequest) else replace(
+                progress, started=saved.started, previous_selection=saved.previous_selection or previous,
+                staged_revision=saved.staged_revision)
+            if not isinstance(batch.intent, moves.SelectedGroupMove):
+                progress = replace(progress, stop_allowed=False, selection_id="")
         except FileNotFoundError:
             pass
         except (OSError, ValueError, RecursionError) as error:
@@ -3269,11 +3425,30 @@ def _begin_move_progress(batch: MoveBatch, record: StaffSnapshot, entries: Mappi
 def _publish_move_progress(record: moves.TrackedMove, *, ended: bool = False) -> None:
     try:
         if ended:
-            moves.finish_move_progress(record)
+            progress = record.progress
+            group = moves.claude_move_group(progress.group) if progress.stop_allowed else None
+            if group is None:
+                moves.finish_move_progress(record)
+            else:
+                with moves.group_admission_lock(group):
+                    current = moves.read_tracked_move(progress.batch_id)
+                    if current.owner == record.owner and isinstance(current.ended, moves.MoveNotEnded):
+                        accounts.finish_group_batch(group, record)
         else:
             moves.write_move_progress(record)
-    except (OSError, ValueError, RecursionError) as error:
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
         print(f"shutdown: could not write move progress ({type(error).__name__})", file=sys.stderr)
+
+
+def _take_detached_group_progress(intent: moves.FollowGroupAccount, request_id: str) -> None:
+    with moves.group_admission_lock(intent.group):
+        try:
+            record = moves.read_tracked_move(request_id)
+        except FileNotFoundError:
+            return
+        if isinstance(record.ended, datetime):
+            raise ValueError("the group move has ended")
+        moves.write_move_progress(replace(record, owner=_own_claim_owner()))
 
 
 @dataclass(frozen=True)
@@ -3320,6 +3495,9 @@ def _write_move_progress(batch: MoveBatch, session: str,
             elif isinstance(result, SessionNotFound):
                 reason = "No saved session was found."
                 failure_kind = moves.MoveFailureKind.NO_SAVED_SESSION
+            elif isinstance(result, moves.MoveStoppedByUser):
+                reason = moves.USER_STOP_REASON
+                failure_kind = moves.MoveFailureKind.USER_STOP
             elif isinstance(result, moves.MoveWaitingForRow):
                 reason = moves.ROW_HELD_REASON
                 failure_kind = moves.MoveFailureKind.ROW_HELD
@@ -3332,7 +3510,8 @@ def _write_move_progress(batch: MoveBatch, session: str,
                                            failure_kind=failure_kind)
     target = moves.move_destination(batch.target)
     updated = replace(progress, target=target if isinstance(target, str) else progress.target,
-                      members=tuple(replace(item, state=state) if item is row else item for item in progress.members))
+                      members=tuple(replace(item, state=state, source_account=batch.source_accounts.get(session, item.source_account))
+                                    if item is row else item for item in progress.members))
     writer.record = replace(writer.record, progress=updated, updated=datetime.now(timezone.utc))
     _publish_move_progress(writer.record)
 
@@ -3359,7 +3538,7 @@ def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.Pan
     probes = {pane_launch.reference_id(entry) for entry in entries.values() if entry["environment"].get(PROBE_ENV) == "1"}
     names: list[str] = []
     for session, result in batch.results.items():
-        if isinstance(result, (ClaudeUp, MoveHandedOff, moves.MoveSuperseded, moves.MoveWaitingForRow)):
+        if isinstance(result, (ClaudeUp, MoveHandedOff, moves.MoveSuperseded, moves.MoveWaitingForRow, moves.MoveStoppedByUser)):
             continue
         if session in batch.recovering:
             continue
@@ -3413,6 +3592,8 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
     batch = MoveBatch(members, intent, request, target, user_command=user_command, initiator=initiator)
     if isinstance(request, DetachedMoveRequest):
         batch.request_id = request.request_id
+    elif isinstance(intent, moves.SelectedGroupMove) and intent.initial_batch:
+        batch.request_id = intent.initial_batch
     try:
         record = staff.initial_snapshot()
         entries = {} if all(session in refused_members for session in selected) else pane_record.read_strict(herdr.shared_session())
@@ -3422,7 +3603,7 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
             batch.deadline = request.deadline
         by_owner: dict[pane_launch.StaffLaunchReference | pane_launch.NativeLaunchReference, str] = {}
         aliases: dict[str, str] = {}
-        sources: dict[str, str] = {}
+        sources = batch.source_accounts
         for session in selected:
             fixed_member = (session in staff_members
                             or isinstance(request, DetachedMoveRequest) and session in request.staff_members)
@@ -3462,27 +3643,32 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
     batch.destinations.update(dict.fromkeys(selected, target))
     token = _move_batch.set(batch)
     try:
-        _begin_move_progress(batch, record, entries, cause, why)
-        for session, refusal in batch.results.items():
-            _write_move_progress(batch, session, refusal)
-        eligible = [session for session in selected if session not in batch.results]
-        try:
-            caller = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-            caller_row = record.by_current_session(caller) if caller else None
-            caller_selected = any(member.reference == caller or (caller_row is not None and member.reference == caller_row.id)
-                                  for member in members.values())
-            may_handoff = _detached_moves.get() or caller_selected
-            results = (_run_moves(eligible, target, why=why, warn_seconds=max(0, warn_seconds),
-                                  requester=requester, cause=cause, source_accounts=sources,
-                                  settings=conf.read("shutdown"), may_handoff=may_handoff) if eligible else [])
-        except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
-            results = [batch.results.get(session, StopFailed(session, str(error))) for session in eligible]
-        batch.results.update(zip(eligible, results))
-        for session in selected:
-            _write_move_progress(batch, session, batch.results[session])
-        if isinstance(batch.progress, MoveBatchProgress):
-            _publish_move_progress(batch.progress.record, ended=True)
-        return [batch.results[aliases[session]] for session in sessions]
+        with ExitStack() as scope:
+            if isinstance(intent, moves.SelectedGroupMove):
+                _ = scope.enter_context(accounts.keep_group_batch_registered(intent.group, batch.request_id))
+            _begin_move_progress(batch, record, entries, cause, why)
+            for session, refusal in batch.results.items():
+                _write_move_progress(batch, session, refusal)
+            eligible = [session for session in selected if session not in batch.results]
+            try:
+                if isinstance(batch.intent, moves.SelectedGroupMove) and isinstance(batch.progress, MoveBatchProgress):
+                    accounts.register_group_batch(batch.intent.group, batch.progress.record.progress)
+                caller = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+                caller_row = record.by_current_session(caller) if caller else None
+                caller_selected = any(member.reference == caller or (caller_row is not None and member.reference == caller_row.id)
+                                      for member in members.values())
+                may_handoff = _detached_moves.get() or caller_selected
+                results = (_run_moves(eligible, target, why=why, warn_seconds=max(0, warn_seconds),
+                                      requester=requester, cause=cause, source_accounts=sources,
+                                      settings=conf.read("shutdown"), may_handoff=may_handoff) if eligible else [])
+            except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+                results = [batch.results.get(session, StopFailed(session, str(error))) for session in eligible]
+            batch.results.update(zip(eligible, results))
+            for session in selected:
+                _write_move_progress(batch, session, batch.results[session])
+            if isinstance(batch.progress, MoveBatchProgress):
+                _publish_move_progress(batch.progress.record, ended=True)
+            return [batch.results[aliases[session]] for session in sessions]
     finally:
         _move_batch.reset(token)
         if entries or batch.native_sessions:
@@ -3570,7 +3756,7 @@ def _remove_latest_move(identity: str, request_id: str) -> None:
 def _claim_move_request(row: LockedMoveRow, batch: MoveBatch, target: str, *, new: bool) -> bool:
     claim = _move_claim(batch, target)
     try:
-        with moves.claim_lock():
+        with _group_claim_lock(batch):
             current = moves.read_latest_request(row.identity)
             retry = batch.origin
             if not new:
@@ -3585,6 +3771,8 @@ def _claim_move_request(row: LockedMoveRow, batch: MoveBatch, target: str, *, ne
                 superseded = (isinstance(retry, moves.PendingMoveRequest)
                               and (retry.member.reference != row.identity or current != retry.request))
             if new and not superseded:
+                superseded = _newer_mac_request(batch, row.identity, current)
+            if new and not superseded:
                 name = retry.member.name if isinstance(retry, moves.PendingMoveRequest) else row.member.name
                 moves.write_latest_request(row.identity, claim, name=name)
         if superseded:
@@ -3593,6 +3781,11 @@ def _claim_move_request(row: LockedMoveRow, batch: MoveBatch, target: str, *, ne
             return False
         if batch.user_command:
             batch.claimed.add(row.identity)
+    except moves.GroupAdmissionClosed:
+        _remove_latest_move(row.identity, batch.request_id)
+        batch.results[row.session] = moves.MoveStoppedByUser(row.identity)
+        row.lock.close()
+        return False
     except (OSError, ValueError) as error:
         batch.results[row.session] = StopFailed(row.identity, f"cannot record or read the latest move request: {error}")
         row.lock.close()
@@ -3615,7 +3808,7 @@ def _run_moves(selected: list[str], target: str, *, why: str, warn_seconds: int,
             handed_off = move_pass(selected)
             while not handed_off and held and _await_row_operation(batch.deadline):
                 handed_off = move_pass(list(held))
-            if not handed_off and watch.future is not None:
+            if not handed_off and watch.future is not None and not _group_stop_requested(batch):
                 _retry_hung_rows(watch, move_pass, settings)
         finally:
             watch.cancel()
@@ -3625,6 +3818,12 @@ def _run_moves(selected: list[str], target: str, *, why: str, warn_seconds: int,
             reason = f"another operation holds this row ({row.holder})" if row.holder else row.reason
             batch.results[session] = moves.MoveWaitingForRow(session, reason, _move_lock_command(batch, row.identity, target))
     return [batch.results[aliases.get(session, session)] for session in selected]
+
+
+def _group_stop_requested(batch: MoveBatch) -> bool:
+    if not isinstance(batch.intent, moves.SelectedGroupMove):
+        return False
+    return accounts.group_batch_stop_requested(batch.intent.group, batch.request_id, batch.intent.selection_id)
 
 
 def _hung_row_holder(row: RowHeld) -> lock_holder.ProvedLockHolder | None:
@@ -3787,7 +3986,13 @@ class MoveHolderWatch:
             with self.lock:
                 if self.cancelled or not any(still_waiting(row) for row in proved[proof]):
                     return False
-                send()
+                intent = self.batch.intent
+                try:
+                    with accounts.group_member_admission(intent, self.batch.request_id) if isinstance(
+                            intent, moves.SelectedGroupMove) else nullcontext():
+                        send()
+                except (moves.GroupAdmissionClosed, OSError, subprocess.SubprocessError):
+                    return False
                 self.signaled.update(row.session for other, matched in proved.items() if other.record == proof.record
                                      for row in matched if still_waiting(row))
                 return True
@@ -3873,7 +4078,15 @@ def _run_move_pass(sessions: list[str], *, watch: MoveHolderWatch, aliases: dict
         _hand_over(_handoff_locked_moves(chosen, locks, account, why, warn_seconds, cause, sources), held)
 
     with ExitStack() as cleanup:
+        stop_requested = bool(held) and _group_stop_requested(batch)
         for session in sessions:
+            if stop_requested:
+                identity = batch.native_sessions.get(session, session)
+                _remove_latest_move(identity, batch.request_id)
+                _ = held.pop(session, None)
+                results[session] = moves.MoveStoppedByUser(identity)
+                _write_move_progress(batch, session, results[session])
+                continue
             row = _lock_move_row(session, target, cleanup, admitted, user_command=batch.user_command)
             if isinstance(row, RowHeld):
                 watch.record(session, row)
@@ -3905,7 +4118,7 @@ def _run_move_pass(sessions: list[str], *, watch: MoveHolderWatch, aliases: dict
         while locks:
             with herdr.process_action():
                 account = (accounts.current_move_account(batch.intent.group)
-                           if isinstance(batch.intent, moves.FollowGroupAccount) else target)
+                           if type(batch.intent) is moves.FollowGroupAccount else target)
                 batch.target = account
                 record = staff.initial_snapshot()
                 ready: dict[str, MoveStopTarget] = {}
@@ -3914,6 +4127,8 @@ def _run_move_pass(sessions: list[str], *, watch: MoveHolderWatch, aliases: dict
                     prepared = _prepare_move(row, account, record, check_presence=check_presence)
                     if isinstance(prepared, MoveStopTarget):
                         ready[session] = prepared
+                        if isinstance(prepared.source, LiveMoveSource):
+                            batch.source_accounts[session] = prepared.source.session.account
                     else:
                         results[session] = prepared
                         if isinstance(prepared, ClaudeUp):
@@ -3939,8 +4154,10 @@ def _run_move_pass(sessions: list[str], *, watch: MoveHolderWatch, aliases: dict
                         warned.update(unwarned)
                         locks = {session: locks[session] for session in ready}
                         continue
-                    ready = {session: plan for session, plan in ready.items()
-                             if _claim_move_request(locks[session], batch, target, new=False)}
+                    for session in tuple(ready):
+                        if not _claim_move_request(locks[session], batch, target, new=False):
+                            del ready[session]
+                            _write_move_progress(batch, session, results[session])
                     if ready:
                         for session in ready:
                             _write_move_progress(batch, session, moves.MemberMoving(datetime.now(timezone.utc), account))
@@ -4005,12 +4222,19 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
     failures: dict[str, StopFailed] = {}
     for session, plan in plans.items():
         attempt = MoveStopAttempt(plan, partial(_prepare_move_request, session, plan, target, why, cause,
-                                                source_accounts.get(session, ""), names, intent=batch.intent))
+                                                source_accounts.get(session, ""), names, intent=batch.intent),
+                                  group_intent=batch.intent if isinstance(batch.intent, moves.SelectedGroupMove) else None,
+                                  batch_id=batch.request_id)
         attempts[session] = attempt
         if isinstance(plan.source, StoppedMoveSource):
             try:
                 attempt.record_request()
-            except MoveRequestRefused as error:
+                with attempt.admission():
+                    attempt.record_group_admission()
+            except moves.GroupAdmissionClosed as error:
+                failures[session] = (moves.MoveStoppedByUser(plan.identity) if str(error) == moves.USER_STOP_REASON
+                                     else StopFailed(plan.identity, str(error)))
+            except (MoveRequestRefused, OSError, ValueError, subprocess.SubprocessError) as error:
                 failures[session] = StopFailed(plan.identity, str(error))
     with ThreadPoolExecutor(max_workers=len(selected)) as pool:
         role_failures: dict[str, StopFailed] = {}
@@ -4052,6 +4276,16 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                 except MoveRequestRefused as error:
                     print(f"{failure.session_id}: {error}", file=sys.stderr)
             failures[session] = failure
+        if (cause == "by hand" and batch.intent is moves.ExplicitMoveTarget.REQUESTED_ACCOUNT
+                and isinstance(label, note_file.NumberedAccountLabel) and label.tool == "claude"):
+            for session, plan in plans.items():
+                row = plan.member.staff_row(admitted_record)
+                if session in failures or row is None or row.kind == "session":
+                    continue
+                try:
+                    moves.pin_member(row.id, moves.member_group(row), label.label)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    failures[session] = StopFailed(plan.identity, f"could not record the account pin: {error}")
         move_deadline = worker_lifecycle.effective_deadline()
         stops = {session: pool.submit(_stop_move, attempt, move_deadline)
                  for session, attempt in attempts.items() if session not in failures}
@@ -4086,19 +4320,19 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
 
         client = herdr.Herdr(herdr.shared_session())
 
-        units = {session for session, plan in plans.items()
+        units = {session: DeferredUnitMoveFailure(admitted_record.qualified_name(row)) for session, plan in plans.items()
                  if (row := plan.member.staff_row(admitted_record)) is not None and row.kind == "unit"}
 
-        def resume_stopped(identity: str, unit: bool) -> ResumeResult:
-            # A unit's failed start is reported after its row lock closes, so the watchdog can restart it.
-            token = _report_move_failure.set(not unit)
+        def resume_stopped(identity: str, reporting: ReportMoveFailureNow | DeferredUnitMoveFailure) -> ResumeResult:
+            token = _move_failure_reporting.set(reporting)
             try:
                 with worker_panes.use_checked_resume_policies(worker_policies):
                     return _resume_move(identity, target, requester, why, began, client, move_deadline)
             finally:
-                _report_move_failure.reset(token)
+                _move_failure_reporting.reset(token)
 
-        resumes = {pool.submit(resume_stopped, result.session_id, selected[index] in units): (index, result.session_id)
+        resumes = {pool.submit(resume_stopped, result.session_id, units.get(selected[index], _REPORT_MOVE_FAILURE_NOW)):
+                   (index, result.session_id)
                    for index, result in enumerate(stopped) if isinstance(result, (Stopped, NotRunning))}
         down: list[ResumePending] = []
         outcomes: dict[int, ClaudeUp | StopFailed | SessionNotFound | ResumePending] = {}
@@ -4108,6 +4342,8 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                 session = selected[index]
                 if (attempt := attempts.get(session)) is not None and not isinstance(attempt.request, MoveRequestNotRecorded):
                     _record_move_outcome(attempt.request, result)
+                if isinstance(result, moves.MoveStoppedByUser):
+                    _remove_latest_move(locks[session].identity, batch.request_id)
                 locks[session].lock.close()
         for future in as_completed(resumes):
             index, identity = resumes[future]
@@ -4131,7 +4367,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                 _record_move_outcome(request, outcome)
             if isinstance(outcome, ClaudeUp):
                 _remove_latest_move(locked.identity, batch.request_id)
-            _write_move_progress(batch, session, outcome)
+            _write_move_progress(batch, session, outcome, confirmed_stopped=isinstance(stopped[index], Stopped))
             locked.lock.close()
             if session in units and isinstance(outcome, ResumePending):
                 batch.recovering.add(session)
@@ -4152,7 +4388,7 @@ class ConsoleRetryStarted:
 
 @dataclass(frozen=True)
 class ConsoleRetryRefused:
-    reason: str
+    reason: str | moves.MoveRetryRefusal
 
 
 def start_console_retry(batch_id: str, reference: str) -> ConsoleRetryStarted | ConsoleRetryRefused:
@@ -4168,9 +4404,27 @@ def start_console_retry(batch_id: str, reference: str) -> ConsoleRetryStarted | 
     target = member.state.target
     if not isinstance(target, str):
         return ConsoleRetryRefused("This move has no recorded destination.")
+    route = accounts.recorded_move_route(move.machine)
+    if route is not None:
+        try:
+            _ = role_map.ssh_role_map(("group-move-retry-start", batch_id, reference), machine=route.alias)
+        except role_map.RemoteCommandRefused as error:
+            for reason in moves.MoveRetryRefusal:
+                if reason.value == str(error):
+                    return ConsoleRetryRefused(reason)
+            raise
+        return ConsoleRetryStarted()
     _ = _detach(moves.batch_move_arguments(reference, target, user_command=True), "move",
                 initiator=moves.MoveInitiator.CONSOLE)
     return ConsoleRetryStarted()
+
+
+def accept_console_retry(batch_id: str, reference: str) -> None:
+    """Report a refused retry through the Accounts command."""
+    result = start_console_retry(batch_id, reference)
+    if isinstance(result, ConsoleRetryRefused):
+        reason = result.reason
+        raise accounts.AccountsError(reason.value if isinstance(reason, moves.MoveRetryRefusal) else reason)
 
 
 def _load_batch_modules() -> None:
@@ -4240,7 +4494,12 @@ class MoveStillPending:
     intent: moves.FollowGroupAccount | moves.ExplicitMoveTarget
 
 
-def _pending_destination(destination: str, request: moves.LatestMoveRequest | LegacyMoveReport) -> MoveStillPending:
+def _pending_destination(identity: str, destination: str,
+                         request: moves.LatestMoveRequest | LegacyMoveReport) -> MoveStillPending:
+    if isinstance(request, moves.LatestMoveRequest):
+        admitted = moves.group_admission_target(request.request_id, identity)
+        if admitted is not None:
+            return MoveStillPending(admitted, moves.ExplicitMoveTarget.GROUP_ACCOUNT)
     target, intent = _pending_target(destination)
     if isinstance(intent, moves.FollowGroupAccount):
         target = accounts.current_move_account(intent.group)
@@ -4255,7 +4514,7 @@ def _reconcile_move(identity: str, name: str, destination: str, request: moves.L
         with staff.session_operation(identity, native_key=moves.native_row_key(identity)) as record:
             if isinstance(request, moves.LatestMoveRequest) and moves.read_latest_request(identity) != request:
                 return moves.MoveSuperseded(identity)
-            pending = _pending_destination(destination, request)
+            pending = _pending_destination(identity, destination, request)
             owner = record.by_current_session(identity)
             member = (_staff_move_member(owner.id, record) if owner is not None
                       else ResolvedMoveMember(pane_launch.NativeLaunchReference(identity), name))
@@ -4292,7 +4551,7 @@ def _pending_move_command(command: str, request_id: str) -> int:
         if isinstance(state, moves.MoveWaitingForRow) and command != "result" and isinstance(current, moves.LatestMoveRequest):
             # The retry is a user command, so it waits for the busy row in move_sessions.
             try:
-                state = _pending_destination(destination, current)
+                state = _pending_destination(identity, destination, current)
             except (OSError, ValueError) as error:
                 state = StopFailed(identity, str(error))
         if isinstance(state, (ClaudeUp, moves.MoveSuperseded)):
@@ -4363,6 +4622,7 @@ def main(argv: list[str] | None = None) -> int:
     _ = batch.add_argument("--source-account", action="append", default=[])
     _ = batch.add_argument("--request-id", default="", help=argparse.SUPPRESS)
     _ = batch.add_argument("--group", choices=accounts.CLAUDE_GROUPS, help=argparse.SUPPRESS)
+    _ = batch.add_argument("--selection-id", default="", help=argparse.SUPPRESS)
     _ = batch.add_argument("--explicit-group-scope", action="store_true", help=argparse.SUPPRESS)
     _ = batch.add_argument("--user-command", action="store_true", help=argparse.SUPPRESS)
     _ = batch.add_argument("--move-deadline", type=float, help=argparse.SUPPRESS)
@@ -4411,7 +4671,8 @@ def main(argv: list[str] | None = None) -> int:
         batch.error("provide --target for an explicit move or --group for a group move")
     intent: moves.FollowGroupAccount | moves.ExplicitMoveTarget
     if group is not None:
-        intent = moves.FollowGroupAccount(group)
+        selection_id = cast(str, args.selection_id)
+        intent = moves.SelectedGroupMove(group, selection_id) if selection_id else moves.FollowGroupAccount(group)
     elif cast(bool, args.explicit_group_scope):
         intent = moves.ExplicitMoveTarget.GROUP_ACCOUNT
     else:
@@ -4433,6 +4694,14 @@ def main(argv: list[str] | None = None) -> int:
         request = DetachedMoveRequest(request_id, staff_members) if request_id else _NEW_MOVE_REQUEST
     if not cast(bool, args.preload_restarted):
         ready_fd = cast(int | None, args.ready_fd)
+        if isinstance(request, DetachedMoveRequest) and isinstance(intent, moves.FollowGroupAccount):
+            try:
+                _take_detached_group_progress(intent, request_id)
+            except (OSError, ValueError, RecursionError) as error:
+                print(f"batch startup: could not take group move progress: {error}", file=sys.stderr)
+                if ready_fd is not None:
+                    os.close(ready_fd)
+                return 1
         if isinstance(request, DetachedHandMoveRequest):
             # Take each claim before confirming the handoff.
             for identity in cast(list[str], args.sessions):
@@ -4449,7 +4718,7 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError) as error:
             print(f"batch startup: could not confirm readiness: {error}", file=sys.stderr)
             return 1
-        if isinstance(request, DetachedMoveRequest):
+        if isinstance(request, DetachedMoveRequest) and not isinstance(intent, moves.FollowGroupAccount):
             try:
                 record = moves.read_tracked_move(request_id)
             except FileNotFoundError:

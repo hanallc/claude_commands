@@ -52,7 +52,7 @@ from typing import BinaryIO, ClassVar, TYPE_CHECKING, Literal, NamedTuple, Never
 
 from scripts.herdr import pane_launch
 from scripts.herdr import message_proof as _message_proof
-from scripts.agents import worker_lifecycle
+from scripts.agents import member_launch, worker_lifecycle
 from scripts.lib import claude_flags, conf, installed_tools, models_registry, operation_deadline, script_prompts, session_folder
 from scripts.lib.agent_program import is_agent_process, is_claude_process as is_claude_process, is_codex_process as is_codex_process
 from scripts.lib.agent_scope import agents_slice, agent_scope_prefix
@@ -1301,6 +1301,8 @@ def child_environment(environment: dict[str, str]) -> dict[str, str]:
 def _pane_environment(environment: dict[str, str]) -> dict[str, str]:
     """The pane's terminal owns TERM and COLORTERM."""
     pane = {key: value for key, value in child_environment(environment).items() if key not in ("TERM", "COLORTERM")}
+    if identity := environment.get("STAFF_ID"):
+        pane["STAFF_ID"] = identity
     pane["HERDR_AGENT_PANE"] = "1"
     return pane
 
@@ -6313,13 +6315,13 @@ class _LivePanePlaces:
         launch_pane = environment.get("HERDR_PANE_ID", "")
         if not launch_pane or environment.get("TMUX_PANE"):
             return NotInHerdr()
-        placement = self.placement(pid, launch_pane, parent)
+        placement = self.process_placement(pid, launch_pane, parent)
         if isinstance(placement, UnprovedHerdrPlacement):
             return (HerdrPlace(self.session, launch_pane) if self.pane_list_status is _PaneListStatus.UNREADABLE
                     else NotInHerdr())
         return placement
 
-    def placement(self, pid: int, launch_pane: str, parent: Callable[[int], int]) -> ProcessPlacement:
+    def process_placement(self, pid: int, launch_pane: str, parent: Callable[[int], int]) -> ProcessPlacement:
         if self.pane_list_status is _PaneListStatus.UNREADABLE:
             return UnprovedHerdrPlacement(f"cannot read panes for herdr session {self.session}")
         if launch_pane in self.panes:
@@ -6478,7 +6480,7 @@ def _placement_in_session(pid: int, environment: Mapping[str, str], session: str
         return NotInHerdr()
     pane = environment.get("HERDR_PANE_ID", "")
     if pane:
-        return _live_pane_reader.get()(session).placement(pid, pane, parent)
+        return _live_pane_reader.get()(session).process_placement(pid, pane, parent)
     if any(environment.get(key) for key in ("HERDR_ENV", "HERDR_SESSION", "HERDR_SOCKET_PATH")):
         return UnprovedHerdrPlacement(f"process {pid} has herdr markers but no pane id")
     return NotInHerdr()
@@ -7193,10 +7195,19 @@ class ExistingPane:
     terminal: str
 
 
+class ConfiguredAccountEnvironment(Protocol):
+    @property
+    def ACCOUNT_LAUNCH_VARIABLES(self) -> frozenset[str]: ...
+
+    def configured_launch_environment(self, launch: member_launch.ConfiguredLaunch) -> dict[str, str]: ...
+
+
 def launch_agent(name: str, space: str, title: str, cwd: str, environment: dict[str, str],
                  kind: str, agent_arguments: list[str], opening: OpeningPrompt | NoOpeningPrompt,
                  timeout_ms: int, *, agent: str, unset_environment: frozenset[str] = NO_ENVIRONMENT_REMOVALS,
-                 reported_unknown: str = "") -> AgentLaunched | nix_env.Refused:
+                 reported_unknown: str = "",
+                 configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff = member_launch.LAUNCH_WITHOUT_STAFF
+                 ) -> AgentLaunched | nix_env.Refused:
     """Prove the start environment before creating a pane or starting an agent.
 
     herdr owns the executable selected by --kind. The pane carries the loaded
@@ -7210,7 +7221,7 @@ def launch_agent(name: str, space: str, title: str, cwd: str, environment: dict[
     if isinstance(prepared, nix_env.Refused):
         return prepared
     return launch_prepared_agent(name, NewTab(space, title), prepared, kind, agent_arguments, opening, timeout_ms,
-                                 agent=agent, reported_unknown=reported_unknown)
+                                 agent=agent, reported_unknown=reported_unknown, configured=configured)
 
 
 def agent_base_environment(environment: dict[str, str], unset_environment: frozenset[str]) -> dict[str, str]:
@@ -7308,7 +7319,9 @@ def launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane |
                           timeout_ms: int, *, agent: str, reported_unknown: str = "",
                           agent_name: str | AgentNameSource = AgentNameSource.MEMBER_REFERENCE,
                           codex: CodexConversations | CodexLaunchRead = CodexLaunchRead.CURRENT,
-                          client: Herdr | LaunchClientSource = LaunchClientSource.NEW) -> AgentLaunched:
+                          client: Herdr | LaunchClientSource = LaunchClientSource.NEW,
+                          configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff = member_launch.LAUNCH_WITHOUT_STAFF
+                          ) -> AgentLaunched:
     """Launch the prepared environment. Use agent for staff lookup and agent_name for the server name."""
     with reboot_lock():
         environment = {**prepared.env, "PYTHONPATH": startup_pythonpath(prepared.env.get("PYTHONPATH", ""))}
@@ -7317,36 +7330,17 @@ def launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane |
             prepared = codex_environment(prepared)
         return _launch_prepared_agent(name, destination, prepared, kind, agent_arguments, opening, timeout_ms,
                                       agent=agent, reported_unknown=reported_unknown, agent_name=agent_name,
-                                      codex=codex, client=client)
+                                      codex=codex, client=client, configured=configured)
 
 
 def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane | ExistingPane, prepared: PreparedAgentEnvironment,
                            kind: str, agent_arguments: list[str], opening: OpeningPrompt | NoOpeningPrompt,
                            timeout_ms: int, *, agent: str, reported_unknown: str,
                            agent_name: str | AgentNameSource, codex: CodexConversations | CodexLaunchRead,
-                           client: Herdr | LaunchClientSource) -> AgentLaunched:
+                           client: Herdr | LaunchClientSource,
+                           configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff) -> AgentLaunched:
     launched_at = datetime.now(timezone.utc)
     _check_agent_arguments(kind, agent_arguments)
-    if kind == "claude":
-        configuration = prepared.model_configuration
-        if not isinstance(configuration, models_registry.UnreadableLaunchModelConfiguration):
-            model_environment = (configuration.environment(prepared.env)
-                                 if isinstance(configuration, models_registry.LaunchModelConfiguration) else prepared.env)
-            agent_arguments = models_registry.claude_arguments(agent_arguments, model_environment)
-        try:
-            home = Path(prepared.env.get("HOME") or Path.home())
-            configured = prepared.env.get("CLAUDE_CONFIG_DIR")
-            if isinstance(destination, ForkTab):
-                target = ClaudeTrustFile((Path(configured) if configured else home) / ".claude.json")
-                trust_claude_launch(prepared.directory, target)
-                prepared = replace(prepared, env={**prepared.env, pane_launch.CLAUDE_FORK_NAME_ENV: destination.title})
-            elif isinstance(prepared.claude_home, pane_launch.ImplicitClaudeHome):
-                trust_claude_launch(prepared.directory, ClaudeTrustFile(prepared.claude_home.settings_file))
-            else:
-                trust_claude_launch(prepared.directory, Path(configured or home / ".claude"))
-        except HerdrFailure as error:
-            print(str(error), file=sys.stderr)
-            return AgentLaunched("", _without_prompt_transport(opening, launched_at, ClaudeTrustNotWritten(str(error))))
     session_id = ("" if isinstance(destination, ForkTab) else
                   next((agent_arguments[index + 1] for index, argument in enumerate(agent_arguments[:-1])
                         if argument in {"--resume", "--session-id", "resume"}), ""))
@@ -7364,9 +7358,14 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
                 session_id = owner.current_session
                 member = owner.id
                 folder_member = session_folder.member_for(owner, membership)
+                if (owner.kind != "session" and kind in ("claude", "codex")
+                        and isinstance(configured, member_launch.LaunchWithoutStaff)):
+                    configured = member_launch.configured_launch(owner.id, worker_family=kind)
             observed = (read_conversation(session_id, kind,
                         **({"codex": codex} if isinstance(codex, CodexConversations) else {}))
                         if session_id else StoppedConversation())
+        except member_launch.LaunchConfigurationRefused as error:
+            return AgentLaunched("", _without_prompt_transport(opening, launched_at, AgentNotStarted(str(error))))
         except (HerdrFailure, OSError, ValueError) as error:
             print(f"herdr {session_id}: live session evidence is unknown: {error}", file=sys.stderr)
         else:
@@ -7374,6 +7373,46 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
                 raise HerdrFailure(f"would start a second copy of running session {session_id}", "already_running")
             if isinstance(observed, UnknownConversation) and not reported_unknown:
                 conversation_note(observed)
+    if isinstance(configured, member_launch.ConfiguredLaunch):
+        accounts = cast(ConfiguredAccountEnvironment, cast(object, import_module("scripts.accounts.accounts")))
+
+        if configured.account.tool != kind:
+            return AgentLaunched("", _without_prompt_transport(opening, launched_at,
+                AgentNotStarted(f"{agent}: configured launch uses {configured.account.tool}")))
+        try:
+            selected = accounts.configured_launch_environment(configured)
+        except (OSError, ValueError) as error:
+            return AgentLaunched("", _without_prompt_transport(opening, launched_at, AgentNotStarted(str(error))))
+        env = {key: value for key, value in prepared.env.items() if key not in accounts.ACCOUNT_LAUNCH_VARIABLES}
+        env.update(selected)
+        if kind == "codex" and member:
+            env["STAFF_ID"] = member
+        unset = (prepared.unset_environment | accounts.ACCOUNT_LAUNCH_VARIABLES) - env.keys()
+        prepared = replace(prepared, env=env, unset_environment=frozenset(unset),
+                           claude_home=pane_launch.SelectedClaudeAccount.USE_SELECTION)
+        agent_arguments = [*configured.arguments(), *member_launch.without_settings(configured.account.tool, agent_arguments)]
+        if isinstance(opening, OpeningPrompt) and isinstance(opening.transcript, SessionTranscript) and kind == "claude":
+            opening = replace(opening, transcript=replace(opening.transcript, config_dir=Path(selected["CLAUDE_CONFIG_DIR"])))
+    if kind == "claude":
+        configuration = prepared.model_configuration
+        if not isinstance(configuration, models_registry.UnreadableLaunchModelConfiguration):
+            model_environment = (configuration.environment(prepared.env)
+                                 if isinstance(configuration, models_registry.LaunchModelConfiguration) else prepared.env)
+            agent_arguments = models_registry.claude_arguments(agent_arguments, model_environment)
+        try:
+            home = Path(prepared.env.get("HOME") or Path.home())
+            config_dir = prepared.env.get("CLAUDE_CONFIG_DIR")
+            if isinstance(destination, ForkTab):
+                target = ClaudeTrustFile((Path(config_dir) if config_dir else home) / ".claude.json")
+                trust_claude_launch(prepared.directory, target)
+                prepared = replace(prepared, env={**prepared.env, pane_launch.CLAUDE_FORK_NAME_ENV: destination.title})
+            elif isinstance(prepared.claude_home, pane_launch.ImplicitClaudeHome):
+                trust_claude_launch(prepared.directory, ClaudeTrustFile(prepared.claude_home.settings_file))
+            else:
+                trust_claude_launch(prepared.directory, Path(config_dir or home / ".claude"))
+        except HerdrFailure as error:
+            print(str(error), file=sys.stderr)
+            return AgentLaunched("", _without_prompt_transport(opening, launched_at, ClaudeTrustNotWritten(str(error))))
     terminal = ""
     if isinstance(destination, ForkTab):
         placed = client.open_tab("", destination.title, str(prepared.directory), prepared.env,

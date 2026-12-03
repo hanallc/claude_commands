@@ -4291,6 +4291,15 @@ class FixedFolderKeepAbsent:
     """This attempt has no keep file to clear."""
 
 
+def read_fixed_folder_keep(path: Path) -> KeptCopy | FixedFolderKeepAbsent:
+    """Read the keep reason for a fixed folder."""
+    try:
+        with build_folder_lock.open_folder_parent(path, path.parent, create=False) as directory:
+            return _read_kept_copy(path, directory)
+    except FileNotFoundError:
+        return FixedFolderKeepAbsent()
+
+
 @contextmanager
 def fixed_folder_cleanup_lease(path: Path, record: Path) -> Generator[HeldFixedFolderCleanup | FixedFolderKeepAbsent]:
     """Lock the exact folder of a saved attempt for cleanup."""
@@ -4318,13 +4327,6 @@ def fixed_folder_cleanup_lease(path: Path, record: Path) -> Generator[HeldFixedF
             yield HeldFixedFolderCleanup(path, directory)
         else:
             yield FixedFolderKeepAbsent()
-
-
-def clear_fixed_folder_keep(path: Path, record: Path) -> None:
-    """Clear the keep file after proof for its exact run."""
-    with fixed_folder_cleanup_lease(path, record) as lease:
-        if isinstance(lease, HeldFixedFolderCleanup):
-            lease.clear_keep()
 
 
 @contextmanager

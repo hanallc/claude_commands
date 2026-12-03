@@ -701,12 +701,14 @@ class MainPublishTests(PublicationTestCase):
 
     def test_remote_git_failure_returns_a_named_failure_after_a_successful_ssh_connection(self) -> None:
         repo = self.repository
-        _ = repo.ssh.write_text('#!/bin/sh\necho "pull refused" >&2\nprintf "rc=1\\n"\n')
-        outcome = main_publish.pull_mac(repo.checkout, ssh_program=str(repo.ssh))
-        self.assertIsInstance(outcome, main_publish.MacPullFailed)
-        if not isinstance(outcome, main_publish.MacPullFailed):
-            self.fail("a failed remote Git pull was treated as a completed pull")
-        self.assertIn("pull refused", outcome.reason)
+        for answer in ("rc=1\\n", "diagnostic\\rrc=0\\n", "rc=0\\nunexpected output\\n"):
+            with self.subTest(answer=answer):
+                _ = repo.ssh.write_text(f'#!/bin/sh\necho "pull refused" >&2\nprintf "{answer}"\n')
+                outcome = main_publish.pull_mac(repo.checkout, ssh_program=str(repo.ssh))
+                self.assertIsInstance(outcome, main_publish.MacPullFailed)
+                if not isinstance(outcome, main_publish.MacPullFailed):
+                    self.fail("a failed remote Git pull was treated as a completed pull")
+                self.assertIn("pull refused", outcome.reason)
 
     def test_stalled_mac_pull_returns_a_failure_with_both_output_streams(self) -> None:
         repo = self.repository
