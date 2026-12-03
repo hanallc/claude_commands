@@ -2214,6 +2214,11 @@ Run `verify.sh` with `--target hana-gpu` from the Hana checkout.
 ```
 
 The queue offers one Linux slot for Hana from `hana_gpu_repository`.
+The queue records the job and pinned target on the remote step.
+Without a recorded job, the queue uses the Verify verb or the request kind, in that order.
+Running shows the local preparation step on natedev while it has a reservation.
+After preparation releases the reservation, Running shows the repository, job and GPU machine.
+The held slot of the same run adds no row.
 
 - `check`, `build` and `doc` run `cargo check`, `cargo build` and `cargo doc` on the box.
 - `example` runs `cargo clippy` for the requested examples on the box.

@@ -871,6 +871,27 @@ class StaffTests(StaffCommandTestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({**production_lifecycle.wrap_branch_facts(unit), "branch": branch}))
 
+    def test_record_start_clears_only_the_exit_for_the_matching_session_and_generation(self) -> None:
+        runner = fixture_member("showrunner", name="runner")
+        unit = fixture_member("unit", name="started", parent=runner.id)
+        older_exit = staff.Exited("2000-01-01T00:00:00+00:00", "operator", "fixture")
+        later_exit = staff.Exited("2099-01-01T00:00:00+00:00", "operator", "fixture")
+        pid = os.getpid()
+        started = session_records.process_start(pid)
+        assert started
+        generation = staff.SessionProcessGeneration(pid, started)
+        proof = staff.ProvedSessionStart(unit.id, unit.current_session, generation)
+        held = staff.set_hold(unit.id, older_exit)
+        for stale in (replace(proof, native_id=staff.native_id(fixture_runtime_id("other session"))),
+                      replace(proof, process_generation=replace(generation, start="another generation"))):
+            staff.record_start(stale)
+            self.assertEqual(staff.by_id(unit.id), held)
+        staff.record_start(proof)
+        self.assertEqual(staff.by_id(unit.id), replace(held, exited=staff.Active()))
+        newer_hold = staff.set_hold(unit.id, later_exit)
+        staff.record_start(proof)
+        self.assertEqual(staff.by_id(unit.id), newer_hold)
+
     def test_local_producer_pause_writes_under_the_receiving_pause_lock(self) -> None:
         producer = fixture_member("producer", name="planner", worktree=staff.PresentWorktree("natedev", self.root))
         pause = staff.Paused("2026-11-24T08:31:00-08:00", "operator", "maintenance")

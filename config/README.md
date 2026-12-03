@@ -1021,6 +1021,11 @@ Capacity refusals and unsupported types select the next variant.
 After all regions refuse, a normal gate can use natedev.
 All regions use the same daily and monthly spend caps.
 
+`hana_gpu_runs_per_region` limits concurrent Hana GPU runs in each region. The default is one.
+`gpu_test_slots` in `build_admission.conf` limits the total Hana GPU claims.
+The queue applies the regional limit to Hana GPU runs with `--region`.
+`hana_gpu_spot_max_usd_per_hour` caps the Spot price at 0.25 USD per hour for each Hana GPU type.
+
 `deploy.py up --workload gates --approve-resources` updates the home stack and the regional gate stack.
 The home stack keeps the bucket and the global instance profile.
 The regional stack uses the default VPC and contains only gate network, launch, policy, and expiry resources.

@@ -5645,6 +5645,7 @@ async function saveListTag(key,edit,draft,undo){
 
 # Use the Python case-folding table for browser search.
 SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + page_frame.MOTION_SCRIPT + record_table.SCRIPT
+          + page_frame.LIST_ROW_TOGGLE_SCRIPT
           + review_legacy.SHOW_ALIAS_SCRIPT
           + review_page.REVIEW_FORM_SCRIPT
           + record_table.DATE_TIME_SCRIPT + '''(() => {
@@ -6453,7 +6454,9 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
   const form=shown.querySelector('[data-feedback-form]'),nextForm=incoming.querySelector('[data-feedback-form]');
   const answersChanged=form?.elements.change_read?.value!==nextForm?.elements.change_read?.value;
   const changesChanged=previous?.dataset.changesRevision!==next?.dataset.changesRevision;
-  if(!answersChanged && !changesChanged) return;
+  const itemChanged=inlineHost && snapshot.dataset.listCardVersion!==item.dataset.listCardVersion;
+  const replaceDetails=answersChanged || itemChanged;
+  if(!replaceDetails && !changesChanged) return;
   const deferForPark=()=>{
    if(!dateTimePickerOpen(shown)) return false;
    overlayParkRefreshes.add(item);
@@ -6469,7 +6472,6 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
     }));
   }
   if(!current() || !view.currentItemRequest(request) || deferForPark()) return;
-  const replaceDetails=answersChanged;
   const focused=document.activeElement;
   const readFocused=replaceDetails && focused===form?.querySelector('[value="read"]');
   const restoreFocus=(replaceDetails ? shown : previous)?.contains(focused) ? restoreFocusAfterRefresh() : null;
@@ -6481,11 +6483,13 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
     detail.replaceChildren(...incoming.childNodes);
     keepOpenLogs(detail);
     row.dataset.detailRevision=revision;
-    showListState(row,snapshot.dataset.state,snapshot.dataset.marks);
-    for(const name of ['unreadChange','changeAnswerTime','unreadAnswer','unreadDelivery']){
+    row.dataset.listCardVersion=snapshot.dataset.listCardVersion;
+    for(const name of ['unreadChange','changeAnswerTime','unreadAnswer','unreadDelivery','openQuestion',
+        'waitingForAnswer','openAsk','openFollowup','questionUpdate']){
      if(name in snapshot.dataset) row.dataset[name]=snapshot.dataset[name];
      else delete row.dataset[name];
     }
+    showListState(row,snapshot.dataset.state,snapshot.dataset.marks);
     syncUnread(row,null,snapshot.dataset.unread==='true',JSON.parse(snapshot.dataset.sortValues)[7]);
     installListDetail(row,view);
     return;
@@ -6723,7 +6727,9 @@ function bindStudioQuestion(item,card,form,view){
    if(studioLaterRequests.get(requestKey)===laterRequest) studioLaterRequests.delete(requestKey);
   };
   const submittedDraft=rememberReviewDraft(form,true);
-  const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();});
+  const closes=action==='answer' || action==='later';
+  const companions=closes && inlineHost && view===tableView ? [inlineHost] : [];
+  const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{companions});
   const resultItem=view===tableView ? item : rowIn(content,key);
   if(resultItem) tableView.startAction(resultItem);
   if(view!==tableView) view.startAction(item);
@@ -6760,8 +6766,10 @@ function bindStudioQuestion(item,card,form,view){
     hold.restore();
     saving--;
     view.preserveRecordRowTop(()=>{
-     if(saved && (action==='answer' || action==='later')) view.closeCard(key,{focusShow:true});
-     else if(form.isConnected){setCardSubmitting(form,false);form.syncSendLabels();}
+     if(saved && closes){
+      view.closeCard(key,{focusShow:true});
+      publishListItemClosed(view);
+     }else if(form.isConnected){setCardSubmitting(form,false);form.syncSendLabels();}
      view.applyAction();
     });
     if(saved && action==='question') void loadStudioQuestion(item,card,view);
@@ -7633,10 +7641,12 @@ function bindFeedbackForm(form,view=tableView){
    const changesParking=parks || action==='unpark' || scheduleWrite;
    const closeSavedCard=()=>{
     view.closeCard(key,{focusShow:parkForDelivery});
-    if(view===tableView) inlineHost?.dispatchEvent(new Event('list-item-closed'));
+    publishListItemClosed(view);
    };
    const focusUnpark=buttonAction==='unpark' && document.activeElement===unpark;
    const rejectsRepair=action==='not works';
+   const dismissInline=inlineHost && view===tableView &&
+    (parks || scheduleWrite || action==='works' || action==='remove' || action==='read' || rejectsRepair);
    const usesWords=action==='tell' || action==='question' || rejectsRepair;
    const saveAction=changesParking || action==='read' || action==='remove' || action==='works';
    const readReceiver=questionRead && words.value.trim() ? form.dataset.readReceiver : null;
@@ -7773,7 +7783,7 @@ function bindFeedbackForm(form,view=tableView){
     // The server saves Working when the Undo window ends, so the released row must not show Repaired again.
     if(undoEnded && rejectsRepair){stateBeforeRepair=item.dataset.state;showListState(item,'Working');}
     if(hidden || rejectsRepair) view.applyAction();
-   },{releaseAtUndoEnd:rejectsRepair});
+   },{releaseAtUndoEnd:rejectsRepair && !dismissInline,companions:dismissInline ? [inlineHost] : []});
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
     // The fading Undo message alone confirms a held, cleared Unpark.
@@ -7790,6 +7800,8 @@ function bindFeedbackForm(form,view=tableView){
      result.send_failure || 'Saved. The sender has not confirmed delivery.';
     const label='Item #'+row.dataset.number;
     const hiddenMessage=delivered ? undefined : label+': '+message;
+    if(dismissInline && hiddenMessage && !result.delivery_pending)
+     inlineHost.dispatchEvent(new CustomEvent('list-item-delivery-failed',{detail:hiddenMessage}));
     resultView.showActionResult(row,submission,label,{kind:'success',message,hiddenMessage});
    };
    const showSavedActionResult=result=>{
@@ -7807,14 +7819,22 @@ function bindFeedbackForm(form,view=tableView){
      return {row:card?.item ?? rowIn(content,key),resultView:card?.view ?? tableView};
     }
     const sync=()=>recordDetails(currentCard().row)?.querySelector('[data-feedback-form]')?.syncRepair?.();
-    sync();
-    const outcome=await pending.catch(error=>({error:error.message}));
-    const result=outcome.result ?? {not_fixed_receipt:{state:'accepted'},
-     send_failure:'Saved. '+(outcome.error || 'Delivery status is unavailable.')};
-    if(outcome.clearDraft) clearSentDraftFields(repair.payload.stamp,repair.payload.words);
-    sync();
-    const {row,resultView}=currentCard();
-    if(latestRequest() && row) showRepairDelivery(row,resultView,result,outcome.delivered);
+    if(dismissInline) inlineHost.setAttribute('data-repair-delivery-pending','');
+    try{
+     sync();
+     const outcome=await pending.catch(error=>({error:error.message}));
+     const result=outcome.result ?? {not_fixed_receipt:{state:'accepted'},
+      send_failure:'Saved. '+(outcome.error || 'Delivery status is unavailable.')};
+     if(outcome.clearDraft) clearSentDraftFields(repair.payload.stamp,repair.payload.words);
+     sync();
+     const {row,resultView}=currentCard();
+     if(latestRequest() && (row || dismissInline)) showRepairDelivery(row ?? item,resultView,result,outcome.delivered);
+    }finally{
+     if(dismissInline){
+      inlineHost.removeAttribute('data-repair-delivery-pending');
+      publishListItemIdle();
+     }
+    }
    };
    const reportReadFailure=error=>{
     const body=new URLSearchParams({row:key,keeper:data.get('keeper'),id:data.get('id'),
@@ -8008,7 +8028,8 @@ function bindFeedbackForm(form,view=tableView){
       installSavedListDetail(request,revision,text,undefined,view);
      }
      showSavedActionResult(result);
-     if(wasVisible && item.hidden && view.opened.has(key)){
+     if(dismissInline) closeSavedCard();
+     else if(wasVisible && item.hidden && view.opened.has(key)){
       const focus=document.activeElement;
       const inside=recordDetails(item).contains(focus);
       focusParkedAfterClose=focusUnpark && (inside || focus===document.body);
@@ -8166,6 +8187,7 @@ function bindFeedbackForm(form,view=tableView){
     }
     if(!stale && hadFocus && !item.hidden && document.activeElement===document.body)
      await view.rowSettled(item);
+    if(pendingRepairDelivery) void followRepairDelivery(pendingRepairDelivery);
     saving--;pageRefresh.changed();
     if(hadFocus){
      document.removeEventListener('focusin',trackFocus);
@@ -8182,7 +8204,6 @@ function bindFeedbackForm(form,view=tableView){
     refreshAfterListSave(latestRequest() && (refreshListToken || refreshQuestionUpdate || linkedAnswerChanged || refreshRefusal && view!==tableView || changesPriority || action==='remove' || stale || Boolean(view.deliveryRequest()) ||
       (saved && (changesParking || item.dataset.waitingForAnswer!=='true')) ||
       (!saved && (refused && asksQuestion || !refused && (parkingReceipt || action==='remove')))));
-    if(pendingRepairDelivery) void followRepairDelivery(pendingRepairDelivery);
    }
   };
   form.submitFollowupAfterUpdate=()=>{
@@ -8588,8 +8609,8 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  let beforeApply=pauseForTyping();
  if(beforeApply) await beforeApply;
  if(!current()) return;
- const titleEditor=document.querySelector(':is([data-title-editor],[data-description-editor]):not([hidden])');
- const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,()=>saving>0 || Boolean(titleEditor));
+ const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,
+  ()=>inlineHost ? listItemHasWork() : saving>0 || listEditorOpen());
  if(newer || saving) return newer;
  const freshEtag=page?.querySelector('[data-page-status]')?.dataset.studioEtag;
  let rows;
@@ -8599,19 +8620,26 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(fresh) decodeListKeys(fresh);
  if(listOverlayBlocksRefresh()){
   const {item,view}=activeListCard;
-  const snapshot=fresh && item && rowIn(fresh,item.dataset.key);
-  if(!snapshot) return;
+  if(!item) return;
+  const revision=item.dataset.detailRevision;
+  const overlayCurrent=()=>current() && !saving && view.openItem===item &&
+   item.dataset.detailRevision===revision && !listEditorOpen(item);
+  let snapshot=fresh && rowIn(fresh,item.dataset.key);
+  if(!snapshot && inlineHost){
+   try{snapshot=await readListRow(item.dataset.key,signal);}catch(_){return;}
+  }
+  if(!snapshot || !overlayCurrent()) return;
   // The table carries no detail, so load the overlay item's detail before the compare.
   if(!recordDetails(snapshot).firstElementChild){
    if(snapshot.dataset.listCardVersion===item.dataset.listCardVersion) return;
    try{recordDetails(snapshot).innerHTML=await readListDetail(snapshot.dataset.key,snapshot.dataset.listCardVersion);}
    catch(_){return;}
-   if(!current()) return;
+   if(!overlayCurrent()) return;
   }
-  await refreshListOverlay(item,view,{snapshot,current});
+  await refreshListOverlay(item,view,{snapshot,current:overlayCurrent});
   return;
  }
- const held=()=>newer || saving || document.querySelector(':is([data-title-editor],[data-description-editor]):not([hidden])') ||
+ const held=()=>newer || saving || listEditorOpen() ||
   document.querySelector('.list-schedule-dialog[open]') ||
   parkPickerBlocksRefresh() || listOverlayBlocksRefresh() ||
   (!_supersede && document.activeElement?.closest('[data-studio-question-card]') &&
@@ -8752,7 +8780,7 @@ const reviewMotion=createCardMotion(()=>content);
 const listHost=window.frameElement?.matches('iframe[data-console-page="list"],iframe[data-console-page="studio"]')
  ? window.frameElement : null;
 let activeReview,activeListCard,refreshingReview=false;
-const savedReviews=new Set(),returnedReviews=[],linkedReviewDrafts=new Map();
+const savedReviews=new Set(),returnedReviews=[],linkedReviewDrafts=inlineHost?.itemReviewDrafts ?? new Map();
 const latestListRequests=new Map();
 function showListReadFailure(notice,draft){
  if(!draft?.listRead || latestListRequests.get(draft.request.key)!==draft.request) return;
@@ -8858,8 +8886,16 @@ function hideReviewCard(card){
 function reopenReturnedReview(){
  if(!activeReview && !activeListCard && returnedReviews.length) showReviewCard(returnedReviews.shift());
 }
+function listEditorOpen(scope=document){
+ return Boolean(scope.querySelector(':is([data-title-editor],[data-description-editor]):not([hidden])'));
+}
 function listItemHasWork(){
- return Boolean(saving || undoItems.size || reviewDialog.querySelector('iframe[data-saving]'));
+ return Boolean(saving || undoItems.size || linkedReviewDrafts.size ||
+  inlineHost?.hasAttribute('data-repair-delivery-pending') ||
+  reviewDialog.querySelector('iframe[data-saving]') || listEditorOpen() || pageHoldsInput());
+}
+function publishListItemClosed(view){
+ if(view===tableView) inlineHost?.dispatchEvent(new Event('list-item-closed'));
 }
 function publishListItemIdle(){
  if(inlineHost?.hidden && !listItemHasWork()) inlineHost.dispatchEvent(new Event('list-item-idle'));
@@ -8983,8 +9019,20 @@ function nameOverlayFields(item){
  }
 }
 
-function showListCard(link,key){
- const source=rowIn(content,key);
+async function readListRow(key,signal=listRequestSignal()){
+ const query=new URLSearchParams({item:key,detail:'row'});
+ const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal});
+ if(response.status===404) return null;
+ if(!response.ok) throw new Error('The List item is unavailable.');
+ const page=new DOMParser().parseFromString(await response.text(),'text/html');
+ const list=page.querySelector('[data-list]');
+ if(!list) throw new Error('The page has no list.');
+ decodeListKeys(list);
+ return rowIn(list,key);
+}
+
+async function showListCard(link,key){
+ let source=rowIn(content,key),unavailable=false;
  if(!activeListCard){
   if(activeReview) return;
   pageRefresh.abandon();
@@ -8997,6 +9045,18 @@ function showListCard(link,key){
  card.item=null;
  card.view=null;
  reviewTitle.textContent=link.textContent;
+ reviewClose.disabled=false;
+ if(!reviewDialog.open) showListReviewDialog();
+ reviewClose.focus({preventScroll:true});
+ if(!source && inlineHost){
+  const status=document.createElement('p');
+  status.role='status';
+  status.textContent='Loading the item…';
+  listOverlay.append(status);
+  try{source=await readListRow(key);}catch(_){unavailable=true;}
+  if(activeListCard!==card || !status.isConnected) return;
+  status.remove();
+ }
  if(source){
   const item=source.cloneNode(true),detail=recordDetails(item);
   const openDetails=source.openDetails;
@@ -9014,8 +9074,7 @@ function showListCard(link,key){
   item.querySelector('[data-detail]').hidden=false;
   item.querySelector('.list-row').classList.add('open');
   const toggle=item.querySelector('.list-toggle');
-  toggle.setAttribute('aria-expanded','true');
-  toggle.setAttribute('aria-label','Hide item '+item.dataset.number);
+  setListRowToggle(toggle,true,'Hide item '+item.dataset.number);
   toggle.addEventListener('click',()=>closeListCard());
   const table=document.createElement('table');
   table.setAttribute('aria-label',link.textContent);
@@ -9032,13 +9091,10 @@ function showListCard(link,key){
   const notice=document.createElement('p');
   notice.role='status';
   const number=key.match(/\/L([1-9]\d*)$/)?.[1];
-  notice.textContent=number ? 'Item #'+number+' is not on the List' : 'The List item is unavailable.';
+  notice.textContent=!unavailable && number ? 'Item #'+number+' is not on the List' : 'The List item is unavailable.';
   listOverlay.append(notice);
  }
- reviewClose.disabled=false;
- if(!reviewDialog.open) showListReviewDialog();
  placeUndoNotices();
- reviewClose.focus({preventScroll:true});
 }
 function studioReviewCard(link,row){
  const marked=link.hasAttribute('data-list-review-card');
@@ -9534,7 +9590,7 @@ document.addEventListener('click',event=>{
  if(!row) return;
  if(link.hasAttribute('data-list-linked-card')){
   const key=new URLSearchParams(link.hash.slice(1)).get('item');
-  if(key){event.preventDefault();showListCard(link,key);}
+  if(key){event.preventDefault();void showListCard(link,key);}
   return;
  }
  const href=studioReviewCard(link,row);
@@ -9611,6 +9667,7 @@ content.addEventListener('keydown',event=>{
  event.preventDefault();
  tableView.closeCard(item.dataset.key);
  tableView.apply();
+ publishListItemClosed(tableView);
 });
 addEventListener('popstate',tableView.restorePlace);
 addEventListener('hashchange',tableView.restorePlace);

@@ -664,16 +664,22 @@ def gpu_claim_pending(target: str, claim_id: str) -> bool:
     return any(held.record['claim_id'] == claim_id for held in claim_state.read_claims(claim_state.state_paths(target)))
 
 
+def gpu_claim_limit() -> int:
+    from scripts.lib import conf
+
+    return conf.read_or_repository('build_admission', missing_keys_from_repository=True).whole('gpu_test_slots')
+
+
 def read_gpu_evidence(transport: HanaGpuNextestTransport, key: placement.HostEvidenceKey,
                       request: HanaEvidenceRequest, *, configuration: conf.ConfigRead | None = None
                       ) -> placement.FreshHostEvidence:
     """Publish exact adopted claims and retain any unconfirmed GPU cleanup."""
     import time
     from scripts.aws_target import gpu_size_trial
+    from scripts.aws_target.gate_pin import Pinned
     from scripts.build_hold.owning_session import NoOwningSession, OwningSession
     from scripts.build_queue import placement
     from scripts.buildlog import store
-    from scripts.lib import process_start
     from scripts.mac_test import claim_state, eligibility, mac_test
 
     destination = key.destination
@@ -689,22 +695,20 @@ def read_gpu_evidence(transport: HanaGpuNextestTransport, key: placement.HostEvi
     paths = claim_state.state_paths(destination.target)
     adopted: list[placement.AdoptedProviderClaim] = []
     cleanup: list[placement.RetainedCleanupClaim] = []
+    claim_regions: list[tuple[str, Pinned]] = []
     reconcile_trials: set[str] = set()
     with claim_state.locked(paths.lock):
-        for held in claim_state.read_claims(paths):
+        claims = gpu_size_trial.live_gpu_claims(paths)
+        for held in claims:
             record = held.record
-            running = process_start.process_start(record['pid'])
-            holder_ended = (not isinstance(running, process_start.Unreadable)
-                            and running != process_start.Started(record['proc_start']))
             cleanup_pending = record.get('cleanup_pending')
-            if holder_ended and (not cleanup_pending or gpu_size_trial.assigned_gpu_cleanup_confirmed(record['claim_id'])):
-                held.path.unlink()
-                continue
             reference = placement.ProviderClaimReference('ssh', destination.target, held.scope,
                 record['claim_id'], record['episode'], record['attempt'])
+            if region := record.get('gpu_region_pin', record.get('gpu_region', '')):
+                claim_regions.append((reference.claim_id, Pinned(region)))
             if cleanup_pending:
                 cleanup.append(placement.RetainedCleanupClaim(reference, 'Hana GPU cleanup is pending'))
-                if holder_ended:
+                if gpu_size_trial.gpu_claim_owner_ended(record):
                     reconcile_trials.add(record['claim_id'])
             elif 'remote_host' in record:
                 sid = record['submitting_session']
@@ -717,9 +721,10 @@ def read_gpu_evidence(transport: HanaGpuNextestTransport, key: placement.HostEvi
     if isinstance(policy, placement.AllowedHost):
         if not isinstance(mac_test.blocking_claim_block(paths, request.constraints.session), mac_test.NoMacBlock):
             policy = placement.TemporaryExclusion('blocked')
-        elif cleanup or any(claim.reference.episode != request.episode for claim in adopted):
+        elif any(held.record.get('cleanup_pending') and not held.record.get('gpu_region') for held in claims):
             policy = placement.TemporaryExclusion('busy')
-    return placement.FreshHostEvidence(key, time.time(), generation, policy, tuple(adopted), tuple(cleanup))
+    return placement.HanaGpuHostEvidence(key, time.time(), generation, policy, tuple(adopted), tuple(cleanup),
+        claim_regions=tuple(claim_regions))
 
 
 def gpu_command_generation(command: tuple[str, ...]) -> str:
@@ -765,6 +770,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
     import time
 
     from scripts.aws_target import gpu_size_trial
+    from scripts.aws_target.gate_pin import Pinned
     from scripts.build_queue import admission_client, admission_protocol as wire, placement
     from scripts.build_targets import target_config
     from scripts.buildlog import store, treekey
@@ -797,12 +803,14 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
     if not isinstance(process, process_start.Started):
         raise ValueError('The Hana GPU claim holder is unavailable')
     holder = placement.ClaimHolderIdentity(store.host_name(), pid, process.start)
+    region_pin = pin.region.value if isinstance(pin.region, Pinned) else ''
     record: claim_state.RemoteJobClaim = {
         'claim_id': claim_id, 'episode': assignment.episode, 'attempt': assignment.attempt,
         'submitting_session': claim_state.session_id(assignment.session), 'pid': holder.pid,
         'proc_start': holder.start_time, 'what': f'Hana GPU {kind}', 'worktree': str(repo),
         'since': datetime.now(UTC).isoformat(), 'repo_name': scope.name, 'repo_key': scope.key,
         'slot': 1, 'remote_host': transport.host, 'instance_generation': gpu_command_generation(command),
+        'gpu_region': region_pin, 'gpu_region_pin': region_pin,
     }
 
     def check_step() -> tuple[str, ...]:
@@ -841,8 +849,17 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
             source_changed = True
             raise ValueError('The caller source changed during capture')
         with claim_state.locked(paths.lock):
-            if claim_state.read_claims(paths):
-                raise ValueError('The Hana GPU slot is busy')
+            claims = gpu_size_trial.live_gpu_claims(paths)
+            if any(held.record['claim_id'] == claim_id for held in claims):
+                raise ValueError('This Hana GPU claim already exists')
+            if record['gpu_region'] and record['gpu_region'] in gpu_size_trial.full_gpu_regions(claims, claim_id):
+                raise ValueError(f"The Hana GPU region {record['gpu_region']} is busy")
+            if len(claims) >= gpu_claim_limit():
+                raise ValueError('All Hana GPU claims are in use')
+            if any('gpu_region' not in held.record for held in claims):
+                raise ValueError('An earlier Hana GPU claim has no saved region')
+            if any(held.path == path for held in claims):
+                path = path.with_name(f'{path.stem}.{claim_id}.json')
             write_text_atomic(path, json.dumps(record) + '\n')
             claimed = True
         deadline = time.monotonic() + conf.read(transport.settings).number('api_timeout_s')
@@ -872,6 +889,8 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
         try:
             with claim_state.locked(paths.lock):
                 current = claim_state.read_run(path)
+                if not isinstance(current, claim_state.NoRun) and 'gpu_region' in current:
+                    record['gpu_region'] = current['gpu_region']
                 service_started = current != record
                 cleanup_confirmed = (current == dict(record, cleanup_pending=True)
                                      and gpu_size_trial.assigned_gpu_cleanup_confirmed(claim_id))

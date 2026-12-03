@@ -6,6 +6,7 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Literal
 
+from scripts.aws_target.gate_pin import UNPINNED, Pinned, Unpinned
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.mac_test.claim_state import ClaimScope
@@ -387,6 +388,7 @@ class PlacementConstraints:
     selection: HostSelection = ConfiguredOrder()
     command_kind: CommandKind | CommandKindNotSent = CommandKindNotSent()
     cargo_folder: CargoFolder | NoCargoFolder = NoCargoFolder()
+    hana_gpu_region: Pinned | Unpinned = UNPINNED
 
 
 @dataclass(frozen=True)
@@ -557,6 +559,13 @@ class FreshHostEvidence:
     holder: ResourceHolder = ResourceHolderUnknown()
     provider_diagnostic: BusyProviderDiagnostic | NoProviderDiagnostic = NO_PROVIDER_DIAGNOSTIC
     probe_answered: bool = field(default=False, kw_only=True)
+
+
+@dataclass(frozen=True)
+class HanaGpuHostEvidence(FreshHostEvidence):
+    """The Hana GPU claim IDs and their current regions."""
+
+    claim_regions: tuple[tuple[str, Pinned], ...] = ()
 
 
 @dataclass(frozen=True)
