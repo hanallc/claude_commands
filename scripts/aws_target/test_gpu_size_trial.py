@@ -3176,6 +3176,30 @@ sys.exit(status)
         self.assertEqual(self.fake.instances[instance], 'running')
         self.assertFalse((wrong_folder / 'run-error.json').exists())
 
+    def test_standalone_run_refuses_a_manifest_that_names_another_folder(self) -> None:
+        trial.write_json(self.folder / 'manifest.json', {**self.fake.manifest, 'trial': 'other-trial'})
+        reason = 'The trial folder name differs from the manifest'
+
+        with self.subTest(entry='service'):
+            service = mock.Mock(return_value=0)
+            with self.assertRaisesRegex(ValueError, reason):
+                _ = trial.start_service(self.folder, self.state, self.settings, service)
+            service.assert_not_called()
+
+        with self.subTest(entry='worker'):
+            args = ['--worker', str(self.folder), '--directory', str(self.state), '--settings', str(self.settings)]
+            with (mock.patch.object(cloud_gate, 'GateWorker', return_value=self.worker.gates),
+                  mock.patch.object(trial, 'gate_deployment', return_value=self.deployment),
+                  mock.patch.object(trial.GpuTrialWorker, 'run_trial') as run_trial,
+                  redirect_stderr(StringIO()) as errors):
+                status = trial.online_main(args)
+            run_trial.assert_not_called()
+            self.assertEqual(status, 1)
+            self.assertIn(reason, errors.getvalue())
+
+        self.assertEqual(self.book.read_snapshot().gate_reservations, [])
+        self.assertEqual(self.fake.events, [])
+
     def test_worker_keeps_a_payload_file_it_did_not_create(self) -> None:
         payload = self.folder / 'payload.tar'
         _ = payload.write_bytes(b'fixture pre-existing payload')

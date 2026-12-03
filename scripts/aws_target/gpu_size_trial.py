@@ -614,10 +614,14 @@ def require_cleanup_trial(folder: Path, trial_id: str, *, allow_unreadable_recor
     raise ValueError(reason)
 
 
-def cleanup_trial_id(folder: Path) -> str:
-    trial_id = ledger.text(read_json(folder / 'manifest.json'), 'trial')
+def require_trial_folder_name(folder: Path, trial_id: str) -> None:
     if trial_id != folder.name:
         raise ValueError('The trial folder name differs from the manifest')
+
+
+def cleanup_trial_id(folder: Path) -> str:
+    trial_id = ledger.text(read_json(folder / 'manifest.json'), 'trial')
+    require_trial_folder_name(folder, trial_id)
     require_cleanup_trial(folder, trial_id, allow_unreadable_record=True)
     return trial_id
 
@@ -1383,17 +1387,16 @@ def start_service(folder: Path, directory: Path, settings_path: Path,
                   execute: Callable[[Sequence[str]], int], *, assigned: bool = False) -> int:
     folder = host_trial_folder(folder)
     with held_trial(folder):
-        manifest = validate_prepared(folder).fields
-        trial = ledger.text(manifest, 'trial')
+        prepared = validate_prepared(folder)
+        trial = prepared.identity.trial_id
+        require_trial_folder_name(folder, trial)
         arguments = ['--worker', str(folder), '--directory', str(directory), '--settings', str(settings_path)]
         if assigned:
-            if trial != folder.name:
-                raise ValueError('The Hana GPU service does not match its assigned trial')
             arguments.append('--assigned')
         command = cloud_gate.service_command('scripts.aws_target.gpu_size_trial', arguments, gpu_service_name(trial))
         if assigned and 'BUILD_TARGETS_STATE_DIR' in os.environ:
             command.insert(1, f'--setenv=BUILD_TARGETS_STATE_DIR={target_config.build_targets_state_root()}')
-        if isinstance(nextest_request(manifest), HanaGpuRequest):
+        if isinstance(nextest_request(prepared.fields), HanaGpuRequest):
             command = ['--working-directory=' + str(ROOT) if arg.startswith('--working-directory=') else arg
                        for arg in command]
         return execute(command)
@@ -2271,6 +2274,7 @@ class GpuTrialWorker:
         with held_trial(folder), ExitStack() as controller:
             prepared = validate_prepared(folder)
             trial_id = prepared.identity.trial_id
+            require_trial_folder_name(folder, trial_id)
             mode = nextest_request(prepared.fields)
             lock_directory = self.gates.book.directory / 'gpu-size-trial'
             require_cleanup_trial(folder, trial_id)
