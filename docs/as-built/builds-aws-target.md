@@ -1119,6 +1119,13 @@ The repository visibility and `clone_url` stay in place until an AWS gate proof 
 The controller packs the candidate commit and the captured `origin/main` commit with the objects in their trees.
 The pack contains no older commits or objects found only in older trees.
 The scaler uploads the pack once to the home bucket alongside the request and guest program.
+The pack upload timeout is the greater of `api_timeout_s` and the pack size in MiB divided by `source_upload_min_mib_per_s`.
+The default rate of 0.25 MiB/s gives a 20 MiB pack an 80-second timeout.
+The host-wide lock in the build-targets state folder allows one source pack upload at a time.
+The other inputs upload in parallel with their usual timeout.
+The pack upload timeout starts after the scaler takes the lock.
+The scaler skips the pack upload if the request expires before it can start.
+After the uploads, the scaler checks the launch deadline and the remaining run budget before it sends the launch request.
 Each launch region receives a signed GET and the expected SHA-256.
 The launch journal keeps the client token, instance type, and other launch metadata.
 The worker saves the AWS `LaunchTime` in epoch seconds as `launched_at` in `launch.json` with the instance ID.

@@ -66,13 +66,14 @@ from scripts.copies import copies
 from scripts.lib import atomic_file, conf, limit_stops, process_stop
 from scripts.lib.build_steps import CLAIM_FAILURE_SUFFIX, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS
 from scripts.lib.checkout_test_support import copy_runtime, write_stdlib_tool
-from scripts.lib.file_lock import LockResult
+from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.git_test_support import commit_repository
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.fork_test_support import forked_main
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.process_group import send_process_group
 from scripts.lib.process_start import Gone, Started, Unreadable, process_start
+from scripts.lib.sizes import MIB
 from scripts.build_hold.build_hold_test_support import IsolatedBuildHoldTest, invoke_hold, write_holder
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession, owning_session
 from scripts.build_queue import admission_records, queue_evidence, remote_use
@@ -828,7 +829,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         super().setUp()
         # A limit stop line goes to the fixture state folder, never to the live record.
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"BUILDLOG_DIR": str(self.root / "buildlog"),
-                                                                      "XDG_STATE_HOME": str(self.root / "state-home")})))
+            "XDG_STATE_HOME": str(self.root / "state-home"), "BUILD_TARGETS_STATE_DIR": str(self.root / "build-targets")})))
         override_fixture_settings(self.root / "gate.conf", "gate_time_limit_factor=2")
         override_fixture_settings(self.root / "test_times.conf", "slowest.claude_commands.runs=3\ngate_failure_log_kib=4")
         # The fixture keeps two sizes, so the shipped type list can change without these cases.
@@ -2161,6 +2162,120 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         saved = (self.folder / 'launch.json').read_text()
         self.assertNotIn('X-Amz-Signature=', saved)
         self.assertNotIn('UserData', saved)
+
+    def copy_source_upload_attempt(self, attempt: str) -> tuple[Path, dict[str, object]]:
+        folder = self.root / attempt
+        folder.mkdir()
+        _ = (folder / gate_source.SOURCE_ARCHIVE).write_bytes((self.folder / gate_source.SOURCE_ARCHIVE).read_bytes())
+        request = {**self.request, 'attempt': attempt}
+        cloud_gate.save(folder / 'request.json', request)
+        return folder, request
+
+    def test_current_files_upload_uses_its_size_to_set_the_timeout(self) -> None:
+        self.current_files_fixture()
+        self.configure_gate('# range: 0.001..\nsource_upload_min_mib_per_s=0.25')
+        timeouts: dict[str, object] = {}
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            self.assertIn('put-object', arguments)
+            key = arguments[arguments.index('--key') + 1]
+            timeouts[key] = options['timeout']
+            if key.startswith('source/'):
+                return subprocess.CompletedProcess(arguments, 1, '', 'The fixture stops after the upload')
+            return self.fake(arguments, **options)
+
+        for size, timeout in ((20, 80), (1, 30)):
+            with self.subTest(mib=size):
+                attempt = f'pack-{size}'
+                folder, request = self.copy_source_upload_attempt(attempt)
+                with (folder / gate_source.SOURCE_ARCHIVE).open('wb') as archive:
+                    _ = archive.truncate(size * MIB)
+                worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 30, execute=transport), self.book,
+                    self.settings, folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+                self.assertEqual(worker.execute(folder, request, self.deployment),
+                                 {'status': 'fallback', 'reason': 'The fixture stops after the upload'})
+                self.assertEqual(timeouts[f'source/{attempt}.pack'], timeout)
+                self.assertEqual(timeouts[f'requests/{attempt}.json'], 30)
+                self.assertEqual(timeouts[f'requests/{attempt}.guest.py'], 30)
+
+    def test_current_files_uploads_serialize_across_workers(self) -> None:
+        self.current_files_fixture()
+        folder, request = self.copy_source_upload_attempt('second')
+        lock_path = self.root / 'build-targets' / cloud_gate.GATE_SOURCE_UPLOAD_LOCK
+        lock_path.parent.mkdir()
+        lock_path.touch()
+        lock_inode = lock_path.stat().st_ino
+        flock = fcntl.flock
+        first_started = threading.Event()
+        release_first = threading.Event()
+        second_checked = threading.Event()
+        order: list[str] = []
+
+        def observe_lock(file: int | TextIO, operation: int) -> None:
+            try:
+                flock(file, operation)
+            except BlockingIOError:
+                if os.fstat(file if isinstance(file, int) else file.fileno()).st_ino == lock_inode:
+                    second_checked.set()
+                raise
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'source/attempt.pack' in arguments:
+                order.append('first starts')
+                first_started.set()
+                self.assertTrue(release_first.wait(TEST_HANG_GUARD_SECS))
+                order.append('first ends')
+            elif 'source/second.pack' in arguments:
+                order.append('second starts')
+                second_checked.set()
+                order.append('second ends')
+            else:
+                return self.fake(arguments, **options)
+            return subprocess.CompletedProcess(arguments, 1, '', 'The fixture stops after the upload')
+
+        def run(attempt_folder: Path, attempt_request: dict[str, object]) -> dict[str, object]:
+            worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 30, execute=transport), self.book,
+                self.settings, attempt_folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+            return worker.execute(attempt_folder, attempt_request, self.deployment)
+
+        with (mock.patch.object(fcntl, 'flock', side_effect=observe_lock), ThreadPoolExecutor(max_workers=2) as pool):
+            first = pool.submit(run, self.folder, self.request)
+            try:
+                self.assertTrue(first_started.wait(TEST_HANG_GUARD_SECS))
+                second = pool.submit(run, folder, request)
+                self.assertTrue(second_checked.wait(TEST_HANG_GUARD_SECS))
+            finally:
+                release_first.set()
+            for job in (first, second):
+                self.assertEqual(job.result(timeout=TEST_HANG_GUARD_SECS),
+                                 {'status': 'fallback', 'reason': 'The fixture stops after the upload'})
+        self.assertEqual(order, ['first starts', 'first ends', 'second starts', 'second ends'])
+
+    def test_small_inputs_upload_in_parallel_while_the_source_pack_lock_is_held(self) -> None:
+        self.current_files_fixture()
+        self.request['expires'] = int(self.now) + 1
+        cloud_gate.save(self.folder / 'request.json', self.request)
+        lock_path = self.root / 'build-targets' / cloud_gate.GATE_SOURCE_UPLOAD_LOCK
+        lock_path.parent.mkdir()
+        inputs_ready = threading.Barrier(2, timeout=TEST_HANG_GUARD_SECS)
+        keys: list[str] = []
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'put-object' in arguments:
+                key = arguments[arguments.index('--key') + 1]
+                keys.append(key)
+                if key.startswith('requests/'):
+                    _ = inputs_ready.wait()
+            return self.fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 30, execute=transport), self.book,
+            self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+        with exclusive(lock_path):
+            outcome = worker.execute(self.folder, self.request, self.deployment)
+        self.assertCountEqual(keys, ['requests/attempt.json', 'requests/attempt.guest.py'])
+        self.assertEqual(outcome, {'status': 'fallback', 'reason': 'The gate request expired before the source pack upload'})
+        self.assertEqual(self.fake.launches, [])
+        self.assertIsInstance(self.book.read_snapshot().gate_reservations[0].state, ledger.GateAbsent)
 
     def test_current_files_launch_refuses_while_teardown_has_the_lock(self) -> None:
         from scripts.aws_target.controller_lock import account_stack_lock

@@ -53,7 +53,8 @@ from scripts.lib import conf
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.lib.process_start import process_start, Started, Unreadable
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
-from scripts.lib.file_lock import LockResult, exclusive
+from scripts.lib.file_lock import LockResult, exclusive, exclusive_within
+from scripts.lib.sizes import MIB
 from scripts.build_queue import admission_records
 from scripts.production import affected_modules
 from scripts.production.gate_modules import GateRefused, is_test_module
@@ -135,6 +136,7 @@ NO_GATE_RUN_TIME_VARIANT = 'Every gate variant has a recent expiry or a median b
 # The downloaded box result; outcome.json names this file and holds no second copy.
 RESULT_FILE = 'remote-result.json'
 GATE_REQUEST_EXPIRED_BEFORE_LAUNCH = 'The gate request expired before launch'
+GATE_SOURCE_UPLOAD_LOCK = 'cloud-gate-source-upload.lock'
 
 
 class LogUploadFailed(ValueError):
@@ -892,13 +894,25 @@ class GateWorker:
         """Use the saved bills; a gate makes no Cost Explorer read, so the hourly refresh is the only paid read."""
         _ = self.book.saved_charges(self.settings_path)
 
-    def upload(self, bucket: str, key: str, path: Path) -> None:
-        _ = self.api.call('put-object', '--bucket', bucket, '--key', key, '--body', str(path), service='s3api')
+    def upload(self, bucket: str, key: str, path: Path, *, expires: int) -> None:
+        timeout = self.api.timeout_s
+        with ExitStack() as upload:
+            if path.name == gate_source.SOURCE_ARCHIVE:
+                values = conf.read_or_repository('cloud_gate', missing_keys_from_repository=True)
+                rate = values.number('source_upload_min_mib_per_s')
+                timeout = max(timeout, path.stat().st_size / MIB / rate)
+                state = target_config.build_targets_state_root()
+                state.mkdir(parents=True, exist_ok=True)
+                access = upload.enter_context(exclusive_within(state / GATE_SOURCE_UPLOAD_LOCK, expires - self.clock()))
+                if access is LockResult.BUSY or self.clock() >= expires:
+                    raise ValueError('The gate request expired before the source pack upload')
+            _ = self.api.call('put-object', '--bucket', bucket, '--key', key, '--body', str(path),
+                              service='s3api', timeout_s=timeout)
 
-    def upload_all(self, bucket: str, uploads: Sequence[tuple[str, Path]]) -> None:
-        """Write the launch inputs at the same time; the box reads them only after run-instances."""
+    def upload_all(self, bucket: str, uploads: Sequence[tuple[str, Path]], *, expires: int) -> None:
+        """Upload launch inputs in parallel while the source pack waits for its lock."""
         with ThreadPoolExecutor(max_workers=max(1, len(uploads))) as pool:
-            writes = [pool.submit(self.upload, bucket, key, path) for key, path in uploads]
+            writes = [pool.submit(self.upload, bucket, key, path, expires=expires) for key, path in uploads]
         for write in writes:
             write.result()
 
@@ -1513,7 +1527,7 @@ class GateWorker:
                                 save(path, launch)
                             self.book.require_gate_launchable(attempt)
                             sent_at = self.clock()
-                            if sent_at > latest_launch:
+                            if sent_at >= expires or sent_at > latest_launch:
                                 if earlier_call_may_have_launched:
                                     record_lifetime_stop(request, 'launch refused')
                                     return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
@@ -1632,7 +1646,7 @@ class GateWorker:
                     timings = folder / 'module_seconds.json'
                     _ = timings.write_text(json.dumps(seconds, sort_keys=True))
                     uploads.append(('requests/' + attempt + '.module_seconds.json', timings))
-                self.upload_all(bucket, uploads)
+                self.upload_all(bucket, uploads, expires=ledger.instant(request, 'expires'))
         return self.launch(folder, request, deployment)
 
     def execute(self, folder: Path, request: dict[str, object], deployment: dict[str, object]) -> dict[str, object]:
