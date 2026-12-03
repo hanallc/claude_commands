@@ -7,17 +7,19 @@ import io
 import json
 import math
 import os
+import select
 import shlex
 import signal
 import subprocess
 import sys
+import time
 import unittest
 from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast, override
-from unittest.mock import ANY, Mock, call, patch
+from unittest.mock import ANY, MagicMock, Mock, call, patch
 
 from scripts.agents import (
     pane_record, remote, restart, restart_support, shutdown, shutdown_record, stop_resume, test_stop_resume,
@@ -47,6 +49,79 @@ def local_unit(name: str, parent: staff.StaffId) -> staff.StaffRow:
 
 
 class StudioRoleOrderTests(StaffTestCase):
+    def test_mac_sends_the_order_only_within_the_ssh_startup_allowance(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "studio_order_seconds=60\nstudio_order_ssh_start_seconds=10\n"
+                                 + "studio_order_reply_seconds=1\n")
+        ready = self.root / "ready"
+        _ = ready.write_text("studio-order-ready\n", encoding="utf-8")
+        caller = roster.CodexThread("mac-caller")
+
+        for startup in (10, 13):
+            with self.subTest(startup=startup), ready.open("rb") as stream:
+                started = time.monotonic()
+                now = started
+                clock = SimpleNamespace(monotonic=lambda: now)
+                child = MagicMock(stdout=stream)
+                poll = Mock(return_value=None)
+                kill = Mock()
+                apply = Mock(return_value=shutdown.RoleOrderResult(0, ""))
+
+                def select_ready(readers: list[object], writes: list[object], errors: list[object],
+                                 timeout: float) -> tuple[list[object], list[object], list[object]]:
+                    nonlocal now
+                    self.assertEqual(timeout, 10)
+                    now = started + startup
+                    return readers, writes, errors
+
+                def owner(payload: bytes) -> tuple[int, bytes]:
+                    output = io.StringIO()
+                    with (patch.object(staff, "is_owner", return_value=True),
+                          patch.object(shutdown, "run_role_order", apply),
+                          patch.object(sys, "stdin", io.StringIO(payload.decode())),
+                          redirect_stdout(output)):
+                        code = shutdown.main(["_role-order-confirm"])
+                    ready_line, _, report = output.getvalue().partition("\n")
+                    self.assertEqual(ready_line, shutdown.ROLE_ORDER_READY)
+                    return code, report.encode()
+
+                def exchange(payload: bytes, *, timeout: float) -> tuple[bytes, bytes]:
+                    self.assertEqual(timeout, 61)
+                    code, output = owner(payload)
+                    child.returncode = code
+                    poll.return_value = code
+                    return output, b""
+
+                def send_before_ready(arguments: list[str], *, limit: remote.TimeLimit,
+                                      propagate_timeout: bool) -> tuple[int, str]:
+                    self.assertEqual(limit["seconds"], 71)
+                    self.assertTrue(propagate_timeout)
+                    apply(arguments[1], arguments[2], expected=arguments[3], key=None, caller=caller)
+                    return 0, '{"code": 0, "detail": "", "deliveries": []}'
+
+                communicate = Mock(side_effect=exchange)
+                child.configure_mock(**{"__enter__.return_value": child, "poll": poll,
+                                        "kill": kill, "communicate": communicate})
+                with (patch.object(shutdown, "time", clock),
+                      patch.object(staff, "is_owner", return_value=False),
+                      patch.object(shutdown, "other_machine", return_value="natedev"),
+                      patch.object(select, "select", side_effect=select_ready),
+                      patch.object(shutdown, "subprocess", Mock(wraps=subprocess, Popen=Mock(return_value=child))),
+                      patch.object(shutdown, "run_remote", side_effect=send_before_ready)):
+                    result = shutdown.run_role_order("pause", "units", expected="", caller=caller)
+                if startup == 10:
+                    self.assertEqual(result.code, 0, result.detail)
+                    apply.assert_called_once_with("pause", "units", expected="", key=None, caller=caller)
+                    kill.assert_not_called()
+                else:
+                    apply.assert_not_called()
+                    self.assertEqual(result.code, 1)
+                    self.assertIn("The studio role order was not sent.", result.detail)
+                    communicate.assert_not_called()
+                    kill.assert_called_once_with()
+                    self.assertEqual(owner(b""), (1, b""))
+                    apply.assert_not_called()
+
     def test_pause_covers_staff_and_a_blind_reviewer_with_no_staff_row(self) -> None:
         leader = fixture_member("showrunner", name="fixture")
         unit = local_unit("tile", leader.id)

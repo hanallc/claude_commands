@@ -17759,31 +17759,34 @@ addEventListener('DOMContentLoaded', async () => {
 
         for startup, exit_status_delayed in ((0, False), (ssh_start_seconds, False), (ssh_start_seconds, True)):
             with self.subTest(startup=startup, exit_status_delayed=exit_status_delayed):
-                def relay(arguments: list[str], *, limit: remote.TimeLimit, propagate_timeout: bool) -> tuple[int, str]:
+                def relay(arguments: list[str], *, started: float, seconds: float, startup_seconds: float) -> tuple[int, str]:
                     self.assertEqual(arguments[:4], ["_role-order-confirm", "pause", "units", ""])
                     self.assertEqual(arguments[5:], [str(owner_seconds), "codex:mac-caller"])
-                    self.assertGreater(limit["seconds"], owner_seconds + startup)
-                    self.assertEqual(limit["seconds"], owner_seconds + ssh_start_seconds + reply_seconds)
-                    owner_started = time.monotonic() + startup
+                    self.assertGreater(seconds, owner_seconds + startup)
+                    self.assertEqual(seconds, owner_seconds + ssh_start_seconds + reply_seconds)
+                    self.assertEqual(startup_seconds, ssh_start_seconds)
+                    owner_started = started + startup
                     owner_clock = Mock(wraps=time, monotonic=lambda: owner_started,
                                        time=lambda: time.time() + startup - 2)
                     output_buffer = io.StringIO()
+                    request = io.StringIO(json.dumps(arguments[1:]) + "\n")
                     with (patch.object(staff, "is_owner", return_value=True),
                           patch.object(shutdown, "time", owner_clock),
                           patch.object(worker_lifecycle, "time", owner_clock),
                           patch.object(operation_deadline, "time", owner_clock),
                           patch.object(shutdown, "_apply_role_workers", return_value=shutdown.RoleWorkerResult(set(), [])),
                           patch.object(broadcast, "broadcast_all", return_value=deliveries) as deliver,
+                          patch.object(sys, "stdin", request),
                           redirect_stdout(output_buffer), ThreadPoolExecutor(max_workers=1) as owner):
-                        code = owner.submit(shutdown.main, arguments).result(timeout=TEST_HANG_GUARD_SECS)
+                        code = owner.submit(shutdown.main, arguments[:1]).result(timeout=TEST_HANG_GUARD_SECS)
                     self.assertEqual(code, 0, output_buffer.getvalue())
                     deliver.assert_called_once_with("nate", shutdown.studio_role_message("pause", "units"), ANY,
                         review_hold.SessionMessageKind.USER_ANNOUNCEMENT, deadline=owner_started + owner_seconds,
                         caller=roster.CodexThread("mac-caller"), queue_key=shutdown.STUDIO_ORDER_QUEUE_KEY)
-                    output = output_buffer.getvalue()
+                    ready, _, output = output_buffer.getvalue().partition("\n")
+                    self.assertEqual(ready, shutdown.ROLE_ORDER_READY)
                     if exit_status_delayed:
-                        self.assertTrue(propagate_timeout)
-                        raise subprocess.TimeoutExpired("ssh", limit["seconds"], output=output.encode())
+                        raise subprocess.TimeoutExpired("ssh", seconds, output=output.encode())
                     return code, output
 
                 with (patch.object(staff, "is_owner", return_value=False),
@@ -17791,7 +17794,7 @@ addEventListener('DOMContentLoaded', async () => {
                       patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
                       patch.object(serve, "builds_operator", return_value=True),
                       patch.object(roster, "sender_identity", return_value=roster.CodexThread("mac-caller")),
-                      patch.object(shutdown, "run_remote", side_effect=relay)):
+                      patch.object(shutdown, "_role_order_ssh", side_effect=relay)):
                     status, content = self.post(accounts_page.PAGE_PATH, body, origin=origin)
                 self.assertEqual(status, 200, content)
                 payload = cast(dict[str, object], json.loads(content))
@@ -17815,8 +17818,8 @@ addEventListener('DOMContentLoaded', async () => {
         browser_seconds = float(timeout.group(1))
         elapsed = 0.0
         checks: list[str] = []
-        started = time.monotonic()
-        clock = Mock(wraps=time, monotonic=lambda: started + elapsed)
+        request_started = time.monotonic()
+        clock = Mock(wraps=time, monotonic=lambda: request_started + elapsed)
         deliveries = (broadcast.SessionDelivery("ready", "sent"), broadcast.SessionDelivery("offline", "kept"))
 
         def tailscale_check(args: list[str], *, timeout: float, **_options: object) -> subprocess.CompletedProcess[str]:
@@ -17832,11 +17835,13 @@ addEventListener('DOMContentLoaded', async () => {
                 result = {"Self": {"UserID": 52}}
             return subprocess.CompletedProcess(args, 0, json.dumps(result))
 
-        def relay(arguments: list[str], *, limit: remote.TimeLimit, **_options: object) -> tuple[int, str]:
+        def relay(arguments: list[str], *, started: float, seconds: float, startup_seconds: float) -> tuple[int, str]:
             nonlocal elapsed
             self.assertEqual(checks, ["whois", "status"])
-            self.assertEqual(limit["seconds"], 7.5)
-            elapsed += limit["seconds"]
+            self.assertEqual(started, request_started + elapsed)
+            self.assertEqual(seconds, 7.5)
+            self.assertEqual(startup_seconds, 3)
+            elapsed += seconds
             order = shutdown.RoleOrder("pause", "units", arguments[4], "2026-12-03T16:00:00+00:00")
             return 0, json.dumps({"code": 0, "detail": "", "order": order.fields(),
                                   "deliveries": [row._asdict() for row in deliveries]})
@@ -17846,9 +17851,10 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(serve, "subprocess", Mock(wraps=subprocess, run=tailscale_check)),
               patch.object(serve, "time", clock),
+              patch.object(shutdown, "time", clock),
               patch.object(worker_lifecycle, "time", clock),
               patch.object(operation_deadline, "time", clock),
-              patch.object(shutdown, "run_remote", side_effect=relay)):
+              patch.object(shutdown, "_role_order_ssh", side_effect=relay)):
             status, content = self.post(accounts_page.PAGE_PATH, body, origin=f"http://127.0.0.1:{self.port}")
         self.assertEqual(status, 200, content)
         payload = cast(dict[str, object], json.loads(content))

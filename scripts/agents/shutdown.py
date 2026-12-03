@@ -46,6 +46,7 @@ import argparse
 import json
 import os
 import re
+import select
 import shlex
 import signal
 import subprocess
@@ -471,10 +472,61 @@ def _decode_role_order_reply(output: str) -> RoleOrderResult:
     return RoleOrderResult(code, detail, RoleOrder.decode(json.dumps(saved)) if saved else None, deliveries)
 
 
+ROLE_ORDER_READY = "studio-order-ready"
+
+
+class StudioOrderNotSent(Exception):
+    """The owner did not receive the order."""
+
+
+def _wait_for_role_order_ready(output_fd: int, deadline: float) -> bool:
+    ready = (ROLE_ORDER_READY + "\n").encode()
+    received = b""
+    while len(received) < len(ready):
+        readable, _, _ = select.select([output_fd], [], [], max(0, deadline - time.monotonic()))
+        if not readable:
+            return False
+        chunk = os.read(output_fd, len(ready) - len(received))
+        if not chunk:
+            return False
+        received += chunk
+        if not ready.startswith(received):
+            return False
+    return True
+
+
+def _role_order_ssh(arguments: list[str], *, started: float, seconds: float, startup_seconds: float) -> tuple[int, str]:
+    owner = 'exec "$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/agents/shutdown.py"'
+    command = ["ssh", "-T", "-o", "BatchMode=yes", other_machine(), f"{owner} {shlex.quote(arguments[0])}"]
+    payload = (json.dumps(arguments[1:]) + "\n").encode()
+    startup_deadline = started + startup_seconds
+    try:
+        child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as error:
+        raise StudioOrderNotSent("The studio role order was not sent. Cannot start SSH.") from error
+    with child:
+        try:
+            assert child.stdout is not None
+            try:
+                ready = _wait_for_role_order_ready(child.stdout.fileno(), startup_deadline)
+            except OSError as error:
+                raise StudioOrderNotSent("The studio role order was not sent. Cannot read the SSH reply.") from error
+            now = time.monotonic()
+            if not ready or now > startup_deadline:
+                raise StudioOrderNotSent(
+                    "The studio role order was not sent. The staff owner did not become ready within the SSH startup allowance.")
+            output, _ = child.communicate(payload, timeout=started + seconds - now)
+            return child.returncode, output.decode("utf-8", errors="replace").rstrip("\n")
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
 def _forward_role_order(action: str, role: str, expected: str | None, key: str | None,
                         caller: roster.SenderIdentity) -> RoleOrderResult:
     settings = conf.read_or_repository("review_links", missing_keys_from_repository=True)
     budget = studio_order_budget(settings)
+    started = time.monotonic()
     seconds = operation_deadline.remaining(budget.ssh_seconds)
     owner_seconds = min(budget.owner_seconds, seconds - budget.ssh_start_seconds - budget.reply_seconds)
     if owner_seconds <= 0:
@@ -482,7 +534,9 @@ def _forward_role_order(action: str, role: str, expected: str | None, key: str |
     arguments = ["_role-order-confirm", action, role, expected if expected is not None else "-", key or "",
                  str(owner_seconds), roster.sender_address(caller)]
     try:
-        code, output = run_remote(arguments, limit={"kind": "time limit", "seconds": seconds}, propagate_timeout=True)
+        code, output = _role_order_ssh(arguments, started=started, seconds=seconds, startup_seconds=budget.ssh_start_seconds)
+    except StudioOrderNotSent as error:
+        return RoleOrderResult(1, str(error))
     except subprocess.TimeoutExpired as error:
         stdout = error.stdout
         output = stdout.decode("utf-8", errors="replace") if isinstance(stdout, bytes) else stdout or ""
@@ -492,10 +546,35 @@ def _forward_role_order(action: str, role: str, expected: str | None, key: str |
     if code == 255:
         # A complete report can arrive before SSH finishes returning the exit status.
         try:
-            return _decode_role_order_reply(output.split("\nrc=", 1)[0])
+            return _decode_role_order_reply(output)
         except (ValueError, TypeError, KeyError) as error:
             raise TimeoutError("The studio role order could not be confirmed before the time limit.") from error
     return RoleOrderResult(code, output or "Cannot reach the staff owner.")
+
+
+def _confirm_role_order() -> int:
+    print(ROLE_ORDER_READY, flush=True)
+    request = sys.stdin.readline()
+    started = time.monotonic()
+    if not request.endswith("\n"):
+        return 1
+    try:
+        action, role, expected, key, duration, sender = _order_strings(cast(object, json.loads(request)))
+        seconds = float(duration)
+        if not 0 < seconds <= remote.STANDARD_TIME_LIMIT["seconds"]:
+            raise ValueError("The studio role order time limit is invalid.")
+        identity = roster.sender_from_address(sender)
+        with redirect_stdout(sys.stderr), worker_lifecycle.operation_deadline(deadline=started + seconds):
+            operation_deadline.check()
+            result = run_role_order(action, role, expected=None if expected == "-" else expected,
+                                    key=key or None, caller=identity)
+        print(json.dumps({"code": result.code, "detail": result.detail,
+                          "order": result.order.fields() if result.order is not None else None,
+                          "deliveries": [delivery._asdict() for delivery in result.deliveries]}), flush=True)
+        return 0
+    except (OSError, ValueError, conf.Unusable, staff.StaffRefused) as error:
+        print(error)
+        return 1
 
 
 def run_role_order(action: str, role: str, *, expected: str | None = None, key: str | None = None,
@@ -1542,25 +1621,8 @@ def main(argv: list[str] | None = None) -> int:
         if order is not None:
             print(order.encode())
         return 0
-    if len(arguments) == 7 and arguments[0] == "_role-order-confirm" and staff.is_owner():
-        started = time.monotonic()
-        try:
-            seconds = float(arguments[5])
-            if not 0 < seconds <= remote.STANDARD_TIME_LIMIT["seconds"]:
-                raise ValueError("The studio role order time limit is invalid.")
-            identity = roster.sender_from_address(arguments[6])
-            expected = None if arguments[3] == "-" else arguments[3]
-            key = arguments[4] or None
-            with redirect_stdout(sys.stderr), worker_lifecycle.operation_deadline(deadline=started + seconds):
-                operation_deadline.check()
-                result = run_role_order(arguments[1], arguments[2], expected=expected, key=key, caller=identity)
-            print(json.dumps({"code": result.code, "detail": result.detail,
-                              "order": result.order.fields() if result.order is not None else None,
-                              "deliveries": [delivery._asdict() for delivery in result.deliveries]}), flush=True)
-            return 0
-        except (OSError, ValueError, conf.Unusable, staff.StaffRefused) as error:
-            print(error)
-            return 1
+    if arguments == ["_role-order-confirm"] and staff.is_owner():
+        return _confirm_role_order()
     if len(arguments) >= 2 and arguments[0] == "_role-order-workers":
         try:
             return _remote_role_workers(arguments[1], arguments[2:])

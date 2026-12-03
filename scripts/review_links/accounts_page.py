@@ -2529,7 +2529,7 @@ roleOrderGo.addEventListener('click',async ()=>{
  const body=new URLSearchParams({role_order,role:button.dataset.rolePauseRequest,
   previous_order:button.closest('[data-role-pause-card]').dataset.roleOrder});
  const buttons=roleOrderDialog.querySelectorAll('button');
- const seconds=Number(document.querySelector('main').dataset.roleOrderTimeoutSeconds);
+ const seconds=Number(button.closest('main').dataset.roleOrderTimeoutSeconds);
  showActionFailure(roleOrderError);
  roleOrderSaving=true;
  buttons.forEach(control=>control.disabled=true);
@@ -2685,6 +2685,8 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   keepOpenSteps(fresh);
   keepMoveDetails(fresh);
   const moving = movePeriod();
+  const orderTimeout = page.querySelector('main')?.dataset.roleOrderTimeoutSeconds;
+  if (orderTimeout !== undefined) view.closest('main').dataset.roleOrderTimeoutSeconds = orderTimeout;
   view.replaceWith(fresh);view = fresh;
   if (movePeriod() !== moving) updates.restart();
   refreshMovesHistory(page);
