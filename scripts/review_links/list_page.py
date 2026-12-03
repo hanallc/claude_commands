@@ -1361,6 +1361,7 @@ class QuestionCard:
     time: datetime | None
     waits: bool
     log_rows: tuple[tuple[datetime, str], ...]
+    has_answer: bool = False
 
 
 def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_names.StaffNames,
@@ -1417,7 +1418,7 @@ def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_
                                                   + item_text_html(answer.text, paragraphs=True), today,
                                                   question="Answer")))
         cards.append(QuestionCard(f'<section class="page-question"{answer_key}>' + body + '</section>',
-                                  newest, False, tuple(rows)))
+                                  newest, False, tuple(rows), has_answer=bool(answer_key)))
     return cards
 
 
@@ -2240,7 +2241,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     # Item 1087: a question that is newer than the status takes the first place alone.
     question_is_newest = newest_card is not None and (status_time is None or newest_card > status_time)
     status = ''
-    if latest_status and not duplicate_status and not (question_is_newest and not question):
+    lead_has_answer = question and any(card.has_answer for card in shown_cards)
+    if latest_status and not duplicate_status and not lead_has_answer and not (question_is_newest and not question):
         stamp = " · " + time_html(status_time, today) if status_time is not None else ""
         status = (f'<section class="list-field-latest_status list-lead"><h3>{FIELD_LABELS["latest_status"]}{stamp}</h3>'
                   + field_html("latest_status", latest_status, today, names) + '</section>')

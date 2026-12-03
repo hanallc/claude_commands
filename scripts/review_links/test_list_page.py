@@ -4176,6 +4176,26 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_answered_lead_card_replaces_latest_status(self) -> None:
+        pending = self.studio_team_question()
+        self.file_answered_studio_question()
+        _ = the_list.update(MORTY.id, pending.id, {"latest_status": "The team is waiting for a layout choice."},
+                            source="morty")
+        _ = the_list.update(MORTY.id, "L2", {"latest_status": "The answer specifies 800 pixels."}, source="morty")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(r"""
+ const answered=await openRow(row(2));
+ const card=answered.querySelector('.list-lead-cards > [data-filed-answer]');
+ check(card?.textContent.includes('Which width?') && card.textContent.includes('Use 800 pixels.'),
+  'The lead card shows the question and its answer.');
+ check(!answered.querySelector('.list-field-latest_status'),'The answered lead card replaces Latest status.');
+ const unanswered=await openRow(row(1));
+ check(unanswered.querySelector('.list-field-latest_status')?.textContent.includes(
+  'The team is waiting for a layout choice.'),'The unanswered question keeps Latest status.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_only_answered_questions_show_ask_a_follow_up(self) -> None:
         _ = self.studio_team_question()
         self.file_answered_studio_question()
