@@ -5117,12 +5117,13 @@ def relay(message: Message, timeout: float) -> Result:
             mac_fallback_token.record_relay(token_made, login, datetime.now(timezone.utc))
         except (OSError, ValueError):
             print("message relay: could not save the Mac token result", file=sys.stderr)
-    try:
-        raw = STATE / "relay" / f"{file_name(message.to)}.jsonl"
-        raw.parent.mkdir(parents=True, exist_ok=True)
-        write_atomic(raw, out + err)
-    except OSError as error:
-        print(f"message relay log: {error}", file=sys.stderr)
+    else:
+        try:
+            raw = STATE / "relay" / f"{file_name(message.to)}.jsonl"
+            raw.parent.mkdir(parents=True, exist_ok=True)
+            write_atomic(raw, out + err)
+        except OSError as error:
+            print(f"message relay log: {error}", file=sys.stderr)
     if isinstance(result, CheckedRelayAcceptance):
         if mac_token_relay:
             return Result("sent", "the relay confirmed delivery")

@@ -924,7 +924,10 @@ send._bound_relay(message, 2, [], {}, attempt)
                     else:
                         self.assertIn(detail, result.detail)
                     raw = state / "relay" / f"{send.file_name(message.to)}.jsonl"
-                    self.assertEqual(raw.read_text(), events + stderr)
+                    if announcement:
+                        self.assertFalse(raw.exists())
+                    else:
+                        self.assertEqual(raw.read_text(), events + stderr)
                     self.assertEqual(relay_mismatches(state), mismatches)
                     if code is None:
                         self.assertIsInstance(result, send.UncertainRelayDelivery)
