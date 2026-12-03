@@ -2240,9 +2240,9 @@ After a failed read, the feed tries again on the next reading.
 
 The standard guest uses the Standard Spot quota. It omits the NVIDIA drivers and the hardware Vulkan check.
 The worker counts pending and running Standard Spot instances by their default vCPUs.
-If the local table lacks a type, the worker requests its default vCPUs from EC2.
-This request requires `ec2:DescribeInstanceTypes` on the scaler identity.
-The worker skips a region if it cannot read a required count.
+The worker uses known vCPU counts for current families and supported burstable sizes. It requests other counts from EC2.
+The GPU trial scaler policy grants `ec2:DescribeInstanceTypes` after the next `deploy.py up`.
+If a lookup fails, the worker skips the region. A failure at the final quota check makes the worker try the next eligible offer.
 The GPU guest uses the G and VT Spot quota.
 
 `build` prints no binary path because the box ends with the step.
