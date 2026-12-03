@@ -6212,10 +6212,10 @@ class AdmissionServer:
             mirror = claim_state.saved_mac_repository(record)
             if isinstance(mirror, claim_state.MacMirrorIdentity):
                 folder = offload.fixed_folder_record(claim_state.claim_identity(record), name, mirror.fence_scope_key())
-                origin = record.get("mac_watch_origin")
-                root = MacMirrorRoot(origin["mirror_root"]) if origin is not None else None
-                machine_id = origin["machine_id"] if origin is not None else None
-                probed_claims[claim.path] = (claim, offload.MacClaimProbe(mirror.mirror_name, folder, root, machine_id))
+                saved_origin = record.get("mac_watch_origin")
+                origin = (offload.SavedMacProbeOrigin(MacMirrorRoot(saved_origin["mirror_root"]), saved_origin["machine_id"])
+                          if saved_origin is not None else offload.LegacyMacProbeOrigin())
+                probed_claims[claim.path] = (claim, offload.MacClaimProbe(mirror.mirror_name, folder, origin))
         scans = sorted((scan for _, scan in probed_claims.values()), key=lambda scan: (scan.mirror, scan.folder.path))
         probe_started = time.monotonic_ns()
         probe = self._probe_mac_host(name, settings, scans)

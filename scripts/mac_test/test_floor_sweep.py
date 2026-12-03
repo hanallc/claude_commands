@@ -95,10 +95,13 @@ class FloorSweepTests(unittest.TestCase):
             return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
 
         settings = eligibility.probe_settings(conf.read(self.settings))
-        old, new, absent = (offload.MacClaimProbe(name, offload.SavedOffloadFolder(self.root / (name + ".folder")))
-                            for name in ("old", "new", "absent"))
+        old, new, absent, malformed = (
+            offload.MacClaimProbe(name, offload.SavedOffloadFolder(self.root / (name + ".folder")))
+            for name in ("old", "new", "absent", "malformed")
+        )
+        _ = malformed.folder.path.write_text("relative/path\n")
         with mock.patch.object(self.controller, "capture", side_effect=capture) as command:
-            snapshot = offload.probe_mac_host(self.controller, settings, "mac", (old, new, absent))
+            snapshot = offload.probe_mac_host(self.controller, settings, "mac", (old, new, malformed, absent))
         self.assertEqual(snapshot, offload.MacHostProbeSnapshot(offload.ProbeSnapshot(164, "fixture-mac"), {
             old: offload.MacMirrorProcess(41, "fixture-start-41"),
             new: offload.MacMirrorProcess(42, "fixture-start-42"),

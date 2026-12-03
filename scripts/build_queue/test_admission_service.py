@@ -3608,7 +3608,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 self.assertEqual(evidence.eligibility, placement.AllowedHost())
             self.assertEqual(fixture.probe.call_count, 1)
 
-    def test_mac_cycle_observes_fixed_checkout_work_in_a_kept_cleanup_claim(self) -> None:
+    def test_mac_cycle_preserves_fixed_checkout_work_when_another_claim_scan_fails(self) -> None:
         from scripts.mac_test import claim_state, mac_test, offload
 
         def configure_probe(fixture: MacBackoffTestFixture) -> Callable[[Sequence[str]], offload.CommandOutput]:
@@ -3633,6 +3633,17 @@ class LocalHoldPlacementTests(unittest.TestCase):
             saved.parent.mkdir(parents=True)
             checkout = home / "fixed checkout" / "hana"
             _ = saved.write_text(f"{checkout}\n")
+            other = claim_state.MacMirrorIdentity("https://fixture.invalid/team/other", "other",
+                                                  "other.json", "other").for_remote_claim()
+            malformed = record.copy()
+            malformed.update(claim_id="malformed", episode="other-episode", attempt="other-attempt",
+                             repo_name="other", repo_key=other.key, mac_repository=other.record())
+            mac_test.write_json(paths.claims / other.claim_file, malformed)
+            bad_folder = offload.fixed_folder_record(claim_state.claim_identity(malformed),
+                                                     fixture.key.destination.target, other.fence_scope_key())
+            bad_record = home / bad_folder.path
+            bad_record.parent.mkdir(parents=True, exist_ok=True)
+            _ = bad_record.write_text("relative/path\n")
             commands = (
                 f"export HOME={shlex.quote(str(home))}\n"
                 + "osascript() { printf '176093659136\\n'; }\n"
@@ -3654,12 +3665,21 @@ class LocalHoldPlacementTests(unittest.TestCase):
             key, = keys
             evidence = server.host_evidence(key)
             assert isinstance(evidence, placement.FreshHostEvidence), evidence
-            kept, = evidence.cleanup_claims
+            claims = {claim.reference.claim_id: claim for claim in evidence.cleanup_claims}
+            kept = claims["kept"]
             self.assertIs(kept.owner, placement.CleanupOwner.ENDED)
-            self.assertEqual(evidence.executions, ((kept.reference, execution_identity.ObservedExecution(
-                execution_identity.ProcessExecution(key.destination.host, "", 41, "kept-start"))),))
-            reply, = server.handle_request(server.host_requests[key])
+            request = server.host_requests[key]
+            self.assertEqual(server.retained_claim_eligibility(request.episode, key.destination, evidence,
+                                                               placement.AllowedHost()),
+                             placement.TemporaryExclusion("busy"))
+            reply, = server.handle_request(request)
             self.assertIsInstance(reply, wire.PlacementWait)
+            self.assertEqual(dict(evidence.executions), {
+                kept.reference: execution_identity.ObservedExecution(
+                    execution_identity.ProcessExecution(key.destination.host, "", 41, "kept-start")),
+                claims["malformed"].reference: execution_identity.ExecutionEvidenceUnavailable(
+                    "remote execution remains unresolved", evidence.observed_at),
+            })
 
     def test_mac_cycle_requires_the_saved_machine_for_an_idle_claim(self) -> None:
         from scripts.mac_test import claim_state, mac_test, offload

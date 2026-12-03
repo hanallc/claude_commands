@@ -142,6 +142,8 @@ The Mac probe must complete the process scan for the exact claim and find no wor
 The scan checks process commands, working directories, and open files in both checkout paths.
 It uses the legacy mirror and the checkout in the claim's saved folder record.
 If the claim has a saved machine ID, the probe must report the same ID.
+A claim scan with a diagnostic supplies no idle result for that claim.
+The probe keeps process results and clean idle results from the other claims.
 The assignment stays current if the machine ID check fails or the scan gives no clean result.
 The next eligible step for the scope takes the claim and checks the exact pending start and leftovers before launch.
 The service watches each claim holder, so its end wakes the service loop.
