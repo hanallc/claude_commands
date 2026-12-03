@@ -6839,6 +6839,11 @@ def log_field_changes(item: ListItem, *, include_tags: bool = False) -> Generato
         yield shown
 
 
+def _with_item_changes(item: ListItem, changes: ItemChanges) -> ListItem:
+    retired_eta = NoRetiredEta.ABSENT if "eta" in changes else item.retired_eta
+    return replace(item, **changes, retired_eta=retired_eta)
+
+
 def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, source: str,
             schedule_edits: ScheduleChanges, add_evidence: str = "",
             assigned_to: staff.StaffRow | AllItems = AllItems.INCLUDED,
@@ -6892,7 +6897,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             if (changes.get("latest_status", item.latest_status) != item.latest_status
                     or changes.get("next_step", item.next_step) != item.next_step):
                 raise ListError(FIXED_DELIVERY)
-        changed = replace(item, **changes)
+        changed = _with_item_changes(item, changes)
         if schedule_edits:
             if state is not ItemState.SCHEDULED:
                 raise ListError("use --state Scheduled with schedule fields")
@@ -6927,9 +6932,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             changed = _with_marks(changed, changed.marks)
         reset_eta = "eta" not in changes and _left_paused(item, changed)
         if reset_eta:
-            changed = replace(changed, eta=EtaStatus.NO_ETA_YET)
-        if reset_eta or "eta" in changes:
-            changed = replace(changed, retired_eta=NoRetiredEta.ABSENT)
+            changed = _with_item_changes(changed, {"eta": EtaStatus.NO_ETA_YET})
         if state_rules is StateRules.MODEL:
             _require_model_state(item.state, changed, changes.keys() | {"eta"} if reset_eta else changes)
         _validate(changed)
@@ -7686,7 +7689,7 @@ def start_item(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, so
         _open(item)
         if item.state not in _QUEUE_FROM:
             raise ListError(f"Only a New, Queued or Working item can start. {item.id} is {item.state}.")
-        changed = replace(item, **fields)
+        changed = _with_item_changes(item, fields)
         _require_model_state(item.state, changed, fields)
         _validate(changed)
         return changed

@@ -5004,6 +5004,24 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual(self.command("eta-move", "--write"), (0, "ETA move.\nunchanged\n", ""))
                 self.assertEqual(len(self.notices), 1)
 
+        for command in ("start", "update"):
+            with self.subTest(explicit_eta=command):
+                item, old, _ = legacy_record(command, "Paused", the_list.NO_ITEM_MARKS, RUNNER.id,
+                                             the_list.ItemState.WORKING)
+                self.assertEqual(store.read(item.id)[0]["eta"], old)
+                if command == "start":
+                    options, output = (item.id,), f"{item.id} Working\n"
+                else:
+                    options, output = ("--id", item.id, "--source", "nate"), ""
+                self.assertEqual(self.command(command, *options, "--eta", "No ETA yet"),
+                                 (0, output, ""))
+                fields, _ = store.read(item.id)
+                self.assertEqual((fields["eta"], fields["eta_kind"]), ("No ETA yet", "time or status"))
+                saved = the_list.load(MORTY.id, item.id)
+                change = saved.log[-1].what
+                assert isinstance(change, the_list.FieldChange)
+                self.assertEqual(change.fields.get("eta"), the_list.EtaStatus.NO_ETA_YET)
+
     def test_state_commands_follow_the_item_model(self) -> None:
         item = self.add()
         sentence = "Choose the tag names."

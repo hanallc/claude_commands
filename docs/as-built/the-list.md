@@ -125,6 +125,7 @@ Run `the_list.py eta-move` from the Morty session to preview the ETA changes and
 Use `--write` to change the retired ETA words and send one request to each owner.
 The move keeps marks and old log entries.
 Before the move, routine edits keep retired ETA words in the record. The List shows them as `No ETA yet`.
+An explicit ETA replaces the retired word in the record.
 A repeat run sends requests that the move saved but could not send.
 
 Clear Paused with `update --clear-mark Paused` or **Unpause** in Studio.
