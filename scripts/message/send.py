@@ -748,6 +748,7 @@ class Message:
     producer_repeat_aliases: tuple[str, ...] = field(default=(), compare=False, repr=False)
     direct_relay_claim: DirectRelayClaim | NoDirectRelayClaim = field(
         default_factory=NoDirectRelayClaim, compare=False, repr=False)
+    message_kind: review_hold.SessionMessageKind = review_hold.SessionMessageKind.ORDINARY
 
     def __post_init__(self) -> None:
         if not self.shown_sender:
@@ -4290,9 +4291,11 @@ def read_relay(observed: RelayTransportResponse, text: str, *, summary: str | No
     mode = next((as_str(event.get("permissionMode")) for event in events
                  if event.get("type") == "system" and event.get("subtype") == "init"), "unknown")
     if not sends:
-        said = next((as_str(event.get("result")) for event in reversed(events) if event.get("type") == "result"), "")
-        return _unaccepted_relay(forward, f"the relay made no SendMessage call: {one_line(said) or 'no output'}",
-                                 queue_if_unsent=True)
+        reason = "the relay made no SendMessage call"
+        if observed.tool_output is RelayToolOutput.INCLUDE:
+            said = next((as_str(event.get("result")) for event in reversed(events) if event.get("type") == "result"), "")
+            reason += f": {one_line(said) or 'no output'}"
+        return _unaccepted_relay(forward, reason, queue_if_unsent=True)
     if len(sends) == 1:
         call = sends[0]
     else:
@@ -4319,15 +4322,18 @@ def read_relay(observed: RelayTransportResponse, text: str, *, summary: str | No
     result = results[0]
     answer = result_text(result.get("content"))
     success = as_dict(loads(answer)).get("success")
+    tool_detail = describe(answer) if observed.tool_output is RelayToolOutput.INCLUDE else ""
     if review_delivery and success is False and approved_forward:
-        return Result("failed", describe(answer) or "SendMessage rejected the message")
+        return Result("failed", tool_detail or "SendMessage rejected the message")
     if result.get("is_error") is True or success is not True:
         rejected = result.get("is_error") is True or success is False
-        return _unaccepted_relay(forward, describe(answer) or "SendMessage did not confirm success",
+        return _unaccepted_relay(forward, tool_detail or (
+            "SendMessage rejected the message" if rejected and observed.tool_output is RelayToolOutput.OMIT
+            else "SendMessage did not confirm success"),
                                  queue_if_unsent=rejected)
     if not approved_forward:
         return _unaccepted_relay(forward, "SendMessage has no matching completed proxy forward")
-    detail = f"mode {mode}; verbatim; {describe(answer)}"
+    detail = f"mode {mode}; verbatim; {tool_detail}"
     if changed:
         detail += "; guard set the approved input"
     if len(sends) > 1:
@@ -4356,6 +4362,11 @@ class SocketAttemptValidated:
     """The fixed recipient still owns the socket."""
 
 
+class RelayToolOutput(Enum):
+    INCLUDE = "include tool output in the result"
+    OMIT = "omit tool output from the result"
+
+
 @dataclass(frozen=True)
 class RelayTransportResponse:
     code: int | None
@@ -4363,6 +4374,7 @@ class RelayTransportResponse:
     stderr: str
     target: str
     forward: RelayForward
+    tool_output: RelayToolOutput = RelayToolOutput.INCLUDE
 
 
 RELAY_TOOL_GUARD = """
@@ -5091,12 +5103,16 @@ def relay(message: Message, timeout: float) -> Result:
     if isinstance(observed, Result):
         return observed
     code, out, err = observed.code, observed.stdout, observed.stderr
+    mac_token_relay = isinstance(token_made, datetime)
+    mac_announcement = mac_token_relay and message.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT
+    if mac_announcement:
+        observed = replace(observed, tool_output=RelayToolOutput.OMIT)
+    login = _relay_token_login(observed) if mac_token_relay else mac_fallback_token.RelayLogin.UNCONFIRMED
     result = read_relay(observed, agent_text(message, via_relay=True), summary=quote_sender_lines(message.summary),
                         review_delivery=message.review_delivery)
     if isinstance(result, CheckedRelayAcceptance) and isinstance(message.direct_relay_claim, DirectRelayClaim):
         record_once(message.direct_relay_claim.key)
     if isinstance(token_made, datetime):
-        login = _relay_token_login(observed)
         try:
             mac_fallback_token.record_relay(token_made, login, datetime.now(timezone.utc))
         except (OSError, ValueError):
@@ -5109,15 +5125,19 @@ def relay(message: Message, timeout: float) -> Result:
         except OSError as error:
             print(f"message relay log: {error}", file=sys.stderr)
     if isinstance(result, CheckedRelayAcceptance):
-        if isinstance(token_made, datetime):
+        if mac_token_relay:
             return Result("sent", "the relay confirmed delivery")
         return Result("sent", result.detail)
     if code is None:
         if isinstance(observed.forward, RelayRequestForwarded) and not isinstance(result, UncertainRelayDelivery):
             return (result._replace(detail="the relay did not confirm delivery")
-                    if isinstance(token_made, datetime) else result)
+                    if mac_token_relay and not mac_announcement else result)
         return _unaccepted_relay(observed.forward, f"relay timed out after {timeout:g} s")
-    if isinstance(token_made, datetime):
+    if mac_announcement:
+        if login is mac_fallback_token.RelayLogin.FAILED and isinstance(observed.forward, RelayRequestNotForwarded):
+            return result._replace(detail="Mac relay login failed")
+        return result._replace(detail=f"relay exit {code}: {result.detail}") if code else result
+    if mac_token_relay:
         return result._replace(detail="the relay did not confirm delivery")
     if result.outcome == "queued" and code != 0:
         return Result("queued", f"relay exit {code}: {result.detail}; {one_line(err, 200)}")
@@ -7095,7 +7115,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                       review_batch=batch_delivery,
                       urgent=(options.urgent and (claude_route or claude_worker)
                               or isinstance(producer_release, review_hold.ReservedMessageBatch) and bool(producer_release.urgent_id)),
-                      once_per_key=options.once_per_key)
+                      once_per_key=options.once_per_key, message_kind=options.message_kind)
     if claude_route and fixed:
         assert isinstance(mailbox, StaffClaudeRecipient)
         plan = _claude_delivery_plan(message, mailbox, registry, running)

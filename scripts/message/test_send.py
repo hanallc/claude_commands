@@ -843,12 +843,27 @@ send._bound_relay(message, 2, [], {}, attempt)
             "text_difference": {"first_difference": 0, "approved_window": STAND_IN, "sent_window": original[:32]},
         }
         other_target = "session:other"
+
+        def transport(message: send.Message, timeout: float, command: list[str], env: dict[str, str],
+                      attempt: send.ClaudeDeliveryAttempt) -> send.RelayTransportResponse:
+            observed = run_bound_fixture(message, timeout, command, env, attempt)
+            if message.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT:
+                return replace(observed, forward=send.RelayRequestNotForwarded())
+            return observed
+
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             (home / ".claude").mkdir()
             _ = write_registry(home / ".claude/config/models.conf")
             _ = (home / ".claude.json").write_text(json.dumps({
                 "oauthAccount": {"emailAddress": "fixture@example.invalid"}}))
+            gpg = home / "bin/gpg"
+            gpg.parent.mkdir()
+            _ = gpg.write_text("#!/bin/sh\nprintf '%s\\n' fixture-token\n")
+            gpg.chmod(0o700)
+            token_file = home / ".config/claude/oauth-token.gpg"
+            token_file.parent.mkdir(parents=True)
+            private_result: dict[str, object] = {"type": "result", "result": "private relay output"}
             for label, code, events, outcome, detail, mismatches in (
                 ("approved", 0, stream(INIT, call(STAND_IN), answer(OK)), "sent", "; verbatim;", []),
                 ("changed message", 0, stream(INIT, call(original), answer(OK)), "sent",
@@ -866,14 +881,23 @@ send._bound_relay(message, 2, [], {}, attempt)
                  stream(INIT, call(original), answer(OK), call(STAND_IN, "refused"),
                         answer("already approved", "refused", error=True)),
                  "sent", "guard set the approved input; forwarded 1 of 2 SendMessage calls", [changed_message]),
+                ("Mac announcement without a call", 1, stream(INIT, private_result), "queued",
+                 "relay exit 1: the relay made no SendMessage call", []),
+                ("Mac announcement login failure", 1,
+                 stream(INIT, {"type": "assistant", "error": "authentication_failed"}, private_result),
+                 "queued", "Mac relay login failed", []),
             ):
                 state = home / label
+                announcement = label.startswith("Mac announcement")
+                if announcement:
+                    _ = token_file.write_text("fixture ciphertext")
                 with (
                     self.subTest(label=label),
-                    mock.patch.dict(os.environ, {"HOME": str(home), "PATH": os.environ["PATH"], "USER_ZONE": "America/New_York"}, clear=True),
+                    mock.patch.dict(os.environ, {"HOME": str(home), "PATH": f"{gpg.parent}{os.pathsep}{os.environ['PATH']}",
+                                                 "USER_ZONE": "America/New_York"}, clear=True),
                     mock.patch.object(send, "now", return_value=at),
                     scratch_accounts_config() as config,
-                    mock.patch.object(send, "_bound_relay", side_effect=run_bound_fixture),
+                    mock.patch.object(send, "_bound_relay", side_effect=transport),
                     mock.patch.object(send, "claude_binary", return_value="claude"),
                     mock.patch.object(send, "STATE", state),
                     mock.patch.object(send, "run", return_value=(code, events, "")) as launch,
@@ -881,10 +905,14 @@ send._bound_relay(message, 2, [], {}, attempt)
                     _ = write_send_config(config / "send.conf", "")
                     message = fixture_bound_message("uds:/recipient", "sender-address", "Preview", original,
                                                     "sdlc · roles · worker test")
+                    if announcement:
+                        message = replace(message, message_kind=review_hold.SessionMessageKind.USER_ANNOUNCEMENT)
                     self.assertEqual(send.agent_text(message, via_relay=True), displayed)
                     result = send.relay(message, 10)
                     self.assertEqual(result.outcome, outcome, result.detail)
                     self.assertIn(detail, result.detail)
+                    if announcement:
+                        self.assertNotIn("private relay output", result.detail)
                     self.assertEqual(relay_mismatches(state), mismatches)
                     if code is None:
                         self.assertIsInstance(result, send.UncertainRelayDelivery)
