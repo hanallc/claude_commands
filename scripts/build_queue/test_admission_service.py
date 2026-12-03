@@ -13,7 +13,7 @@ from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, admission
 
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 import hashlib
@@ -1600,12 +1600,12 @@ class PlacementStatusTests(unittest.TestCase):
                 "submitting_session": claim_state.session_id(assignment.session), "repo_name": "hana",
                 "since": datetime.now(UTC).isoformat(), "what": "completed test", "worktree": str(fixture.root),
             }))
-            scandir = os.scandir
+            iterdir = Path.iterdir
 
-            def scan_claims(path: str | Path) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
-                if Path(path) == paths.claims:
+            def list_claims(path: Path) -> Iterator[Path]:
+                if path == paths.claims:
                     raise PermissionError(f"cannot list {paths.claims}")
-                return scandir(path)
+                return iterdir(path)
 
             fixture.server.host_probe = fixture.read_host_evidence
             fixture.server.host_requests[fresh.key] = request
@@ -1613,7 +1613,7 @@ class PlacementStatusTests(unittest.TestCase):
             assert isinstance(worker, ManualEvidenceWorker)
             with mock.patch.object(offload, "probe_mac_host", return_value=offload.MacHostProbeSnapshot(
                 offload.ProbeSnapshot(100, assignment.destination.host), {})):
-                with mock.patch.object(os, "scandir", side_effect=scan_claims):
+                with mock.patch.object(Path, "iterdir", list_claims):
                     worker.probe_mac(fresh.key)
                     check_current()
                     evidence = worker.evidence(fresh.key)
