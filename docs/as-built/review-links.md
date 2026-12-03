@@ -1630,7 +1630,10 @@ A progress record stores the initiator, cause, target, start time, and member or
 Each member result keeps the requested account. An unknown account shows as moving in the Now line.
 A move stops all its members before it starts any of them.
 The writer marks each member **stopped** when its stop ends, and **moved** when it is live on the target (List 1078).
-The bar shows moved, stopped and stopping members; the count line adds "N stopped" while members wait to start.
+A member stays **moved** if the move proved it live and a later check reports unknown liveness.
+Proof of an early exit still records a failure.
+The bar shows moved, stopped and stopping members.
+The count line shows "1 starts" or "N start" while stopped members wait to start.
 One Now line names the members that stop; a second names the stopped members that start on the target.
 While a move runs, the page reads every `accounts_move_refresh_seconds`, 2 at the start, in `config/review_links.conf`.
 The Next line names the next unit and gives the number of other units that wait.
@@ -1649,27 +1652,30 @@ The note uses `move.stuck_seconds` in `config/shutdown.conf`.
 The note uses "task" when the command does not identify the type of task.
 Each refresh adds or removes the card and replaces the dialog history, also while the dialog is open.
 The page preserves open move details that still exist.
-The writer saves the current batch with each result and saves the full batch at the end.
+The writer saves the current batch with each result and marks the full batch ended in its final write.
 The page offers retry when the member is off the target account and no operation holds it.
 The page uses the board's local session read to check the account, including sessions outside counted roles.
 The Accounts POST accepts one failed member from one saved batch.
 The server starts the standard hand move command in a detached process.
 The command handles the row lock, queue and wait limit.
-The failure line and retry response use the same rule for these messages.
+The failure line gives one of these details when it applies.
 
-- `Another move is in progress. Try again when it ends.`
+- `Another move is in progress.`
 - `<unit> has no saved session.`
-- `Another task held its row. Try again when it ends.`
-- `The move ended before it reached this row. Try again.`
-- `The retry did not start. Try again.`
+- `Another task held its row.`
+- `The move ended before it reached this row.`
 
 A move whose process ended without a result shows each unfinished member as failed with the move-ended text.
 A held or move-ended staff member shows `moved` with `at a later start` when its row later starts on the target.
+The page can recover a failed Claude result after the writer marks the batch ended.
+It can also recover the result when it proves the writer process is gone.
+The page checks that the same process generation runs the session in the full destination folder.
+For other failures it saves a plain `moved` result with the recorded duration.
 
 The progress record keeps the diagnostic for the move.
 The server logs one diagnostic line to stderr when it refuses a retry or fails to start it.
 The browser accepts a retry only when the HTTP response succeeds and its state is `saved`.
-A malformed retry or any other response uses the third message.
+A malformed retry or any other response shows `The retry did not start. Try again.`
 A second retry starts another hand move.
 A hand move to the account the member already uses reports "already on" and stops no process.
 The server keeps the last good page, its completion time, its render times, and its data revision under one lock.

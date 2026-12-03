@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -21,14 +21,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal, TextIO, cast, override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts.move_test_support import write_claude_move_credentials
 from scripts.accounts import accounts, moves, pane_moves, role_map, worker_names
 from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib import file_lock, operation_deadline, process_start as process_probe, unit_runs
+from scripts.lib import file_lock, machines, operation_deadline, process_start as process_probe, unit_runs
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import process_identity, session_records
 from scripts.message.relay_identity import relay_senders_directory
@@ -36,7 +36,7 @@ from scripts.production import staff, session_staff
 from scripts.production.staff_test_support import (
     StaffTestCase, fixture_member, fixture_worker, fixture_runtime_id,
 )
-from scripts.agents import inventory, pane_record, stop_results, stop_resume
+from scripts.agents import inventory, pane_record, stop_results, stop_resume, worker_lifecycle
 from scripts.whoami import account, agent_accounts, note_file
 from scripts.whoami.account_test_support import create_claude_account, write_codex_auth
 
@@ -281,9 +281,9 @@ class MoveRegistryTests(unittest.TestCase):
         _ = self.enterContext(patch.object(session_records, "process_start", return_value="generation"))
         _ = self.enterContext(patch.object(os, "kill"))
 
-    def register(self, pid: int, identity: str) -> Path:
+    def register(self, pid: int, identity: str, *, started: str = "generation") -> Path:
         path = self.directory / f"{pid}.json"
-        _ = path.write_text(json.dumps({"pid": pid, "sessionId": identity, "procStart": "generation",
+        _ = path.write_text(json.dumps({"pid": pid, "sessionId": identity, "procStart": started,
                                         "name": "fixture", "messagingSocketPath": "", "updatedAt": 1}))
         return path
 
@@ -376,11 +376,16 @@ class MoveRegistryTests(unittest.TestCase):
 
     def test_a_move_waits_for_its_own_registry_write_past_the_short_retry_limit(self) -> None:
         path = self.directory / "456.json"
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "shutdown.conf")
         policy = session_records.retry_policy()
         move = cast(Callable[[str, str, str, str, float, herdr.Herdr, float], stop_resume.ResumeResult],
                     vars(stop_resume)["_resume_move"])
-        for written_at, confirming in (((2 * policy.registry_reads + 1) * policy.registry_delay_seconds, False),
-                                       (3.6, True)):
+        after_short_retries = (2 * policy.registry_reads + 1) * policy.registry_delay_seconds
+        iterdir = Path.iterdir
+        for written_at, confirming, deadline, scan_crosses_deadline in (
+                (after_short_retries, False, after_short_retries + 1, False),
+                (3.6, True, 4.6, False), (3.61, True, 3.625, False),
+                (3.61, False, 3.625, False), (3.61, False, 3.625, True)):
             now = 0.0
             _ = path.write_text("{")
 
@@ -390,27 +395,40 @@ class MoveRegistryTests(unittest.TestCase):
                 if now >= written_at:
                     _ = self.register(456, self.identity)
 
-            with (self.subTest(written_at=written_at, confirming=confirming),
+            def scan(directory: Path) -> Iterator[Path]:
+                if scan_crosses_deadline and directory == self.directory and now == 0.0:
+                    advance(deadline)
+                return iterdir(directory)
+
+            with (self.subTest(written_at=written_at, confirming=confirming, deadline=deadline,
+                               scan_crosses_deadline=scan_crosses_deadline),
                   patch.object(time, "monotonic", lambda: now),
                   patch.object(stop_resume, "monotonic", lambda: now),
                   patch.object(time, "sleep", advance),
+                  patch.object(Path, "iterdir", scan),
                   patch.object(account, "process_config_dir", return_value=account.ConfiguredClaudeFolder(
                       self.home / ".claude6"))):
                 if confirming:
                     resumed = stop_results.ClaudeUp(self.identity, "w1:p1", "claude6", pid=456)
+
+                    def check_stay(*_arguments: object) -> str:
+                        self.assertEqual(worker_lifecycle.effective_deadline(), deadline)
+                        return ""
+
                     with (patch.object(stop_resume, "resume", return_value=resumed),
-                          patch.object(stop_resume, "_check_stay", return_value="") as stay,
+                          patch.object(stop_resume, "_check_stay", side_effect=check_stay) as stay,
                           patch.object(stop_resume, "_early_exit") as early_exit,
                           patch.object(Path, "iterdir", side_effect=AssertionError("scanned unrelated records"))):
-                        observed = move(self.identity, "claude6", "", "move", now, herdr.Herdr("fixture"), written_at + 1)
+                        observed = move(self.identity, "claude6", "", "move", now, herdr.Herdr("fixture"), deadline)
                     stay.assert_called_once_with(self.identity, "w1:p1", "claude6", 456, "generation", "", "move")
                     early_exit.assert_not_called()
                 else:
-                    with operation_deadline.within(written_at + 1):
+                    with operation_deadline.within(deadline):
                         observed = stop_resume.running_on_account(self.identity, "w1:p1")
                 assert isinstance(observed, stop_results.ClaudeUp)
                 self.assertEqual((observed.session_id, observed.account, observed.pid), (self.identity, "claude6", 456))
                 self.assertGreaterEqual(now, written_at)
+                self.assertLessEqual(now, deadline)
 
     def test_the_registry_limits_mac_process_reads_to_the_remaining_deadline(self) -> None:
         other = self.directory / "123.json"
@@ -519,6 +537,91 @@ class MoveRegistryTests(unittest.TestCase):
                                       session_records.SessionLivenessUnknown)
                 self.assertIsInstance(session_records.session_liveness(self.identity),
                                       session_records.SessionLivenessUnknown)
+
+    def test_a_proved_target_repairs_a_saved_failure(self) -> None:
+        now = datetime(2026, 12, 2, tzinfo=timezone.utc)
+        failure = moves.MemberMoveFailed(now, timedelta(seconds=1), "session registry unreadable", "claude6")
+        owner = staff.StaffRow(staff.StaffId(fixture_runtime_id("moved unit")), "unit", "fixture", staff.StaffRoot(),
+                               current_session=staff.native_id(self.identity), unit_type=staff.UnitDetails("direct"))
+        cases = (
+            (456, self.identity, ".claude6", "generation", True),
+            (457, fixture_runtime_id("on the source"), ".claude4", "generation", False),
+            (458, fixture_runtime_id("reused pid"), ".claude6", "old generation", False),
+            (459, fixture_runtime_id("moved native session"), ".claude6", "generation", True),
+            (460, fixture_runtime_id("different folder"), "example/.claude6", "generation", False),
+        )
+        members: list[moves.MoveMemberProgress] = []
+        expected: list[moves.MoveMemberState] = []
+        homes: dict[int, Path] = {}
+        for pid, identity, directory, started, recovered in cases:
+            reference, kind = ((owner.id, moves.MoveMemberKind.STAFF) if identity == owner.current_session
+                               else (identity, moves.MoveMemberKind.NATIVE))
+            members.append(moves.MoveMemberProgress(moves.MoveMember(reference, Path(directory).name[1:]), failure, kind))
+            expected.append(moves.MemberMoved(now, failure.elapsed, target="claude6") if recovered else failure)
+            homes[pid] = self.home / directory
+            _ = self.register(pid, identity, started=started)
+        move = moves.MoveProgress("b" * 32, "units", "claude6", "", moves.MoveInitiator.HAND, now, tuple(members))
+        tracked = moves.TrackedMove(move, moves.ClaimOwner(21, "move process"), now)
+
+        def configured(pid: int) -> account.ConfiguredClaudeFolder:
+            return account.ConfiguredClaudeFolder(homes[pid])
+
+        machine_config = Path(os.environ["CONF_DIR"]) / "machines.conf"
+        for machine, local_platform, hostname_fails, ended, writer, recovers in (
+                ("", "linux", False, False, process_probe.Started("move process"), False),
+                ("", "linux", False, False, process_probe.Unreadable("writer status unreadable"), False),
+                ("", "linux", False, True, process_probe.Started("move process"), True),
+                ("", "linux", False, False, process_probe.Gone(), True),
+                ("Nates-MacBook-Pro-2023", "linux", False, True, process_probe.Gone(), False),
+                ("Nates-MacBook-Pro-2023", "darwin", False, True, process_probe.Gone(), False),
+                ("", "linux", True, True, process_probe.Gone(), True),
+                (role_map.ROLE_MAP_HOST, "linux", True, True, process_probe.Gone(), False)):
+            _ = write_config_fixture(machine_config, f"{role_map.ROLE_MAP_HOST}.platform={local_platform}\n")
+            hostname = Mock(return_value=role_map.ROLE_MAP_HOST,
+                            side_effect=OSError("hostname unavailable") if hostname_fails else None)
+            with (self.subTest(machine=machine, local_platform=local_platform, hostname_fails=hostname_fails,
+                               ended=ended, writer=writer),
+                  patch.object(moves, "socket", SimpleNamespace(gethostname=hostname)),
+                  patch.object(sys, "platform", "linux"),
+                  patch.object(process_probe, "process_start", return_value=writer),
+                  patch.object(account, "process_config_dir", side_effect=configured),
+                  patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((owner,)))):
+                tracked = replace(tracked, progress=replace(move, machine=machine))
+                if ended:
+                    moves.finish_move_progress(tracked)
+                else:
+                    moves.write_move_progress(tracked)
+                visible, = moves.read_move_progress()
+                if not machine:
+                    hostname.assert_not_called()
+                self.assertEqual(moves.read_tracked_move(move.batch_id).progress, visible)
+                self.assertEqual([row.state for row in visible.members], expected if recovers else [failure] * len(members))
+                if machine:
+                    self.assertEqual(visible, tracked.progress)
+                    self.assertEqual(moves.recorded_retryable_members((visible,)),
+                                     {(move.batch_id, row.member.reference) for row in members})
+
+    def test_move_progress_reads_machine_settings_once_only_when_a_row_can_recover(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "machines.conf")
+        now = datetime(2026, 12, 2, tzinfo=timezone.utc)
+        member = moves.MoveMember(self.identity, "fixture")
+        moved = moves.MoveMemberProgress(member, moves.MemberMoved(now, timedelta(), target="claude6"),
+                                        moves.MoveMemberKind.NATIVE)
+        finished = moves.MoveProgress("a" * 32, "sessions", "claude6", "", moves.MoveInitiator.HAND, now,
+                                      (moved,), machine="Nates-MacBook-Pro-2023")
+        owner = moves.ClaimOwner(21, "move process")
+        moves.finish_move_progress(moves.TrackedMove(finished, owner, now))
+        failure = moves.MemberMoveFailed(now, timedelta(), "session registry unreadable", "claude6")
+        with (patch.object(sys, "platform", "linux"),
+              patch.object(socket, "gethostname", return_value="fixture-host"),
+              patch.object(machines, "workstations", wraps=machines.workstations) as workstations):
+            self.assertEqual(moves.read_move_progress(), (finished,))
+            workstations.assert_not_called()
+            for batch, machine in (("b" * 32, role_map.ROLE_MAP_HOST), ("c" * 32, finished.machine)):
+                progress = replace(finished, batch_id=batch, machine=machine, members=(replace(moved, state=failure),))
+                moves.finish_move_progress(moves.TrackedMove(progress, owner, now))
+            self.assertEqual(len(moves.read_move_progress()), 3)
+            workstations.assert_called_once_with()
 
 
 class MoveJournalTests(unittest.TestCase):
