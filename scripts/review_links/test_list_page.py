@@ -6234,8 +6234,9 @@ check(order()==='2','The Paused filter includes the item during a follow-up.');
         _ = the_list.mark_read(MORTY.id, item.id, source="nate")
         self.assertEqual(console.news(root, pages, "changes"), ())
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Delivered pill checks")
     def test_browser_delivered_mark_tracks_saves_and_live_deliveries(self) -> None:
+        if not shutil.which("google-chrome"):
+            self.skipTest("Chrome is required for the Delivered pill checks")
         item = self.add("First item to deliver")
         later = self.add("Another item to deliver")
         with self.studio_review_server() as origin:
@@ -6292,7 +6293,7 @@ check(order()==='2','The Paused filter includes the item during a follow-up.');
                 self.studio_click(mark + ".querySelector('svg')")
                 self.studio_wait(f"!{mark} && {button}.getAttribute('aria-pressed')==='true'")
 
-            def retry_refused_save(entry: the_list.ListItem) -> None:
+            def retry_refused_save(entry: the_list.ListItem, *, omit_record: bool = False) -> None:
                 deliver_on_open_page(entry, 6)
                 notice = "document.getElementById('delivered-seen-failure')"
                 self.studio_wait(f"!!{mark}")
@@ -6306,6 +6307,18 @@ check(order()==='2','The Paused filter includes the item during a follow-up.');
                 finally:
                     seen.rmdir()
                     _ = seen.write_bytes(original)
+                if omit_record:
+                    path = the_list.folder(MORTY.id) / f"{entry.id}.md"
+                    record = path.read_bytes()
+                    row = f'document.querySelector(\'[data-list-item][data-number="{entry.number}"]\')'
+                    path.unlink()
+                    try:
+                        _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+                        self.studio_wait(f"!{row} && !{mark} && {notice}.hidden")
+                    finally:
+                        _ = path.write_bytes(record)
+                    _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+                    self.studio_wait(f"!!{mark} && !{notice}.hidden && {notice}.textContent.includes('Click Delivered to retry.')")
                 self.studio_click(button)
                 self.studio_wait(f"!{mark} && {notice}.hidden")
 
@@ -6330,15 +6343,108 @@ check(order()==='2','The Paused filter includes the item during a follow-up.');
                 _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
                 self.studio_wait(f"!{mark} && {notice}.hidden && !{notice}.textContent")
 
-            repairs = (
-                ("F001", "click during a save", click_during_save),
-                ("F003", "click the New icon", click_the_icon),
-                ("F004", "retry a refused save", retry_refused_save),
-                ("F007", "refresh after a timed-out save succeeds", refresh_after_late_save),
+            repairs: tuple[tuple[str, Callable[[the_list.ListItem], None]], ...] = (
+                ("click during a save", click_during_save),
+                ("click the New icon", click_the_icon),
+                ("retry a refused save", retry_refused_save),
+                ("refresh after a timed-out save succeeds", refresh_after_late_save),
+                ("retry after a refresh omits the delivery", lambda entry: retry_refused_save(entry, omit_record=True)),
             )
-            for finding, action, check in repairs:
-                with self.subTest(finding=finding, action=action):
+            for action, check in repairs:
+                with self.subTest(action=action):
                     check(self.add(action))
+
+    def test_browser_delivered_mark_follows_the_active_filters(self) -> None:
+        if not shutil.which("google-chrome"):
+            self.skipTest("Chrome is required for the Delivered pill checks")
+        bob_id = staff.StaffId("952ff96e-88c7-4662-bad4-b46b1ffce3c2")
+        bob = replace(MORTY, id=bob_id, name="bob", current_session=bob_id)
+        _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [
+            row.to_json() for row in (MORTY, DWIGHT, OWNER, OTHER, bob)]}))
+        question = self.add("Bob's delivered question", the_list.ItemState.DELIVERED, item_type=the_list.ItemType.QUESTION)
+        ask = self.add("Bob's delivery with an open ask", the_list.ItemState.DELIVERED)
+        delivery = self.add("Dwight's delivered task", the_list.ItemState.DELIVERED)
+        for entry, producer in ((question, bob), (ask, bob), (delivery, DWIGHT)):
+            _ = the_list.update(MORTY.id, entry.id, {"producer": producer.id}, source="morty")
+        _ = the_list.add_ask(MORTY.id, ask.id, kind=the_list.AskKind.GO, target=OWNER.id, what="Check the result.",
+                             why="The result needs Nate's Go.", config=False, requester=MORTY.id, source="morty")
+        root = self.root / "reviews"
+        delivered = frozenset(f"{MORTY.id}/{item.id}/{NOW.isoformat()}" for item in (question, ask, delivery))
+        dwight_key = f"{MORTY.id}/{delivery.id}/{NOW.isoformat()}"
+        button = "document.getElementById('filter-show-delivered')"
+        mark = f"{button}.querySelector('.new-mark')"
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "?" + urlencode({"producer": bob.id}))
+            self.assertEqual(self.studio_evaluate(f"[{button}.dataset.filterCount, Boolean({mark})]"), ["0", False])
+            self.studio_click(button)
+            self.studio_wait(f"{button}.getAttribute('aria-pressed')==='true'")
+            self.assertEqual(console.item_news(root, list_page.DELIVERED_NEWS_SCOPE, delivered), delivered)
+            _ = self.studio_evaluate("window.listFilterProbe=true")
+            tab = f'[data-filter-row="producer"] [data-filter-value="staff:{DWIGHT.id}"]'
+            self.studio_click(f"document.querySelector({json.dumps(tab)})")
+            self.studio_wait(f"!!{mark} && {button}.dataset.filterCount==='1'")
+            self.assertIs(self.studio_evaluate("window.listFilterProbe"), True)
+            self.studio_click(button)
+            self.studio_wait(f"!{mark} && {button}.getAttribute('aria-pressed')==='true'")
+            numbers = "[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>row.dataset.number)"
+            self.assertEqual(self.studio_evaluate(numbers), [str(delivery.number)])
+            self.assertEqual(console.item_news(root, list_page.DELIVERED_NEWS_SCOPE, delivered), delivered - {dwight_key})
+
+    def test_browser_delivered_click_applies_the_pending_search(self) -> None:
+        if not shutil.which("google-chrome"):
+            self.skipTest("Chrome is required for the Delivered pill checks")
+        harbor = self.add("Harbor delivery", the_list.ItemState.DELIVERED)
+        orchard = self.add("Orchard delivery", the_list.ItemState.DELIVERED)
+        harbor_key, orchard_key = (f"{MORTY.id}/{item.id}/{NOW.isoformat()}" for item in (harbor, orchard))
+        button = "document.getElementById('filter-show-delivered')"
+        mark = f"{button}.querySelector('.new-mark')"
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "?show=delivered")
+            self.studio_wait(f"!!{mark} && {button}.dataset.filterCount==='2'")
+            self.assertEqual(self.studio_evaluate(f"{button}.getAttribute('aria-pressed')"), "true")
+            posted = self.studio_evaluate("""(()=>{
+ const fetchPage=window.fetch.bind(window);
+ let keys;
+ window.fetch=(path,options)=>{
+  if(options?.method==='POST' && String(path).includes('delivered-seen=1')) keys=JSON.parse(options.body).keys;
+  return fetchPage(path,options);
+ };
+ const search=document.getElementById('list-search');
+ search.value='Harbor';
+ search.dispatchEvent(new Event('input'));
+ document.getElementById('filter-show-delivered').click();
+ return keys;
+})()""")
+            self.assertEqual(posted, [harbor_key])
+            self.studio_wait(f"!{mark} && {button}.dataset.filterCount==='1'")
+            self.open_studio_review_fixture(origin, "?show=delivered&q=Orchard")
+            self.studio_wait(f"!!{mark} && {button}.dataset.filterCount==='1'")
+        keys = frozenset({harbor_key, orchard_key})
+        self.assertEqual(console.item_news(self.root / "reviews", list_page.DELIVERED_NEWS_SCOPE, keys),
+                         frozenset({orchard_key}))
+
+    def test_browser_delivered_mark_recovers_an_invalid_seen_record(self) -> None:
+        if not shutil.which("google-chrome"):
+            self.skipTest("Chrome is required for the Delivered pill checks")
+        delivery = self.add("Delivered while the seen record is invalid", the_list.ItemState.DELIVERED)
+        seen = change_page.console_folder(self.root / "reviews") / console.SEEN_NAME
+        button = "document.getElementById('filter-show-delivered')"
+        mark = f"{button}?.querySelector('.new-mark')"
+        for case, invalid in (("incomplete object", "{"), ("deeply nested array", "[" * 100_000)):
+            with self.subTest(case=case):
+                _ = seen.write_text(invalid)
+                with self.studio_review_server() as origin:
+                    port = urlsplit(origin).port
+                    with closing(HTTPConnection("127.0.0.1", port, timeout=TEST_HANG_GUARD_SECS)) as request:
+                        request.request("GET", studio_page.PAGE_PATH)
+                        response = request.getresponse()
+                        self.assertEqual(response.status, 200, response.reason)
+                    self.open_studio_review_fixture(origin)
+                    self.studio_wait(f"!!{mark}")
+                    self.studio_click(button)
+                    self.studio_wait(f"!{mark}")
+                self.assertEqual(json.loads(seen.read_text()), {
+                    list_page.DELIVERED_NEWS_SCOPE: [f"{MORTY.id}/{delivery.id}/{NOW.isoformat()}"]})
 
     def test_studio_news_keeps_the_seen_list_updates(self) -> None:
         root = self.root / "reviews"
@@ -6359,8 +6465,13 @@ check(order()==='2','The Paused filter includes the item during a follow-up.');
             with patch.dict(os.environ, {"PATH": ""}):
                 case = type(self)("test_nav_marks_new_update_times_and_keeps_read_operations_out_of_the_page")
                 _ = case.run(nav_result)
+                browser_result = unittest.TestResult()
+                browser_case = type(self)("test_browser_delivered_mark_tracks_saves_and_live_deliveries")
+                _ = browser_case.run(browser_result)
             self.assertTrue(nav_result.wasSuccessful(), nav_result)
             self.assertEqual(nav_result.skipped, [])
+            self.assertTrue(browser_result.wasSuccessful(), browser_result)
+            self.assertEqual(browser_result.skipped, [(browser_case, "Chrome is required for the Delivered pill checks")])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_unread_excludes_legacy_closed_records(self) -> None:

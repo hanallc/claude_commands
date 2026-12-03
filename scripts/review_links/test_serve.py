@@ -8077,16 +8077,28 @@ addEventListener('DOMContentLoaded', async () => {
         self.server.verified_tailscale_address = "127.0.0.1"
         path = f"{studio_page.PAGE_PATH}?{list_page.DELIVERED_SEEN_QUERY}"
         origin = f"http://127.0.0.1:{self.port}"
+        keeper, item = self.list_keeper_item("Current Studio delivery")
+        with patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((keeper,))):
+            item = the_list.update(keeper.id, item.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
+        delivered = item.last_delivery_time
+        assert isinstance(delivered, datetime)
+        key = f"{keeper.id}/{item.id}/{delivered.isoformat()}"
+        keys = frozenset({key})
+        token = self.server.new_item_token
         cases = (
             ("missing origin", "", {"keys": ["fixture/L499"]}, 403),
             ("different origin", "http://example.invalid", {"keys": ["fixture/L499"]}, 403),
-            ("invalid keys", origin, {"keys": [499]}, 400),
+            ("invalid keys", origin, {"token": token, "keys": [499]}, 400),
+            ("missing token", origin, {"keys": [key]}, 403),
+            ("valid token", origin, {"token": token, "keys": [key]}, 200),
         )
         for case, request_origin, payload, expected in cases:
             with self.subTest(case=case):
                 status, body = self.post(path, json.dumps(payload), origin=request_origin,
                                          headers={"Content-Type": "application/json"})
                 self.assertEqual(status, expected, body)
+                self.assertEqual(console.item_news(self.root, list_page.DELIVERED_NEWS_SCOPE, keys),
+                                 frozenset() if expected == 200 else keys)
 
     def test_delivered_news_uses_keys_after_a_clear_and_a_seen_post(self) -> None:
         self.server.verified_tailscale_address = "127.0.0.1"

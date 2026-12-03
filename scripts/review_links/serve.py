@@ -2635,7 +2635,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if not isinstance(payload, dict):
                 raise ValueError(f"Use {source}.")
             fields = cast(dict[str, object], payload)
-            if not studio and not self.valid_request_token(fields.get("token")):
+            if not self.valid_request_token(fields.get("token")):
                 self.json_response(403, {"reason": "The Delivered token expired. Refresh the page."})
                 return
             keys = fields.get("keys")
@@ -5463,7 +5463,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         live = self.mode is ServerMode.LIVE
         reviews = self.list_review_records()
         content = list_page.render(self.root, include_counts=live, defer_counts=True,
-                                   status=self.delivery_status, query=query,
+                                   status=self.delivery_status, query=query, request_token=self.new_item_token,
                                    review_records=(list_page.LinkedReviewRead.AFTER_RENDER
                                                    if live and reviews is list_page.LinkedReviewRead.FROM_DISK
                                                    else reviews))

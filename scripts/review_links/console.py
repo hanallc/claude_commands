@@ -223,13 +223,17 @@ def news(root: Path, pages: tuple[ConsolePage, ...], opened: str) -> tuple[str, 
     return _record_news(root, pages, opened, item_sets)
 
 
-def _read_seen(folder: Path) -> dict[str, frozenset[str]]:
+def _read_seen(folder: Path, *, recover_invalid: bool = False) -> dict[str, frozenset[str]]:
     try:
         stored = cast(object, json.loads((folder / SEEN_NAME).read_text(encoding="utf-8")))
+        if not isinstance(stored, dict):
+            raise ValueError(f"{SEEN_NAME}: expected an object")
     except FileNotFoundError:
         return {}
-    if not isinstance(stored, dict):
-        raise ValueError(f"{SEEN_NAME}: expected an object")
+    except (ValueError, RecursionError):
+        if recover_invalid:
+            return {}
+        raise
     return {page: frozenset(str(key) for key in cast(list[object], keys))
             for page, keys in cast(dict[str, object], stored).items() if isinstance(keys, list)}
 
@@ -243,9 +247,9 @@ def _unseen_items(seen: NewsItemSets, scope: str, items: frozenset[str]) -> froz
     return items - seen.get(scope, frozenset())
 
 
-def item_news(root: Path, scope: str, items: frozenset[str]) -> frozenset[str]:
+def item_news(root: Path, scope: str, items: frozenset[str], *, recover_invalid: bool = False) -> frozenset[str]:
     """Read the new rows without changing the seen record."""
-    seen = _read_seen(root / change_page.CONSOLE_FOLDER)
+    seen = _read_seen(root / change_page.CONSOLE_FOLDER, recover_invalid=recover_invalid)
     return _unseen_items(seen, scope, items)
 
 
@@ -259,15 +263,16 @@ def mark_items_seen(root: Path, scope: str, shown: frozenset[str],
     _update_seen_items(root, scope, lambda previous: (previous | shown) & current_items())
 
 
-def remember_items_seen(root: Path, scope: str, shown: frozenset[str]) -> None:
+def remember_items_seen(root: Path, scope: str, shown: frozenset[str], *, recover_invalid: bool = False) -> None:
     """Add the confirmed keys and keep earlier keys."""
-    _update_seen_items(root, scope, lambda previous: previous | shown)
+    _update_seen_items(root, scope, lambda previous: previous | shown, recover_invalid=recover_invalid)
 
 
-def _update_seen_items(root: Path, scope: str, update: Callable[[frozenset[str]], frozenset[str]]) -> None:
+def _update_seen_items(root: Path, scope: str, update: Callable[[frozenset[str]], frozenset[str]], *,
+                       recover_invalid: bool = False) -> None:
     folder = change_page.console_folder(root)
     with file_lock.exclusive(folder / SEEN_LOCK):
-        seen = _read_seen(folder)
+        seen = _read_seen(folder, recover_invalid=recover_invalid)
         previous = seen.get(scope, frozenset())
         items = update(previous)
         if items != previous:

@@ -325,6 +325,12 @@ class ListRecord(NamedTuple):
     def key(self) -> str:
         return f"{self.keeper}/{self.item.id}"
 
+    @property
+    def delivery_key(self) -> str:
+        if self.item.state is the_list.ItemState.DELIVERED and isinstance(delivered := self.item.last_delivery_time, datetime):
+            return f"{self.key}/{delivered.isoformat()}"
+        return ""
+
 
 class TopPriority(Enum):
     """Whether a List view shows each producer's top priority item."""
@@ -388,9 +394,7 @@ def parked_for_delivery(item: the_list.ListItem) -> bool:
 
 def _delivered_item_keys(entries: Iterable[ListRecord]) -> frozenset[str]:
     """Identify each current delivery by its item and delivery time."""
-    return frozenset(f"{entry.key}/{delivered.isoformat()}" for entry in entries
-                     if entry.item.state is the_list.ItemState.DELIVERED
-                     and isinstance(delivered := entry.item.last_delivery_time, datetime))
+    return frozenset(key for entry in entries if (key := entry.delivery_key))
 
 
 @record_store.shared_record_folders()
@@ -402,12 +406,12 @@ def mark_delivered_seen(root: Path, shown: frozenset[str]) -> None:
     current = _delivered_item_keys(ListRecord(row.keeper, row.item) for row in scanned)
     if (failures.unavailable or read_errors) and shown - current:
         raise OSError("Some displayed deliveries could not be read.") from next(iter(read_errors.values()), None)
-    console.remember_items_seen(root, DELIVERED_NEWS_SCOPE, shown & current)
+    console.remember_items_seen(root, DELIVERED_NEWS_SCOPE, shown & current, recover_invalid=True)
 
 
 def _delivered_news_markup(root: Path, entries: Iterable[ListRecord]) -> str:
     keys = _delivered_item_keys(entries)
-    if not keys or not (fresh := console.item_news(root, DELIVERED_NEWS_SCOPE, keys)):
+    if not keys or not (fresh := console.item_news(root, DELIVERED_NEWS_SCOPE, keys, recover_invalid=True)):
         return ''
     stored = html.escape(json.dumps(sorted(fresh)), quote=True)
     return (f'<template data-studio-delivery-news="{stored}">'
@@ -2831,6 +2835,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         "title": search_text.title, "owner-name": search_text.owner,
         "order": str(index), "sort-values": json.dumps(values, ensure_ascii=False),
     }
+    if delivery := entry.delivery_key:
+        attributes["delivery-key"] = delivery
     for name, active in (
         ("keeper-produces", item.producer == entry.keeper), ("open-followup", open_followup),
         ("asked-after-park", asked_after_park), ("open-ask", open_ask),
@@ -4337,7 +4343,7 @@ TOP_ITEM_BAND_TEMPLATE = top_band("none", '<div class="list-top-what">'
 def render(root: Path, *, include_counts: bool = True, defer_counts: bool = False,
            status: change_page.DeliveryStatus | Literal["standalone"] = "standalone",
            review_records: ReviewRecords | LinkedReviewRead = LinkedReviewRead.FROM_DISK, query: str = "",
-           inline_item: ListRecord | None = None) -> bytes:
+           inline_item: ListRecord | None = None, request_token: str = "") -> bytes:
     started, read_at = time.perf_counter(), time.time()
     members = staff.snapshot()
     names = staff_names.StaffNames(members)
@@ -4542,6 +4548,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     content = (STYLE + studio_page.STYLE + inline_style + page_frame.item_type_symbols() + TITLE_EDITOR_TEMPLATE
                + '<p data-review-refresh-error role="status" hidden></p>'
                + f'<div data-list data-list-path="{studio_page.PAGE_PATH}" data-refresh-seconds="{seconds}"'
+               + (f' data-delivery-seen-token="{html.escape(request_token, quote=True)}"' if request_token else '')
                + (' data-inline-list-item' if inline_item is not None else '')
                + f' {SELECTED_PRODUCER}="{html.escape(producer_selected, quote=True)}"'
                + f' data-zone="{html.escape(zone.key, quote=True)}"'
@@ -7230,6 +7237,7 @@ const tableView=createRecordTable({content:()=>content,
   releaseClosedQuestionUpdate();
   showListTagSelection(active,[...rows,...closedPending],matches);
   showFilterPills();
+ selectUnseenDeliveries(rows,active,matches);
   mountTitleControls(tableView.openItem);
   mountOpenTagEditor(tableView.openItem);
   placeUndoNotices();
@@ -7292,25 +7300,39 @@ function sizeListColumns(){
 addEventListener('resize',sizeListColumns);
 const seenDeliveries=new Set();
 const pendingDeliveries=new Set();
+const deliverySaveFailures=new Map();
+let visibleUnseenDeliveries=[];
 let savingDeliveredNews=false;
-let deliveredSaveFailure='';
-function unseenDeliveryKeys(){
+function selectUnseenDeliveries(rows,active,matches){
  const news=content.querySelector('[data-studio-delivery-news]');
- return news ? JSON.parse(news.dataset.studioDeliveryNews).filter(key=>!seenDeliveries.has(key)) : [];
+ const unseen=new Set(news ? JSON.parse(news.dataset.studioDeliveryNews) : []);
+ const delivered={...active,show:'delivered'};
+ visibleUnseenDeliveries=[];
+ for(const row of rows){
+  const key=row.dataset.deliveryKey;
+  if(!key) continue;
+  if(!unseen.has(key)) deliverySaveFailures.delete(key);
+  else if(matches(row,delivered)) visibleUnseenDeliveries.push(key);
+ }
+ drawDeliveredMark();
+}
+function unseenDeliveryKeys(){
+ return visibleUnseenDeliveries.filter(key=>!seenDeliveries.has(key));
 }
 function drawDeliveredMark(){
  const button=content.querySelector('#filter-show-delivered');
  const mark=button?.querySelector('.new-mark');
- if(unseenDeliveryKeys().length){
+ const keys=unseenDeliveryKeys();
+ if(keys.length){
   if(!mark) button?.append(content.querySelector('[data-studio-delivery-news]').content.cloneNode(true));
- }else{
-  mark?.remove();
-  deliveredSaveFailure='';
- }
+ }else mark?.remove();
  const notice=content.querySelector('#delivered-seen-failure');
- if(notice) showActionFailure(notice,deliveredSaveFailure);
+ const failure=keys.find(key=>deliverySaveFailures.has(key));
+ if(notice) showActionFailure(notice,deliverySaveFailures.get(failure) ?? '');
 }
 async function markDeliveredSeen(){
+ const search=content.querySelector('#list-search');
+ search.dispatchEvent(new CustomEvent('filterchange',{bubbles:true,detail:filterControl.getWords(search)}));
  for(const key of unseenDeliveryKeys()) pendingDeliveries.add(key);
  if(savingDeliveredNews || !pendingDeliveries.size) return;
  savingDeliveredNews=true;
@@ -7319,16 +7341,19 @@ async function markDeliveredSeen(){
   pendingDeliveries.clear();
   if(!keys.length) break;
   try{
-   const body=JSON.stringify({keys});
+   const body=JSON.stringify({token:content.dataset.deliverySeenToken,keys});
    const response=await fetch(content.dataset.listPath+'?''' + DELIVERED_SEEN_QUERY + r'''',{
     method:'POST',headers:{'Content-Type':'application/json'},body,keepalive:body.length<60000,
     signal:listRequestSignal(),
    });
    if(!response.ok) throw Error();
-   for(const key of keys) seenDeliveries.add(key);
-   deliveredSaveFailure='';
+   for(const key of keys){
+    seenDeliveries.add(key);
+    deliverySaveFailures.delete(key);
+   }
   }catch(error){
-   deliveredSaveFailure=(saveTimeoutWords(error) || saveFailureMessage)+' Click Delivered to retry.';
+   const message=(saveTimeoutWords(error) || saveFailureMessage)+' Click Delivered to retry.';
+   for(const key of keys) deliverySaveFailures.set(key,message);
   }
   drawDeliveredMark();
  }
@@ -7342,7 +7367,6 @@ function bindListControls(){
  bindFilterPickers();
  const delivered=content.querySelector('#filter-show-delivered');
  if(delivered) delivered.onclick=()=>void markDeliveredSeen();
- drawDeliveredMark();
  const ownerNames=content.querySelectorAll('.list-owner-name');
  ownerNameWidth=0;
  if(ownerNames.length){
