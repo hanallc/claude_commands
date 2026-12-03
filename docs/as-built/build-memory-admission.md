@@ -129,7 +129,12 @@ The check grants no permission and records no caller version.
 The status and replay paths share the same placement lifetime check.
 An ended local reservation or run returns closed even when its saved assignment still says current.
 Without a terminal report, claim release requires a later provider reading, an ended holder, and no pending start.
-A pending dispatch report keeps the placement current even after an empty provider reading.
+A pending dispatch report usually keeps the placement current after an empty provider reading.
+A completed Mac attempt with a pending dispatch path can settle while its submitting owner stays live.
+The queue requires consumed permission, confirmed holder exit, and an absent pending-start marker.
+Fresh provider evidence must start after the report and omit the exact claim from both active and cleanup claims.
+A claim directory or file read failure makes the provider evidence unavailable.
+The queue preserves the command status, ends the startup hold, and closes the assignment.
 A Mac claim whose holder and submitting owner ended frees its placement at once, even when the Mac keeps the claim.
 The next claim for the scope takes the kept claim over and checks for leftovers.
 A pending start keeps the placement current.
@@ -353,6 +358,8 @@ The charts draw again at the measured width, so their text keeps its size. The c
 The Free label sets a floor for the chart label column, so a change to the waiting rows does not move the table columns.
 The tooltip has no `Program memory` line; `Past run` starts the chart group.
 The tooltip fits the visible viewport when it opens, its content changes, or the window changes size.
+The Running tooltip uses space above, below, or beside the rows when the viewport has room.
+Machine names in the tooltip use its foreground color.
 The tooltip clips content that exceeds the available height and lets clicks reach the rows beneath it.
 The guest reads the gate process tree's RSS every five seconds.
 The guest sends a sample on the reply pipe when the pipe can accept it immediately.
@@ -387,10 +394,24 @@ Without it, the hold ends when the run ends or `remote_start_hold_seconds` passe
 The view leaves that place out of Waiting, so the run shows one time, in Running.
 The Machine cell shows the cloud icon with a small Tux badge.
 One run has one box, so the box memory is the memory of the run (List 864).
+
+The queue keeps the route, job and target on each remote step.
+Without a recorded job, the queue uses the Verify verb or the request kind, in that order.
+While an SSH claim holder does local preparation, Running shows one row with the repository and remote job.
+The Machine cell shows the local machine icon and an arrow to the assigned target.
+The Kill action uses the local build reservation.
+After the local reservation ends, Running shows the remote assignment and hides the same run’s held slot.
+The slot still counts toward the memory totals. Launch permission alone gives no proof that the remote worker started.
+The feed uses the recorded session when the run has no unit. The step name can stand alone when the owner is unknown.
+Other local rows show the current step name. A remote row can show the repository and job.
+The Machine cell shows the execution host.
+Without a memory sample, the chart shows the Stage word when available.
+For a remote row with no sample or Stage word, the chart and tooltip show **no memory reading**.
+Cloud rows keep their own status line.
 The AWS gate writes the newest box `memory_used_bytes` from each pushed log into the run's remote use record.
 The feed puts that value in `used` and its time in `read_at`.
 The record also keeps the box CPU: the newest `cpu_busy_percent` and the mean of all samples. The feed puts them in `cpu_share` (List 1024).
-The memory column shows the used bar in the same form as a Mac or guest row. Before the first log push, it shows the row's Stage word, or nothing when the stage is unknown.
+The memory column shows the used bar in the same form as a Mac or guest row.
 The tooltip shows `Runs on`, `Targets`, Reading age and In queue cap `no`. The row memory bar shows the use (List 1086).
 The admission service reads the module counter of a consumed scaler assignment from its placement request sidecar.
 The AWS gate worker writes that counter. Stage and Done show it. Without a counter, they show `—`.
@@ -678,6 +699,13 @@ The feed reads the gate's target selection and the queue's eligibility for each 
 The feed keeps a busy candidate in the waiting row and shows its reason.
 The feed omits candidates with a `FixedExclusion` from the list of machines.
 A running gate shows its actual machine in the Machine column.
+For scaler and legacy AWS gate rows, the feed reads `launched_at` from the box's `launch.json`.
+The field holds the AWS `LaunchTime` in epoch seconds.
+The feed uses `aws_launch_clock_tolerance_seconds` in `build_queue.conf` to check launch times ahead of the feed clock.
+The feed omits elapsed time beyond that limit.
+It calculates `launch.elapsed_seconds` from the launch time and the queue snapshot time, with a minimum of zero.
+The feed uses local files for AWS launch timing and prices.
+The Cost cell shows `—` when the launch time or price is missing.
 A named module gate that uses a parent reservation reports `GateTargets` from the gate process.
 The parent row shows natedev while the reporting socket is open.
 The Because field shows `the gate uses its parent reservation` for Mac Linux and AWS.
@@ -2964,13 +2992,16 @@ The Step width calculation excludes waiting names.
 Waiting step names wrap inside that width.
 A hyphenated word stays together and ends in an ellipsis if it exceeds the available width.
 The row tooltip shows the full name.
-A legend under the table shows `Legend:`, then each of the six icons with its name.
-The machine colors apply to SVG symbols and machine names throughout the page.
+A legend under the table shows each target icon with its name.
+AWS uses a cloud icon. The `claude-aws` icon adds a Linux badge.
+The machine colors apply to SVG symbols and to machine names outside the tooltip.
 Emoji use their own colors.
 The `.machine` rules in `memory_live.html` are the one machine color map. `config/memory_feed.conf` sets the colors for `natedev`, `mac`, and `aws`.
 `mac-linux` is the Linux guest on the Mac, so it uses the `mac` color. `hana-aws` and `hana-gpu` are AWS boxes, so they use the `aws` color.
 Every match in the map ignores case, so the hover words `Mac` and `AWS` match their machines.
-The queued heading row has no bar. When the walk has room to the right of the table, the table moves right until the heading shows in full. The label column does not get wider for the heading. The `--queue-heading-gap` CSS property holds the gap between the heading and the table, and `fitWalkDetails` reads it. With no room, the heading ends in an ellipsis and its hover gives the full text.
+The queued heading has space for its text and count. If the Free bar would cover them, it sits below them in the same header.
+The bar keeps the chart scale. The table moves right when there is room for more heading text.
+When space is limited, the heading text ends in an ellipsis. The count stays visible and the tooltip shows the full heading.
 A `Step` cell with a recorded command has the tooltip key `call:<row key>` (List 1093).
 The feed sends the command in parts as `command`: `program`, `verb`, `packages`, `options` and `lists`.
 `memory_feed.command_parts` makes the parts. `--filter`, `--module` and `--skip` values, and the values of a repeated flag, go to `lists`.
@@ -2984,8 +3015,10 @@ The running row tooltip has no `Uses`, `+ Build reserved` or `= In queue cap` li
 The stage line of a row tooltip ends with the share done, such as `Building 830 of 843 units · 98.5%`. There is no separate `Done` line.
 `Step` shows the feed's `title.step`, which uses the build step names from `config/build_steps.conf`.
 The hover shows the starting session under `Caller` and the running row's detail under `Detail`.
+An assigned remote step with a repository, a recorded job, and no unit shows the repository and job in its title.
+Guest gate, scaler, and Mac placements use their own title rules.
 The first line of the name, the progress bar, and the first line of each column share one center line.
-The showrunner and memory amounts stay below that line.
+The showrunner and memory amounts stay below that line. Memory values use a 13 px font.
 The first column shows `building` or `testing` from the recorded progress counter.
 A natedev row shows the stage `waiting` while its nextest step waits for test tokens; its `Done` cell shows `—`.
 The row tooltip gives the full reason, `Waiting for jobserver tokens`.
@@ -3148,6 +3181,19 @@ It still waits during a `/build:hold` drain or a disk hold, and it holds back no
 When it starts, its need reduces the room for rows behind it.
 The hand command and the size comparison hold no place, so their preparation waits in the line.
 The queued path checks that AWS is on and the `hana-gpu` slot is free in `run_gpu_assignment` before preparation.
+The feed uses the assignment's claim ID to find the GPU trial folder.
+The feed reads the GPU type from the selected attempt in `online.json` or a running booking for the trial.
+Before selection, it uses a single type in the trial's `request.json` or the runner's `--box-type` value.
+After launch, `launch.json` supplies the actual instance type when it has that field.
+The feed reads `launched_at` and `spot_price` from the box's `launch.json`.
+The Cost cell uses the saved hourly price and increases while the box runs on the live page.
+
+Before a CPU gate selects a box, the feed shows the pin or the only eligible configured type.
+When the gate records a selection, the feed shows that type from the linked `launch.json`.
+For a legacy gate, the feed links the worker to the run by its sidecar and process start time.
+For the kept Hana CPU box, the feed reads the type from the setup record for the assigned instance.
+The Machine cell shows `—` when these records give no type.
+
 The hand command runs the same `gpu_setup` check before its preparation.
 Its folder is the exported trial source under `~/.local/state/gpu-size-trial`.
 Its need reads only `build` peaks whose folder is under that root, so Cargo build peaks never size it.

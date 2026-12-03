@@ -22,7 +22,6 @@ from typing import NotRequired, TypedDict, cast
 from scripts.production import staff
 from scripts.agents import pane_record
 from scripts.agents.launch_names import LaunchNames
-from scripts.lib import session_folder
 from scripts.lib.agent_program import resolve_program
 from scripts.lib.models_registry import agent_environment, claude_arguments
 from scripts.lib.resume_message import NO_WORKERS, ResumeWorkers, WorkersHeld, resume_message, worker_mode
@@ -163,8 +162,13 @@ def child_launch(argv: list[str], environment: dict[str, str]) -> tuple[list[str
 
 def run(argv: list[str]) -> int:
     """Run a child on this terminal, then consume a restart or wait under a hold."""
+    family = os.environ.get("RELAUNCH_AGENT_TOOL", Path(argv[0]).name if argv else "")
     argv, environment = child_launch(argv, dict(os.environ))
     environment = agent_environment({**environment, "RELAUNCH_SUPERVISED": "1"})
+    _ = environment.pop("RELAUNCH_AGENT_TOOL", None)
+    if family in ("claude", "codex"):
+        gate = Path(__file__).resolve().parents[1] / "accounts/accounts.py"
+        argv = [sys.executable, str(gate), "exec-prepared", family, *argv]
     launch: SimpleQueue[bool] = SimpleQueue()
     finished = Lock()
     _ = finished.acquire()
@@ -173,13 +177,7 @@ def run(argv: list[str]) -> int:
     def launch_and_wait() -> None:
         try:
             if launch.get():
-                if argv and Path(argv[0]).name == "claude" and session_folder.claude_starts_session(argv[1:]):
-                    claude = session_folder.claude_launch(argv[1:])
-                    with session_folder.prepare_launch(claude, environment, Path.cwd()) as folder:
-                        child = subprocess.Popen([argv[0], *claude.arguments], env=folder,
-                                                 pass_fds=folder.pass_fds, restore_signals=False)
-                else:
-                    child = subprocess.Popen(argv, env=environment, restore_signals=False)
+                child = subprocess.Popen(argv, env=environment, restore_signals=False)
                 result.append(child.wait())
         except BaseException as error:
             result.append(error)

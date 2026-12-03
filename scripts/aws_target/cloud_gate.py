@@ -23,6 +23,7 @@ from pathlib import Path
 import re
 import shlex
 import sqlite3
+import stat
 from statistics import median
 import subprocess
 import sys
@@ -51,7 +52,7 @@ from scripts.buildlog import index as buildlog_index, store
 from scripts.lib import conf
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.lib.process_start import process_start, Started, Unreadable
-from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.build_queue import admission_records
 from scripts.production import affected_modules
@@ -330,6 +331,36 @@ def read(path: Path) -> dict[str, object]:
 
 def save(path: Path, row: dict[str, object]) -> None:
     write_text_atomic(path, json.dumps(row, sort_keys=True) + '\n')
+
+
+def launch_epoch(launch_time: object) -> float | None:
+    if isinstance(launch_time, str) and launch_time:
+        with suppress(ValueError, OverflowError, OSError):
+            launched = datetime.fromisoformat(launch_time)
+            if launched.utcoffset() is not None:
+                return launched.timestamp()
+    return None
+
+
+def save_launched_instance(path: Path, launch: dict[str, object], instance: str, launch_time: object) -> None:
+    record = {**launch, 'instance': instance}
+    if (launched_at := launch_epoch(launch_time)) is not None:
+        record['launched_at'] = launched_at
+    save(path, record)
+
+
+def fill_launch_time(path: Path, launch: dict[str, object], launch_time: str) -> None:
+    if 'launched_at' in launch or (launched_at := launch_epoch(launch_time)) is None:
+        return
+    # Keep the acceptance time that lost_box reads from the file.
+    with suppress(OSError):
+        info = path.stat()
+        text = json.dumps({**launch, 'launched_at': launched_at}, sort_keys=True) + '\n'
+        with prepared_replacement(path, text, mode=stat.S_IMODE(info.st_mode)) as temporary:
+            os.utime(temporary, ns=(info.st_atime_ns, info.st_mtime_ns))
+            os.replace(temporary, path)
+            sync_folder(path.parent)
+        launch['launched_at'] = launched_at
 
 
 def _saved_gate_job(record: dict[str, object]) -> StepJob | GateJobNotRecorded:
@@ -1288,7 +1319,7 @@ class GateWorker:
         self.size_vcpus = int(size.split('.')[1].removesuffix('xlarge')) * 4
         self.price_read_evidence = ledger.rows(launch, 'spot_price_reads') if 'spot_price_reads' in launch else ()
         self.record_launch(request, size, self.box_zone, 'launched')
-        save(path, {**launch, 'instance': instance})
+        save_launched_instance(path, launch, instance, instances[0].get('LaunchTime'))
         self.book.resolve_gate(attempt, ledger.GateRunning(instance), instance_type=size)
         return instance
 
@@ -1498,7 +1529,7 @@ class GateWorker:
                             if len(instances) != 1:
                                 raise AwsUnavailable('The launch reply has no unique instance')
                             instance = ledger.text(instances[0], 'InstanceId')
-                            save(path, {**launch, 'instance': instance})
+                            save_launched_instance(path, launch, instance, instances[0].get('LaunchTime'))
                             # A retry of an uncertain call can return the earlier launch.
                             self.book.resolve_gate(attempt, ledger.GateRunning(instance), instance_type=size,
                                 launch_sent_at=ledger.NO_GATE_LAUNCH_SEND if earlier_call_may_have_launched else sent_at)
@@ -1683,7 +1714,8 @@ class GateWorker:
             boot_error_key = prefix + 'boot-error.json'
             result_key = prefix + 'result.json'
             try:
-                launch = read(folder / 'launch.json')
+                launch_path = folder / 'launch.json'
+                launch = read(launch_path)
                 arguments = ledger.mapping(launch['arguments'])
                 self.size_vcpus = int(ledger.text(arguments, 'InstanceType').split('.')[1].removesuffix('xlarge')) * 4
                 cloud_progress.publish(self.sidecar, cloud_progress.CloudProgress('requesting', self.size_vcpus, 0, self.clock(),
@@ -1716,7 +1748,9 @@ class GateWorker:
                         next_instance_check = now + instance_check_s
                         try:
                             regional_api = self.regional_api(self.box_region)
-                            state = regional_api.observe(instance, int(self.clock())).state
+                            evidence = regional_api.observe(instance, int(self.clock()))
+                            fill_launch_time(launch_path, launch, evidence.generation.removeprefix(instance + ':'))
+                            state = evidence.state
                             if state not in ('pending', 'running'):
                                 reply = regional_api.call('describe-instances', '--instance-ids', instance)
                                 stopped = ledger.rows(ledger.rows(reply, 'Reservations')[0], 'Instances')[0]

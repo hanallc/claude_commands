@@ -11,6 +11,7 @@ import shutil
 import sys
 import time
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -26,7 +27,7 @@ from scripts.notify.review import CaptionLayout
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.user_zone import shown_time
 from scripts.production.delivery_state import QuestionSendState
-from scripts.production import new_item_answer, staff, the_list
+from scripts.production import new_item_answer, record_store, staff, the_list
 from scripts.review_links import pasted_image, picture_links, staff_names
 from scripts.review_links import question_record
 from scripts.review_links import change_browser, change_page, console, image_store, page_frame, page_question, page_version
@@ -211,10 +212,11 @@ def register(image: Path, title: str, owner: staff.StaffId, subject: str,
     caption = "\n".join((title, *(f"Look for: {line}" for line in lines)))
     console_text.require(caption, "image caption", caption_layout=layout)
     console_text.require(names, "list field")
-    keeper = the_list.image_list_keeper(list_item) if list_item is not None else None
-    return image_store.register_file(image, images_root(review_link.review_root().resolve()),
-                                     title, str(owner), subject, look_for=lines, before=before,
-                                     list_item=list_item, list_keeper=keeper, sequence=sequence)
+    with record_store.list_destination_lock() if list_item is not None else nullcontext():
+        keeper = the_list.image_list_keeper(list_item) if list_item is not None else None
+        return image_store.register_file(image, images_root(review_link.review_root().resolve()),
+                                         title, str(owner), subject, look_for=lines, before=before,
+                                         list_item=list_item, list_keeper=keeper, sequence=sequence)
 
 
 def delete(root: Path, identity: str) -> None:
@@ -664,8 +666,13 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
     list_records = ImageListRecords()
     directory = images_root(root)
     unavailable: set[str] = set()
-    for record in records(root, unavailable=unavailable):
+    registered = records(root, unavailable=unavailable)
+    complete_registration_read = not unavailable
+    registered_tokens: list[str] = []
+    for record in registered:
         identity = record["id"]
+        image_token = request_token(token, identity)
+        registered_tokens.append(image_token)
         if identity in held:
             continue
         try:
@@ -674,7 +681,6 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                 cards.append(card(record, token, members, rows, names, open_questions=review.open_questions,
                                   directory=directory, list_records=list_records, confirmed=confirmed))
             else:
-                image_token = request_token(token, identity)
                 suppress_drafts.add(image_token)
                 if review.open_questions:
                     waiting.append(identity)
@@ -694,6 +700,8 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
     refresh_seconds = settings.number("page_refresh_seconds")
     waiting_text = page_frame.QUESTION_WAITING.format(owner_role="owner")
     request_timeout = settings.whole("page_request_timeout_seconds")
+    registration_snapshot = (f' data-registered-image-tokens="{" ".join(registered_tokens)}"'
+                             if complete_registration_read else '')
     content = (STYLE + page_frame.title("Mockups", "images", SCRIPT_VERSION)
                + page_frame.action_failure("image-action-failure")
                + f'<p hidden data-image-waiting role="status">{waiting_text}</p>'
@@ -701,13 +709,16 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                + f'<div><div data-images data-refresh-seconds="{refresh_seconds}"'
                + f' data-handled-answers="{" ".join(handled)}"'
                + f' {card_motion.attributes()} data-request-timeout-seconds="{request_timeout}"'
+               + registration_snapshot
                + f' data-suppress-drafts="{" ".join(sorted(suppress_drafts))}"'
                + f' data-inactive-drafts="{" ".join(sorted(inactive_drafts))}"'
                + f' data-confirmed-drafts="{html.escape(json.dumps(confirmed), quote=True)}"'
                + f' data-waiting-images="{" ".join(waiting)}">'
                + f'{read_status}{"".join(cards)}</div><p hidden data-empty></p></div></div>'
                + '<template data-image-draft-template><article><h2 class="image-title"></h2>'
-               + _answer_form("", "", "", rows, question=False) + '</article></template>'
+               + _answer_form("", "", "", rows, question=False) + '</article>'
+               + page_frame.send_button("Delete", page_frame.SendWithoutName.UNAVAILABLE,
+                                        'type="button" data-discard-image-draft') + '</template>'
                + '<noscript>Enable JavaScript to answer on an image.</noscript>'
                + f'<script>{SCRIPT}</script>')
     return page_frame.rendered(change_page.document(content, "Mockups"), started, read_at, sequence=sequence)
@@ -1028,7 +1039,8 @@ STYLE = """<style>[hidden]{display:none!important}
 [data-images] textarea{font:inherit;width:100%;box-sizing:border-box;color:CanvasText;background:Canvas}
 [data-image-form] .review-actions button{margin:0}
 .page-question p,.image-answer-words{white-space:pre-wrap;overflow-wrap:anywhere}
-@media (max-width:480px){[data-image-form] .review-actions button{font-size:15px;padding:6px 8px}}
+@media (max-width:480px){[data-image-form] .review-actions button{font-size:15px;padding:6px 8px}
+[data-unsent-image-draft] .image-title{font-size:14px}}
 [data-image-layout]{display:grid;grid-template-columns:max-content minmax(0,680px);gap:32px;align-items:start}
 [data-image-layout]>div{grid-column:2}
 [data-image-groups]{position:sticky;
@@ -1172,6 +1184,8 @@ function restoreForms(root, previous = []) {
   const editable = new Map(), attempts = new Set();
   const suppressed = new Set((root.dataset.suppressDrafts || '').split(' '));
   const inactive = new Set((root.dataset.inactiveDrafts || '').split(' '));
+  const registration = root.dataset.registeredImageTokens;
+  const registered = registration === undefined ? null : new Set(registration.split(' '));
   const confirmed = JSON.parse(root.dataset.confirmedDrafts || '{}');
   for (const form of forms(root)) {
     const image = imageId(form), key = attemptKey(form), state = pictureState(image);
@@ -1210,16 +1224,26 @@ function restoreForms(root, previous = []) {
     let form = editable.get(image);
     if (draft && !form && (draft.words || draft.retryAction || state.draftError)) {
       const template = document.querySelector('[data-image-draft-template]').content;
-      if (inactive.has(draft.token) || confirmed[draft.token]?.length) {
+      const removedWithoutRetry = registered && !registered.has(draft.token) && !suppressed.has(draft.token) &&
+        !draft.retryAction && !state.attempts.size;
+      if (inactive.has(draft.token) || confirmed[draft.token]?.length || removedWithoutRetry) {
         if (draft.words) {
           const card = template.firstElementChild.cloneNode(true);
+          card.setAttribute('data-unsent-image-draft', '');
           const {feedback} = card.querySelector('form').elements;
           card.querySelector('h2').textContent = 'Unsent feedback for picture ' + image;
           feedback.value = draft.words;
           feedback.readOnly = true;
           feedback.id = 'feedback-' + image;
           feedback.setAttribute('aria-label', card.querySelector('h2').textContent);
-          card.querySelector('form').replaceWith(feedback);
+          const discard = template.querySelector('[data-discard-image-draft]').cloneNode(true);
+          discard.id = 'discard-' + image;
+          discard.addEventListener('click', () => {
+            clearDraft(state);
+            card.remove();
+            apply();
+          });
+          card.querySelector('form').replaceWith(feedback, discard);
           root.append(card);
         }
         continue;

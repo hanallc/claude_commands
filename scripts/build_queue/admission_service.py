@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, override
 
 from scripts.alerts import switch
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, command_daily_limit
-from scripts.aws_target.gate_pin import NO_PIN, GatePin, command_pin
+from scripts.aws_target.gate_pin import NO_PIN, UNPINNED, GatePin, PinValue, Pinned, command_pin
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue import snapshot_codec as codec
@@ -74,7 +74,7 @@ from scripts.buildlog import repository, store
 from scripts.lib import test_phase
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER, MAC_LINUX_START_UNCONFIRMED
-from scripts.lib.build_steps import gate_job_from_process
+from scripts.lib.build_steps import StepNames, gate_job_from_process, read_step_names
 
 from scripts.build_queue.scope_activity import (
     IdleService, LiveBuildRun, NoLiveBuildRun, NotServiceSlice, RunningServiceJob, WaitingServiceJob, UnmatchedServiceJob,
@@ -2255,11 +2255,48 @@ def repeated_refusal(previous: placement.HostEvidence | None, evidence: placemen
             and replace(previous, observed_at=evidence.observed_at) == evidence)
 
 
+def is_hana_gpu_destination(destination: placement.PlacementDestination) -> bool:
+    return destination.provider == "ssh" and destination.target == "hana-gpu"
+
+
+def hana_gpu_region_busy_reason(region: Pinned) -> str:
+    return f"Hana GPU region {region.value} is busy"
+
+
+def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: int,
+                      evidence: placement.HostEvidence | placement.EvidenceNeeded, *,
+                      earlier_grant_ids: Iterable[str] = ()) -> placement.HostEligibility:
+    """Exclude earlier grants and count every provider claim."""
+    claims = dict(grants)
+    for grant_id in claims.keys() & earlier_grant_ids:
+        del claims[grant_id]
+    if isinstance(evidence, placement.FreshHostEvidence):
+        for claim in (*evidence.claims, *evidence.cleanup_claims):
+            claim_id = claim.reference.claim_id
+            _ = claims.setdefault(claim_id, grants.get(claim_id, UNPINNED))
+    if isinstance(evidence, placement.HanaGpuHostEvidence):
+        claims.update(evidence.claim_regions)
+    if len(claims) >= slots:
+        return placement.TemporaryExclusion("busy")
+    if not isinstance(region, Pinned):
+        return placement.AllowedHost()
+
+    try:
+        settings = replace(_provider_configuration().read("cloud_gate"), repository_allowed=True)
+        region_limit = settings.whole("hana_gpu_runs_per_region")
+    except (OSError, conf.Unusable) as error:
+        return placement.EvidenceNeeded(str(error))
+    if sum(held == region for held in claims.values()) >= region_limit:
+        return placement.TemporaryExclusion(hana_gpu_region_busy_reason(region))
+    return placement.AllowedHost()
+
+
 def same_remote_resource(first: placement.PlacementDestination, second: placement.PlacementDestination) -> bool:
-    """Return whether two remote destinations share one target and an overlapping scope."""
+    """Check if the queue must grant these destinations one at a time."""
     from scripts.mac_test.mac_test import scopes_overlap
 
     return (first.provider == second.provider and first.target == second.target
+            and not is_hana_gpu_destination(first)
             and scopes_overlap(first.scope, second.scope, mac=first.provider == "mac"))
 
 
@@ -2963,6 +3000,7 @@ class AdmissionServer:
         self.placement_replacements: ReplayLedger = ReplayLedger({})
         self.placement_requests: dict[str, wire.PlacementRequest] = {}
         self.placement_request_digests: dict[str, bytes] = {}
+        self.placement_received_at: dict[str, float] = {}
         # When each waiting placement's client last asked in this load; _stopped_clients covers the loaded requests.
         self.placement_heard_at: dict[str, float] = {}
         self.heard_from_start: float = self.clock.now()
@@ -3174,6 +3212,8 @@ class AdmissionServer:
             self.placement_requests = {
                 key: replace(request, identity=self._named_identity(self._placement_identity(request), members=members))
                 for key, request in state.placement_requests.items()}
+            # Restored requests require evidence from this service load.
+            self.placement_received_at = dict.fromkeys(self.placement_requests, self.clock.now())
             self.assignments = state.assignments
             self.current_assignments = state.current_assignments
             self.mac_outages = state.mac_outages
@@ -4010,6 +4050,7 @@ class AdmissionServer:
                 key = self._placement_replacement_key(episode, submitted.owner)
                 self.placement_replacements[key] = ReplayEntry(refused, self.clock.now())
                 _ = self.placement_request_digests.pop(episode, None)
+                _ = self.placement_received_at.pop(episode, None)
                 _ = self.placement_heard_at.pop(episode, None)
                 self._end_placement_rank(submitted)
             waiting = self.waiters.get(episode)
@@ -5124,6 +5165,12 @@ class AdmissionServer:
     def _placement_reading(self, reading: records.QueueRead) -> records.QueueRead:
         reading = self._local_placement_reading(self._placement_wait_reading(reading))
         remote: list[records.RunningStep] = []
+        local_indices = (index for index, entry in enumerate(reading.explanation.running)
+                         if gate.running_has_reservation(entry.step))
+        local_owners = {(row["pid"], row["start_time"]): index for row, index in
+                        zip(reading.explanation.decided_from.reservations, local_indices, strict=True)}
+        preparations: dict[int, records.RunningStep] = {}
+        preparation_names = None
         # The build runs whose current step runs on another machine (List 718).
         remote_runs: set[tuple[int, str]] = set()
         now = self.clock.now()
@@ -5152,8 +5199,35 @@ class AdmissionServer:
             current = isinstance(saved.state, placement.CurrentAssignment)
             if not current and not retained:
                 continue
-            identity = request.identity
             guest = assignment.destination.target == "mac-linux"
+            holder = saved.holder
+            identity = self._placement_identity(request)
+            job = identity.job
+            kind = request.constraints.command_kind
+            if isinstance(job, GateJobNotRecorded):
+                if isinstance(identity.verify, records.VerifyCall):
+                    job = StepJob(identity.verify.verb)
+                elif isinstance(kind, str):
+                    job = StepJob(kind)
+            project = gate.step_project(request.profile.repo)
+            # The process that holds the remote claim also reserves memory for local preparation.
+            if (assignment.destination.provider == "ssh" and not guest
+                    and isinstance(holder, placement.ClaimHolderIdentity) and holder.host == self.host
+                    and (index := local_owners.get((holder.pid, holder.start_time))) is not None):
+                if current:
+                    local_step = reading.view.running[index]
+                    title = local_step.what
+                    if project and isinstance(job, StepJob):
+                        if preparation_names is None:
+                            try:
+                                preparation_names = read_step_names()
+                            except conf.Unusable:
+                                preparation_names = StepNames({})
+                        title = f"{project} · {preparation_names.shown(job.step)}"
+                    # Kill uses the local job from the reservation.
+                    preparations[index] = replace(local_step, project=project, route=request.route,
+                                                  assignment_target=assignment.destination.target, what=title)
+                continue
             permission = saved.permission
             consumed = (current and self.current_assignments.get(assignment.episode) == key
                         and isinstance(permission, placement.PermissionConsumed))
@@ -5188,20 +5262,19 @@ class AdmissionServer:
             remote.append(records.RunningStep(identity.session_id, identity.name, identity.step or request.profile.step,
                 identity.folder or request.profile.worktree, 0, records.RemoteMemoryUnavailable("remote memory is unavailable"),
                 pid=pid, started_at=consumed_at,
-                unit=identity.unit, project=gate.step_project(request.profile.repo), execution=evidence,
+                unit=identity.unit, project=project, execution=evidence,
                 assignment_host=assignment.destination.host, verify=identity.verify,
-                assignment_target=assignment.destination.target if guest or identity.gate_targets is not None else "",
+                assignment_target=assignment.destination.target,
                 placement_candidates=saved.placement_candidates or self._placement_candidate_reading(request),
                 confirmed_guest=confirmed, counter=counter, remote_use=use,
-                route=request.route if guest or identity.gate_targets is not None else records.DIRECT_CARGO,
-                job=identity.job if guest or identity.gate_targets is not None else GATE_JOB_NOT_RECORDED,
+                route=request.route, job=job,
                 gate_targets=identity.gate_targets,
                 mac_placement=f"{assignment.episode}/{assignment.attempt}"
                     if (assignment.destination.provider == "mac" or confirmed is not None
                         or guest and consumed and assignment.episode in self.bumps.moves) else "",
                 what=identity.what,
                 owner_run=(_live_run(request.run) if isinstance(request.run, wire.RunIdentity) else NoLiveBuildRun())))
-        if not remote:
+        if not remote and not preparations:
             return reading
 
         def elsewhere(step: records.RunningStep) -> bool:
@@ -5211,8 +5284,10 @@ class AdmissionServer:
 
         explained = tuple(records.ExplainedRunningStep(step, records.AdmissionTimeNotRecorded(), 0, 0, 0,
             owner=records.execution_group(step, str(index))) for index, step in enumerate(remote))
-        local = tuple(step for step in reading.view.running if not elsewhere(step))
-        local_explained = tuple(entry for entry in reading.explanation.running if not elsewhere(entry.step))
+        local = tuple(preparations.get(index, step) for index, step in enumerate(reading.view.running)
+                      if not elsewhere(step))
+        local_explained = tuple(replace(entry, step=preparations[index]) if index in preparations else entry
+                                for index, entry in enumerate(reading.explanation.running) if not elsewhere(entry.step))
         return replace(reading, view=replace(reading.view, running=(*local, *remote)),
             explanation=replace(reading.explanation, running=(*local_explained, *explained)))
 
@@ -6024,13 +6099,15 @@ class AdmissionServer:
         return self._read_host_evidence(key)
 
     def _read_host_evidence(self, key: placement.HostEvidenceKey) -> placement.HostEvidence:
-        """Limit an unusable setting to the affected target."""
+        """Report unavailable settings or claims for the affected target."""
+        from scripts.mac_test.claim_state import ClaimStateUnreadable
+
         if self.closing.is_set():
             return placement.HostEvidenceUnavailable(key, self.clock.now(), "The service is closing.")
         with conf.report_key_changes():
             try:
                 return self._read_target_evidence(key)
-            except conf.Unusable as error:
+            except (conf.Unusable, ClaimStateUnreadable) as error:
                 return placement.HostEvidenceUnavailable(key, self.clock.now(), str(error))
 
     def _begin_mac_backoff_probe(self, target: str) -> bool:
@@ -6550,6 +6627,7 @@ done
                 self._end_placement_rank(request)
             _ = self.placement_requests.pop(episode, None)
             _ = self.placement_request_digests.pop(episode, None)
+            _ = self.placement_received_at.pop(episode, None)
             _ = self.placement_heard_at.pop(episode, None)
             _ = self.prerequisites.pop(episode, None)
             _ = self.placement_eligibility.pop(episode, None)
@@ -6629,6 +6707,15 @@ done
             return False
         report = saved.terminal_report
         if isinstance(report, placement.TerminalAttemptReport):
+            if (assignment.destination.provider == "mac"
+                    and isinstance(report.outcome, placement.AttemptCompleted)
+                    and isinstance(report.path, placement.DispatchPathPending)):
+                # The coordinator can continue with its next step after this holder exits.
+                return (evidence.observed_at > report.received_at
+                        and isinstance(saved.permission, placement.PermissionConsumed)
+                        and isinstance(saved.provider, placement.ProviderClaimReference)
+                        and self._confirmed_local_holder_ended(saved.holder)
+                        and not self._start_pending(saved))
             return (isinstance(report.path, placement.DispatchPathSettled)
                 and isinstance(report.outcome, placement.AttemptDeclined)
                 and evidence.observed_at >= report.received_at)
@@ -6886,6 +6973,7 @@ done
         self._end_placement_rank(request)
         del self.placement_requests[request.episode]
         _ = self.placement_request_digests.pop(request.episode, None)
+        _ = self.placement_received_at.pop(request.episode, None)
         _ = self.placement_heard_at.pop(request.episode, None)
         _ = self.prerequisites.pop(request.episode, None)
         _ = self.placement_eligibility.pop(request.episode, None)
@@ -6983,6 +7071,8 @@ done
         """
         from scripts.mac_test.mac_test import scopes_overlap
 
+        if is_hana_gpu_destination(destination):
+            return allowed
         retained = tuple((attempt.provider, report.received_at) for attempt in self.assignments.values()
             for report in (attempt.terminal_report,)
             if isinstance(attempt.state, placement.ClosedAssignment)
@@ -7494,6 +7584,12 @@ done
                 saved.retry.reason if isinstance(saved.retry, placement.DoNotRetry) else "")
         candidates = self.placement_eligibility.get(request.episode, ())
         selection = request.constraints.selection
+        region = request.constraints.hana_gpu_region
+
+        def waits_for_hana_gpu_region(candidate: placement.CandidateEligibility) -> bool:
+            return (isinstance(region, Pinned) and is_hana_gpu_destination(candidate.destination)
+                    and candidate.eligibility == placement.TemporaryExclusion(hana_gpu_region_busy_reason(region)))
+
         if isinstance(selection, placement.MacOnlyHost):
             refusal = next((candidate.eligibility.reason for candidate in candidates
                 if candidate.destination.target == "mac"
@@ -7506,6 +7602,7 @@ done
         if isinstance(selection, placement.PinnedHost):
             selected = tuple(candidate for candidate in candidates if candidate.destination.target == selection.target)
             if selected and all(isinstance(candidate.eligibility, (placement.FixedExclusion, placement.TemporaryExclusion))
+                    and not waits_for_hana_gpu_region(candidate)
                     and isinstance(placement.retry_decision(candidate.destination, candidate.eligibility.reason, self.clock.now(),
                                                             self._decline_wait_seconds()),
                         placement.DoNotRetry) for candidate in selected):
@@ -7532,7 +7629,8 @@ done
             return wire.PlacementWait(request.episode, request.since, position, candidates, provider_diagnostics=diagnostics, mac_disk_exclusions=disk_exclusions, retry_notices=retry_notices)
         blocked = [candidate for candidate in candidates
             if isinstance(candidate.eligibility, placement.TemporaryExclusion)
-            and candidate.eligibility.reason in ("blocked", "busy", "starting", placement.MAC_OUTAGE_WAIT)]
+            and (candidate.eligibility.reason in ("blocked", "busy", "starting", placement.MAC_OUTAGE_WAIT)
+                 or waits_for_hana_gpu_region(candidate))]
         blocked.sort(key=lambda candidate: candidate.destination.provider != "local")
         local_possible = any(candidate.destination.provider == "local"
             and isinstance(candidate.eligibility, (placement.AllowedHost, placement.EvidenceNeeded))
@@ -7691,6 +7789,14 @@ done
             if (saved := self.assignments.get(key)) is not None
             and saved.assignment.destination.provider == "mac"
             and isinstance(self._assignment_state(saved, keys), placement.CurrentAssignment)]
+        gpu_grants: dict[str, PinValue] = {}
+        for episode, attempt_key in self.current_assignments.items():
+            saved = self.assignments.get(attempt_key)
+            if (saved is not None and isinstance(saved.state, placement.CurrentAssignment)
+                    and is_hana_gpu_destination(saved.assignment.destination)):
+                submitted = self.placement_requests.get(episode)
+                gpu_grants[placement.assigned_claim_reference(saved.assignment).claim_id] = (
+                    submitted.constraints.hana_gpu_region if submitted is not None else UNPINNED)
         removed: set[str] = set()
         pending_remote_starts = set(inputs.pending_remote_starts)
         cargo_folders = dict(inputs.cargo_folders)
@@ -7776,6 +7882,18 @@ done
                         and not self._mac_assignment_allows_handoff(saved, destination.scope, request.purpose, keys)
                         for saved in open_mac_assignments):
                     continue
+                hana_gpu = is_hana_gpu_destination(destination)
+                if hana_gpu:
+                    gpu_key = self.placement_host_keys.get((request.episode, destination))
+                    evidence = (self.host_evidence(gpu_key) if gpu_key is not None else
+                        placement.EvidenceNeeded(placement.TARGET_READING_UNAVAILABLE))
+                    capacity = hana_gpu_capacity(request.constraints.hana_gpu_region, gpu_grants, policy.gpu_tests.slots,
+                        evidence, earlier_grant_ids=self._earlier_hana_gpu_grant_ids(request, evidence))
+                    if not isinstance(capacity, placement.AllowedHost):
+                        self.placement_eligibility[request.episode] = tuple(
+                            replace(item, eligibility=capacity) if item.destination == destination else item
+                            for item in self.placement_eligibility[request.episode])
+                        continue
                 key = self.placement_host_keys.get((request.episode, destination)) if mac else None
                 floor = self._mac_key_floor(key) if key is not None else None
                 with self.mac_recovery_lock if mac else nullcontext():
@@ -7787,6 +7905,8 @@ done
                             for item in self.placement_eligibility[request.episode])
                         continue
                     assignment = self._new_assignment(request, destination, remote_start_hold_seconds)
+                if hana_gpu:
+                    gpu_grants[placement.assigned_claim_reference(assignment).claim_id] = request.constraints.hana_gpu_region
                 taken.append(destination)
                 if isinstance(request.purpose, placement.SpeculativeCopy):
                     held_copy_destinations.append(candidate.destination)
@@ -7820,6 +7940,25 @@ done
         return replace(inputs, ordered=[(path, row) for path, row in ordered
             if records.waiter_owner(row) in local_order], slots=tuple(self.slots.values()), cargo_folders=cargo_folders,
             pending_remote_starts=frozenset(pending_remote_starts), placement_candidates=named), deferred
+
+    def _earlier_hana_gpu_grant_ids(self, request: wire.PlacementRequest,
+                                   evidence: placement.HostEvidence | placement.EvidenceNeeded) -> frozenset[str]:
+        """Find earlier grants in the same live Verify call after a new provider reading."""
+        received_at = self.placement_received_at.get(request.episode)
+        if not (received_at is not None and isinstance(evidence, placement.FreshHostEvidence)
+                and evidence.observed_at > received_at):
+            return frozenset()
+        run, verify = request.run, request.identity.verify
+        if not (isinstance(run, wire.RunIdentity) and isinstance(verify, records.VerifyCall) and self._run_alive(run)):
+            return frozenset()
+        return frozenset(placement.assigned_claim_reference(saved.assignment).claim_id
+            for episode, key in self.current_assignments.items()
+            if (saved := self.assignments.get(key)) is not None and isinstance(saved.state, placement.CurrentAssignment)
+            and is_hana_gpu_destination(saved.assignment.destination)
+            and (submitted := self.placement_requests.get(episode)) is not None
+            and submitted.run == run and isinstance(step := submitted.identity.verify, records.VerifyCall)
+            and (step.verb, step.call, step.total) == (verify.verb, verify.call, verify.total)
+            and step.position < verify.position)
 
     def _mac_assignment_allows_handoff(self, saved: records.SavedPlacementAssignment, scope: ClaimScope,
                                        purpose: placement.PlacementPurpose, keys: PlacementEvidenceKeys) -> bool:
@@ -8647,8 +8786,9 @@ done
             self.persist()
             return [wire.Ok()]
         if isinstance(request, wire.PlacementRequest):
+            received_at = self.clock.now()
             if request.episode in self.placement_requests:
-                self.placement_heard_at[request.episode] = self.clock.now()
+                self.placement_heard_at[request.episode] = received_at
             digest = connection.placement_request_digest if isinstance(connection, Connection) else None
             if digest is None:
                 digest = hashlib.sha256(wire.encode_request(request).encode().removesuffix(b"\n")).digest()
@@ -8711,6 +8851,7 @@ done
             self.placement_request_digests[request.episode] = digest
             self.placement_heard_at[request.episode] = self.clock.now()
             if previous is None:
+                self.placement_received_at[request.episode] = received_at
                 self.prerequisites[request.episode] = request.prerequisite
             if self._placement_waiting(request):
                 self._save_place(request, self._placement_row(request))

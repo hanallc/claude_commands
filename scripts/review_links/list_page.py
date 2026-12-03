@@ -178,6 +178,7 @@ CHIP_BY_MARK = {
     the_list.ItemMark.BLOCKED: ListChip.BLOCKED,
     the_list.ItemMark.PAUSED: ListChip.PAUSED,
 }
+PRIMARY_MARK_BY_STATE = {the_list.ItemState.WORKING: the_list.ItemMark.PAUSED}
 # The Show row shows these chips for a question item only when they hold an item.
 QUESTION_CHIPS = (ListChip.QUESTION, ListChip.ANSWERING)
 # With Type Question, the Show row has only the chips that a question item can have.
@@ -200,7 +201,8 @@ LIST_QUERY_FIELDS = (*record_table.LIST_QUERY_FIELDS, "type")
 SEARCH_FIELDS = {"number": r"^#?l?(?=[0-9])", "ownerName": "", "title": "", "state": "",
                  "marks": "", "parkingLabel": "", "requestWords": ""}
 PARKED_SEARCH_LABEL = search_fold.fold("Parked")
-STATE_SEARCH_TEXT = {state: search_fold.fold(state.value) for state in the_list.ItemState}
+STATE_SEARCH_TEXT = {state: search_fold.fold(state.value)
+                     for state in (*the_list.ItemState, *PRIMARY_MARK_BY_STATE.values())}
 MARK_SEARCH_TEXT = {mark: search_fold.fold(mark.value) for mark in the_list.ItemMark}
 # An old link can still name the retired Unread only filter as its Show value.
 RETIRED_UNREAD_SHOW = "unread"
@@ -242,6 +244,12 @@ def show_aliases() -> dict[str, dict[str, ListChip]]:
 SHOW_ALIASES = show_aliases()
 
 
+def primary_mark(state: the_list.ItemState, marks: frozenset[the_list.ItemMark]) -> the_list.ItemMark | None:
+    """Find the mark that replaces the saved state in the view."""
+    mark = PRIMARY_MARK_BY_STATE.get(state)
+    return mark if mark in marks else None
+
+
 def list_chip(state: the_list.ItemState, *, parked: bool, unread_answer: bool = False, open_ask: bool = False,
               question: bool = False, open_followup: bool = False,
               marks: frozenset[the_list.ItemMark] = the_list.NO_ITEM_MARKS) -> ListChip:
@@ -252,8 +260,9 @@ def list_chip(state: the_list.ItemState, *, parked: bool, unread_answer: bool = 
     if state is the_list.ItemState.CLOSED:
         return ListChip.CLOSED
     if open_followup and not parked:
-        # The producer has the next move: an answer to nate's follow-up.
-        return ListChip.WORKING
+        # The producer has the next move on a follow-up.
+        mark = primary_mark(state, marks)
+        return CHIP_BY_MARK[mark] if mark is not None else ListChip.WORKING
     if the_list.ItemMark.NEW_ANSWER in marks and (unread_answer or not parked):
         return ListChip.ANSWERED
     if unread_answer or open_ask:
@@ -791,9 +800,19 @@ def state_badge(state: the_list.ItemState) -> str:
     return f'<span class="list-state {STATE_TONES.get(state, "muted")}">{html.escape(state.value)}</span>'
 
 
-def mark_badges(item: the_list.ListItem) -> str:
-    pills: list[str] = []
+def item_state_badges(item: the_list.ListItem, chip: ListChip | None = None) -> str:
+    """Show the primary state and the other marks of the item."""
+    primary = primary_mark(item.state, item.marks)
+    if primary is not None:
+        badge = f'<span class="list-state {MARK_TONES[primary]}">{primary.value}</span>'
+    elif not item.marks and chip is not None and chip in QUESTION_PILLS:
+        badge = f'<span class="list-state {QUESTION_PILLS[chip]}">{html.escape(chip.label)}</span>'
+    else:
+        badge = state_badge(item.state)
+    pills = [badge]
     for mark in the_list.ordered_marks(item.marks):
+        if mark is primary:
+            continue
         answer = ' data-new-answer' if mark is the_list.ItemMark.NEW_ANSWER else ''
         pills.append(f'<span class="list-state {MARK_TONES[mark]}" data-item-mark{answer}>{mark.value}</span>')
     return "".join(pills)
@@ -1777,14 +1796,7 @@ def delay_note_html(item: the_list.ListItem) -> str:
 
 
 def state_with_waits_html(item: the_list.ListItem, links: ListLinks) -> str:
-    return state_badge(item.state) + mark_badges(item) + waits_html(item, links)
-
-
-def row_state_badge(state: the_list.ItemState, chip: ListChip) -> str:
-    """Name the chip of an open question item in its pill, and the state of every other item."""
-    if chip not in QUESTION_PILLS:
-        return state_badge(state)
-    return f'<span class="list-state {QUESTION_PILLS[chip]}">{html.escape(chip.label)}</span>'
+    return item_state_badges(item) + waits_html(item, links)
 
 
 @dataclass(frozen=True)
@@ -1830,7 +1842,7 @@ def sequence_html(entry: ListRecord, sequence: ItemSequence) -> str:
                 + f'<a data-list-linked-card aria-haspopup="dialog" href="{item_card_href(ListRecord(entry.keeper, found))}">'
                 + f'#{number}</a>{you}</span><span class="sequence-title" title="{html.escape(found.title, quote=True)}">'
                 + f'{html.escape(found.title)}</span>'
-                + f'<span class="sequence-state">{state_badge(found.state)}{mark_badges(found)}{waits}</span></li>')
+                + f'<span class="sequence-state">{item_state_badges(found)}{waits}</span></li>')
 
     steps: list[str] = []
     for step in sequence.steps:
@@ -2735,6 +2747,18 @@ TITLE_EDITOR_TEMPLATE = (
     '<p data-title-error role="status" hidden></p></div></template>'
 )
 
+VALUE_PICKER_TEMPLATE = (
+    '<template id="list-value-picker"><div class="list-value-picker">'
+    '<span data-value-pills></span>'
+    '<input type="text" role="combobox" aria-autocomplete="list" aria-expanded="false" autocomplete="off">'
+    '<div data-value-choices role="listbox" popover="manual"></div></div>'
+    '<span data-value-pill><span></span><button type="button">×</button></span></template>'
+)
+
+OPEN_TAG_EDITOR_TEMPLATE = (
+    '<template id="list-open-tag-editor"><div data-open-tag-editor>'
+    '<p data-tag-pending role="status" hidden></p><p data-tag-error role="status" hidden></p></div></template>'
+)
 
 def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime, index: int, secret: str,
               reviews: ReviewDisplay, *, owner_cell: str, owner_sort: str, search_text: SearchText, parked: bool,
@@ -2757,7 +2781,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     due = the_list.eta_due(eta)
     timed = shows_eta(item, eta, scheduled=scheduled)
     eta_sort = eta_sort_value(eta, today, timed=timed)
-    values = (item.number, owner_sort, producer.casefold(), item.title.casefold(), item.state.value.casefold(),
+    shown_state = primary_mark(item.state, item.marks) or item.state
+    values = (item.number, owner_sort, producer.casefold(), item.title.casefold(), shown_state.value.casefold(),
               progress.next_step.casefold(), eta_sort,
               max(unread_at.timestamp() if unread else 0, change_unread.timestamp() if change_unread else 0))
     parking = (the_list.ParkUntilDelivered.DELIVERED.value
@@ -2803,11 +2828,11 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         escaped = (record_table.identity_attribute(value) if name in ("key", "owner", "producer")
                    else html.escape(value, quote=True))
         attrs += f' data-{name}="{escaped}"'
-    row_id = html.escape(key.replace("/", "-"))
-    panel = f'list-detail-{row_id}'
-    number = (f'<button type="button" class="list-toggle" aria-expanded="false" aria-controls="{panel}" '
-              + f'aria-label="Show item {item.number}" id="list-toggle-{row_id}">'
-              + f'<span class="list-chevron" aria-hidden="true">›</span>{item.number}</button>')
+    row_id = key.replace("/", "-")
+    panel = f"list-detail-{row_id}"
+    number = page_frame.list_row_toggle(str(item.number), f"Show item {item.number}",
+                                        aria_controls=panel, id=f"list-toggle-{row_id}")
+    row_id, panel = html.escape(row_id), html.escape(panel)
     title = type_icon(the_list.item_type(item)) + '<strong>' + html.escape(item.title) + '</strong>'
     if mark is TopPriorityMark.TOP_ITEM:
         title = TOP_ITEM_MARK + title
@@ -2816,8 +2841,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     if item.tags:
         tags = html.escape(json.dumps([tag.text for tag in item.tags], ensure_ascii=False), quote=True)
         attrs += f' data-tags="{tags}"'
-    state = (state_badge(item.state) if item.marks else row_state_badge(item.state, chip))
-    state += mark_badges(item) + waits_html(item, links)
+    state = item_state_badges(item, chip) + waits_html(item, links)
     if (unread_answers or change_unread is not None) and the_list.ItemMark.NEW_ANSWER not in item.marks:
         state += question_path.NEW_ANSWER_HTML
     state += state_note_html(item)
@@ -4123,8 +4147,9 @@ class ListQuery:
         if self.keys and entry.key not in self.keys:
             return False
         if search:
+            shown_state = primary_mark(item.state, item.marks) or item.state
             search_values = {"number": str(item.number), "ownerName": text.owner, "title": text.title,
-                             "state": STATE_SEARCH_TEXT[item.state],
+                             "state": STATE_SEARCH_TEXT[shown_state],
                              "marks": " ".join(MARK_SEARCH_TEXT[mark] for mark in the_list.ordered_marks(item.marks)),
                              "parkingLabel": PARKED_SEARCH_LABEL if parked else "", "requestWords": text.request}
             if not (any(re.sub(pattern, "", search) in search_values[field]
@@ -4163,7 +4188,7 @@ def top_item_band(entry: ListRecord, today: datetime, names: staff_names.StaffNa
                     + titled_item_link(entry)
                     + '<div class="list-top-next">' + field_html("next_step", item.next_step, today, names)
                     + '</div></div>'
-                    + '<div class="list-top-meta">' + state_badge(item.state) + mark_badges(item)
+                    + '<div class="list-top-meta">' + item_state_badges(item)
                     + '<small>ETA ' + html.escape(eta_cell_text(item.eta, today)) + '</small></div>')
 
 
@@ -4280,18 +4305,20 @@ TOP_ITEM_BAND_TEMPLATE = top_band("none", '<div class="list-top-what">'
 @record_store.shared_record_folders()
 def render(root: Path, *, include_counts: bool = True, defer_counts: bool = False,
            status: change_page.DeliveryStatus | Literal["standalone"] = "standalone",
-           review_records: ReviewRecords | LinkedReviewRead = LinkedReviewRead.FROM_DISK, query: str = "") -> bytes:
+           review_records: ReviewRecords | LinkedReviewRead = LinkedReviewRead.FROM_DISK, query: str = "",
+           inline_item: ListRecord | None = None) -> bytes:
     started, read_at = time.perf_counter(), time.time()
     members = staff.snapshot()
     names = staff_names.StaffNames(members)
     folder_aliases: dict[Path, list[staff.StaffId]] = {}
     failures = record_store.RecordReadFailures()
-    snapshot = records(include_closed=True, sources=failures, aliases=folder_aliases)
+    snapshot = (records(include_closed=True, sources=failures, aliases=folder_aliases)
+                if inline_item is None else [inline_item])
     shared_folders = {keeper: keepers for keepers in folder_aliases.values() if len(keepers) > 1
                       for keeper in keepers}
     aliases = {f"{alias}/{entry.item.id}": entry.key for entry in snapshot
                for alias in shared_folders.get(entry.keeper, ()) if alias != entry.keeper}
-    closed = closed_entries(snapshot)
+    closed = closed_entries(snapshot) if inline_item is None else []
     hidden_closed_keys = {entry.key for entry in closed}
     items = [entry for entry in snapshot if entry.key not in hidden_closed_keys]
     targets = {(the_list.list_folder_identity(entry.keeper), number)
@@ -4299,6 +4326,9 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     folder_links = ListLinks.of_records(snapshot)
     linked_records = {key: entry for entry in snapshot
                       if targets and (key := the_list.destination_key(entry.destination)) in targets}
+    if inline_item is not None:
+        folder_links[the_list.list_folder_identity(inline_item.keeper)] = ListLinks.loaded(inline_item.keeper)
+        linked_records = related_records(inline_item)
     if status == "standalone":
         status = change_page.DeliveryStatus(root)
     reviews: ReviewDisplay = {}
@@ -4406,7 +4436,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             rows.append(row)
     # The Closed rows load after the first paint, but All, Closed and the other filters count them now.
     # Item 1009: with the Settings switch off, the Studio hides closed items and counts none.
-    show_closed = settings_page.studio_shows_closed(root)
+    show_closed = inline_item is not None or settings_page.studio_shows_closed(root)
     for index, entry in enumerate(closed):
         owners.add(entry.item.owner)
         tags = {tag.text for tag in entry.item.tags}
@@ -4476,9 +4506,11 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     frozen_controls = (studio_page.tabs(producer_chips, producer_selected) + '<div class="studio-side">'
                        + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
                        + '<div data-list-count role="status" aria-live="polite"></div></div>')
-    content = (STYLE + studio_page.STYLE + page_frame.item_type_symbols() + TITLE_EDITOR_TEMPLATE
+    inline_style = INLINE_ITEM_STYLE if inline_item is not None else ""
+    content = (STYLE + studio_page.STYLE + inline_style + page_frame.item_type_symbols() + TITLE_EDITOR_TEMPLATE
                + '<p data-review-refresh-error role="status" hidden></p>'
                + f'<div data-list data-list-path="{studio_page.PAGE_PATH}" data-refresh-seconds="{seconds}"'
+               + (' data-inline-list-item' if inline_item is not None else '')
                + f' {SELECTED_PRODUCER}="{html.escape(producer_selected, quote=True)}"'
                + f' data-zone="{html.escape(zone.key, quote=True)}"'
                + f' data-request-timeout-seconds="{request_timeout}" data-delivery-window-seconds="{delivery_window}"'
@@ -4491,7 +4523,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-show-closed="{str(show_closed).lower()}"'
                + f' data-closed-rows="{html.escape(closed_rows, quote=True)}"'
                + f' data-closed-version="{closed_version(closed_rows, today)}"'
-               + f' data-closed-rows-url="{studio_page.PAGE_PATH}?{CLOSED_ROWS_QUERY}"'
+               + (f' data-closed-rows-url="{studio_page.PAGE_PATH}?{CLOSED_ROWS_QUERY}"' if inline_item is None else '')
                + f' data-parking="{parking}" style="--list-log-max-height:{log_max_height}rem{producer_property}">'
                + page_frame.title(studio_page.TITLE, "studio", SCRIPT_VERSION, frozen_controls=frozen_controls,
                                   status_companion=studio_page.view_switch())
@@ -4520,7 +4552,17 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     return page_frame.rendered(change_page.document(content, studio_page.TITLE), started, read_at)
 
 
-DIALOGS = (tag_templates() + '<div id="list-tag-notices" aria-live="polite"></div>'
+INLINE_ITEM_STYLE = """<style>
+:root,body{background:transparent}
+main{max-width:none;margin:0;padding:0}
+[data-list]>.page-top,[data-list]>[data-record-filters],[data-list]>.list-top-band,
+[data-list]>.list-table thead,[data-list]>.list-table .list-row{display:none}
+[data-list]>.list-table{margin:0}
+</style>"""
+
+
+DIALOGS = (tag_templates() + VALUE_PICKER_TEMPLATE + OPEN_TAG_EDITOR_TEMPLATE
+           + '<div id="list-tag-notices" aria-live="polite"></div>'
            + page_frame.CONSOLE_DIALOG_ASSETS
            + '<dialog data-list-review-dialog aria-labelledby="list-review-title">'
            + '<header class="list-review-heading"><h2 id="list-review-title"></h2>'
@@ -4667,6 +4709,7 @@ border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(
 overflow-wrap:anywhere;pointer-events:auto}
 .list-tag-notice button{border:none;background:none;color:var(--accent);font:inherit;cursor:pointer;padding:2px}
 [data-title-controls]{display:contents}
+[data-title-tail]{display:inline-block;max-width:100%;overflow-wrap:anywhere}
 [data-title-line] [data-edit-title]{display:none}
 [data-list-item]:not([data-state="Closed"]) .list-row.open [data-edit-title]{display:inline-flex;
 vertical-align:middle;align-items:center;justify-content:center;min-width:24px;min-height:24px;
@@ -4678,6 +4721,29 @@ margin:0 0 0 4px;padding:2px;border:0;border-radius:4px;background:none;color:va
 margin-left:calc(-1 * var(--title-reach,0px));position:relative;padding:6px 8px;font:inherit;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:8px}
 [data-title-editor] button{margin:0}
 [data-title-error]{margin:4px 0;color:var(--error);font-size:13px}
+.list-row.open:has([data-open-tag-editor]) .list-tag-cell{display:none}
+[data-open-tag-editor]{margin-top:5px}
+.list-value-picker{display:flex;flex-wrap:wrap;align-items:center;gap:5px;min-width:0;max-width:100%}
+[data-value-pills]{display:contents}
+[data-value-pill]{display:inline-flex;align-items:center;gap:4px;max-width:100%;min-height:20px;
+ padding:0 4px 0 6px;border:1px solid var(--accent);border-radius:999px;background:var(--card);
+ color:var(--ink);font-size:12px;line-height:18px;overflow-wrap:anywhere}
+[data-value-pill] button{display:grid;place-items:center;width:15px;height:16px;min-height:0;padding:0;margin:0;
+ border:0;border-radius:50%;background:none;color:var(--ink-2);font:inherit;cursor:pointer}
+[data-value-pill] button:hover{background:var(--hover);color:var(--ink)}
+.list-value-picker input{box-sizing:border-box;width:8ch;max-width:100%;height:22px;padding:0 3px;
+ border:0;background:none;color:var(--ink);font:inherit;font-size:13px}
+.list-value-picker input:focus{outline:none}
+.list-value-picker input:focus::placeholder,.list-value-picker:has([data-value-pill]) input::placeholder{color:transparent}
+.list-value-picker:has([data-value-pill]) input:placeholder-shown{width:1ch}
+[data-value-choices]{position:fixed;inset:auto;margin:0;box-sizing:border-box;width:212px;
+ max-width:calc(100vw - 16px);max-height:min(218px,var(--value-menu-height));overflow:auto;overscroll-behavior:contain;
+ padding:4px;border:1px solid var(--ink-3);border-radius:8px;background:var(--card);color:var(--ink);
+ box-shadow:0 3px 12px #0004;font-size:13px}
+[data-value-choices] [role=option]{min-height:26px;box-sizing:border-box;padding:3px 7px;border-radius:5px;
+ line-height:20px;overflow-wrap:anywhere;cursor:pointer}
+[data-value-choices] [aria-selected=true]{background:var(--hover);outline:1px solid var(--ink-3);outline-offset:-1px}
+[data-value-choices] mark{background:none;color:inherit;font-weight:700;text-decoration:underline}
 .list-field-description h3{display:flex;align-items:center;gap:4px}
 [data-edit-description]{display:inline-flex;align-items:center;justify-content:center;min-width:24px;min-height:24px;
 margin:0;padding:2px;border:0;border-radius:4px;background:none;color:var(--ink-3);cursor:pointer}
@@ -5327,6 +5393,165 @@ function bindTagField(field,{currentTags,choose,removeLast,writeText,create=fals
   }
  });
 }
+const valuePickerTemplate=document.querySelector('#list-value-picker').content;
+const valueTextWidth=document.createElement('canvas').getContext('2d');
+function matchPickerValue(label,query){
+ const letters=[...label],folded=letters.map(letter=>letter.toLowerCase());
+ const typed=[...query].map(letter=>letter.toLowerCase());
+ const start=folded.findIndex((_,index)=>typed.every((letter,offset)=>letter===folded[index+offset]));
+ if(start>=0) return {rank:start===0 ? 0 : 1,marks:new Set(typed.map((_,index)=>start+index))};
+ const marks=new Set();
+ let index=0;
+ for(const letter of typed){
+  index=folded.indexOf(letter,index);
+  if(index<0) return null;
+  marks.add(index++);
+ }
+ return {rank:2,marks};
+}
+function placeValueChoices(menu){
+ const input=menu.previousElementSibling,style=getComputedStyle(input),rect=input.getBoundingClientRect();
+ const viewport=document.documentElement;
+ valueTextWidth.font=style.font;
+ const prefix=input.value.slice(0,input.selectionEnd);
+ const caret=rect.left+parseFloat(style.paddingInlineStart)+valueTextWidth.measureText(prefix).width-input.scrollLeft;
+ const top=rect.bottom+4,bottom=rect.top-4;
+ const below=viewport.clientHeight-top-8,above=bottom-8;
+ const flip=below<36 && above>below;
+ menu.style.setProperty('--value-menu-height',Math.max(0,flip ? above : below)+'px');
+ const box=menu.getBoundingClientRect();
+ menu.style.left=Math.max(8,Math.min(caret,rect.right,viewport.clientWidth-box.width-8))+'px';
+ menu.style.top=(flip ? bottom-box.height : top)+'px';
+}
+function repositionValueChoices(event){
+ const menu=document.querySelector('[data-value-choices]:popover-open');
+ if(menu && menu!==event.target) placeValueChoices(menu);
+}
+document.addEventListener('scroll',repositionValueChoices,true);
+addEventListener('resize',repositionValueChoices);
+document.addEventListener('keydown',event=>{
+ if(event.key!=='Escape' || event.isComposing || !event.target.matches('.list-value-picker input')) return;
+ const menu=event.target.nextElementSibling;
+ if(!menu.matches(':popover-open')) return;
+ event.preventDefault();event.stopPropagation();
+ menu.hidePopover();
+ event.target.setAttribute('aria-expanded','false');
+ event.target.removeAttribute('aria-activedescendant');
+},true);
+
+function bindValuePicker(field,{label,id,mode,values,selected,change,create,writeText}){
+ const pills=field.querySelector('[data-value-pills]'),input=pills.nextElementSibling,menu=input.nextElementSibling;
+ input.id=id;menu.id=id+'-choices';
+ input.setAttribute('aria-label',label);
+ input.setAttribute('aria-controls',menu.id);
+ menu.setAttribute('aria-label',label);
+ const shown=()=>menu.matches(':popover-open');
+ let options=[],active=0;
+ const hide=()=>{
+  menu.hidePopover();
+  input.setAttribute('aria-expanded','false');
+  input.removeAttribute('aria-activedescendant');
+ };
+ const highlight=(index,scroll=false)=>{
+  const current=menu.children[index];
+  if(!current) return;
+  menu.children[active]?.setAttribute('aria-selected','false');
+  current.setAttribute('aria-selected','true');
+  input.setAttribute('aria-activedescendant',current.id);
+  active=index;
+  if(scroll) current.scrollIntoView({block:'nearest'});
+ };
+ const suggest=()=>{
+  const query=input.value.trim();
+  const chosen=new Set(selected().map(choice=>choice.value));
+  options=values().filter(choice=>!chosen.has(choice.value))
+   .map(choice=>({choice,match:matchPickerValue(choice.label,query)}))
+   .filter(option=>option.match)
+   .sort((one,two)=>one.match.rank-two.match.rank || one.choice.label.localeCompare(two.choice.label));
+  const addition=create?.(input.value);
+  if(addition) options.push({choice:addition,match:{marks:new Set()}});
+  const nodes=options.map(({choice,match},index)=>{
+   const option=document.createElement('div');
+   option.role='option';option.id=menu.id+'-'+index;
+   option.dataset.valueOption=choice.value;
+   option.setAttribute('aria-selected','false');
+   [...choice.label].forEach((letter,offset)=>{
+    if(!match.marks.has(offset)){option.append(letter);return;}
+    const mark=document.createElement('mark');mark.textContent=letter;option.append(mark);
+   });
+   return option;
+  });
+  menu.replaceChildren(...nodes);
+  if(!nodes.length){hide();return;}
+  if(!shown()) menu.showPopover();
+  input.setAttribute('aria-expanded','true');
+  menu.scrollTop=0;
+  highlight(0);
+  placeValueChoices(menu);
+ };
+ const select=choice=>{
+  const next=mode==='one' ? [choice] : [...selected(),choice];
+  const query=input.value;
+  input.value='';writeText('');
+  change(next,query);
+  input.focus({preventScroll:true});hide();
+ };
+ const remove=value=>{
+  input.focus({preventScroll:true});
+  change(selected().filter(choice=>choice.value!==value));suggest();
+ };
+ field.addEventListener('mousedown',event=>{
+  if(event.target.closest('[data-value-pill] button,[role=option]')) event.preventDefault();
+ });
+ field.addEventListener('click',event=>{
+  const option=event.target.closest('[data-value-option]');
+  if(option) select(options[[...menu.children].indexOf(option)].choice);
+  const button=event.target.closest('[data-value-pill] button');
+  if(button) remove(button.parentElement.dataset.valuePill);
+ });
+ input.addEventListener('input',()=>{writeText(input.value);suggest();});
+ input.addEventListener('focus',suggest);
+ input.addEventListener('blur',hide);
+ input.addEventListener('click',()=>{if(!shown()) suggest();else placeValueChoices(menu);});
+ input.addEventListener('keyup',event=>{
+  if(shown() && ['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) placeValueChoices(menu);
+ });
+ input.addEventListener('keydown',event=>{
+  if(event.isComposing) return;
+  if(event.key==='ArrowDown' || event.key==='ArrowUp'){
+   event.preventDefault();
+   if(!shown()) suggest();
+   else highlight(Math.max(0,Math.min(options.length-1,active+(event.key==='ArrowDown' ? 1 : -1))),true);
+  }
+  if(event.key==='Backspace' && !input.value && !event.repeat){
+   const last=selected().at(-1);
+   if(last){event.preventDefault();remove(last.value);}
+  }
+  if(event.key==='Enter'){
+   event.preventDefault();
+   if(!shown() && input.value) suggest();
+   if(shown()) select(options[active].choice);
+   else if(create && input.value) select({value:input.value});
+  }
+ });
+ return (text=input.value)=>{
+  const textChanged=input.value!==text;
+  if(textChanged) input.value=text;
+  const choices=selected();
+  const previous=[...pills.children];
+  if(choices.length!==previous.length || choices.some(({value,label},index)=>
+     previous[index].dataset.valuePill!==value || previous[index].firstElementChild.textContent!==label)){
+   pills.replaceChildren(...choices.map(({value,label})=>{
+    const pill=valuePickerTemplate.querySelector('[data-value-pill]').cloneNode(true);
+    pill.dataset.valuePill=value;pill.firstElementChild.textContent=label;
+    pill.lastElementChild.setAttribute('aria-label','Remove '+label);
+    return pill;
+   }));
+  }
+  if(textChanged && document.activeElement===input) suggest();
+  else if(shown()) placeValueChoices(menu);
+ };
+}
 function bindListTags(){
  const chips=content.querySelector('#list-tag [data-tag-filter-chips]');
  const choose=tag=>setListTagSelection([...new Set([...selectedTags,tag])]);
@@ -5446,8 +5671,8 @@ function tagRequest(key,keeper,id){
  }
  return tagRequests.get(key);
 }
-function pendingTags(key){
- const tags=new Set(listTags(rowIn(content,key)));
+function pendingTags(key,item=rowIn(content,key)){
+ const tags=new Set(listTags(item));
  for(const edit of tagSaves.get(key)?.edits ?? []){
   const tag=normalizeListTag(edit.words);
   if(edit.action==='remove-tag') tags.delete(tag);
@@ -5464,6 +5689,69 @@ function showTagEditorStatus(key,editor=listTagEditor(rowIn(content,key))){
  status.hidden=!error;
  pending.textContent=count===1 ? 'Saving tag…' : count ? count+' tag edits pending.' : '';
  pending.hidden=!count;
+}
+function tagRows(key){
+ const overlay=activeListCard?.item;
+ return [rowIn(content,key),overlay?.dataset.key===key ? overlay : null].filter(Boolean);
+}
+function syncTagEditors(key){
+ for(const item of tagRows(key)){
+  showTagEditorStatus(key,listTagEditor(item));
+  const editor=item.querySelector('[data-open-tag-editor]');
+  if(editor){
+   showTagEditorStatus(key,editor);
+   editor.drawTags(tagDrafts.get(key)?.text ?? '');
+  }
+ }
+}
+function mountOpenTagEditor(item){
+ if(!item) return;
+ const cell=item.querySelector('[data-label="Item"]');
+ const current=cell.querySelector('[data-open-tag-editor]');
+ if(item.dataset.state==='Closed'){current?.remove();return;}
+ if(current?.drawTags) return;
+ current?.remove();
+ const editor=document.querySelector('#list-open-tag-editor').content.firstElementChild.cloneNode(true);
+ const field=valuePickerTemplate.firstElementChild.cloneNode(true),input=field.querySelector('input');
+ const key=item.dataset.key,id=item.querySelector('.list-toggle').id+'-tags';
+ const option=tag=>({value:tag,label:tag});
+ const selected=()=>pendingTags(key,item).map(tag=>({value:tag,label:tag.startsWith('#') ? tag : '#'+tag}));
+ input.placeholder='+ tag';
+ input.value=tagDrafts.get(key)?.text ?? '';
+ const status=editor.querySelector('[data-tag-error]'),pending=editor.querySelector('[data-tag-pending]');
+ status.id=id+'-error';pending.id=id+'-pending';
+ input.setAttribute('aria-describedby',status.id+' '+pending.id);
+ editor.prepend(field);cell.append(editor);
+ editor.addEventListener('click',event=>event.stopPropagation());
+ editor.drawTags=bindValuePicker(field,{
+  label:'Edit item tags',id,mode:'many',values:()=>[...tagCatalog].map(option),selected,
+  create:text=>{
+   const tag=normalizeListTag(text);
+   if(tag && tag!=='none' && !text.includes(',') && !tagControlOrSurrogate.test(text) &&
+      !tagCatalog.has(tag) && !pendingTags(key,item).includes(tag))
+    return {value:text,label:'Create "'+tag+'"'};
+  },
+  change:(next,query)=>{
+   const before=selected();
+   const added=next.find(choice=>!before.some(old=>old.value===choice.value));
+   if(added) void queueTagSave(key,'add-tag',added.value,{query});
+   else{
+    const removed=before.find(choice=>!next.some(value=>value.value===choice.value));
+    if(removed) void queueTagSave(key,'remove-tag',removed.value);
+   }
+  },
+  writeText:text=>{
+   tagDrafts.set(key,{text});
+   tagErrors.delete(key);
+   showTagEditorStatus(key,editor);
+  },
+ });
+ input.addEventListener('focus',()=>{
+  const [keeper,identity]=key.split('/');
+  void Promise.resolve(tagRequest(key,keeper,identity)).catch(()=>{});
+ },{once:true});
+ showTagEditorStatus(key,editor);
+ editor.drawTags();
 }
 // List 1088: the Tags cell of each row holds the tag field; it binds at its first focus.
 function mountTagEditor(item){
@@ -5537,7 +5825,7 @@ function offerListUndo({key,fixed=false,text,ariaLabel,restore,failure,row=null}
  undoItems.set(notice,{key,fixed,row});
  placeUndoNotices();
  const fade=notice.animate([{opacity:1},{opacity:1,offset:.5},{opacity:0}],{duration,fill:'forwards'});
- const remove=()=>{undoItems.delete(notice);notice.remove();row?.remove();};
+ const remove=()=>{undoItems.delete(notice);notice.remove();row?.remove();publishListItemIdle();};
  void fade.finished.then(remove,remove);
  button.addEventListener('click',async()=>{
   if(button.disabled || fade.playState==='finished') return;
@@ -5554,19 +5842,19 @@ function freshListRequest(prefix){
  const nonce=Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
  return prefix.replace(/\.[a-f0-9]{32}$/,'')+'.'+nonce;
 }
-function queueTagSave(key,action,tag,{undo=false}={}){
- const edit={action,words:tag};
+function queueTagSave(key,action,tag,{undo=false,query=''}={}){
+ const edit={action,words:tag,query};
  const draft=tagDrafts.get(key);
  const queue=tagSaves.get(key) ?? {tail:Promise.resolve(),edits:[]};
  tagSaves.set(key,queue);
  queue.edits.push(edit);
  tagErrors.delete(key);
  startListSave();
- showTagEditorStatus(key);
+ syncTagEditors(key);
  queue.tail=queue.tail.then(()=>saveListTag(key,edit,draft,undo)).finally(()=>{
   queue.edits.shift();
   if(!queue.edits.length) tagSaves.delete(key);
-  showTagEditorStatus(key);
+  syncTagEditors(key);
   saving--;
   refreshAfterListSave(true);
  });
@@ -5581,7 +5869,7 @@ async function readTagResult(response){
 }
 async function saveListTag(key,edit,draft,undo){
  const [keeper,id]=key.split('/');
- const {action,words}=edit;
+ const {action,words,query}=edit;
  const fields=tagRequest(key,keeper,id);
  let request='',result,saved=false;
  try{
@@ -5606,6 +5894,8 @@ async function saveListTag(key,edit,draft,undo){
    }
   }
   if(tagSaves.get(key).edits.at(-1)===edit) tagErrors.set(key,message);
+  if(query && tagDrafts.get(key)===draft && !result?.tags.includes(normalizeListTag(words)))
+   tagDrafts.set(key,{text:query});
  }
  const tags=result?.tags;
  const item=rowIn(content,key),editor=listTagEditor(item);
@@ -5613,8 +5903,8 @@ async function saveListTag(key,edit,draft,undo){
   tagDrafts.delete(key);
   if(editor) editor.querySelector('[data-tag-input]').value='';
  }
- if(item && tags) tableView.preserveRecordRowTop(()=>{
-  updateListTags(item,tags,listOwnsFocus());
+ if(tags) tableView.preserveRecordRowTop(()=>{
+  for(const row of tagRows(key)) updateListTags(row,tags,listOwnsFocus());
   tableView.apply();
  });
  if(action==='remove-tag'){
@@ -5629,6 +5919,7 @@ async function saveListTag(key,edit,draft,undo){
 
 # Use the Python case-folding table for browser search.
 SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + page_frame.MOTION_SCRIPT + record_table.SCRIPT
+          + page_frame.LIST_ROW_TOGGLE_SCRIPT
           + review_legacy.SHOW_ALIAS_SCRIPT
           + review_page.REVIEW_FORM_SCRIPT
           + record_table.DATE_TIME_SCRIPT + '''(() => {
@@ -5678,6 +5969,11 @@ const isParked=data=>data.parked==='true' || data.parked===deliveryParking;
 const itemMarks=data=>JSON.parse(data.marks || '[]');
 const chipByMark=''' + json.dumps(CHIP_BY_MARK) + r''';
 const markTones=''' + json.dumps(MARK_TONES) + r''';
+const primaryMarkByState=''' + json.dumps(PRIMARY_MARK_BY_STATE) + r''';
+function primaryMark(state,marks){
+ const mark=primaryMarkByState[state];
+ return marks.includes(mark) ? mark : undefined;
+}
 const questionNeedsRead=data=>data.questionItem!==undefined &&
  (data.state==='Answered' || data.unreadAnswer==='true');
 const chipFor=data=>{
@@ -5688,7 +5984,7 @@ const chipFor=data=>{
  const marks=itemMarks(data);
  if(isQuestion(data)) return questionChipFor(data,parked,unreadAnswer);
  if(data.state==='Closed') return 'closed';
- if(data.openFollowup==='true' && !parked) return 'working';
+ if(data.openFollowup==='true' && !parked) return chipByMark[primaryMark(data.state,marks)] ?? 'working';
  if(marks.includes('New answer') && (unreadAnswer || !parked)) return 'answered';
  if(unreadAnswer || data.openAsk==='true') return 'needs-me';
  return parked ? 'parked' : (chipByMark[marks[0]] ?? chipByState[data.state]);
@@ -5707,7 +6003,7 @@ function questionChipFor(data,parked,unreadAnswer){
 const questionPills=''' + json.dumps({chip.value: [chip.label, tone] for chip, tone in QUESTION_PILLS.items()}) + r''';
 const questionChips=new Set(''' + json.dumps([chip.value for chip in QUESTION_CHIPS]) + r''');
 const questionTypeChips=new Set(''' + json.dumps([chip.value for chip in QUESTION_TYPE_CHIPS]) + r''');
-/** Name the chip of an open question item in its pill, as row_state_badge does. */
+/** Show the chip in the state pill of an open question item. */
 function showQuestionPill(item){
  if(itemMarks(item.dataset).length) return;
  const pill=questionPills[chipFor(item.dataset)];
@@ -5766,7 +6062,8 @@ function decodeListKeys(list){
   row.dataset.key=decodeURIComponent(row.dataset.key);
 }
 decodeListKeys(content);
-
+const inlineHost=content.hasAttribute('data-inline-list-item') ? window.frameElement : null;
+let pendingInlineRepairDeliveries=0;
 
 const actionPath=content.dataset.listPath || location.pathname;
 const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
@@ -6036,6 +6333,7 @@ function refreshAfterOverlayPark(){
  void pageRefresh.refresh(true);
 }
 function refreshAfterListSave(needed){
+ publishListItemIdle();
  refreshNeeded ||= needed;
  if(saving) return;
  if(listOverlayBlocksRefresh()){refreshAfterOverlayPark();return;}
@@ -6073,7 +6371,7 @@ function scheduleParkExpiry({readAt},requestStarted){
  };
  schedule();
 }
-const drafts=new Map();
+const drafts=inlineHost?.listDrafts ?? new Map();
 const repairRequests=(()=>{
  const records=new Map(),active=new Set();
  const namespace=location.origin+'/console/list-not-fixed-v1/';
@@ -6255,9 +6553,11 @@ function restoreEvidenceDetails(fresh){
  }
 }
 function matchesWords(data,search){
+ const marks=itemMarks(data);
+ const state=primaryMark(data.state,marks) ?? data.state;
  const text=field=>field==='parkingLabel' ? (isParked(data) ? parkedSearchLabel : '') :
-  field==='state' ? stateSearchText[data.state] :
-  field==='marks' ? itemMarks(data).map(mark=>markSearchText[mark]).join(' ') : data[field] || '';
+  field==='state' ? stateSearchText[state] :
+  field==='marks' ? marks.map(mark=>markSearchText[mark]).join(' ') : data[field] || '';
  return searchFields.some(([field,pattern])=>pattern && text(field).includes(search.replace(pattern,''))) ||
   fuzzyMatches(search,searchFields.map(([field])=>text(field)));
 }
@@ -6435,7 +6735,9 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
   const form=shown.querySelector('[data-feedback-form]'),nextForm=incoming.querySelector('[data-feedback-form]');
   const answersChanged=form?.elements.change_read?.value!==nextForm?.elements.change_read?.value;
   const changesChanged=previous?.dataset.changesRevision!==next?.dataset.changesRevision;
-  if(!answersChanged && !changesChanged) return;
+  const itemChanged=inlineHost && snapshot.dataset.listCardVersion!==item.dataset.listCardVersion;
+  const replaceDetails=answersChanged || itemChanged;
+  if(!replaceDetails && !changesChanged) return;
   const deferForPark=()=>{
    if(!dateTimePickerOpen(shown)) return false;
    overlayParkRefreshes.add(item);
@@ -6451,7 +6753,6 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
     }));
   }
   if(!current() || !view.currentItemRequest(request) || deferForPark()) return;
-  const replaceDetails=answersChanged;
   const focused=document.activeElement;
   const readFocused=replaceDetails && focused===form?.querySelector('[value="read"]');
   const restoreFocus=(replaceDetails ? shown : previous)?.contains(focused) ? restoreFocusAfterRefresh() : null;
@@ -6463,11 +6764,13 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
     detail.replaceChildren(...incoming.childNodes);
     keepOpenLogs(detail);
     row.dataset.detailRevision=revision;
-    showListState(row,snapshot.dataset.state,snapshot.dataset.marks);
-    for(const name of ['unreadChange','changeAnswerTime','unreadAnswer','unreadDelivery']){
+    row.dataset.listCardVersion=snapshot.dataset.listCardVersion;
+    for(const name of ['unreadChange','changeAnswerTime','unreadAnswer','unreadDelivery','openQuestion',
+        'waitingForAnswer','openAsk','openFollowup','questionUpdate']){
      if(name in snapshot.dataset) row.dataset[name]=snapshot.dataset[name];
      else delete row.dataset[name];
     }
+    showListState(row,snapshot.dataset.state,snapshot.dataset.marks);
     syncUnread(row,null,snapshot.dataset.unread==='true',JSON.parse(snapshot.dataset.sortValues)[7]);
     installListDetail(row,view);
     return;
@@ -6530,13 +6833,15 @@ function showListState(item,value,marks=item.dataset.marks){
  if(marks!==undefined) item.dataset.marks=marks;
  if(value==='Closed' || value==='Delivered') item.dataset.marks='[]';
  const badge=item.querySelector('.list-row .list-state');
- badge.textContent=value;
- badge.className='list-state '+(''' + json.dumps(STATE_TONES) + r'''[value] || 'muted');
  const savedMarks=itemMarks(item.dataset);
+ const primary=primaryMark(value,savedMarks);
+ badge.textContent=primary ?? value;
+ badge.className='list-state '+(markTones[primary] ?? (''' + json.dumps(STATE_TONES) + r'''[value] || 'muted'));
  const cell=badge.closest('[data-label="State"]');
  cell?.querySelectorAll('[data-item-mark]').forEach(pill=>pill.remove());
  let previous=badge;
  for(const mark of savedMarks){
+  if(mark===primary) continue;
   const pill=document.createElement('span');
   pill.className='list-state '+markTones[mark];
   pill.textContent=mark;
@@ -6551,7 +6856,7 @@ function showListState(item,value,marks=item.dataset.marks){
  const waits=cell?.querySelector('[data-list-waits]');
  if(waits) waits.hidden=!savedMarks.includes('Blocked');
  const sortValues=JSON.parse(item.dataset.sortValues);
- sortValues[4]=value.toLowerCase();
+ sortValues[4]=(primary ?? value).toLowerCase();
  item.dataset.sortValues=JSON.stringify(sortValues);
  return badge;
 }
@@ -6705,7 +7010,9 @@ function bindStudioQuestion(item,card,form,view){
    if(studioLaterRequests.get(requestKey)===laterRequest) studioLaterRequests.delete(requestKey);
   };
   const submittedDraft=rememberReviewDraft(form,true);
-  const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();});
+  const closes=action==='answer' || action==='later';
+  const companions=closes && inlineHost && view===tableView ? [inlineHost] : [];
+  const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{companions});
   const resultItem=view===tableView ? item : rowIn(content,key);
   if(resultItem) tableView.startAction(resultItem);
   if(view!==tableView) view.startAction(item);
@@ -6742,8 +7049,10 @@ function bindStudioQuestion(item,card,form,view){
     hold.restore();
     saving--;
     view.preserveRecordRowTop(()=>{
-     if(saved && (action==='answer' || action==='later')) view.closeCard(key,{focusShow:true});
-     else if(form.isConnected){setCardSubmitting(form,false);form.syncSendLabels();}
+     if(saved && closes){
+      view.closeCard(key,{focusShow:true});
+      publishListItemClosed(view);
+     }else if(form.isConnected){setCardSubmitting(form,false);form.syncSendLabels();}
      view.applyAction();
     });
     if(saved && action==='question') void loadStudioQuestion(item,card,view);
@@ -6857,7 +7166,10 @@ const tableView=createRecordTable({content:()=>content,
  keepItemOnMissingLink:true,
  rememberItem:item=>{
   resetTitleEditor(item.querySelector('[data-title-editor]'));
-  if(!recordIsOpen(item)) unmountTitleControls(item);
+  if(!recordIsOpen(item)){
+   unmountTitleControls(item);
+   item.querySelector('[data-open-tag-editor]')?.remove();
+  }
   recordDetails(item).querySelector('[data-feedback-form]')?.retainDraft?.();
  },
  itemRevision:item=>item.dataset.detailRevision,
@@ -6885,6 +7197,7 @@ const tableView=createRecordTable({content:()=>content,
   showListTagSelection(active,[...rows,...closedPending],matches);
   showFilterPills();
   mountTitleControls(tableView.openItem);
+  mountOpenTagEditor(tableView.openItem);
   placeUndoNotices();
  },
  eligibleChip:(data,search,{filters})=>{
@@ -7613,9 +7926,14 @@ function bindFeedbackForm(form,view=tableView){
    const scheduleWrite=['schedule','unschedule','start-now'].includes(action);
    const parkingReceipt=parks || scheduleWrite;
    const changesParking=parks || action==='unpark' || scheduleWrite;
-   const closeSavedCard=()=>view.closeCard(key,{focusShow:parkForDelivery});
+   const closeSavedCard=()=>{
+    view.closeCard(key,{focusShow:parkForDelivery});
+    publishListItemClosed(view);
+   };
    const focusUnpark=buttonAction==='unpark' && document.activeElement===unpark;
    const rejectsRepair=action==='not works';
+   const dismissInline=inlineHost && view===tableView &&
+    (parks || scheduleWrite || action==='works' || action==='remove' || action==='read' || rejectsRepair);
    const usesWords=action==='tell' || action==='question' || rejectsRepair;
    const saveAction=changesParking || action==='read' || action==='remove' || action==='works';
    const readReceiver=questionRead && words.value.trim() ? form.dataset.readReceiver : null;
@@ -7752,7 +8070,7 @@ function bindFeedbackForm(form,view=tableView){
     // The server saves Working when the Undo window ends, so the released row must not show Repaired again.
     if(undoEnded && rejectsRepair){stateBeforeRepair=item.dataset.state;showListState(item,'Working');}
     if(hidden || rejectsRepair) view.applyAction();
-   },{releaseAtUndoEnd:rejectsRepair});
+   },{releaseAtUndoEnd:rejectsRepair && !dismissInline,companions:dismissInline ? [inlineHost] : []});
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
     // The fading Undo message alone confirms a held, cleared Unpark.
@@ -7767,9 +8085,11 @@ function bindFeedbackForm(form,view=tableView){
      result.delivery_pending ? 'Saved. Delivery is pending.' :
      !result.not_fixed_receipt ? 'Saved. Delivery status is unavailable.' :
      result.send_failure || 'Saved. The sender has not confirmed delivery.';
-    const label='Item #'+row.dataset.number;
+    const label='Item #'+(row ?? item).dataset.number;
     const hiddenMessage=delivered ? undefined : label+': '+message;
-    resultView.showActionResult(row,submission,label,{kind:'success',message,hiddenMessage});
+    if(inlineHost && !result.delivery_pending)
+     inlineHost.dispatchEvent(new CustomEvent('list-item-delivery',{detail:{key,message:hiddenMessage}}));
+    if(row) resultView.showActionResult(row,submission,label,{kind:'success',message,hiddenMessage});
    };
    const showSavedActionResult=result=>{
     if(action==='unpark'){
@@ -7786,14 +8106,23 @@ function bindFeedbackForm(form,view=tableView){
      return {row:card?.item ?? rowIn(content,key),resultView:card?.view ?? tableView};
     }
     const sync=()=>recordDetails(currentCard().row)?.querySelector('[data-feedback-form]')?.syncRepair?.();
-    sync();
-    const outcome=await pending.catch(error=>({error:error.message}));
-    const result=outcome.result ?? {not_fixed_receipt:{state:'accepted'},
-     send_failure:'Saved. '+(outcome.error || 'Delivery status is unavailable.')};
-    if(outcome.clearDraft) clearSentDraftFields(repair.payload.stamp,repair.payload.words);
-    sync();
-    const {row,resultView}=currentCard();
-    if(latestRequest() && row) showRepairDelivery(row,resultView,result,outcome.delivered);
+    if(inlineHost && ++pendingInlineRepairDeliveries===1)
+     inlineHost.setAttribute('data-repair-delivery-pending','');
+    try{
+     sync();
+     const outcome=await pending.catch(error=>({error:error.message}));
+     const result=outcome.result ?? {not_fixed_receipt:{state:'accepted'},
+      send_failure:'Saved. '+(outcome.error || 'Delivery status is unavailable.')};
+     if(outcome.clearDraft) clearSentDraftFields(repair.payload.stamp,repair.payload.words);
+     sync();
+     const {row,resultView}=currentCard();
+     if(latestRequest()) showRepairDelivery(row,resultView,result,outcome.delivered);
+    }finally{
+     if(inlineHost && --pendingInlineRepairDeliveries===0){
+      inlineHost.removeAttribute('data-repair-delivery-pending');
+      publishListItemIdle();
+     }
+    }
    };
    const reportReadFailure=error=>{
     const body=new URLSearchParams({row:key,keeper:data.get('keeper'),id:data.get('id'),
@@ -7987,7 +8316,8 @@ function bindFeedbackForm(form,view=tableView){
       installSavedListDetail(request,revision,text,undefined,view);
      }
      showSavedActionResult(result);
-     if(wasVisible && item.hidden && view.opened.has(key)){
+     if(dismissInline) closeSavedCard();
+     else if(wasVisible && item.hidden && view.opened.has(key)){
       const focus=document.activeElement;
       const inside=recordDetails(item).contains(focus);
       focusParkedAfterClose=focusUnpark && (inside || focus===document.body);
@@ -8145,6 +8475,7 @@ function bindFeedbackForm(form,view=tableView){
     }
     if(!stale && hadFocus && !item.hidden && document.activeElement===document.body)
      await view.rowSettled(item);
+    if(pendingRepairDelivery) void followRepairDelivery(pendingRepairDelivery);
     saving--;pageRefresh.changed();
     if(hadFocus){
      document.removeEventListener('focusin',trackFocus);
@@ -8161,7 +8492,6 @@ function bindFeedbackForm(form,view=tableView){
     refreshAfterListSave(latestRequest() && (refreshListToken || refreshQuestionUpdate || linkedAnswerChanged || refreshRefusal && view!==tableView || changesPriority || action==='remove' || stale || Boolean(view.deliveryRequest()) ||
       (saved && (changesParking || item.dataset.waitingForAnswer!=='true')) ||
       (!saved && (refused && asksQuestion || !refused && (parkingReceipt || action==='remove')))));
-    if(pendingRepairDelivery) void followRepairDelivery(pendingRepairDelivery);
    }
   };
   form.submitFollowupAfterUpdate=()=>{
@@ -8567,8 +8897,8 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  let beforeApply=pauseForTyping();
  if(beforeApply) await beforeApply;
  if(!current()) return;
- const titleEditor=document.querySelector(':is([data-title-editor],[data-description-editor]):not([hidden])');
- const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,()=>saving>0 || Boolean(titleEditor));
+ const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,
+  ()=>inlineHost ? listItemHasWork() : saving>0 || listEditorOpen());
  if(newer || saving) return newer;
  const freshEtag=page?.querySelector('[data-page-status]')?.dataset.studioEtag;
  let rows;
@@ -8578,19 +8908,26 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(fresh) decodeListKeys(fresh);
  if(listOverlayBlocksRefresh()){
   const {item,view}=activeListCard;
-  const snapshot=fresh && item && rowIn(fresh,item.dataset.key);
-  if(!snapshot) return;
+  if(!item) return;
+  const revision=item.dataset.detailRevision;
+  const overlayCurrent=()=>current() && !saving && view.openItem===item &&
+   item.dataset.detailRevision===revision && !listEditorOpen(item);
+  let snapshot=fresh && rowIn(fresh,item.dataset.key);
+  if(!snapshot && inlineHost){
+   try{snapshot=await readListRow(item.dataset.key,signal);}catch(_){return;}
+  }
+  if(!snapshot || !overlayCurrent()) return;
   // The table carries no detail, so load the overlay item's detail before the compare.
   if(!recordDetails(snapshot).firstElementChild){
    if(snapshot.dataset.listCardVersion===item.dataset.listCardVersion) return;
    try{recordDetails(snapshot).innerHTML=await readListDetail(snapshot.dataset.key,snapshot.dataset.listCardVersion);}
    catch(_){return;}
-   if(!current()) return;
+   if(!overlayCurrent()) return;
   }
-  await refreshListOverlay(item,view,{snapshot,current});
+  await refreshListOverlay(item,view,{snapshot,current:overlayCurrent});
   return;
  }
- const held=()=>newer || saving || document.querySelector(':is([data-title-editor],[data-description-editor]):not([hidden])') ||
+ const held=()=>newer || saving || listEditorOpen() ||
   document.querySelector('.list-schedule-dialog[open]') ||
   parkPickerBlocksRefresh() || listOverlayBlocksRefresh() ||
   (!_supersede && document.activeElement?.closest('[data-studio-question-card]') &&
@@ -8731,7 +9068,7 @@ const reviewMotion=createCardMotion(()=>content);
 const listHost=window.frameElement?.matches('iframe[data-console-page="list"],iframe[data-console-page="studio"]')
  ? window.frameElement : null;
 let activeReview,activeListCard,refreshingReview=false;
-const savedReviews=new Set(),returnedReviews=[],linkedReviewDrafts=new Map();
+const savedReviews=new Set(),returnedReviews=[],linkedReviewDrafts=inlineHost?.itemReviewDrafts ?? new Map();
 const latestListRequests=new Map();
 function showListReadFailure(notice,draft){
  if(!draft?.listRead || latestListRequests.get(draft.request.key)!==draft.request) return;
@@ -8836,6 +9173,20 @@ function hideReviewCard(card){
 }
 function reopenReturnedReview(){
  if(!activeReview && !activeListCard && returnedReviews.length) showReviewCard(returnedReviews.shift());
+}
+function listEditorOpen(scope=document){
+ return Boolean(scope.querySelector(':is([data-title-editor],[data-description-editor]):not([hidden])'));
+}
+function listItemHasWork(){
+ return Boolean(saving || undoItems.size || linkedReviewDrafts.size ||
+  inlineHost?.hasAttribute('data-repair-delivery-pending') ||
+  reviewDialog.querySelector('iframe[data-saving]') || listEditorOpen() || pageHoldsInput());
+}
+function publishListItemClosed(view){
+ if(view===tableView) inlineHost?.dispatchEvent(new Event('list-item-closed'));
+}
+function publishListItemIdle(){
+ if(inlineHost?.hidden && !listItemHasWork()) inlineHost.dispatchEvent(new Event('list-item-idle'));
 }
 function closeReviewCard(){
  const card=activeReview;
@@ -8956,8 +9307,20 @@ function nameOverlayFields(item){
  }
 }
 
-function showListCard(link,key){
- const source=rowIn(content,key);
+async function readListRow(key,signal=listRequestSignal()){
+ const query=new URLSearchParams({item:key,detail:'row'});
+ const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal});
+ if(response.status===404) return null;
+ if(!response.ok) throw new Error('The List item is unavailable.');
+ const page=new DOMParser().parseFromString(await response.text(),'text/html');
+ const list=page.querySelector('[data-list]');
+ if(!list) throw new Error('The page has no list.');
+ decodeListKeys(list);
+ return rowIn(list,key);
+}
+
+async function showListCard(link,key){
+ let source=rowIn(content,key),unavailable=false;
  if(!activeListCard){
   if(activeReview) return;
   pageRefresh.abandon();
@@ -8970,6 +9333,18 @@ function showListCard(link,key){
  card.item=null;
  card.view=null;
  reviewTitle.textContent=link.textContent;
+ reviewClose.disabled=false;
+ if(!reviewDialog.open) showListReviewDialog();
+ reviewClose.focus({preventScroll:true});
+ if(!source && inlineHost){
+  const status=document.createElement('p');
+  status.role='status';
+  status.textContent='Loading the item…';
+  listOverlay.append(status);
+  try{source=await readListRow(key);}catch(_){unavailable=true;}
+  if(activeListCard!==card || !status.isConnected) return;
+  status.remove();
+ }
  if(source){
   const item=source.cloneNode(true),detail=recordDetails(item);
   const openDetails=source.openDetails;
@@ -8987,8 +9362,7 @@ function showListCard(link,key){
   item.querySelector('[data-detail]').hidden=false;
   item.querySelector('.list-row').classList.add('open');
   const toggle=item.querySelector('.list-toggle');
-  toggle.setAttribute('aria-expanded','true');
-  toggle.setAttribute('aria-label','Hide item '+item.dataset.number);
+  setListRowToggle(toggle,true,'Hide item '+item.dataset.number);
   toggle.addEventListener('click',()=>closeListCard());
   const table=document.createElement('table');
   table.setAttribute('aria-label',link.textContent);
@@ -8998,6 +9372,7 @@ function showListCard(link,key){
   listOverlay.append(table);
   card.item=item;
   card.view=listOverlayView(item,source);
+  mountOpenTagEditor(item);
   installListDetail(item,card.view);
   const question=fallback?.querySelector('[data-review-form]');
   if(fallback?.dataset.loaded==='ready' && question) bindStudioQuestion(item,fallback,question,card.view);
@@ -9005,13 +9380,10 @@ function showListCard(link,key){
   const notice=document.createElement('p');
   notice.role='status';
   const number=key.match(/\/L([1-9]\d*)$/)?.[1];
-  notice.textContent=number ? 'Item #'+number+' is not on the List' : 'The List item is unavailable.';
+  notice.textContent=!unavailable && number ? 'Item #'+number+' is not on the List' : 'The List item is unavailable.';
   listOverlay.append(notice);
  }
- reviewClose.disabled=false;
- if(!reviewDialog.open) showListReviewDialog();
  placeUndoNotices();
- reviewClose.focus({preventScroll:true});
 }
 function studioReviewCard(link,row){
  const marked=link.hasAttribute('data-list-review-card');
@@ -9032,6 +9404,15 @@ function studioReviewCard(link,row){
  return new URL(reviewPagePath+'?'+new URLSearchParams({body:key,view:'card',from:studioCardSource}),location.href).href;
 }
 const titleSaves=new Set();
+function setTitleText(title,text){
+ const pencil=title.closest('[data-title-line]')?.querySelector('[data-edit-title]');
+ if(!pencil){title.textContent=text;return;}
+ const lastWord=text.match(/\S+\s*$/)?.index ?? 0;
+ const tail=document.createElement('span');
+ tail.dataset.titleTail='';
+ tail.append(text.slice(lastWord),pencil);
+ title.replaceChildren(text.slice(0,lastWord),tail);
+}
 function mountTitleControls(item){
  if(!item?.dataset.titleRequest) return;
  const cell=item.querySelector('[data-label="Item"]');
@@ -9045,10 +9426,14 @@ function mountTitleControls(item){
  const title=cell.querySelector('strong');
  title.before(controls);
  controls.querySelector('[data-title-line]').prepend(title);
+ setTitleText(title,title.textContent);
 }
 function unmountTitleControls(item){
  const controls=item.querySelector('[data-title-controls]');
- if(controls) controls.replaceWith(controls.querySelector('strong'));
+ if(!controls) return;
+ const title=controls.querySelector('strong');
+ title.textContent=title.textContent;
+ controls.replaceWith(title);
 }
 function resetTitleEditor(form,focus=false){
  if(!form || form.hidden) return;
@@ -9091,7 +9476,7 @@ function showListTitle(key,title,titleSort){
  keepRowBelowHeader(()=>{
   for(const item of [row,overlay?.dataset.key===key ? overlay : null]){
    if(!item) continue;
-   item.querySelector('[data-label="Item"] strong').textContent=title;
+   setTitleText(item.querySelector('[data-label="Item"] strong'),title);
    item.dataset.title=normalizeWords(title);
    const sort=JSON.parse(item.dataset.sortValues);
    sort[3]=titleSort;item.dataset.sortValues=JSON.stringify(sort);
@@ -9507,7 +9892,7 @@ document.addEventListener('click',event=>{
  if(!row) return;
  if(link.hasAttribute('data-list-linked-card')){
   const key=new URLSearchParams(link.hash.slice(1)).get('item');
-  if(key){event.preventDefault();showListCard(link,key);}
+  if(key){event.preventDefault();void showListCard(link,key);}
   return;
  }
  const href=studioReviewCard(link,row);
@@ -9568,6 +9953,12 @@ document.addEventListener('click',event=>{
 });
 tableView.place();
 tableView.bind();bindListControls();tableView.apply(true);
+if(inlineHost){
+ document.listItemHasWork=listItemHasWork;
+ new MutationObserver(publishListItemIdle).observe(reviewDialog,{
+  subtree:true,childList:true,attributes:true,attributeFilter:['data-saving'],
+ });
+}
 content.addEventListener('keydown',event=>{
  if(event.key!=='Escape' || event.defaultPrevented || event.isComposing || event.target.closest('[data-title-editor],[data-description-editor]') ||
     document.querySelector('dialog[open]') ||
@@ -9578,6 +9969,7 @@ content.addEventListener('keydown',event=>{
  event.preventDefault();
  tableView.closeCard(item.dataset.key);
  tableView.apply();
+ publishListItemClosed(tableView);
 });
 addEventListener('popstate',tableView.restorePlace);
 addEventListener('hashchange',tableView.restorePlace);
@@ -9593,5 +9985,5 @@ scheduleParkExpiry(pageRefreshFacts(),performance.getEntriesByType('navigation')
 void loadListCounts();
 watchClosedRowsEnd();loadClosedRowsWhenShown();
 ''' + studio_page.ORG_SCRIPT + '''})();''')
-VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, studio_page.STYLE, DIALOGS, SCHEDULE_TEMPLATES, SCRIPT)
+VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, studio_page.STYLE, INLINE_ITEM_STYLE, DIALOGS, SCHEDULE_TEMPLATES, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)

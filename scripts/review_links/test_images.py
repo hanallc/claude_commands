@@ -3417,13 +3417,21 @@ class ImagesServerTests(ImagesFixture):
         browser.navigate(url)
         token = images.request_token(images.console_token(self.root), identity)
         draft = "Keep these unsent words."
-        edit = r"""(()=>{
- const field=document.querySelector('[data-image-form] textarea');
+
+        def run(expression: str) -> object:
+            result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
+                                     "returnByValue": True}, browser.session)
+            self.assertNotIn("exceptionDetails", result, result)
+            return cast(dict[str, object], result["result"]).get("value")
+
+        def edit(picture: str, words: str) -> None:
+            _ = run(r"""(()=>{
+ const field=document.getElementById('feedback-'+PICTURE);
  field.value=DRAFT;
  field.dispatchEvent(new Event('input',{bubbles:true}));
-})()""".replace("DRAFT", json.dumps(draft))
-        result = browser.command("Runtime.evaluate", {"expression": edit}, browser.session)
-        self.assertNotIn("exceptionDetails", result, result)
+})()""".replace("PICTURE", json.dumps(picture)).replace("DRAFT", json.dumps(words)))
+
+        edit(identity, draft)
         body = urlencode({"image": identity, "token": token, "action": "approved", "feedback": "Looks good."})
         self.assertEqual(self.http("POST", images.PAGE_PATH, body)[0], 200)
         browser.navigate(url)
@@ -3431,10 +3439,81 @@ class ImagesServerTests(ImagesFixture):
  const root=document.querySelector('[data-images]'),field=root.querySelector('textarea');
  return {words:field?.value,readonly:field?.readOnly,pictures:root.querySelectorAll('[data-image],form').length};
 })()"""
-        result = browser.command("Runtime.evaluate", {"expression": inspect, "returnByValue": True}, browser.session)
-        self.assertNotIn("exceptionDetails", result, result)
-        self.assertEqual(cast(dict[str, object], result["result"]).get("value"),
-                         {"words": draft, "readonly": True, "pictures": 0})
+        self.assertEqual(run(inspect), {"words": draft, "readonly": True, "pictures": 0})
+
+        other = self.register("Another picture")["id"]
+        other_draft = "Keep this other draft."
+        browser.navigate(url)
+        edit(other, other_draft)
+        other_token = images.request_token(images.console_token(self.root), other)
+        other_approval = urlencode({"image": other, "token": other_token, "action": "approved"})
+        self.assertEqual(self.http("POST", images.PAGE_PATH, other_approval)[0], 200)
+
+        def refresh() -> None:
+            _ = run(r"""new Promise(resolve=>{
+ const list=document.querySelector('[data-images]');
+ const observer=new MutationObserver(()=>{
+  if (!list.isConnected) {observer.disconnect(); resolve();}
+ });
+ observer.observe(list.parentElement,{childList:true});
+ document.dispatchEvent(new Event('visibilitychange'));
+})""")
+
+        def check_delete(picture: str) -> None:
+            delete_button = (f"document.getElementById({json.dumps('feedback-' + picture)})"
+                             ".closest('article').querySelector('button')")
+            _ = run(f"({delete_button}).focus()")
+            self.assertEqual(run(f"document.activeElement === ({delete_button})"), True)
+            refresh()
+            self.assertEqual(run(f"document.activeElement === ({delete_button})"), True,
+                             "Refresh must keep focus on the new Delete button.")
+            self.assertEqual(run(r"""(async()=>{
+ const field=document.getElementById('feedback-'+PICTURE);
+ const card=field.closest('article');
+ const buttons=[...card.querySelectorAll('button')];
+ const requests=[], fetchPage=window.fetch;
+ window.fetch=(...args)=>{requests.push(args[0]); return fetchPage(...args);};
+ try {
+  buttons.find(button=>button.textContent==='Delete')?.click();
+  await Promise.resolve();
+  return {title:card.querySelector('h2').textContent, words:field.value, readonly:field.readOnly,
+          buttons:buttons.map(button=>button.textContent), shown:card.isConnected, requests};
+ } finally {window.fetch=fetchPage;}
+})()""".replace("PICTURE", json.dumps(picture))),
+                             {"title": f"Unsent feedback for picture {picture}", "words": draft, "readonly": True,
+                              "buttons": ["Delete"], "shown": False, "requests": []})
+
+            remaining = r"""(()=>{
+ const saved=JSON.parse(sessionStorage.getItem('images.answer-drafts:'+location.pathname) || '[]');
+ return {shown:!!document.getElementById('feedback-'+PICTURE),
+         other:document.getElementById('feedback-'+OTHER)?.value,
+         stored:saved.map(([id,draft])=>[id,draft.words])};
+})()""".replace("PICTURE", json.dumps(picture)).replace("OTHER", json.dumps(other))
+            expected = {"shown": False, "other": other_draft, "stored": [[other, other_draft]]}
+            self.assertEqual(run(remaining), expected)
+            refresh()
+            self.assertEqual(run(remaining), expected)
+
+            with patch.object(images, "SCRIPT_VERSION", "discard-probe"):
+                browser.loaded.clear()
+                _ = run("document.dispatchEvent(new Event('visibilitychange'))")
+                deadline = time.monotonic() + 15
+                while not browser.loaded:
+                    _ = browser.read(deadline)
+                self.assertEqual(run("document.querySelector('[data-page-status]').dataset.scriptVersion"),
+                                 "discard-probe")
+            self.assertEqual(run(remaining), expected)
+
+        for source in ("approved in another tab", "removed without an answer record"):
+            with self.subTest(source=source):
+                target = identity
+                if source == "removed without an answer record":
+                    target = self.register("Removed picture")["id"]
+                    browser.navigate(url)
+                    edit(target, draft)
+                    shutil.rmtree(images.images_root(self.root) / target)
+                browser.navigate(url)
+                check_delete(target)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_approved_images_stay_hidden_through_stale_refreshes_and_reload(self) -> None:
@@ -3713,7 +3792,7 @@ function refreshImages() {
 })()""")
                 self.assertIsInstance(shown, list)
                 title, width, lines = cast(list[object], shown)
-                self.assertEqual((title, lines), (f"Picture {identity}", 1))
+                self.assertEqual((title, lines), (f"Unsent feedback for picture {identity}", 1))
                 self.assertGreaterEqual(cast(int, width), min(680, viewport - 64))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")

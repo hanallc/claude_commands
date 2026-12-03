@@ -30,6 +30,7 @@ ROLE_MAP_HOST = "natedev"
 ClaudeGroup = Literal["units", "showrunners", "producers"]
 CLAUDE_GROUPS: tuple[ClaudeGroup, ...] = ("units", "showrunners", "producers")
 Role = ClaudeGroup | Literal["workers"]
+RecordedRefusalWindow = Literal["weekly", "five_hour", "weekly_fable", "unknown"]
 
 
 @dataclass(frozen=True)
@@ -49,7 +50,7 @@ class StoredGroupSelection(TypedDict):
     label: str
     move_id: str
     cause: Literal["by hand", "refusal", "auto"]
-    window: Literal["weekly", "five_hour", "unknown"]
+    window: RecordedRefusalWindow
     reset: NotRequired[str]
     why: NotRequired[str]
     at: NotRequired[str]
@@ -157,7 +158,7 @@ class RoleMapChange:
     at: str
     move_id: str = ""
     cause: Literal["by hand", "refusal", "auto", "credits off"] = "by hand"
-    window: Literal["weekly", "five_hour", "unknown"] = "unknown"
+    window: RecordedRefusalWindow = "unknown"
     reset: str = ""
 
 
@@ -196,7 +197,7 @@ class RoleChangeDocument(TypedDict):
     at: str
     move_id: str
     cause: Literal["by hand", "refusal", "auto", "credits off"]
-    window: Literal["weekly", "five_hour", "unknown"]
+    window: RecordedRefusalWindow
     reset: str
 
 
@@ -209,7 +210,7 @@ class RoleHistoryEntry(TypedDict):
     account_label: NotRequired[str]
     move_id: NotRequired[str]
     cause: NotRequired[Literal["by hand", "refusal", "auto", "credits off"]]
-    window: NotRequired[Literal["weekly", "five_hour", "unknown"]]
+    window: NotRequired[RecordedRefusalWindow]
     reset: NotRequired[str]
     source_account: NotRequired[str]
 
@@ -434,13 +435,13 @@ def _groups(
             raise ValueError(f"invalid {group} account")
         if (not isinstance(fields.get("move_id"), str) or not fields["move_id"]
                 or fields.get("cause") not in ("by hand", "refusal", "auto")
-                or fields.get("window") not in ("weekly", "five_hour", "unknown")):
+                or fields.get("window") not in ("weekly", "five_hour", "weekly_fable", "unknown")):
             report_anomaly(f"invalid {group} transition metadata")
             groups[group] = cast(str, fields["label"])
             continue
         selected = StoredGroupSelection(label=cast(str, fields["label"]), move_id=cast(str, fields["move_id"]),
             cause=cast(Literal["by hand", "refusal", "auto"], fields["cause"]),
-            window=cast(Literal["weekly", "five_hour", "unknown"], fields["window"]))
+            window=cast(RecordedRefusalWindow, fields["window"]))
         for key in ("reset", "at"):
             if key not in fields:
                 continue
@@ -638,7 +639,8 @@ def decode_role_map_change(text: str) -> RoleMapChange | WorkersClaudeRouteChang
     move_id, reset = fields.get("move_id", ""), fields.get("reset", "")
     cause, window = fields.get("cause", "by hand"), fields.get("window", "unknown")
     if (not isinstance(move_id, str) or not isinstance(reset, str)
-            or cause not in ("by hand", "refusal", "auto", "credits off") or window not in ("weekly", "five_hour", "unknown")):
+            or cause not in ("by hand", "refusal", "auto", "credits off")
+            or window not in ("weekly", "five_hour", "weekly_fable", "unknown")):
         raise ValueError("invalid role change")
     if role != "workers" and cause == "credits off":
         raise ValueError("credits off is a workers transition cause")

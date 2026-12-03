@@ -3120,6 +3120,8 @@ def retirement_mirror_request(owner: str, token: str, machine: str) -> staff.Ret
 
 def remove_remote_mirror(mirror: RemoteMirror, *,
                          retirement: staff.RetiredCopyCleanupRequest | OrdinaryCopyRemoval = ORDINARY_COPY_REMOVAL) -> None:
+    from scripts.mac_test import mac_transport
+
     request = mirror.retirement if isinstance(retirement, OrdinaryCopyRemoval) else retirement
     allowance = load_config().git_timeout_seconds
     reserve = min(MIRROR_REMOVAL_REPLY_RESERVE_SECONDS, allowance / 2)
@@ -3130,20 +3132,24 @@ def remove_remote_mirror(mirror: RemoteMirror, *,
                remote_copies_command("mirror-remove", mirror, *options))
     command += '; copies_status=$?; printf "\\nrc=%s\\n" "$copies_status"; exit "$copies_status"'
     try:
-        answer = subprocess.run(["ssh", "-o", "BatchMode=yes", mirror.host, command],
-                                capture_output=True, text=True, timeout=allowance)
+        answer = mac_transport.run_mac_command(["ssh", "-o", "BatchMode=yes", mirror.host], command,
+            lambda argv: subprocess.run(argv, capture_output=True, timeout=allowance),
+            marker=mac_transport.MacStatusMarker.RC)
     except subprocess.TimeoutExpired as error:
         raise RemoteHostUnreachable(f"{mirror.host}:{mirror.path}: {error}") from error
-    if answer.returncode:
-        failure = (RemoteHostUnreachable if answer.returncode == 255 and any(
+    if isinstance(answer, mac_transport.MacCommandUnconfirmed):
+        failure = (RemoteHostUnreachable if answer.ssh_status == 255 and any(
             text in answer.stderr.lower() for text in (
                 "ssh: connect to host ", "ssh: connect to address ", "ssh: could not resolve hostname ",
             )) else CopyError)
-        raise failure(f"{mirror.host}:{mirror.path}: {failure_detail(answer)}")
-    status = next((line for line in reversed(answer.stdout.splitlines()) if line.startswith("rc=")), "")
-    if status != "rc=0":
-        detail = status or "remote status is missing"
-        raise CopyError(f"{mirror.host}:{mirror.path}: {detail}; {failure_detail(answer)}")
+        transport = subprocess.CompletedProcess(["ssh"], answer.ssh_status, answer.stdout, answer.stderr)
+        detail = failure_detail(transport)
+        if answer.ssh_status == 0:
+            detail = f"remote status is {answer.receipt.value}; {detail}"
+        raise failure(f"{mirror.host}:{mirror.path}: {detail}")
+    if answer.status != 0:
+        command_result = subprocess.CompletedProcess(["ssh"], answer.status, answer.output, answer.stderr)
+        raise CopyError(f"{mirror.host}:{mirror.path}: rc={answer.status}; {failure_detail(command_result)}")
     unregister_remote(mirror.host, mirror.path)
 
 

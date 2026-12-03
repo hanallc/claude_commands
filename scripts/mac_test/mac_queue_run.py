@@ -35,7 +35,7 @@ import shutil
 import subprocess
 import threading
 import time
-from typing import NoReturn, TextIO, TypedDict, cast
+from typing import BinaryIO, NoReturn, TypedDict, cast
 import uuid
 
 from scripts.build_hold import override_guard
@@ -297,12 +297,12 @@ def shell_session() -> OwningSession | NoOwningSession:
     return OwningSession(session) if session else NoOwningSession()
 
 
-def smoke_session(placement: MacPlacement, command: list[str], ssh: contextlib.ExitStack) -> subprocess.Popen[str]:
+def smoke_session(placement: MacPlacement, command: list[str], ssh: contextlib.ExitStack) -> subprocess.Popen[bytes]:
     """Run the smoke checkout with the SSH input open."""
     work = f"MAC_PLACEMENT={shlex.quote(placement_value(placement))} {shlex.join(command)}"
     process = ssh.enter_context(subprocess.Popen(
         ["ssh", *eligibility.mac_ssh_options(), placement.host, "/bin/zsh -f -c " + shlex.quote(work)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace"))
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE))
     _ = ssh.callback(stop_command, process)
     return process
 
@@ -347,20 +347,21 @@ SmokeResult = (SmokeNotReady | SmokeUploadFailed | SmokeConnectionLost | SmokeFi
                | SmokeInvalidStatus | SmokeStatusReadTimedOut)
 
 
-def read_smoke_ready(output: TextIO, control: TextIO, episode: str, upload: Callable[[], bool]) -> bool:
+def read_smoke_ready(output: BinaryIO, control: BinaryIO, episode: str, upload: Callable[[], bool]) -> bool:
     ready = f"mac_smoke_ready={episode}\n"
     register = f"mac_smoke_register={episode}\n"
     upload_ready = f"mac_smoke_upload={episode}\n"
-    for line in output:
+    for raw in output:
+        line = raw.decode(errors="replace").replace("\r\n", "\n")
         if line == ready:
             return True
         if line == register:
-            _ = control.write("+")
+            _ = control.write(b"+")
             control.flush()
         elif line == upload_ready:
             if not upload():
                 return False
-            _ = control.write("\n")
+            _ = control.write(b"\n")
             control.flush()
         else:
             print(line, end="", flush=True)
@@ -462,7 +463,7 @@ def run_attempt(
         callback_environment = dict(os.environ)
         cleanup_leased = False
         mac_run = args.is_mac_run
-        smoke: subprocess.Popen[str] | None = None
+        smoke: subprocess.Popen[bytes] | None = None
         smoke_ready = False
         upload_failed = False
         smoke_retained = False
@@ -547,7 +548,7 @@ def run_attempt(
                                 upload_file.unlink()
                                 return True
 
-                            smoke_ready = read_smoke_ready(cast(TextIO, smoke.stdout), cast(TextIO, smoke.stdin),
+                            smoke_ready = read_smoke_ready(cast(BinaryIO, smoke.stdout), cast(BinaryIO, smoke.stdin),
                                                            placement.episode, upload)
                             if smoke_ready:
                                 status = 0
@@ -587,12 +588,12 @@ def run_attempt(
                     with contextlib.suppress(BrokenPipeError):
                         if smoke_ready and sys.exception() is None:
                             # Release the copy after local cleanup. EOF alone means the connection ended.
-                            _ = smoke.stdin.write("\n")
+                            _ = smoke.stdin.write(b"\n")
                             smoke.stdin.flush()
                     with contextlib.suppress(BrokenPipeError):
                         smoke.stdin.close()
-                    for line in cast(TextIO, smoke.stdout):
-                        print(line, end="", flush=True)
+                    for raw in cast(BinaryIO, smoke.stdout):
+                        print(raw.decode(errors="replace").replace("\r\n", "\n"), end="", flush=True)
                     smoke_result = read_smoke_result(placement, smoke.wait(), ready=smoke_ready,
                                                      upload_failed=upload_failed)
                     match smoke_result:

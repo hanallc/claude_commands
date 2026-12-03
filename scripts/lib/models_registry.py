@@ -211,6 +211,13 @@ def launch_snapshot(environment: Mapping[str, str] | None = None) -> LaunchModel
         os.environ if environment is None else environment, OPERATION_ENVIRONMENT[0], registry_path(environment)))
 
 
+def current_launch_snapshot() -> LaunchModelConfiguration:
+    """Read the current registry from disk for a configured staff start."""
+    path = registry_path()
+    text = registry_text(path)
+    return LaunchModelConfiguration(path, text, tuple(registry_rows.records(text)))
+
+
 def optional_launch_snapshot(environment: Mapping[str, str] | None = None) -> LaunchModelConfiguration:
     """Read the configuration when the launch already has its model."""
     try:
@@ -245,8 +252,18 @@ def launch_settings(section: str, key: str, family: Literal["claude", "codex", "
         resolver_arguments = [profile.family, f"{profile.model}:{profile.effort}"]
         resolver = ('AGENT_FAMILY="$4"; _agents_validate_pair "$2.$3" "$4" "$5" && '
                     '_agents_resolve_service_tier "$2.$3" "$4"')
-    return _resolve_settings(configuration, resolver, [section, key, *resolver_arguments],
-                             f"{section}.{key}")
+    settings = _resolve_settings(configuration, resolver, [section, key, *resolver_arguments],
+                                 f"{section}.{key}")
+    if not settings.effort or settings.effort == "unset":
+        raise ValueError(f"{configuration.path}: {section}.{key}: missing effort")
+    return settings
+
+
+def worker_launch_settings(role: str, family: Literal["claude", "codex", "assigned"] = "assigned", *,
+                           configuration: LaunchModelConfiguration) -> LaunchSettings:
+    """Read the configured worker pass or held design role."""
+    section, key = ("design_roles", role.removeprefix("astra-")) if role.startswith("astra-") else ("direct", role)
+    return launch_settings(section, key, family, configuration=configuration)
 
 
 def _cli_launch_settings(key: str, family: Literal["claude", "codex", "assigned"],

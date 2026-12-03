@@ -1017,22 +1017,24 @@ Use `cargo-berth sequence` for merge order.
    unit blocked on the user, do all of this in that turn:
    1. **Find the real cause** in the unit director's transcript, not in its
       one-line `blocked:`. Name the exact action that was refused and the
-      reason given. A refusal covers the outcome, not the command: another
-      tool, a script or another session counts the same. Never send the unit
-      another route, and never do it for the unit (user, 2026-10-05: trunk
-      sat 3 h on a refused plan read, and my "use the Read tool" was refused too).
+      reason given. Check if the safety check refused only the command form,
+      such as `a && b`, a pipe or a subshell.
+      If the check or nate refused the action itself, wait for nate.
+      This includes a refused delete, push or write outside our files.
+      Do not retry the action with another command, tool, script or session
+      (user, 2026-10-05). Do not give the unit another route or do the action
+      for it.
       One exception: a read-only command on files our sessions wrote (its
       plan, its handoff). Type the go-ahead with
       `~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py type unit <showrunner name> <unit> "<go-ahead>"`
       and tell the user in one line (user, 2026-10-05).
-      Anything that writes, deletes, pushes or reaches outside our files
-      waits for the user.
    2. **Restart everything that does not need that action.** Phase work from
       the unit's drafts while a plan edit waits. A checkpoint that stays local
       while a push waits (you merge from the local branch). Tests, traces and
-      research. Only work that needs the refused action itself waits. Never
-      retry the refused action in another form: the refusal forbids that, and
-      only the user can lift it.
+      research. Only work that needs the refused action itself waits.
+      If the safety check refused only the form, run the command again as
+      plain, separate steps. On 2026-12-03, nate said to "do this, and then
+      later, do that". Each step must pass the safety check.
    3. **Otherwise, tell the user exactly what to do,** in one line they can act on from
       a phone: the session, the exact words to type or the exact allow rule
       to add, and why the check refused it, in a few words. Put it in
@@ -1171,6 +1173,7 @@ land a phase sooner. Each design check covers every view of the change at once
 <StopResume>
 Stop a local session with `agents stop SESSION`.
 Resume it with `agents resume SESSION --why "reason"`.
+A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 Worker stops retain their panes at the shell and keep their conversations for restore.
 Move sessions with `agents move SESSION_OR_GROUP claudeN --why "reason"`.
 Worker account moves resume each conversation in its existing pane on the target account.
