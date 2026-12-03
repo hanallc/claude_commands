@@ -3643,6 +3643,11 @@ A server restart loses the receipts.
 The new server acknowledges a request for an earlier generation when the request never reached it, so the snapshot shows its result.
 Mockups and Review check the script version before the snapshot sequence so a rollback can reload the page.
 A reload restores the drafts, including drafts for removed pictures.
+A complete snapshot shows a draft for a removed picture in the read-only card if no retry remains.
+A read-only **Unsent feedback** card keeps the draft words available to copy.
+A refresh keeps keyboard focus on **Delete** if its draft card remains.
+**Delete** removes the draft from memory and session storage.
+The browser removes the card at once and sends no request.
 The card list keeps its column when no picture card is left, so a draft card for a removed picture keeps the full width.
 If draft storage fails, the page keeps the drafts in memory and blocks automatic reloads.
 While one request is active for a picture, its submit buttons are disabled.
