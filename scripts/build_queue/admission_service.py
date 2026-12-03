@@ -5161,6 +5161,13 @@ class AdmissionServer:
                     and (holder.pid, holder.start_time) in local_owners):
                 continue
             identity = self._placement_identity(request)
+            job = identity.job
+            kind = request.constraints.command_kind
+            if isinstance(job, GateJobNotRecorded):
+                if isinstance(identity.verify, records.VerifyCall):
+                    job = StepJob(identity.verify.verb)
+                elif isinstance(kind, str):
+                    job = StepJob(kind)
             permission = saved.permission
             consumed = (current and self.current_assignments.get(assignment.episode) == key
                         and isinstance(permission, placement.PermissionConsumed))
@@ -5200,7 +5207,7 @@ class AdmissionServer:
                 assignment_target=assignment.destination.target,
                 placement_candidates=saved.placement_candidates or self._placement_candidate_reading(request),
                 confirmed_guest=confirmed, counter=counter, remote_use=use,
-                route=request.route, job=identity.job,
+                route=request.route, job=job,
                 gate_targets=identity.gate_targets,
                 mac_placement=f"{assignment.episode}/{assignment.attempt}"
                     if (assignment.destination.provider == "mac" or confirmed is not None
@@ -9076,12 +9083,9 @@ done
     def _placement_identity(request: wire.PlacementRequest) -> wire.Identity:
         identity = request.identity
         session = request.constraints.session
-        job = identity.job
-        if isinstance(job, GateJobNotRecorded) and isinstance(identity.verify, records.VerifyCall):
-            job = StepJob(identity.verify.verb)
         return replace(identity, session_id=identity.session_id or (
             session.session_id if isinstance(session, OwningSession) else ""),
-            step=identity.step or request.profile.step, folder=identity.folder or request.profile.worktree, job=job)
+            step=identity.step or request.profile.step, folder=identity.folder or request.profile.worktree)
 
     def handle_request(self, request: wire.Request, connection: Connection | NoConnection = NO_CONNECTION
                        ) -> list[wire.Reply]:

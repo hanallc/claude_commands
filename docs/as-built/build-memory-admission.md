@@ -389,12 +389,16 @@ The Machine cell shows the cloud icon with a small Tux badge.
 One run has one box, so the box memory is the memory of the run (List 864).
 
 The queue keeps the route, job and target on each remote step.
-If a placement request supplies a Verify call without a job, the queue records the Verify verb as the job.
+Without a recorded job, the queue uses the Verify verb or the request kind, in that order.
 While an SSH claim holder does local preparation, Running shows the local step once.
-After the local reservation ends, Running shows the remote assignment. Launch permission alone gives no proof that the remote worker started.
+After the local reservation ends, Running shows the remote assignment and hides the same run’s held slot.
+The slot still counts toward the memory totals. Launch permission alone gives no proof that the remote worker started.
 The feed uses the recorded session when the run has no unit. The step name can stand alone when the owner is unknown.
-The Step cell can show the repository and job. The Machine cell shows the execution host.
-The chart and tooltip show **no memory reading** when a Running row has no memory sample.
+The local Step cell keeps the current step name. A remote Step cell can show the repository and job.
+The Machine cell shows the execution host.
+Without a memory sample, the chart shows the Stage word when available.
+For a remote row with no sample or Stage word, the chart and tooltip show **no memory reading**.
+Cloud rows keep their own status line.
 The AWS gate writes the newest box `memory_used_bytes` from each pushed log into the run's remote use record.
 The feed puts that value in `used` and its time in `read_at`.
 The record also keeps the box CPU: the newest `cpu_busy_percent` and the mean of all samples. The feed puts them in `cpu_share` (List 1024).

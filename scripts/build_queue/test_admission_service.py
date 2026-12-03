@@ -8596,6 +8596,36 @@ class RoomAndSlotTests(unittest.TestCase):
                 self.assertEqual((remote.project, remote.job, remote.route, remote.assignment_target),
                                  ("hana", StepJob("test"), route, destination.target))
 
+    def test_placement_job_uses_the_request_kind_when_other_job_facts_are_missing(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, assignment_for, placement_request, publish_candidate,
+        )
+        from scripts.build_targets.target_config import PinnedTarget
+
+        verify = records.VerifyCall("final", "verify final --target hana-gpu", 2, 2)
+        for kind, recorded_job, call, expected in (
+            ("test", GateJobNotRecorded(), records.NotVerifyCall(), StepJob("test")),
+            ("test", GateJobNotRecorded(), verify, StepJob("final")),
+            ("test", StepJob("test-all"), verify, StepJob("test-all")),
+            (placement.CommandKindNotSent(), GateJobNotRecorded(), records.NotVerifyCall(), GateJobNotRecorded()),
+        ):
+            with self.subTest(kind=kind, job=recorded_job, call=call), PlacementFixture() as fixture:
+                request = placement_request(fixture)
+                destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu",
+                    request.constraints.candidates[0].destination.scope, 1)
+                route = PinnedTarget(destination.target)
+                request = replace(request, route=route,
+                    constraints=replace(request.constraints, candidates=(placement.PlacementCandidate(destination),),
+                                        command_kind=kind),
+                    identity=replace(request.identity, job=recorded_job, verify=call))
+                _ = publish_candidate(fixture, request)
+                assignment = assignment_for(fixture, request)
+                self.assertEqual(assignment.destination.target, "hana-gpu")
+                reply, = fixture.server.handle_request(wire.ViewRequest())
+                assert isinstance(reply, wire.ViewReply)
+                remote, = (step for step in reply.reading.view.running if step.assignment_target == "hana-gpu")
+                self.assertEqual((remote.step, remote.job, remote.route), ("nextest", expected, route))
+
     def test_a_step_whose_gpu_claim_closed_waits_in_the_line(self) -> None:
         with AdmissionFixture() as fixture:
             head = self.head_waiting_for_room(fixture)

@@ -73,7 +73,7 @@ from scripts.lib.build_steps import CommandUnreadable as CommandUnreadable
 from scripts.build_queue.queue_wait import QueueRowName as QueueRowName
 from scripts.build_queue.queue_wait import (SHELLS, NoNamedStep, QueueKind, command_programs,
                                            public_queue_text, recorded_step, verify_value_options)
-from scripts.build_queue.scope_activity import LiveBuildRun, NotServiceSlice, ScopeProcesses
+from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun, NotServiceSlice, ScopeProcesses
 from scripts.build_queue import admission_records, target_availability
 from scripts.build_queue.memory_files import DATA_NAME, PAGE_NAME, PAGE_SOURCE, configured_output_folder
 from scripts.build_targets import target_config
@@ -4061,6 +4061,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                   for slot in sorted((gate.between_steps(state) for state in explanation.decided_from.slots
                                       if gate.slot_in_force(state, explanation.now)),
                                      key=lambda slot: (slot.expires_at, slot.reservation))}
+    held_run_keys: dict[str, str] = {}
     walk: list[RunRow] = []
     cpu_records = local_cpu_records()
     step_seconds: dict[str, float] = {}
@@ -4108,8 +4109,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         row_labels = queue_row_labels(title_step, display_name, unit=owner.unit, ci_label=ci_label, caller=owner.caller)
         step_host = admission_records.execution_host(step, machine) if step is not None else machine
         step_home = run_homes.get(step_host, "")
+        run_key = hashlib.sha256(hold.memory.owner.encode()).hexdigest()[:24]
+        if step is None:
+            held_run_keys[hold.memory.owner] = run_key
         walk.append({**row_labels,
-                     "run_key": hashlib.sha256(hold.memory.owner.encode()).hexdigest()[:24],
+                     "run_key": run_key,
                      "name_parts": parts if staff_names.parts_text(parts) == display_name else staff_names.text_parts(display_name),
                      **owner.fields(ci_label=ci_label), "between_steps": step is None,
                      "state": "", "pid": pid, "detail": detail, "used": use,
@@ -4157,6 +4161,14 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     # One run has one row: a run that shows through its hold or its step needs no scope row (List 718).
     run_rows = {row["pid"] for row in walk if isinstance(row["pid"], int)}
     remote_groups: set[str] = set()
+    hidden_hold_keys: set[str] = set()
+
+    def hide_remote_hold(run: LiveBuildRun | NoLiveBuildRun) -> None:
+        if isinstance(run, LiveBuildRun):
+            key = held_run_keys.get(admission_records.run_owner(run.pid, run.start_time))
+            if key is not None:
+                hidden_hold_keys.add(key)
+
     guest_placements: set[str] = set()
     guest_start_limit_seconds: float | None = None
     memory_now = time.time()
@@ -4263,6 +4275,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row["assignment_target"] = step.assignment_target or step.assignment_host
             if reference := gate_kill_reference(step):
                 remote_row["kill_ref"] = reference
+            if (remote_row.get("guest_run") or remote_row.get("guest_unconfirmed")
+                    or remote_row.get("scaler_run") or remote_row.get("assignment_target")):
+                hide_remote_hold(step.owner_run)
             walk.append(remote_row)
             continue
         if isinstance(memory, admission_records.UnownedSliceMemory):
@@ -4456,6 +4471,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                                    verify_source_missing=verify_source_missing,
                                    tooltip_owner=members.placement_tooltip_owner(placed) if placed is not None else None)
             work_rows.append(mac_row)
+            if placed is not None:
+                hide_remote_hold(placed.owner_run)
+    # The held slot still contributes to memory totals (List 718).
+    work_rows = [row for row in work_rows
+                 if not row.get("between_steps") or row.get("run_key") not in hidden_hold_keys]
     work_rows.sort(key=lambda row: row["started_at"])
     model = queue_view.QueueModel(parsed, labels, names=names)
     limit_cloud_names: dict[wire.Owner, str] = {}

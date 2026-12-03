@@ -2078,6 +2078,11 @@ function stageText(row) {
   return row.progress?.kind === "RowProgress" ? row.progress.phase ?? (placedRow(row) ? "testing" : "—")
     : row.progress?.kind === "TokenWaitProgress" ? "waiting" : "—";
 }
+function unsampledState(row) {
+  const stage = stageText(row);
+  if (stage !== "—") return stage;
+  return row.kind === "mac-build" || placedRow(row) ? MISSING_MEMORY_LABEL : "";
+}
 function donePercent(row) {
   const progress = row.progress;
   if (!progress || progress.kind !== "RowProgress") return null;
@@ -2183,7 +2188,8 @@ function stepTooltip(key, data) {
     ? `${verify.step} (${verify.position} of ${verify.total})` : verify.step)] : [];
   const unavailable = row.kind === 'mac-unavailable' || (!waiting && !recorded(row.used) && (row.used || row.program_memory))
     || (waiting && row.kind !== 'cloud' && row.head_room?.unavailable);
-  const missingMemory = !waiting && row.kind !== 'mac-unavailable' && !recorded(row.used);
+  const missingMemory = !waiting && row.kind !== 'cloud' && !recorded(row.used)
+    && unsampledState(row) === MISSING_MEMORY_LABEL;
   const placed = placedRow(row);
   const folderFields = waiting ? [] : runFolderFields(row.run_folder);
   const machine = macRow(row) ? 'Mac' : row.kind === 'cloud' ? 'AWS' : row.machine || 'natedev';
@@ -2467,9 +2473,9 @@ function rowMemory(tip, note = "") {
   return `<div class="row-memory" data-tip="${tip}"><div class="track" data-tip="${tip}"></div>` +
     `<div class="amounts">${esc(note)}</div></div>`;
 }
-function cloudStatus(row, tip, memoryNote = '') {
+function cloudStatus(row, tip) {
   // nate, List 930: a run outside the daily limit says so on its row; the tooltip gives his words.
-  const status = [row.chart_status ?? row.status, row.outside_daily_limit ? 'outside the daily limit' : '', memoryNote]
+  const status = [row.chart_status ?? row.status, row.outside_daily_limit ? 'outside the daily limit' : '']
     .filter(Boolean).join(' · ');
   return `<div class="row-memory cloud-status" data-tip="${tip}"><div class="track" data-tip="${tip}"></div><div class="amounts">${esc(status)}` +
     (row.stale ? `${status ? " · " : ""}<span class="cap">no update for ${esc(row.late_age)}</span>` : "") + `</div></div>`;
@@ -4097,9 +4103,9 @@ function renderWalk(d) {
     cells(stageText(r), labels, r.started_at ? ago(r.started_at, d.read_at) : r.state || "",
       r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.tokens, r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref,
       cpuShareText(r.cpu_share), runningRowLook(r, d.read_at));
-    const memoryNote = !recorded(r.used) && r.kind !== "mac-unavailable" ? MISSING_MEMORY_LABEL : "";
+    const memoryNote = !recorded(r.used) ? unsampledState(r) : "";
     return `<div class="wrow${r.kind === "cloud" ? " cloud-work" : ""}" data-tip="row:${r.key}" data-run="${r.key}" data-motion-key="${r.run_key ?? r.key}">${rowLabel(labels)}` +
-      (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`, memoryNote) : rowMemory(`row:${r.key}`, memoryNote)) + `</div>`;
+      (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`, memoryNote)) + `</div>`;
   });
   const notices = $("bump-notices");
   const bumpLines = d.bump_notices || [];
@@ -4541,7 +4547,7 @@ function placeMemoryBars(d) {
     if (run.kind !== "cloud") {
       placeAmounts(row, amounts);
       if (run.kind === "mac-unavailable") row.querySelector(".amounts").textContent = run.status;
-      else if (!recorded(run.used)) row.querySelector(".amounts").textContent = MISSING_MEMORY_LABEL;
+      else if (!recorded(run.used)) row.querySelector(".amounts").textContent = unsampledState(run);
     }
   }
   // List 1092: the Free amount ends FREE_LABEL_INSET px before the end of its bar.

@@ -1938,6 +1938,65 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertEqual(table.count(f'data-tip="row:{row.get("key")}" tabindex="0"'), 1)
         self.assertIn('<span class="cell-text">hana · test</span>', table)
 
+    def test_remote_gpu_row_replaces_its_released_preparation_hold(self) -> None:
+        with AdmissionFixture() as fixture:
+            run = fixture.run_owner()
+            prep = fixture.request(run=run, step="build", need=admission_records.GIB)
+            grant = only_admitted(fixture.server.handle_request(prep))
+            fixture.release(grant)
+            _ = fixture.run_pass()
+            reply, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(reply, wire.ViewReply)
+        released = reply.reading
+        slot, = released.explanation.decided_from.slots
+        assert isinstance(slot, admission_records.BetweenStepsSlot)
+        self.assertEqual((slot.run.pid, slot.run.start_time), (run.pid, run.start_time))
+        now = released.explanation.now
+        gpu = admission_records.RunningStep(prep.identity.session_id, "fixture", "nextest", prep.cwd, 0,
+            admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
+            pid=admission_records.PidNotRecorded(), project="hana", started_at=now,
+            assignment_host="hana-gpu", assignment_target="hana-gpu", job=StepJob("test"), owner_run=slot.run)
+        explained = admission_records.ExplainedRunningStep(gpu, admission_records.AdmissionTimeNotRecorded(),
+            0, 0, 0, owner="hana-gpu")
+        remote = replace(released, view=replace(released.view, running=(*released.view.running, gpu)),
+            explanation=replace(released.explanation, running=(*released.explanation.running, explained)))
+        directory = self.root / "buildlog" / "admission"
+        with mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(now, ())):
+            publish_fixture_view(directory, released, now)
+            held = memory_feed.reading()
+            self.assertEqual(sum(bool(row.get("between_steps")) for row in held["walk"]), 1)
+            publish_fixture_view(directory, remote, now)
+            page = memory_feed.reading()
+
+        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+        _tips, table = self.render_assignment_table(payload)
+        self.assertEqual(len(re.findall(r'<tr[^>]* data-tip="row:[^"]+"', table)), 1)
+        self.assertEqual([row.get("machine") for row in page["walk"] if row.get("queued") or row.get("assignment_target")],
+                         ["hana-gpu"])
+        self.assertEqual(page["reserved"], held["reserved"])
+
+    def test_local_verify_final_keeps_nextest_in_the_step_cell(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request
+
+        with PlacementFixture() as fixture:
+            _ = fixture.fixture_owner(os.getpid(), "fixture-peer")
+            base = placement_request(fixture)
+            verify = admission_records.VerifyCall("final", "verify final --target natedev", 2, 2)
+            request = replace(base, identity=replace(base.identity, verify=verify), route=target_config.PinnedTarget("natedev"),
+                constraints=replace(base.constraints, candidates=(local_candidate(fixture),), command_kind="test"))
+            granted, = fixture.connect(request).replies()
+            assert isinstance(granted, wire.LocalPlacementGranted), granted
+            _ = fixture.run_pass()
+            reply, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(reply, wire.ViewReply)
+        now = reply.reading.explanation.now
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reply.reading)),
+              mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(now, ()))):
+            page = memory_feed.reading()
+        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+        _tips, table = self.render_assignment_table(payload)
+        self.assertIn('<span class="cell-text">nextest</span>', table)
+
     def test_scaler_run_shows_as_a_running_row_on_its_target(self) -> None:
         base = captured_reading()
         now = base.explanation.now
@@ -2221,8 +2280,8 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertNotIn("Guest attempt", text)
         self.assertNotIn("guest-attempt", text)
         for guest in (row, unconfirmed):
-            self.assertIn("Memory  no memory reading", "\n".join(tips["walk"][page["walk"].index(guest)]))
-        self.assertEqual(table.count('<div class="amounts">no memory reading</div>'), 2)
+            self.assertNotIn("Memory  no memory reading", "\n".join(tips["walk"][page["walk"].index(guest)]))
+        self.assertEqual(table.count('<div class="amounts">testing</div>'), 2)
 
         from scripts.build_queue import mac_run
         from scripts.build_queue.placement_test_support import (
