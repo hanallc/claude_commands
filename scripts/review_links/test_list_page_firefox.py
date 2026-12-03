@@ -136,7 +136,7 @@ class ListPageFirefoxTests(ListPageFixture):
   const tabs=[...top.querySelectorAll('.studio-tabs button')];
   const band=find('.list-top-bands'),filters=find('[data-record-filters]');
   const search=find('#list-search'),count=find('[data-list-count]');
-  const scrolling=['[data-picker="owner"] [data-picker-open]','#filter-show-all'].map(find);
+  const scrolling=['#list-owner-type','#filter-show-all'].map(find);
   check(tabs.length>0 && filters.nextElementSibling===band && top.contains(search) && top.contains(count) &&
    scrolling.every(control=>!top.contains(control)),
    'The frozen top holds the picture tabs, the filter box and the count. The other filters scroll.');
@@ -209,7 +209,7 @@ class ListPageFirefoxTests(ListPageFixture):
   search.focus();await paint();
   check(document.activeElement===search && hit(search) && scrollY===pageScroll,
    'Search takes focus in the frozen top and the rows keep their place.');
-  for(const selector of ['[data-picker="owner"] [data-picker-open]','#filter-show-all']){
+  for(const selector of ['#list-owner-type','#filter-show-all']){
    const control=document.querySelector(selector);
    control.scrollIntoView({block:'start',behavior:'instant'});
    control.focus();await paint();
@@ -269,6 +269,15 @@ class ListPageFirefoxTests(ListPageFixture):
  await wait(()=>input()?.getClientRects().length);
  input().focus();
 ''' + steps, open_number=1)
+
+    def check_collapsed_row_tags(self, steps: str) -> None:
+        self.check_list_browser_actions(r"""
+ const editor=()=>row().querySelector('[data-tag-editor]');
+ const tags=()=>JSON.parse(row().dataset.tags ?? '[]');
+ const toggle=row().querySelector('.list-toggle');
+ if(toggle.getAttribute('aria-expanded')==='true') toggle.click();
+ await wait(()=>editor()?.getClientRects().length);
+""" + steps, open_number=1)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_list_tag_editor_adds_suggestions_and_displays_validation_errors(self) -> None:
@@ -332,18 +341,18 @@ class ListPageFirefoxTests(ListPageFixture):
         item = self.add("Read the current tags", number=1)
         tag = the_list.Tag("review flow")
         _ = the_list.add_tag(MORTY.id, item.id, tag, source="morty")
-        self.check_list_tag_editor(r"""
+        self.check_collapsed_row_tags(r"""
  const [keeper,id]=row().dataset.key.split('/');
  const query=new URLSearchParams({'tag-fields':id,keeper});
  const signed=await (await fetch(location.pathname+'?'+query)).json();
  const body=new URLSearchParams({...signed,keeper,id,until:'',action:'remove-tag',words:'review flow'});
  const other=await fetch(location.pathname,{method:'POST',body});
  check(other.ok && (await other.json()).tags.length===0,'Another session removes the tag.');
- const chip=editor().querySelector('[data-tag-remove]');
+ const chip=editor().querySelector('[data-value-pill] button');
  check(chip && tags().join()==='review flow','The first page still shows the stale chip.');
  chip.click();
  await wait(()=>!tags().length && editor().querySelector('[data-tag-pending]').hidden);
- check(!row().querySelector('[data-row-tag]') && !editor().querySelector('[data-tag-remove]'),
+ check(!row().querySelector('[data-value-pill]') && !editor().querySelector('[data-value-pill] button'),
        'The save clears the stale chip from the row and editor.');
  check(!document.querySelector('[aria-label="Undo removal of review flow"]'),
        'A removal that saves nothing has no Undo.');
@@ -389,7 +398,7 @@ class ListPageFirefoxTests(ListPageFixture):
         item = self.add("Remove two tags", number=1)
         for text in ("alpha", "beta"):
             _ = the_list.add_tag(MORTY.id, item.id, the_list.Tag(text), source="morty")
-        self.check_list_tag_editor(r"""
+        self.check_open_list_tag_editor(r"""
  const removed=[],fetchPage=window.fetch;
  let release;
  const held=new Promise(resolve=>{release=resolve;});
@@ -443,7 +452,7 @@ class ListPageFirefoxTests(ListPageFixture):
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_list_tag_success_clears_an_older_queued_error(self) -> None:
         item = self.add("Replace a tag error", number=1)
-        self.check_list_tag_editor(r"""
+        self.check_open_list_tag_editor(r"""
  const fetchPage=window.fetch;
  let release;
  const held=new Promise(resolve=>{release=resolve;});
@@ -464,7 +473,7 @@ class ListPageFirefoxTests(ListPageFixture):
     def test_list_tag_removal_reads_the_record_after_a_lost_response(self) -> None:
         item = self.add("Read the tag after a lost response", number=1)
         _ = the_list.add_tag(MORTY.id, item.id, the_list.Tag("review flow"), source="morty")
-        self.check_list_tag_editor(r"""
+        self.check_collapsed_row_tags(r"""
  const calls=[],fetchPage=window.fetch;
  window.fetch=async (url,options)=>{
   if(options?.body?.get?.('action')==='remove-tag'){
@@ -481,11 +490,11 @@ class ListPageFirefoxTests(ListPageFixture):
   if(String(url)===location.pathname) throw new Error('The full page refresh is unavailable.');
   return fetchPage(url,options);
  };
- editor().querySelector('[data-tag-remove]').click();
+ editor().querySelector('[data-value-pill] button').click();
  const error=()=>editor().querySelector('[data-tag-error]');
  await wait(()=>!error().hidden);
  check(calls.join()==='remove,read','The browser immediately reads the saved item.');
- check(!row().querySelector('[data-row-tag]') && !editor().querySelector('[data-tag-remove]'),
+ check(!row().querySelector('[data-value-pill]') && !editor().querySelector('[data-value-pill] button'),
        'The row and editor show the tags from the saved item.');
  check(error().textContent==='The save response was lost.' &&
        document.querySelector('[aria-label="Undo removal of review flow"]'),
@@ -745,7 +754,8 @@ class ListPageFirefoxTests(ListPageFixture):
         self.assertEqual(markup.count('data-waiting-for-answer="true"'), 320)
         self.assertEqual(markup.count('name="token"'), 320)
         _ = staff.set_producer_top_item(waiting.producer, staff.TopItem(waiting.number))
-        self.check_list_tag_editor(r"""
+        self.check_open_list_tag_editor(r"""
+ await wait(()=>recordDetails(row()).querySelector('[data-feedback-form] textarea[name="words"]'));
  const detail=recordDetails(row());
  check(detail.querySelector('[data-feedback-form] textarea[name="words"]'),'The waiting item has feedback controls.');
  enter('waiting tag');
@@ -1985,6 +1995,50 @@ frame.addEventListener('load',async()=>{
                 thread.join(5)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_owner_and_tag_filters_share_fuzzy_selection(self) -> None:
+        for number, owner, tags in (
+                (1, OTHER.id, ("keyboard", "review flow")), (2, OTHER.id, ("review flow",)),
+                (3, OWNER.id, ("keyboard", "efficiency"))):
+            item = self.add(f"Item {number}", number=number, owner=owner)
+            for tag in tags:
+                _ = the_list.add_tag(MORTY.id, item.id, the_list.Tag(tag), source="morty")
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        probe = r"""<script>
+const failures=[];
+const check=(ok,message)=>{if(!ok) failures.push(message);};
+try{
+ const owner=document.querySelector('#list-owner-type'),tag=document.querySelector('#list-tag-search');
+ const type=(input,text)=>{input.value=text;input.dispatchEvent(new Event('input',{bubbles:true}));};
+ const menu=input=>input.nextElementSibling;
+ const options=input=>[...menu(input).querySelectorAll('[role=option]')];
+ const selected=input=>input.previousElementSibling.querySelectorAll('[data-value-pill]');
+ const visible=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>row.dataset.number).sort().join();
+ const press=(input,key)=>input.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+ owner.focus();type(owner,'bld');
+ check(options(owner).length===1 && options(owner)[0].querySelectorAll('mark').length===3,
+       'The owner menu marks a fuzzy match.');
+ press(owner,'Enter');
+ check(visible()==='1,2' && selected(owner).length===1 && !menu(owner).matches(':popover-open'),
+       'Enter selects one owner.');
+ tag.focus();type(tag,'rvw');
+ options(tag)[0].click();
+ type(tag,'kybd');press(tag,'Enter');
+ check(visible()==='1' && selected(tag).length===2 && menu(tag).matches(':popover-open'),
+       'The tag menu applies both tags and stays open.');
+ press(tag,'Escape');
+ check(!menu(tag).matches(':popover-open') && document.activeElement===tag,
+       'Escape closes the suggestions and keeps focus.');
+ selected(tag)[0].querySelector('button').click();
+ selected(tag)[0].querySelector('button').click();
+ selected(owner)[0].querySelector('button').click();
+ check(visible()==='1,2,3' && !selected(owner).length && !selected(tag).length,
+       'The remove buttons clear both filters.');
+}catch(error){failures.push(String(error));}
+void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+</script>"""
+        self.assertEqual(self.firefox_probe(markup.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_keeps_the_first_paint_rows_and_chip_counts_for_query_filters(self) -> None:
         upper, lower = "\u1c89", "\u1c8a"
         smile = "\U0001f642"
@@ -2017,8 +2071,7 @@ const snapshot=()=>({
  rows:[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>row.dataset.number).sort(),
  chips:[...document.querySelectorAll('[data-filter-count]')].map(chip=>
   [chip.id,chip.dataset.filterCount,chip.getAttribute('aria-pressed')]),
- tags:[...document.querySelectorAll('#list-tag [data-list-tag]')].map(chip=>
-  [chip.dataset.listTag,Number(chip.querySelector('b').textContent),chip.getAttribute('aria-pressed')==='true']),
+ tags:[...document.querySelectorAll('[data-picker="tag"] [data-value-pill]')].map(pill=>pill.dataset.valuePill),
 });
 const firstPaint=snapshot();
 </script>'''
@@ -2029,7 +2082,7 @@ const loaded=snapshot();
 check(JSON.stringify(firstPaint.rows)===JSON.stringify(firstRows),'The server shows the matching rows.');
 check(JSON.stringify(loaded.rows)===JSON.stringify(loadedRows),'Script start shows the matching rows.');
 if(firstTags)
- check(JSON.stringify(firstPaint.tags)===JSON.stringify(firstTags),'The server shows the expected tag counts and selection.');
+ check(JSON.stringify(firstPaint.tags)===JSON.stringify(firstTags),'The server shows the expected tag selection.');
 if(JSON.stringify(firstRows)===JSON.stringify(loadedRows))
  check(JSON.stringify(firstPaint)===JSON.stringify(loaded),'Script start keeps the rows and chip counts: '+
   JSON.stringify(loaded.chips.filter((chip,index)=>JSON.stringify(chip)!==JSON.stringify(firstPaint.chips[index]))));
@@ -2054,12 +2107,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         ):
             with self.subTest(query=server_query, fragment=browser_fragment):
                 address = ("?" + server_query if server_query else "") + ("#" + browser_fragment if browser_fragment else "")
-                first_tags = {
-                    owner_query: [("All", 3, True), ("alpha", 2, False), ("a\ufffdb", 1, False),
-                                  ("shared", 1, False), (smile, 1, False), ("beta", 0, False)],
-                    tag_query: [("All", 4, False), ("alpha", 2, True), ("shared", 2, True),
-                                ("a\ufffdb", 1, False), ("beta", 1, False), (smile, 1, True)],
-                }.get(server_query)
+                first_tags = ["alpha", "shared", smile] if server_query == tag_query else []
                 case = json.dumps((address, first_rows, loaded_rows, all_count, first_tags))
                 markup = self.render_card_fixture(self.root / "reviews", include_counts=False, query=server_query).decode()
                 page = markup.replace(script, before.replace("CASE", case) + script, 1)

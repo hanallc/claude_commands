@@ -2067,8 +2067,7 @@ The result names the type and assignee.
 It includes the List number if the server filed a row.
 For a new filing to a showrunner or unit, it also names the producer.
 
-The columns are #, Owner, Producer, Item, State, Next step, ETA, and Tags (List 1088).
-The Tags column has no sort control.
+The columns are #, Owner, Producer, Item, State, Next step, and ETA (List 2214).
 The Producer cell shows the name of the record's producer.
 A one-time Scheduled row shows its start below the state.
 A repeated row shows the rule and the next start, or **No next run**.
@@ -2107,7 +2106,7 @@ The last chip, No type, has no icon and counts the items with no type. It shows 
 A type and a Show chip together show only the items that match both.
 Each Type chip counts the items that match the other filters.
 The address stores the type as `type`, and the server applies it before the first paint.
-Owner and Producer list staff in name order after All and omit every trailing `-unit` from names.
+Owner and Producer list staff in name order and omit each trailing `-unit` from names.
 If the resulting name is empty, the choice shows the original staff ID.
 The address keeps the original staff IDs, including `all` when it identifies a staff member.
 The words box aligns with the right edge of the Top priority band.
@@ -2121,27 +2120,32 @@ The List ignores form text that the browser restores without an input event.
 The chip order is All, New, Working, Needs me, Answered, Blocked, Paused, Delivered, and Parked (item 941).
 The List includes a Closed question item while it has an unread answer.
 
-The Tags cell of each row shows the item's tags as small filled pills, for example `proposal` (List 1088).
-The Tag pop-up counts open items that match the words and the other filters. The most used tag comes first.
-The server applies the `tag` query before the first paint.
-The server and browser ignore query tags that contain control characters or lone surrogates.
-Select a tag in the Tag pop-up or in a Tags cell to filter the items.
-Each item must have every selected tag.
-Type part of a tag in the pop-up box to show only the tags that contain it. Enter selects the first one.
-Select All in the pop-up, or the X on the Tag pill, to clear the tag selection.
+The item row shows tags as low pills below the title.
+Select × on a row pill to remove the tag.
+Open the item to add tags.
 
-When the item view is closed, the tag field stays in the Tags cell.
-On an open item, the tag editor shows below the title. The pencil stays beside the last word.
-Focus the editor to see existing tags. Type to filter the suggestions and mark the matching letters.
-Use the arrow keys to move the highlight. Press Enter or select a suggestion to add the tag.
+The Tag menu counts items that match the words and the other filters.
+The menu shows the most used tag first when the query is empty.
+The server applies the \`tag\` query before the first paint.
+The server and browser ignore query tags that contain control characters or lone surrogates.
+Select tags in the Tag menu to filter the items.
+Each item must have every selected tag.
+Select × on a filter pill to remove that tag from the filter.
+
+On an open item, the tag editor shows below the title.
+The pencil stays beside the last word.
+Focus the editor to see existing tags.
+Type to filter the suggestions and mark the matching letters.
+Use the arrow keys to move the highlight.
+Press Enter or select a suggestion to add the tag.
 Selecting a tag clears the query.
 The suggestions offer Create for a new tag and scroll when they exceed the available space.
-Select the × on a pill, or press Backspace in the empty field, to remove a tag at once.
-The editor keeps focus after each edit. The suggestions move under the cursor when a pill leaves.
+Select × on a pill or press Backspace in the empty field to remove a tag.
+The editor keeps focus after each edit.
+The suggestions move under the cursor when a pill leaves.
 
-A click in either tag field does not open or close the item.
 The editor reuses signed List action data when the item has it.
-Otherwise, it requests signed data for the keeper and item when the field gets focus.
+Otherwise, the editor requests signed data for the keeper and item when the user edits a tag.
 The field shows the tag validation error for invalid text.
 Tags cannot contain Unicode control characters (`Cc`) or lone surrogates (`Cs`).
 The editor offers Undo only for a removal that the server confirms.
@@ -2360,7 +2364,7 @@ Linked counts use only the selected cards, including selected parked cards.
 The List number column and the Review ID column use the shared no-wrap rule.
 
 On desktop, the List sizes the Owner column to the widest owner name within the available space.
-The #, Producer, ETA and Tags columns have fixed narrow widths (List 1088).
+The #, Producer and ETA columns have fixed narrow widths.
 Above 960 px, Owner takes at most a quarter of the room that these columns leave.
 State takes 24% and Next step 36% of the rest, and Item takes the remainder, so Item is the widest column at each width.
 On desktop and phone, owner names wrap at hyphens first.
@@ -3025,11 +3029,18 @@ The page title is The Studio.
 `list_page.render` provides the rows, filters, script and status line.
 The Studio menu entry uses `list_page.waiting_updates` for its New badge.
 The first news request moves the saved List seen set to Studio and keeps any unread updates.
-One Filter line follows the Producer picture tabs (List 1018). It holds the Owner pill and the Tag pill.
-Each pill shows its name, the selected value and the count of items.
-A click on a pill opens a pop-up with a box to type and each choice with its count.
-A choice closes the pop-up. Escape, a click outside the pop-up and Tab away also close it.
-A selected pill shows an X that clears it. The Studio has no row of owner chips.
+The Filter line follows the Producer picture tabs.
+The Owner and Tag filters share the same picker as the item tags.
+Focus a filter to open its menu.
+Type letters to find choices with those letters in order.
+The menu marks the matching letters and shows the item count for each choice.
+Use the arrow keys to move the highlight.
+Press Enter to select the highlighted choice, or click a choice to select it.
+Scroll to reach more choices.
+The Owner picker keeps one owner.
+Select × on the owner pill to restore All.
+The Tag picker keeps each selected tag and opens the menu for the next tag.
+Escape, a click outside the menu, or Tab away closes the menu.
 Search sits at the right of the picture tabs when the row has room, and the count line sits under Search.
 Search and the count line move below the tabs when the row has no room.
 The Top priority band follows these filters and scrolls with the page.

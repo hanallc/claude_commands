@@ -3581,14 +3581,17 @@ try{
   'a zero chip stays in the row, dimmed and enabled');
  show('blocked');
  check(visible().length===0 && count('working')===2,'Selecting a zero chip keeps the other status counts.');
- // Item 1018: the Owner chips live in the Owner pop-up, so open it to see them.
- const ownerPicker=document.querySelector('[data-picker="owner"] [data-picker-open]');
- ownerPicker.click();
- const zeroStaff=[staffChip('owner',OWNER),staffChip('producer',DWIGHT)];
- check(zeroStaff.every(button=>button.dataset.filterCount==='0' && !button.hidden && !button.disabled &&
-  Number(getComputedStyle(button).opacity)<1 && button.getBoundingClientRect().width>0),
-  'The zero staff chips stay visible, enabled and dimmed.');
- ownerPicker.click();
+ const ownerPicker=document.querySelector('#list-owner-type');
+ ownerPicker.focus();
+ const ownerMenu=document.getElementById(ownerPicker.getAttribute('aria-controls'));
+ const zeroOwner=ownerMenu.querySelector('[data-value-option="staff:'+OWNER+'"]');
+ check(ownerMenu.matches(':popover-open') && zeroOwner?.querySelector('b').textContent==='0' &&
+  zeroOwner.getBoundingClientRect().width>0,'The Owner menu shows the suggestion with a count of zero.');
+ const zeroProducer=staffChip('producer',DWIGHT);
+ check(zeroProducer.dataset.filterCount==='0' && !zeroProducer.hidden && !zeroProducer.disabled &&
+  Number(getComputedStyle(zeroProducer).opacity)<1 && zeroProducer.getBoundingClientRect().width>0,
+  'The Producer chip with a count of zero stays visible, enabled and dimmed.');
+ ownerPicker.blur();
 
  show('working');select('owner',OWNER);select('producer',DWIGHT);
  check(visible().length===0 && staffCount('owner','all')===1 && staffCount('producer','all')===1 && count('all')===1,

@@ -678,7 +678,7 @@ if(example.search){
 if(example.filterOn){
  reset().click();
  // L1018: the Owner chips are in the Owner pop-up, so the Owner pill is the first filter.
- const all=chip('owner','all'),ownerPill=document.querySelector('[data-picker="owner"] [data-picker-open]');
+ const all=chip('owner','all'),ownerPill=document.querySelector('#list-owner-type');
  check(!words.value && !blocked() && all.getAttribute('aria-pressed')==='true'
   && document.activeElement===ownerPill,'Show all items resets the filters and focuses the first filter.');
  check(!empty() && rows.every(row=>!row.hidden),'Show all items reveals every row.');
@@ -698,7 +698,8 @@ if(example.filterOn){
         self.assertEqual(studio.count(row), 1)
         self.assertIn('<div data-page-top-controls><div class="studio-tabs">' + row, studio)
         controls = ('<div data-page-top-controls>', '<div class="studio-tabs">', '<div class="studio-side">',
-                    '<div class="record-filter-words">', '<div data-list-count', '<div data-record-filters>', 'data-filter-row="owner"', 'data-filter-row="show"',
+                    '<div class="record-filter-words">', '<div data-list-count', '<div data-record-filters>',
+                    '<div data-picker="owner">', ' data-filter-row="show">',
                     '<div class="list-top-bands">')
         positions = [studio.index(control) for control in controls]
         self.assertEqual(positions, sorted(positions))
@@ -879,22 +880,20 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
         ])
 
     def test_open_item_follows_the_approved_studio_design(self) -> None:
-        """List 1084, 1088, 1089 and 1090: one column, the Tags column, the link row and the folded log."""
+        """Show tags below the item title and keep the link row and log in the detail."""
         _ = self.add("Ship the store", number=1)
         item = self.add("Follow the store", number=2)
         _ = the_list.update(MORTY.id, item.id, {"related_to": (1,)}, source="morty")
         _ = the_list.add_tag(MORTY.id, item.id, the_list.Tag("speed"), source="morty")
         body = without_scripts(self.render_card_fixture(self.root / "reviews", include_counts=False).decode())
         head = body.split('<thead>', 1)[1].split('</thead>', 1)[0]
-        self.assertTrue(head.endswith('<th scope="col">Tags</th></tr>'))
+        self.assertNotIn('>Tags<', head)
         self.assertNotIn('>Update<', head)
-        self.assertIn('<col class="list-tags-column">', body)
         row = body.split('data-number="2"', 1)[1].split('</tr>', 1)[0]
-        tags = row.split('<td data-label="Tags">', 1)[1]
-        self.assertIn('<span class="list-row-tag" data-row-tag="speed">', tags)
-        self.assertIn('aria-label="Remove tag speed"', tags)
-        self.assertIn('<input type="text" data-tag-input aria-label="Add tag" autocomplete="off" placeholder="+ tag">', tags)
-        self.assertNotIn('data-row-tag=', row.split('<td data-label="Tags">', 1)[0])
+        tags = row.split('<td data-label="Item">', 1)[1].split('</td>', 1)[0]
+        self.assertIn('<span data-value-pill="speed"><span>#speed</span>', tags)
+        self.assertIn('aria-label="Remove #speed"', tags)
+        self.assertNotIn('<input', tags)
         panel = body.split('data-number="2"', 1)[1].split('</tbody>', 1)[0]
         self.assertNotIn('data-tag-editor', panel.split('</tr>', 1)[1])
         order = ['list-lead', 'data-linked-items', '<div class="list-composer"><textarea', 'data-log-toggle', 'class="list-log-fold"']
@@ -2262,48 +2261,43 @@ window.fetch=()=>new Promise(resolve=>{
             for name in tags:
                 _ = the_list.add_tag(MORTY.id, item.id, the_list.Tag(name), source="morty")
         self.browser_row_expansion(r"""
- const picker=document.querySelector('[data-picker="tag"]'),tagRow=picker.querySelector('#list-tag');
- const open=picker.querySelector('[data-picker-open]'),pop=picker.querySelector('[data-picker-pop]');
- const input=pop.querySelector('#list-tag-search'),clear=picker.querySelector('[data-picker-clear]');
- const all=tagRow.querySelector('[data-tag-all]');
- const tag=name=>[...tagRow.querySelectorAll('[data-tag-filter]')].find(chip=>chip.dataset.listTag===name);
+ const picker=document.querySelector('[data-picker="tag"]');
+ const input=picker.querySelector('input'),menu=picker.querySelector('[role=listbox]');
+ const options=()=>[...menu.querySelectorAll('[data-value-option]')];
+ const option=name=>options().find(choice=>choice.dataset.valueOption===name);
+ const pill=name=>picker.querySelector('[data-value-pill="'+name+'"]');
  const visible=()=>rows.filter(row=>!row.hidden).map(row=>row.dataset.number).sort().join(',');
- const pressed=node=>node.getAttribute('aria-pressed')==='true';
- const pill=()=>picker.querySelector('[data-picker-value]').textContent+' '+picker.querySelector('[data-picker-count]').textContent;
- const first=rows.find(row=>row.dataset.number==='1');
- const title=first.querySelector('[data-label="Item"]');
- const review=first.querySelector('[data-label="Tags"] [data-tag-row][data-list-tag="review flow"]');
- // List 1088: the Item cell holds the type icon and the title; the Tags column holds the tag chips.
- check(title.querySelector('strong').textContent==='Item 1' && review && title.querySelector('.list-type') &&
-       !title.querySelector('[data-tag-row]'),'Tag chips are in the Tags column.');
- check(pop.hidden && pill()==='All 6' && pressed(all) && all.querySelector('b').textContent==='6' &&
-       tag('review flow').querySelector('b').textContent==='3' && tag('keyboard').querySelector('b').textContent==='2',
-       'The Tag pill shows All and the pop-up has each tag with its count: '+pill());
- check([...tagRow.querySelectorAll('[data-list-tag]')].map(chip=>chip.dataset.listTag).join()===
-       'All,review flow,keyboard,efficiency','The most used tag comes first.');
- review.click();
- check(visible()==='1,2,5' && pressed(tag('review flow')) && !pressed(all) && !recordIsOpen(first) &&
-       pill()==='review flow 3' && !clear.hidden,'A row chip selects the tag without opening the item.');
- open.click();
- check(!pop.hidden && open.getAttribute('aria-expanded')==='true' && document.activeElement===input,
-       'The Tag pill opens its pop-up with focus in the box.');
- input.value='KEY';
- input.dispatchEvent(new Event('input',{bubbles:true}));
- const shown=[...tagRow.querySelectorAll('[data-tag-all],[data-tag-filter]')].filter(chip=>chip.getClientRects().length);
- check(shown.length===1 && shown[0].dataset.listTag==='keyboard','The box shows only the tags that contain the words.');
- input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
- await new Promise(resolve=>setTimeout(resolve));
- check(visible()==='1' && pressed(tag('review flow')) && pressed(tag('keyboard')) && pop.hidden &&
-       document.activeElement===open && pill()==='keyboard, review flow 1',
-       'Enter selects the tag and closes the pop-up. Two selected tags require both tags on each item.');
- clear.click();
- check(visible()==='1,2,3,4,5,6' && pressed(all) && clear.hidden && pill()==='All 6','The X clears the Tag selection.');
- open.click();
- pop.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
- check(pop.hidden && open.getAttribute('aria-expanded')==='false','Escape closes the pop-up.');
- open.click();
+ const type=text=>{input.value=text;input.dispatchEvent(new Event('input',{bubbles:true}));};
+ const press=key=>input.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+ const first=rows.find(row=>row.dataset.number==='1'),title=first.querySelector('[data-label="Item"]');
+ const tags=title.querySelector('[data-tag-editor]');
+ check(title.querySelector('strong').textContent==='Item 1' && title.querySelector('.list-type') &&
+       tags.querySelector('[data-value-pill="review flow"] button') && !tags.querySelector('input'),
+       'Tags follow the title and each tag has a remove button.');
+ input.focus();
+ check(menu.matches(':popover-open') && options().map(choice=>choice.dataset.valueOption).join()===
+       'review flow,keyboard,efficiency','The menu starts with the most used tag.');
+ check(option('review flow').querySelector('b').textContent==='3' &&
+       option('keyboard').querySelector('b').textContent==='2','The suggestions show the item counts.');
+ type('rvw');
+ check(options().length===1 && [...option('review flow').querySelectorAll('mark')].map(mark=>mark.textContent).join('')==='rvw',
+       'A fuzzy query marks the matching letters.');
+ option('review flow').click();
+ check(visible()==='1,2,5' && pill('review flow') && !recordIsOpen(first),
+       'A click filters the rows and adds a tag pill.');
+ type('kybd');
+ press('Enter');
+ check(visible()==='1' && pill('review flow') && pill('keyboard') && menu.matches(':popover-open') &&
+       input.value==='' && document.activeElement===input,'Enter adds the second tag and keeps the menu ready.');
+ pill('review flow').querySelector('button').click();
+ check(visible()==='1,3' && !pill('review flow'),'Removing a filter pill clears that tag.');
+ press('Backspace');
+ check(visible()==='1,2,3,4,5,6' && !pill('keyboard'),'Backspace clears the last filter pill.');
+ press('Escape');
+ check(!menu.matches(':popover-open') && input.getAttribute('aria-expanded')==='false','Escape closes the menu.');
+ input.click();
  document.querySelector('table').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
- check(pop.hidden,'A click outside the pop-up closes it.');
+ check(!menu.matches(':popover-open'),'A pointer press outside closes the menu.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -2316,36 +2310,33 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertIn('data-picker="tag"', line)
         self.assertLess(line.index('data-picker="owner"'), line.index('data-picker="tag"'))
         self.assertEqual(page.count('data-filter-row="owner"'), 1)
-        self.assertIn('data-filter-row="owner"', line.partition('id="list-owner-picker"')[2])
+        self.assertIn('data-filter-row="owner"', line)
         self.browser_row_expansion(r"""
- const picker=document.querySelector('[data-picker="owner"]'),open=picker.querySelector('[data-picker-open]');
- const pop=picker.querySelector('[data-picker-pop]'),input=pop.querySelector('#list-owner-type');
- const clear=picker.querySelector('[data-picker-clear]');
+ const picker=document.querySelector('[data-picker="owner"]');
+ const input=picker.querySelector('input'),menu=picker.querySelector('[role=listbox]');
+ const options=()=>[...menu.querySelectorAll('[data-value-option]')];
+ const label=option=>option.querySelector('span').textContent;
+ const pill=()=>picker.querySelector('[data-value-pill]');
  const visible=()=>rows.filter(row=>!row.hidden).map(row=>row.dataset.number).sort().join(',');
- const pill=()=>picker.querySelector('[data-picker-value]').textContent+' '+picker.querySelector('[data-picker-count]').textContent;
  const other=NAME;
- check(pop.hidden && clear.hidden && pill()==='All 3','The Owner pill shows All and the count: '+pill());
- open.click();
- const owners=[...pop.querySelectorAll('[data-filter-value]')];
- check(!pop.hidden && owners.length===3 && owners.every(choice=>choice.getClientRects().length),
-       'The pop-up shows All and each owner.');
- input.value=other.slice(0,3).toUpperCase();
- input.dispatchEvent(new Event('input',{bubbles:true}));
- const shown=owners.filter(choice=>choice.getClientRects().length);
- check(shown.length===1,'The box shows only the owners that contain the words.');
+ check(!pill() && input.placeholder==='All','The empty Owner filter shows All.');
+ input.focus();
+ check(menu.matches(':popover-open') && options().length===2 && !options().some(choice=>label(choice)==='All'),
+       'The menu offers each owner.');
+ input.value='bld';input.dispatchEvent(new Event('input',{bubbles:true}));
+ check(options().length===1 && label(options()[0])===other &&
+       [...options()[0].querySelectorAll('mark')].map(mark=>mark.textContent).join('')==='bld' &&
+       options()[0].querySelector('b').textContent==='1','The menu shows the fuzzy match and its count.');
  input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
- await new Promise(resolve=>setTimeout(resolve));
- check(visible()==='3' && pop.hidden && pill()===other+' 1' && !clear.hidden && picker.hasAttribute('data-picker-selected'),
-       'Enter selects the owner, closes the pop-up and shows the owner on the pill: '+pill());
- open.click();
- check(input.value==='' && owners.every(choice=>choice.getClientRects().length),'The pop-up opens with an empty box.');
- owners[0].click();
- await new Promise(resolve=>setTimeout(resolve));
- check(visible()==='1,2,3' && pop.hidden && pill()==='All 3' && clear.hidden,'All in the pop-up clears the owner.');
- open.click();owners.at(-1).click();
- await new Promise(resolve=>setTimeout(resolve));
- clear.click();
- check(visible()==='1,2,3' && pill()==='All 3','The X clears the owner.');
+ check(visible()==='3' && !menu.matches(':popover-open') && pill().firstElementChild.textContent===other,
+       'Enter selects one owner and closes the menu.');
+ input.click();
+ check(options().length===1,'The menu omits the selected owner.');
+ options()[0].click();
+ check(visible()==='1,2' && picker.querySelectorAll('[data-value-pill]').length===1,
+       'A click replaces the selected owner.');
+ pill().querySelector('button').click();
+ check(visible()==='1,2,3' && !pill() && input.placeholder==='All','The X restores All.');
 """.replace("NAME", json.dumps(OTHER.name)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -2358,18 +2349,19 @@ window.fetch=()=>new Promise(resolve=>{
             for tag in tags:
                 _ = the_list.add_tag(MORTY.id, item.id, the_list.Tag(tag), source="morty")
         probe = r"""
- const count=selector=>document.querySelector('#list-tag '+selector).querySelector('b').textContent;
- const tagCount=tag=>count('[data-tag-filter][data-list-tag="'+tag+'"]');
+ const picker=document.querySelector('[data-picker="tag"]');
+ const input=picker.querySelector('input');
+ const tag=label=>picker.querySelector('[data-value-option="'+label+'"]');
+ const count=label=>tag(label).querySelector('b').textContent;
  selectOwner(OWNER);
- check(count('[data-tag-all]')==='2' && tagCount('other tag')==='0' && tagCount('blocked tag')==='1',
-       'Owner limits the All and tag counts.');
+ input.focus();
+ check(count('other tag')==='0' && count('blocked tag')==='1','Owner limits the tag counts.');
  chip('show','working').click();
- check(count('[data-tag-all]')==='1' && tagCount('blocked tag')==='0' && tagCount('review flow')==='1',
-       'Show also limits the tag counts.');
- document.querySelector('[data-tag-filter][data-list-tag="keyboard"]').click();
- check(count('[data-tag-all]')==='1' && tagCount('review flow')==='1' &&
-       rows.filter(row=>!row.hidden).map(row=>row.dataset.number).join()==='1',
-       'Tag counts use the other filters and the rows still require the selected tag.');
+ input.click();
+ check(count('blocked tag')==='0' && count('review flow')==='1','Show also limits the tag counts.');
+ tag('keyboard').click();
+ check(count('review flow')==='1' && rows.filter(row=>!row.hidden).map(row=>row.dataset.number).join()==='1',
+       'The tag counts use the other filters and the rows require the selected tag.');
 """
         self.browser_row_expansion(probe.replace("OWNER", json.dumps(OWNER.id)))
 
@@ -2412,8 +2404,8 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertEqual(hidden, {"1": True, "2": True, "3": False, "4": True, "5": True})
         self.assertRegex(page, r'id="filter-type-bug" data-filter-value="bug" aria-pressed="true" data-filter-count="1"')
         self.assertRegex(page, r'id="filter-type-all" data-filter-value="all" aria-pressed="false" data-filter-count="5"')
-        self.assertLess(page.index('data-filter-row="owner"'), page.index('data-filter-row="type"'))
-        self.assertLess(page.index('data-filter-row="type"'), page.index('data-filter-row="show"'))
+        self.assertLess(page.index('<div data-picker="owner">'), page.index(' data-filter-row="type">'))
+        self.assertLess(page.index(' data-filter-row="type">'), page.index(' data-filter-row="show">'))
         self.browser_row_expansion(r"""
  const counts=group=>Object.fromEntries([...document.querySelectorAll('[data-filter-row="'+group+'"] [data-filter-value]')]
   .map(button=>[button.dataset.filterValue,button.querySelector('b').textContent]));
@@ -2451,22 +2443,24 @@ window.fetch=()=>new Promise(resolve=>{
             the_list.Tag("suggest a tag name long enough to need the full width"), source="morty")
         self.browser_row_expansion(r"""
  const row=rows.find(row=>row.dataset.number==='1');
- const editor=row.querySelector('.list-row [data-tag-editor]');
- const field=editor.querySelector('input'),menu=editor.querySelector('[data-tag-choices]');
+ toggle(row).click();
+ const editor=row.querySelector('.list-row [data-open-tag-editor]');
+ const field=editor.querySelector('input'),menu=editor.querySelector('[data-value-choices]');
  check(innerWidth===390,'The viewport is 390 pixels wide.');
  field.focus();
  for(const theme of ['dark','light']){
   document.documentElement.dataset.theme=theme;
   field.value='suggest';field.dispatchEvent(new Event('input',{bubbles:true}));
   const bounds=row.getBoundingClientRect(),box=menu.getBoundingClientRect();
-  check(!menu.hidden && menu.querySelector('[data-tag-choice]') && box.width>0 &&
+  check(menu.matches(':popover-open') && menu.querySelector('[data-value-option]') && box.width>0 &&
         box.left>=bounds.left && box.right<=bounds.right && box.top>=bounds.top,
-        'The '+theme+' menu fits within the width of the row card.');
+        'The '+theme+' menu fits within the width of the row card: '+
+        JSON.stringify({bounds,box,open:menu.matches(':popover-open'),options:menu.childElementCount}));
  }
 """, window_size=(390, 980))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_list_tag_field_is_in_each_row_and_treats_tags_as_text(self) -> None:
+    def test_list_row_pills_and_picker_suggestions_treat_tags_as_text(self) -> None:
         first = self.add("One template", number=1)
         _ = self.add("Keep this item closed", number=2)
         tag = the_list.Tag('<em data-example="tag">tag text</em>')
@@ -2477,19 +2471,20 @@ window.fetch=()=>new Promise(resolve=>{
         probe = r"""
  const label=TAG;
  const row=rows.find(row=>row.dataset.number==='1'),other=rows.find(row=>row.dataset.number==='2');
- const cell=item=>item.querySelector('.list-row [data-label="Tags"] [data-tag-editor]');
- const exact=chip=>chip.dataset.listTag===label &&
-  chip.querySelector('[data-tag-label]').textContent===label && !chip.querySelector('em');
- check(exact(cell(row).querySelector('[data-tag-row]')) && exact(document.querySelector('[data-tag-filter]')),
-       'The Tags column and the filter show the tag as text.');
- check(cell(row).querySelector('[data-tag-remove]').dataset.listTag===label &&
-       !row.querySelector('[data-label="Item"] [data-row-tags]'),'The tag and its remove button are in the Tags column.');
- check(cell(other) && !recordDetails(other).querySelector('[data-tag-editor]'),'Each row has its own tag field.');
- const field=cell(other).querySelector('input');
+ const cell=item=>item.querySelector('.list-row [data-label="Item"] [data-tag-editor]');
+ const pill=cell(row).querySelector('[data-value-pill]');
+ check(pill.dataset.valuePill===label && pill.firstElementChild.textContent==='#'+label &&
+       !pill.querySelector('em') && pill.lastElementChild.getAttribute('aria-label')==='Remove #'+label,
+       'The row tag is text and has a remove button.');
+ check(!cell(other).querySelector('input') && !recordDetails(other).querySelector('[data-tag-editor]'),
+       'The collapsed row has no tag entry field.');
+ const field=document.querySelector('#list-tag-search');
  field.focus();
  field.value='<em';field.dispatchEvent(new Event('input',{bubbles:true}));
- check(exact(cell(other).querySelector('[data-tag-choice]')),'The suggestion shows the tag as text.');
- check(!recordIsOpen(other),'Typing in the tag field leaves the row closed.');
+ const option=field.nextElementSibling.querySelector('[data-value-option]');
+ check(option.dataset.valueOption===label && option.firstElementChild.textContent===label &&
+       !option.querySelector('em'),'The suggestion shows the tag as text.');
+ check(!recordIsOpen(other),'Using the filter leaves the row closed.');
 """
         self.browser_row_expansion(probe.replace("TAG", json.dumps(tag.text)))
         for name in ("layout", "efficiency"):
@@ -5667,9 +5662,9 @@ document.body.append(result);
         body = without_role_colors(markup)
         self.assertEqual(body.count(page_frame.BUTTON_STATES), 1)
         self.assertEqual(body.count('<tbody data-list-item'), 5)
-        for label in list_page.SORTED_HEADERS:
+        for label in list_page.HEADERS:
             self.assertIn(label + '<span data-sort-mark', body)
-        self.assertIn('<th scope="col">Tags</th>', body)
+        self.assertNotIn('<th scope="col">Tags</th>', body)
         controls = body.split('data-record-filters>', 1)[1].split('<p data-hidden-action-status', 1)[0]
         self.assertNotIn('<select', controls)
         self.assertEqual(body.count('type="search"'), 1)
@@ -6251,7 +6246,7 @@ document.body.append(result);
                              })
         _ = the_list.mark_read(MORTY.id, "L23", source="nate")
         markup = self.render_card_fixture(root, status=status, include_counts=False).decode()
-        controls = markup.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
+        controls = markup.split(' data-filter-row="show">', 1)[1].split('</div>', 1)[0]
         # A park at or after the answer reads the answer and puts item 21 in Parked.
         self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["21", "3", "3", "1", "0", "0", "1", "1", "1", "2", "2", "7"])
         probe = '''<script>
@@ -6336,7 +6331,7 @@ document.body.append(result);
                 self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", "It passed."]), 0)
 
         def check_counts(page: str, answered: int, working: int, parked: int) -> None:
-            controls = page.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
+            controls = page.split(' data-filter-row="show">', 1)[1].split('</div>', 1)[0]
             self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls),
                              ["2", "0", str(working), "0", "0", "0", str(answered), "0", "0", "0", "0", str(parked)])
 
@@ -6415,7 +6410,7 @@ document.body.append(result);
                 assert state is not None
                 self.assertEqual((state["parked"], state.get("unread_answer")), ("true", "false"))
             parked = without_scripts(self.render_card_fixture(root, include_counts=False).decode())
-            controls = parked.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
+            controls = parked.split(' data-filter-row="show">', 1)[1].split('</div>', 1)[0]
             self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["2", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "2"])
             self.assertNotIn("data-item-mark data-new-answer>New answer</span>", parked)
             with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=2)):
@@ -9944,7 +9939,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             page = without_scripts(self.render_card_fixture(root, include_counts=False, query=query).decode())
             self.assertRegex(page, r'<span class="list-state [^"]+">Working</span>'
                                    + r'<span class="list-state state-needs-me" data-item-mark>Needs me</span>')
-            controls = page.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
+            controls = page.split(' data-filter-row="show">', 1)[1].split('</div>', 1)[0]
             return {match[2]: match[3] for match in re.finditer(
                 r'<button type="button"( hidden)? id="filter-show-[^"]+" data-filter-value="([^"]+)"'
                 + r' aria-pressed="[a-z]+" data-filter-count="(\d+)"', controls) if not match[1]}
@@ -10028,7 +10023,7 @@ document.body.append(result);
         with (patch.object(list_page, "records", return_value=rows),
               patch.object(the_list, "question_visibility", return_value=the_list.WaitingForAnswer())):
             markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
-        controls = markup.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
+        controls = markup.split(' data-filter-row="show">', 1)[1].split('</div>', 1)[0]
         for chip, numbers in expected.items():
             self.assertEqual(re.findall(rf'data-filter-value="{chip}"[^>]*data-filter-count="(\d+)"', controls),
                              [str(len(numbers))], chip)
@@ -12385,12 +12380,11 @@ try{
 const rows=['owner','producer','show'].map(name=>document.querySelector('[data-filter-row="'+name+'"]'));
 const left=row=>row.querySelector('button').getBoundingClientRect().left;
 const ownerChips=[...rows[0].querySelectorAll('button')];
-// L1018: the Owner chips are in the Owner pop-up; the Filter line takes the place of the Owner row.
-check(rows[0].closest('[data-picker="owner"] [data-picker-pop]')!==null,'The owner chips are in the Owner pop-up.');
+check(!rows[0].getClientRects().length,'The filter choice data does not show a second Owner row.');
 const filterLine=document.querySelector('.list-filter-line');
 const lines=[filterLine,rows[1],rows[2]];
 const rowLeft=row=>row.getBoundingClientRect().left;
-const ownerPill=filterLine.querySelector('.list-picker-pill').getBoundingClientRect().left;
+const ownerPill=filterLine.querySelector('[data-picker="owner"]').getBoundingClientRect().left;
 check(lines.every(row=>Math.abs(rowLeft(row)-rowLeft(filterLine))<1) && Math.abs(left(rows[2])-ownerPill)<1
  && Math.abs(left(rows[1])-rowLeft(rows[1]))<1,'The filter rows align and the picture tabs start at the row edge.');
 const ownerName=number=>document.querySelector('[data-number="'+number+'"] .list-owner-name');
@@ -12429,6 +12423,11 @@ check(allChips.every(chip=>chipText(chip)==='All 16') && staffChips.every(chip=>
  'Each staff row has distinct All and all chips with separate counts.');
 check(ownerChips[2].textContent==='builds 1' && ownerChips[3].textContent==='builds-support 1',
  'The owner chips omit the suffix and sort by the displayed name.');
+const ownerFilter=document.querySelector('#list-owner-type'),ownerMenu=ownerFilter.nextElementSibling;
+ownerFilter.focus();
+check(ownerMenu.matches(':popover-open') && ownerMenu.scrollHeight>ownerMenu.clientHeight,
+ 'The Owner menu scrolls when it has more rows than fit.');
+ownerFilter.blur();
 const matchesAllStaff=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>row.dataset.number).join()==='13';
 staffChips.forEach(chip=>chip.click());
 const band=document.querySelector('[data-top-band="none"]').getBoundingClientRect();
