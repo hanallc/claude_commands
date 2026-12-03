@@ -19,10 +19,11 @@ import os
 import stat
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple, cast, override
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, cast, override
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from scripts.lib import session_folder
     from scripts.lib.conf import ConfigRead
 
 
@@ -33,6 +34,12 @@ class Loaded(NamedTuple):
 
 class NoEnvrc(NamedTuple):
     env: dict[str, str]
+
+
+class AgentExecGate(Protocol):
+    def exec_prepared_agent(self, tool: Literal["claude", "codex"], program: str, arguments: list[str],
+                            environment: dict[str, str], *,
+                            member: session_folder.Member | session_folder.FolderOwner = ...) -> int: ...
 
 
 class Refused(NamedTuple):
@@ -304,9 +311,16 @@ def _load_exec_environment() -> dict[str, str] | Refused:
     return outcome.env
 
 
+def _accounts_gate() -> AgentExecGate:
+    from importlib import import_module
+
+    return cast(AgentExecGate, cast(object, import_module("scripts.accounts.accounts")))
+
+
 def _exec_in_environment(arguments: list[str]) -> int:
     import signal
 
+    from scripts.lib.agent_program import is_codex_process
     from scripts.lib.cancellation import CANCELLATION_SIGNALS
     from scripts.lib import verify_script_pin
     from scripts.lib.operation_environment import agent_environment
@@ -331,9 +345,20 @@ def _exec_in_environment(arguments: list[str]) -> int:
             return 1
         if verify_reexec:
             environment.update({key: os.environ[key] for key in verify_script_pin.PIN_ENV})
-        os.execvpe(str(program), arguments, agent_environment(environment))
-    except OSError as error:
-        print("nix_env: " + last_line(str(error), type(error).__name__), file=sys.stderr)
+        environment = agent_environment(environment)
+        if is_codex_process(arguments):
+            return _accounts_gate().exec_prepared_agent("codex", arguments[0], arguments[1:], environment)
+        match arguments:
+            case ["/usr/bin/env", assignment, target, *options] if (
+                    assignment.startswith("CODEX_HOME=") and Path(target).is_absolute()
+                    and is_codex_process([target, *options])):
+                environment["CODEX_HOME"] = assignment.removeprefix("CODEX_HOME=")
+                return _accounts_gate().exec_prepared_agent("codex", target, options, environment)
+            case _:
+                os.execvpe(str(program), arguments, environment)
+    except (OSError, ValueError) as error:
+        detail = error.__cause__ if isinstance(error.__cause__, OSError) else error
+        print("nix_env: " + last_line(str(detail), type(detail).__name__), file=sys.stderr)
         return 1
     finally:
         for number, handler in previous_handlers.items():
@@ -374,14 +399,10 @@ def _exec_claude(options: list[str]) -> int:
         environment = agent_environment(environment)
         if program == "claude":
             program = resolve_program(program, environment=environment)
-        if session_folder.claude_starts_session(options):
-            launch = session_folder.claude_launch(options)
-            with session_folder.prepare_launch(launch, environment, Path.cwd(), member=member) as folder:
-                os.execvpe(program, [program, *launch.arguments], folder)
-        else:
-            os.execvpe(program, [program, *options], environment)
-    except OSError as error:
-        print("nix_env: " + last_line(str(error), type(error).__name__), file=sys.stderr)
+        return _accounts_gate().exec_prepared_agent("claude", program, options, environment, member=member)
+    except (OSError, ValueError) as error:
+        detail = error.__cause__ if isinstance(error.__cause__, OSError) else error
+        print("nix_env: " + last_line(str(detail), type(detail).__name__), file=sys.stderr)
         return 1
 
 

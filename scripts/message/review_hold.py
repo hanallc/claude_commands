@@ -42,6 +42,11 @@ PAUSE_FILE_NOTICE = "Read the messages held during the pause in "
 PAUSE_FOLLOWUP_NOTICE = "Read the messages that arrived while resume was pending in "
 
 
+class SessionMessageKind(Enum):
+    ORDINARY = "ordinary message"
+    USER_ANNOUNCEMENT = "user announcement"
+
+
 @dataclass(frozen=True)
 class ReviewMessage:
     sender: str
@@ -381,8 +386,11 @@ def import_legacy_review(key: BatchRecipientKey, session: str, *, release_now: b
         return state.release_legacy and bool(state.messages or isinstance(state.releasing, ReservedMessageBatch))
 
 
-def sweep_legacy_reviews(read_staff: Callable[[], StaffSnapshot]) -> None:
+def sweep_legacy_reviews(read_staff: Callable[[], StaffSnapshot], *,
+                         message_kind: SessionMessageKind = SessionMessageKind.ORDINARY) -> None:
     """Move every matched legacy hold to its fixed staff batch."""
+    if message_kind is SessionMessageKind.USER_ANNOUNCEMENT:
+        return
     paths = tuple(_legacy_hold_directory().glob("*.json"))
     if not paths:
         return

@@ -34,10 +34,11 @@ from unittest import mock
 from uuid import NAMESPACE_URL, uuid5
 
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.accounts import worker_names
 from scripts.production import staff
 from scripts.herdr import pane_launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.agents import pane_record, remote
+from scripts.agents import member_launch, pane_record, remote
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 
 _LOGIN_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
@@ -91,6 +92,40 @@ UNFILLED_WORKTREE = staff.WorktreeUnfilled()
 UNFILLED_DOC = staff.DocUnfilled()
 CLAUDE_BACKEND = staff.ClaudeBackend()
 DEFAULT_SHOWRUNNER_LOG = Path("production.log")
+
+
+def write_staff_launch_accounts(home: Path, *, claude: str = "claude2", codex: str = "codex1") -> None:
+    """Supply numbered selections for a test with a private home."""
+    legacy = worker_names.legacy_accounts_state(home).file
+    accounts = worker_names.migrated_accounts_state(home).file
+    groups = accounts.with_name("groups.json")
+    if home.resolve() == _LOGIN_HOME.resolve() or any(
+        not path.resolve().is_relative_to(home.resolve()) for path in (legacy, accounts, groups)
+    ):
+        raise AssertionError(f"staff launch fixture needs a private home: {home}")
+    if not groups.exists():
+        write_text_atomic(groups, json.dumps(dict.fromkeys(("units", "showrunners", "producers"), claude)) + "\n")
+    if not accounts.exists() and not legacy.exists():
+        write_text_atomic(accounts, json.dumps({"workers": codex}) + "\n")
+
+
+def create_staff_launch_claude_account(label: str, login: str) -> None:
+    """Give a private launch fixture the base file and the numbered Claude account."""
+    from scripts.whoami import note_file
+    from scripts.whoami.account_test_support import create_claude_account
+
+    home = Path.home().resolve()
+    source = home / ".claude.json"
+    if home == _LOGIN_HOME.resolve():
+        raise AssertionError(f"staff launch fixture needs a private home: {home}")
+    destinations = (source, home / f".{label}", note_file.note_path(label))
+    for path in destinations:
+        resolved = path.resolve()
+        if not resolved.is_relative_to(home):
+            raise AssertionError(f"staff launch fixture path {path} resolves to {resolved} outside {home}")
+    if not source.exists():
+        write_text_atomic(source, "{}\n")
+    create_claude_account(label, login)
 
 
 @contextmanager
@@ -419,10 +454,11 @@ class ClaudeBackendFixture:
 
     def launch(self, name: str, space: str, title: str, cwd: str, environment: dict[str, str],
                kind: str, agent_arguments: list[str], opening: object, timeout_ms: int, *,
-               agent: str) -> object:
+               agent: str, configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff =
+               member_launch.LAUNCH_WITHOUT_STAFF) -> object:
         from scripts.herdr import herdr
 
-        del name, space, title, cwd, kind, timeout_ms, agent
+        del name, space, title, cwd, kind, timeout_ms, agent, configured
         if not isinstance(opening, herdr.OpeningPrompt):
             raise AssertionError("new Claude admission needs an opening prompt")
         self.arguments = list(agent_arguments)
@@ -997,6 +1033,7 @@ class StaffTestCase(unittest.TestCase):
         _ = self.enterContext(redirect_stdout(io.StringIO()))
         _ = self.enterContext(redirect_stderr(io.StringIO()))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        write_staff_launch_accounts(self.root / "home")
         self.staff_file = self.root / "owner" / "staff.json"
         self.mac_file = self.root / "mac" / ".local/state/staff/staff.json"
         self.ssh_log = self.root / "ssh.jsonl"
@@ -1058,7 +1095,9 @@ class StaffTestCase(unittest.TestCase):
             _ = contexts.enter_context(isolated_source_readers())
             if machine == "mac":
                 _ = os.environ.pop("STAFF_FILE", None)
-                os.environ["HOME"] = str(self.root / "mac")
+                home = self.root / "mac"
+                write_staff_launch_accounts(home)
+                os.environ["HOME"] = str(home)
             yield
 
     def tree(self) -> tuple[staff.StaffRow, staff.StaffRow, staff.StaffRow]:

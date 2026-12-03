@@ -23,7 +23,6 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import add_unit, production_lifecycle, promote_showrunner, showrunners, staff, transfer_unit, unit_config, unit_lookup, update_registration
 from scripts.production.production_doc import DEMOTED, EnrolledPaths, Production, Refusal, read_production
 from scripts.agents import pane_record, remote, stop_resume
-from scripts.whoami.account import named_account_environment
 
 
 class Step(IntEnum):
@@ -223,12 +222,15 @@ def restore(path: Path) -> int:
         for identity in cast(list[str], fields["directors"]):
             _ = staff.move(staff.StaffId(identity), staff.ReportsTo(source.id))
         entry = pane_record.resume_launch(cast(pane_launch.PaneLaunch, fields["launch"]))
-        environment = entry["environment"].copy()
-        if isinstance(source.home, staff.SessionHome):
-            environment.update(named_account_environment(source.home.path))
+        from scripts.agents import member_launch
+
+        configured = member_launch.configured_launch(source.id)
+        environment = {name: value for name, value in entry["environment"].items()
+                       if name not in accounts.ACCOUNT_LAUNCH_VARIABLES}
+        environment.update(accounts.configured_launch_environment(configured))
         outcome = herdr.launch_agent(herdr.shared_session(), source.name, entry["name"] or source.name,
                                      entry["cwd"], environment, "claude", pane_record.resume_arguments(entry),
-                                     herdr.NoOpeningPrompt(), 90_000, agent=source.name)
+                                     herdr.NoOpeningPrompt(), 90_000, agent=source.name, configured=configured)
         started = outcome if isinstance(outcome, herdr.nix_env.Refused) else outcome.outcome
         if isinstance(started, (herdr.nix_env.Refused, herdr.PromptNotSubmitted)):
             print(started.reason, file=sys.stderr)

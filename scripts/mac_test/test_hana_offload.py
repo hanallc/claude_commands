@@ -36,7 +36,7 @@ from scripts.copies import copies
 from scripts.direct import runner_result
 from scripts.lib import conf, process_start
 from scripts.lib.helper_tree_test_support import verify_test_environment
-from scripts.lib.shell_test_support import refusing_bash_startup
+from scripts.lib.shell_test_support import refusing_bash_startup, shell_functions
 from scripts.lint.memory_test_support import config_environment
 from scripts.mac_test import eligibility, offload
 
@@ -322,12 +322,8 @@ source_forbidden_paths=*.key
 
     def pinned_verify(self) -> subprocess.CompletedProcess[str]:
         scripts = Path(__file__).resolve().parents[1]
-        verify = (scripts / 'direct' / 'verify.sh').read_text()
-        functions: list[str] = []
-        for name in ('pinned_target_refuse', 'route_test'):
-            header = f'{name}() {{'
-            body = verify.split(f'\n{header}', 1)[1].split('\n}\n', 1)[0]
-            functions.append(header + body + '\n}\n')
+        functions = shell_functions(scripts / 'direct' / 'verify.sh',
+                                    'finish_hana_gpu_cost', 'pinned_target_refuse', 'route_test')
         result = self.root / 'runner.result'
         target = target_config.SshTarget('hana-aws', 'linux', self.transport.settings)
         with (self.context(),
@@ -363,7 +359,7 @@ try_reserved_target() {
 route_test
 """
         # The shell uses the real runner decoder and the pinned refusal branch.
-        command = 'VERIFY_FIXTURE=("$@")\n' + ''.join(functions) + stubs
+        command = 'VERIFY_FIXTURE=("$@")\n' + functions + stubs
         return subprocess.run(['bash', '-c', command, 'verify.sh', sys.executable,
             str(scripts / 'direct' / 'runner_result.py'), str(result), str(status)],
             cwd=self.root, env=verify_test_environment(), check=False, capture_output=True, text=True, timeout=5)

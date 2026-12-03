@@ -687,8 +687,8 @@ if(example.filterOn){
 
     def test_script_version_includes_the_schedule_templates(self) -> None:
         self.assertEqual(list_page.SCRIPT_VERSION, page_version.script_version(
-            change_page.DOCUMENT_ASSETS, list_page.STYLE, studio_page.STYLE, list_page.DIALOGS,
-            list_page.SCHEDULE_TEMPLATES, list_page.SCRIPT))
+            change_page.DOCUMENT_ASSETS, list_page.STYLE, studio_page.STYLE, list_page.INLINE_ITEM_STYLE,
+            list_page.DIALOGS, list_page.SCHEDULE_TEMPLATES, list_page.SCRIPT))
 
     def test_studio_shows_list_rows_and_one_set_of_producer_tabs(self) -> None:
         items = self.fixture_items()
@@ -858,7 +858,7 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
  check(field.textContent==='a' && document.activeElement===field,'The refresh keeps the editable text and focus.');
 ''', reduced_motion=True)
 
-    def test_version_notice_item_lists_its_linked_items_with_titles(self) -> None:
+    def test_studio_detail_lists_its_linked_items_with_titles(self) -> None:
         missing = self.add("Remove this fixture record", number=406)
         closed = self.add("Close this check", number=512)
         _ = self.add("Check the notice", number=713)
@@ -866,8 +866,9 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
         shown = the_list.update(MORTY.id, shown.id, {"related_to": (512, 713, 406)}, source="morty")
         _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="morty")
         (the_list.folder(MORTY.id) / f"{missing.id}.md").unlink()
-        markup = list_page.render(self.root / "reviews", include_counts=False,
-                                  version_item=list_page.ListRecord(MORTY.id, shown)).decode()
+        root = self.root / "reviews"
+        markup = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, shown),
+                                              status=change_page.DeliveryStatus(root), review_records={}).decode()
         section = markup.split('data-linked-items>', 1)[1].split('</section>', 1)[0]
         parsed = ElementTree.fromstring('<section>' + section.replace(' data-list-linked-card ', ' data-list-linked-card="" ')
                                         + '</section>')

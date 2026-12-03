@@ -676,7 +676,7 @@ class HanaGpuPlacementTests(CostFixture):
         _ = self.gpu_settings.write_text(
             'enabled=on\nexecution_transport=hana-gpu\nhana_gpu_route_enabled=on\n'
             + f'hana_gpu_repository={KEY}\nhana_gpu_instance_types=g4dn.2xlarge g6.2xlarge\n'
-            + 'hana_gpu_selections=hana_mimesis_tools:shader_variants\n# range: 1..60\napi_timeout_s=30\n')
+            + '# range: 1..60\napi_timeout_s=30\n')
         self.account_dir.mkdir(parents=True)
         self.grants = self.account_dir / 'gate-deployment.json'
         _ = self.grants.write_text(json.dumps({'gpu_instance_types': ['g4dn.2xlarge', 'g6.2xlarge']}))
@@ -705,16 +705,39 @@ class HanaGpuPlacementTests(CostFixture):
             selection=Pinned('hana-gpu'))
         return next(candidate for candidate in constraints.candidates if candidate.destination.target == 'hana-gpu')
 
-    def test_admits_only_the_pinned_configured_test_in_one_slot(self) -> None:
-        candidate = self.candidate()
-        self.assertEqual(candidate.eligibility, placement.AllowedHost())
-        self.assertEqual(candidate.destination, self.assignment.destination)
+    def test_admits_pinned_nextest_commands_in_one_slot(self) -> None:
+        from scripts.aws_target import gpu_size_trial
+
+        prefix = ('cargo', 'nextest', 'run')
+        workspace = ('--no-fail-fast', '--workspace')
+        package = f'package({self.package})'
+        sizes = ('g4dn.2xlarge', 'g6.2xlarge')
+        cases: tuple[tuple[str, placement.CommandKind, tuple[str, ...]], ...] = (
+            ('workspace', 'test', (*workspace, '--tests', '--no-tests=warn')),
+            ('package', 'test', (*workspace, '--lib', '-E', package, '--no-tests=warn')),
+            ('integration target', 'test', (*workspace, '--test', 'another_test', '-E', package)),
+            ('names, ignored tests and features', 'test', (
+                *workspace, '--lib', '-E', f'{package} & (test(draws) | test(loads))',
+                '--features', f'{self.package}/fixture', '--run-ignored', 'only')),
+            ('profile', 'test', self.command[3:]),
+            ('final test', 'final', ('--workspace', '--tests')),
+        )
+        for name, kind, arguments in cases:
+            with self.subTest(case=name):
+                command = (*prefix, *arguments)
+                candidate = self.candidate(kind=kind, command=command)
+                self.assertEqual(candidate.eligibility, placement.AllowedHost())
+                self.assertEqual(candidate.destination, self.assignment.destination)
+                self.assertEqual(adapter.gpu_request(kind, command, sizes, NO_PIN, COUNTED_IN_DAILY_LIMIT),
+                                 gpu_size_trial.HanaGpuRequest(arguments, sizes))
         routed = build_targets.fixed_placement_constraints(
             self.root, self.package, 'test', self.command, self.assignment.session, self.assignment.source_key)
         self.assertEqual([item.destination.target for item in routed.candidates], ['natedev'])
-        for command in (self.command[:-3] + ('another_test', *self.command[-2:]), (*self.command, '--run-ignored', 'only')):
-            self.assertEqual(self.candidate(command=command).eligibility,
-                             placement.FixedExclusion(adapter.GPU_SELECTION_REQUIRED))
+        for flag in ('--manifest-path', '--config', '--target-dir', '--fix'):
+            with self.subTest(flag=flag):
+                option = flag if flag == '--fix' else flag + '=fixture'
+                self.assertEqual(self.candidate(command=(*self.command, option)).eligibility,
+                                 placement.FixedExclusion('Hana refuses repair flags and command path overrides'))
 
     def test_refuses_when_setup_is_off_or_missing_a_type(self) -> None:
         grants = self.grants.read_text()
@@ -839,10 +862,23 @@ class HanaGpuPlacementTests(CostFixture):
     def test_a_cargo_kind_sends_its_judgment_to_the_gpu_box(self) -> None:
         from scripts.aws_target import gpu_size_trial
 
-        self.assertEqual(self.candidate(kind='check', command=('cargo', 'check', '--workspace')).eligibility,
-                         placement.AllowedHost())
-        self.assertEqual(self.candidate(kind='final', command=('cargo', 'check')).eligibility,
-                         placement.FixedExclusion(adapter.GPU_SELECTION_REQUIRED))
+        sizes = ('g4dn.2xlarge', 'g6.2xlarge')
+        cases: tuple[tuple[str, placement.CommandKind, str, tuple[str, ...], tuple[str, ...]], ...] = (
+            ('check', 'check', 'check', ('cargo',), ('--workspace', '--all-targets', '--keep-going')),
+            ('build', 'build', 'build', ('cargo',), ('--workspace',)),
+            ('doc', 'doc', 'doc', adapter.GPU_DOC_PREFIX + ('cargo',), ('--workspace', '--no-deps')),
+            ('lint', 'lint', 'clippy', ('cargo',), ('--workspace', '--all-targets', '--all-features')),
+            ('example', 'example', 'clippy', ('cargo',), ('--examples', '--workspace')),
+            ('final check', 'final', 'check', ('cargo',), ('--workspace', '--all-targets')),
+        )
+        for name, kind, verb, prefix, arguments in cases:
+            with self.subTest(case=name):
+                command = (*prefix, verb, *arguments)
+                self.assertEqual(self.candidate(kind=kind, command=command).eligibility, placement.AllowedHost())
+                self.assertEqual(adapter.gpu_request(kind, command, sizes, NO_PIN, COUNTED_IN_DAILY_LIMIT),
+                                 gpu_size_trial.HanaGpuRequest(arguments, sizes, step=gpu_size_trial.CargoStep(verb)))
+        self.assertEqual(self.candidate(kind='lint', command=('cargo', 'mend')).eligibility,
+                         placement.FixedExclusion(adapter.GPU_MEND_REFUSED))
         self.assertEqual(self.candidate(kind='lint', command=('cargo', 'clippy', '--fix')).eligibility,
                          placement.FixedExclusion('Hana refuses repair flags and command path overrides'))
         requests: list[object] = []
@@ -862,7 +898,6 @@ class HanaGpuPlacementTests(CostFixture):
             with self.subTest(kind=kind):
                 self.assertEqual(adapter.gpu_cargo_command(kind, command), expected)
         refused = [('lint', ('cargo', 'mend'), adapter.GPU_MEND_REFUSED),
-                   ('final', ('cargo', 'check'), adapter.GPU_SELECTION_REQUIRED),
                    ('check', ('cargo', 'build'), 'The Hana GPU box runs check only as a direct cargo check command'),
                    ('lint', ('cargo', 'clippy', '--fix'), 'Hana refuses repair flags and command path overrides'),
                    ('build', ('cargo', 'build', '--target-dir=x'), 'Hana refuses repair flags and command path overrides')]
@@ -942,8 +977,6 @@ class HanaGpuPlacementTests(CostFixture):
                 raise BrokenPipeError('fixture stderr is closed')
 
         cases = (
-            ('another trial closed', [other_trial], 0),
-            ('another trial open', [other_open], 0),
             ('holder running', [booking], 0),
             ('worker locked', [other_trial, booking], 0),
             ('due', [other_trial, booking], 1),
@@ -951,8 +984,11 @@ class HanaGpuPlacementTests(CostFixture):
             ('start fails', [booking], 2),
             ('closed while locked', [other_trial, closed], 0),
             ('closed', [other_trial, closed], 0),
+            ('another trial closed', [other_trial], 0),
+            ('another trial open', [other_open], 0),
             ('stderr closed', [booking], 2),
         )
+        orphan_cases = ('another trial closed', 'another trial open')
         with control_lock(worker_lock):
             pass
         with (mock.patch.object(gpu_size_trial, 'trial_root', return_value=self.trials),
@@ -961,10 +997,10 @@ class HanaGpuPlacementTests(CostFixture):
                 starts.clear()
                 expected_claim = retained
                 errors = StringIO()
-                if case == 'stderr closed':
-                    # Use a new claim to test its first warning.
-                    self.assignment = replace(self.assignment, attempt='closed-stderr')
+                if case in (*orphan_cases, 'stderr closed'):
+                    self.assignment = replace(self.assignment, attempt=case.replace(' ', '-'))
                     expected_claim = retain_claim()
+                if case == 'stderr closed':
                     rows = [replace(booking, trial=replace(budget, trial_id=expected_claim.reference.claim_id))]
                     errors = ClosedStderr()
                 with book.transaction() as state:
@@ -982,10 +1018,10 @@ class HanaGpuPlacementTests(CostFixture):
                         warning, = errors.getvalue().splitlines()
                         self.assertIn('fixture reconcile start failed', warning)
                     self.assertEqual(starts, [expected_start] * start_count)
-                    if case == 'closed':
+                    if case in (*orphan_cases, 'closed'):
                         self.assertFalse(evidence.cleanup_claims)
                         self.assertEqual(evidence.eligibility, placement.AllowedHost())
-                        self.assertFalse(adapter.gpu_claim_pending(destination.target, claim))
+                        self.assertFalse(adapter.gpu_claim_pending(destination.target, expected_claim.reference.claim_id))
                     else:
                         self.assertEqual(evidence.cleanup_claims, (expected_claim,))
                         self.assertEqual(evidence.eligibility, placement.TemporaryExclusion('busy'))

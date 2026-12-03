@@ -83,7 +83,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         self.assertIn("source account is unclear", result.stderr)
         self.assertEqual(trace, [])
 
-    def test_herdr_resume_uses_group_account_and_last_real_transcript_model(self) -> None:
+    def test_herdr_resume_uses_group_account_and_configured_model(self) -> None:
         self.write_agent_config(director="sonnet:high")
         directory = self.prepare_unit_account("claude3")
         prior = self.root / "prior-session"
@@ -100,7 +100,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         result = self.successful("alpha", "--plan", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
         self.assertIn("herdr session attach agents, workspace build-followups, tab alpha", result.stdout)
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(directory))
-        self.assertEqual(self.agent_arguments()[:4], ["--model", "opus", "--effort", "high"])
+        self.assertEqual(self.agent_arguments()[:4], ["--model", "sonnet", "--effort", "high"])
         self.assertIn(["--session", "alpha", "server", "stop"], self.herdr_calls())
 
     def test_herdr_resume_without_transcript_uses_director_model(self) -> None:
@@ -185,7 +185,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
             "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior), "--account", "claude3")
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(directory))
 
-    def test_manual_unit_resume_keeps_its_recorded_model_despite_changed_director_configuration(self) -> None:
+    def test_manual_unit_resume_uses_changed_director_configuration(self) -> None:
         self.write_agent_config(director="sonnet:high")
         directory = self.prepare_unit_account("claude3")
         self.persist_unit_account(directory, session="alpha", model="opus")
@@ -194,7 +194,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         _ = self.successful("alpha", "--plan", "docs/plans/given.md",
             "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
         arguments = self.agent_arguments()
-        self.assertEqual(arguments[arguments.index("--model") + 1], "opus")
+        self.assertEqual(arguments[arguments.index("--model") + 1], "sonnet")
 
     def test_resume_autocompact_is_recorded_and_passed_to_claude(self) -> None:
         self.write_agent_config()
@@ -247,11 +247,10 @@ class AddUnitAccountsTests(AddUnitTestCase):
         self.assertEqual(self.servers_started(), [])
         self.assertFalse((Path(self.env["HOME"]) / ".local/state/unit-launch").exists())
 
-    def test_unit_resume_uses_its_pane_account_instead_of_the_current_group(self) -> None:
-        """A conversation stays on its launch account unless explicitly moved."""
+    def test_unit_resume_uses_its_group_account_instead_of_its_pane_account(self) -> None:
         old = self.prepare_unit_account("claude2")
         caller = self.prepare_unit_account("claude3")
-        _ = self.prepare_unit_account("claude1")
+        selected = self.prepare_unit_account("claude1")
         self.env["CLAUDE_CONFIG_DIR"] = str(caller)
         self.persist_unit_account(old, session="alpha")
         prior = self.root / "prior-session"
@@ -263,8 +262,8 @@ class AddUnitAccountsTests(AddUnitTestCase):
             code = add_unit.main(["--production", self.production_name, "alpha", "--plan", "docs/plans/given.md",
                 "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior)])
         self.assertEqual(code, 0)
-        prepared.assert_any_call("claude2", resume=True)
-        self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(old))
+        prepared.assert_any_call("claude1", resume=True)
+        self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(selected))
         self.assertIn("--resume 62ccbd64-f22e-5647-b20e-7899aa39d766", self.launch_command())
 
     def test_unit_resume_without_recorded_account_uses_configured_units(self) -> None:
@@ -304,7 +303,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         self.assertEqual(self.repository_state(), before)
         self.assertEqual(self.servers_started(), [])
 
-    def test_resumed_unit_uses_its_recorded_model_despite_a_different_director_configuration(self) -> None:
+    def test_resumed_unit_uses_director_configuration_over_the_requested_model(self) -> None:
         self.write_agent_config(director="sonnet:high")
         directory = self.prepare_unit_account("claude3")
         prior = self.root / "prior-session"
@@ -312,7 +311,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         _ = self.successful("alpha", "--plan", "docs/plans/given.md",
             "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior), "--account", "claude3", "--model", "opus")
         arguments = self.agent_arguments()
-        self.assertEqual(arguments[arguments.index("--model") + 1], "opus")
+        self.assertEqual(arguments[arguments.index("--model") + 1], "sonnet")
         self.assertNotIn(str(directory), self.launch_command())
 
     def test_unit_resume_refuses_account_that_differs_from_configured_units(self) -> None:
@@ -384,10 +383,14 @@ class AddUnitAccountsTests(AddUnitTestCase):
         _ = self.successful("alpha", "--plan", "docs/plans/given.md")
         self.assert_director_flags("sonnet", "xhigh")
 
-    def test_director_row_without_effort_uses_claude_default(self) -> None:
+    def test_director_row_without_effort_refuses_the_launch(self) -> None:
         self.write_agent_config(director="opus")
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md")
-        self.assert_director_flags("opus", None)
+        document = self.doc.read_text()
+        head = self.git("rev-parse", "HEAD")
+        result = self.cli("alpha", "--plan", "docs/plans/given.md")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stderr.strip(), f"add_unit: ERROR: {self.agent_config}: production.director: missing effort")
+        self.assert_no_launch_change(document, head)
 
     def test_codex_director_refused_before_any_change(self) -> None:
         self.write_agent_config(family="codex")

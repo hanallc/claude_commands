@@ -158,7 +158,7 @@ class NativeRuntimeIdentityTests(StaffCommandTestCase):
                 self.assertNotIn("unit_type", decoded.unknown_fields)
                 self.assertEqual(staff.unit_command(decoded), f"/unit:{unit_type}")
 
-    def test_set_code_mode_marks_directors_and_round_trips(self) -> None:
+    def test_code_mode_mark_sets_clears_and_round_trips(self) -> None:
         runner, unit, worker = self.tree()
         producer = fixture_member("producer", name="code-mode-producer")
         for row in (unit, runner):
@@ -170,10 +170,17 @@ class NativeRuntimeIdentityTests(StaffCommandTestCase):
                 self.assertEqual(staff.StaffRow.from_json(marked.to_json()), marked)
                 self.assertEqual(staff.authority_snapshot().by_id(row.id), marked)
                 self.assertEqual(staff.set_code_mode(row.id), marked)
+                cleared = staff.clear_code_mode(row.id)
+                self.assertEqual(cleared.code_mode, staff.NoCodeMode())
+                self.assertNotIn("code_mode", cleared.to_json())
+                self.assertEqual(staff.authority_snapshot().by_id(row.id), cleared)
+                self.assertEqual(staff.clear_code_mode(row.id), cleared)
         for row in (producer, worker):
             with self.subTest(kind=row.kind):
                 with self.assertRaises(staff.StaffRefused):
                     _ = staff.set_code_mode(row.id)
+                with self.assertRaisesRegex(staff.StaffRefused, "clear-code-mode requires a unit or showrunner"):
+                    _ = staff.clear_code_mode(row.id)
                 with self.assertRaisesRegex(staff.StaffRefused, "cannot hold code_mode"):
                     _ = replace(row, code_mode=staff.CodeMode()).to_json()
         for row, value in ((unit, False), (unit, "yes"), (runner, False), (producer, True), (worker, True)):
@@ -863,6 +870,27 @@ class StaffTests(StaffCommandTestCase):
         path = production_lifecycle.wrap_branch_path(unit)
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({**production_lifecycle.wrap_branch_facts(unit), "branch": branch}))
+
+    def test_record_start_clears_only_the_exit_for_the_matching_session_and_generation(self) -> None:
+        runner = fixture_member("showrunner", name="runner")
+        unit = fixture_member("unit", name="started", parent=runner.id)
+        older_exit = staff.Exited("2000-01-01T00:00:00+00:00", "operator", "fixture")
+        later_exit = staff.Exited("2099-01-01T00:00:00+00:00", "operator", "fixture")
+        pid = os.getpid()
+        started = session_records.process_start(pid)
+        assert started
+        generation = staff.SessionProcessGeneration(pid, started)
+        proof = staff.ProvedSessionStart(unit.id, unit.current_session, generation)
+        held = staff.set_hold(unit.id, older_exit)
+        for stale in (replace(proof, native_id=staff.native_id(fixture_runtime_id("other session"))),
+                      replace(proof, process_generation=replace(generation, start="another generation"))):
+            staff.record_start(stale)
+            self.assertEqual(staff.by_id(unit.id), held)
+        staff.record_start(proof)
+        self.assertEqual(staff.by_id(unit.id), replace(held, exited=staff.Active()))
+        newer_hold = staff.set_hold(unit.id, later_exit)
+        staff.record_start(proof)
+        self.assertEqual(staff.by_id(unit.id), newer_hold)
 
     def test_local_producer_pause_writes_under_the_receiving_pause_lock(self) -> None:
         producer = fixture_member("producer", name="planner", worktree=staff.PresentWorktree("natedev", self.root))
@@ -2556,6 +2584,8 @@ class StaffTests(StaffCommandTestCase):
                               "--runtime-id", fixture_runtime_id("cli-sdlc"))
         showrunner = staff.by_path("sdlc")
         assert showrunner is not None
+        _ = staff.set_code_mode(showrunner.id)
+        self.assertEqual(self.assert_rerun("clear-code-mode", showrunner.id), showrunner.to_json())
         _ = self.assert_rerun("ensure", "unit", "--name", "models", "--parent", showrunner.id,
                               "--runtime-id", fixture_runtime_id("cli-models"))
         unit = staff.by_path("sdlc/models")

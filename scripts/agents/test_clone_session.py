@@ -10,14 +10,14 @@ from pathlib import Path
 from typing import Literal, cast, final, override
 from unittest.mock import ANY, Mock, call, patch
 
-from scripts.accounts import accounts
 from scripts.agents import member_account, pane_record, restart, shutdown, shutdown_record, stop_resume
 from scripts.herdr import herdr, pane_launch
 from scripts.lib import conf, copy_record, models_registry, scratch, session_folder
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import roster, send, sessions
+from scripts.message.review_hold import SessionMessageKind
 from scripts.production import broadcast, staff
-from scripts.production.staff_test_support import StaffTestCase
+from scripts.production.staff_test_support import StaffTestCase, create_staff_launch_claude_account
 from scripts.review_links import review_submissions
 
 SOURCE = "019b3a40-4250-7000-8000-000000000201"
@@ -248,11 +248,12 @@ class CloneCommandTests(StaffTestCase):
                     self.assertEqual(fork_settings, expected)
 
     def assert_producer_resume(self, name: str, model: str, effort: str) -> None:
-        home = self.clone_scratch / ".claude4"
+        home = Path.home() / ".claude2"
+        create_staff_launch_claude_account("claude2", "clone-fixture@example.invalid")
 
         def start(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, label: str, _message: str, *,
                   configuration: models_registry.LaunchModelConfiguration) -> sessions.LiveSessionProcess:
-            self.assertEqual((tab.pane_id, tab.session_id, label), (FORK_PANE, FORK, "claude4"))
+            self.assertEqual((tab.pane_id, tab.session_id, label), (FORK_PANE, FORK, "claude2"))
             self.assertEqual(entry["cwd"], str(self.folder))
             self.assertEqual(entry["environment"]["CLAUDE_CONFIG_DIR"], str(home))
             environment = configuration.environment({**os.environ, **entry["environment"]})
@@ -266,7 +267,6 @@ class CloneCommandTests(StaffTestCase):
         with (patch.object(self.client, "panes", return_value=[]),
               patch.object(self.client, "producer_row_tab", return_value=herdr.ExistingPane(FORK_PANE, "fixture-terminal")),
               patch.object(self.client, "retitle", return_value=True),
-              patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude4", home)),
               patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
               patch.object(stop_resume, "_resume_liveness", return_value=sessions.SessionNotLive()),
               patch.object(stop_resume, "_start_session", side_effect=start) as launch,
@@ -306,8 +306,8 @@ class CloneCommandTests(StaffTestCase):
             self.assertEqual(broadcast.main(["--here", "--from", "nate", "--producers", "Review update."]), 0)
         message = "Review update.\n\nSent directly to producers on this machine; do not pass it on."
         self.assertCountEqual(deliver.call_args_list, [
-            call(f"session:{producer.current_session}", "nate", message, "--here"),
-            call(f"session:{clone.current_session}", "nate", message, "--here"),
+            call(f"session:{producer.current_session}", "nate", message, SessionMessageKind.ORDINARY, "--here"),
+            call(f"session:{clone.current_session}", "nate", message, SessionMessageKind.ORDINARY, "--here"),
         ])
 
     def test_new_item_offers_a_producer_clone(self) -> None:
