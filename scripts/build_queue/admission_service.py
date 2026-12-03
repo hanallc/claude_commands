@@ -2261,16 +2261,17 @@ def is_hana_gpu_destination(destination: placement.PlacementDestination) -> bool
 
 def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: int,
                       evidence: placement.HostEvidence | placement.EvidenceNeeded, *,
-                      earlier_claim_ids: Iterable[str] = ()) -> placement.HostEligibility:
-    """Count grants and claims after excluding earlier steps of the requesting run."""
+                      earlier_grant_ids: Iterable[str] = ()) -> placement.HostEligibility:
+    """Exclude earlier grants and count every provider claim."""
     claims = dict(grants)
+    for grant_id in claims.keys() & earlier_grant_ids:
+        del claims[grant_id]
     if isinstance(evidence, placement.FreshHostEvidence):
         for claim in (*evidence.claims, *evidence.cleanup_claims):
-            _ = claims.setdefault(claim.reference.claim_id, UNPINNED)
+            claim_id = claim.reference.claim_id
+            _ = claims.setdefault(claim_id, grants.get(claim_id, UNPINNED))
     if isinstance(evidence, placement.HanaGpuHostEvidence):
         claims.update(evidence.claim_regions)
-    for claim_id in claims.keys() & earlier_claim_ids:
-        del claims[claim_id]
     if len(claims) >= slots:
         return placement.TemporaryExclusion("busy")
     if not isinstance(region, Pinned):
@@ -7837,7 +7838,7 @@ done
                     evidence = (self.host_evidence(gpu_key) if gpu_key is not None else
                         placement.EvidenceNeeded(placement.TARGET_READING_UNAVAILABLE))
                     capacity = hana_gpu_capacity(request.constraints.hana_gpu_region, gpu_grants, policy.gpu_tests.slots,
-                        evidence, earlier_claim_ids=self._earlier_hana_gpu_claim_ids(request, evidence))
+                        evidence, earlier_grant_ids=self._earlier_hana_gpu_grant_ids(request))
                     if not isinstance(capacity, placement.AllowedHost):
                         self.placement_eligibility[request.episode] = tuple(
                             replace(item, eligibility=capacity) if item.destination == destination else item
@@ -7890,22 +7891,19 @@ done
             if records.waiter_owner(row) in local_order], slots=tuple(self.slots.values()), cargo_folders=cargo_folders,
             pending_remote_starts=frozenset(pending_remote_starts), placement_candidates=named), deferred
 
-    def _earlier_hana_gpu_claim_ids(self, request: wire.PlacementRequest,
-                                   evidence: placement.HostEvidence | placement.EvidenceNeeded) -> frozenset[str]:
-        """Find earlier steps of the same live call that have no pending cleanup."""
+    def _earlier_hana_gpu_grant_ids(self, request: wire.PlacementRequest) -> frozenset[str]:
+        """Find grants for lower-numbered steps of the same live Verify call."""
         run, verify = request.run, request.identity.verify
         if not (isinstance(run, wire.RunIdentity) and isinstance(verify, records.VerifyCall) and self._run_alive(run)):
             return frozenset()
-        earlier = frozenset(placement.assigned_claim_reference(saved.assignment).claim_id
-            for saved in self.assignments.values()
-            if is_hana_gpu_destination(saved.assignment.destination)
-            and (submitted := self.placement_requests.get(saved.assignment.episode)) is not None
+        return frozenset(placement.assigned_claim_reference(saved.assignment).claim_id
+            for episode, key in self.current_assignments.items()
+            if (saved := self.assignments.get(key)) is not None and isinstance(saved.state, placement.CurrentAssignment)
+            and is_hana_gpu_destination(saved.assignment.destination)
+            and (submitted := self.placement_requests.get(episode)) is not None
             and submitted.run == run and isinstance(step := submitted.identity.verify, records.VerifyCall)
             and (step.verb, step.call, step.total) == (verify.verb, verify.call, verify.total)
             and step.position < verify.position)
-        if isinstance(evidence, placement.FreshHostEvidence):
-            earlier -= {claim.reference.claim_id for claim in evidence.cleanup_claims}
-        return earlier
 
     def _mac_assignment_allows_handoff(self, saved: records.SavedPlacementAssignment, scope: ClaimScope,
                                        purpose: placement.PlacementPurpose, keys: PlacementEvidenceKeys) -> bool:
