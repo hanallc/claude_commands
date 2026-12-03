@@ -1773,11 +1773,14 @@ def wait_reasons(result: records.AdmissionWaitSnapshot) -> tuple[str, ...]:
 
 def blocking_waiter_text(place: str, label: str, need_gib: float, phrase: str = "") -> str:
     """Show the blocking step's position and wait cause."""
-    if place == "behind #1":
+    from scripts.build_queue.admission_records import FREE_MEMORY_WAIT
+
+    head = place == "behind #1"
+    if head:
         label = f"head {label}"
-        if not phrase:
-            label += f" needs {need_gib:.1f} GiB"
-    if phrase:
+    if phrase == FREE_MEMORY_WAIT or (head and not phrase):
+        label += f" needs {need_gib:.1f} GiB"
+    elif phrase:
         label += f": {phrase}"
     return " · ".join(part for part in (place, label) if part)
 

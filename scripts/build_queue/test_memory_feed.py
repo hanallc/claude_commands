@@ -5700,6 +5700,39 @@ const refresh = createPageRefresh(tick);
                 self.assertEqual(row["reason"], expected)
                 self.assertIn(f"reason: {expected}", output.getvalue().split("; "))
 
+    def test_memory_blocker_after_a_granted_row_agrees_with_the_caller(self) -> None:
+        gib = admission_records.GIB
+        with AdmissionFixture() as fixture:
+            fixture.hold_starts()
+            now = fixture.clock.now()
+            first = fixture.request(need=gib, since=now - 2)
+            head = fixture.request(need=18 * gib, since=now - 1)
+            head = replace(head, identity=replace(head.identity, unit="compiler"))
+            follower = fixture.request(need=gib)
+            for request in (first, head, follower):
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+            fixture.free(15 * gib)
+            write_pressure_reading(fixture.root / "pressure")
+            with mock.patch.object(gate, "start_spacing_after", return_value=admission_records.NextStartAt(now)):
+                _ = fixture.run_pass()
+            self.assertIn(first.episode, fixture.server.reservations)
+            wait = fixture.server.waiters[follower.episode].last_reply
+            assert isinstance(wait, wire.Wait)
+            decoded = wire.parse_reply(wire.encode_reply(wait))
+            assert isinstance(decoded, wire.Wait)
+            view, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(view, wire.ViewReply)
+            with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(view.reading)),
+                  mock.patch.object(admission_client, "CLOCK", fixture.clock), redirect_stderr(io.StringIO()) as output):
+                page = memory_feed.reading()
+                admission_client.WaitOutput()(decoded)
+            expected = "behind #2 · compiler: nextest needs 18.0 GiB"
+            row, = (row for row in page["waiters"] if row["pid"] == follower.owner.pid)
+            with self.subTest(display="Builds"):
+                self.assertEqual(row["reason"], expected)
+            with self.subTest(display="caller"):
+                self.assertIn(f"reason: {expected}", output.getvalue().split("; "))
+
     def test_verify_wait_at_the_natedev_limit_keeps_its_mac_route(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate
         from scripts.mac_test import eligibility

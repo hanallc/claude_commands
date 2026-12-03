@@ -4651,6 +4651,60 @@ class ProcessRunEvidenceTests(unittest.TestCase):
 
 
 class ReplyPublicationTests(unittest.TestCase):
+    def test_a_move_publishes_wait_reasons_in_the_new_order(self) -> None:
+        from scripts.build_queue.test_queue_order import move_line
+
+        with AdmissionFixture() as fixture:
+            _ = fixture.occupy_host()
+            fixture.free(0)
+            first = fixture.request(since=fixture.clock.now() - 1)
+            second = fixture.request()
+            for request in (first, second):
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+            line = move_line(fixture)
+            moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "swap-blocker", line.members[1].row_id, line.revision, wire.QueueHeadDrop()))
+            assert isinstance(moved, wire.QueueMoved)
+            view, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(view, wire.ViewReply)
+            head, follower = view.reading.view.waiting
+            self.assertEqual((head.pid, follower.pid), (second.owner.pid, first.owner.pid))
+            assert isinstance(head.reason, records.HeadAdmissionStatus), head.reason
+            self.assertIsInstance(head.reason.cause, records.NeedsMemory)
+            self.assertEqual(records.reason_phrase(follower.reason, (head, follower)), "behind #1")
+            wait = fixture.server.waiters[first.episode].last_reply
+            assert isinstance(wait, wire.Wait)
+            order = wait.snapshot.decision.order_hold
+            assert isinstance(order, records.HeldBehindHead), order
+            self.assertEqual(order.waiter["pid"], second.owner.pid)
+
+    def test_a_granted_cargo_folder_step_stops_being_a_queue_blocker(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_cargo_request
+
+        with PlacementFixture() as fixture:
+            fixture.hold_starts()
+            folder = placement.CargoFolder(fixture.root / "target")
+            first = local_cargo_request(fixture)
+            second = replace(local_cargo_request(fixture), since=first.since + 1)
+            for request in (first, second):
+                request = replace(request, constraints=replace(request.constraints, cargo_folder=folder))
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.PlacementWait)
+            write_pressure_reading(fixture.root / "pressure")
+            with mock.patch.object(gate, "start_spacing_after", return_value=records.NextStartAt(fixture.clock.now())):
+                _ = fixture.run_pass()
+            self.assertIn(first.episode, fixture.server.reservations)
+            wait = fixture.server.waiters[second.episode].last_reply
+            assert isinstance(wait, wire.Wait)
+            self.assertEqual(wait.text, placement.CARGO_FOLDER_WAIT_REASON)
+            self.assertIsInstance(wait.snapshot.holder, records.NoHolder)
+            self.assertIsInstance(wait.snapshot.decision.order_hold, records.NoOrderHold)
+
+            view, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(view, wire.ViewReply)
+            row, = (row for row in view.reading.view.waiting if row.pid == second.owner.pid)
+            cause = row.reason.cause if isinstance(row.reason, records.HeadAdmissionStatus) else row.reason
+            self.assertIsInstance(cause, placement.CargoFolderWait)
+
     def test_a_stale_drop_up_survives_a_kept_place_before_its_left_neighbor(self) -> None:
         from scripts.build_queue.test_queue_order import move_line
 

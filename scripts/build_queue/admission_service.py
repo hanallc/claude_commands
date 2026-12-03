@@ -4895,7 +4895,7 @@ class AdmissionServer:
         self._settle_attempt_reports(evidence_keys)
         remote_start_hold_seconds = self.configuration.remote_start_hold_seconds
         self._prepare_placements(evidence_keys, remote_start_hold_seconds)
-        self.local_holds = local_holds = self._local_hold_reasons()
+        self.local_holds = self._local_hold_reasons()
         held_owners = self._held_owners()
         self._mark_gpu_claims()
         captured = self._inputs(config, self.configuration.progress_profile_rank, self.configuration.peak_history_share_percent,
@@ -4924,15 +4924,6 @@ class AdmissionServer:
         self.last_cloud_waiters = tuple(waiting for _, waiting in cloud_waiters
                                         if self.waiters.get(waiting.request.episode) is waiting)
         by_owner = {records.waiter_owner(waiting.row): episode for episode, waiting in self.waiters.items()}
-        decisions = {decision.owner: decision for decision in result.rows}
-        head = result.policy.queued_head
-        head_label, head_need = "", 0
-        if isinstance(head, gate.QueuedHead):
-            head_owner = records.waiter_owner(head.waiter)
-            head_label = wait_line_name(self.waiters[by_owner[head_owner]])
-            head_reason = decisions[head_owner].reason
-            if isinstance(head_reason, records.HeadAdmissionStatus) and isinstance(head_reason.cause, records.NeedsMemory):
-                head_need = head.waiter["need"]
         starts = [row for row in result.rows if isinstance(row.admission, gate.ProposedAdmission)]
         # Each decision records room before its start. The loan comes from runs active before the pass.
         loan = None
@@ -4963,38 +4954,13 @@ class AdmissionServer:
             self._admit([waiting], config, self.configuration.peak_history_share_percent,
                         cargo_folder=cargo_folder, verify_slots=verify_slots,
                         room=decision.decision.room.room if loan is not None else None, loan=loan)
+        self.last_result = self._waits_after_starts(result, inputs) if starts else result
         self.persist()
         full_order = self._full_queue_order(captured.ranked_waiters)
         visible_order = self._visible_queue_order(full_order)
         published = self._project_replies(full_order)
         assert isinstance(published, PublishedReplies)
-        waiting_steps = published.view.reading.view.waiting
-        positions = published.wait_positions
-        for owner, position in positions.items():
-            episode = by_owner.get(owner, "")
-            waiting = self.waiters.get(episode)
-            if waiting is None:
-                continue
-            if (entry := decisions.get(owner)) is not None:
-                reason, decision, holder = entry.reason, entry.decision, entry.holder
-                label = head_label
-            elif (held_reason := local_holds.get(episode)) is not None:
-                reason, holder = held_reason, records.NoHolder()
-                decision = records.AdmissionDecision("hold", waiting.row["need"], 0, 0, 0, free_passes=False)
-                label = ""
-            else:
-                continue
-            cause = reason.cause if isinstance(reason, records.HeadAdmissionStatus) else reason
-            order = decision.order_hold
-            blocker = (positions.get(records.waiter_owner(order.waiter), 0)
-                       if isinstance(cause, records.BehindHead) and isinstance(order, records.HeldBehindHead) else 0)
-            text = f"behind #{blocker}" if blocker else reason_phrase(reason, waiting_steps)
-            blocker_phrase = records.blocking_wait_phrase(waiting_steps[blocker - 1].reason, waiting_steps) if blocker else ""
-            reply = wire.Wait(reason, position, label, text,
-                self._wait_snapshot(waiting, decision, inputs, config, reason, holder, head_label, head_need, blocker_phrase))
-            if waiting.last_reply != reply or inputs.now - waiting.last_sent >= config.wait_reply_seconds:
-                self._deliver(waiting, reply)
-                waiting.last_reply, waiting.last_sent = reply, inputs.now
+        self._send_local_waits(published, inputs, self.last_result, config)
         self._publish_replies(published, placement_keys=evidence_keys)
         interval = (config.waiting_pass_seconds if self.waiters or any(self._placement_waiting(request)
                     for request in self.placement_requests.values()) else config.running_pass_seconds)
@@ -5017,6 +4983,72 @@ class AdmissionServer:
         if not isinstance(self.system_reader, NoSystemReader):
             self.system_reader.update(self._reading_plan(config))
         return result
+
+    def _waits_after_starts(self, result: gate.PassResult, inputs: records.QueueInputs) -> gate.PassResult:
+        """Use the current state to explain waits after the grants."""
+        waiting_owners = {records.waiter_owner(waiting.row) for waiting in self.waiters.values()}
+        occupied_folders = self._occupied_local_cargo_folders()
+        rows: list[gate.PassRow] = []
+        for row in result.rows:
+            reason = row.reason
+            cause = reason.cause if isinstance(reason, records.HeadAdmissionStatus) else reason
+            order = row.decision.order_hold
+            if (isinstance(cause, records.BehindHead) and isinstance(order, records.HeldBehindHead)
+                    and records.waiter_owner(order.waiter) not in waiting_owners):
+                decision = replace(row.decision, order_hold=records.NoOrderHold())
+                folder = inputs.cargo_folders.get(row.owner)
+                cause = placement.CargoFolderWait() if folder in occupied_folders else records.ReadyForAdmission()
+                reason = (replace(reason, cause=cause, decision=decision)
+                          if isinstance(reason, records.HeadAdmissionStatus) else cause)
+                row = replace(row, decision=decision, reason=reason, holder=records.NoHolder())
+            rows.append(row)
+        return replace(result, rows=tuple(rows))
+
+    def _send_local_waits(self, published: PublishedReplies, inputs: records.QueueInputs,
+                          result: gate.PassResult, config: records.MemoryConfig) -> None:
+        waiting_steps = published.view.reading.view.waiting
+        positions = published.wait_positions
+        waiters = {records.waiter_owner(waiting.row): waiting for waiting in self.waiters.values()}
+        decisions = {entry.owner: entry for entry in result.rows}
+        head = result.policy.queued_head
+        head_label, head_need = "", 0
+        if isinstance(head, gate.QueuedHead):
+            head_owner = records.waiter_owner(head.waiter)
+            if (head_waiter := waiters.get(head_owner)) is not None:
+                head_label = wait_line_name(head_waiter)
+                head_reason = decisions[head_owner].reason
+                if isinstance(head_reason, records.HeadAdmissionStatus) and isinstance(head_reason.cause, records.NeedsMemory):
+                    head_need = head.waiter["need"]
+        for owner, position in positions.items():
+            waiting = waiters.get(owner)
+            if waiting is None or self.waiters.get(waiting.request.episode) is not waiting:
+                continue
+            if (entry := decisions.get(owner)) is not None:
+                reason, decision, holder = entry.reason, entry.decision, entry.holder
+                label = head_label
+            elif (held_reason := self.local_holds.get(waiting.request.episode)) is not None:
+                reason, holder = held_reason, records.NoHolder()
+                decision = records.AdmissionDecision("hold", waiting.row["need"], 0, 0, 0, free_passes=False)
+                label = ""
+            else:
+                continue
+            cause = reason.cause if isinstance(reason, records.HeadAdmissionStatus) else reason
+            order = decision.order_hold
+            blocker_phrase = ""
+            text = reason_phrase(reason, waiting_steps)
+            if isinstance(cause, records.BehindHead) and isinstance(order, records.HeldBehindHead):
+                blocker_owner = records.waiter_owner(order.waiter)
+                if blocker_owner in waiters and (blocker := decisions.get(blocker_owner)) is not None:
+                    if blocker_position := positions.get(blocker_owner):
+                        text = f"behind #{blocker_position}"
+                    blocker_phrase = records.blocking_wait_phrase(blocker.reason, waiting_steps)
+                    if text == "behind #1" and blocker_phrase == records.FREE_MEMORY_WAIT:
+                        blocker_phrase = ""
+            reply = wire.Wait(reason, position, label, text,
+                self._wait_snapshot(waiting, decision, inputs, config, reason, holder, head_label, head_need, blocker_phrase))
+            if waiting.last_reply != reply or inputs.now - waiting.last_sent >= config.wait_reply_seconds:
+                self._deliver(waiting, reply)
+                waiting.last_reply, waiting.last_sent = reply, inputs.now
 
     def _register_cloud_group(self, place: wire.CloudPlace, group: status_wire.CloudGroup, identity: wire.Identity
                               ) -> wire.Refused | None:
@@ -5401,7 +5433,9 @@ class AdmissionServer:
             reservations.append(row)
         return records.LocalAdmissionOccupancy(tuple(reservations), self._verify_run_owners())
 
-    def _project_replies(self, full_order: list[tuple[Path, records.RankedWaiter]]) -> PublishedReplies | NoPass:
+    def _project_replies(self, full_order: list[tuple[Path, records.RankedWaiter]], *,
+                         local_reading: records.QueueRead | None = None,
+                         moved_line: records.QueueMoveLine | None = None) -> PublishedReplies | NoPass:
         if (not isinstance(self.configuration, gate.UsableAdmissionConfiguration)
                 or not isinstance(self.last_inputs, records.QueueInputs)
                 or not isinstance(self.last_policy, records.AdmissionPolicy)
@@ -5409,9 +5443,10 @@ class AdmissionServer:
             return NoPass()
         hidden = self._hidden_speculative_waits()
         ordered = self._published_queue_order(self._visible_queue_order(full_order), hidden)
-        reading = replace(gate.queue_read_from_pass(self.last_inputs, self.last_policy, self.last_result),
-                          diagnostics=self.last_diagnostics)
-        if (isinstance(self.trace_policy, memory_trace.MemoryTracePolicy)
+        if local_reading is None:
+            local_reading = gate.queue_read_from_pass(self.last_inputs, self.last_policy, self.last_result)
+        reading = replace(local_reading, diagnostics=self.last_diagnostics)
+        if (moved_line is None and isinstance(self.trace_policy, memory_trace.MemoryTracePolicy)
                 and isinstance(self.system_reader, OperatingSystemReader)):
             self.system_reader.record_trace_reserves(reading.explanation)
         local = {path: replace(step, verify=row.get("verify", step.verify))
@@ -5462,14 +5497,21 @@ class AdmissionServer:
                 took_place=took_place, what=row.get("what", "")))
         reading = replace(reading, ordered=ordered, view=replace(reading.view, waiting=tuple(visible)))
         reading = self._placement_reading(reading)
-        move_line = self._current_move_line(reading.ordered, self._movable_wait_ids() - hidden)
+        move_line = moved_line if moved_line is not None else self._current_move_line(
+            reading.ordered, self._movable_wait_ids() - hidden)
         reading = replace(reading, view=replace(reading.view, move_line=move_line))
         remaining_cloud = (waiting for waiting in self.last_cloud_waiters
                            if self.waiters.get(waiting.request.episode) is waiting)
         reading = replace(self._cloud_reading(reading, self.configuration, remaining_cloud),
                           held_places=numbered_kept(self.held_places, move_line))
-        explain = wire.ExplainReply(reading.explanation, self.last_diagnostics)
         occupancy = self._local_occupancy(self.last_inputs)
+        if moved_line is not None and isinstance(self.published, PublishedReplies):
+            previous = self.published.view.reading
+            # New grants can still have a place in the move line until the next pass.
+            reading = replace(reading, view=replace(reading.view, running=previous.view.running),
+                explanation=replace(reading.explanation, running=previous.explanation.running,
+                                    totals=previous.explanation.totals))
+        explain = wire.ExplainReply(reading.explanation, self.last_diagnostics)
         view = wire.ViewReply(replace(reading, explanation=replace(reading.explanation, local_occupancy=occupancy)))
         view_bytes = wire.encode_reply(view).encode()
         waits = self.published.placement_waits if isinstance(self.published, PublishedReplies) else {}
@@ -9567,7 +9609,8 @@ done
         self.pass_stale = True
         self._schedule_pass()
         self.persist()
-        self._publish_moved_queue(line, reply.line)
+        if line != reply.line:
+            self._publish_moved_queue(full_order, reply.line)
         return [reply]
 
     @staticmethod
@@ -9577,26 +9620,39 @@ done
         print(f"memory admission: queue move {request.request_id!r} refused for {request.row_id!r}: "
               + f"{reason} ({revisions})", file=sys.stderr)
 
-    def _publish_moved_queue(self, previous: records.QueueMoveLine, line: records.QueueMoveLine) -> None:
-        published = self.published
-        if previous == line or not isinstance(published, PublishedReplies):
+    def _publish_moved_queue(self, full_order: list[tuple[Path, records.RankedWaiter]],
+                             line: records.QueueMoveLine) -> None:
+        if (not isinstance(self.published, PublishedReplies)
+                or not isinstance(self.configuration, gate.UsableAdmissionConfiguration)
+                or not isinstance(self.last_inputs, records.QueueInputs)
+                or not isinstance(self.last_policy, records.AdmissionPolicy)):
             return
-        reading = published.view.reading
-        if reading.view.move_line != previous:
-            published.placement_waits.clear()
-            return
-        by_id = {row[1].get("move_id", ""): (row, step)
-                 for row, step in zip(reading.ordered, reading.view.waiting, strict=True)}
-        pairs = [by_id[member.row_id] for member in line.members]
-        ordered = [row for row, _ in pairs]
-        waiting = tuple(step for _, step in pairs)
-        reading = replace(reading, ordered=ordered, view=replace(reading.view, waiting=waiting, move_line=line))
-        reading = replace(reading, held_places=numbered_kept(reading.held_places, line))
-        wait_positions = {records.waiter_owner(row): position for position, (_, row) in enumerate(ordered, 1)
-                          if records.waiter_owner(row) in published.wait_positions}
-        view = wire.ViewReply(reading)
-        self._publish_replies(replace(published, view=view, wait_positions=wait_positions, placement_waits={},
-                                      view_bytes=wire.encode_reply(view).encode(), mine_bytes=b""))
+        by_id = {row_id: (path, row) for path, row in full_order if (row_id := row.get("move_id"))}
+        full_order = [by_id[row_id] for row_id in self.move_revision.full_order if row_id in by_id]
+        waiting_owners = {records.waiter_owner(waiting.row) for waiting in self.waiters.values()}
+        inputs = gate.inputs_after_reservations_end(self.last_inputs, self._live_reservation_ids())
+        ordered = [(path, row) for path, row in full_order
+                   if (owner := records.waiter_owner(row)) in waiting_owners and owner in inputs.waiter_orders]
+        occupied = self._local_occupancy(inputs)
+        captured = {row.get("reservation_id") for row in inputs.reservations}
+        grants: list[tuple[records.Reservation, records.StepMemory]] = [
+            (row, records.PromisedMemory(row["need"])) for row in occupied.reservations
+            if row.get("reservation_id") not in captured]
+        if grants:
+            readings = gate.QueueSnapshotReadings({}, {}, inputs.host, inputs.pressure, self.spacing, [],
+                                                   policy=self.last_policy)
+            added = gate.build_queue_inputs([], grants, readings, inputs.now)
+            inputs = replace(inputs, running=(*inputs.running, *added.running),
+                             reservations=(*inputs.reservations, *added.reservations))
+        inputs = replace(inputs, ordered=ordered, spacing=self.spacing, slots=tuple(self.slots.values()),
+                         now=self.clock.now(), occupied_cargo_folders=self._occupied_local_cargo_folders(),
+                         verify_run_owners=occupied.verify_run_owners, blockers_for=frozenset())
+        result = gate.admission_pass(inputs, inputs.now, self.last_policy)
+        reading = gate.queue_read_from_pass(inputs, self.last_policy, result)
+        published = self._project_replies(full_order, local_reading=reading, moved_line=line)
+        assert isinstance(published, PublishedReplies)
+        self._send_local_waits(published, inputs, result, self.configuration.config)
+        self._publish_replies(replace(published, placement_waits={}))
 
     def _move_destination(self, request: wire.QueueMoveRequest | wire.QueueUndoRequest, revision: QueueMoveRevision
                           ) -> tuple[wire.QueueMoved, QueueAnchor] | wire.QueueMoveConflict:
