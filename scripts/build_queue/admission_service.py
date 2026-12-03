@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, override
 
 from scripts.alerts import switch
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, command_daily_limit
-from scripts.aws_target.gate_pin import NO_PIN, GatePin, command_pin
+from scripts.aws_target.gate_pin import NO_PIN, UNPINNED, GatePin, PinValue, Pinned, command_pin
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue import snapshot_codec as codec
@@ -2255,11 +2255,40 @@ def repeated_refusal(previous: placement.HostEvidence | None, evidence: placemen
             and replace(previous, observed_at=evidence.observed_at) == evidence)
 
 
+def is_hana_gpu_destination(destination: placement.PlacementDestination) -> bool:
+    return destination.provider == "ssh" and destination.target == "hana-gpu"
+
+
+def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: int,
+                      evidence: placement.HostEvidence | placement.EvidenceNeeded) -> placement.HostEligibility:
+    """Count grants before claim creation and keep slots for claims with pending cleanup."""
+    claims = dict(grants)
+    if isinstance(evidence, placement.FreshHostEvidence):
+        for claim in (*evidence.claims, *evidence.cleanup_claims):
+            _ = claims.setdefault(claim.reference.claim_id, UNPINNED)
+    if isinstance(evidence, placement.HanaGpuHostEvidence):
+        claims.update(evidence.claim_regions)
+    if len(claims) >= slots:
+        return placement.TemporaryExclusion("busy")
+    if not isinstance(region, Pinned):
+        return placement.AllowedHost()
+
+    try:
+        settings = replace(_provider_configuration().read("cloud_gate"), repository_allowed=True)
+        region_limit = settings.whole("hana_gpu_runs_per_region")
+    except (OSError, conf.Unusable) as error:
+        return placement.EvidenceNeeded(str(error))
+    if sum(held == region for held in claims.values()) >= region_limit:
+        return placement.TemporaryExclusion("busy")
+    return placement.AllowedHost()
+
+
 def same_remote_resource(first: placement.PlacementDestination, second: placement.PlacementDestination) -> bool:
-    """Return whether two remote destinations share one target and an overlapping scope."""
+    """Check if the queue must grant these destinations one at a time."""
     from scripts.mac_test.mac_test import scopes_overlap
 
     return (first.provider == second.provider and first.target == second.target
+            and not is_hana_gpu_destination(first)
             and scopes_overlap(first.scope, second.scope, mac=first.provider == "mac"))
 
 
@@ -6996,6 +7025,8 @@ done
         """
         from scripts.mac_test.mac_test import scopes_overlap
 
+        if is_hana_gpu_destination(destination):
+            return allowed
         retained = tuple((attempt.provider, report.received_at) for attempt in self.assignments.values()
             for report in (attempt.terminal_report,)
             if isinstance(attempt.state, placement.ClosedAssignment)
@@ -7704,6 +7735,14 @@ done
             if (saved := self.assignments.get(key)) is not None
             and saved.assignment.destination.provider == "mac"
             and isinstance(self._assignment_state(saved, keys), placement.CurrentAssignment)]
+        gpu_grants: dict[str, PinValue] = {}
+        for episode, attempt_key in self.current_assignments.items():
+            saved = self.assignments.get(attempt_key)
+            if (saved is not None and isinstance(saved.state, placement.CurrentAssignment)
+                    and is_hana_gpu_destination(saved.assignment.destination)):
+                submitted = self.placement_requests.get(episode)
+                gpu_grants[placement.assigned_claim_reference(saved.assignment).claim_id] = (
+                    submitted.constraints.hana_gpu_region if submitted is not None else UNPINNED)
         removed: set[str] = set()
         pending_remote_starts = set(inputs.pending_remote_starts)
         cargo_folders = dict(inputs.cargo_folders)
@@ -7789,6 +7828,17 @@ done
                         and not self._mac_assignment_allows_handoff(saved, destination.scope, request.purpose, keys)
                         for saved in open_mac_assignments):
                     continue
+                hana_gpu = is_hana_gpu_destination(destination)
+                if hana_gpu:
+                    gpu_key = self.placement_host_keys.get((request.episode, destination))
+                    capacity = hana_gpu_capacity(request.constraints.hana_gpu_region, gpu_grants, policy.gpu_tests.slots,
+                        self.host_evidence(gpu_key) if gpu_key is not None else
+                        placement.EvidenceNeeded(placement.TARGET_READING_UNAVAILABLE))
+                    if not isinstance(capacity, placement.AllowedHost):
+                        self.placement_eligibility[request.episode] = tuple(
+                            replace(item, eligibility=capacity) if item.destination == destination else item
+                            for item in self.placement_eligibility[request.episode])
+                        continue
                 key = self.placement_host_keys.get((request.episode, destination)) if mac else None
                 floor = self._mac_key_floor(key) if key is not None else None
                 with self.mac_recovery_lock if mac else nullcontext():
@@ -7800,6 +7850,8 @@ done
                             for item in self.placement_eligibility[request.episode])
                         continue
                     assignment = self._new_assignment(request, destination, remote_start_hold_seconds)
+                if hana_gpu:
+                    gpu_grants[placement.assigned_claim_reference(assignment).claim_id] = request.constraints.hana_gpu_region
                 taken.append(destination)
                 if isinstance(request.purpose, placement.SpeculativeCopy):
                     held_copy_destinations.append(candidate.destination)
