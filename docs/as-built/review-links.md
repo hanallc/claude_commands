@@ -2617,7 +2617,9 @@ A step with two or more items shows **In parallel**. A note says the next item s
 The open item shows **this item**. A done item is dimmed. On a phone, the steps go down the page.
 `the_list.after_links` keeps an index of the After links of each List folder and reads again only the changed records.
 Linked items and Changes use the same table: 14 px text, 11 px column heads and small state badges.
-The item number is the link. The title follows it in plain text.
+The item number is the link. The title follows it.
+In Linked items, the type icon appears before the title. An item with no type has no icon or extra space.
+Hover over the icon or focus it with the keyboard to see the type name.
 State shows **✓ on main** under the badge when the item is Repaired, Delivered or Done, or was one of those before it closed.
 `the_list.reached_main` is the one rule for this mark.
 An open item that is not on main shows the date of its ETA; the date's title holds the full time, and a range shows its end.
