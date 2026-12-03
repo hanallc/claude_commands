@@ -177,7 +177,7 @@ Use `update_registration.py ask` without `--production` or `--unit`.
 Follow the question form and review in `commands/showrunner/question.md`.
 Your fixed staff ID owns the questions, their count, and the Questions page filter. Answers follow your current session.
 If nate answers in your session, close the question in the same turn with `update_registration.py answer --key <question key>`.
-If the question no longer applies, close it with `update_registration.py withdraw --key <question key>`.
+If the question no longer applies, run `the_list.py close --id L<n> --words "<reason>" --source <name>`.
 
 File an investigation with `investigation.py file --title "<one line>" --question "<full question>"` when nate asks you to find an answer.
 For usage analysis, use the report in `<producer_folder_root>/morty/tools/README.md`.

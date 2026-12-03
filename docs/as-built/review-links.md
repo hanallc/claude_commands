@@ -3310,12 +3310,16 @@ The asker or the item's producer can use `the_list close` on a **New** question 
 The asker or the item's producer can also close a **New** row when its exchange and source are closed without an answer.
 Only the asker can close a **Working** question to Nate.
 Clear the **Needs me** mark before you close a **Working** question.
+An unread reply stays unread when the question closes.
+To close a filed question that no longer applies, run `the_list.py close --id L<n> --words "<reason>" --source <name>`.
+Use one nonempty line for `--source`. Omit the clock time and the log separator ` — `.
 The command checks permission under the source and List locks.
 For an open source, one write withdraws the question and saves the closing words, List destination, caller, and `--source`.
 If that write fails, the List row stays open and Nate can still answer.
-If the source is already closed, a producer close saves the same details before filing.
+If the source is already closed, the command saves the same details before filing.
 After the source write, ordinary filing or a retry saves the closed exchange and the closing words together.
 The **Closed** log entry credits `--source` for the closing words.
+For a non-producer, the **Closed** log entry also records the closer's name.
 Repeat the close with the same words if filing fails.
 The command returns success after it verifies the saved words and the receipt for the closed exchange.
 After a producer close saves, the asker receives one notice with the item, the closer, and the saved closing words.

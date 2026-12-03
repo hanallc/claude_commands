@@ -1247,6 +1247,7 @@ class LogFields(ItemFieldChanges, total=False):
     state: ItemState | LegacyWaitState
     parked_until: Parking
     closing_words: str
+    closer_name: str
 
 
 @dataclass(frozen=True)
@@ -2466,6 +2467,8 @@ def _read_log_fields(raw: object, number: int, read_schedule: Callable[[object],
                         _validate_unit(text)
                     elif field == "closing_words":
                         _validate_closing_words(text)
+                    elif field == "closer_name":
+                        _line(text, field)
                     values[field] = text
     return cast(LogFields, cast(object, values))
 
@@ -2688,6 +2691,7 @@ def _read_field_change(action: Literal["Added", "Updated", "Parked", "Closed"], 
             valid = keys in ({"parked_until"}, {"parked_until", "schedule", "state"})
         case "Closed":
             # Works on a Delivered report also writes the fixed Done status.
+            keys -= {"closer_name"}
             valid = keys in ({"closing_words"}, {"closing_words", "schedule"},
                              {"closing_words", "latest_status", "next_step"})
     if not valid:
@@ -4649,7 +4653,7 @@ def _file_locked_exchange_row(source: LockedExchangeSource, store: record_store.
     staged = (*candidate, *disputed_pending)
     safe_history = tuple(exchange for exchange in history if exchange.exchange_id not in conflicts)
     closing_row = row
-    if isinstance(withdrawal, (update_registration.ListQuestionWithdrawal, LegacyWithdrawnQuestionClose)):
+    if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
         if not isinstance(row, ExistingExchangeRow):
             raise ListError("The List withdrawal has no matching row.")
         closing_row = ExistingExchangeRow(_apply_withdrawn_question_close(store.owner, row.item, candidate, withdrawal))
@@ -7597,23 +7601,12 @@ def _closed_item(item: ListItem, moment: datetime, words: str, source: str, sche
                    schedule=schedule)
 
 
-@dataclass(frozen=True)
-class LegacyWithdrawnQuestionClose:
-    """Close a List row whose source closed without a List withdrawal."""
-
-    destination: investigation.ListDestination
-    source: str
-    words: str
-    closed_at: datetime
-
-
-type QuestionCloseOnFiling = (update_registration.ListQuestionWithdrawal | LegacyWithdrawnQuestionClose
-                              | update_registration.NoListQuestionWithdrawal)
+type QuestionCloseOnFiling = update_registration.ListQuestionWithdrawal | update_registration.NoListQuestionWithdrawal
 
 
 def _apply_withdrawn_question_close(keeper: staff.StaffId, item: ListItem,
                                     exchanges: tuple[list_exchange.FiledExchange, ...],
-                                    withdrawal: update_registration.ListQuestionWithdrawal | LegacyWithdrawnQuestionClose
+                                    withdrawal: update_registration.ListQuestionWithdrawal
                                     ) -> ListItem:
     prompt = _native_prompt(exchanges)
     if (not same_destination(withdrawal.destination, investigation.ListDestination(keeper, item.number))
@@ -7628,6 +7621,8 @@ def _apply_withdrawn_question_close(keeper: staff.StaffId, item: ListItem,
     changed = _closed_item(item, moment, withdrawal.words, withdrawal.source, NoSchedule.UNSET)
     changed = _settle_run_confirmations(changed, moment)
     fields: LogFields = {"closing_words": withdrawal.words, **_mark_log_fields(item, changed)}
+    if isinstance(withdrawal.closer_name, str):
+        fields["closer_name"] = withdrawal.closer_name
     if item.schedule is not NoSchedule.UNSET:
         fields["schedule"] = changed.schedule
     event = ItemChange(moment, FieldChange("Closed", fields), withdrawal.source)
@@ -7753,6 +7748,7 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
                 and (unanswered or withdrawn_to_list)))
             retry_from_new = (saved_close and withdrawn_to_list and initial.exchange_id == "initial"
                               and isinstance(withdrawal, update_registration.ListQuestionWithdrawal)
+                              and not withdrawal.from_legacy_withdrawal
                               and same_destination(withdrawal.destination, destination) and withdrawal.words == words
                               and item.closed == withdrawal.closed_at and _withdrawal_closed_new_question(item, withdrawal))
             _require_question_closer(item, initial, caller, new_unanswered=new_unanswered, retry_from_new=retry_from_new)
@@ -7767,25 +7763,28 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
             skip_run = isinstance(schedule, ScheduledSeries) and (unanswered or legacy_withdrawn)
             producer_closes_withdrawn_source = new_with_closed_source and caller.member.id != initial.asker
+            if legacy_withdrawn and not new_with_closed_source and item.state is not ItemState.WORKING:
+                raise ListError("The source question was already withdrawn.")
             filing_close: QuestionCloseOnFiling
             if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
                 if words != withdrawal.words:
+                    if withdrawal.from_legacy_withdrawal and item.state is ItemState.CLOSED:
+                        raise ListError("The source question was already withdrawn.")
                     raise ListError("The source question is already withdrawn with different closing words.")
                 filing_close = withdrawal
-            elif (unanswered or producer_closes_withdrawn_source) and not skip_run:
+            elif (unanswered or legacy_withdrawn) and not skip_run:
                 moment = now()
                 _ = _closed_item(item, moment, words, source, schedule)
                 list_state = (update_registration.WithdrawalListState.NEW if item.state is ItemState.NEW
                               else update_registration.WithdrawalListState.OTHER)
+                closer_name = (update_registration.NoCloserName.ABSENT if caller.member.kind == "producer"
+                               else caller.member.name)
                 filing_close = update_registration.ListQuestionWithdrawal(destination, caller.member.id, source,
-                                                                          words, moment, list_state)
+                    words, moment, list_state, closer_name=closer_name,
+                    from_legacy_withdrawal=legacy_withdrawn and not producer_closes_withdrawn_source)
                 record = update_registration.save_list_question_withdrawal(record, filing_close)
                 if unanswered:
                     accepted = verifier(record, user_zone(), members, history).resolve(key, ())
-            elif legacy_withdrawn:
-                if not new_with_closed_source and item.state is not ItemState.WORKING:
-                    raise ListError("The source question was already withdrawn.")
-                filing_close = LegacyWithdrawnQuestionClose(destination, source, words, now())
             else:
                 filing_close = withdrawal
             if skip_run:
@@ -7860,7 +7859,10 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
         def close_event(changed: ListItem) -> FieldChange:
             if changed.state is not ItemState.CLOSED:
                 return FieldChange("Updated", {})
-            return FieldChange("Closed", {"closing_words": words})
+            fields: LogFields = {"closing_words": words}
+            if isinstance(assigned_to, ListCloseCaller) and assigned_to.member.kind != "producer":
+                fields["closer_name"] = assigned_to.member.name
+            return FieldChange("Closed", fields)
 
         access = AllItems.INCLUDED if isinstance(assigned_to, ListCloseCaller) else assigned_to
         result = _change(keeper, identity, edit, close_event, source, unread=False, page_action=notice,

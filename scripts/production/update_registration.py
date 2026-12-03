@@ -438,6 +438,8 @@ class ListQuestionWithdrawalFields(TypedDict):
     words: str
     closed_at: str
     list_state: NotRequired[WithdrawalListState]
+    closer_name: NotRequired[str]
+    from_legacy_withdrawal: NotRequired[bool]
 
 
 class OutstandingItem(TypedDict):
@@ -2603,6 +2605,10 @@ def _withdraw_selected_item(selected: OpenItemRecord, zone: ZoneInfo,
                              close=True, history=history)
 
 
+class NoCloserName(Enum):
+    ABSENT = "no closer name saved"
+
+
 @dataclass(frozen=True)
 class ListQuestionWithdrawal:
     destination: investigation.ListDestination
@@ -2611,6 +2617,8 @@ class ListQuestionWithdrawal:
     words: str
     closed_at: datetime
     list_state: WithdrawalListState
+    closer_name: str | NoCloserName = NoCloserName.ABSENT
+    from_legacy_withdrawal: bool = False
 
 
 class NoListQuestionWithdrawal(Enum):
@@ -2637,18 +2645,25 @@ def read_filed_staff_question(owner: staff.StaffId, filename: str, members: staf
 def list_question_withdrawal(record: QuestionRecord) -> ListQuestionWithdrawal | NoListQuestionWithdrawal:
     if "list_withdrawal" not in record.item:
         return NoListQuestionWithdrawal.ABSENT
-    fields = record.item["list_withdrawal"]
-    match cast(object, fields):
+    fields = cast(dict[str, object], cast(object, record.item["list_withdrawal"]))
+    match fields:
         case {"destination": str(address), "caller": str(caller), "source": str(source),
               "words": str(words), "closed_at": str(stamp)} if record.status == "closed" and caller and words.strip():
             moment = datetime.fromisoformat(stamp)
             if moment.utcoffset() is not None:
                 try:
-                    list_state = WithdrawalListState(fields.get("list_state", WithdrawalListState.CHECK_LOG))
+                    list_state = WithdrawalListState(cast(str, fields.get("list_state", WithdrawalListState.CHECK_LOG)))
                 except ValueError as error:
                     raise ValueError(f"{record.path}: invalid List withdrawal state") from error
+                closer_name = fields.get("closer_name", NoCloserName.ABSENT)
+                legacy = fields.get("from_legacy_withdrawal", False)
+                if ((closer_name is not NoCloserName.ABSENT
+                        and (not isinstance(closer_name, str) or not closer_name.strip()
+                             or closer_name.splitlines() != [closer_name]))
+                        or not isinstance(legacy, bool)):
+                    raise ValueError(f"{record.path}: invalid List withdrawal")
                 return ListQuestionWithdrawal(investigation.ListDestination.decode(address), staff.StaffId(caller),
-                                              source, words, moment, list_state)
+                                              source, words, moment, list_state, closer_name, legacy)
         case _:
             pass
     raise ValueError(f"{record.path}: invalid List withdrawal")
@@ -2664,9 +2679,14 @@ def save_list_question_withdrawal(record: QuestionRecord, withdrawal: ListQuesti
         else:
             current = current_open_question(record, "withdraw")
         item = current.item.copy()
-        item["list_withdrawal"] = ListQuestionWithdrawalFields(
+        fields = ListQuestionWithdrawalFields(
             destination=withdrawal.destination.encode(), caller=withdrawal.caller, source=withdrawal.source,
             words=withdrawal.words, closed_at=withdrawal.closed_at.isoformat(), list_state=withdrawal.list_state)
+        if isinstance(withdrawal.closer_name, str):
+            fields["closer_name"] = withdrawal.closer_name
+        if withdrawal.from_legacy_withdrawal:
+            fields["from_legacy_withdrawal"] = True
+        item["list_withdrawal"] = fields
         saved = replace(current, item=item, status="closed")
         if current.status == "closed":
             text = current.path.read_text(encoding="utf-8", newline="")
