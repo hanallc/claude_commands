@@ -1590,6 +1590,14 @@ def _stopped_move_card(move: moves.MoveProgress, stop: moves.StoppedGroupMove, z
     return "".join(lines) + _move_members(move)
 
 
+def _move_bar(total: int, label: str, *, moved: int, starting: int, stopping: int, failed: int) -> str:
+    track = total - moved - starting - stopping - failed
+    segments = (("done", moved), ("start", starting), ("now", stopping), ("failed", failed), ("track", track))
+    bar = "".join(f'<span class="mv-{state}" style="width:{count / total:.3%}"></span>'
+                  for state, count in segments if count)
+    return f'<div class="mv-bar" role="img" aria-label="{label}">{bar}</div>'
+
+
 def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_seconds: float | Literal["configured"],
                   retryable: Collection[tuple[str, str]]) -> str:
     moved = [row.state for row in move.members if isinstance(row.state, moves.MemberMoved)]
@@ -1611,7 +1619,8 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
     else:
         timing = "time left unknown"
     cause = _move_cause(move)
-    head = (f'<p class="mv-head"><span class="bold">{html.escape(move.group)} → {target}</span>'
+    batch = html.escape(move.batch_id, quote=True)
+    head = (f'<p class="mv-head" data-move-batch="{batch}"><span class="bold">{html.escape(move.group)} → {target}</span>'
             + f'<span class="next-muted"> · {cause} · started {_move_time(move.started, zone)}</span></p>')
     if move.stopped is not None:
         return head + _stopped_move_card(move, move.stopped, zone)
@@ -1625,14 +1634,9 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
     lines = [head]
     start_verb = "starts" if len(starting) == 1 else "start"
     if any(row.kind is not moves.MoveMemberKind.REQUEST for row in move.members):
-        track = total - len(moved) - len(moving) - len(failed)
-        segments = (("done", len(moved)), ("start", len(starting)), ("now", len(stopping)), ("failed", len(failed)),
-                    ("track", track))
-        bar = "".join(f'<span class="mv-{state}" style="width:{count / total:.3%}"></span>'
-                      for state, count in segments if count)
         starting_summary = f"{len(starting)} {start_verb}" if starting else ""
         label = f"{len(moved)} of {total} moved" + (f", {starting_summary}" if starting_summary else "")
-        lines.extend((f'<div class="mv-bar" role="img" aria-label="{label}">{bar}</div>',
+        lines.extend((_move_bar(total, label, moved=len(moved), starting=len(starting), stopping=len(stopping), failed=len(failed)),
                       f'<p class="mv-line">{_move_result(len(moved), total, len(failed), len(already), starting_summary)}'
                       + f'<span class="next-muted"> · {timing}</span>{action}</p>'))
     else:
@@ -1659,40 +1663,61 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
     return "".join(lines) + _move_holder_notes(move, wait_seconds) + _move_members(move)
 
 
-def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo, wait_seconds: float | Literal["configured"],
+def _move_history(history: Sequence[moves.MoveProgress], now: datetime, zone: tzinfo,
+                  wait_seconds: float | Literal["configured"],
                   retryable: Collection[tuple[str, str]]) -> str:
-    rows: list[str] = []
+    running_rows: list[str] = []
+    earlier_rows: list[str] = []
     for move in history:
+        batch = html.escape(move.batch_id, quote=True)
         moved = [row.state for row in move.members if isinstance(row.state, moves.MemberMoved)]
         already = [row.state for row in move.members if isinstance(row.state, moves.MemberAlreadyOnTarget)]
         failed = [(row.member, row.state) for row in move.members if isinstance(row.state, moves.MemberMoveFailed)]
         result = _move_result(len(moved), len(move.members), len(failed), len(already))
         ended = [state.ended for state in (*moved, *already)] + [state.ended for _, state in failed]
-        failures = "".join(_move_failure(move, member, failure, retryable) for member, failure in failed)
-        holder_notes = _move_holder_notes(move, wait_seconds)
-        if move.stopped is not None:
-            result = _stopped_move_card(move, move.stopped, zone)
-        elif all(row.kind is moves.MoveMemberKind.REQUEST for row in move.members):
-            result = failures
-        elif failures or holder_notes:
-            result = (f'<details data-move-details="{html.escape(move.batch_id, quote=True)}"><summary>{result}</summary>'
-                      + failures + holder_notes + "</details>")
+        active = move.active
+        if active:
+            running = [row.state for row in move.members if isinstance(row.state, moves.MemberMoving)]
+            starting = sum(state.stopped for state in running)
+            label = f"{len(moved)} of {len(move.members)} moved"
+            starting_summary = f", {starting} {'starts' if starting == 1 else 'start'}" if starting else ""
+            bar = _move_bar(len(move.members), label + starting_summary, moved=len(moved), starting=starting,
+                            stopping=len(running) - starting, failed=len(failed))
+            result = (f'<div class="mv-dialog-result"><div class="mv-row-progress">{bar}<strong>{label}</strong></div>'
+                      + f'<button type="button" class="mv-action" data-show-move-progress="{batch}">Show</button></div>')
+        else:
+            failures = "".join(_move_failure(move, member, failure, retryable) for member, failure in failed)
+            holder_notes = _move_holder_notes(move, wait_seconds)
+            if move.stopped is not None:
+                result = _stopped_move_card(move, move.stopped, zone)
+            elif all(row.kind is moves.MoveMemberKind.REQUEST for row in move.members):
+                result = failures
+            elif failures or holder_notes:
+                result = (f'<details data-move-details="{batch}"><summary>{result}</summary>'
+                          + failures + holder_notes + "</details>")
         target = move.target if isinstance(move.target, str) else "destination unavailable"
         started = _move_time(move.started, zone)
-        clear = (f'<button type="button" class="mv-clear" data-clear-move="{html.escape(move.batch_id, quote=True)}"'
-                 f' aria-label="Clear the move of {html.escape(started, quote=True)}">Clear</button>')
-        rows.append(f'<tr data-move-row="{html.escape(move.batch_id, quote=True)}">' + _cell(started)
-                    + _cell(html.escape(f"{move.group} → {target}"))
-                    + _cell(_move_cause(move)) + _cell(result)
-                    + _cell(_move_duration(max(ended, default=move.started) - move.started), "right")
-                    + _cell(clear, "right") + "</tr>")
-    if not rows:
+        row_marker = clear = ""
+        if not active:
+            row_marker = f' data-move-row="{batch}"'
+            clear = (f'<button type="button" class="mv-clear" data-clear-move="{batch}"'
+                     f' aria-label="Clear the move of {html.escape(started, quote=True)}">Clear</button>')
+        elapsed = (now if active else max(ended, default=move.started)) - move.started
+        row = (f'<tr{row_marker}>' + _cell(started) + _cell(html.escape(f"{move.group} → {target}"))
+               + _cell(_move_cause(move)) + _cell(result)
+               + _cell(_move_duration(elapsed), "right") + _cell(clear, "right") + "</tr>")
+        (running_rows if active else earlier_rows).append(row)
+    if not running_rows and not earlier_rows:
         return '<p class="next-muted">No earlier moves.</p>'
-    return ('<div class="mv-clear-all"><button type="button" class="mv-clear" data-clear-move="all">Clear all</button></div>'
-            + '<div class="scroll"><table aria-label="Earlier moves"><thead><tr><th class="left">started</th>'
+    clear_all = ('<div class="mv-clear-all"><button type="button" class="mv-clear" data-clear-move="all">Clear all</button></div>'
+                 if earlier_rows else "")
+    title = "Moves" if running_rows else "Earlier moves"
+    running_body = f'<tbody aria-label="Running moves">{"".join(running_rows)}</tbody>' if running_rows else ""
+    earlier_body = f'<tbody aria-label="Earlier moves">{"".join(earlier_rows)}</tbody>' if earlier_rows else ""
+    return (clear_all + f'<div class="scroll"><table aria-label="{title}"><thead><tr><th class="left">started</th>'
             + '<th class="left">move</th><th class="left">cause</th><th class="left">result</th>'
             + '<th class="right">time</th><th class="right"></th></tr></thead>'
-            + "<tbody>" + "".join(rows) + "</tbody></table></div>")
+            + running_body + earlier_body + "</table></div>")
 
 
 def _move_ended_at(move: moves.MoveProgress) -> datetime:
@@ -1708,19 +1733,22 @@ def moves_board(history: Sequence[moves.MoveProgress], now: datetime, zone: tzin
                 wait_seconds: float | Literal["configured"] = "configured",
                 retryable: Collection[tuple[str, str]] = (), *,
                 shown_after_end: timedelta | Literal["configured"] = "configured") -> str:
-    """Show each running move, by hand or automatic, and each move that ended within the shown time.
-
-    With no such move, the card is not on the page.
-    """
+    """Show running and recent moves. Keep earlier results available to the open page."""
     if shown_after_end == "configured":
         shown_after_end = timedelta(minutes=conf.read("review_links").whole(MOVES_SHOWN_AFTER_END_KEY))
-    current = [f'<div class="mv-current"{" data-move-active" if move.active else ""}>'
-               + f'{_move_current(move, now, zone, wait_seconds, retryable)}</div>'
-               for move in history
-               if move.active or (shown_after_end > timedelta() and now - _move_ended_at(move) < shown_after_end)]
+    current: list[str] = []
+    for move in history:
+        if not move.active and (shown_after_end <= timedelta() or now - _move_ended_at(move) >= shown_after_end):
+            continue
+        active = " data-move-active" if move.active else ""
+        current.append(f'<div class="mv-current"{active}>'
+                       + _move_current(move, now, zone, wait_seconds, retryable) + "</div>")
     if not current:
         return ""
-    return '<section class="card mv-card" aria-label="Moves"><h2>Moves</h2>' + "".join(current) + "</section>"
+    return ('<section class="card mv-card" aria-label="Moves">'
+            + '<header class="lg-heading"><h2>Moves</h2><button type="button" class="console-close"'
+            + ' data-close-move-progress aria-label="Close" title="Close">×</button></header>'
+            + "".join(current) + "</section>")
 
 
 MOVES_SHOWN_AFTER_END_KEY = "accounts_moves_shown_after_end_minutes"
@@ -1783,19 +1811,19 @@ def active_faults(reading: accounts.StatusReading) -> str:
 def moves_dialog(history: Sequence[moves.MoveProgress], zone: tzinfo,
                  wait_seconds: float | Literal["configured"] = "configured",
                  retryable: Collection[tuple[str, str]] = ()) -> str:
-    """Show active and stopped moves above the earlier moves."""
-    latest = history[0] if history and history[0].stopped is not None else None
+    """Show running moves first in the table. Show the latest stopped move above the table."""
+    latest = history[0] if history and history[0].stopped is not None and not history[0].active else None
+    running = [move for move in history if move.active]
     earlier = [move for move in history if not move.active and move is not latest]
     now = datetime.now(timezone.utc)
-    current = "".join('<div class="mv-current">' + _move_current(move, now, zone, wait_seconds, retryable) + "</div>"
-                      for move in history if move.active)
+    current = ""
     if latest is not None:
         batch = html.escape(latest.batch_id, quote=True)
         current += (f'<div class="mv-current" data-move-row="{batch}">'
                     + _move_current(latest, now, zone, wait_seconds, retryable)
                     + f'<p class="mv-clear-all"><button type="button" class="mv-clear" data-clear-move="{batch}">'
                     + 'Clear</button></p></div>')
-    earlier_html = _move_history(earlier, zone, wait_seconds, retryable) if earlier or not current else ""
+    earlier_html = _move_history([*running, *earlier], now, zone, wait_seconds, retryable) if running or earlier or not current else ""
     body = (page_frame.action_failure("moves-clear-failure")
             + f'<div class="mv-card" data-moves-history>{current}<div data-earlier-moves>{earlier_html}</div></div>')
     return page_frame.console_dialog(MOVES_DIALOG, "accounts-moves-title", "Moves", body)
@@ -1946,9 +1974,21 @@ overflow:hidden;background:var(--mv-track)}
 :is(.mv-done+.mv-failed,.mv-failed+.mv-track,.mv-start+.mv-now)::before{
 content:"";position:absolute;inset-block:0;inset-inline-end:100%;width:2px;background:light-dark(#fff,#000)}
 .mv-start+.mv-now::before{background:light-dark(#000,#fff)}
-.mv-current+.mv-current,.mv-units{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
+.mv-current:not([hidden])~.mv-current,.mv-units{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
 .mv-fault button,.mv-action,[data-read-logins]{margin-left:8px;border:0;border-radius:7px;padding:3px 12px;background:var(--filter-selected-bg);
 color:var(--filter-selected-ink);font:inherit;font-weight:600;cursor:pointer}
+.mv-card>.lg-heading{margin-bottom:8px}
+:is([data-close-move-progress],#accounts-moves-dialog [data-close]){
+box-sizing:border-box;width:32px;height:32px;margin:-1px;
+border:2px solid light-dark(#101010,#eee);border-radius:8px}
+:is([data-close-move-progress],#accounts-moves-dialog [data-close]):focus-visible{
+outline:2px solid var(--accent);outline-offset:2px}
+[data-page-action="accounts-moves"]{position:relative}
+[data-moves-running]::after{content:"";position:absolute;inset-block-start:5px;inset-inline-end:5px;
+width:6px;height:6px;border-radius:50%;background:var(--accent)}
+.mv-dialog-result{display:flex;align-items:center;white-space:nowrap}
+.mv-row-progress{min-width:108px}
+.mv-row-progress .mv-bar{height:5px;margin:0 0 3px}
 .mv-card :is(.mv-action,.mv-fault button){border:1px solid var(--accent)}
 .fable-dim{opacity:.4}
 .mv-fault button:disabled,.mv-action:disabled,[data-read-logins]:disabled{opacity:.5;cursor:default}
@@ -2437,6 +2477,43 @@ document.addEventListener('click',event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-show-move-members]') : null;
  if(button) button.setAttribute('aria-expanded',String(button.getAttribute('aria-expanded')!=='true'));
 });
+const closedMoves=new Set();
+const movesButton='[data-page-action="accounts-moves"]';
+function placeMoveProgress(){
+ const card=view.querySelector('.mv-card');
+ const entries=[...(card?.querySelectorAll('[data-move-batch]') ?? [])];
+ const batches=new Set(entries.map(entry=>entry.dataset.moveBatch));
+ for(const batch of closedMoves) if(!batches.has(batch)) closedMoves.delete(batch);
+ for(const entry of entries) entry.parentElement.hidden=closedMoves.has(entry.dataset.moveBatch);
+ if(card) card.hidden=entries.every(entry=>entry.parentElement.hidden);
+ const running=card?.querySelectorAll('[data-move-active]').length ?? 0;
+ const label=running ? 'Moves: '+running+' running' : 'Moves';
+ for(const button of document.querySelectorAll(movesButton)){
+  button.title=label;
+  button.setAttribute('aria-label',label);
+  button.toggleAttribute('data-moves-running',running>0);
+ }
+}
+placeMoveProgress();
+document.addEventListener('click',event=>{
+ const button=event.target instanceof Element ? event.target.closest('[data-close-move-progress],[data-show-move-progress]') : null;
+ if(!button) return;
+ if(button.hasAttribute('data-close-move-progress')){
+  for(const row of view.querySelectorAll('[data-move-batch]')) closedMoves.add(row.dataset.moveBatch);
+  placeMoveProgress();
+  document.querySelector(movesButton)?.focus({preventScroll:true});
+  return;
+ }
+ closedMoves.delete(button.dataset.showMoveProgress);
+ placeMoveProgress();
+ const dialog=button.closest('dialog');
+ dialog.addEventListener('close',()=>{
+  const card=view.querySelector('.mv-card');
+  card?.scrollIntoView({block:'nearest'});
+  card?.querySelector('[data-close-move-progress]')?.focus({preventScroll:true});
+ },{once:true});
+ dialog.close();
+});
 // The Moves and Active faults dialogs lie outside the refreshed view, so a refresh replaces their bodies apart.
 // A clear acts at once: the rows leave the dialog before the server answers.
 document.addEventListener('click',async event=>{
@@ -2450,7 +2527,11 @@ document.addEventListener('click',async event=>{
  for(const row of gone) row.remove();
  const earlier=history.querySelector('[data-earlier-moves]');
  if(!earlier.querySelector('[data-move-row]')){
-  earlier.innerHTML=history.querySelector('.mv-current') ? '' : '<p class="next-muted">No earlier moves.</p>';
+  if(earlier.querySelector('[data-show-move-progress]')){
+   earlier.querySelector('.mv-clear-all')?.remove();
+   earlier.querySelector('tbody[aria-label="Earlier moves"]')?.remove();
+  }
+  else earlier.innerHTML=history.querySelector('.mv-current') ? '' : '<p class="next-muted">No earlier moves.</p>';
  }
  try{
   const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
@@ -2535,6 +2616,7 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   view.replaceWith(fresh);view = fresh;
   if (movePeriod() !== moving) updates.restart();
   refreshMovesHistory(page);
+  placeMoveProgress();
   applySorts();
   scrollTo({top, behavior: 'instant'});
   hoveredCountCell=null;
@@ -2740,6 +2822,13 @@ function keepMoveFocus(){
   const group=focused.dataset.moveGroup;
   return ()=>[...view.querySelectorAll('[data-next-button]')].find(button=>button.dataset.moveGroup===group)
    ?.focus({preventScroll:true});
+ }
+ if(focused?.matches('[data-close-move-progress]')){
+  return ()=>view.querySelector('[data-close-move-progress]')?.focus({preventScroll:true});
+ }
+ if(focused?.matches('[data-show-move-progress]')){
+  return ()=>[...document.querySelectorAll('[data-show-move-progress]')].find(button=>
+   button.dataset.showMoveProgress===focused.dataset.showMoveProgress)?.focus({preventScroll:true});
  }
  if(focused?.matches('[data-retry-move]')){
   const {retryMove,moveMember}=focused.dataset;
