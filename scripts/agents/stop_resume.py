@@ -1778,31 +1778,39 @@ def _deliver_move_prompt(identity: str, message: str) -> None:
     address = f"session:{identity}"
     sender = "shutdown"
     summary = "account move resume"
-    membership = None
+    acceptance = send.MovePromptAcceptance()
+
     try:
+        operation_deadline.check()
         options = send.parse(["--here", "--to", address, "--from", sender, "--summary", summary, "--text", message])
-        try:
-            result = send.send(options._replace(timeout=operation_deadline.remaining(options.timeout)))
-        except send.RecipientResolutionFailed as error:
-            reason = error.reason
-            if isinstance(error, send.RecipientStaffLookupFailed):
-                membership = staff.StaffSnapshot(())
-        else:
-            if result.outcome == "sent":
-                return
-            if result.outcome in ("queued", "kept"):
-                print(f"{identity}: prompt anomaly: resume message {result.outcome}: {result.detail}", file=sys.stderr)
-                return
-            reason = result.detail
-            if not isinstance(result, send.RecipientNotReached):
-                print(f"{identity}: prompt anomaly: resume message relay failed: {reason}", file=sys.stderr)
-                return
-        saved = send.Message(address, sender, summary, message, None, stamp=send.sender_stamp(), sent_header="")
-        send.enqueue(saved, reason, send.now(), membership=membership,
-                     mailbox=send.ConversationRecipient(send.machine(), identity))
+        timeout = operation_deadline.remaining(options.timeout)
+        result = send.send(options._replace(timeout=timeout, acceptance=acceptance))
+    except send.RecipientResolutionFailed as error:
+        result = send.Result("failed", error.reason)
     except SystemExit as error:
-        reason = f"send.py exited with status {error.code}"
+        result = send.Result("failed", f"send.py exited with status {error.code}")
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        result = send.Result("failed", str(error))
+    if result.outcome == "sent":
+        return
+    if result.outcome in ("queued", "kept"):
+        print(f"{identity}: prompt anomaly: resume message {result.outcome}: {result.detail}", file=sys.stderr)
+        return
+    reason = result.detail
+    if not isinstance(result, send.RecipientNotReached) and (
+            acceptance.may_have_started or result.outcome not in ("failed", "refused", "absent", "closed")
+            or isinstance(result, (send.UncertainRelayDelivery, send.UncertainBatchDelivery, send.WorkerMessageUnconfirmed))):
+        print(f"{identity}: prompt anomaly: resume message relay failed: {reason}", file=sys.stderr)
+        return
+    try:
+        stamp = send.sender_stamp()
+    except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError):
+        stamp = send.UnavailableSender()
+    try:
+        saved = send.Message(address, sender, summary, message, None, stamp=stamp, sent_header="")
+        send.enqueue(saved, reason, send.now(), membership=staff.StaffSnapshot(()),
+                     mailbox=send.ConversationRecipient(send.machine(), identity))
+    except (OSError, ValueError) as error:
         reason = str(error)
     else:
         print(f"{identity}: prompt anomaly: resume message queued: {reason}", file=sys.stderr)
