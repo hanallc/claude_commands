@@ -67,7 +67,7 @@ from scripts.accounts.refusals import (  # noqa: E402
 )
 
 from scripts.accounts import next_moves
-from scripts.agents import remote, stop_results
+from scripts.agents import member_launch, remote, stop_results
 from scripts.message import send_result
 from scripts.message.session_records import latest_transcript
 from scripts.accounts.role_map import (  # noqa: E402
@@ -1675,10 +1675,13 @@ def _exec_codex_account(label: str, arguments: list[str], *, account_config: con
         return _update_codex(arguments, account_config=account_config)
     override = os.environ.get("CODEX_BIN", "")
     program = _launch_program("codex", os.environ, override=override) if override else ""
-    selected_label = role_account("workers").label if label == "workers" else label
-    target = check_codex_target(selected_label, accounts_home() / ".codex")
     environment = launch_shell_environment(Path.cwd())
-    environment["CODEX_HOME"] = str(target.home)
+    if isinstance(_launch_member("codex", arguments, environment), member_launch.LaunchWithoutStaff):
+        selected_label = role_account("workers").label if label == "workers" else label
+        target = check_codex_target(selected_label, accounts_home() / ".codex")
+        environment["CODEX_HOME"] = str(target.home)
+    else:
+        environment[LAUNCH_ACCOUNT_REQUEST] = label
     return _exec_agent("codex", program or _launch_program("codex", environment), arguments, models_registry.agent_environment(environment))
 
 
@@ -1793,13 +1796,16 @@ def exec_account(label: str, arguments: list[str], *, probe: bool = False, accou
         if probe:
             raise AccountsError("accounts: --probe is only supported for Claude accounts")
         return _exec_codex_account(label, arguments, account_config=account_config)
-    if label == "claude":
-        check_claude_launch_credit(main_config_dir(), datetime.now(timezone.utc))
-        prepared = PreparedAccount({}, frozenset({
-            "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_REMOTE_MEMORY_DIR", "CLAUDE_CODE_OAUTH_TOKEN",
-        }))
+    if probe or isinstance(_launch_member("claude", arguments, os.environ), member_launch.LaunchWithoutStaff):
+        if label == "claude":
+            check_claude_launch_credit(main_config_dir(), datetime.now(timezone.utc))
+            prepared = PreparedAccount({}, frozenset({
+                "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_REMOTE_MEMORY_DIR", "CLAUDE_CODE_OAUTH_TOKEN",
+            }))
+        else:
+            prepared = prepare_claude_launch(label, resume="--resume" in arguments)
     else:
-        prepared = prepare_claude_launch(label, resume="--resume" in arguments)
+        prepared = PreparedAccount({LAUNCH_ACCOUNT_REQUEST: label}, frozenset())
     environment = launch_shell_environment(Path.cwd())
     for name in prepared.remove:
         _ = environment.pop(name, None)
@@ -1816,9 +1822,10 @@ def exec_account(label: str, arguments: list[str], *, probe: bool = False, accou
     program = _launch_program("claude", environment)
     if sys.stdin.isatty() and "RELAUNCH_SUPERVISED" not in environment:
         _ = environment.pop(models_registry.OPERATION_ENVIRONMENT[1], None)
-        return _exec_program("claude", str(SCRIPTS / "lib" / "py"),
-            [str(SCRIPTS / "lib" / "relaunch.py"), "run", "--", program, *arguments], environment)
-    arguments = models_registry.claude_arguments(arguments, environment)
+        environment["RELAUNCH_AGENT_TOOL"] = "claude"
+        return _exec_relaunch(program, arguments, environment)
+    if LAUNCH_ACCOUNT_REQUEST not in environment:
+        arguments = models_registry.claude_arguments(arguments, environment)
     return _exec_agent("claude", program, arguments, models_registry.agent_environment(environment))
 
 
@@ -1832,7 +1839,8 @@ def _exec_bare(tool: Literal["claude", "codex"], arguments: list[str]) -> int:
             environment[name] = os.environ[name]
         else:
             _ = environment.pop(name, None)
-    if tool == "claude" and not any(name in environment for name in agent_accounts.CLAUDE_ACCOUNT_OVERRIDE_NAMES):
+    if (tool == "claude" and isinstance(_launch_member(tool, arguments, environment), member_launch.LaunchWithoutStaff)
+            and not any(name in environment for name in agent_accounts.CLAUDE_ACCOUNT_OVERRIDE_NAMES)):
         configured = environment.get("CLAUDE_CONFIG_DIR")
         home = (agent_accounts.ClaudeConfigHome(Path(configured).absolute(), agent_accounts.ClaudeConfigLayout.EXPLICIT)
                 if configured else agent_accounts.claude_home_for_directory(main_config_dir()))
@@ -1849,19 +1857,142 @@ def _launch_program(tool: Literal["claude", "codex"], environment: Mapping[str, 
 
 def _exec_agent(tool: Literal["claude", "codex"], program: str, arguments: list[str],
                 environment: dict[str, str]) -> int:
-    if tool == "claude" and session_folder.claude_starts_session(arguments):
-        launch = session_folder.claude_launch(arguments)
-        with session_folder.prepare_launch(launch, environment, Path.cwd()) as folder:
-            return _exec_program(tool, program, launch.arguments, folder)
     return _exec_program(tool, program, arguments, environment)
 
 
-def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: list[str],
-                  environment: dict[str, str]) -> int:
+def _exec_relaunch(program: str, arguments: list[str], environment: dict[str, str]) -> int:
+    launcher = str(SCRIPTS / "lib" / "py")
     try:
-        os.execvpe(program, [program, *arguments], environment)
+        os.execvpe(launcher, [launcher, str(SCRIPTS / "lib" / "relaunch.py"), "run", "--", program, *arguments], environment)
     except OSError as error:
-        raise AccountsError(f"accounts: could not start {tool}: {error}") from error
+        raise AccountsError(f"accounts: could not start relaunch: {error}") from error
+
+
+LAUNCH_ACCOUNT_REQUEST = "ACCOUNTS_LAUNCH_ACCOUNT_REQUEST"
+ACCOUNT_LAUNCH_VARIABLES = frozenset({
+    *account.NAMED_ACCOUNT_VARIABLES, *agent_accounts.CLAUDE_ACCOUNT_OVERRIDE_NAMES, "CODEX_HOME",
+})
+
+
+def _launch_member(tool: member_launch.Family, arguments: Sequence[str],
+                   environment: Mapping[str, str]) -> staff.StaffRow | member_launch.LaunchWithoutStaff:
+    if (environment.get(PROBE_ENV) == "1" or
+            tool == "claude" and not session_folder.claude_starts_session(arguments) or
+            tool == "codex" and (arguments[:1] in (["update"], ["login"], ["logout"], ["mcp"])
+                                 or "--version" in arguments or "--help" in arguments)):
+        return member_launch.LaunchWithoutStaff()
+    return member_launch.launch_member(tool, arguments, environment, Path.cwd(), remote.local_machine())
+
+
+def exec_prepared_agent(tool: member_launch.Family, program: str, arguments: list[str],
+                        environment: dict[str, str], *,
+                        member: session_folder.Member | session_folder.FolderOwner = session_folder.FolderOwner.LOOK_UP_SESSION
+                        ) -> int:
+    """Exec an agent with a prepared environment from a pane or supervisor."""
+    return _exec_program(tool, program, arguments, environment, member=member)
+
+
+@dataclass(frozen=True)
+class BackgroundClaudeWorker:
+    """A worker launch whose caller holds the session folder."""
+
+    role: staff.KnownWorkerRole | staff.WorkerRoleUnknown
+
+
+class AgentLaunchIdentity(Enum):
+    RESOLVE_FROM_REQUEST = "resolve staff from the launch request"
+
+
+def prepared_worker_exec_command(role: staff.KnownWorkerRole | staff.WorkerRoleUnknown,
+                                 program: str, arguments: list[str]) -> list[str]:
+    """Run the Accounts gate in the worker child."""
+    from scripts.production import staff
+
+    return [sys.executable, str(Path(__file__).resolve()), "exec-prepared-worker",
+            role.value if isinstance(role, staff.KnownWorkerRole) else "", program, *arguments]
+
+
+def configured_launch_environment(launch: member_launch.ConfiguredLaunch) -> dict[str, str]:
+    """Set the account variables for a configured staff start."""
+    label = launch.account.label
+    if launch.account.tool == "claude":
+        return account.named_account_environment(claude_account_dir(label))
+    return {"CODEX_HOME": str(_codex_move_target(label).home)}
+
+
+def configured_launch_account(launch: member_launch.ConfiguredLaunch) -> AccountSelection:
+    """Resolve the configured account to its local launch home."""
+    label = launch.account.label
+    if launch.account.tool == "claude":
+        return NamedAccount(label, claude_account_dir(label))
+    return CodexWorkersAccount(label, _codex_move_target(label).home)
+
+
+def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: list[str],
+                  environment: dict[str, str], *,
+                  member: session_folder.Member | session_folder.FolderOwner = session_folder.FolderOwner.LOOK_UP_SESSION,
+                  source: AgentLaunchIdentity | BackgroundClaudeWorker = AgentLaunchIdentity.RESOLVE_FROM_REQUEST,
+                  ) -> int:
+    from scripts.production import staff
+
+    try:
+        environment = environment.copy()
+        requested_account = environment.pop(LAUNCH_ACCOUNT_REQUEST, "")
+        identity = {**environment, "STAFF_ID": member.id} if isinstance(member, session_folder.Member) else environment
+        configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff = member_launch.LAUNCH_WITHOUT_STAFF
+        configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration = (
+            models_registry.FRESH_LAUNCH_CONFIGURATION)
+        name = ""
+        if isinstance(source, BackgroundClaudeWorker) and isinstance(source.role, staff.KnownWorkerRole):
+            worker_id = environment.get("STAFF_ID", "")
+            configuration = models_registry.current_launch_snapshot()
+            configured = member_launch.worker_launch(source.role.value, "claude",
+                member=staff.StaffId(worker_id) if worker_id else member_launch.LAUNCH_WITHOUT_STAFF,
+                configuration=configuration)
+            name = source.role.value
+        else:
+            row = _launch_member(tool, arguments, identity)
+            if not isinstance(row, member_launch.LaunchWithoutStaff):
+                configured = member_launch.configured_launch(row.id, worker_family=tool)
+                name = row.name
+        if isinstance(source, BackgroundClaudeWorker):
+            _ = environment.pop("STAFF_ID", None)
+            _ = environment.pop("MODELS_CONFIG_FILE", None)
+        if isinstance(configured, member_launch.ConfiguredLaunch):
+            if configured.account.tool != tool:
+                raise AccountsError(f"{name}: configured launch uses {configured.account.tool}; restart the member")
+            label = configured.account.label
+            if tool == "claude":
+                configured_env = prepare_claude_launch(label, resume=bool(member_launch.session_reference(tool, arguments))).variables
+            else:
+                selected = check_codex_target(label, accounts_home() / ".codex")
+                configured_env = {"CODEX_HOME": str(selected.home)}
+            kept = member_launch.without_settings(tool, arguments)
+            previous = [key for key in ACCOUNT_LAUNCH_VARIABLES if key in environment
+                        and environment[key] != configured_env.get(key)]
+            if arguments != kept or previous or requested_account and requested_account != label:
+                print(f"{name}: configured {label}, {configured.model}, {configured.effort}. "
+                      + "Use /set_model, then restart to change the model or effort.", file=sys.stderr)
+            environment = {key: value for key, value in environment.items() if key not in ACCOUNT_LAUNCH_VARIABLES}
+            environment.update(configured_env)
+            _ = environment.pop("STAFF_ID", None)
+            if isinstance(source, BackgroundClaudeWorker):
+                separator = kept.index("--") if "--" in kept else len(kept)
+                catalog = configuration.environment(environment) if isinstance(
+                    configuration, models_registry.LaunchModelConfiguration) else environment
+                options = models_registry.claude_arguments(configured.arguments(), catalog)
+                arguments = [*kept[:separator], *options, *kept[separator:]]
+            else:
+                arguments = [*configured.arguments(), *kept]
+        with ExitStack() as scope:
+            if (tool == "claude" and not isinstance(source, BackgroundClaudeWorker)
+                    and session_folder.claude_starts_session(arguments)):
+                launch = session_folder.claude_launch(arguments)
+                environment = scope.enter_context(session_folder.prepare_launch(launch, environment, Path.cwd(), member=member))
+                arguments = launch.arguments
+            os.execvpe(program, [program, *arguments], environment)
+    except (OSError, member_launch.LaunchConfigurationRefused) as error:
+        raise AccountsError(f"accounts: could not start {tool}: {' '.join(str(error).splitlines())}") from error
 
 
 def _validate_role(role: str) -> None:
@@ -3279,7 +3410,8 @@ def set_group_account(group: ClaudeGroup, label: str, *, why: str,
             with role_map.supplied_role_map(read_role_map(fresh=True)):
                 transition = group_transition(group)
                 current = group_label(group_accounts(), group)
-            if isinstance(transition, GroupTransition) and current == label and not group_completion_paused(group):
+            if (isinstance(transition, GroupTransition) and current == label
+                    and not group_completion_paused(group) and not moves.group_has_member_pins(group)):
                 if hand_wait is not None:
                     _stage_group_startup(hand_wait, transition.move_id, move_origin_fields(origin)["cause"])
                 if keep_claim is not None:
@@ -4346,6 +4478,9 @@ def move(session: str, target: str, *, dry_run: bool = False, why: str = "", ale
                     live = inventory.listing()
                     matches = [item for item in live if item.session_id == session]
                     if len(matches) == 1 and session_account_label(matches[0]) == target:
+                        member = staff.initial_snapshot().by_current_session(session)
+                        if member is not None and member.kind != "session":
+                            moves.pin_member(member.id, moves.member_group(member), target)
                         with moves.claim_lock():
                             moves.latest_request_path(session).unlink(missing_ok=True)
                         return MoveStarted(session, target, f"{matches[0].name}: already on {target}\n", "", 0)
@@ -4377,12 +4512,7 @@ def move(session: str, target: str, *, dry_run: bool = False, why: str = "", ale
             return _record_hand_refusal(refused_member, target, refusal, dry_run=dry_run, ambiguous=ambiguous)
         owner = matches[0]
         group = session_group(owner)
-        return_notice: tuple[str, ...] = ()
-        if group != "ungrouped":
-            selected = group_label(group_accounts(), group)
-            if isinstance(selected, str) and selected != target:
-                return_notice = (f"{owner.name} returns to {selected} at its next resume; "
-                                 + f"to keep {target}, run: accounts.py move {group} {target}",)
+        return_notice = (f"{owner.name} would keep {target} until the next move of {group}",) if group != "ungrouped" else ()
         reason = why or f"{session_account_label(owner)} is out of usage"
         if dry_run:
             return MoveDryRun(owner.session_id, (*notices, move_preview_line(owner, target), *return_notice))
@@ -4390,7 +4520,6 @@ def move(session: str, target: str, *, dry_run: bool = False, why: str = "", ale
         results = move_sessions((owner.session_id,), target, why=reason, live=live, account_config=account_config,
                                 user_command=True, check_target=not on_target)
         stdout, stderr, code = _move_output(results, notices)
-        stdout += "".join(line + "\n" for line in return_notice)
         outcome = MoveStartFailed if code else MoveStarted
         return outcome(owner.session_id, target, stdout, stderr, code)
     except (AccountsError, inventory.InvalidInventory, OSError, ValueError) as error:
@@ -9362,9 +9491,63 @@ def _group_move_command(options: CommandLine, account_config: conf.ConfigRead) -
     return 0
 
 
+def _member_pin_command(arguments: list[str]) -> int:
+    from scripts.production import staff
+
+    if not role_map.is_role_map_host():
+        raise AccountsError(f"member pins belong on {role_map.ROLE_MAP_HOST}")
+    match arguments:
+        case ["member-pin-read", identity, "units" | "showrunners" | "producers" | "workers" as group]:
+            pin = moves.member_pin(staff.StaffId(identity), group)
+            if isinstance(pin, note_file.NumberedAccountLabel):
+                print(pin.label)
+        case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label]:
+            moves.pin_member(staff.StaffId(identity), group, label)
+        case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label, "rollback"]:
+            moves.pin_member(staff.StaffId(identity), group, label, action=moves.MemberPinAction.ROLLBACK)
+        case ["member-pins-current", "units" | "showrunners" | "producers" as group]:
+            if moves.group_has_member_pins(group):
+                print("yes")
+        case _:
+            raise AccountsError("invalid member pin request")
+    return 0
+
+
 @role_map.role_map_command
 def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
          move_initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> int:
+    if argv and argv[0] in {"member-pin-read", "member-pin-write", "member-pins-current"}:
+        try:
+            return _member_pin_command(argv)
+        except (OSError, ValueError) as error:
+            print(f"accounts: {' '.join(str(error).splitlines())}", file=sys.stderr)
+            return 2
+    if argv[:1] == ["exec-prepared-worker"]:
+        from scripts.production import staff
+
+        match argv[1:]:
+            case [role, program, "--bg", *arguments] if not role or role in staff.WORKER_ROLES:
+                worker_role = staff.KnownWorkerRole(role) if role in staff.WORKER_ROLES else staff.WorkerRoleUnknown()
+                try:
+                    return _exec_program("claude", _launch_program("claude", os.environ, override=program),
+                                         ["--bg", *arguments], dict(os.environ), source=BackgroundClaudeWorker(worker_role))
+                except (OSError, ValueError) as error:
+                    print(" ".join(str(error).splitlines()), file=sys.stderr)
+            case _:
+                print("accounts: exec-prepared-worker requires the role, program and --bg", file=sys.stderr)
+        return 2
+    if argv[:1] == ["exec-prepared"]:
+        match argv[1:]:
+            case ["claude" | "codex" as tool, program, *arguments]:
+                try:
+                    return exec_prepared_agent(tool, _launch_program(tool, os.environ, override=program),
+                                               arguments, dict(os.environ))
+                except (OSError, ValueError) as error:
+                    print(" ".join(str(error).splitlines()), file=sys.stderr)
+                    return 2
+            case _:
+                print("accounts: exec-prepared requires the agent family and program", file=sys.stderr)
+                return 2
     account_config = read_account_settings(account_config)
     parser = _parser()
     options = cast(CommandLine, parser.parse_args(argv))

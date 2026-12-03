@@ -32,7 +32,9 @@ from scripts.production import staff, session_staff
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_models_registry import write_registry
 from scripts.agents import pane_record as restart_records
-from scripts.production.staff_test_support import fixture_runtime_id
+from scripts.production.staff_test_support import (
+    create_staff_launch_claude_account, fixture_runtime_id, write_staff_launch_accounts,
+)
 from scripts.message import sessions as runtime_sessions
 from scripts.production import unit_move
 from scripts.herdr import herdr
@@ -279,6 +281,7 @@ class PaneRecordRecoveryTests(unittest.TestCase):
                         mock.patch.object(restart_records, "RECORD_DIR", self.root / "herdr-panes"),
                         mock.patch.object(pane_record, "PROC", self.root / "proc"),
                         mock.patch.dict(os.environ, {"HOME": str(self.root),
+                            "AGENT_NOTES_DIR": str(self.root / "notes"),
                             "HERDR_PANE_RECORD_DIR": str(self.root / "herdr-panes")}),
                         mock.patch.object(sessions, "session_liveness", side_effect=session_liveness),
                         mock.patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({}, ())),
@@ -286,6 +289,8 @@ class PaneRecordRecoveryTests(unittest.TestCase):
                         mock.patch.object(session_staff, "member_sources", return_value=session_staff.MemberSources(())),
                         mock.patch.object(herdr, "open_tab", self.open_tab)):
             _ = cast(object, self.enterContext(patcher))
+        write_staff_launch_accounts(self.root, claude="claude3")
+        create_staff_launch_claude_account("claude3", "recovery-fixture@example.invalid")
 
     def open_tab(self, name: str, space: str, title: str, cwd: str, environment: dict[str, str], *, member: str = "") -> str:
         del member

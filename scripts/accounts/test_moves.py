@@ -72,15 +72,19 @@ class SingleSessionMoveNoticeTests(unittest.TestCase):
         move.assert_called_once()
         return result.stdout.splitlines()
 
-    def test_move_outside_the_group_account_names_the_return_account_and_group_command(self) -> None:
+    def test_move_outside_the_group_account_keeps_the_target_until_the_next_group_move(self) -> None:
         for kind in ("unit", "showrunner"):
             group = "units" if kind == "unit" else "showrunners"
             for dry_run in (False, True):
                 with self.subTest(kind=kind, dry_run=dry_run):
                     lines = self.move_lines(kind, "claude3", dry_run=dry_run)
-                    self.assertEqual(lines[-1], "alpha returns to claude4 at its next resume; "
-                                     + f"to keep claude3, run: accounts.py move {group} claude3")
-                    self.assertEqual(sum("returns to" in line for line in lines), 1)
+                    if dry_run:
+                        notice = f"alpha would keep claude3 until the next move of {group}"
+                        self.assertEqual(lines[-1], notice)
+                        self.assertEqual(lines.count(notice), 1)
+                    else:
+                        self.assertEqual(lines[-1], "session-alpha: Claude is up on claude3 in w1:p1 (0.0 s)")
+                        self.assertFalse(any("returns to" in line for line in lines))
 
     def test_move_to_the_group_account_has_no_return_notice(self) -> None:
         for kind in ("unit", "showrunner"):

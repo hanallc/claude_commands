@@ -193,19 +193,19 @@ A live agent in the holder list causes an immediate refusal.
 The `no foreground agent` refusal lists each blocking command and its position relative to the shell tree.
 The default reason is `resumed by name`.
 
-The shared resume path reads the saved environment, arguments, and folder.
-`member_account.resume_account` selects the account for both families at invocation.
-The source account does not select the target account.
-A named Codex resume uses the configured `workers` account, with or without a staff row.
-Claude units and showrunners use their configured role account, even without a pane launch record.
-Claude producers use the configured producers account, or the showrunners account while the producers group has no selection.
-Other Claude sessions use the configured units account.
-A configured producer without a staff row uses the producer first-start account rule.
-When the account does not change, the resume message names no move.
-`--to ACCOUNT` overrides the account for either family.
-Restart without ACCOUNT and folder moves use the role account.
-Explicit pane restore keeps the saved account for both families.
-It passes the saved home to `restart.start_row` as an `AccountSelection`.
+The shared resume path keeps the conversation ID, folder and options such as Code Mode.
+`member_launch.configured_launch` reads the model and effort from `config/models.conf`.
+It reads the account from the member pin or the current group selection.
+Staff resumes, restarts and pane restores use these settings.
+An explicit account move records a member pin before the stop.
+The next move of the group ends that pin.
+Standalone sessions retain the account selection on their normal resume path.
+Use `/set_model` to change the configured model or effort.
+A new process reads the current configuration at launch.
+The Herdr Claude helper sends its prepared environment to the Accounts exec gate.
+The Nix helper also sends the Codex shell launch through this gate.
+The background Claude worker uses this gate with the configured role.
+The worker launcher holds the session folder until Claude reports its startup.
 Explicit pane restore restores a closed tab when a saved launch exists.
 Producer upkeep uses shared resume and selects the current family account.
 An explicit CLI resume can restore an intentionally stopped session.

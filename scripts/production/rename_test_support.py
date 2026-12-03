@@ -21,7 +21,9 @@ from types import SimpleNamespace
 from scripts.lib.helper_tree_test_support import copy_helpers
 
 from scripts.production import staff, fake_unit_host
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, StaffTestCase, isolated_source_readers
+from scripts.production.staff_test_support import (
+    fixture_member, fixture_runtime_id, StaffTestCase, isolated_source_readers, write_staff_launch_accounts,
+)
 from scripts.lib import unit_runs
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.herdr import fake_herdr
@@ -543,6 +545,7 @@ class ProductionRenameFixture(StaffTestCase):
     def build_fixture(self) -> None:
         for path in (self.home, self.checkout, self.notifier, self.worktrees):
             path.mkdir(parents=True)
+        write_staff_launch_accounts(self.home)
         _ = copy_helpers(self.home)
         (self.root / "state/sessions").mkdir(parents=True)
         self.write(self.root / "herdr-responses.json",
