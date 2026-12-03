@@ -1947,10 +1947,14 @@ def gpu_input_bucket(online: dict[str, object]) -> GpuTrialBucket:
     return GpuTrialBucket(ledger.text(online, 'bucket'), ledger.text(online, 'bucket_region'))
 
 
+def gpu_result_bucket_name(online: dict[str, object]) -> str:
+    key = 'result_bucket' if 'result_bucket' in online else 'bucket'
+    return ledger.text(online, key)
+
+
 def gpu_result_bucket(online: dict[str, object]) -> GpuTrialBucket:
-    if 'result_bucket' in online:
-        return GpuTrialBucket(ledger.text(online, 'result_bucket'), ledger.text(online, 'result_bucket_region'))
-    return gpu_input_bucket(online)
+    key = 'result_bucket_region' if 'result_bucket' in online else 'bucket_region'
+    return GpuTrialBucket(gpu_result_bucket_name(online), ledger.text(online, key))
 
 
 @dataclass(frozen=True)
@@ -2617,7 +2621,6 @@ class GpuTrialWorker:
                 online['bucket_region'] = self.gates.api.region
                 save_online_trial(folder / 'online.json', online)
             return
-        bucket = gpu_input_bucket(online)
         payload = folder / 'payload.tar'
         payload_names = ['runtime.env', 'gpu-trial.nix', 'closure.json', 'request.json', 'guest.py']
         manifest = read_json(folder / 'manifest.json')
@@ -2646,6 +2649,7 @@ class GpuTrialWorker:
                         archive.add(staging / 'manifest.json', arcname='manifest.json')
                     stream.flush()
                     prefix = GPU_TRIAL_REQUEST_PREFIX + str(online['trial'])
+                    bucket = gpu_input_bucket(online)
                     lifetime_s = ledger.instant(online, 'lifetime_minutes') * 60
                     last_stop_at = int(self.gates.clock()) + lifetime_s * len(string_list(online['types']))
                     inputs = [SharedGpuInput(name, cargo if name == cargo.name else folder / name,
@@ -2814,7 +2818,7 @@ class GpuTrialWorker:
     def collect(self, folder: Path, box: Path, request: dict[str, object], online: dict[str, object],
                 poll_seconds: int) -> None:
         prefix = 'artifacts/gpu-size-trial/' + str(request['attempt'])
-        bucket = gpu_result_bucket(online).name
+        bucket = gpu_result_bucket_name(online)
         stop_at = ledger.instant(request, 'stop_at')
         while True:
             final_check = self.gates.clock() >= stop_at
@@ -2884,7 +2888,7 @@ class GpuTrialWorker:
                         poll_seconds: int, *, instance: str) -> None:
         attempt = ledger.text(request, 'attempt')
         prefix = GPU_TRIAL_ARTIFACT_PREFIX + attempt
-        bucket = gpu_result_bucket(online).name
+        bucket = gpu_result_bucket_name(online)
         api = self.gates.regional_api(ledger.text(online, 'region'))
         started = ledger.instant(request, 'started')
         stop_at = ledger.instant(request, 'stop_at')
