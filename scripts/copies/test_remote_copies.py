@@ -1291,18 +1291,59 @@ signal.pause()
             _ = ctypes.memmove(buffer, path, len(path))
             return len(path)
 
+        sessions = {0: pid + 1, 1: 1, pid: 1}
         with (mock.patch.object(sys, "platform", "darwin"),
-              mock.patch.object(os, "getpgid", return_value=pid),
+              mock.patch.object(os, "getsid", side_effect=sessions.__getitem__),
               mock.patch.dict(os.environ, {"PATH": str(tools) + os.pathsep + os.environ["PATH"]})):
             with mock.patch.object(ctypes, "CDLL", return_value=mock.Mock(proc_pidpath=executable)):
                 self.assertEqual(copies.mirror_run(arguments), 0)
-                copies.mark_mirror(self.mirror, "alpha", "repository", "ended", process_group=pid)
+                sessions[pid] = sessions[0]
                 with self.assertRaisesRegex(copies.MirrorClaimRefused, rf"pid {pid} mdworker \(mapped file\)"):
                     _ = copies.mirror_run(arguments)
-                copies.mark_mirror(self.mirror, "alpha", "repository", "ended")
+                sessions[pid] = sessions[1]
             with mock.patch.object(ctypes, "CDLL", return_value=mock.Mock(proc_pidpath=mock.Mock(return_value=0))):
                 with self.assertRaisesRegex(copies.MirrorClaimRefused, rf"pid {pid} mdworker \(mapped file\)"):
                     _ = copies.mirror_run(arguments)
+
+    @contextmanager
+    def mac_system_writer(self, pid: int, group: int, session: int) -> Generator[None]:
+        uses = tmp_sweep.ProcessUsesKnown([(str(self.mirror / "output"), pid, tmp_sweep.WRITES_FILE)],
+                                         commands={pid: "mdworker"})
+        sessions = {0: pid + 1, 1: 1, pid: session}
+
+        def executable(_pid: int, buffer: ctypes.Array[ctypes.c_char], _size: int) -> int:
+            path = b"/System/Library/mdworker"
+            _ = ctypes.memmove(buffer, path, len(path))
+            return len(path)
+
+        with (mock.patch.object(sys, "platform", "darwin"),
+              mock.patch.object(os, "getsid", side_effect=sessions.__getitem__),
+              mock.patch.object(os, "getpgid", return_value=group),
+              mock.patch.object(ctypes, "CDLL", return_value=mock.Mock(proc_pidpath=executable)),
+              mock.patch.object(copies, "scan_mirror_processes",
+                                return_value=copies.MirrorProcessScan(uses, frozenset()))):
+            yield
+
+    def test_mac_mirror_keeps_a_previous_run_writer_after_record_replacement(self) -> None:
+        self.mirror.mkdir(parents=True)
+        pid = os.getpid() + 1
+        previous_group = pid + 2
+        copies.mark_mirror(self.mirror, "alpha", "repository", "previous", process_group=previous_group)
+        arguments = mirror_arguments(self.remote(path=str(self.mirror)), "mirror-use")
+        self.assertEqual(copies.mirror_run(arguments), 0)
+
+        with self.mac_system_writer(pid, previous_group, previous_group):
+            with self.assertRaisesRegex(copies.MirrorClaimRefused, rf"pid {pid} mdworker \(written file\)"):
+                _ = copies.mirror_run(arguments)
+
+    def test_mac_mirror_ignores_a_system_writer_with_a_reused_group_number(self) -> None:
+        self.mirror.mkdir(parents=True)
+        pid = os.getpid() + 1
+        copies.mark_mirror(self.mirror, "alpha", "repository", "previous", process_group=pid)
+        arguments = mirror_arguments(self.remote(path=str(self.mirror)), "mirror-use")
+
+        with self.mac_system_writer(pid, pid, 1):
+            self.assertEqual(copies.mirror_run(arguments), 0)
 
     def test_many_mirrors_share_one_process_scan(self) -> None:
         idle = self.mirror.parent / "idle"

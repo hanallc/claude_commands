@@ -1333,6 +1333,16 @@ class BusyHolderTests(unittest.TestCase):
 
 @final
 class VerifyMirrorWaitTests(verify_mac_offload_test_support.VerifyMacOffloadFixture):
+    def install_remote_origin(self) -> None:
+        git = self.bin_directory / "git"
+        origin = """if [[ "$*" == *' config --includes --null --show-scope --get-regexp '* ]]; then
+    printf 'local\\0%s\\n%s\\0' remote.origin.url 'https://fixture.invalid/case.git'
+    exit 0
+fi
+"""
+        script = git.read_text().replace("#!/bin/bash\n", "#!/bin/bash\n" + origin, 1)
+        self.write_executable(git, script)
+
     def test_verify_refuses_the_mirror_descriptor_environment_variable(self) -> None:
         name = "COPIES_MIRROR_LEASE_FDS"
         result = self.verify("test", "sample", "--mac", "fixture", "--env", name, extra={name: ""})
@@ -1356,26 +1366,10 @@ class VerifyMirrorWaitTests(verify_mac_offload_test_support.VerifyMacOffloadFixt
 
     def test_verify_waits_and_names_the_busy_mirror_processes(self) -> None:
         _ = self.routing_fixture()
-        git = self.bin_directory / "git"
-        origin = """if [[ "$*" == *' config --includes --null --show-scope --get-regexp '* ]]; then
-    printf 'local\\0%s\\n%s\\0' remote.origin.url 'https://fixture.invalid/case.git'
-    exit 0
-fi
-"""
-        script = git.read_text().replace("#!/bin/bash\n", "#!/bin/bash\n" + origin, 1)
-        self.write_executable(git, script)
+        self.install_remote_origin()
         holder = "mirror processes: pid 314 cargo (cwd, mapped file); pid 315 rustc (written file)"
-        sleep = shutil.which("sleep")
-        assert sleep is not None
-        process = self.start_verify("test", "sample", "--filter", "alpha", "--no-cache", "--mac", "fixture",
-            extra={"TEST_FREE_NOW_FREE": "1", "TEST_RUNNER_HOLDER": holder,
-                   "TEST_PROVIDER_ROUTE_POLL_GATES": "1", "TEST_REAL_SLEEP": sleep,
-                   "TEST_RUNNER_BUSY_UNTIL": str(self.runner_state / "mac-free"),
-                   "TEST_PAUSE_ROUTING_SLEEP": "1", "TEST_PROVIDER_ALLOW_RUNNER_REFUSALS": "1",
-                   "TEST_ROUTE_SLEEP_AFTER_RUNNER": "1", "TEST_RUNNER_MAC": "passed", "TEST_RUNNER_STATUS": "0"})
-        self.addCleanup(self.stop_verify, process)
-        self.wait_for_path(self.runner_state / "routing-sleep", (process,))
-        self.assertEqual(len(self.runner_events()), 1)
+        self.environment["TEST_FREE_NOW_FREE"] = "1"
+        process = self.start_routing(arguments=("--mac", "fixture"), holder=holder)
 
         _ = (self.runner_state / "mac-free").write_text("free\n")
         _ = (self.runner_state / "continue-sleep").write_text("continue\n")
@@ -1385,6 +1379,64 @@ fi
         self.assertEqual(result.stderr.count(f"verify.sh: Mac holder: {holder}.\n"), 1)
         self.assertEqual(len(self.runner_events()), 2)
         self.assertEqual(self.local_runs(), [])
+
+    def test_real_mirror_refusal_leaves_verify_waiting_and_keeps_the_claim(self) -> None:
+        _ = self.routing_fixture()
+        self.install_remote_origin()
+        detail = "pid 314 cargo (written file)"
+        refusal = json.dumps({"check": "mirror process check", "processes": detail})
+        self.write_executable(self.bin_directory / "rsync", f'''
+import re
+import sys
+key = re.search({floor_claims.MIRROR_REFUSAL_KEY + '=([0-9a-f]{32})'!r}, ' '.join(sys.argv[1:]))
+assert key is not None, sys.argv
+print({floor_claims.MIRROR_REFUSAL_RESULT!r} + key[1] + ' ' + {refusal!r}, file=sys.stderr)
+sys.exit(12)
+''')
+        checkout = self.home / "build/case/mac"
+        self.write_executable(self.bin_directory / "fixed-folder-holder", f'''
+import sys
+print("build_folder=" + {json.dumps(str(checkout))!r}, flush=True)
+assert sys.stdin.read(1) == "+"
+print("build_folder_confirmed", flush=True)
+assert sys.stdin.read(1) == "\\n"
+''')
+        self.write_executable(self.runner, f'''
+import json
+import os
+from pathlib import Path
+import sys
+with (Path(os.environ["TEST_RUNNER_STATE"]) / "runner-events.jsonl").open("a") as events:
+    print(json.dumps({{"args": sys.argv[1:]}}), file=events)
+entry = {str(Path(offload.__file__).resolve())!r}
+os.execv(sys.executable, [sys.executable, entry, *sys.argv[1:]])
+''')
+        state = Path(self.environment["MAC_TEST_STATE_DIR"])
+        self.environment["TEST_FREE_NOW_FREE"] = "1"
+        process = self.start_routing(arguments=("--mac", "fixture"))
+        paths = claim_state.StatePaths(state, "mac", platform="macos")
+        kept, = claim_state.read_claims(paths)
+        pending = claim_state.claim_pending_start(paths, kept.path, kept.record)
+        self.assertEqual(pending.read_text(), offload.MIRROR_OBSERVATION_ONLY)
+        process.send_signal(signal.SIGTERM)
+        result = self.finish_verify(process)
+        self.assertEqual(result.returncode, 143, result.stdout + result.stderr)
+        self.assertIn("verify.sh: the Mac is busy.", result.stderr)
+        self.assertIn(f"verify.sh: Mac holder: mirror processes: {detail}.\n", result.stderr)
+        self.assertTrue(kept.path.exists())
+        self.assertTrue(pending.exists())
+
+    def test_provider_wait_preserves_the_mirror_process_holder(self) -> None:
+        result = self.call_mac_functions('''
+STEP_RECORD_SCRIPT="$TEST_REAL_DIRECT/step_record.py"
+buildlog_memory_event 'provider {"target":"mac","what":"nextest sample"}'
+printf '%s\\n' "$BUILDLOG_MAC_HOLDER"
+BUILDLOG_MAC_HOLDER='mirror processes: pid 314 cargo (written file)'
+buildlog_memory_event 'provider {"target":"mac","what":"nextest sample (kept for cleanup)"}'
+printf '%s\\n' "$BUILDLOG_MAC_HOLDER"
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["nextest sample", "mirror processes: pid 314 cargo (written file)"])
 
 
 class HanaCleanupEvidenceTests(unittest.TestCase):

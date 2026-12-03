@@ -2572,6 +2572,7 @@ buildlog_memory_event() {
             target=${diagnostic%%$'\n'*}
             while IFS=$'\t' read -r name eligibility reason settings platform; do
                 if [[ "$name" == "$target" && "$platform" == macos ]]; then
+                    [[ "$BUILDLOG_MAC_HOLDER" == 'mirror processes: '* ]] && break
                     BUILDLOG_MAC=declined BUILDLOG_MAC_REASON=busy BUILDLOG_MAC_S=0
                     BUILDLOG_MAC_HOLDER=${diagnostic#*$'\n'}
                     break

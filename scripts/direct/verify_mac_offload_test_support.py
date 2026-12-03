@@ -1721,14 +1721,15 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
             self.fail(f"processes outlived the test:\n{commands}")
 
     def start_routing(self, reason: str = "busy", *, pause_retry: bool = False,
-                      step_sleep: bool = False, once: Path | None = None) -> ManagedProcess[str]:
+                      step_sleep: bool = False, once: Path | None = None,
+                      arguments: tuple[str, ...] = (), holder: str = "other tests") -> ManagedProcess[str]:
         real_sleep = shutil.which("sleep")
         assert real_sleep is not None
-        process = self.start_verify("test", "sample", "--filter", "alpha", "--no-cache", extra={
+        process = self.start_verify("test", "sample", "--filter", "alpha", "--no-cache", *arguments, extra={
             **({"TEST_FREE_NOW_ONCE": str(once)} if once else {}),
             "TEST_PROVIDER_ROUTE_POLL_GATES": "1", "TEST_REAL_SLEEP": real_sleep,
             "TEST_RUNNER_BUSY_UNTIL": str(self.runner_state / "mac-free"),
-            "TEST_RUNNER_BUSY_REASON": reason, "TEST_PAUSE_ROUTING_SLEEP": "1",
+            "TEST_RUNNER_BUSY_REASON": reason, "TEST_RUNNER_HOLDER": holder, "TEST_PAUSE_ROUTING_SLEEP": "1",
             "TEST_PROVIDER_ALLOW_RUNNER_REFUSALS": "1", "TEST_ROUTE_SLEEP_AFTER_RUNNER": "1",
             "TEST_RUNNER_PAUSE_RETRY": "1" if pause_retry else "0",
             "TEST_STEP_ROUTING_SLEEP": "1" if step_sleep else "0",

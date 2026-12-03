@@ -2940,14 +2940,19 @@ def _mirror_process_uses(root: str, paths: Sequence[tuple[str, int, str]]) -> di
     return holders
 
 
-def _recorded_mirror_group(tree: Path) -> int | None:
+def _has_unreadable_mirror_group(tree: Path, unreadable_groups: frozenset[int]) -> bool:
     from scripts.mac_test import floor_claims
 
+    if not unreadable_groups:
+        return False
     try:
-        group = floor_claims.read_mirror_record(tree / floor_claims.MIRROR_RECORD).get("process_group")
+        record = cast(object, floor_claims.read_mirror_record(tree / floor_claims.MIRROR_RECORD))
     except (OSError, ValueError):
-        return None
-    return group if isinstance(group, int) else None
+        return False
+    if not isinstance(record, dict):
+        return False
+    group = cast(dict[str, object], record).get("process_group")
+    return type(group) is int and group in unreadable_groups
 
 
 def mirror_has_process(tree: Path, processes: MirrorProcessScan) -> bool:
@@ -2956,25 +2961,27 @@ def mirror_has_process(tree: Path, processes: MirrorProcessScan) -> bool:
 
     return tree.exists() and (isinstance(processes.uses, tmp_sweep.ProcessUsesUnavailable)
                               or bool(_mirror_process_uses(str(tree.resolve()), processes.uses.paths))
-                              or _recorded_mirror_group(tree) in processes.unreadable_groups)
+                              or _has_unreadable_mirror_group(tree, processes.unreadable_groups))
 
 
-def _mac_process_in_system(pid: int, recorded_group: int | None) -> bool:
-    """Exclude only a process with a verified executable under /System/."""
-    import ctypes
+class _MacMirrorHolder(Enum):
+    KEEP = auto()
+    SYSTEM_SESSION = auto()
+
+
+def _mac_mirror_holder(pid: int) -> _MacMirrorHolder:
+    """Identify a verified system executable in the launchd session."""
+    from scripts.lib.mac_process_executable import MacProcessExecutable
 
     try:
-        if os.getpgid(pid) in (recorded_group, os.getpgrp()):
-            return False
-        read_path = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath
-        buffer = ctypes.create_string_buffer(4096)  # PROC_PIDPATHINFO_MAXSIZE
-        size = cast(int, read_path(pid, buffer, ctypes.sizeof(buffer)))
-    except (AttributeError, OSError):
-        return False
-    if not 0 < size < ctypes.sizeof(buffer):
-        return False
-    path = ctypes.string_at(buffer, size + 1)
-    return path.find(b"\0") == size and path.startswith(b"/System/")
+        # Reparenting to launchd keeps the process in its SSH session.
+        system_session = os.getsid(1)
+        if os.getsid(0) != system_session and os.getsid(pid) == system_session:
+            if MacProcessExecutable()(pid).startswith("/System/") and os.getsid(pid) == system_session:
+                return _MacMirrorHolder.SYSTEM_SESSION
+    except (AttributeError, OSError, OverflowError):
+        pass
+    return _MacMirrorHolder.KEEP
 
 
 def _mirror_process_name(pid: int, commands: Mapping[int, str]) -> str:
@@ -2995,12 +3002,12 @@ def _check_mirror_processes(tree: Path, *, ignore_system_processes: bool) -> Non
     processes = scan_mirror_processes((tree,))
     if isinstance(processes.uses, tmp_sweep.ProcessUsesUnavailable):
         raise MirrorClaimRefused(tree, check="mirror process check")
-    group = _recorded_mirror_group(tree)
     holders = _mirror_process_uses(str(tree.resolve()), processes.uses.paths)
     names = tuple(f"pid {pid} {_mirror_process_name(pid, processes.uses.commands)} ({', '.join(sorted(uses))})"
                   for pid, uses in sorted(holders.items())
-                  if not (ignore_system_processes and sys.platform == "darwin" and _mac_process_in_system(pid, group)))
-    if names or group in processes.unreadable_groups:
+                  if not (ignore_system_processes and sys.platform == "darwin"
+                          and _mac_mirror_holder(pid) is _MacMirrorHolder.SYSTEM_SESSION))
+    if names or _has_unreadable_mirror_group(tree, processes.unreadable_groups):
         raise MirrorClaimRefused(tree, check="mirror process check", processes="; ".join(names))
 
 

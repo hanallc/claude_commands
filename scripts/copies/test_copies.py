@@ -2469,7 +2469,7 @@ with patch.object(subprocess, 'run', pause_clone):
                 (str(tree), child.pid, tmp_sweep.WORKS_IN),
                 (str(tree / "file"), child.pid, tmp_sweep.MAPS_FILE),
                 (str(tree / "output"), child.pid, tmp_sweep.WRITES_FILE),
-            ])
+            ], commands={child.pid: "cat"})
             try:
                 with mock.patch.object(copies, "scan_mirror_processes",
                                        return_value=copies.MirrorProcessScan(uses, frozenset())):
@@ -2480,6 +2480,25 @@ with patch.object(subprocess, 'run', pause_clone):
         self.assertEqual(refused.returncode, 2)
         self.assertIn(f"pid {child.pid} cat (cwd, mapped file, written file)", refused.stderr)
         self.assertNotIn("session reader", refused.stderr)
+
+    def test_invalid_mirror_record_still_reports_the_writer(self) -> None:
+        tree = self.base / "mirrors" / "hana"
+        tree.mkdir(parents=True)
+        _ = (tree / floor_claims.MIRROR_RECORD).write_text("[]")
+        pid = os.getpid() + 1
+        uses = tmp_sweep.ProcessUsesKnown([(str(tree / "output"), pid, tmp_sweep.WRITES_FILE)],
+                                         commands={pid: "writer"})
+        key = "e" * 32
+        with (mock.patch.object(copies, "scan_mirror_processes",
+                                return_value=copies.MirrorProcessScan(uses, frozenset())),
+              mock.patch.dict(os.environ, {floor_claims.MIRROR_REFUSAL_KEY: key})):
+            result = self.cli("mirror-receive", "--path", str(tree), "--owner", "verify",
+                              "--repository", "hana", "--session", "writer", "--", "true")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        prefix = f"{floor_claims.MIRROR_REFUSAL_RESULT}{key} "
+        records = [json.loads(line.removeprefix(prefix)) for line in result.stderr.splitlines()
+                   if line.startswith(prefix)]
+        self.assertEqual(records, [{"check": "mirror process check", "processes": f"pid {pid} writer (written file)"}])
 
     def test_copies_removal_clears_clone_trust_before_deleting_the_folder(self) -> None:
         paths = self.clone_trust_files()
