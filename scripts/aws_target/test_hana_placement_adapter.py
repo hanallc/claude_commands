@@ -8,7 +8,7 @@ from unittest import mock
 
 from scripts.aws_target import gpu_size_trial, hana_placement_adapter as adapter, ledger, test_hana_placement
 from scripts.aws_target.controller_lock import control_lock
-from scripts.aws_target.gate_pin import gate_pin
+from scripts.aws_target.gate_pin import Pinned, gate_pin
 from scripts.build_queue import admission_protocol as wire, admission_records as records, execution_identity, placement
 from scripts.build_targets import target_config
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport
@@ -69,16 +69,18 @@ class HanaPlacementAdapterTests(unittest.TestCase):
         assert isinstance(evidence, placement.HanaGpuHostEvidence), evidence
         return evidence
 
-    def test_an_automatic_region_counts_only_as_a_total_queue_claim(self) -> None:
+    def test_an_unpinned_claim_reports_its_region_after_selection(self) -> None:
         fixture = self.fixture()
         status, _, _, _ = fixture.run_fake_gpu(0, confirm_cleanup=False)
         self.assertEqual(status, 0)
         held, = claim_state.read_claims(claim_state.state_paths('hana-gpu'))
-        _ = held.path.write_text(json.dumps({**held.record, 'gpu_region': 'us-east-1'}))
+        self.assertEqual(held.record.get('gpu_region_pin'), '')
+        self.assertEqual(self.gpu_evidence(fixture).claim_regions, ())
+        _ = held.path.write_text(json.dumps({**held.record, 'gpu_region': 'eu-north-1'}))
         evidence = self.gpu_evidence(fixture)
         retained, = evidence.cleanup_claims
         self.assertEqual(retained.reference.claim_id, held.record['claim_id'])
-        self.assertEqual(evidence.claim_regions, ())
+        self.assertEqual(evidence.claim_regions, ((retained.reference.claim_id, Pinned('eu-north-1')),))
 
     def test_dead_legacy_claim_without_a_booking_stops_blocking_other_regions(self) -> None:
         fixture = self.fixture()

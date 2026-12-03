@@ -115,9 +115,9 @@ def close_in_thread(server: service.AdmissionServer, closed: threading.Event) ->
 
 
 class PlacementStatusTests(unittest.TestCase):
-    def test_pinned_hana_gpu_regions_share_the_target_and_wait_when_their_region_is_full(self) -> None:
-        from scripts.aws_target.gate_pin import Pinned
-        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
+    def test_hana_gpu_claims_fill_selected_regions_and_leave_other_regions_free(self) -> None:
+        from scripts.aws_target.gate_pin import UNPINNED, Pinned, PinValue
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request
         from scripts.build_targets.target_config import PinnedTarget
         from scripts.mac_test.claim_state import RepositoryScope
 
@@ -132,26 +132,36 @@ class PlacementStatusTests(unittest.TestCase):
                 + "# whole: 1..\nhana_gpu_runs_per_region=1\n")
             destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana"), 1)
 
-            def submit(region: str) -> wire.Reply:
+            claim_regions: tuple[tuple[str, Pinned], ...] = ()
+
+            def submit(region: PinValue) -> wire.Reply:
                 fixture.allow_next_start()
                 request = placement_request(fixture)
                 request = replace(request, route=PinnedTarget("hana-gpu"),
                     constraints=replace(request.constraints, selection=placement.PinnedHost("hana-gpu"),
-                        candidates=(placement.PlacementCandidate(destination),), hana_gpu_region=Pinned(region)))
-                _ = publish_candidate(fixture, request)
+                        candidates=(placement.PlacementCandidate(destination),), hana_gpu_region=region))
+                key = fixture.server.host_evidence_key(request, destination)
+                evidence = placement.HanaGpuHostEvidence(key, fixture.clock.now(), "fixture", placement.AllowedHost(),
+                    claim_regions=claim_regions)
+                fixture.provider_evidence[key] = evidence
+                fixture.server.publish_host_evidence(evidence)
                 reply, = fixture.connect(request).replies()
                 return reply
 
-            first = submit("eu-north-1")
-            self.assertIsInstance(first, wire.Assignment)
-            waiting = submit("eu-north-1")
+            first = submit(UNPINNED)
+            assert isinstance(first, wire.Assignment), first
+            claim_regions = ((placement.assigned_claim_reference(first.assignment).claim_id, Pinned("eu-north-1")),)
+            waiting = submit(Pinned("eu-north-1"))
             assert isinstance(waiting, wire.PlacementWait), waiting
-            reason = "the requested Hana GPU region is busy"
+            reason = "Hana GPU region eu-north-1 is busy"
             self.assertEqual(waiting.wait, wire.PlacementResourceWait("hana-gpu", reason))
             self.assertEqual(waiting.eligibility, (placement.CandidateEligibility(
                 destination, placement.TemporaryExclusion(reason)),))
-            self.assertIsInstance(submit("eu-west-2"), wire.Assignment)
-            self.assertIsInstance(submit("eu-south-1"), wire.Assignment)
+            self.assertIsInstance(submit(Pinned("eu-west-2")), wire.Assignment)
+            waiting = submit(Pinned("eu-west-2"))
+            assert isinstance(waiting, wire.PlacementWait), waiting
+            self.assertEqual(waiting.wait, wire.PlacementResourceWait("hana-gpu", "Hana GPU region eu-west-2 is busy"))
+            self.assertIsInstance(submit(Pinned("eu-south-1")), wire.Assignment)
             self.assertEqual(len(fixture.server.current_assignments), 3)
 
     def replace_waiting_placement(self, fixture: PlacementFixture) -> wire.PlacementRequest:

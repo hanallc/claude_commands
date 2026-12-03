@@ -2259,7 +2259,8 @@ def is_hana_gpu_destination(destination: placement.PlacementDestination) -> bool
     return destination.provider == "ssh" and destination.target == "hana-gpu"
 
 
-HANA_GPU_REGION_BUSY = "the requested Hana GPU region is busy"
+def hana_gpu_region_busy_reason(region: Pinned) -> str:
+    return f"Hana GPU region {region.value} is busy"
 
 
 def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: int,
@@ -2282,7 +2283,7 @@ def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: i
     except (OSError, conf.Unusable) as error:
         return placement.EvidenceNeeded(str(error))
     if sum(held == region for held in claims.values()) >= region_limit:
-        return placement.TemporaryExclusion(HANA_GPU_REGION_BUSY)
+        return placement.TemporaryExclusion(hana_gpu_region_busy_reason(region))
     return placement.AllowedHost()
 
 
@@ -7541,6 +7542,12 @@ done
                 saved.retry.reason if isinstance(saved.retry, placement.DoNotRetry) else "")
         candidates = self.placement_eligibility.get(request.episode, ())
         selection = request.constraints.selection
+        region = request.constraints.hana_gpu_region
+
+        def waits_for_hana_gpu_region(candidate: placement.CandidateEligibility) -> bool:
+            return (isinstance(region, Pinned) and is_hana_gpu_destination(candidate.destination)
+                    and candidate.eligibility == placement.TemporaryExclusion(hana_gpu_region_busy_reason(region)))
+
         if isinstance(selection, placement.MacOnlyHost):
             refusal = next((candidate.eligibility.reason for candidate in candidates
                 if candidate.destination.target == "mac"
@@ -7553,8 +7560,7 @@ done
         if isinstance(selection, placement.PinnedHost):
             selected = tuple(candidate for candidate in candidates if candidate.destination.target == selection.target)
             if selected and all(isinstance(candidate.eligibility, (placement.FixedExclusion, placement.TemporaryExclusion))
-                    and not (is_hana_gpu_destination(candidate.destination)
-                        and candidate.eligibility == placement.TemporaryExclusion(HANA_GPU_REGION_BUSY))
+                    and not waits_for_hana_gpu_region(candidate)
                     and isinstance(placement.retry_decision(candidate.destination, candidate.eligibility.reason, self.clock.now(),
                                                             self._decline_wait_seconds()),
                         placement.DoNotRetry) for candidate in selected):
@@ -7581,7 +7587,8 @@ done
             return wire.PlacementWait(request.episode, request.since, position, candidates, provider_diagnostics=diagnostics, mac_disk_exclusions=disk_exclusions, retry_notices=retry_notices)
         blocked = [candidate for candidate in candidates
             if isinstance(candidate.eligibility, placement.TemporaryExclusion)
-            and candidate.eligibility.reason in ("blocked", "busy", "starting", placement.MAC_OUTAGE_WAIT, HANA_GPU_REGION_BUSY)]
+            and (candidate.eligibility.reason in ("blocked", "busy", "starting", placement.MAC_OUTAGE_WAIT)
+                 or waits_for_hana_gpu_region(candidate))]
         blocked.sort(key=lambda candidate: candidate.destination.provider != "local")
         local_possible = any(candidate.destination.provider == "local"
             and isinstance(candidate.eligibility, (placement.AllowedHost, placement.EvidenceNeeded))
