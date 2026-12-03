@@ -150,7 +150,8 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         row = accounts.StatusRow(
             label="claude2", tool="claude", folder="~/.claude2", login="", roles=(),
             weekly_left_percent=98, resets_at=reset, credits=0, on_credits="no", use_credits=False,
-            read_at=self.now, read_outcome=agent_accounts.UsageReadOutcome.OK, attempted_at=self.now)
+            read_at=self.now, read_outcome=agent_accounts.UsageReadOutcome.OK, attempted_at=self.now,
+            has_running_claude_session=True, running_since=self.now - timedelta(days=2))
         status = accounts.StatusReading((row,), (), (), timezone.utc, self.now)
 
         page = accounts_page.board(status)
