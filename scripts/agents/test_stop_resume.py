@@ -6288,9 +6288,12 @@ class StopResumeTests(unittest.TestCase):
                 self.assertEqual(moves.read_moves(), [])
 
     def test_move_records_and_reports_an_immediate_resume_exit(self) -> None:
-        identity = self.entry["session_id"]
-        for family, target in (("claude", "claude4"), ("codex", "codex1")):
-            with self.subTest(family=family):
+        from scripts.accounts import unit_watchdog
+
+        for family, target, unit in (("claude", "claude4", ""), ("codex", "codex1", ""),
+                                     ("claude", "claude4", "typesafe")):
+            with self.subTest(family=family, unit=unit):
+                identity = fixture_runtime_id(unit) if unit else self.entry["session_id"]
                 moves.store_file().unlink(missing_ok=True)
                 if family == "codex":
                     home = self.root / f".{target}"
@@ -6306,6 +6309,12 @@ class StopResumeTests(unittest.TestCase):
                                        backend=staff.CodexBackend(source))
                     entry = self.entry.copy()
                     entry.update(kind="codex", config_dir=str(source), environment={"CODEX_HOME": str(source)})
+                    pane_record.write("agents", entry)
+                if unit:
+                    parent = fixture_member("showrunner", name="linus")
+                    _ = fixture_member("unit", name=unit, parent=parent.id, runtime_id=identity)
+                    entry = self.entry.copy()
+                    entry.update(session_id=identity, name=unit)
                     pane_record.write("agents", entry)
                 up = stop_resume.ClaudeUp(identity, "w1:p2", target)
                 def process_home(pid: int) -> account.ProcessCodexHome:
@@ -6326,6 +6335,9 @@ class StopResumeTests(unittest.TestCase):
                       patch.object(herdr, "read_conversation", side_effect=codex_liveness),
                       patch.object(account, "process_codex_home", side_effect=process_home),
                       patch.object(stop_resume, "_same_process", return_value=False) as observed,
+                      patch.object(unit_watchdog, "run", return_value=[]) as watchdog,
+                      patch.object(staff_sources, "unit_parent", return_value=staff_sources.UnitProduction(
+                          "linus", str(self.root / "production.md"))),
                       patch.object(showrunners, "tell", return_value="told director") as tell):
                     result = stop_resume.move_sessions([identity], target, why="auto: head", requester="director")
                 self.assertIsInstance(result[0], stop_resume.ResumePending)
@@ -6333,10 +6345,15 @@ class StopResumeTests(unittest.TestCase):
                 self.assertEqual([entry["kind"] for entry in entries], ["requested", "failed"])
                 failed = entries[-1]
                 assert failed["kind"] == "failed"
-                self.assertIn(f"stopped 0.0 s after its move or resume to {target}", failed["reason"])
+                if unit:
+                    self.assertEqual(failed["reason"], f"linus/{unit} stopped 0.0 s after its move to {target}")
+                    self.assertNotIn(identity, failed["reason"])
+                    watchdog.assert_called_once()
+                else:
+                    self.assertIn(f"stopped 0.0 s after its move or resume to {target}", failed["reason"])
                 observed.assert_called_once_with(456, "generation-1")
                 tell.assert_called_once()
-                self.assertEqual(tell.call_args.args[0], "director")
+                self.assertEqual(tell.call_args.args[0], "linus" if unit else "director")
                 self.assertIn(target, str(cast(object, tell.call_args.args[2])))
 
     def test_move_records_and_reports_a_resume_failure(self) -> None:
