@@ -33,6 +33,7 @@
     "enabled": 53,
     "gpu_instance_types": 79,
     "gpu_size_trial_box_extra_usd": 73,
+    "gpu_size_trial_spot_max_usd_per_hour": 80,
     "hana_gpu_instance_types": 78,
     "hana_gpu_route_enabled": 3,
     "hana_gpu_spot_max_usd_per_hour": 77,
