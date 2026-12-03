@@ -4834,6 +4834,35 @@ with (patch.object(conf, 'read', read_config),
         self.assertIn('Is a directory', proof.detail)
         self.assert_guest_clean()
 
+    def test_replacement_guest_requires_the_mac_manager_to_prove_retirement(self) -> None:
+        settings = replace(mac_linux.read_settings(conf.read(self.registry)), ssh_hops=('mac', 'linux-guest'))
+        armed = mac_linux.ArmedGuestAttempt('kept-attempt', 'f' * 32, 'boot-id', 10, settings.guest_user, '/fixture')
+        episode, attempt = self.placed.episode, 23
+        key = execution_identity.attempt_key(episode, f'{attempt:032x}')
+        journal = target_config.mac_linux_end_proof_journal()
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        common: dict[str, object] = {'attempt': key, 'claim': 'fixture-claim', 'detail': '', 'written_at': 1.0}
+        launch: dict[str, object] = {**common, 'result': 'awaiting arm', 'mac_host': 'mac', 'guest_host': 'linux-guest',
+            'guest_user': settings.guest_user, 'guest_checkout': {'machine_id': armed.machine_id, 'path': armed.checkout}}
+        saved: dict[str, object] = {**common, 'result': 'unproven', 'armed': armed.to_record()}
+        _ = journal.write_text('\n'.join(map(json.dumps, (launch, saved))) + '\n')
+        changed = subprocess.CompletedProcess(['ssh'], 76, '',
+            'A different guest answered the SSH request. The machine ID differs from the armed guest.\n')
+        unknown = subprocess.CompletedProcess(['ssh'], 1, '', '')
+        original = subprocess.CompletedProcess(['ssh'], 0, f'managed guest {armed.machine_id}\n', '')
+        retired = subprocess.CompletedProcess(['ssh'], 0, 'managed guest ' + 'e' * 32 + '\n', '')
+        with (patch.object(mac_linux, 'read_settings', return_value=settings), redirect_stderr(io.StringIO()),
+              patch.object(mac_linux, 'run_guest_ssh',
+                           side_effect=[changed, unknown, changed, original, changed, retired]) as ssh):
+            for _index in range(2):
+                mac_linux.reconcile_guest_end(episode, attempt)
+                self.assertIsInstance(mac_linux.settlement(episode, attempt), placement.Pending)
+            mac_linux.reconcile_guest_end(episode, attempt)
+            self.assertEqual(mac_linux.settlement(episode, attempt), placement.Settled())
+        self.assertEqual(ssh.call_count, 6)
+        command = cast(tuple[str, ...], ssh.call_args.args[0])
+        self.assertIn('launchctl print system/org.nixos.linux-builder', command[-1])
+
     def test_kept_guest_end_proof_uses_the_route_settings_and_exact_attempt(self) -> None:
         settings = mac_linux.read_settings(conf.read(self.registry))
         settings_user = settings.guest_user

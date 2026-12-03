@@ -1831,6 +1831,7 @@ process.stdout.write($("leftover-rows").innerHTML);
                         memory_age: float | None = None, memory_attempt: str = "guest-attempt",
                         vcpus: int | None = None, unit: str = "", what: str = "",
                         owner: unit_labels.UnitLabels | None = None,
+                        cleanup_unconfirmed: bool = False,
                         cpu: BoxCpu | CpuNotReported = FIXTURE_GUEST_CPU_NOT_REPORTED) -> memory_feed.MemoryPage:
         base = captured_reading()
         now = base.explanation.now
@@ -1851,6 +1852,8 @@ process.stdout.write($("leftover-rows").innerHTML);
         pending = replace(guest, pid=8201, started_at=now - unconfirmed_age, mac_placement="",
                           confirmed_guest=None,
                           execution=execution_identity.ExecutionEvidenceUnavailable("guest has no start record", now))
+        if cleanup_unconfirmed:
+            guest = replace(guest, execution=execution_identity.ExecutionEvidenceUnavailable("cleanup unconfirmed", now))
         running = (guest, pending)
         explained = tuple(admission_records.ExplainedRunningStep(step, admission_records.AdmissionTimeNotRecorded(),
             0, 0, 0, owner=str(step.pid)) for step in running)
@@ -2738,6 +2741,12 @@ process.stdout.write($("leftover-rows").innerHTML);
         pending = next(row for row in page["walk"] if row["pid"] == 8201)
         self.assertEqual(pending.get("guest_unconfirmed"), "not confirmed")
         self.assertNotIn("guest_run", pending)
+
+    def test_guest_cleanup_unconfirmed_shows_outside_running(self) -> None:
+        page = self.guest_gate_page(cleanup_unconfirmed=True, what="devtools: test named")
+        self.assertIn("devtools: test named · cleanup unconfirmed", page["mac_idle_alert"])
+        self.assertFalse(any(row.get("guest_run") or row["pid"] == 8202 for row in page["walk"]))
+        self.assertEqual(sum(memory_feed.shown_in_running_table(row) for row in page["walk"]), 1)
 
     def test_guest_unit_without_a_showrunner_omits_the_showrunner_field(self) -> None:
         for what in ("", "handler"):

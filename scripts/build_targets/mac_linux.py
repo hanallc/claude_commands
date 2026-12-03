@@ -98,6 +98,7 @@ GUEST_CLEANUP_TIMEOUT_SECONDS = 25
 MISSING_PREREQUISITE_STATUS = 75
 MISSING_PREREQUISITE_MESSAGE = 'Repository lacks these prerequisite commits:'
 GUEST_END_PENDING_STATUS = 76
+GUEST_MACHINE_CHANGED = 'A different guest answered the SSH request. The machine ID differs from the armed guest.'
 RUN_LOCK_PATH = '.git/mac-linux-run.lock'
 RUN_LOCK_FD = 9
 # The runner takes this word and the reply descriptor to run the gate in the leased folder.
@@ -1057,7 +1058,7 @@ def armed_guest_checkout_shell(settings: GuestSettings, armed: ArmedGuestAttempt
     return guest_shell(settings) + f'''
 machine_id=$(cat /etc/machine-id) || exit {GUEST_END_PENDING_STATUS}
 if [ "$machine_id" != {shlex.quote(armed.machine_id)} ]; then
-    printf 'A different guest answered the SSH request. The machine ID differs from the armed guest.\\n' >&2
+    printf '%s\\n' {shlex.quote(GUEST_MACHINE_CHANGED)} >&2
     exit {GUEST_END_PENDING_STATUS}
 fi
 armed_checkout=$(cd -P -- "$checkout" 2>/dev/null && pwd -P) || armed_checkout=''
@@ -1343,6 +1344,11 @@ class GuestEndAnsweredPending(GuestEndPending):
 
 
 @dataclass(frozen=True)
+class GuestEndDifferentMachine(GuestEndAnsweredPending):
+    """A guest with a different machine ID answered the cleanup request."""
+
+
+@dataclass(frozen=True)
 class GuestEndLocalFailure(GuestEndPending):
     """A local error stopped the end proof request."""
 
@@ -1416,6 +1422,8 @@ def _prove_guest_end(settings: GuestSettings, armed: ArmedGuestAttempt,
     if reply.returncode == 0 and reply.stdout.strip() == 'ended':
         return GuestEndProven()
     reason = reply.stderr.strip() or f'cleanup SSH exited {reply.returncode}'
+    if reply.returncode == GUEST_END_PENDING_STATUS and not reply.stdout and reason == GUEST_MACHINE_CHANGED:
+        return GuestEndDifferentMachine(reason)
     diagnostics = reply.stderr.splitlines()
     if reply.returncode and any(map(eligibility.ssh_local_error, diagnostics)):
         return GuestEndLocalFailure(reason)
@@ -1435,6 +1443,58 @@ def prove_kept_guest_end(armed: ArmedGuestAttempt) -> GuestEndProven | GuestEndP
     except (GuestUnavailable, OSError, ValueError) as error:
         return GuestEndPending(str(error) or type(error).__name__)
     return _prove_guest_end(settings, armed, run_guest_end_probe)
+
+
+MANAGED_GUEST_PROCESS = '''\
+managed_guest_process() {
+    manager=$(/bin/launchctl print system/org.nixos.linux-builder) || return 1
+    job=$(printf '%s\\n' "$manager" | /usr/bin/awk '/^[[:space:]]*pid = [0-9]+$/ {print $3}')
+    case "$job" in ''|*[!0-9]*) return 1 ;; esac
+    processes=$(/bin/ps -axww -o pid=,ppid=,lstart=,args=) || return 1
+    printf '%s\\n' "$processes" | /usr/bin/awk -v job="$job" '
+        { parent[$1] = $2 }
+        $8 ~ /(^|\\/)qemu-system-[[:alnum:]_-]+$/ {
+            count++
+            if ($0 ~ /[ ,]hostfwd=tcp:127[.]0[.]0[.]1:31022-:22([ ,]|$)/) {
+                vm = $1
+                identity = $1 " " $3 " " $4 " " $5 " " $6 " " $7
+            }
+        }
+        END {
+            if (count != 1 || !vm) exit 1
+            for (pid = vm; pid in parent && pid > 1 && !seen[pid]++; pid = parent[pid]) {
+                if (pid == job) { print job, identity; exit 0 }
+            }
+            exit 1
+        }'
+}
+'''
+
+
+def managed_guest_replaced(launch: GuestLaunchRecovery, armed: ArmedGuestAttempt) -> bool:
+    """Require one managed QEMU process and a different machine ID at its port."""
+    settings = read_settings(conf.read('build_targets'))
+    if (launch.ssh_hops != ('mac', 'linux-guest') or settings.ssh_hops != launch.ssh_hops
+            or settings.guest_user != launch.guest_user or launch.guest_user != armed.guest_user
+            or launch.checkout != GuestCheckoutIdentity(armed.machine_id, armed.checkout)
+            or re.fullmatch(r'[0-9a-f]{32}', armed.machine_id) is None):
+        return False
+    nested = shlex.join(('/usr/bin/ssh', *SSH_OPTIONS, '-o', f'ConnectTimeout={SSH_CONNECT_TIMEOUT_SECONDS}',
+                        '-o', 'HostName=127.0.0.1', '-o', 'ProxyCommand=none', '-o', 'ControlPath=none',
+                        '-p', '31022', '-l', settings.guest_user, settings.ssh_hops[1], 'cat /etc/machine-id'))
+    # Read the manager on both sides of SSH so a guest change during the check cannot prove retirement.
+    shell = MANAGED_GUEST_PROCESS + f'''\
+before=$(managed_guest_process) || exit 1
+machine=$({nested}) || exit 1
+after=$(managed_guest_process) || exit 1
+[ "$before" = "$after" ] || exit 1
+printf 'managed guest %s\\n' "$machine"
+'''
+    command = ('ssh', '-o', f'ConnectTimeout={SSH_CONNECT_TIMEOUT_SECONDS}', *SSH_OPTIONS,
+               settings.ssh_hops[0], 'LC_ALL=C /bin/sh -c ' + shlex.quote(shell))
+    reply = run_guest_ssh(command, min(GUEST_CLEANUP_TIMEOUT_SECONDS, settings.unreachable_wait_seconds))
+    machine = re.fullmatch(r'managed guest ([0-9a-f]{32})\n', reply.stdout)
+    return reply.returncode == 0 and machine is not None and machine[1] != armed.machine_id
 
 
 @dataclass
@@ -1831,6 +1891,7 @@ class GuestEndRecovery:
     key: str
     claim: str
     armed: ArmedGuestAttempt
+    launch: GuestLaunchRecovery | None = None
 
 
 @dataclass(frozen=True)
@@ -1958,7 +2019,9 @@ def _read_guest_end(episode: str, attempt: int) -> Settled | Pending | GuestEndR
         if any(holder.may_be_live() for _, holder in holders):
             return Pending('The Mac Linux launch holder can still report the result.')
         return Settled()
-    if isinstance(result, GuestEndRecovery) or not recorded:
+    if isinstance(result, GuestEndRecovery):
+        return replace(result, launch=launch if launch is not None and launch.claim == result.claim else None)
+    if not recorded:
         return result
     if launch is None:
         return Pending('The Mac Linux recovery record is incomplete.')
@@ -2031,6 +2094,10 @@ def reconcile_guest_end(episode: str, attempt: int) -> None:
         if isinstance(recovery, GuestEndRecovery):
             proof = prove_kept_guest_end(recovery.armed)
             detail = 'The guest confirmed the run ended'
+            if (isinstance(proof, GuestEndDifferentMachine) and recovery.launch is not None
+                    and managed_guest_replaced(recovery.launch, recovery.armed)):
+                proof = GuestEndProven()
+                detail = 'The Mac VM manager confirmed that the armed guest retired'
         elif isinstance(recovery, GuestLaunchRecovery):
             if not _guest_recovery_ready(recovery):
                 return

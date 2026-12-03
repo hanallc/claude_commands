@@ -2577,6 +2577,9 @@ def is_mac_linux_guest(destination: placement.PlacementDestination) -> bool:
     return destination.provider == "ssh" and destination.target == "mac-linux"
 
 
+GUEST_CLEANUP_UNCONFIRMED = "cleanup unconfirmed"
+
+
 def _placement_history_applies(saved: records.SavedPlacementAssignment, request: wire.PlacementRequest) -> bool:
     """Keep a cancelled guest's retry decision with its coordinator after settlement."""
     assignment = saved.assignment
@@ -5256,6 +5259,8 @@ class AdmissionServer:
                 vcpus = (records.read_guest_cpu_count(sidecar, attempt) if sidecar is not None
                          else records.GuestCpuCountUnavailable())
                 confirmed = records.ConfirmedGuest(attempt, memory, vcpus if isinstance(vcpus, int) else reported_vcpus)
+                if self._guest_cleanup_unconfirmed(saved):
+                    evidence = execution_identity.ExecutionEvidenceUnavailable(GUEST_CLEANUP_UNCONFIRMED, now)
             pid: int | records.PidNotRecorded = records.PidNotRecorded()
             if isinstance(evidence, execution_identity.ObservedExecution) and isinstance(evidence.identity, execution_identity.ProcessExecution):
                 pid = evidence.identity.pid
@@ -5290,6 +5295,15 @@ class AdmissionServer:
                                 for index, entry in enumerate(reading.explanation.running) if not elsewhere(entry.step))
         return replace(reading, view=replace(reading.view, running=(*local, *remote)),
             explanation=replace(reading.explanation, running=(*local_explained, *explained)))
+
+    def _guest_cleanup_unconfirmed(self, saved: records.SavedPlacementAssignment) -> bool:
+        report = saved.terminal_report
+        if (isinstance(report, placement.TerminalAttemptReport)
+                and isinstance(report.path, placement.DispatchPathPending)):
+            return True
+        owner = saved.assignment.owner
+        return (owner.host == self.host and self._confirmed_local_holder_ended(saved.holder)
+                and not owner_may_be_live(self.proc.owner_start(owner.pid), owner.start_time))
 
     def _local_occupancy(self, inputs: records.QueueInputs) -> records.LocalAdmissionOccupancy:
         captured = {row.get("reservation_id"): row for row in inputs.reservations}
