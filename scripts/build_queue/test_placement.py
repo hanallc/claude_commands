@@ -141,25 +141,33 @@ class HanaGpuPlacementTests(unittest.TestCase):
                 if state == "run ended":
                     fixture.end_run(run)
                 cached_without_claim = state == "cached reading without a claim"
+                fixture.clock.advance(1)
                 cached_at = fixture.clock.now()
                 fixture.clock.advance(1)
                 fixture.allow_next_start()
                 next_step = final_step(run, waiting_position)
-                fixture.clock.advance(1)
+                if cached_without_claim:
+                    next_step = replace(next_step, since=held_step.since)
                 with self.subTest(state=state):
                     key = fixture.server.host_evidence_key(next_step, destination)
                     regions = ((reference.claim_id, Pinned("us-east-1")),) if claims or cleanup_claims else ()
-                    observed_at = cached_at if cached_without_claim else fixture.clock.now()
-                    evidence = placement.HanaGpuHostEvidence(key, observed_at, "fixture", ALLOWED_HOST,
+                    evidence = placement.HanaGpuHostEvidence(key, cached_at, "fixture", ALLOWED_HOST,
                         claims=claims, cleanup_claims=cleanup_claims, claim_regions=regions)
                     fixture.provider_evidence[key] = evidence
                     fixture.server.publish_host_evidence(evidence)
                     reply, = fixture.connect(next_step).replies()
+                    if not cached_without_claim:
+                        fixture.clock.advance(1)
+                        evidence = replace(evidence, observed_at=fixture.clock.now())
+                        fixture.provider_evidence[key] = evidence
+                        fixture.server.publish_host_evidence(evidence)
+                        reply, = fixture.connect(next_step).replies()
                     assert isinstance(reply, wire.PlacementWait), reply
                     self.assertEqual(reply.eligibility[0].eligibility, placement.TemporaryExclusion("busy"))
                     if cleanup_claims or cached_without_claim:
                         fixture.clock.advance(1)
                         _ = publish_candidate(fixture, next_step)
+                        fixture.clock.advance(1)
                         reply, = fixture.connect(next_step).replies()
                         self.assertIsInstance(reply, wire.Assignment)
                 fixture.end_owner(wire.Owner(next_step.owner.pid, next_step.owner.start_time))
