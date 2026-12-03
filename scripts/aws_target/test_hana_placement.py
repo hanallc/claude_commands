@@ -742,18 +742,16 @@ class HanaGpuPlacementTests(CostFixture):
                                  placement.FixedExclusion('Hana refuses repair flags and command path overrides'))
 
     def test_refuses_when_setup_is_off_or_missing_a_type(self) -> None:
-        from scripts.aws_target import gpu_size_trial
-
         grants = self.grants.read_text()
         _ = self.grants.write_text(json.dumps({'gpu_instance_types': ['g6.2xlarge']}))
-        self.assertEqual(self.candidate().eligibility, placement.FixedExclusion(gpu_size_trial.GPU_SETUP_REQUIRED))
+        self.assertEqual(self.candidate().eligibility, placement.FixedExclusion(adapter.GPU_SETUP_REQUIRED))
         cargo = ('cargo', 'check', '--workspace')
         _ = self.grants.write_text(json.dumps({'gpu_instance_types': ['g4dn.2xlarge', 'g6.2xlarge', 'c7a.4xlarge']}))
         self.assertEqual(self.candidate(kind='check', command=cargo).eligibility,
-                         placement.FixedExclusion(gpu_size_trial.GPU_SETUP_REQUIRED))
+                         placement.FixedExclusion(adapter.GPU_SETUP_REQUIRED))
         _ = self.grants.write_text(grants)
         _ = self.gpu_settings.write_text(self.gpu_settings.read_text().replace('hana_gpu_route_enabled=on', 'hana_gpu_route_enabled=off'))
-        self.assertEqual(self.candidate().eligibility, placement.FixedExclusion(gpu_size_trial.GPU_SETUP_REQUIRED))
+        self.assertEqual(self.candidate().eligibility, placement.FixedExclusion(adapter.GPU_SETUP_REQUIRED))
 
     def run_fake_gpu(self, code: int | str, *, confirm_cleanup: bool = True, refuse_start: bool = False,
                      report_unavailable: bool = False, refuse_release: bool = False, pin: GatePin = NO_PIN,

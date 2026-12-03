@@ -515,6 +515,7 @@ def read_evidence(key: placement.HostEvidenceKey, request: HanaEvidenceRequest, 
         tuple(adopted), tuple(cleanup), tuple(executions), holder, diagnostic)
 
 
+GPU_SETUP_REQUIRED = 'Hana GPU setup is required. On natedev, run deploy.py up --workload gates --approve-resources'
 GPU_COMMAND_REQUIRED = 'This target requires a Hana verify command'
 GPU_MEND_REFUSED = 'cargo-mend is not on the Hana GPU box'
 GPU_CARGO_KINDS = {'check': 'check', 'build': 'build', 'doc': 'doc', 'lint': 'clippy', 'example': 'clippy',
@@ -555,15 +556,46 @@ def gpu_cargo_command(kind: str, command: tuple[str, ...]) -> GpuCargoCommand | 
     return GpuCargoCommand(verb, arguments)
 
 
+def _standard_spot_types(raw_caps: str) -> tuple[str, ...]:
+    import json
+    from typing import cast
+
+    caps = cast(object, json.loads(raw_caps))
+    if not isinstance(caps, dict):
+        raise ValueError('The Hana standard Spot caps must be an object')
+    return tuple(cast(dict[str, object], caps))
+
+
 def gpu_setup(transport: HanaGpuNextestTransport, *, standard_spot: bool = False,
               configuration: conf.ConfigRead | None = None
               ) -> tuple[str, ...] | HanaStepRefused:
     """Read the cloud gate switch, the enabled route and the saved gate grants without calling AWS."""
-    from scripts.aws_target import gpu_size_trial
+    from scripts.aws_target.config import AwsOn, aws_switch, cloud_gate_off_reason
+    from scripts.build_targets.target_config import ssh_target_state_directory
+    from scripts.mac_test import claim_state
     from scripts.lib import conf
 
     settings = conf.read(transport.settings) if configuration is None else configuration
-    return gpu_size_trial.hana_spot_setup(settings, standard_spot=standard_spot)
+    switch = aws_switch(settings)
+    if not isinstance(switch, AwsOn):
+        return HanaStepRefused(cloud_gate_off_reason(switch))
+    try:
+        if settings.text('hana_gpu_route_enabled') != 'on':
+            return HanaStepRefused(GPU_SETUP_REQUIRED)
+        if standard_spot:
+            sizes = settings.value('hana_cpu_spot_max_usd_per_hour', _standard_spot_types, default=(),
+                                   recover_invalid=False)
+            key = 'instance_types'
+        else:
+            sizes = tuple(settings.words('hana_gpu_instance_types'))
+            key = 'gpu_instance_types'
+        record = claim_state.read_json_object(ssh_target_state_directory('aws') / 'gate-deployment.json')
+        granted = record.get(key) if record else None
+        if sizes and isinstance(granted, list) and all(size in granted for size in sizes):
+            return sizes
+    except (OSError, ValueError):
+        pass
+    return HanaStepRefused(GPU_SETUP_REQUIRED)
 
 
 def gpu_step(transport: HanaGpuNextestTransport, repository: str, package: str, kind: str,

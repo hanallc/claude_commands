@@ -6,6 +6,7 @@ except FileNotFoundError:
     pass
 
 import argparse
+from importlib import import_module
 import inspect
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, ExitStack, redirect_stdout, suppress
@@ -30,18 +31,18 @@ import tarfile
 from tempfile import TemporaryDirectory
 import time
 import tomllib
-from typing import cast, final, Literal
+from typing import cast, final, Literal, Protocol
 from uuid import uuid4
 
 from scripts.aws_target import cloud_gate, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_cli import AwsExecutor, aws_error_code, execute_command
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, largest_gate_vcpus, spot_quota
-from scripts.aws_target.config import AwsOn, SpendingSettings, aws_switch, cloud_gate_off_reason, gate_deployment, money, read_settings
+from scripts.aws_target.config import SpendingSettings, gate_deployment, money, read_settings
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
                                            daily_limit_scope)
 from scripts.aws_target.gate_box import BOX_CURL_RETRY
 from scripts.aws_target.gpu_command_policy import nextest_allows_empty, nextest_name_filters
-from scripts.aws_target.hana_placement import HanaStepRefused, read_execution_transport
+from scripts.aws_target.hana_placement import HanaStepRefused, gpu_setup, read_execution_transport
 from scripts.aws_target.gate_pin import REGION_FLAG, REGION_PIN, UNPINNED, PinValue, Pinned, saved_pin
 from scripts.aws_target.quota_requests import GPU_SPOT_QUOTA, STANDARD_SPOT_QUOTA
 from scripts.build_queue import admission_records, admission_wire, step_estimator
@@ -67,7 +68,6 @@ GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS = 20
 PENDING_END_NOTICE = 'end of the machine requested, not yet confirmed'
 SPOT_RECLAIMED_PREFIX = 'Spot reclaimed: '
 EARLIER_GPU_BOOKING_OPEN = 'An earlier GPU trial booking remains open. Complete cleanup for that run, then retry.'
-GPU_SETUP_REQUIRED = 'Hana GPU setup is required. On natedev, run deploy.py up --workload gates --approve-resources'
 # Use the upper limits for expiry_schedule_minutes and expiry_timeout_s in cloud_gate.conf.
 MAX_GATE_EXPIRY_INTERVAL_MINUTES = 60
 MAX_GATE_EXPIRY_FUNCTION_SECONDS = 60
@@ -239,29 +239,6 @@ def hana_cpu_spot_caps(source: conf.ConfigRead) -> dict[str, Decimal]:
         if ledger.spot_quota_class(size) is not ledger.SpotQuotaClass.STANDARD or not largest_gate_vcpus((size,)):
             raise ValueError('Unsupported Hana standard Spot type: ' + size)
     return caps
-
-
-def hana_spot_setup(source: conf.ConfigRead, *, standard_spot: bool) -> tuple[str, ...] | HanaStepRefused:
-    """Check the route and the saved grants for one Spot pool."""
-    switch = aws_switch(source)
-    if not isinstance(switch, AwsOn):
-        return HanaStepRefused(cloud_gate_off_reason(switch))
-    try:
-        if source.text('hana_gpu_route_enabled') != 'on':
-            return HanaStepRefused(GPU_SETUP_REQUIRED)
-        if standard_spot:
-            sizes = tuple(hana_cpu_spot_caps(source))
-            key = 'instance_types'
-        else:
-            sizes = tuple(source.words('hana_gpu_instance_types'))
-            key = 'gpu_instance_types'
-        record = claim_state.read_json_object(target_config.ssh_target_state_directory('aws') / 'gate-deployment.json')
-        granted = record.get(key) if record else None
-        if sizes and isinstance(granted, list) and all(size in granted for size in sizes):
-            return sizes
-    except (OSError, ValueError):
-        pass
-    return HanaStepRefused(GPU_SETUP_REQUIRED)
 
 
 def hana_nextest_limits(request: HanaGpuRequest) -> TrialLimits:
@@ -3209,13 +3186,22 @@ class StandaloneHanaGpuLaunch:
 STANDALONE_HANA_GPU_LAUNCH = StandaloneHanaGpuLaunch()
 
 
+class HanaSpotSetup(Protocol):
+    def gpu_setup(self, transport: HanaGpuNextestTransport, *, standard_spot: bool
+                  ) -> tuple[str, ...] | HanaStepRefused:
+        ...
+
+
 def require_hana_gpu_setup(request: HanaGpuRequest) -> None:
     """Refuse a hand run when AWS cannot take it, with the gpu_setup check of the queued path."""
     transport = read_execution_transport(target_config.configured_ssh_target('hana-gpu'))
     if not isinstance(transport, HanaGpuNextestTransport):
         raise ValueError('The hana-gpu target does not use the Hana GPU transport')
-    setup = hana_spot_setup(conf.read(transport.settings),
-                            standard_spot=request.quota_class is ledger.SpotQuotaClass.STANDARD)
+    if request.quota_class is ledger.SpotQuotaClass.STANDARD:
+        adapter = cast(HanaSpotSetup, cast(object, import_module('scripts.aws_target.hana_placement_adapter')))
+        setup = adapter.gpu_setup(transport, standard_spot=True)
+    else:
+        setup = gpu_setup(transport)
     if isinstance(setup, HanaStepRefused):
         raise ValueError(setup.reason)
 
