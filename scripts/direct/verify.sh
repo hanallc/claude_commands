@@ -664,15 +664,6 @@ if [[ "${VERIFY_QUERY_ARGS[0]:-}" == example-test ]]; then
     exit 2
 fi
 
-source "$VERIFY_START_DIR/../build_hold/override_guard.sh" || exit 2
-build_override_refusal "${BASH_SOURCE[0]}" direct/verify.sh || exit 2
-if (( ${#VERIFY_STEP_LENGTHS[@]} )); then
-    for (( offset=0; offset<${#gpu_step_options[@]}; offset+=2 )); do
-        read_gpu_test_config "${gpu_step_options[offset]}" "${gpu_step_options[offset+1]}"
-    done
-elif [[ -n "$GPU_TEST_MODE" ]]; then
-    read_gpu_test_config "$GPU_TEST_MODE" "$GPU_TEST_PIN"
-fi
 VERIFY_OWNED_PIN=""
 
 finish_verify_script_pin() {
@@ -764,6 +755,7 @@ if [[ -n "${VERIFY_SCRIPT_PIN:-}" && "${VERIFY_SCRIPT_PIN##*/}" == verify-script
         "$VERIFY_START_DIR" == "$VERIFY_SCRIPT_PIN/scripts/direct" &&
         ( -f "$VERIFY_SCRIPT_PIN/.verify-owner" || ( "${UNIT_DETACHED_RUN:-}" == 1 && -f "$VERIFY_SCRIPT_PIN/.detached" ) ) &&
         -n "${VERIFY_SCRIPT_REPO:-}" && -n "${VERIFY_SCRIPT_COMMIT:-}" ]]; then
+    source "$VERIFY_START_DIR/../build_hold/override_guard.sh" || exit 2
     if ! build_pinned_source_matches; then
         echo 'verify.sh: the script copy source does not match its stamp' >&2
         exit 2
@@ -966,7 +958,8 @@ if (( ${#VERIFY_STEP_LENGTHS[@]} )); then validate_verify_step_list; fi
 
 # Trace the helper in its interpreter. CPU time excludes child processes.
 # The normal path starts no extra interpreter.
-if [[ -n "${VERIFY_PY_TRACE:-}" ]]; then
+prepare_verify_python_trace() {
+    [[ -n "${VERIFY_PY_TRACE:-}" ]] || return 0
     if [[ "$VERIFY_PY_TRACE" != /* ]]; then export VERIFY_PY_TRACE="$PWD/$VERIFY_PY_TRACE"; fi
     export VERIFY_TRACE_REAL_PY="$PY"
     PY="${VERIFY_PY_TRACE}.$$.runner"
@@ -1023,20 +1016,22 @@ exec(compile(source, filename, "exec"), module.__dict__)
 ' "${EPOCHREALTIME:-$(date +%s)}" "$@"
 VERIFY_TRACE_RUNNER
     chmod +x "$PY"
-fi
+}
 # Read-only queries run before environment setup and build admission.
 if [[ "${VERIFY_QUERY_ARGS[0]:-}" == final-pass ]]; then
     command_help final >&2
     exit 2
 fi
+VERIFY_FINAL_QUERY=0
 if [[ "${VERIFY_QUERY_ARGS[0]:-}" == final && " ${VERIFY_QUERY_ARGS[*]} " == *" --saved "* ]]; then
     CMD=final
     parse_command_arguments "${VERIFY_QUERY_ARGS[@]:1}"
     export CLAUDE_PYTHON="${CLAUDE_PYTHON:-python3}"
-    if [[ -n "$GPU_TEST_MODE" ]]; then
-        export VERIFY_STATE_DIR="${VERIFY_STATE_DIR:-$HOME/.local/state/verify}/gpu-tests-$GPU_TEST_MODE-$GPU_TEST_KEY"
+    if [[ -z "$GPU_TEST_MODE" ]]; then
+        prepare_verify_python_trace
+        exec "$PY" "$VERIFY_START_DIR/final_pass.py" query "$VERIFY_START_DIR/verify.sh" "$SAVED_TREE"
     fi
-    exec "$PY" "$VERIFY_START_DIR/final_pass.py" query "$VERIFY_START_DIR/verify.sh" "$SAVED_TREE"
+    VERIFY_FINAL_QUERY=1
 fi
 # A fresh index reads the working files without flags from the real index.
 prepared_copy_matches_index() (
@@ -1054,61 +1049,82 @@ prepared_copy_matches_index() (
     [[ "$working" == "$indexed" ]]
 )
 
-VERIFY_REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-if [[ "${BUILDLOG_PREPARED_COPY:-}" == "$VERIFY_REPO_ROOT" ]] &&
-        ! prepared_copy_matches_index "$VERIFY_REPO_ROOT" 2>/dev/null; then
-    printf '%s\n' 'verify.sh: the prepared copy has edits outside the index. Stage or commit them first.' >&2
-    exit 2
-fi
-if [[ ! -f "$VERIFY_REPO_ROOT/Cargo.toml" ]]; then
-    printf 'verify.sh: %s has no Cargo.toml; verify.sh checks Cargo repositories only\n' "$VERIFY_REPO_ROOT" >&2
-    if [[ -f "$VERIFY_REPO_ROOT/scripts/copies/copies.py" ]]; then
-        printf '%s\n' 'claude_commands: From the worktree root, run ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run --repo . --commit HEAD -- ./scripts/lib/py scripts/production/gate.py --affected' >&2
+prepare_verify_environment() {
+    VERIFY_REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+    if [[ "${BUILDLOG_PREPARED_COPY:-}" == "$VERIFY_REPO_ROOT" ]] &&
+            ! prepared_copy_matches_index "$VERIFY_REPO_ROOT" 2>/dev/null; then
+        printf '%s\n' 'verify.sh: the prepared copy has edits outside the index. Stage or commit them first.' >&2
+        exit 2
     fi
-    exit 2
-fi
-# Create the inherited temporary parent before environment commands use it.
-VERIFY_INVOKE_DIR="${BASH_SOURCE[0]%/*}"
-[[ "$VERIFY_INVOKE_DIR" != "${BASH_SOURCE[0]}" ]] || VERIFY_INVOKE_DIR=.
-source "$VERIFY_INVOKE_DIR/../lint/invoke.sh" --prepare-temp || exit 2
-# Load the environment once through the shared helper, before tool setup or records.
-if [[ -n "${VERIFY_NIX_ENV_REEXEC:-}" ]]; then
-    if [[ -n "${IN_NIX_SHELL:-}" ]]; then
-        printf '%s\n' 'verify.sh: not in the nix shell; re-running under nix_env.py exec' >&2
-    elif [[ -n "${NIX_ENV_ENVRC:-}" ]]; then
-        printf '%s\n' 'verify.sh: nix_env.py re-exec still has no nix shell (IN_NIX_SHELL unset)' >&2
-        exit 1
-    fi
-elif [[ -z "${IN_NIX_SHELL:-}" ]]; then
-    VERIFY_NIX_SCRIPT_DIR="${BASH_SOURCE[0]%/*}"
-    [[ "$VERIFY_NIX_SCRIPT_DIR" != "${BASH_SOURCE[0]}" ]] || VERIFY_NIX_SCRIPT_DIR=.
-    VERIFY_NIX_SCRIPT_DIR="$(cd -- "$VERIFY_NIX_SCRIPT_DIR" && pwd -P)"
-    export VERIFY_NIX_ENV_REEXEC=1
-    VERIFY_NIX_COMMAND=("$PY" -S "${VERIFY_NIX_SCRIPT_DIR%/*}/lib/nix_env.py"
-        exec "$VERIFY_NIX_SCRIPT_DIR/${BASH_SOURCE[0]##*/}" "$@")
-    if [[ -z "$VERIFY_OWNED_PIN" ]]; then exec "${VERIFY_NIX_COMMAND[@]}"; fi
-
-    # Keep the owner shell until the launcher and its command have ended.
-    VERIFY_NIX_PRIOR_JOB=${!:-}
-    VERIFY_NIX_CHILD=""
-    stop_verify_nix_launcher() {
-        local status="$1" child="${VERIFY_NIX_CHILD:-${!:-}}"
-        trap '' INT TERM HUP
-        if [[ -n "$child" && "$child" != "$VERIFY_NIX_PRIOR_JOB" ]] && kill -TERM "$child" 2>/dev/null; then
-            wait "$child" || true
+    if [[ ! -f "$VERIFY_REPO_ROOT/Cargo.toml" ]]; then
+        printf 'verify.sh: %s has no Cargo.toml; verify.sh checks Cargo repositories only\n' "$VERIFY_REPO_ROOT" >&2
+        if [[ -f "$VERIFY_REPO_ROOT/scripts/copies/copies.py" ]]; then
+            printf '%s\n' 'claude_commands: From the worktree root, run ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run --repo . --commit HEAD -- ./scripts/lib/py scripts/production/gate.py --affected' >&2
         fi
-        exit "$status"
-    }
-    trap 'stop_verify_nix_launcher 130' INT
-    trap 'stop_verify_nix_launcher 143' TERM
-    trap 'stop_verify_nix_launcher 129' HUP
-    "${VERIFY_NIX_COMMAND[@]}" <&0 &
-    VERIFY_NIX_CHILD=$!
-    VERIFY_NIX_STATUS=0
-    wait "$VERIFY_NIX_CHILD" || VERIFY_NIX_STATUS=$?
-    exit "$VERIFY_NIX_STATUS"
+        exit 2
+    fi
+    # Create the inherited temporary parent before environment commands use it.
+    VERIFY_INVOKE_DIR="${BASH_SOURCE[0]%/*}"
+    [[ "$VERIFY_INVOKE_DIR" != "${BASH_SOURCE[0]}" ]] || VERIFY_INVOKE_DIR=.
+    source "$VERIFY_INVOKE_DIR/../lint/invoke.sh" --prepare-temp || exit 2
+    # Load the environment once through the shared helper, before tool setup or records.
+    if [[ -n "${VERIFY_NIX_ENV_REEXEC:-}" ]]; then
+        if [[ -n "${IN_NIX_SHELL:-}" ]]; then
+            printf '%s\n' 'verify.sh: not in the nix shell; re-running under nix_env.py exec' >&2
+        elif [[ -n "${NIX_ENV_ENVRC:-}" ]]; then
+            printf '%s\n' 'verify.sh: nix_env.py re-exec still has no nix shell (IN_NIX_SHELL unset)' >&2
+            exit 1
+        fi
+    elif [[ -z "${IN_NIX_SHELL:-}" ]]; then
+        prepare_verify_python_trace
+        VERIFY_NIX_SCRIPT_DIR="${BASH_SOURCE[0]%/*}"
+        [[ "$VERIFY_NIX_SCRIPT_DIR" != "${BASH_SOURCE[0]}" ]] || VERIFY_NIX_SCRIPT_DIR=.
+        VERIFY_NIX_SCRIPT_DIR="$(cd -- "$VERIFY_NIX_SCRIPT_DIR" && pwd -P)"
+        export VERIFY_NIX_ENV_REEXEC=1
+        VERIFY_NIX_COMMAND=("$PY" -S "${VERIFY_NIX_SCRIPT_DIR%/*}/lib/nix_env.py"
+            exec "$VERIFY_NIX_SCRIPT_DIR/${BASH_SOURCE[0]##*/}" "$@")
+        if [[ -z "$VERIFY_OWNED_PIN" ]]; then exec "${VERIFY_NIX_COMMAND[@]}"; fi
+
+        # Keep the owner shell until the launcher and its command have ended.
+        VERIFY_NIX_PRIOR_JOB=${!:-}
+        VERIFY_NIX_CHILD=""
+        stop_verify_nix_launcher() {
+            local status="$1" child="${VERIFY_NIX_CHILD:-${!:-}}"
+            trap '' INT TERM HUP
+            if [[ -n "$child" && "$child" != "$VERIFY_NIX_PRIOR_JOB" ]] && kill -TERM "$child" 2>/dev/null; then
+                wait "$child" || true
+            fi
+            exit "$status"
+        }
+        trap 'stop_verify_nix_launcher 130' INT
+        trap 'stop_verify_nix_launcher 143' TERM
+        trap 'stop_verify_nix_launcher 129' HUP
+        "${VERIFY_NIX_COMMAND[@]}" <&0 &
+        VERIFY_NIX_CHILD=$!
+        VERIFY_NIX_STATUS=0
+        wait "$VERIFY_NIX_CHILD" || VERIFY_NIX_STATUS=$?
+        exit "$VERIFY_NIX_STATUS"
+    fi
+    unset VERIFY_NIX_ENV_REEXEC
+}
+if (( ! VERIFY_FINAL_QUERY )); then prepare_verify_environment "$@"; fi
+
+BUILD_OVERRIDE_GUARD_DIR="${BASH_SOURCE[0]%/*}"
+[[ "$BUILD_OVERRIDE_GUARD_DIR" != "${BASH_SOURCE[0]}" ]] || BUILD_OVERRIDE_GUARD_DIR=.
+source "$BUILD_OVERRIDE_GUARD_DIR/../build_hold/override_guard.sh" || exit 2
+build_override_refusal "${BASH_SOURCE[0]}" direct/verify.sh || exit 2
+if (( ${#VERIFY_STEP_LENGTHS[@]} )); then
+    for (( offset=0; offset<${#gpu_step_options[@]}; offset+=2 )); do
+        read_gpu_test_config "${gpu_step_options[offset]}" "${gpu_step_options[offset+1]}"
+    done
+elif [[ -n "$GPU_TEST_MODE" ]]; then
+    read_gpu_test_config "$GPU_TEST_MODE" "$GPU_TEST_PIN"
 fi
-unset VERIFY_NIX_ENV_REEXEC
+prepare_verify_python_trace
+if (( VERIFY_FINAL_QUERY )); then
+    export VERIFY_STATE_DIR="${VERIFY_STATE_DIR:-$HOME/.local/state/verify}/gpu-tests-$GPU_TEST_MODE-$GPU_TEST_KEY"
+    exec "$PY" "$VERIFY_START_DIR/final_pass.py" query "$VERIFY_START_DIR/verify.sh" "$SAVED_TREE"
+fi
 
 BUILD_HELPER_ROOT="$(build_helper_root "${BASH_SOURCE[0]}")" || exit 2
 UNIT_ENV_SHIM="${BASH_SOURCE[0]%/*}/../lib/unit_env.sh"

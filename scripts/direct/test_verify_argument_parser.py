@@ -3,6 +3,7 @@
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -219,10 +220,20 @@ fi
                     self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                     self.assertEqual(result.stdout, "")
                     self.assertEqual(result.stderr.splitlines(), [error])
+            bash = shutil.which("bash")
+            env = shutil.which("env")
+            assert bash is not None and env is not None
+            tools = root / "bin"
+            tools.mkdir()
+            (tools / "bash").symlink_to(bash)
+            (tools / "env").symlink_to(env)
+            (tools / "python3").symlink_to(sys.executable)
+            _ = (root / "Cargo.toml").write_text("[workspace]\n")
+            environment.update(PATH=str(tools), IN_NIX_SHELL="1", TMPDIR=directory)
             for contents in ("targets=natedev\n", "gpu_test_filter=\n"):
                 with self.subTest(config=contents):
                     _ = config.write_text(contents)
-                    result = subprocess.run(["bash", str(script), "check", "+", "test", "--gpu-tests", "none"],
+                    result = subprocess.run([bash, str(script), "check", "+", "test", "--gpu-tests", "none"],
                         cwd=root, env=environment, capture_output=True, text=True,
                         timeout=TEST_HANG_GUARD_SECS, check=False)
                     self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
