@@ -39,6 +39,9 @@ _SHELL_LINE = re.compile(
 )
 _CODE_COMMAND = re.compile(r"`(?:[a-z_][\w-]*|[\w./~+-]+\s+[^\n`]+)`")
 _ITEM = re.compile(r"^(?:\d+\. |[-*] )")
+_SENTENCE_END = re.compile(
+    r"""(?:(?<!\b[A-Z])(?<!\b[A-Z][a-z])(?<!\b[A-Z][a-z]{2})\.|[!?])[.!?]*["'’”)]*(?=\s|$)"""
+)
 _YES_NO = re.compile(r"Choices:\s*\n- (yes|no)\b[^\n]*\n- (yes|no)\b[^\n]*\s*\Z", re.I)
 _COMMAND_LABEL = re.compile(r"(?<![\w`])(?i:run) this command:")
 _LABELED_CODE_COMMAND = re.compile(
@@ -55,8 +58,8 @@ def _length_failures(text: str, kind: Kind) -> list[review.RuleFailure]:
     if kind == "question" and (_ITEM.match(point) or point.startswith(("Choices:", "Recommended:"))):
         point = blocks[0]
     failures: list[review.RuleFailure] = []
-    sentences = len(review.SENTENCE_END.findall(point))
-    if review.SENTENCE_END.split(point)[-1].strip():
+    sentences = len(_SENTENCE_END.findall(point))
+    if _SENTENCE_END.split(point)[-1].strip():
         sentences += 1
     if sentences > 3:
         failures.append(review.RuleFailure("point-at-most-three-sentences", point))
