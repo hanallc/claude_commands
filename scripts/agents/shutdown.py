@@ -62,7 +62,7 @@ from typing import Literal, TypedDict, NamedTuple, NotRequired, cast
 from uuid import uuid4
 from urllib.parse import unquote, urlsplit
 
-from scripts.accounts import accounts, session_state
+from scripts.accounts import accounts, role_map, session_state
 from scripts.build_hold import override_guard
 from scripts.buildlog import repository as build_repository
 from scripts.herdr import herdr_types
@@ -124,6 +124,7 @@ class CommandLine(argparse.Namespace):
     role: str = ""
     command: str = ""
     session: str = ""
+    batch: str = ""
     account: str | None = None
     to: str | None = None
     why: str = "resumed by name"
@@ -868,6 +869,10 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("target", metavar="ACCOUNT")
     _ = command.add_argument("--dry-run", action="store_true")
     _ = command.add_argument("--why", default="")
+    command = commands.add_parser("stop-move", description="Stop a running group move.")
+    _ = command.add_argument("session", metavar="GROUP", choices=accounts.CLAUDE_GROUPS)
+    command = commands.add_parser("_stop-move", help=argparse.SUPPRESS)
+    _ = command.add_argument("session", choices=accounts.CLAUDE_GROUPS)
     command = commands.add_parser("reboot")
     _ = command.add_argument("--dry-run", action="store_true")
     command = commands.add_parser("restart")
@@ -1094,6 +1099,14 @@ def main(argv: list[str] | None = None) -> int:
             if options.why:
                 move_arguments.extend(("--why", options.why))
             return accounts.main(move_arguments)
+        if options.command == "stop-move":
+            return accounts.main(["stop-move", options.session])
+        if options.command == "_stop-move":
+            if not role_map.is_role_map_host():
+                print("The role map host must accept the stop.")
+                return 1
+            with redirect_stderr(sys.stdout):
+                return accounts.main(["stop-move", options.session])
         if options.command == "restart":
             selection = restart.BulkCommand(account=options.account, all_rows=options.all,
                 only=tuple(item for item in options.only.split(",") if item), why=options.why,

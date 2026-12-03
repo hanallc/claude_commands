@@ -271,13 +271,16 @@ exec python3 -c ''' + shlex.quote(GROUP_STOP_READY) + "\n")
         self.assertNotIn("agent_bg.sh", processes[parent_pid][1])
 
     @process_boundary
-    def test_implementation_reads_one_registry_snapshot_across_its_child_processes(self) -> None:
+    def test_implementation_and_accounts_gate_each_read_the_registry_once(self) -> None:
         session = self.start_phase("registry-snapshot")
         environment = self.environment()
         probe = RegistryReadProbe(self.root, (Path(environment["CONF_DIR"]) / "models.conf"))
         result = self.run_assignment(self.assign_command(session), probe.environment(environment))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(len(probe.reads()), 1, probe.reads())
+        reads = probe.reads()
+        readers = [reading.split(" ", 1) for reading in reads]
+        self.assertCountEqual([Path(script).name for _, script in readers], ["assign.py", "accounts.py"], reads)
+        self.assertEqual(len({pid for pid, _ in readers}), 2, reads)
 
     def test_a_dispatch_names_its_director_in_the_run_folder(self) -> None:
         # Staff records the director for each worker.

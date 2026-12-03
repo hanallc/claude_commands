@@ -704,11 +704,11 @@ function createForYouNotifier(openCard){
 '''
 
 _SHELL_LIGHT = ("--nav:#f8f9fc;--page:#fff;--text:#192339;--muted:#525c6e;--border:#e1e5ed;--active:#e8edfd;--accent:#2849a3;"
-                "--hover:#edf0f6;--notice:#fdf1dc;--notice-text:#7a4300;--notice-hover:#fae6c3")
+                "--hover:#edf0f6;--notice:#fdf1dc;--notice-text:#7a4300;--notice-hover:#fae6c3;--scrollbar-thumb:#778399")
 _SHELL_DARK = ("--nav:#141b28;--page:#10151e;--text:#e4eaf4;--muted:#a4afc2;--border:#2d3748;--active:#253758;--accent:#c2d4ff;"
-               "--hover:#202b3c;--notice:#3a2b12;--notice-text:#ffd28f;--notice-hover:#4a3718")
+               "--hover:#202b3c;--notice:#3a2b12;--notice-text:#ffd28f;--notice-hover:#4a3718;--scrollbar-thumb:#67768f")
 _SHELL_CONTRAST = ("--nav:#000000;--page:#000000;--text:#ffffff;--muted:#dedede;--border:#7c7c7c;--active:#1c1c1c;--accent:#8cd2ff;"
-                   "--hover:#1c1c1c;--notice:#2a2000;--notice-text:#ffe08a;--notice-hover:#3a2d00")
+                   "--hover:#1c1c1c;--notice:#2a2000;--notice-text:#ffe08a;--notice-hover:#3a2d00;--scrollbar-thumb:var(--text)")
 SHELL_TOKENS = console_theme.palette(_SHELL_LIGHT, _SHELL_DARK, _SHELL_CONTRAST, scheme=True)
 
 DOCUMENT = """<!doctype html>
@@ -724,7 +724,8 @@ DOCUMENT = """<!doctype html>
 *{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--text);overflow:hidden}
 .shell{display:grid;grid-template-columns:244px minmax(0,1fr);height:100vh;height:100dvh}
 .shell.collapsed{grid-template-columns:72px minmax(0,1fr)}
-.sidebar{background:var(--nav);border-right:1px solid var(--border);display:flex;flex-direction:column;min-width:0;min-height:0;z-index:3}
+.sidebar{background:var(--nav);border-right:1px solid var(--border);display:flex;flex-direction:column;
+min-width:0;min-height:0;z-index:3;scrollbar-color:var(--scrollbar-thumb) var(--nav)}
 .brand{height:80px;flex:none;display:flex;align-items:center;gap:12px;padding:0 20px;border-bottom:1px solid var(--border)}
 h1{font-size:16px;letter-spacing:-.3px;margin:0;font-weight:650;white-space:nowrap;flex:1}
 button,a{-webkit-tap-highlight-color:transparent}button{font:inherit}

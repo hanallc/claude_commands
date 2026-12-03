@@ -169,3 +169,54 @@ class SessionRegistryFolderTests(unittest.TestCase):
         self.assertEqual(result.reason, f"session registry unreadable: {unreadable}")
         self.assertEqual(result.unreadable_registry, (unreadable,))
         read_text.assert_called_once_with()
+
+    def test_process_lookup_reads_its_record_once_after_the_deadline(self) -> None:
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        path = directory / "123.json"
+        record = {"pid": 123, "sessionId": "known", "name": "fixture", "messagingSocketPath": "",
+                  "procStart": "77", "updatedAt": 1}
+        _ = path.write_text(json.dumps(record))
+        process = session_records.LiveSessionProcess(123, "77")
+        read_text = Path.read_text
+        for now, expected in ((0.30, process), (0.40, session_records.SessionLivenessUnknown(
+                "process identity read deadline passed for pid 123"))):
+            reads = 0
+
+            def read(candidate: Path, encoding: str | None = None, errors: str | None = None) -> str:
+                nonlocal reads
+                if candidate == path:
+                    reads += 1
+                return read_text(candidate, encoding=encoding, errors=errors)
+
+            with (self.subTest(now=now),
+                  patch.object(session_records, "sessions_dir", return_value=directory),
+                  patch.object(session_records, "process_start", return_value="77"),
+                  patch.object(os, "kill"),
+                  patch.object(Path, "read_text", read),
+                  patch.object(time, "monotonic", return_value=now)):
+                observed = session_records.session_liveness_at_process("known", process, deadline=0.25)
+                self.assertEqual(observed, expected)
+                self.assertEqual(reads, 1)
+
+    def test_process_lookup_explains_why_the_record_cannot_confirm_its_session(self) -> None:
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        path = directory / "123.json"
+        record = {"pid": 123, "sessionId": "known", "name": "fixture", "messagingSocketPath": "",
+                  "procStart": "77", "updatedAt": 1}
+        for contents, reason in (
+                ("{", f"session registry unreadable: {path}"),
+                (json.dumps({**record, "pid": 456}), f"session registry PID does not match pid 123: {path}"),
+                (json.dumps({**record, "procStart": "88"}), f"session registry process start does not match pid 123: {path}"),
+                (json.dumps({**record, "sessionId": "other"}), f"session registry identifies another session: {path}"),
+                (None, f"session registry file is missing: {path}")):
+            with (self.subTest(contents=contents),
+                  patch.object(session_records, "sessions_dir", return_value=directory),
+                  patch.object(session_records, "process_start", return_value="77"),
+                  patch.object(os, "kill")):
+                if contents is None:
+                    path.unlink()
+                else:
+                    _ = path.write_text(contents)
+                self.assertEqual(session_records.session_liveness_at_process(
+                    "known", session_records.LiveSessionProcess(123, "77"), deadline=float("inf")),
+                    session_records.SessionLivenessUnknown(reason))

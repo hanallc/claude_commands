@@ -5784,7 +5784,7 @@ function decodeListKeys(list){
 }
 decodeListKeys(content);
 const inlineHost=content.hasAttribute('data-inline-list-item') ? window.frameElement : null;
-
+let pendingInlineRepairDeliveries=0;
 
 const actionPath=content.dataset.listPath || location.pathname;
 const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
@@ -7798,11 +7798,11 @@ function bindFeedbackForm(form,view=tableView){
      result.delivery_pending ? 'Saved. Delivery is pending.' :
      !result.not_fixed_receipt ? 'Saved. Delivery status is unavailable.' :
      result.send_failure || 'Saved. The sender has not confirmed delivery.';
-    const label='Item #'+row.dataset.number;
+    const label='Item #'+(row ?? item).dataset.number;
     const hiddenMessage=delivered ? undefined : label+': '+message;
-    if(dismissInline && hiddenMessage && !result.delivery_pending)
-     inlineHost.dispatchEvent(new CustomEvent('list-item-delivery-failed',{detail:hiddenMessage}));
-    resultView.showActionResult(row,submission,label,{kind:'success',message,hiddenMessage});
+    if(inlineHost && !result.delivery_pending)
+     inlineHost.dispatchEvent(new CustomEvent('list-item-delivery',{detail:{key,message:hiddenMessage}}));
+    if(row) resultView.showActionResult(row,submission,label,{kind:'success',message,hiddenMessage});
    };
    const showSavedActionResult=result=>{
     if(action==='unpark'){
@@ -7819,7 +7819,8 @@ function bindFeedbackForm(form,view=tableView){
      return {row:card?.item ?? rowIn(content,key),resultView:card?.view ?? tableView};
     }
     const sync=()=>recordDetails(currentCard().row)?.querySelector('[data-feedback-form]')?.syncRepair?.();
-    if(dismissInline) inlineHost.setAttribute('data-repair-delivery-pending','');
+    if(inlineHost && ++pendingInlineRepairDeliveries===1)
+     inlineHost.setAttribute('data-repair-delivery-pending','');
     try{
      sync();
      const outcome=await pending.catch(error=>({error:error.message}));
@@ -7828,9 +7829,9 @@ function bindFeedbackForm(form,view=tableView){
      if(outcome.clearDraft) clearSentDraftFields(repair.payload.stamp,repair.payload.words);
      sync();
      const {row,resultView}=currentCard();
-     if(latestRequest() && (row || dismissInline)) showRepairDelivery(row ?? item,resultView,result,outcome.delivered);
+     if(latestRequest()) showRepairDelivery(row,resultView,result,outcome.delivered);
     }finally{
-     if(dismissInline){
+     if(inlineHost && --pendingInlineRepairDeliveries===0){
       inlineHost.removeAttribute('data-repair-delivery-pending');
       publishListItemIdle();
      }

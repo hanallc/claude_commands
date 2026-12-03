@@ -14,7 +14,7 @@ from unittest import mock
 
 from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.aws_target.hana_placement import HanaControlTransport
-from scripts.build_queue import admission_client, admission_protocol as wire, placement
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_service as service, placement
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
 from scripts.build_targets import build_targets, targets
 from scripts.mac_test import eligibility, offload
@@ -33,7 +33,8 @@ from scripts.direct.step_selection import Pinned, ROUTED
 
 class RoutingRuleTests(unittest.TestCase):
     def test_routing_flag_errors_describe_commands_and_configured_targets(self) -> None:
-        parser = shell_functions(Path(__file__).with_name("verify.sh"), "parse_routing_arguments")
+        parser = shell_functions(Path(__file__).with_name("verify.sh"),
+                                 "verify_option_takes_value", "parse_routing_arguments")
         cases = (
             ("--target", "--target needs one configured target, including natedev."),
             ("--mac", '--mac needs a reason: --mac "<why this command must run on macOS>".'),
@@ -50,7 +51,8 @@ class RoutingRuleTests(unittest.TestCase):
                     self.assertIn(message, result.stderr)
 
     def test_gpu_box_flags_need_a_value_and_the_hana_gpu_target(self) -> None:
-        parser = shell_functions(Path(__file__).with_name("verify.sh"), "parse_routing_arguments")
+        parser = shell_functions(Path(__file__).with_name("verify.sh"),
+                                 "verify_option_takes_value", "parse_routing_arguments")
         script = parser + '\nCMD=test\nparse_routing_arguments "$@"\nprintf "%s|" "${GPU_RUN_FLAGS[@]}" "${ARGS[@]}"'
         cases = (
             (("--region",), 2, "--region needs a value."),
@@ -70,7 +72,8 @@ class RoutingRuleTests(unittest.TestCase):
                     self.assertIn(text, result.stderr if status else result.stdout)
 
     def test_attached_is_a_build_flag_that_leaves_the_command_words(self) -> None:
-        parser = shell_functions(Path(__file__).with_name("verify.sh"), "parse_routing_arguments") + r'''
+        parser = shell_functions(Path(__file__).with_name("verify.sh"),
+                                 "verify_option_takes_value", "parse_routing_arguments") + r'''
 VERIFY_CALL_ENVIRONMENT=()
 CMD=$1
 shift
@@ -103,7 +106,8 @@ printf '%s\n' "${ARGS[@]}"
                     writing = build_targets.step_routing_rule(command, routing, selection, writes_tree=True)
                     self.assertIsInstance(writing, build_targets.NatedevOnly)
 
-        parser = shell_functions(Path(__file__).with_name("verify.sh"), "parse_routing_arguments") + r'''
+        parser = shell_functions(Path(__file__).with_name("verify.sh"),
+                                 "verify_option_takes_value", "parse_routing_arguments") + r'''
 VERIFY_CALL_ENVIRONMENT=()
 for CMD in check test doc lint example build final; do
     for flag in --target --mac --local; do
@@ -177,6 +181,43 @@ class RemoteCommandTests(VerifySshTargetsFixture):
                           if event["args"][:1] == ["nextest"]], [["nextest", "--version"]])
         state = Path(self.environment.get("VERIFY_STATE_DIR", str(Path(self.environment["HOME"]) / ".local/state/verify")))
         self.assertEqual(list((state / "final_pass").glob("*.json")), [])
+        with (self.root / "build_targets.conf").open("a") as settings:
+            _ = settings.write("gpu_test_filter=group(=gpu) | group(/^gpu-/)\ngpu_test_targets=mac natedev hana-gpu\n")
+        selected = self.verify("final", "sample", "--target", "mac", "--gpu-tests", "only")
+        self.assertEqual(selected.returncode, 0, selected.stdout + selected.stderr)
+        check, nextest = self.received_arguments()[2:]
+        self.assertEqual(check[check.index("--"):], arguments[0][arguments[0].index("--"):])
+        self.assertEqual(nextest[nextest.index("-E") + 1], "package(sample) & (group(=gpu) | group(/^gpu-/))")
+        self.assertIn("--no-tests=warn", nextest)
+
+    def test_gpu_test_selection_filters_only_gpu_placement_candidates(self) -> None:
+        self.configure("linux,mac,natedev")
+        self.enable_mac()
+        registry = self.root / "build_targets.conf"
+        with registry.open("a") as settings:
+            _ = settings.write("gpu_test_filter=group(=gpu) | group(/^gpu-/)\ngpu_test_targets=natedev mac hana-gpu\n")
+        submitted: dict[str, wire.PlacementRequest] = {}
+        previous = self.admission.server.handle_request
+
+        def record_requests(request: wire.Request,
+                            connection: service.Connection | service.NoConnection = service.NO_CONNECTION
+                            ) -> list[wire.Reply]:
+            if isinstance(request, wire.PlacementRequest):
+                _ = submitted.setdefault(request.episode, request)
+            return previous(request, connection)
+
+        for mode, expected in (("only", ["mac", "natedev"]), ("none", ["linux", "mac", "natedev"])):
+            with self.subTest(mode=mode), mock.patch.object(self.admission.server, "handle_request", new=record_requests):
+                submitted.clear()
+                result = self.verify("test", "sample", "--gpu-tests", mode, "--no-cache")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                request, = submitted.values()
+                self.assertEqual([candidate.destination.target for candidate in request.constraints.candidates], expected)
+        refused = self.verify("test", "sample", "--gpu-tests", "only", "--target", "linux")
+        self.assertEqual(refused.returncode, 2)
+        self.assertEqual(refused.stdout, "")
+        self.assertEqual(refused.stderr.splitlines(),
+            ["verify.sh: --gpu-tests only requires a GPU target. linux is outside gpu_test_targets."])
 
     def test_pinned_build_reports_the_remote_binary(self) -> None:
         self.configure("mac,natedev")

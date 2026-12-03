@@ -89,7 +89,7 @@ from scripts.lib.socket_test_support import browser_socket_environment
 from scripts.lib.process_supervisor import launch as launch_process
 from scripts.feature_log import feature_log
 from scripts.lib.fsync_test_support import fsync_skipped
-from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.maintenance.schedule import IntervalHistory, locked_history
 from scripts.statusline import assignment, rebuild_row
 from scripts.whoami import agent_accounts, github_unlock, usage_store
@@ -8217,10 +8217,50 @@ addEventListener('DOMContentLoaded', async () => {
  const typeCounts=()=>[...page.querySelectorAll('[data-delivered-count]')];
  const counts=()=>typeCounts().map(count=>count.dataset.deliveredCount+':'+count.textContent).join(',');
  check(counts()==='bug:1,enhancement:1,task:1','The header counts the types in Studio order.');
+ check(typeCounts().map(count=>count.title).join(',')==='Bug,Enhancement,Task',
+  'Each count has a tooltip with the Studio type name.');
  check(typeCounts().every(count=>{
   const icon=count.querySelector('.list-type'),row=page.querySelector('li [data-item-type="'+icon.dataset.itemType+'"]');
   return icon.querySelector('use').getBBox().width>0 && icon.style.color===row.style.color;
  }),'The counts use the Studio type icons and colors.');
+ const buttons=[...page.querySelectorAll('[data-owner-new],[data-delivered] button[name="clear"]')];
+ check(buttons.length===5,'Delivered shows the New item button and the four Clear buttons.');
+ const canvas=page.createElement('canvas').getContext('2d');
+ const luminance=color=>{
+  canvas.fillStyle=color;
+  canvas.fillRect(0,0,1,1);
+  const channels=Array.from(canvas.getImageData(0,0,1,1).data.slice(0,3),value=>{
+   const channel=value/255;
+   return channel<=0.04045 ? channel/12.92 : ((channel+0.055)/1.055)**2.4;
+  });
+  return channels[0]*0.2126+channels[1]*0.7152+channels[2]*0.0722;
+ };
+ const contrast=(first,second)=>(Math.max(first,second)+0.05)/(Math.min(first,second)+0.05);
+ const roots=[document.documentElement,page.documentElement];
+ const savedThemes=roots.map(root=>root.getAttribute('data-theme'));
+ const sidebar=document.querySelector('.sidebar');
+ for(const theme of ['dark','light']){
+  roots.forEach(root=>root.dataset.theme=theme);
+  check(buttons.every(button=>{
+   const style=frame.contentWindow.getComputedStyle(button);
+   const fill=luminance(style.backgroundColor);
+   const border=luminance(style.borderTopColor);
+   return contrast(fill,border)>=3;
+  }),'Button outlines have at least 3:1 contrast in '+theme+' mode.');
+  const style=getComputedStyle(sidebar);
+  const track=style.backgroundColor;
+  check(style.scrollbarColor.endsWith(' '+track),
+   'The scrollbar track uses the sidebar color in '+theme+' mode.');
+  const thumb=style.scrollbarColor.slice(0,-track.length-1);
+  const ratio=contrast(luminance(track),luminance(thumb));
+  check(ratio>=3 && ratio<6,
+   'The scrollbar thumb has '+ratio.toFixed(2)+':1 contrast in '+theme+' mode. Expected at least 3:1 and below 6:1.');
+ }
+ roots.forEach((root,index)=>{
+  const theme=savedThemes[index];
+  if(theme===null) root.removeAttribute('data-theme');
+  else root.setAttribute('data-theme',theme);
+ });
  const times=[...page.querySelectorAll('.delivered-time')];
  const timeColumn=times[0].getBoundingClientRect();
  check(times.every(time=>{
@@ -8344,8 +8384,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(version_notice.read(root).changes,
                          tuple(replace(change, cleared=True) for change in notice.changes))
 
-    def delivered_repair_fixture(self, keeper: staff.StaffRow) -> the_list.ListItem:
-        native = investigation.file(keeper.id, "Repair for Undo", "The menu hides a choice.",
+    def delivered_repair_fixture(self, keeper: staff.StaffRow, title: str = "Repair for Undo") -> the_list.ListItem:
+        native = investigation.file(keeper.id, title, "The menu hides a choice.",
                                     waiting_why="Check the menu.")
         report = the_list.ListReport(the_list.ReportKind.BUG, review_items.investigation_record_key(native),
                                      native.question)
@@ -8448,11 +8488,14 @@ addEventListener('DOMContentLoaded', async () => {
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
     def test_browser_delivered_reports_a_failed_not_fixed_send_after_closing(self) -> None:
         release = threading.Event()
+        deliver_repair = self.server.deliver_repair
 
         def publish_repair(keeper: staff.StaffRow, status: change_page.DeliveryStatus) -> None:
             self.publish_delivered_fixture(keeper, status, self.delivered_repair_fixture(keeper))
 
-        def fail_delivery(delivery: list_page.RepairFeedbackDelivery) -> change_page.FailedDelivery:
+        def deliver(delivery: list_page.RepairFeedbackDelivery) -> change_page.DeliveryOutcome:
+            if release.is_set():
+                return deliver_repair(delivery)
             self.assertTrue(release.wait(TEST_HANG_GUARD_SECS), "The probe did not release delivery.")
             path = the_list.folder(delivery.keeper) / f"{delivery.identity}.md"
             return change_page.FailedDelivery(delivery.request, path, delivery.identity, "The owner is offline.")
@@ -8460,7 +8503,8 @@ addEventListener('DOMContentLoaded', async () => {
         def release_delivery(_keeper: staff.StaffRow, _status: change_page.DeliveryStatus) -> None:
             release.set()
 
-        with patch.object(self.server, "deliver_repair", side_effect=fail_delivery):
+        with (capture_sender("send_to_staff") as send,
+              patch.object(self.server, "deliver_repair", side_effect=deliver)):
             try:
                 _ = self.check_console_browser(console_probe(br"""
  const frame=document.querySelector('iframe[data-console-page="delivered"]');
@@ -8488,11 +8532,82 @@ addEventListener('DOMContentLoaded', async () => {
  await until(()=>!failure.hidden && failure.textContent.includes('Delivery failed: The owner is offline.'),
   'Delivered did not show the failure from the closed item.');
  await until(()=>!card.isConnected,'Delivered did not release the frame after the delivery result.');
+ toggle().click();
+ const retry=()=>row().querySelector('.delivered-item:not([hidden])')?.contentDocument
+  ?.querySelector('[data-detail]:not([hidden]) [value="not works"]:enabled');
+ await until(retry,'The repair did not offer a retry.');
+ retry().click();
+ await until(()=>failure.hidden && !failure.textContent,'Delivered kept the failure after a successful retry.');
 """), undo_seconds=2, console_page="delivered", on_step={
                     "Publish the repair.": publish_repair, "Release the failed delivery.": release_delivery,
                 })
             finally:
                 release.set()
+        send.assert_called_once()
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
+    def test_browser_delivered_keeps_not_fixed_notices_by_item(self) -> None:
+        deliver_repair = self.server.deliver_repair
+        failed: set[str] = set()
+
+        def publish_repairs(keeper: staff.StaffRow, status: change_page.DeliveryStatus) -> None:
+            first = self.delivered_repair_fixture(keeper, "First repair")
+            second = self.delivered_repair_fixture(keeper, "Second repair")
+            _ = the_list.update(keeper.id, "L504", {"related_to": (first.number, second.number)}, source="morty")
+            self.publish_delivered_fixture(keeper, status, first, second)
+
+        def deliver(delivery: list_page.RepairFeedbackDelivery) -> change_page.DeliveryOutcome:
+            if delivery.identity in failed:
+                return deliver_repair(delivery)
+            failed.add(delivery.identity)
+            path = the_list.folder(delivery.keeper) / f"{delivery.identity}.md"
+            return change_page.FailedDelivery(delivery.request, path, delivery.identity, "The owner is offline.")
+
+        with (capture_sender("send_to_staff") as send,
+              patch.object(self.server, "deliver_repair", side_effect=deliver)):
+            _ = self.check_console_browser(console_probe(br"""
+ const frame=document.querySelector('iframe[data-console-page="delivered"]');
+ const page=()=>frame.contentDocument;
+ const row=title=>[...page().querySelectorAll('.delivered-title')]
+  .find(entry=>entry.textContent===title)?.closest('li');
+ const host=()=>page().querySelector('[name="clear"][value="504"]')?.closest('li');
+ await until(host,'Delivered did not load item 504.');
+ await step('Publish two repairs.');
+ const delivered=page();
+ delivered.dispatchEvent(new delivered.defaultView.Event('visibilitychange'));
+ await until(()=>row('First repair') && row('Second repair'),'Delivered did not show both repairs.');
+ const first=row('First repair').querySelector('[name="clear"]').value;
+ const second=row('Second repair').querySelector('[name="clear"]').value;
+ const failure=page().querySelector('#delivered-failure');
+ const shows=number=>!failure.hidden && failure.textContent.includes('Item #'+number+':');
+ const open=entry=>{
+  entry.querySelector('[data-delivered-toggle]').click();
+  return ()=>entry.querySelector('.delivered-item:not([hidden])')?.contentDocument;
+ };
+ const openRelated=async number=>{
+  const doc=open(host());
+  const link=()=>[...(doc()?.querySelectorAll('[data-linked-items] a[data-list-linked-card]') ?? [])]
+   .find(entry=>entry.textContent==='#'+number);
+  await until(link,'Item 504 did not show Related item #'+number+'.');
+  link().click();
+  return ()=>doc()?.querySelector('[data-list-review-dialog] [data-number="'+number+'"]');
+ };
+ const submit=async scope=>{
+  const button=()=>scope()?.querySelector('[data-detail]:not([hidden]) [value="not works"]:enabled');
+  await until(button,'The repair did not show Not fixed.');
+  button().click();
+ };
+ await submit(open(row('First repair')));
+ await until(()=>shows(first),'Delivered did not show the first failure.');
+ await submit(await openRelated(second));
+ await until(()=>shows(first) && shows(second),'Delivered did not keep both failures under their item numbers.');
+ await submit(open(row('Second repair')));
+ await until(()=>!shows(second),'The direct retry did not clear the related failure.');
+ check(shows(first),'The direct retry cleared the first failure.');
+ await submit(await openRelated(first));
+ await until(()=>failure.hidden && !failure.textContent,'The related retry did not clear the direct failure.');
+"""), undo_seconds=1, console_page="delivered", on_step={"Publish two repairs.": publish_repairs})
+        self.assertEqual(send.call_count, 2)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
     def test_browser_delivered_keeps_drafts_and_undo_and_reopens_saved_items(self) -> None:
@@ -19501,6 +19616,8 @@ class ServerStartupTests(unittest.TestCase):
             try:
                 status, reply = request("POST", version_notice.PATH, clear, hold=True)
                 self.assertEqual(status, 202, reply)
+                with LauncherHangGuard("Clear hold admission").protect(), store_access(wait=True):
+                    pass
                 held = cast(send_hold.HeldFields, json.loads(reply))
                 hold_id = held["hold"]
                 endpoint = f"{send_hold.HOLD_PATH}/{hold_id}"

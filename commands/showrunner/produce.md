@@ -1171,6 +1171,7 @@ land a phase sooner. Each design check covers every view of the change at once
 <StopResume>
 Stop a local session with `agents stop SESSION`.
 Resume it with `agents resume SESSION --why "reason"`.
+A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 Worker stops retain their panes at the shell and keep their conversations for restore.
 Move sessions with `agents move SESSION_OR_GROUP claudeN --why "reason"`.
 Worker account moves resume each conversation in its existing pane on the target account.

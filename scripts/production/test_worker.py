@@ -57,6 +57,7 @@ from scripts.lib.test_models_registry import claude_catalog_environment, write_r
 from scripts.lib.test_hang_guard import LauncherHangGuard
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
 from scripts.message import send, sessions
+from scripts.message.codex_test_support import write_codex_account
 from scripts.usage import agents_log
 
 from scripts.herdr import herdr
@@ -1264,7 +1265,7 @@ class WorkerCommandTests(unittest.TestCase):
                 self.fixture.world.locations[target]["agent_status"] = "working"
             return result
 
-        target_home = self.fixture.root / ".codex2"
+        target_home = self.select_restore_account()
         started_panes: dict[staff.StaffId, str] = {}
         launches = len(self.fixture.world.launches)
         reap = detached_runs.reap_orphans
@@ -1578,6 +1579,12 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(self.reply.read_text().strip(), self.agent.replies[-1])
         self.assertIsInstance(progress_history.active_dispatch(row.id, self.run_dir), progress_history.NoActiveDispatch)
 
+    def select_restore_account(self) -> Path:
+        target = Path.home() / ".codex2"
+        write_codex_account(target, Path(os.environ["AGENT_NOTES_DIR"]), "codex2")
+        self.fixture.select_codex_account("codex2")
+        return target
+
     def assert_restore_live_run(self, *, active: bool) -> None:
         from scripts.whoami import agent_accounts
 
@@ -1593,16 +1600,17 @@ class WorkerCommandTests(unittest.TestCase):
         context = (f"Detached run {opened.row.name} remains live. "
                    + f"Result: {run}.json; log: {run}.log. Read it with: `cat -- {run}.json {run}.log`. "
                    + "Its result follows this worker after the move.")
-        target = self.fixture.root / ".codex2"
-        target.mkdir()
-        (target / "sessions").symlink_to(self.fixture.root / "codex/sessions", target_is_directory=True)
+        backend = staff.backend(opened.row)
+        assert isinstance(backend, staff.CodexBackend)
+        target = self.select_restore_account()
+        (target / "sessions").symlink_to(backend.codex_home / "sessions", target_is_directory=True)
         with (pane_fixtures.live_detached_run(self.run_dir, opened.row), redirect_stdout(io.StringIO()),
               patch.object(agent_accounts, "codex_account_home", return_value=agent_accounts.CodexHomeHoldingLogin(
-                  "codex2", self.fixture.root / ".codex2", "fixture")),
+                  "codex2", target, "fixture")),
               patch.object(accounts, "account_directory_readiness", return_value=accounts.AccountDirectoryReady("fixture"))):
             code = worker.restore(self.fixture.parent.id, account="codex2", only=frozenset({opened.row.id}))
         self.assertEqual(code, worker.ExitCode.OK)
-        self.assertEqual(self.fixture.world.requests[-1][2]["CODEX_HOME"], str(self.fixture.root / ".codex2"))
+        self.assertEqual(self.fixture.world.requests[-1][2]["CODEX_HOME"], str(target))
         prompt = self.fixture.prompts()[-1]
         self.assertEqual(prompt[2], opened.pane)
         self.assertEqual(prompt[3], (
@@ -7209,9 +7217,9 @@ class WorkerCommandTests(unittest.TestCase):
                             case.assertEqual(len(requests) - before, 1)
                             family, arguments, _ = requests[before]
                             case.assertEqual(family, "codex")
-                            case.assertEqual(arguments[arguments.index("--model") + 1], "fixture-review")
+                            case.assertEqual(arguments[arguments.index("--model") + 1], "gpt-test")
                             case.assertEqual(arguments[arguments.index("--sandbox") + 1], "read-only")
-                            case.assertIn('model_reasoning_effort="low"', arguments)
+                            case.assertIn('model_reasoning_effort="high"', arguments)
                             case.assertEqual(case.agent.row(case.agent.submitted[-1][0]).name, "review")
                             case.assertFalse(marker.exists())
                             continue
@@ -7286,24 +7294,18 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(self.finish(), turn_end.TurnOutcome.DONE)
         self.assertIn(self.agent.final, self.reply.read_text())
 
-    def test_cli_model_override_uses_the_selected_account_catalog(self) -> None:
+    def test_configured_model_uses_the_selected_account_catalog(self) -> None:
         _ = write_registry(self.fixture.root / "conf/models.conf", {
             "assignments": {"direct": "claude"}, "direct.claude": {"impl": "sonnet:high"},
         })
         environment = claude_catalog_environment(self.fixture.root / "caller-account", {
             "opus": "claude-opus-caller-fixture", "sonnet": "claude-sonnet-caller-fixture",
         })
-        selected = self.fixture.root / "override-account"
-        _ = claude_catalog_environment(selected, {
-            "opus": "claude-opus-override-fixture", "sonnet": "claude-sonnet-role-fixture",
-        })
-        for index, (model, expected) in enumerate((
-            ("opus", "claude-opus-override-fixture"),
-            ("claude-opus-saved-fixture", "claude-opus-saved-fixture"),
-        )):
+        selected = accounts.claude_account_dir("claude2")
+        _ = claude_catalog_environment(selected, {"sonnet": "claude-sonnet-role-fixture"})
+        for index, model in enumerate(("opus", "claude-opus-saved-fixture")):
             name = f"override-{index}"
             with (self.subTest(model=model), patch.dict(os.environ, environment),
-                  patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.NamedAccount("claude2", selected)),
                   patch.object(herdr, "launch_prepared_agent", side_effect=self.fixture.world.launch_through_herdr)):
                 code, output, errors = self.command("assign", "impl", str(self.prompt),
                     "--session-dir", str(self.run_dir), "--slot", "impl", "--phase", "8", "--kind", "impl",
@@ -7313,7 +7315,7 @@ class WorkerCommandTests(unittest.TestCase):
                 pane = self.agent.submitted[-1][0]
                 self.assertEqual(self.agent.row(pane).name, name)
                 arguments = self.fixture.world.foreground[pane][2]
-                self.assertEqual(arguments[arguments.index("--model") + 1], expected)
+                self.assertEqual(arguments[arguments.index("--model") + 1], "claude-sonnet-role-fixture")
                 self.assertEqual(self.finish(name), turn_end.TurnOutcome.DONE)
 
     def test_enrolled_showrunner_receives_both_design_verdicts(self) -> None:
@@ -8299,9 +8301,9 @@ class WorkerCommandTests(unittest.TestCase):
                 "status": status, "pid": pid, "label": label}))
         for alive, hold, expected, location, activity in (
                 (True, "", "busy", "known", "idle"), (False, "", "idle", "known", "idle"),
-                (True, "pause", "paused", "known", "idle"), (True, "exit", "exited", "known", "idle"),
+                (True, "pause", "paused", "known", "idle"), (True, "exit", "busy", "known", "idle"),
                 (True, "", "busy", "known", "starting"), (False, "", "busy", "known", "starting"),
-                (True, "pause", "paused", "known", "starting"), (True, "exit", "exited", "known", "starting"),
+                (True, "pause", "paused", "known", "starting"), (True, "exit", "busy", "known", "starting"),
                 (True, "", "busy", "completed pass", "idle"), (True, "", "busy", "saved dispatch", "idle")):
             self.fixture.world.locations[opened.pane]["agent_status"] = activity
             if location == "completed pass":
@@ -8393,7 +8395,7 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(output, [[number, row.name, "-", "impl", "closed", "-", "-"]
                                  for number, row in zip(numbers, members, strict=True)])
         cases = (("idle", "idle"), ("working", "busy"), ("stopped", "exited"),
-                 ("paused", "paused"), ("exited", "exited"), ("unknown", "unknown"))
+                 ("paused", "paused"), ("exited", "idle"), ("unknown", "unknown"))
         columns = [["-", "impl", "closed", "-", "-"] for _ in members]
         _ = staff.set_home(members[6].id, staff.SessionHome(self.fixture.root / ".codex2"))
         for index, (status, expected) in enumerate(cases):
@@ -8407,7 +8409,7 @@ class WorkerCommandTests(unittest.TestCase):
                 _ = staff.set_hold(row.id, staff.Exited("TEST", "TEST", "Exit the worker."))
             if index == 0:
                 _ = staff.set_home(row.id, staff.SessionHome(self.fixture.root / ".codex2"))
-            columns[index] = ["codex2" if index == 0 else "codex", "impl", "open", expected, "-"]
+            columns[index] = ["codex2" if index == 0 else "codex1", "impl", "open", expected, "-"]
         code, output, errors = self.text_command("list", "all")
         self.assertEqual(code, 0, errors)
         self.assertEqual(output, [[number, row.name, *column]
@@ -8441,7 +8443,7 @@ class WorkerCommandTests(unittest.TestCase):
                 _ = staff.set_worktree(parent.id, staff.PresentWorktree(machine, self.fixture.root), expected=parent.worktree)
                 code, output, errors = self.text_command("list", "all")
                 self.assertEqual(code, 0, errors)
-                account = "codex (mac)" if machine == "mac" else "codex"
+                account = "codex1 (mac)" if machine == "mac" else "codex1"
                 rows = {cells[1]: cells[2:] for cells in output}
                 self.assertEqual(rows[members[2].name], [account, "impl", "open", "exited", "-"])
                 code, output_json, errors = self.command("list", "all", "--json")
@@ -8557,8 +8559,8 @@ class WorkerCommandTests(unittest.TestCase):
                 if family == "claude":
                     _, arguments, _ = self.fixture.world.requests[-1]
                     self.assertEqual(arguments[:2], ["--resume", opened.row.current_session])
-                    self.assertEqual(arguments[arguments.index("--model") + 1], "claude-opus-5-5")
-                    self.assertEqual(arguments[arguments.index("--effort") + 1], "xhigh")
+                    self.assertEqual(arguments[arguments.index("--model") + 1], "sonnet")
+                    self.assertEqual(arguments[arguments.index("--effort") + 1], "high")
 
     def test_restore_reports_the_unavailable_role_and_continues_other_workers(self) -> None:
         missing = self.opened("impl")

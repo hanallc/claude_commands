@@ -73,6 +73,7 @@ class CliArguments(argparse.Namespace):
         self.caller: str = ""
         self.reservation_file: str = ""
         self.target: str = ""
+        self.gpu_test_targets: str = ""
         self.new_step: bool = False
         self.recovery_fd: int = -1
         self.probe_marks_file: str = ""
@@ -92,6 +93,8 @@ class CliArguments(argparse.Namespace):
         self.box_type: str = ""
         self.region: str = ""
         self.daily_limit_words: str = ""
+        self.gpu_assignments: list[list[str]] = []
+        self.gpu_completed: bool = False
         self.argv: list[str] = []
 
 
@@ -130,6 +133,9 @@ def parser() -> argparse.ArgumentParser:
     _ = gpu.add_argument("argv", nargs=argparse.REMAINDER)
     stop_gpu = commands.add_parser("stop-hana-gpu")
     _ = stop_gpu.add_argument("--assignment-file", required=True)
+    gpu_cost = commands.add_parser("hana-gpu-cost")
+    _ = gpu_cost.add_argument("--assignment", dest="gpu_assignments", action="append", nargs=2)
+    _ = gpu_cost.add_argument("--completed", dest="gpu_completed", action="store_true")
     info = commands.add_parser("assigned-info")
     _ = info.add_argument("--assignment-file", required=True)
     recovery = commands.add_parser("recover-probe", help=argparse.SUPPRESS)
@@ -167,6 +173,7 @@ def parser() -> argparse.ArgumentParser:
     _ = eligible.add_argument("--kind", choices=("check", "lint", "doc", "test", "build", "example", "final"), default="")
     _ = eligible.add_argument("--local", dest="local_reason", default="")
     _ = eligible.add_argument("--target", default="")
+    _ = eligible.add_argument("--gpu-test-targets", default="")
     _ = eligible.add_argument("--mac", dest="mac_only", action="store_true")
     _ = eligible.add_argument("--remote-kinds-file", default="")
     _ = eligible.add_argument("--natedev-followup-file", default="")
@@ -431,6 +438,7 @@ def fixed_placement_constraints(
     session: SubmittingSession, source_key: str | execution_identity.SourceIdentity, routing: Routing = ANY_ELIGIBLE_TARGET,
     selection: TargetSelection = ROUTED, *, writes_tree: bool = False,
     provider_settings: ProviderSettings = CONFIGURED_PROVIDER_SETTINGS,
+    gpu_test_targets: tuple[str, ...] = (),
 ) -> placement.PlacementConstraints:
     """Keep dynamic host conditions out of the submitted candidate set."""
     from scripts.build_queue import placement
@@ -445,6 +453,8 @@ def fixed_placement_constraints(
     selected = selection.target if isinstance(selection, Pinned) and isinstance(rule, AnyTarget) else ""
     with conf.report_key_changes():
         for target in read_targets(selected=selected, purpose=RegistryRead.PLACEMENT):
+            if gpu_test_targets and target.name not in gpu_test_targets:
+                continue
             if isinstance(target, LocalTarget):
                 destination = placement.PlacementDestination("local", target.name, store.host_name(), claim_state.WHOLE_MAC)
                 candidates.append(placement.PlacementCandidate(destination))
@@ -659,7 +669,8 @@ def command_constraints(args: CliArguments) -> int:
         followup: list[str] = []
         inspect_followup = (args.natedev_followup_file and kind in ("check", "lint")
                             and selection == ROUTED and routing == ANY_ELIGIBLE_TARGET)
-        constraints = fixed_placement_constraints(repo_root, args.package, kind, (), session, source, routing, selection)
+        constraints = fixed_placement_constraints(repo_root, args.package, kind, (), session, source, routing, selection,
+            gpu_test_targets=tuple(args.gpu_test_targets.split()))
         if inspect_followup:
             try:
                 followup = natedev_followup_targets(constraints, targets, repo_root, args.package)
@@ -1993,6 +2004,13 @@ def main() -> int:
             return command_natedev_coverage(args)
         if args.command == "submitting-session":
             print(claim_state.session_id(claim_state.submitting_session(args.session)))
+            return 0
+        if args.command == "hana-gpu-cost":
+            from scripts.aws_target.hana_placement_adapter import assigned_gpu_cost
+
+            trials = tuple(execution_identity.assigned_claim_id(episode, attempt)
+                           for episode, attempt in args.gpu_assignments)
+            print(assigned_gpu_cost(trials, completed=args.gpu_completed))
             return 0
         if args.command == "stop-hana-gpu":
             from importlib import import_module

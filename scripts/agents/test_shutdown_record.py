@@ -17,13 +17,16 @@ from unittest.mock import patch
 
 
 from scripts.production import staff
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
+from scripts.production.staff_test_support import (
+    create_staff_launch_claude_account, fixture_member, fixture_runtime_id, write_staff_launch_accounts,
+)
 from scripts.accounts import accounts
 from scripts.agents import pane_record, remote, restart, shutdown_record
 from scripts.agents.test_support import ShutdownTestCase
 from scripts.herdr import herdr
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lib.test_models_registry import write_registry
 from scripts.worktree import worktree_records
 
 
@@ -34,8 +37,11 @@ class ShutdownRecordTests(ShutdownTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        write_staff_launch_accounts(self.root)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            "HOME": str(self.root), "AGENT_NOTES_DIR": str(self.root / "notes"),
             "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"), "HERDR_BIN": MISSING_HERDR_BIN})))
+        create_staff_launch_claude_account("claude2", "claude2@example.invalid")
 
     def test_row_folder_translates_only_local_saved_paths(self) -> None:
         old = self.root / "former"
@@ -69,6 +75,7 @@ class ShutdownRecordTests(ShutdownTestCase):
         record = staff.StaffSnapshot((row,))
         configuration = self.root / "conf"
         _ = write_config_fixture(configuration / "shutdown.conf")
+        _ = write_registry(configuration / "models.conf")
         home = self.root / ".claude2"
         launch_result = herdr.AgentLaunched("w1:p1", herdr.PromptSubmissionNotRequired())
 
@@ -120,6 +127,7 @@ class ShutdownRecordTests(ShutdownTestCase):
         record = staff.StaffSnapshot((boss, unit, session))
         configuration = self.root / "conf"
         _ = write_config_fixture(configuration / "shutdown.conf")
+        _ = write_registry(configuration / "models.conf")
         for row, folder in ((unit, tree), (session, self.root / "deleted-folder")):
             with self.subTest(row=row.name):
                 self.assertFalse(folder.exists())

@@ -11,6 +11,8 @@ Use `test`, `lint`, and `doc` at most once each in a comma list.
 | --- | --- |
 | compile feedback | `bash ~/.claude/scripts/direct/verify.sh check [<package>] [--keep-going]` |
 | package or workspace tests | `bash ~/.claude/scripts/direct/verify.sh test [<package>]` |
+| Hana GPU tests only | `bash ~/.claude/scripts/direct/verify.sh test [<package>] --gpu-tests only` |
+| tests outside the Hana GPU groups | `bash ~/.claude/scripts/direct/verify.sh test [<package>] --gpu-tests none` |
 | one integration target alone | `bash ~/.claude/scripts/direct/verify.sh test [<package>] --test <test>` |
 | only the tests whose name contains `<name>`, while iterating | `bash ~/.claude/scripts/direct/verify.sh test [<package>] --filter <name> [--filter <name> …]` |
 | only ignored tests, with optional name filters | `bash ~/.claude/scripts/direct/verify.sh test [<package>] [--filter <name> …] --run-ignored only` |
@@ -25,6 +27,13 @@ Use `test`, `lint`, and `doc` at most once each in a comma list.
 `--run-ignored only` runs only ignored tests. It accepts `--filter` and `--features`, but refuses `--test`.
 The call must match a test. It never supplies a full package pass.
 Omit the package to select named tests across two packages in one call.
+
+`--gpu-tests only` limits nextest to Hana's GPU groups and to GPU targets.
+`--gpu-tests none` selects the other tests and keeps the usual target order.
+Both modes combine with the current test selection and have separate saved results.
+On `final`, the flag applies only to nextest.
+Use the same flag with `final --saved` to read its saved pass.
+On a comma list that includes `test`, the flag applies to that step.
 
 `check` and `build` keep Cargo's workspace selection, also with a named package.
 A named package owns feature names without a slash. Without a package, feature
