@@ -87,6 +87,8 @@ HANA_EXPIRY_MARGIN_SECONDS = (
     + EVENTBRIDGE_DELIVERY_MARGIN_SECONDS
 )
 SPOT_QUOTA_REFUSALS = frozenset({'MaxSpotInstanceCountExceeded', 'VcpuLimitExceeded'})
+HANA_VCPU_LOOKUP_REFUSAL = 'DefaultVCpusUnavailable'
+HANA_REGIONAL_REFUSALS = SPOT_QUOTA_REFUSALS | {HANA_VCPU_LOOKUP_REFUSAL}
 CAPACITY_REFUSALS = frozenset({'InsufficientInstanceCapacity'})
 HANA_GPU_OFFER_REFUSALS = SPOT_QUOTA_REFUSALS | CAPACITY_REFUSALS
 HANA_GPU_OFFER_CHANGES = {
@@ -111,6 +113,30 @@ GPU_SHARED_INPUTS = {'closure.export': ('closure', '.export'),
                      'cargo-home.tar': ('cargo-home', '.tar')}
 SPOT_USAGE_FILTERS = ('Name=instance-lifecycle,Values=spot', 'Name=instance-state-name,Values=pending,running')
 GPU_SPOT_FILTERS = (*SPOT_USAGE_FILTERS, 'Name=instance-type,Values=g*.*,vt*.*')
+# The letters in the Standard quota name identify these numbered families.
+STANDARD_SPOT_TYPE = re.compile(r'(?:[acdhimrtz]|im|is)[0-9][^.]*\.[^.]+')
+# These families use the standard large and xlarge vCPU counts.
+STANDARD_SPOT_SIZED_FAMILIES = frozenset('''
+    c5 c5a c5ad c5d c5n c6a c6g c6gd c6gn c6i c6id c6in c7a c7g c7gd c7gn c7i c7i-flex
+    c8a c8g c8gb c8gd c8gn c8i c8id c8i-flex c8in c8ine c8ib c9g c9gd
+    m5 m5a m5ad m5d m5dn m5n m5zn m6a m6g m6gd m6i m6id m6idn m6in m7a m7g m7gd m7i m7i-flex
+    m8a m8azn m8g m8gb m8gd m8gn m8i m8id m8i-flex m8in m8idn m8ine m8ib m8idb m9g m9gd
+    r5 r5a r5ad r5b r5d r5dn r5n r6a r6g r6gd r6i r6id r6idn r6in r7a r7g r7gd r7i r7iz
+    r8a r8g r8gb r8gd r8gn r8i r8id r8i-flex r8in r8idn r8ib r8idb r9g r9gd i7i i7ie i8g i8ge
+'''.split())
+BURSTABLE_VCPUS = {'nano': 2, 'micro': 2, 'small': 2, 'medium': 2, 'large': 2, 'xlarge': 4, '2xlarge': 8}
+
+
+def standard_spot_vcpus(instance_type: str) -> int:
+    """Return zero when the type needs an EC2 lookup."""
+    family, _, size = instance_type.partition('.')
+    if family == 't2' and size in ('nano', 'micro', 'small'):
+        return 1
+    if family in ('t2', 't3', 't3a', 't4g'):
+        return BURSTABLE_VCPUS.get(size, 0)
+    if family in STANDARD_SPOT_SIZED_FAMILIES:
+        return largest_gate_vcpus((instance_type,))
+    return 0
 
 
 @dataclass(frozen=True)
@@ -170,6 +196,8 @@ class HanaGpuRequest:
                 raise ValueError('The Hana GPU box runs only cargo ' + ', '.join(HANA_CARGO_VERBS))
             if self.test_environment:
                 raise ValueError('The Hana GPU test environment requires a nextest step')
+        elif self.quota_class is not ledger.SpotQuotaClass.G_AND_VT:
+            raise ValueError('Hana nextest requires GPU instance types')
         elif not self.arguments:
             raise ValueError('Supply nextest arguments')
         else:
@@ -220,17 +248,24 @@ def write_json(path: Path, value: object) -> None:
     _ = path.write_text(json.dumps(value, indent=2, sort_keys=True) + '\n')
 
 
+class _HanaSpotPlacement(Protocol):
+    def gpu_setup(self, transport: HanaGpuNextestTransport, *, standard_spot: bool
+                  ) -> tuple[str, ...] | HanaStepRefused:
+        ...
+
+    def price_caps(self, text: str) -> dict[str, Decimal]:
+        ...
+
+    def hana_cpu_spot_caps(self, settings: conf.ConfigRead) -> dict[str, Decimal]:
+        ...
+
+
+def _hana_spot_placement() -> _HanaSpotPlacement:
+    return cast(_HanaSpotPlacement, cast(object, import_module('scripts.aws_target.hana_placement_adapter')))
+
+
 def price_caps(text: str) -> dict[str, Decimal]:
-    prices = mapping(cast(object, json.loads(text)))
-    maximums: dict[str, Decimal] = {}
-    for name, value in prices.items():
-        price = conf.decimal(str(value))
-        if not 0 < price <= 10:
-            raise ValueError('GPU trial prices must be greater than zero and at most 10 USD/hour')
-        maximums[name] = price
-    if not maximums:
-        raise ValueError('The GPU trial needs at least one type')
-    return maximums
+    return _hana_spot_placement().price_caps(text)
 
 
 def settings() -> TrialLimits:
@@ -243,18 +278,10 @@ def settings() -> TrialLimits:
                        source.whole('gpu_size_trial_lifetime_minutes'), maximums)
 
 
-def hana_cpu_spot_caps(source: conf.ConfigRead) -> dict[str, Decimal]:
-    caps = source.value('hana_cpu_spot_max_usd_per_hour', price_caps, default={}, recover_invalid=False)
-    for size in caps:
-        if ledger.spot_quota_class(size) is not ledger.SpotQuotaClass.STANDARD or not largest_gate_vcpus((size,)):
-            raise ValueError('Unsupported Hana standard Spot type: ' + size)
-    return caps
-
-
 def hana_nextest_limits(request: HanaGpuRequest) -> TrialLimits:
     source = conf.read_or_repository('cloud_gate')
     if request.quota_class is ledger.SpotQuotaClass.STANDARD:
-        maximums = hana_cpu_spot_caps(source)
+        maximums = _hana_spot_placement().hana_cpu_spot_caps(source)
         for size in request.instance_types:
             if size not in maximums:
                 raise ValueError('No Hana standard Spot price cap for ' + size)
@@ -2259,7 +2286,8 @@ def gpu_launch_report(launched: dict[str, object], instance: str, region: str, z
     launched_zone = reply_zone if isinstance(reply_zone, str) and reply_zone else zone
     reply_size = launched.get('InstanceType')
     launched_size = reply_size if isinstance(reply_size, str) and reply_size else size
-    report: dict[str, object] = {'region': region, 'zone': launched_zone, 'instance': instance}
+    report: dict[str, object] = {'region': region, 'zone': launched_zone, 'instance': instance,
+                                 'instance_type': launched_size}
     launched_at = gpu_launch_timestamp(launched.get('LaunchTime'))
     if launched_at != 'unreported':
         report['launched_at'] = launched_at
@@ -2408,6 +2436,10 @@ class GpuBoxEnded(ValueError):
     """EC2 reports that the box is ending or ended before the worker received a result."""
 
 
+class HanaSpotVcpuLookupFailure(ValueError):
+    """EC2 did not confirm the default vCPU counts for this region."""
+
+
 @final
 class GpuTrialWorker:
     """Run sequential boxes with durable bookings and shared gate cleanup."""
@@ -2434,12 +2466,16 @@ class GpuTrialWorker:
         raise ValueError(f'No configured region has an applied G and VT Spot quota of at least {needed} vCPUs; '
                          + 'applied vCPUs: ' + ', '.join(applied))
 
-    def available_hana_spot_vcpus(self, region: str, needed: int, quota_class: ledger.SpotQuotaClass) -> Decimal:
+    def hana_spot_types_with_quota(self, region: str, instance_types: Sequence[str],
+                                  quota_class: ledger.SpotQuotaClass) -> dict[str, int]:
+        """Return the default vCPU counts of offers that fit the regional quota."""
         api = self.gates.regional_api(region)
         gpu = quota_class is ledger.SpotQuotaClass.G_AND_VT
         quota = spot_quota(api, GPU_SPOT_QUOTA if gpu else STANDARD_SPOT_QUOTA)
-        if quota < needed:
-            return Decimal(0)
+        count_vcpus = run_cost.gate_vcpus if gpu else standard_spot_vcpus
+        defaults = {size: count_vcpus(size) for size in instance_types}
+        if quota < min(vcpus or 1 for vcpus in defaults.values()):
+            return {}
         # A one-time RunInstances request launches or fails immediately and leaves no open request.
         instances = api.call('describe-instances', '--filters', *(GPU_SPOT_FILTERS if gpu else SPOT_USAGE_FILTERS))
         pool = 'GPU' if gpu else 'standard'
@@ -2450,15 +2486,35 @@ class GpuTrialWorker:
         for reservation in ledger.rows(instances, 'Reservations'):
             for instance in ledger.rows(reservation, 'Instances'):
                 size = ledger.text(instance, 'InstanceType')
-                if gpu or ledger.spot_quota_class(size) is not ledger.SpotQuotaClass.G_AND_VT:
+                if gpu or STANDARD_SPOT_TYPE.fullmatch(size):
                     sizes[ledger.text(instance, 'InstanceId')] = size
-        used = 0
-        for size in sizes.values():
-            vcpus = largest_gate_vcpus((size,))
-            if not vcpus:
+
+        defaults.update((size, count_vcpus(size)) for size in set(sizes.values()) if size not in defaults)
+        unknown = sorted(size for size, vcpus in defaults.items() if not vcpus)
+        if unknown:
+            if gpu:
                 raise ValueError(f'The regional {pool} Spot usage has a type with an unknown vCPU count')
-            used += vcpus
-        return max(Decimal(0), quota - used)
+            try:
+                types = api.call('describe-instance-types', '--instance-types', *unknown)
+                for row in ledger.rows(types, 'InstanceTypes'):
+                    size = ledger.text(row, 'InstanceType')
+                    if size in unknown:
+                        info = ledger.mapping(row.get('VCpuInfo'))
+                        defaults[size] = ledger.nonnegative_integer(info, 'DefaultVCpus')
+            except (AwsUnavailable, ledger.LedgerUnavailable, ValueError) as error:
+                raise HanaSpotVcpuLookupFailure(f'Cannot check Standard Spot usage in {region}: {error}') from error
+            if any(not defaults[size] for size in unknown):
+                raise HanaSpotVcpuLookupFailure(f'Cannot check Standard Spot usage in {region}: missing default vCPU counts')
+        available = quota - sum(defaults[size] for size in sizes.values())
+        return {size: defaults[size] for size in instance_types if defaults[size] <= available}
+
+    def eligible_hana_spot_types(self, region: str, instance_types: Sequence[str],
+                                quota_class: ledger.SpotQuotaClass) -> dict[str, int]:
+        try:
+            return self.hana_spot_types_with_quota(region, instance_types, quota_class)
+        except HanaSpotVcpuLookupFailure as error:
+            print(error, file=sys.stderr)
+            return {}
 
     def earlier_gpu_bookings(self, trial_id: str, *, legacy_only: bool = False) -> tuple[ledger.GateReservation, ...]:
         directory = self.gates.book.directory
@@ -2517,12 +2573,13 @@ class GpuTrialWorker:
                         raise ValueError(f'The Hana GPU region {request.region.value} is busy')
 
                     @cache
-                    def available(region: str) -> Decimal:
-                        return self.available_hana_spot_vcpus(region, 1, request.quota_class)
+                    def available(region: str) -> dict[str, int]:
+                        sizes = tuple(offer.instance_type for offer in offers if offer.region == region)
+                        return self.eligible_hana_spot_types(region, sizes, request.quota_class)
 
                     choice = next_hana_gpu_offer(offers, excluded_regions=(*excluded_regions, *blocked),
                         refused_offers=refused_offers,
-                        fits_quota=lambda offer: available(offer.region) >= largest_gate_vcpus((offer.instance_type,)))
+                        fits_quota=lambda offer: offer.instance_type in available(offer.region))
                     if isinstance(choice, EligibleHanaGpuOffer):
                         if (not record.get('cleanup_pending') and
                                 process_start.process_start(record['pid']) != process_start.Started(record['proc_start'])):
@@ -2541,7 +2598,6 @@ class GpuTrialWorker:
         offers: list[EligibleHanaGpuOffer] = []
         booked_seconds = lifetime_minutes * 60 + HANA_EXPIRY_MARGIN_SECONDS
         booked_hours = Decimal(booked_seconds) / 3600
-        smallest = min(largest_gate_vcpus((size,)) for size in prices)
         if isinstance(request.region, Pinned) and request.region.value not in regions:
             raise ValueError(f'{REGION_FLAG} {request.region.value} is not a gate deployment region ({", ".join(regions)})')
         for region in dict.fromkeys(request.regions(cloud_gate.settings().words('spot_candidate_regions'))):
@@ -2550,8 +2606,8 @@ class GpuTrialWorker:
             regional = regions[region]
             regional_prices = prices
             if check_quota:
-                quota = self.available_hana_spot_vcpus(region, smallest, request.quota_class)
-                regional_prices = {size: cap for size, cap in prices.items() if largest_gate_vcpus((size,)) <= quota}
+                eligible = self.eligible_hana_spot_types(region, tuple(prices), request.quota_class)
+                regional_prices = {size: prices[size] for size in eligible}
             for size, cap in regional_prices.items():
                 subnets = self.offered_zones(regional, size)
                 if not subnets:
@@ -3275,17 +3331,18 @@ class GpuTrialWorker:
                 if 'capacity_round' in online or refused_offers:
                     raise hana_capacity_timeout(refused_offers) from error
                 raise
-            except (HanaGpuOfferChanged, cloud_gate.AwsServiceFailure) as error:
+            except (HanaGpuOfferChanged, cloud_gate.AwsServiceFailure, HanaSpotVcpuLookupFailure) as error:
                 if isinstance(error, cloud_gate.AwsServiceFailure) and (
                         not error.first_attempt or error.code not in HANA_GPU_OFFER_REFUSALS):
                     raise
+                code = HANA_VCPU_LOOKUP_REFUSAL if isinstance(error, HanaSpotVcpuLookupFailure) else error.code
                 size, = string_list(online['types'])
                 refusal = RefusedHanaGpuOffer(ledger.text(online, 'region'), ledger.text(online, 'selected_zone'),
-                                             size, error.code)
+                                             size, code)
                 if refusal not in refused_offers[round_start:]:
                     refused_offers.append(refusal)
                     online['refused_offers'] = [asdict(offer) for offer in refused_offers]
-                if error.code in SPOT_QUOTA_REFUSALS and refusal.region not in refused_regions:
+                if code in HANA_REGIONAL_REFUSALS and refusal.region not in refused_regions:
                     refused_regions.append(refusal.region)
                     online['quota_refused_regions'] = refused_regions
                 for key in ('region', 'types', 'selected_zone', 'selected_attempt'):
@@ -3335,9 +3392,12 @@ class GpuTrialWorker:
                             self.gates.book.resolve_gate(attempt, ledger.GateAbsent(int(self.gates.clock())))
                         raise HanaGpuOfferChanged(changed)
                     code = result.get('quota_refusal', result.get('capacity_refusal'))
-                    if isinstance(mode, HanaGpuRequest) and isinstance(code, str) and code in HANA_GPU_OFFER_REFUSALS:
+                    if (isinstance(mode, HanaGpuRequest) and isinstance(code, str)
+                            and code in HANA_GPU_OFFER_REFUSALS | HANA_REGIONAL_REFUSALS):
                         if isinstance(previous.state, ledger.GateLaunchPending):
                             self.gates.book.resolve_gate(attempt, ledger.GateAbsent(int(self.gates.clock())))
+                        if code == HANA_VCPU_LOOKUP_REFUSAL:
+                            raise HanaSpotVcpuLookupFailure(ledger.text(result, 'reason'))
                         raise cloud_gate.AwsServiceFailure('run-instances', code, first_attempt=True)
                 if isinstance(previous.state, ledger.GateRunning):
                     with suppress(OSError, ValueError, RecursionError):
@@ -3459,8 +3519,10 @@ class GpuTrialWorker:
                            and isinstance(row.cleanup, ledger.GateCleanupNotStarted) for row in bookings):
                     raise ledger.LedgerUnavailable('The gate booking cannot launch a box')
                 if isinstance(mode, HanaGpuRequest):
-                    if self.available_hana_spot_vcpus(region, vcpus, mode.quota_class) < vcpus:
+                    eligible = self.hana_spot_types_with_quota(region, (size,), mode.quota_class)
+                    if size not in eligible:
                         raise HanaGpuOfferChanged('QuotaChanged')
+                    vcpus = eligible[size]
                     offer = self.price_zone(regional, size, maximum, (subnet,))
                     if isinstance(offer, str):
                         raise HanaGpuOfferChanged('PriceChanged')
@@ -3511,9 +3573,12 @@ class GpuTrialWorker:
                         self.collect_nextest(box, request, online, poll_seconds, instance=instance)
                     else:
                         self.collect(folder, box, request, online, poll_seconds)
-            except HanaGpuOfferChanged as error:
+            except (HanaGpuOfferChanged, HanaSpotVcpuLookupFailure) as error:
                 first_error = error
-                cloud_gate.save(result_path, {'offer_changed': error.code})
+                if isinstance(error, HanaGpuOfferChanged):
+                    cloud_gate.save(result_path, {'offer_changed': error.code})
+                else:
+                    cloud_gate.save(result_path, {'quota_refusal': HANA_VCPU_LOOKUP_REFUSAL, 'reason': str(error)})
                 self.gates.book.resolve_gate(attempt, ledger.GateAbsent(int(self.gates.clock())))
                 raise
             except BaseException as error:
@@ -3638,20 +3703,13 @@ class StandaloneHanaGpuLaunch:
 STANDALONE_HANA_GPU_LAUNCH = StandaloneHanaGpuLaunch()
 
 
-class HanaSpotSetup(Protocol):
-    def gpu_setup(self, transport: HanaGpuNextestTransport, *, standard_spot: bool
-                  ) -> tuple[str, ...] | HanaStepRefused:
-        ...
-
-
 def require_hana_gpu_setup(request: HanaGpuRequest) -> None:
     """Refuse a hand run when AWS cannot take it, with the gpu_setup check of the queued path."""
     transport = read_execution_transport(target_config.configured_ssh_target('hana-gpu'))
     if not isinstance(transport, HanaGpuNextestTransport):
         raise ValueError('The hana-gpu target does not use the Hana GPU transport')
     if request.quota_class is ledger.SpotQuotaClass.STANDARD:
-        adapter = cast(HanaSpotSetup, cast(object, import_module('scripts.aws_target.hana_placement_adapter')))
-        setup = adapter.gpu_setup(transport, standard_spot=True)
+        setup = _hana_spot_placement().gpu_setup(transport, standard_spot=True)
     else:
         setup = gpu_setup(transport)
     if isinstance(setup, HanaStepRefused):
