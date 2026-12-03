@@ -1035,6 +1035,7 @@ New answers mark the navigation entry until the user visits the page.
   A sentence that a model pass did not name stays passed, so a fault that the pass missed in it is not named later.
   This is the accepted cost of a check that ends (morty, Dec 3).
   On each save, the cache removes verdicts more than seven days old and verdicts without a valid save time.
+  It removes the record of a draft inactive for seven days.
   If a cache lock stays busy until the deadline, the filing command holds the draft.
   The review allows at most three questions for missing facts across all verdicts.
   The filing command returns the failed rules and quotes to the writer. The hold keeps the draft.
