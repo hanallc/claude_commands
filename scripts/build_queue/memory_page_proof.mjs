@@ -171,12 +171,36 @@ function tallRunningReading(readings, waiters) {
     report_version:'running-header-proof',fresh_until:base.read_at + 60};
 }
 
+function trackLabelFits() {
+  const schedule = window.setTimeout;
+  const pendingLabelFits = new Set();
+  window.setTimeout = (callback, delay, ...args) => {
+    if (callback !== window.fitLabels) return schedule(callback, delay, ...args);
+    const {promise, resolve} = Promise.withResolvers();
+    pendingLabelFits.add(promise);
+    return schedule((...fitArgs) => {
+      try {
+        callback(...fitArgs);
+      } finally {
+        pendingLabelFits.delete(promise);
+        resolve();
+      }
+    }, delay, ...args);
+  };
+  window.waitForLabelFits = () => Promise.all(pendingLabelFits);
+}
+
 async function checkRunningHeader(navigate, evaluate, call, shotPath) {
   await call('Emulation.setEmulatedMedia', {features:[
     {name:'prefers-color-scheme',value:'dark'}, {name:'prefers-reduced-motion',value:'no-preference'},
   ]});
   await call('Emulation.setDeviceMetricsOverride', {width:1440,height:600,deviceScaleFactor:1,mobile:false});
-  await navigate('memory_live.html');
+  const {identifier} = await call('Page.addScriptToEvaluateOnNewDocument', {source:`(${trackLabelFits})()`});
+  try {
+    await navigate('memory_live.html');
+  } finally {
+    await call('Page.removeScriptToEvaluateOnNewDocument', {identifier});
+  }
   const proof = async function (position) {
     document.querySelector('.legend-box').open = false;
     const paint = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -242,7 +266,17 @@ async function checkRunningHeader(navigate, evaluate, call, shotPath) {
   };
   const inspect = position => evaluate('(' + proof.toString() + ')(' + JSON.stringify(position) + ')');
   const quietScroll = () => evaluate(`(async () => {
+    await document.fonts.ready;
+    await waitForLabelFits();
     const walk = document.querySelector('#walk');
+    // Wait for resize observers to use the final layout.
+    await new Promise(resolve => {
+      const resize = new ResizeObserver(() => {
+        resize.disconnect();
+        resolve();
+      });
+      resize.observe(walk.parentElement);
+    });
     const header = walk.querySelector('thead');
     const waiting = walk.querySelector('.walk-table .queue-head');
     const computedStyle = window.getComputedStyle;
@@ -261,9 +295,11 @@ async function checkRunningHeader(navigate, evaluate, call, shotPath) {
     for (const element of [walk, header]) observer.observe(element, {attributes:true});
     const start = scrollY;
     try {
-      scrollBy(0, start ? -4 : 4);
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      return {moved:scrollY !== start, reads, writes};
+      scrollBy({top:start ? -4 : 4, behavior:'instant'});
+      if (scrollY !== start) await new Promise(resolve => {
+        document.addEventListener('scrollend', () => requestAnimationFrame(resolve), {once:true});
+      });
+      return {moved:scrollY !== start, reads, writes:writes + observer.takeRecords().length};
     } finally {
       observer.disconnect();
       window.getComputedStyle = computedStyle;
