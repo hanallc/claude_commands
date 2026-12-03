@@ -5440,7 +5440,13 @@ window.fetch=()=>new Promise(resolve=>{
         for line in ("- 2026-11-16 18:10:00+00:00 Closed: The **check** passed. — nate",
                      "- " + json.dumps(asker_close)):
             with self.subTest(line=line):
-                log = self.legacy_log(line)
+                item = self.add("Keep the original log")
+                path = the_list.folder(MORTY.id) / f"{item.id}.md"
+                body, marker, _ = path.read_text().partition("## Log\n\n")
+                _ = path.write_text(body + marker + line + "\n")
+                page = self.render_card_fixture(self.root / "reviews").decode()
+                row = page.split(f'<tbody data-list-item data-key="{MORTY.id}/{item.id}"', 1)[1].split("</tbody>", 1)[0]
+                log = row.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
                 self.assertIn("Closing words</dt><dd>", log)
                 self.assertIn("The <strong>check</strong> passed.", log)
                 self.assertNotIn(OWNER.name, log)

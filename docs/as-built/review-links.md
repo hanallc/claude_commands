@@ -3326,11 +3326,13 @@ If you supply different words during recovery, the command shows the saved words
 After the close completes, the command refuses different words.
 After a producer close saves, an asker with a staff row receives one notice with the item, closer, and saved words.
 The notice uses the source saved with the close to name whose words they are.
-A notice failure leaves the close saved. Repeat the close to send the notice again.
+A notice failure leaves the close saved. Repeat the close to finish the notice.
+The notice uses the same delivery key on each attempt.
 The type edit requires a receipt for a due notice.
 If the source question is missing or the exchange ID or asker differs, ask the List keeper to check the linked records.
 If two questions claim the same initial answer, ask the List keeper to resolve which question the reply answers.
-On a retry with a matching receipt, the command syncs the receipt directory before it clears the pending exchange.
+On a retry with a matching receipt, the command syncs the receipt directory before it removes the recovery record.
+The command syncs the directory again to save the removal.
 The withdrawal records whether the item was **New** when the close passed authorization.
 The item's producer can retry their own matching saved close in any state.
 The item's producer can also finish a matching close that started in **New**, except for the asker's close of an earlier withdrawal.

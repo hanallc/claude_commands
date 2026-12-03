@@ -4655,23 +4655,24 @@ def _file_locked_exchange_row(source: LockedExchangeSource, store: record_store.
     disputed_pending = tuple(exchange for exchange in pending if exchange.exchange_id in conflicts)
     staged = (*candidate, *disputed_pending)
     safe_history = tuple(exchange for exchange in history if exchange.exchange_id not in conflicts)
-    closing_row = row
-    if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
-        if not isinstance(row, ExistingExchangeRow):
-            raise ListError("The List withdrawal has no matching row.")
-        closing_row = ExistingExchangeRow(_apply_withdrawn_question_close(store.owner, row.item, candidate, withdrawal))
+    changed = row
+    if isinstance(row, ExistingExchangeRow):
+        before_filing = row.item
+        if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
+            before_filing = _apply_withdrawn_question_close(store.owner, before_filing, candidate, withdrawal)
+        changed = ExistingExchangeRow(_with_filed_exchanges(before_filing, candidate, question_filing, submission_question))
+    elif isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
+        raise ListError("The List withdrawal has no matching row.")
     if staged != pending:
-        # Keep a new close pending until the receipt directory sync succeeds.
-        closing = (isinstance(row, ExistingExchangeRow) and isinstance(closing_row, ExistingExchangeRow)
-                   and row.item.state is not ItemState.CLOSED and closing_row.item.state is ItemState.CLOSED)
+        closing = (isinstance(row, ExistingExchangeRow) and isinstance(changed, ExistingExchangeRow)
+                   and row.item.state is not ItemState.CLOSED and changed.item.state is ItemState.CLOSED)
         closed_prompts = tuple(exchange for exchange in candidate if _is_closed_initial_question(exchange))
         if (candidate != safe_history or closing
                 or (closed_prompts and not confirmed_exchanges(key, destination, closed_prompts))):
             write_text_atomic(pending_path, list_exchange.encode(staged), new_file_mode=0o600)
             pending = staged
-    if isinstance(row, ExistingExchangeRow) and isinstance(closing_row, ExistingExchangeRow):
-        changed = _with_filed_exchanges(closing_row.item, candidate, question_filing, submission_question)
-        item = _save_linked_exchanges(store, row.item, changed)
+    if isinstance(row, ExistingExchangeRow) and isinstance(changed, ExistingExchangeRow):
+        item = _save_linked_exchanges(store, row.item, changed.item)
     else:
         item = _save_new_exchanges(store, destination.number, title, owner, report_route(owner, members),
                                    candidate, question_filing)
@@ -4687,8 +4688,17 @@ def _file_locked_exchange_row(source: LockedExchangeSource, store: record_store.
         if disputed_pending != pending:
             write_text_atomic(pending_path, list_exchange.encode(disputed_pending), new_file_mode=0o600)
     else:
-        pending_path.unlink(missing_ok=True)
+        _clear_exchange_journal(pending_path)
     return item
+
+
+def _clear_exchange_journal(path: Path) -> None:
+    with record_store.keep_file_on_error(path):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return
+        sync_folder(path.parent)
 
 
 def _filed_question_withdrawal(key: str, exchanges: tuple[list_exchange.FiledExchange, ...],
@@ -7708,6 +7718,7 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
                           caller: ListCloseCaller, schedule_scope: ScheduleScope,
                           expected_schedule: ScheduleExpectation | UseCurrentSchedule,
                           save_close: Callable[[CloseWithoutRunSkip | SkipScheduledQuestionRun], ListItem]) -> ListItem:
+    requested_words = words
     verifier = cast(Callable[[update_registration.QuestionRecord, ZoneInfo, staff.StaffSnapshot,
                              tuple[list_exchange.FiledExchange, ...]], _StaffQuestionExchangeReader],
                     import_module("scripts.review_links.answer_sources").ExchangeVerifier)
@@ -7761,11 +7772,10 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             close_filed = bool(closed_initial and confirmed_exchanges(key, destination, closed_initial))
             receipt_complete = close_filed and not any(
                 _is_closed_initial_question(exchange) for exchange in _read_pending_exchanges(locked.reservation))
-            recover_ordinary_close = (bool(closed_initial) and not receipt_complete
-                                      and answer is list_exchange.QuestionWithoutAnswer.CLOSED
-                                      and withdrawal is update_registration.NoListQuestionWithdrawal.ABSENT)
+            ordinary_close = (bool(closed_initial) and answer is list_exchange.QuestionWithoutAnswer.CLOSED
+                              and withdrawal is update_registration.NoListQuestionWithdrawal.ABSENT)
             producer_may_close = isinstance(answer, list_exchange.QuestionWithoutAnswer) and (
-                item.state is not ItemState.CLOSED or (saved_close and close_filed) or recover_ordinary_close
+                item.state is not ItemState.CLOSED or (saved_close and close_filed) or (ordinary_close and not receipt_complete)
                 or (isinstance(withdrawal, update_registration.ListQuestionWithdrawal)
                     and initial.exchange_id == "initial" and same_destination(withdrawal.destination, destination)
                     and _withdrawal_allows_producer_retry(item, withdrawal, caller.member.id)))
@@ -7778,23 +7788,18 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
                 _require_question_move(projected, QuestionMove.CLOSE, ItemState.CLOSED)
             else:
                 _require_question_move(item, QuestionMove.CLOSE_WITHOUT_ANSWER, ItemState.CLOSED)
-            if recover_ordinary_close:
+            if ordinary_close:
                 words = item.closing_words
             elif legacy_withdrawn and item.state is ItemState.CLOSED:
                 raise ListError("The source question was already withdrawn.")
             filing_close: QuestionCloseOnFiling
             if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
-                if (words != withdrawal.words and receipt_complete and not _question_close_notice_pending(
-                        item, locked.reservation, withdrawal, record.asker, members)):
-                    if withdrawal.from_legacy_withdrawal:
-                        raise ListError("The source question was already withdrawn.")
-                    raise ListError("The source question is already withdrawn with different closing words.")
                 words = withdrawal.words
             schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
             skip_run = isinstance(schedule, ScheduledSeries) and (unanswered or legacy_withdrawn)
             if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
                 filing_close = withdrawal
-            elif (unanswered or legacy_withdrawn and not recover_ordinary_close) and not skip_run:
+            elif (unanswered or legacy_withdrawn and not ordinary_close) and not skip_run:
                 moment = now()
                 _ = _closed_item(item, moment, words, source, schedule)
                 list_state = (update_registration.WithdrawalListState.NEW if item.state is ItemState.NEW
@@ -7828,8 +7833,15 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             raise ListError("Cannot confirm the source question withdrawal. Repeat the close.")
         _start_followers(keeper, changed)
         reservation = locked.reservation
+        notice_pending = isinstance(filing_close, update_registration.ListQuestionWithdrawal) and (
+            _question_close_notice_pending(changed, reservation, filing_close, record.asker, members))
     if isinstance(filing_close, update_registration.ListQuestionWithdrawal):
         _notify_question_asker(changed, reservation, filing_close, record.asker, members)
+    if requested_words != words and receipt_complete and not notice_pending:
+        if ordinary_close or (isinstance(filing_close, update_registration.ListQuestionWithdrawal)
+                              and filing_close.from_legacy_withdrawal):
+            raise ListError("The source question was already withdrawn.")
+        raise ListError("The source question is already withdrawn with different closing words.")
     return changed
 
 
@@ -9660,7 +9672,8 @@ def _question_close_notice_pending(item: ListItem, reservation: Path, close: upd
     if not _question_close_notice_due(item, close, asker) or members.by_id(asker) is None:
         return False
     receipt, once_key = _question_close_notice_receipt(reservation, close.closed_at)
-    return not _saved_question_close_notice(receipt, once_key)
+    return (record_store.saved_path_exists(receipt.with_suffix(".close-notice-pending"))
+            or not _saved_question_close_notice(receipt, once_key))
 
 
 def _notify_question_asker(item: ListItem, reservation: Path,
@@ -9675,19 +9688,26 @@ def _notify_question_asker(item: ListItem, reservation: Path,
     closer = members.by_id(close.caller)
     closer_name = closer.name if closer is not None else close.caller
     receipt, once_key = _question_close_notice_receipt(reservation, close.closed_at)
+    pending = receipt.with_suffix(".close-notice-pending")
     with ExitStack() as locks:
         try:
             _ = locks.enter_context(exclusive(receipt.with_suffix(".close-notice.lock")))
-            if _saved_question_close_notice(receipt, once_key):
-                return
-            message = (f"{closer_name} closed List item {item.number}: {item.title}\n"
-                       f"{close.source}'s closing words:\n{item.closing_words}")
-            _send_assignment_notice(recipient, message, once_key=once_key)
+            sent = _saved_question_close_notice(receipt, once_key)
+            if not sent:
+                # Keep the journal until the notice receipt directory is durable.
+                write_text_atomic(pending, once_key + "\n", new_file_mode=0o600)
+                message = (f"{closer_name} closed List item {item.number}: {item.title}\n"
+                           f"{close.source}'s closing words:\n{item.closing_words}")
+                _send_assignment_notice(recipient, message, once_key=once_key)
         except (ListError, OSError, subprocess.SubprocessError, UnicodeError) as error:
             details = " ".join(str(error).splitlines())
             raise ListError(f"{item.id} was closed. The notice to {asker_name} was not sent. {details}") from error
         try:
-            write_text_atomic(receipt, once_key + "\n", new_file_mode=0o600)
+            if sent:
+                sync_folder(receipt.parent)
+            else:
+                write_text_atomic(receipt, once_key + "\n", new_file_mode=0o600)
+            _clear_exchange_journal(pending)
         except OSError as error:
             raise ListError(f"{item.id} was closed. Could not save the notice receipt for {asker_name}. {error}") from error
 
