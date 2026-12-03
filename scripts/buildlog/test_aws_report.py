@@ -237,8 +237,8 @@ class AwsReportTests(MeasurementFixture):
              mock.patch.dict(os.environ, {'USER_ZONE': 'America/New_York'}):
             output = self.render()
         section = output.split('### AWS\n', 1)[1].split('Mac copies:', 1)[0]
-        self.assertTrue(section.startswith('\n**Today (UTC 2026-01-15, estimate): $0.35 of the $20.00 daily limit. 2 gate runs.**\n\n'))
-        today = '| 2026-01-15 | $0.39 | $0.10 | $0.00 | $0.00 | $0.20 | $0.05 | 2 | estimate |'
+        self.assertTrue(section.startswith('\n**Today (UTC 2026-01-15, estimate): $0.39 of the $20.00 daily limit. 2 gate runs.**\n\n'))
+        today = '| 2026-01-15 | $0.39 | $0.10 | $0.00 | $0.00 | $0.20 | $0.09 | 2 | estimate |'
         bill = '| 2026-01-14 | $1.10 | $0.30 | $0.20 | $0.00 | $0.40 | $0.20 | 2 | bill |'
         self.assertIn(today, section)
         self.assertIn(bill, section)
@@ -259,6 +259,17 @@ class AwsReportTests(MeasurementFixture):
             self.assertIn('| 2026-01-15 | $0.30 | $0.30 | $0.00 | $0.00 | $0.00 | $0.00 | 1 | bill |',
                           aws_report.daily_spend_lines([renamed], Decimal(20), DAY))
         print('AWS layout fixture:\n### AWS\n' + section)
+
+    def test_daily_spend_headline_and_details_include_the_estimated_fee(self) -> None:
+        spend = ledger.DailySpend(DAY, 'estimated from configured prices', (
+            ledger.SpendGroupCost(ledger.SPEND_GROUPS[0], Decimal('0.10')),
+            ledger.SpendGroupCost('storage', Decimal('0.20')),
+            ledger.SpendGroupCost('other', Decimal('0.05')),), 2, Decimal('0.04'))
+        lines = aws_report.daily_spend_lines([spend], Decimal(20), DAY)
+        with self.subTest(line='headline'):
+            self.assertEqual(lines[0], f'**Today (UTC {DAY}, estimate): $0.39 of the $20.00 daily limit. 2 gate runs.**')
+        with self.subTest(line='row'):
+            self.assertEqual(lines[4], f'| {DAY} | $0.39 | $0.10 | $0.00 | $0.00 | $0.20 | $0.09 | 2 | estimate |')
 
     def test_spend_analysis_forecasts_the_month_from_billed_days(self) -> None:
         def spend(day: str, source: str, gate: str, storage: str) -> ledger.DailySpend:
@@ -304,6 +315,7 @@ class AwsReportTests(MeasurementFixture):
         totals = [Decimal(line.split('|')[2].strip().removeprefix('$'))
                   for line in table.splitlines() if line.startswith('| 2026-01-')]
         self.assertEqual(totals, [Decimal('2.50'), Decimal('1.00')])
+        self.assertIn(f'| {DAY} | $2.50 | $0.00 | $0.00 | $0.00 | $2.00 | $0.50 | 1 | estimate |', table)
         self.assertIn(f'**Month to date (UTC 2026-01): ${sum(totals):.2f} of ', output)
 
     def test_daily_spend_shows_every_month_estimate_day(self) -> None:
@@ -596,7 +608,7 @@ class AwsReportTests(MeasurementFixture):
             with self.subTest(heading=heading):
                 lines = aws_report.daily_spend_lines([bill_so_far], Decimal(20), today)
                 self.assertEqual((lines[0], lines[4]), (
-                    f'**{heading} (UTC {DAY}, provisional bill): $45.41 of the $20.00 daily limit. 3 gate runs.**',
+                    f'**{heading} (UTC {DAY}, provisional bill): ${row_total} of the $20.00 daily limit. 3 gate runs.**',
                     f'| {DAY} | ${row_total} | — | — | — | — | — | 3 | provisional bill |',
                 ))
         for amount in (Decimal('-0.0000036'), Decimal('0.0000036')):

@@ -43,14 +43,14 @@ def daily_spend_lines(spends: list[ledger.DailySpend], limit: Decimal, today: st
     latest = next((row for row in spends if row.day == today), spends[0])
     label = 'Today' if latest.day == today else 'Latest day'
     source = daily_spend_source(latest)
-    bill = _bill_so_far_for_display(latest)
-    total = latest.usd if bill is None else bill.usd
+    utc_today = date.fromisoformat(today)
+    total = aws_spend.shown_day(latest, utc_today).card.total()
     lines = [f'**{label} (UTC {latest.day}, {source}): ${total:.2f} of the ${limit:.2f} daily limit. '
              + f'{latest.runs} gate runs.**', '']
     lines.extend(('| Day (UTC) | Total | 32-CPU compute | 16-CPU compute | Kept-machine compute | Storage | Other | Gate runs | Source |',
                   '|---|---:|---:|---:|---:|---:|---:|---:|---|'))
     groups = (*ledger.SPEND_GROUPS[:2], 'kept-machine compute', 'storage')
-    utc_today = date.fromisoformat(today)
+    cent = Decimal('0.01')
     for spend in spends:
         source = daily_spend_source(spend)
         total = aws_spend.shown_day(spend, utc_today).card.total()
@@ -58,8 +58,9 @@ def daily_spend_lines(spends: list[ledger.DailySpend], limit: Decimal, today: st
             lines.append(f'| {spend.day} | ${total:.2f} | — | — | — | — | — | {spend.runs} | {source} |')
             continue
         amounts = {row.group: row.usd for row in spend.groups}
-        cells = [f'${amounts.get(group, Decimal(0)):.2f}' for group in groups]
-        other = sum((usd for group, usd in amounts.items() if group not in groups), Decimal(0))
+        details = [amounts.get(group, Decimal(0)).quantize(cent) for group in groups]
+        other = total - sum(details)
+        cells = [f'${amount:.2f}' for amount in details]
         lines.append(f'| {spend.day} | ${total:.2f} | ' + ' | '.join(cells)
                      + f' | ${other:.2f} | {spend.runs} | {source} |')
     return [*lines, '']
