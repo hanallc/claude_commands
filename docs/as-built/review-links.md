@@ -3385,7 +3385,7 @@ The save sends no message. `the_list.make_work_item` refuses a closed item and a
 Question rules follow the item's current type (List 1102).
 An item with a type other than Question keeps its question record but follows the ordinary item rules.
 An answer does not set **Answered**, and **Mark read** does not close it. A reopen passes.
-An open follow-up puts an unparked question item under **Answering** when it has no unread reply.
+An open follow-up puts an unparked question item under **Answering** even when it has an unread reply.
 A question item that waits for its first reply also shows under **Answering**.
 A closed staff question with an open follow-up files in **Working**.
 An unread reply puts a question item under **Answered**, including while it waits for a follow-up.

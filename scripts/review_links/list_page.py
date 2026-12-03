@@ -284,13 +284,15 @@ def shown_state(item: the_list.ListItem, pill: ListChip | None) -> str:
 
 def count_list_row(entry: ListRecord, chip: ListChip, selected: Mapping[str, str],
                    counts: Mapping[str, Counter[str]], *, open_ask: bool, agent_question: bool,
-                   parked: bool, matches_tags: bool) -> bool:
+                   open_followup: bool, parked: bool, matches_tags: bool) -> bool:
     chips = (chip,)
     if agent_question and entry.item.state is not the_list.ItemState.CLOSED:
         if open_ask and chip is ListChip.NEEDS_ME:
             chips = (chip, ListChip.QUESTION)
         elif chip is ListChip.ANSWERED and (open_ask or not parked):
             chips = (chip, ListChip.NEEDS_ME, ListChip.QUESTION) if open_ask else (chip, ListChip.QUESTION)
+    if open_followup and not parked and chip is not ListChip.ANSWERING:
+        chips += (ListChip.ANSWERING,)
     effective = next((choice for choice in chips if choice == selected["show"]), chip)
     show_counts = counts["show"]
     before = show_counts["all"]
@@ -4473,6 +4475,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         asked_after_park = parked and the_list.asked_after_park(entry.item)
         open_ask = bool(the_list.answerable_asks(entry.item, members))
         agent_question = the_list.has_open_question_to_nate(entry.item)
+        open_followup = the_list.has_open_followup(entry.item)
         unread_reply = bool(replies)
         reply = item_reply(entry.item, parked=parked and not asked_after_park, unread_reply=unread_reply,
                            open_question=open_question, open_ask=open_ask, agent_question=agent_question)
@@ -4490,7 +4493,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             (show_closed or chip is not ListChip.CLOSED)
             and selection.eligible(entry, search_text, search, parked=parked, pill=reply.state_pill)
             and count_list_row(entry, chip, selection.selected, chip_totals, open_ask=open_ask,
-                               agent_question=agent_question, parked=parked and not asked_after_park,
+                               agent_question=agent_question, open_followup=open_followup,
+                               parked=parked and not asked_after_park,
                                matches_tags=matches_tags))
         visible = matches_other_filters and matches_tags
         linked = not visible and selection.reveals(entry, open_question)
@@ -4506,7 +4510,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             deferred_links = True
         row = item_rows(entry, names, today, index, secret, row_reviews, owner_cell=owner_cell, owner_sort=owner_sort,
                         search_text=search_text, parked=parked, asked_after_park=asked_after_park,
-                        open_question=open_question, open_followup=the_list.has_open_followup(entry.item),
+                        open_question=open_question, open_followup=open_followup,
                         open_ask=open_ask, agent_question=agent_question, visibility=visibility,
                         replies=replies, schedule=schedule, mark=mark,
                         hidden=not (visible or linked), linked_records=linked_records,
@@ -5826,14 +5830,14 @@ function listRowChip(data){
 function listFilterChips(data){
  if(data.undoPending==='true' || data.sendHeld!==undefined) return [];
  const chip=listRowChip(data);
- if(data.agentQuestion==='true' && data.state!=='Closed'){
-  if(chip==='needs-me' && data.openAsk==='true') return [chip,'question'];
-  if(chip==='answered'){
-   if(data.openAsk==='true') return [chip,'needs-me','question'];
-   if(!isParked(data) || data.askedAfterPark==='true') return [chip,'question'];
-  }
+ if(data.state==='Closed') return [chip];
+ const chips=[chip],parked=isParked(data) && data.askedAfterPark!=='true';
+ if(data.agentQuestion==='true'){
+  if(chip==='answered' && data.openAsk==='true') chips.push('needs-me','question');
+  else if((chip==='needs-me' && data.openAsk==='true') || (chip==='answered' && !parked)) chips.push('question');
  }
- return [chip];
+ if(data.openFollowup==='true' && !parked && chip!=='answering') chips.push('answering');
+ return chips;
 }
 const questionType=''' + json.dumps(type_value(the_list.ItemType.QUESTION)) + r''';
 const replyPills=''' + json.dumps({chip.value: [chip.label, tone] for chip, tone in QUESTION_PILLS.items()}) + r''';
@@ -7040,7 +7044,6 @@ const tableView=createRecordTable({content:()=>content,
   closedRowsSelection={active,matches,count};
   const showRow=filterControl.row(content,'show');
   for(const row of rows){
-   if(row.dataset.agentQuestion!=='true') continue;
    const chips=listFilterChips(row.dataset);
    if(chips.length<2 || !matches(row,{...active,show:'all'})) continue;
    const counted=chips.includes(active.show) ? active.show : chips[0];

@@ -4799,13 +4799,59 @@ window.fetch=()=>new Promise(resolve=>{
  await until(()=>item.dataset.openFollowup==='true');
  await paint();
  check(count('answered')==='1','The unread reply keeps the row in Answered.');
- check(count('answering')==='0','Answering excludes the item while its reply is unread.');
+ check(count('answering')==='1','The open follow-up puts the row in Answering.');
  check(item.querySelector('[data-open-question-note]')?.textContent==='Producer answering',
   'Show the Producer answering note after the save.');
+ show('answering').click();
+ await paint();
+ check(!item.hidden && item.querySelector('[data-new-answer]'),'Answering shows the row and the mark.');
  show('answered').click();
  await paint();
  check(!item.hidden && item.querySelector('[data-new-answer]'),'Answered shows the row and the mark.');
 """)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_mark_read_keeps_answering_with_an_open_approval(self) -> None:
+        self.file_answered_studio_question()
+        item, = the_list.records(MORTY.id)
+        with (patch.object(change_page, "send_question", return_value=question_outcome()),
+              self.studio_review_server() as origin):
+            status = change_page.DeliveryStatus(self.root / "reviews")
+            request = the_list.PageRequest("followup", "question", "What fits on a phone?")
+            change_page.deliver(the_list.ask_question(MORTY.id, item.id, request, status), status)
+            _ = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.APPROVAL, target=OWNER.id,
+                                 what="Publish.", why="The layout is ready.", config=False,
+                                 requester=MORTY.id, source="morty")
+            self.open_studio_review_fixture(origin, "?show=answering")
+            self.studio_review_check(r"""
+ document.querySelector('[data-list]').dataset.undoSeconds='0';
+ const item=row(1);
+ const answering=document.querySelector('#filter-show-answering');
+ const answered=document.querySelector('#filter-show-answered');
+ check(!item.hidden && answering.dataset.filterCount==='1' && answered.dataset.filterCount==='1',
+  'The open follow-up and unread reply count under both filters.');
+ const detail=await openRow(item);
+ const fetchPage=window.fetch.bind(window);
+ window.fetch=(url,options)=>{
+  if((options?.method ?? 'GET')==='GET' && String(url).split('?')[0]===location.pathname)
+   return Promise.reject(new Error('Use the action response for this test.'));
+  return fetchPage(url,options);
+ };
+ detail.querySelector('[value="read"]').click();
+ await until(()=>item.dataset.unreadAnswer==='false');
+ await paint();
+ check(!item.hidden && answering.dataset.filterCount==='1','Mark read keeps the row in Answering.');
+ check(answered.dataset.filterCount==='0' && !item.querySelector('.list-row [data-new-answer]'),
+  'Mark read clears Answered and the mark.');
+ const response=await fetchPage(location.pathname+'?show=answering');
+ const markup=new DOMParser().parseFromString(await response.text(),'text/html');
+ check(markup.querySelector('#filter-show-answering').dataset.filterCount==='1' &&
+  !markup.querySelector('[data-list-item][data-number="1"]').hidden,
+  'The server keeps the row in Answering after Mark read.');
+""")
+            saved = the_list.load(MORTY.id, item.id)
+            self.assertTrue(the_list.has_open_followup(saved))
+            self.assertEqual(len(the_list.open_asks(saved)), 1)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_only_answered_questions_show_ask_a_follow_up(self) -> None:

@@ -7857,6 +7857,16 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(detail.status, 200, detail.body)
         return detail
 
+    def studio_mark_read_fields(self, keeper: staff.StaffId, item: the_list.ListItem) -> dict[str, str]:
+        detail = self.studio_detail(keeper, item)
+        panel = re.search(r'<form method="post" data-feedback-form\b[^>]*>(.*?)</form>', detail.body.decode(), re.S)
+        assert panel is not None
+        self.assertIn('value="read">Mark read</button>', panel[1])
+        fields = {key: html.unescape(value) for key, value in re.findall(
+            r'<input type="hidden" name="(keeper|id|request|token|change_read)" value="([^"]+)">', panel[1])}
+        self.assertIn("change_read", fields)
+        return fields
+
     def test_version_notice_publishes_after_bind_and_before_serving(self) -> None:
         root = self.root / "startup"
         revision = "a" * 40
@@ -12566,9 +12576,7 @@ addEventListener('DOMContentLoaded', async () => {
                                                   owner=morty.id, members=staff.snapshot())
         keeper = destination.keeper
         item = the_list.load(keeper, f"L{destination.number}")
-        prefix, token = list_page.signed_item_request(list_page.ListRecord(keeper, item),
-                                                      list_page.form_secret(self.server.root))
-        address = {"keeper": keeper, "id": item.id, "request": prefix, "token": token}
+        address = self.studio_mark_read_fields(keeper, item)
         words = "I will use the wide layout."
         body = urlencode({**address, "action": "read", "words": words, "until": ""})
         attempt = uuid4().hex
@@ -12605,7 +12613,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.addCleanup(holds.stop_if_idle)
         holds.recover()
         replay.assert_not_called()
-        report = urlencode({**address, "row": f"{keeper}/{item.id}", "feedback": words,
+        report = urlencode({**{key: value for key, value in address.items() if key != "change_read"},
+                            "row": f"{keeper}/{item.id}", "feedback": words,
                             "failure_attempt": attempt, "reason": "The held reply was lost."})
         with (patch.object(self.server, "review_attempts", serve.ReviewSaveAttempts(attempts_folder)),
               patch.object(self.server, "send_holds", holds)):
@@ -12653,11 +12662,9 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertIsInstance(answered.unread_since, datetime)
             self.assertEqual(answered.log[-1].what, the_list.FieldChange("Updated", {"state": answered.state}))
             self.assertEqual(sum(isinstance(entry.what, the_list.ReturnedAnswer) for entry in answered.log), 1)
-            prefix, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, answered),
-                                                         list_page.form_secret(self.server.root))
+            address = self.studio_mark_read_fields(keeper.id, answered)
             words = "I will use that layout."
-            body = urlencode({"keeper": keeper.id, "id": answered.id, "request": prefix, "token": token,
-                              "action": "read", "words": words, "until": ""})
+            body = urlencode({**address, "action": "read", "words": words, "until": ""})
             send.reset_mock()
             old_request, old_token = list_page.signed_item_request(list_page.ListRecord(keeper.id, working),
                                                                   list_page.form_secret(self.server.root))
@@ -12683,7 +12690,8 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertIs(result["words_saved"], True)
             self.assertEqual(result["item_state"], "Closed")
             report = urlencode({"row": f"{keeper.id}/{answered.id}", "keeper": keeper.id, "id": answered.id,
-                                "request": prefix, "token": token, "feedback": words, "failure_attempt": attempt,
+                                "request": address["request"], "token": address["token"],
+                                "feedback": words, "failure_attempt": attempt,
                                 "reason": "The reply was lost."})
             report_headers = {"Content-Type": "application/x-www-form-urlencoded"}
             status, _, receipt = self.held_http("POST", review_page.SAVE_FAILURE_PATH, report.encode(),
@@ -12758,6 +12766,11 @@ addEventListener('DOMContentLoaded', async () => {
         visible, chips = self.list_filter_markup("?show=answering")
         self.assertEqual(visible, [str(item.number)])
         self.assertEqual(chips["show", "answering"], ("true", "1"))
+        detail = self.studio_detail(keeper.id, pending)
+        replies = detail.body.split(b"data-unread-replies>", 1)[1].split(b"</div>", 1)[0]
+        self.assertIn(b"Use 800 pixels.", replies)
+        self.assertIn(b"Use 16 pixels.", replies)
+        self.assertIn(b'value="read">Mark read</button>', detail.body)
         read = the_list.mark_read(keeper.id, item.id, source=the_list.PAGE_SOURCE)
         self.assertEqual(the_list.unread_answer_ids(read), frozenset())
         self.assertTrue(the_list.has_open_followup(read))
@@ -12883,12 +12896,8 @@ addEventListener('DOMContentLoaded', async () => {
         assert summary is not None
         self.assertNotIn(b" hidden", summary[0])
         self.assertIn(b'<small data-new-answer>New answer</small>', page.body)
-        detail = self.studio_detail(keeper.id, current)
-        self.assertIn(b'value="read">Mark read</button>', detail.body)
-        prefix, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, current),
-                                                     list_page.form_secret(self.server.root))
-        body = urlencode({"keeper": keeper.id, "id": item.id, "request": prefix, "token": token,
-                          "action": "read", "words": "", "until": ""})
+        address = self.studio_mark_read_fields(keeper.id, current)
+        body = urlencode({**address, "action": "read", "words": "", "until": ""})
         status, response = self.post(studio_page.PAGE_PATH, body)
         self.assertEqual(status, 200, response)
         saved = the_list.load(keeper.id, item.id)
