@@ -2778,7 +2778,8 @@ def description_section(entry: ListRecord, secret: str, links: ListLinks) -> str
                   ' novalidate hidden><textarea name="description" rows="6" aria-label="Item description" required>'
                   '</textarea><div><button type="submit">Save</button>'
                   '<button type="button" data-cancel-description>Cancel</button></div></form>'
-                  '<p data-description-error role="status" hidden></p>')
+                  '<p data-description-error role="status" hidden></p>'
+                  '<p data-description-held hidden></p>')
     description = description_body_html(item, AnswerLinks(entry.keeper, links))
     return (f'<section class="list-field-description" data-description="{before}"><h3>Description{button}</h3>'
             f'<div class="description-box" data-description-text>{description}</div>{editor}</section>')
@@ -9257,11 +9258,16 @@ function closeReviewCard(){
  const card=activeReview();
  if(!card || card.frame.hasAttribute('data-saving')) return;
  reviewMotion.finish();
- hideReviewCard(card);
- card.frame.reviewDraft?.release();
- card.frame.remove();
+ if(activeDialogCard!==card) return;
+ removeReviewFrame(card);
+ finishDialogCard(card);
  reviewClose.disabled=false;
  reopenReturnedReview();
+}
+function removeReviewFrame(card){
+ card.frame.reviewDraft?.hide(reviewRefreshError);
+ card.frame.reviewDraft?.release();
+ card.frame.remove();
 }
 async function refreshSavedReview(){
  if(saving || refreshingReview || !savedReviews.size) return;
@@ -9355,7 +9361,11 @@ function restoreDialogEditor({card,editor,nodes,scrollTop,title}){
  listOverlay.scrollTop=scrollTop;
  reviewTitle.textContent=title;
  reviewClose.disabled=false;
- descriptionFocus(editor).restore();
+ const focus=descriptionFocus(editor).restore;
+ if(listHost?.hidden){
+  // Console selects the tab after it applies the link.
+  queueMicrotask(()=>{if(activeDialogCard===card && !listHost.hidden) focus();});
+ }else focus();
  placeUndoNotices();
 }
 
@@ -9371,6 +9381,7 @@ function listOverlayView(item,source){
  };
  const update=change=>{
   change(item,recordDetails(item));
+  showDescriptionAvailability(item);
   nameOverlayFields(item);
  };
  return {
@@ -9430,11 +9441,19 @@ async function readListRow(key,signal=listRequestSignal()){
 }
 
 async function showListCard(key,label,returnFocus,{readMissing=false}={}){
- if(activeReview()) return;
- const previous=activeListCard();
+ const previous=activeDialogCard,previousReview=activeReview();
+ if(previousReview?.frame.hasAttribute('data-saving')) return;
+ const removePreviousReview=()=>{
+  if(!previousReview) return;
+  reviewMotion.finish();
+  removeReviewFrame(previousReview);
+ };
  const returnEditor=dialogEditorToRestore(previous);
  if(returnEditor?.card.item.dataset.key===resolveListKey(content,key)){
-  if(previous!==returnEditor.card) closeListCard({resume:false});
+  if(previous!==returnEditor.card){
+   restoreDialogEditor(returnEditor);
+   removePreviousReview();
+  }
   return;
  }
  let source=rowIn(content,key),unavailable=false;
@@ -9442,6 +9461,7 @@ async function showListCard(key,label,returnFocus,{readMissing=false}={}){
  const card={kind:'list',returnFocus:previous?.returnFocus ?? returnFocus,returnEditor,
   scrollTop:previous?.scrollTop ?? scrollY,item:null,view:null};
  activeDialogCard=card;
+ removePreviousReview();
  listOverlay.hidden=false;
  listOverlay.replaceChildren();
  listOverlay.scrollTop=0;
@@ -9487,6 +9507,7 @@ async function showListCard(key,label,returnFocus,{readMissing=false}={}){
   card.view=listOverlayView(item,source);
   mountOpenTagEditor(item);
   installListDetail(item,card.view);
+  showDescriptionAvailability(item);
   const question=fallback?.querySelector('[data-review-form]');
   if(fallback?.dataset.loaded==='ready' && question) bindStudioQuestion(item,fallback,question,card.view);
  }else{
@@ -9685,7 +9706,17 @@ document.addEventListener('keydown',event=>{
 });
 
 const descriptionSaves=new Set();
+function showDescriptionAvailability(item){
+ const editor=activeListCard()?.returnEditor;
+ const notice=recordDetails(item)?.querySelector('[data-description-held]');
+ if(!notice || !editor) return;
+ const number=editor.card.item.dataset.number;
+ notice.textContent='Item #'+number+' has an open Description editor. Close this card to return to it.';
+ notice.hidden=false;
+ notice.closest('[data-description]').querySelector('[data-edit-description]').disabled=true;
+}
 function showDescriptionEditor(button){
+ if(activeDialogCard?.returnEditor) return;
  const section=button.closest('[data-description]'),form=section.querySelector('[data-description-editor]');
  form.elements.description.value=section.dataset.description;
  section.querySelector('[data-description-text]').hidden=true;
@@ -10098,12 +10129,13 @@ window.consoleNavigate=place=>{
  const target=new URL(place,location.href);
  const params=recordPlaceParams({},target);
  const key=params.get('item');
- const overlayEditor=descriptionEditor(activeListCard()?.item);
- const editor=overlayEditor ?? activeDialogCard?.returnEditor?.editor ?? descriptionEditor(tableView.openItem);
- if(key && editor){
-  const returnFocus=descriptionFocus(editor);
-  if(returnFocus.key===resolveListKey(content,key)){
-   if(!overlayEditor) closeActiveDialogCard({resume:false});
+ const review=activeReview();
+ const dialogEditor=descriptionEditor(activeListCard()?.item) ?? activeDialogCard?.returnEditor?.editor;
+ const editor=dialogEditor ?? descriptionEditor(tableView.openItem);
+ if(key && (editor || review)){
+  const returnFocus=editor ? descriptionFocus(editor) : review.returnFocus;
+  if(editor && !dialogEditor && returnFocus.key===resolveListKey(content,key)){
+   closeActiveDialogCard({resume:false});
    return;
   }
   const label='Item #'+key.split('/').at(-1).replace(/^L/,'');

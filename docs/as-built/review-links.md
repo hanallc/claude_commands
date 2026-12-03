@@ -2627,6 +2627,11 @@ In Review and its Questions filter, a link opens the Console Studio page and kee
 Each Studio dialog shows one card. A new target replaces the current card.
 When a target covers a Description editor, closing the target restores the editor with its unsaved text and focus.
 This also applies when a Review card replaces the target.
+While a Description editor is suspended, the covering item keeps its pencil visible and disables it.
+The covering item names the item with the open editor and says that Close returns to it.
+A Console item link replaces a Studio Review card and retains its unsent feedback.
+A link to the suspended item restores its editor directly.
+Switching tabs keeps a Studio Review card with unsent feedback.
 Closing the dialog returns focus to the Studio link that opened it.
 Other numbers, existing links, and code keep their original form.
 State shows **✓ on main** under the badge when the item is Repaired, Delivered or Done, or was one of those before it closed.
