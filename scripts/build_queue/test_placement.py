@@ -73,6 +73,22 @@ def setUpModule() -> None:
     forbid_real_sender()
 
 
+class HanaGpuPlacementTests(unittest.TestCase):
+    def test_a_retained_hana_gpu_claim_leaves_other_runs_eligible(self) -> None:
+        with PlacementFixture() as fixture:
+            request = placement_request(fixture)
+            scope = RepositoryScope("hana", HANA_REPOSITORY)
+            destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", scope, 1)
+            reference = placement.ProviderClaimReference("ssh", "hana-gpu", scope, "older-claim", "older-run", "attempt")
+            key = placement.HostEvidenceKey(destination, request.constraints.session, request.constraints.command, "fixture")
+            allowed = placement.AllowedHost()
+            evidence = placement.FreshHostEvidence(key, fixture.clock.now(), "fixture", allowed,
+                cleanup_claims=(placement.RetainedCleanupClaim(reference, "Cleanup is pending"),))
+            self.assertEqual(fixture.server.retained_claim_eligibility(request.episode, destination, evidence, allowed),
+                             allowed)
+            self.assertFalse(service.same_remote_resource(destination, destination))
+
+
 class CargoFolderTests(unittest.TestCase):
     def test_the_same_local_folder_waits_without_memory_and_keeps_its_place(self) -> None:
         for prior_need in (0, 4 * GIB):

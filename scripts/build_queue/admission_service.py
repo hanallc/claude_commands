@@ -2255,11 +2255,16 @@ def repeated_refusal(previous: placement.HostEvidence | None, evidence: placemen
             and replace(previous, observed_at=evidence.observed_at) == evidence)
 
 
+def is_hana_gpu_destination(destination: placement.PlacementDestination) -> bool:
+    return destination.provider == "ssh" and destination.target == "hana-gpu"
+
+
 def same_remote_resource(first: placement.PlacementDestination, second: placement.PlacementDestination) -> bool:
-    """Return whether two remote destinations share one target and an overlapping scope."""
+    """Check if the queue must grant these destinations one at a time."""
     from scripts.mac_test.mac_test import scopes_overlap
 
     return (first.provider == second.provider and first.target == second.target
+            and not is_hana_gpu_destination(first)
             and scopes_overlap(first.scope, second.scope, mac=first.provider == "mac"))
 
 
@@ -6983,6 +6988,8 @@ done
         """
         from scripts.mac_test.mac_test import scopes_overlap
 
+        if is_hana_gpu_destination(destination):
+            return allowed
         retained = tuple((attempt.provider, report.received_at) for attempt in self.assignments.values()
             for report in (attempt.terminal_report,)
             if isinstance(attempt.state, placement.ClosedAssignment)

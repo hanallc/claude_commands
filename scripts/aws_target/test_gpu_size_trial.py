@@ -1996,6 +1996,43 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertTrue(ledger.gate_is_open(booking))
         self.assertTrue(cloud_gate.cleanup_due(booking, int(self.fake.now)))
 
+    def test_assigned_worker_skips_a_held_region_and_cleans_only_its_own_booking(self) -> None:
+        override_fixture_settings(conf.path('cloud_gate'), '# whole: 1..\nhana_gpu_runs_per_region=1')
+        self.folder = self.folder.rename(self.folder.with_name('a' * 32))
+        claim = self.prepare_assigned_trial()
+        earlier = 'b' * 32
+        held_region, free_region = self.fake.region, 'us-east-2'
+        size = 'g6.2xlarge'
+        self.fake.quotas = {held_region: 8, free_region: 8}
+        self.fake.live_prices = {(held_region, size): Decimal('.18'), (free_region, size): Decimal('.22')}
+        paths = claim_state.state_paths('hana-gpu')
+        paths.claims.mkdir(parents=True)
+        owner = process_start.process_start(os.getpid())
+        assert isinstance(owner, process_start.Started), owner
+        for trial_id, region in ((claim, ''), (earlier, held_region)):
+            trial.write_json(paths.claims / f'{trial_id}.json', {'claim_id': trial_id, 'episode': trial_id, 'attempt': trial_id,
+                'pid': os.getpid(), 'proc_start': owner.start, 'submitting_session': '', 'what': 'Hana GPU nextest',
+                'worktree': str(self.root), 'since': datetime.now(UTC).isoformat(), 'remote_host': 'hana-gpu',
+                'gpu_region': region})
+        now = int(self.fake.clock())
+        reservation = ledger.GateReservation('earlier-attempt', now, now + 600, Decimal('.18'), Decimal(0),
+            region=held_region, instance_type=size, mode='gpu-size-trial', trial=ledger.GateTrialBudget(earlier, Decimal(6)))
+        self.assertIsInstance(self.book.reserve_gate(self.settings, reservation), ledger.GateReserved)
+        self.book.resolve_gate(reservation.attempt, ledger.GateRunning('i-earlier'))
+        args = ['--directory', str(self.state), '--settings', str(self.settings), '--assigned']
+        with (trial.regional_gpu_controller(self.state / 'gpu-size-trial', earlier),
+              mock.patch.object(cloud_gate, 'GateWorker', return_value=self.worker.gates),
+              mock.patch.object(trial, 'gate_deployment', return_value=self.deployment),
+              redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors):
+            self.assertEqual(trial.online_main(['--worker', str(self.folder), *args]), 0, errors.getvalue())
+            self.assertEqual(trial.online_main(['--cleanup', str(self.folder), *args]), 0, errors.getvalue())
+        self.assertEqual(trial.read_json(paths.claims / f'{claim}.json')['gpu_region'], free_region)
+        self.assertEqual(trial.read_json(paths.claims / f'{earlier}.json')['gpu_region'], held_region)
+        self.assertEqual([row[:3] for row in self.fake.launch_requests], [(free_region, size, free_region + 'a')])
+        first, second = self.book.read_snapshot().gate_reservations
+        self.assertEqual(first.state, ledger.GateRunning('i-earlier'))
+        self.assertIsInstance(second.state, ledger.GateTerminated)
+
     def test_assigned_nextest_refuses_an_unconfirmed_cleanup_without_a_result(self) -> None:
         self.fake.lose_nextest_result = True
         with (redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors,

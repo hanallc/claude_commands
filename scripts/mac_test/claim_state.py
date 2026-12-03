@@ -346,6 +346,7 @@ class RemoteJobClaim(ClaimOwnerRecord):
     cleanup_previous_proc_start: NotRequired[str]
     instance_generation: NotRequired[str]
     slot: NotRequired[Literal[1]]  # The Hana adapter still writes this field.
+    gpu_region: NotRequired[str]  # An empty string reserves a GPU claim before region selection.
     replaced_reservation: NotRequired[ReplacedMacReservation]
 
 
@@ -938,6 +939,8 @@ def decode_run(values: dict[str, object], path: Path, *, moved_from_claim: bool 
         slot = values.get('slot')
         if type(slot) is int and slot == 1:
             remote['slot'] = 1
+    if "gpu_region" in values:
+        remote["gpu_region"] = required_string(values, "gpu_region", path)
     if "cleanup_pending" in values:
         if values["cleanup_pending"] is not True:
             raise StateReadError(f"{path} has an invalid cleanup_pending")
