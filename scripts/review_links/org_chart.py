@@ -1,7 +1,7 @@
 """Show the org chart view of the Studio and one queue for each person (List 1103).
 
 Each producer has a column. Its showrunners are under it, and their units are under them.
-A showrunner with units of two producers shows under each one, with only the units of that producer.
+A showrunner shows under each producer of its units, with only the units of that producer.
 The count of a person is its own queue: Working, Queued and New. A click opens the queue under the chart.
 """
 from __future__ import annotations
@@ -9,15 +9,17 @@ from __future__ import annotations
 import html
 import json
 import re
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+from functools import cache
 from pathlib import Path
 from typing import Literal, TypedDict, cast
 
+from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
-from scripts.production import producer_map, staff, the_list
+from scripts.production import investigation, producer_map, staff, the_list
 from scripts.review_links import change_page, list_page, page_frame, review_actions, staff_names, studio_page
 
 QUEUE_ACTIONS = frozenset(("queue-bottom", "queue-top", "queue-move", "queue-start"))
@@ -62,7 +64,7 @@ class Team:
 
 
 class NoProducer(Enum):
-    """morty, Dec 1: a member with no producer shows in one last column, so that it is not hidden."""
+    """The last column holds teams without a producer."""
 
     COLUMN = "No producer"
 
@@ -81,29 +83,34 @@ def _team_rank(team: Team) -> tuple[int, str]:
     return _rank(team.lead)
 
 
-def chart(members: staff.StaffSnapshot, counts: Mapping[str, int], owners: Collection[str]) -> tuple[Column, ...]:
-    """Place each showrunner under the producer of its own row and under the producer of each shown unit.
+def chart(members: staff.StaffSnapshot, item_count: Callable[[staff.StaffId], int]) -> tuple[Column, ...]:
+    """Show all active units, including units with empty queues.
 
-    A unit shows when it owns an open item (morty, Dec 1). The columns go in the order of the producer tabs.
+    Show a team under No producer if it has a unit there or has no producer column.
     """
     producers = {row.id: row for row in staff.active(members, "producer")
                  if not isinstance(row.retirement, staff.RetiredProducer)}
+    map_rows = {key.lower(): value.lower() for key, value in conf.read_or_repository(producer_map.STEM).values().items()}
 
     def person(row: staff.StaffRow) -> Person:
-        return Person(row, counts.get(row.id, 0))
+        return Person(row, item_count(row.id))
 
     def producer_of(identity: staff.StaffId) -> staff.StaffId | NoProducer:
-        found = producer_map.producer_for(identity, members)
-        if isinstance(found, producer_map.MappedProducer) and found.producer.id in producers:
-            return found.producer.id
+        # Use the nearest assignment, even if its producer no longer has a column.
+        for candidate in investigation.owner_chain(identity, members):
+            row = members.by_id(candidate)
+            if row is None:
+                continue
+            target = row.id if row.kind == "producer" else map_rows.get(candidate.lower())
+            if target is not None:
+                mapped = staff.StaffId(target)
+                return mapped if mapped in producers else NoProducer.COLUMN
         return NoProducer.COLUMN
 
     leads = list(staff.active(members, "showrunner"))
     shown_leads = {row.id for row in leads}
     units: dict[staff.StaffId, dict[staff.StaffId | NoProducer, list[Person]]] = {}
     for unit in staff.active(members, "unit"):
-        if unit.id not in owners:
-            continue
         lead = producer_map.showrunner_of(unit, members)
         if lead.id not in shown_leads:
             leads.append(unit)  # A unit with no active showrunner stands at the showrunner level.
@@ -112,8 +119,11 @@ def chart(members: staff.StaffSnapshot, counts: Mapping[str, int], owners: Colle
     teams: dict[staff.StaffId | NoProducer, list[Team]] = {}
     for lead in leads:
         groups = units.get(lead.id, {})
-        for key in dict.fromkeys((producer_of(lead.id), *groups)):
-            teams.setdefault(key, []).append(Team(person(lead), tuple(sorted(groups.get(key, ()), key=_rank))))
+        own_producer = producer_of(lead.id)
+        if own_producer is not NoProducer.COLUMN or not groups:
+            groups.setdefault(own_producer, [])
+        for key, members_in_column in groups.items():
+            teams.setdefault(key, []).append(Team(person(lead), tuple(sorted(members_in_column, key=_rank))))
     # morty, Dec 1 17:45: the columns use the order of the producer tabs of the List view.
     columns = [Column(person(row), tuple(sorted(teams.get(identity, ()), key=_team_rank)))
                for identity, row in sorted(producers.items(), key=lambda pair: list_page.staff_order(members, pair[0]))]
@@ -258,35 +268,30 @@ def queue_html(person: staff.StaffRow, queue: OwnerQueue, context: QueueContext,
     return (f'<div class="org-queue" data-org-owner="{html.escape(person.id, quote=True)}">{head}{parts}</div>')
 
 
-def queues(items: Iterable[the_list.ListItem], owners: Iterable[str],
-           members: staff.StaffSnapshot) -> dict[str, OwnerQueue]:
-    """Read each owner's queue in the Phase 1 read format."""
-    mine: dict[str, list[the_list.ListItem]] = {}
-    for item in items:
-        mine.setdefault(str(item.owner), []).append(item)
-    found: dict[str, OwnerQueue] = {}
-    for owner in owners:
-        identity = staff.StaffId(owner)
-        rows = the_list.owner_queue(identity, mine.get(owner, ()), members)
-        found[owner] = cast(OwnerQueue, json.loads(the_list.queue_json(identity, rows)))
-    return found
-
-
 def fragment(root: Path, open_id: str) -> str:
     """Read the List once and render the chart, and the queue of the open person when one is open."""
     members = staff.snapshot()
     names = staff_names.StaffNames(members)
     entries = list_page.records()
-    owners = {str(entry.item.owner) for entry in entries}
-    everyone = people(chart(members, {}, owners))
-    read = queues((entry.item for entry in entries), everyone, members)
-    columns = chart(members, {owner: len(queue["items"]) for owner, queue in read.items()}, owners)
+    by_owner: dict[str, list[the_list.ListItem]] = {}
+    for entry in entries:
+        by_owner.setdefault(str(entry.item.owner), []).append(entry.item)
+
+    @cache
+    def queue(owner: staff.StaffId) -> tuple[the_list.QueueRow, ...]:
+        items = by_owner.get(owner)
+        return the_list.owner_queue(owner, items, members) if items else ()
+
+    columns = chart(members, lambda owner: len(queue(owner)))
     pictures = studio_page.avatar_root()
     body = chart_html(columns, names, open_id, pictures)
-    if (person := everyone.get(open_id)) is not None:
+    if open_id and (person := people(columns).get(open_id)) is not None:
         context = QueueContext({entry.item.id: entry for entry in entries}, names, members, list_page.form_secret(root),
                                the_list.now().astimezone(user_zone()))
-        body += queue_html(person, read[open_id], context, pictures)
+        rows = queue(person.id)
+        read: OwnerQueue = (cast(OwnerQueue, json.loads(the_list.queue_json(person.id, rows)))
+                            if rows else {"owner": person.id, "items": []})
+        body += queue_html(person, read, context, pictures)
     return body
 
 

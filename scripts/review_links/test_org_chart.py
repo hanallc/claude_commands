@@ -11,7 +11,7 @@ from typing import override
 from urllib.parse import urlencode
 
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import staff, the_list
+from scripts.production import queue_order, staff, the_list
 from scripts.review_links import change_page, list_page, org_chart, review_actions, staff_names
 from scripts.review_links.list_page_test_support import DWIGHT, MORTY, NOW, OTHER, OWNER, ListPageFixture
 
@@ -33,6 +33,7 @@ MEMBERS = staff.StaffSnapshot((MORTY, DWIGHT, OWNER, OTHER, WRAPPED, ALPHA, BETA
 # sdlc reports to morty, and so do its units; beta reports to dwight. builds has no producer.
 # solo has no producer, and its showrunner is wrapped.
 MAP = f"{OWNER.id} = {MORTY.id}\n{BETA.id} = {DWIGHT.id}\n"
+SPLIT_MAP = f"{ALPHA.id} = {MORTY.id}\n{BETA.id} = {DWIGHT.id}\n{DELTA.id} = {MORTY.id}\n"
 
 
 def shape(columns: tuple[org_chart.Column, ...]) -> list[tuple[str, list[tuple[str, int, list[tuple[str, int]]]]]]:
@@ -68,43 +69,51 @@ class OrgChartTests(ListPageFixture):
                                                       action=action, words=words, until="")))
 
     def rows(self, owner: staff.StaffRow) -> list[tuple[str, str, int | None]]:
-        read = org_chart.queues((entry.item for entry in list_page.records()), [owner.id], staff.snapshot())[owner.id]
-        return [(row["id"], row["state"], row["place"]) for row in read["items"]]
+        rows = the_list.owner_queue(owner.id, (entry.item for entry in list_page.records()), staff.snapshot())
+        return [(row.item.id, row.part.value, row.place) for row in rows]
 
     def test_chart_places_each_person_under_the_producer_of_the_map(self) -> None:
-        counts: dict[str, int] = {ALPHA.id: 1, BETA.id: 2, DELTA.id: 3, OWNER.id: 4, SOLO.id: 1}
-        owners: set[str] = {ALPHA.id, BETA.id, DELTA.id, SOLO.id}
-        self.assertEqual(shape(org_chart.chart(MEMBERS, counts, owners)), [
+        counts = Counter({ALPHA.id: 1, BETA.id: 2, DELTA.id: 3, OWNER.id: 4, SOLO.id: 1})
+        self.assertEqual(shape(org_chart.chart(MEMBERS, counts.__getitem__)), [
             # sdlc shows under each producer of its units, with only the units of that producer.
             ("dwight", [("sdlc", 4, [("beta", 2)])]),
-            ("morty", [("sdlc", 4, [("delta", 3), ("alpha", 1)])]),
+            ("morty", [("sdlc", 4, [("delta", 3), ("alpha", 1), ("gamma", 0)])]),
             # morty, Dec 1: a member with no producer shows in one last column.
             # A unit with no active showrunner stands at the showrunner level.
             ("No producer", [("solo", 1, []), ("builds", 0, [])]),
         ])
 
-    def test_chart_shows_a_unit_only_when_it_owns_an_open_item(self) -> None:
-        columns = org_chart.chart(MEMBERS, {}, {ALPHA.id})
-        self.assertEqual(sorted(org_chart.people(columns)), sorted(
-            str(row.id) for row in (MORTY, DWIGHT, OWNER, OTHER, ALPHA)))
-        self.assertEqual(shape(columns)[-1], ("No producer", [("builds", 0, [])]))
+    def test_chart_places_unmapped_showrunner_under_both_unit_producers(self) -> None:
+        _ = (self.root / "config" / "producer_map.conf").write_text(SPLIT_MAP + f"{GAMMA.id} = {MORTY.id}\n")
+        self.assertEqual(shape(org_chart.chart(MEMBERS, lambda _: 0)), [
+            ("dwight", [("sdlc", 0, [("beta", 0)])]),
+            ("morty", [("sdlc", 0, [("alpha", 0), ("delta", 0), ("gamma", 0)])]),
+            ("No producer", [("builds", 0, []), ("solo", 0, [])]),
+        ])
+
+    def test_chart_places_showrunner_with_unmapped_unit_under_no_producer(self) -> None:
+        _ = (self.root / "config" / "producer_map.conf").write_text(SPLIT_MAP)
+        self.assertEqual(shape(org_chart.chart(MEMBERS, lambda _: 0)), [
+            ("dwight", [("sdlc", 0, [("beta", 0)])]),
+            ("morty", [("sdlc", 0, [("alpha", 0), ("delta", 0)])]),
+            ("No producer", [("builds", 0, []), ("sdlc", 0, [("gamma", 0)]), ("solo", 0, [])]),
+        ])
 
     def test_chart_has_no_empty_no_producer_column(self) -> None:
-        _ = (self.root / "config" / "producer_map.conf").write_text(MAP + f"{OTHER.id} = {DWIGHT.id}\n")
-        self.assertEqual([name for name, _ in shape(org_chart.chart(MEMBERS, {}, ()))], ["dwight", "morty"])
+        _ = (self.root / "config" / "producer_map.conf").write_text(
+            MAP + f"{OTHER.id} = {DWIGHT.id}\n{SOLO.id} = {MORTY.id}\n")
+        self.assertEqual([name for name, _ in shape(org_chart.chart(MEMBERS, lambda _: 0))], ["dwight", "morty"])
 
     def test_chart_columns_follow_the_producer_tabs(self) -> None:
         # morty, Dec 1 17:45: the same order as the producer tabs of the List view, not the size of a column.
         renamed = replace(MORTY, name="Alice")
         members = staff.StaffSnapshot(tuple(renamed if row.id == MORTY.id else row for row in MEMBERS.rows))
-        owners: set[str] = {ALPHA.id, BETA.id, DELTA.id}
         tabs = [chip.label_html for chip in list_page.staff_chips(members, (DWIGHT.id, MORTY.id), Counter())[1:]]
         self.assertEqual(tabs, ["Alice", "dwight"])
-        self.assertEqual([name for name, _ in shape(org_chart.chart(members, {}, owners))], [*tabs, "No producer"])
+        self.assertEqual([name for name, _ in shape(org_chart.chart(members, lambda _: 0))], [*tabs, "No producer"])
 
     def test_chart_html_marks_the_open_person_and_zero_counts(self) -> None:
-        counts: dict[str, int] = {ALPHA.id: 2}
-        columns = org_chart.chart(MEMBERS, counts, {ALPHA.id})
+        columns = org_chart.chart(MEMBERS, lambda owner: 2 if owner == ALPHA.id else 0)
         markup = org_chart.chart_html(columns, staff_names.StaffNames(MEMBERS), ALPHA.id, self.root / "avatars")
         self.assertRegex(markup, rf'class="org-node org-unit" data-org-person="{ALPHA.id}" aria-expanded="true"')
         self.assertRegex(markup, rf'data-org-person="{OWNER.id}" aria-expanded="false"')
@@ -168,3 +177,12 @@ class OrgChartTests(ListPageFixture):
         markup = org_chart.queue_html(OTHER, {"owner": OTHER.id, "items": []}, context, Path(self.root / "avatars"))
         self.assertIn('<p class="org-empty">The queue is empty.</p>', markup)
         self.assertIn("<small>0 items</small>", markup)
+
+    def test_fragment_ignores_leftover_queue_order_for_unit_with_no_items(self) -> None:
+        path = queue_order.path(GAMMA.id)
+        path.parent.mkdir(parents=True)
+        _ = path.write_text('{"items":{}}\n')
+        markup = org_chart.fragment(self.root / "reviews", GAMMA.id)
+        self.assertIn(f'data-org-person="{GAMMA.id}" aria-expanded="true"', markup)
+        self.assertIn(f'data-org-owner="{GAMMA.id}"', markup)
+        self.assertIn("The queue is empty.", markup)

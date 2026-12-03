@@ -3192,9 +3192,10 @@ It reads the chart again at each Studio refresh, but not while a drag or a save 
 - Each active producer has a column with its picture and the count of its own queue.
 - Columns go in the order of the producer tabs of the List view (`list_page.staff_order`): by the shown name.
 - `producer_map.producer_for` gives the producer of each showrunner and unit. The page adds no map row.
-- A showrunner shows under its own producer. It also shows under the producer of each of its shown units, with only the units of that producer.
-- A unit shows only when it owns an open item. A unit with no active showrunner stands at the showrunner level.
-- A member with no producer shows in one last column, **No producer**. The column shows only when it has a member.
+- A showrunner shows under its own producer and under each producer of its units. Each column shows only the units of that producer.
+- Each active unit shows, including units with empty queues. A unit with no active showrunner stands at the showrunner level.
+- The last column is **No producer**. A showrunner with a unit that has no producer shows there. A showrunner with no producer column also shows there.
+- A unit with no producer and no active showrunner also shows there. The column shows only when it has a member.
 - The count of a person is the count of its queue: Working, Queued and New. People go by count, then by name.
 
 A click on a person opens its queue under the chart. A second click or the fold button closes it.
