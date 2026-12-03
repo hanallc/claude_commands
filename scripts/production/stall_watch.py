@@ -396,21 +396,14 @@ def read_busy_pane_worker_parents(parents: tuple[staff.StaffRow, ...], record: s
         if any(worker_panes.worker_state(observed) == "busy" for observed in workers)))
 
 
-def has_live_detached_worker_run(parent: staff.StaffRow, run: unit_lookup.HeldRun,
-                                record: staff.StaffSnapshot) -> bool:
-    """Check detached work for the director's staff workers in its unfinished run."""
-    workers = record.find(kind="worker", parent=parent.id)
-    if not workers:
-        return False
-    directory = run.folder / "detached_runs"
+def has_live_detached_run(parent: staff.StaffRow, run: unit_lookup.HeldRun,
+                          record: staff.StaffSnapshot) -> bool:
+    """Check detached work for the director and its workers in the unfinished run."""
+    owners = (parent, *record.find(kind="worker", parent=parent.id))
+    directory = run.folder / detached_runs.DETACHED_RUNS_DIR
     try:
-        try:
-            # Path.glob suppresses folder errors in live_runs.
-            with os.scandir(directory):
-                pass
-        except FileNotFoundError:
-            return False
-        return any(detached_runs.live_runs(directory, worker.name) for worker in workers)
+        return bool(detached_runs.live_runs_for_owners(
+            directory, frozenset(owner.name for owner in owners), frozenset(owner.id for owner in owners)))
     except (OSError, ValueError) as error:
         print(f"stall-watch: detached runs: {parent.name}: {' '.join(str(error).splitlines())}", file=sys.stderr)
     return False
@@ -1605,7 +1598,7 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
                     busy_pane_workers = read_busy_pane_worker_parents(pane_worker_parents, record)
                 running_work = row.id in busy_pane_workers.ids
             if not running_work:
-                running_work = has_live_detached_worker_run(row, run, record)
+                running_work = has_live_detached_run(row, run, record)
             if running_work or (stretch["reported_status"] and last != stretch["reported_status"]):
                 stretch = Stretch(pane_hash=hashlib.sha256(pane.encode()).hexdigest(), since=now,
                                   bump_sent=False, tell_sent=False, reported_status="")

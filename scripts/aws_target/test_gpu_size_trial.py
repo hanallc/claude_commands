@@ -2088,8 +2088,11 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.fake.live_prices = {(first, size): Decimal('.2'), (second, size): Decimal('.4')}
         upload = self.worker.artifacts
         for changes, refusal in (('price', 'above the cap'), ('usage', 'available Spot quota'),
-                                 ('cost', 'LIST, root disk, and IPv4 cost $0.05886')):
+                                 ('cost', 'LIST, root disk, and IPv4 cost $0.05484')):
             with self.subTest(changes=changes):
+                if changes == 'cost':
+                    override_fixture_settings(conf.path('cloud_gate'), 'gpu_size_trial_box_extra_usd=0.05')
+
                 def change_offer(folder: Path, online: dict[str, object]) -> None:
                     self.assertEqual(online['region'], second)
                     upload(folder, online)
@@ -2165,7 +2168,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
 
         self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT, errors)
-        self.assertIn('LIST, root disk, and IPv4 cost $0.05886 exceeds the $0.05 allowance', errors)
+        self.assertIn('LIST, root disk, and IPv4 cost $0.05484 exceeds the $0.05 allowance', errors)
         self.assertEqual(self.fake.launches, [])
         self.assertFalse(self.book.read_snapshot().gate_reservations)
 
@@ -2177,10 +2180,11 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             for row, region in zip(ledger.rows(self.deployment, 'regions'), (ohio, frankfurt))
         ]
         self.fake.quotas = {ohio: 8, frankfurt: 8}
-        for gp3_rate, frankfurt_spot in ((0.0952, '.20'), (0.088, '.439')):
+        for gp3_rate, frankfurt_spot, allowance in ((0.0952, '.20', '0.05'), (0.088, '.439', '0.055')):
             with self.subTest(gp3_rate=gp3_rate, frankfurt_spot=frankfurt_spot):
                 override_fixture_settings(conf.path('cloud_gate'),
                     'spot_candidate_regions=eu-central-1 us-east-2\n'
+                    + f'gpu_size_trial_box_extra_usd={allowance}\n'
                     + 'gpu_size_trial_gp3_usd_per_gib_month_by_region=' + json.dumps({frankfurt: gp3_rate}) + '\n')
                 self.fake.live_prices = {(ohio, size): Decimal('.44'), (frankfurt, size): Decimal(frankfurt_spot)}
 
@@ -2193,24 +2197,29 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
 
     def test_hana_offer_selector_names_selection_and_no_eligible_offer(self) -> None:
         size = 'g6.2xlarge'
-        self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
+        spot_price = Decimal('.44')
+        self.fake.live_prices = {(self.fake.region, size): spot_price}
         prices = {size: Decimal('.98')}
 
-        def select(offers: dict[str, Decimal], excluded_regions: Sequence[str] = ()
+        def select(offers: dict[str, Decimal], excluded_regions: Sequence[str] = (), *, allowance: str = '.055'
                    ) -> trial.EligibleHanaGpuOffer | trial.NoEligibleHanaGpuOffer:
             ranked = self.worker.select_nextest_offer(self.deployment, offers, lifetime_minutes=90, root_gib=100,
-                extra_allowance=Decimal('.055'),
+                extra_allowance=Decimal(allowance),
                 request=trial.HanaGpuRequest(('--test', 'shader_variants'), (size,)))
             if isinstance(ranked, trial.NoEligibleHanaGpuOffer):
                 return ranked
             return trial.next_hana_gpu_offer(ranked, excluded_regions=excluded_regions)
 
-        selected = select(prices)
-        self.assertIsInstance(selected, trial.EligibleHanaGpuOffer)
-        assert isinstance(selected, trial.EligibleHanaGpuOffer)
-        self.assertEqual(selected.region, self.fake.region)
-        self.assertEqual(selected.instance_type, size)
-        self.assertEqual(selected.zone, self.fake.region + 'a')
+        for allowance in ('.055', '.05'):
+            with self.subTest(allowance=allowance):
+                selected = select(prices, allowance=allowance)
+                self.assertIsInstance(selected, trial.EligibleHanaGpuOffer)
+                assert isinstance(selected, trial.EligibleHanaGpuOffer)
+                self.assertEqual(selected.region, self.fake.region)
+                self.assertEqual(selected.instance_type, size)
+                self.assertEqual(selected.zone, self.fake.region + 'a')
+                spot_cost = spot_price * 157 / 60
+                self.assertEqual(f'{selected.estimated_total_usd - spot_cost:.5f}', '0.04757')
         self.assertIsInstance(select(prices, [self.fake.region]), trial.NoEligibleHanaGpuOffer)
         self.assertIsInstance(select({}), trial.NoEligibleHanaGpuOffer)
 
@@ -2258,12 +2267,14 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         }
         cheapest, next_zone, next_type = (first, zone_a), (first, zone_b), (second, zone_a)
         refusal = 'An error occurred (InsufficientInstanceCapacity) when calling the RunInstances operation: fixture'
+        upload = self.worker.artifacts
         cases = (
-            ('next zone', (cheapest,), (next_zone,)),
-            ('next type', (cheapest, next_zone), (next_type,)),
-            ('no offer left', (cheapest, next_zone, next_type), ()),
+            ('next zone', (cheapest,), (next_zone,), 0),
+            ('next type', (cheapest, next_zone), (next_type,), 0),
+            ('no offer left', (cheapest, next_zone, next_type), (), 0),
+            ('shorter poll window', (cheapest,), (next_zone,), 600),
         )
-        for name, refused_offers, launched_offers in cases:
+        for name, refused_offers, launched_offers, retry_delay in cases:
             with self.subTest(case=name):
                 self.fake.objects.clear()
                 self.fake.launch_errors.clear()
@@ -2274,7 +2285,15 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 event_start = len(self.fake.events)
                 uploads = self.fake.events.count('put-object')
 
-                code, _, errors = self.nextest_cli((first, second), ('--test', 'shader_variants'))
+                def upload_after_refusal(folder: Path, online: dict[str, object]) -> None:
+                    upload(folder, online)
+                    if retry_delay and online['selected_zone'] == zone_b:
+                        self.fake.pause(retry_delay)
+                        override_fixture_settings(conf.path('cloud_gate'),
+                            'gpu_size_trial_gp3_usd_per_gib_month_by_region=' + json.dumps({region: 0.111}))
+
+                with mock.patch.object(self.worker, 'artifacts', new=upload_after_refusal):
+                    code, _, errors = self.nextest_cli((first, second), ('--test', 'shader_variants'))
 
                 self.assertEqual(code, 0 if launched_offers else trial.NEXTEST_INFRASTRUCTURE_EXIT, errors)
                 requests = self.fake.launch_requests[request_start:]
@@ -2293,6 +2312,13 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                     self.assertIsInstance(booking.state, ledger.GateAbsent)
                 for booking in bookings[len(refused_offers):]:
                     self.assertIsInstance(booking.state, ledger.GateTerminated)
+                if retry_delay:
+                    refused, launched = bookings
+                    self.assertEqual(launched.expires, refused.expires)
+                    trial_id = ledger.text(self.fake.manifest, 'trial')
+                    box = trial.gpu_box(trial.trial_root() / trial_id, trial_id, launched.instance_type, launched.attempt)
+                    request = trial.read_json(box / 'request.json')
+                    self.assertEqual(ledger.instant(request, 'stop_at') - ledger.instant(request, 'started'), 80 * 60)
                 if not launched_offers:
                     self.assertIn('No Hana GPU Spot offer has capacity', errors)
                     for size, zone in refused_offers:
