@@ -1476,6 +1476,26 @@ def assigned_gpu_cleanup_confirmed(trial: str, *, holder_ended: bool = False,
         return False
 
 
+def settled_gpu_attempt_never_booked(trial: str) -> bool:
+    """Check the provider records after the queue confirms the exact attempt closed."""
+    paths = gpu_claim_paths()
+    directory = target_config.ssh_target_state_directory('aws')
+    with paths.lock.open('rb') as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+        # The worker must mark the claim under this lock before it can book a box.
+        if any(held.record['claim_id'] == trial for held in claim_state.read_claims(paths)):
+            return False
+        try:
+            return not _read_assigned_gpu_bookings(directory, trial)
+        except ledger.LedgerUnavailable:
+            # A closed attempt can precede the first booking in the ledger.
+            try:
+                _ = ledger.CostLedger(directory).path.lstat()
+            except FileNotFoundError:
+                return True
+            return False
+
+
 def request_assigned_gpu_cleanup(trial: str) -> None:
     """Request reconciliation for a retained GPU claim without waiting for cleanup."""
     try:

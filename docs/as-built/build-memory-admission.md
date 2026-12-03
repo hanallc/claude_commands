@@ -2541,8 +2541,9 @@ A running Verify step on the Mac or Hana GPU uses the local Verify owner in `own
 The server checks the owner's existing stop route before it offers Kill.
 Verify forwards TERM to the Mac offload or stops the assigned Hana GPU service.
 Kill saves the exact provider claim with the action.
-After the local run ends, Kill shows **Stop unconfirmed** until the GPU trial has a cleanup record or the Mac claim is released.
+After the local run ends, Kill shows **Stop unconfirmed** until it confirms the GPU attempt ended or the Mac claim was released.
 For the exact GPU trial, Kill accepts its cleanup receipt or a ledger that records closure for all its bookings.
+Kill also accepts an exact closed GPU assignment when the provider has no claim or booking for the attempt.
 Kill sends the notice after it confirms the stop.
 The confirmation shows the row, process tree, progress, and recorded caller.
 The server identifies the caller from the recorded session ID and the current staff record.

@@ -1122,10 +1122,17 @@ def remote_claim_ended(claim: placement.ProviderClaimReference) -> bool:
     """Confirm that the exact GPU trial or Mac claim has ended."""
     try:
         if (claim.target, claim.provider) == ("hana-gpu", "ssh"):
-            from scripts.aws_target.gpu_size_trial import assigned_gpu_cleanup_confirmed
+            from scripts.aws_target.gpu_size_trial import assigned_gpu_cleanup_confirmed, settled_gpu_attempt_never_booked
 
             trial = execution_identity.assigned_claim_id(claim.episode, claim.attempt)
-            return trial == claim.claim_id and assigned_gpu_cleanup_confirmed(trial, require_cleanup_record=True)
+            if trial != claim.claim_id:
+                return False
+            if assigned_gpu_cleanup_confirmed(trial, require_cleanup_record=True):
+                return True
+            status = admission_client.placement_status(claim.episode, claim.attempt).status
+            return (isinstance(status, admission_wire.KnownPlacementStatus) and status.claim == claim
+                    and placement.assigned_claim_reference(status.assignment) == claim
+                    and isinstance(status.state, placement.ClosedAssignment) and settled_gpu_attempt_never_booked(trial))
         if (claim.target, claim.provider) == ("mac", "mac"):
             paths = claim_state.state_paths()
             identity = claim_state.ClaimIdentity(claim.claim_id, claim.episode, claim.attempt)
@@ -1135,7 +1142,7 @@ def remote_claim_ended(claim: placement.ProviderClaimReference) -> bool:
                 claims = (*claim_state.read_claims(paths), *claim_state.read_lost_mac_fences(paths))
                 return (not claim_state.pending_start_exists(paths, identity)
                         and all(claim_state.claim_identity(held.record) != identity for held in claims))
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError, admission_wire.AdmissionUnavailable):
         return False
     return False
 

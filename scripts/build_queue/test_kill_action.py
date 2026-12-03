@@ -29,6 +29,7 @@ from zoneinfo import ZoneInfo
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.aws_target import cloud_gate, gpu_size_trial, ledger
 from scripts.aws_target.ledger_test_support import install_aws_fixture_settings
+from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue import admission_client, admission_records as records, admission_wire
 from scripts.build_queue import execution_identity, kill_action, placement
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob, VerifyCall
@@ -1171,16 +1172,18 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
     def test_remote_verify_kill_stops_its_copies_run(self) -> None:
         caller = staff.StaffRow(staff.StaffId("stable-id"), "unit", "report", staff.StaffRoot(),
                                 current_session=staff.StaffId("session"))
-        for machine in ("hana-gpu", "mac"):
-            with self.subTest(machine=machine):
+        for machine, booked in (("hana-gpu", True), ("hana-gpu", False), ("mac", False)):
+            case_root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.root)))
+            with self.subTest(machine=machine, booked=booked), patch.object(self, "root", case_root):
                 copies = self.gate_run("verify.sh", detached=machine == "mac")
                 processes = memory_admit.process_table(kill_action.PROC)
                 child, = (pid for pid, process in processes.items()
                           if process.parent == copies.pid and kill_action.program(pid, processes) == "verify.sh")
                 run = LiveBuildRun(child, processes[child].start, 0)
                 start = captured_reading().explanation.now - 30
+                scope = claim_state.WHOLE_MAC if machine == "mac" else claim_state.RepositoryScope("hana")
                 claim = placement.ProviderClaimReference(
-                    "mac" if machine == "mac" else "ssh", machine, claim_state.WHOLE_MAC,
+                    "mac" if machine == "mac" else "ssh", machine, scope,
                     execution_identity.assigned_claim_id("episode", "attempt"), "episode", "attempt")
                 step = replace(self.gate_step(run), step="nextest", job=StepJob("test"),
                                assignment_target=machine, assignment_host=machine, started_at=start,
@@ -1192,12 +1195,16 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                 paths = claim_state.StatePaths(self.root / "mac-claims")
                 paths.directory.mkdir(exist_ok=True)
                 paths.lock.touch()
-                if machine == "mac":
-                    _ = paths.run.write_text(json.dumps({
+                gpu_paths = claim_state.StatePaths(self.root / "hana-gpu", "hana-gpu", platform="linux")
+                gpu_paths.directory.mkdir(exist_ok=True)
+                gpu_paths.lock.touch()
+                if not booked:
+                    claim_path = paths.run if machine == "mac" else gpu_paths.run
+                    _ = claim_path.write_text(json.dumps({
                         "claim_id": claim.claim_id, "episode": claim.episode, "attempt": claim.attempt,
-                        "remote_host": "mac", "submitting_session": "session",
-                        "pid": run.pid, "proc_start": run.start_time, "what": "hana",
-                        "worktree": str(self.root), "since": datetime.now(timezone.utc).isoformat(),
+                        "remote_host": machine, "submitting_session": "session", "pid": run.pid,
+                        "proc_start": run.start_time, "what": "hana", "worktree": str(self.root),
+                        "since": datetime.now(timezone.utc).isoformat(),
                     }))
                 expected_unit = gpu_size_trial.gpu_service_name(claim.claim_id) + ".service"
                 unit_state = process_stop.UserUnitState.LIVE
@@ -1206,9 +1213,14 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                 booking = ledger.GateReservation(
                     "fixture-box", 100, 200, Decimal(1), Decimal(1), state=ledger.GateRunning("i-fixture"),
                     trial=ledger.GateTrialBudget(claim.claim_id, Decimal(10)), region="us-east-1")
-                if machine == "hana-gpu":
+                if booked:
                     with book.transaction() as state:
                         state.gate_reservations.append(booking)
+                assignment = placement.PlacementAssignment(
+                    claim.episode, claim.attempt, placement.PlacementDestination(claim.provider, machine, machine, scope, 1),
+                    execution_identity.SourceKeyKnown("tree"), placement.SubmittingOwner("natedev", run.pid, run.start_time),
+                    OwningSession("session"), start)
+                active = admission_wire.KnownPlacementStatus(assignment, placement.CurrentAssignment(), claim)
 
                 def read_user_unit(unit: str, _timeout: float) -> process_stop.UserUnitReading:
                     self.assertEqual(unit, expected_unit)
@@ -1220,6 +1232,8 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                       patch.object(claim_state, "state_paths", return_value=paths),
                       patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(self.root)}),
                       patch.object(gpu_size_trial, "trial_root", return_value=self.root / "trials"),
+                      patch.object(admission_client, "placement_status",
+                                   return_value=admission_wire.PlacementStatusReply(active)) as read_status,
                       patch.object(process_stop, "read_user_unit", side_effect=read_user_unit),
                       patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as deliver):
                     offers, _ = actions.options(15)
@@ -1238,12 +1252,23 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                     deliver.assert_not_called()
                     unit_state = process_stop.UserUnitState.GONE
                     if machine == "hana-gpu":
+                        closed = replace(active, state=placement.ClosedAssignment("lost"))
+                        read_status.return_value = admission_wire.PlacementStatusReply(closed)
                         resumed._recover((reference,))  # pyright: ignore[reportPrivateUsage]
                         self.assertEqual(resumed._read(reference).result["stop"],  # pyright: ignore[reportPrivateUsage]
                                          kill_action.StopState.UNCONFIRMED)
                         deliver.assert_not_called()
-                        with book.transaction() as state:
-                            state.gate_reservations[0] = replace(booking, state=ledger.GateTerminated(180, "i-fixture"))
+                        if booked:
+                            with book.transaction() as state:
+                                state.gate_reservations[0] = replace(booking, state=ledger.GateTerminated(180, "i-fixture"))
+                        else:
+                            gpu_paths.run.unlink()
+                            other = replace(assignment, attempt="other")
+                            read_status.return_value = admission_wire.PlacementStatusReply(
+                                replace(closed, assignment=other, claim=placement.assigned_claim_reference(other)))
+                            resumed._recover((reference,))  # pyright: ignore[reportPrivateUsage]
+                            deliver.assert_not_called()
+                            read_status.return_value = admission_wire.PlacementStatusReply(closed)
                     if machine == "mac":
                         pending = claim_state.pending_start_path(paths,
                             claim_state.ClaimIdentity(claim.claim_id, claim.episode, claim.attempt))
@@ -1256,10 +1281,10 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                         deliver.assert_not_called()
                         pending.unlink()
                     resumed._recover((reference,))  # pyright: ignore[reportPrivateUsage]
-                    deliver.assert_called_once()
                     saved = resumed._read(reference)  # pyright: ignore[reportPrivateUsage]
                     self.assertEqual((saved.result["stop"], saved.result["delivery"]),
                                      (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
+                    deliver.assert_called_once()
 
     def test_a_verify_call_outside_copies_has_no_copies_route(self) -> None:
         run = kill_action.KillCandidate(43, "103", 43, "103", "session", "nextest", "1")
