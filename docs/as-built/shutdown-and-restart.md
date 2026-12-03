@@ -1090,8 +1090,8 @@ The record holds only rows that a restart starts:
 - `stop --all` and scoped `held-sessions` save no worker that `worker.restore` would not start.
 - `worker.not_restored` names that worker: a Codex worker in no-worker mode, or a worker with no active dispatch and no detached run.
 - `restart` removes a saved id with no staff row or a saved worker that `worker.not_restored` names.
-- A Code Mode unit never restarts, because a normal launch cannot resume it. `stop --all` saves no Code Mode unit, and `restart` removes its saved id, also for `--only`.
-- `restart --all` does not stop a Code Mode unit. It prints one anomaly line for the unit.
+- A director row marked `code_mode` converts on its first `agents restart` or `agents resume` if its saved conversation uses ordinary tools. The launcher binds a new Code Mode session to the same row. The opening prompt names the old session, its transcript, and the run folder. A conversation already in Code Mode resumes normally. An unavailable transcript prevents the takeover. The `accounts.py exec` command and terminal relaunch use plain resume.
+  The `set-code-mode` and `clear-code-mode` verbs of `staff.py` set and remove the mark.
 - The report names the removed entry and gives the reason.
 - `restart --dry-run` prints the same line with `would leave the restart record` and changes nothing.
 - Staff removal, `worker_panes.close`, and the Codex worker stop in `worker_capacity.py` remove IDs with `shutdown_record.forget`.

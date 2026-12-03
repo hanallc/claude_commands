@@ -39,7 +39,8 @@ REVIEW_PLACE_SCRIPT = review_legacy.SCRIPT + r"""function legacyReviewPlace(para
 }
 """
 ICON_NAMES = frozenset(("list-checks", "inbox", "hammer", "cloud", "server", "hard-drive", "image", "message-circle-question", "panel-left-close",
-                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell"))
+                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell",
+                        "package-check"))
 SETTINGS_ICON = ('<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
                  'stroke-width="1.8" stroke-linejoin="round"><path d="m9 3-.7 2.7-2 .9L3.8 6 2 9l1.9 1.9v2.2L2 15l1.8 3 '
                  '2.5-.6 2 .9L9 21h6l.7-2.7 2-.9 2.5.6 1.8-3-1.9-1.9v-2.2L22 9l-1.8-3-2.5.6-2-.9L15 3Z"/>'
@@ -91,7 +92,7 @@ class ConsolePage:
     items: ItemsFunction | None = None
 
 
-def read_pages() -> tuple[ConsolePage, ...]:
+def read_pages(*, fixture_paths: Mapping[str, str] | None = None) -> tuple[ConsolePage, ...]:
     """Resolve configured pages in file order without hiding unavailable entries."""
     values = conf.read("console").values()
     identities = dict.fromkeys(key.split(".")[1] for key in values
@@ -102,7 +103,12 @@ def read_pages() -> tuple[ConsolePage, ...]:
         label, icon, title, reference, items = (values.get(prefix + key, "") for key in ("label", "icon", "title", "url", "items"))
         if not label or not title or icon not in ICON_NAMES:
             raise ValueError(f"{prefix}: provide a label, title, and supported Lucide icon")
-        pages.append(ConsolePage(identity, label, icon, title, resolve(prefix + "url", reference),
+        if fixture_paths is None:
+            destination = resolve(prefix + "url", reference)
+        else:
+            path = fixture_paths.get(identity)
+            destination = AvailablePage(path) if path else UnavailablePage()
+        pages.append(ConsolePage(identity, label, icon, title, destination,
                                  resolve_items(prefix + "items", items) if items else None))
     if not pages:
         raise ValueError("console.conf has no page entries")
@@ -198,14 +204,14 @@ class NewsItemCache:
         self._interval: NewsItemInterval | NewsItemsUnread = NewsItemsUnread()
 
     def report(self, pages: tuple[ConsolePage, ...], opened: str, *,
-               read_items: Callable[[], NewsItemSets]) -> tuple[str, ...]:
+               read_items: Callable[[tuple[ConsolePage, ...]], NewsItemSets]) -> tuple[str, ...]:
         """Refresh the item sets when due and record what this tab has seen."""
         seconds = conf.read("review_links").number("page_refresh_seconds")
         with self._lock:
             interval = self._interval
             if (isinstance(interval, NewsItemsUnread) or interval.pages != pages
                     or monotonic() - interval.finished_at >= seconds):
-                item_sets = read_items()
+                item_sets = read_items(tuple(page for page in pages if page.identity != "delivered"))
                 interval = self._interval = NewsItemInterval(pages, monotonic(), item_sets)
             # Finish marking seen before a later collection can supply newer item sets.
             return _record_news(self._root, pages, opened, interval.item_sets)
@@ -213,7 +219,42 @@ class NewsItemCache:
 
 def news(root: Path, pages: tuple[ConsolePage, ...], opened: str) -> tuple[str, ...]:
     """Collect the current item sets and record what the open page has seen."""
-    return _record_news(root, pages, opened, read_news_items(root, pages))
+    item_sets = read_news_items(root, tuple(page for page in pages if page.identity != "delivered"))
+    return _record_news(root, pages, opened, item_sets)
+
+
+def _read_seen(folder: Path) -> dict[str, frozenset[str]]:
+    try:
+        stored = cast(object, json.loads((folder / SEEN_NAME).read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(stored, dict):
+        raise ValueError(f"{SEEN_NAME}: expected an object")
+    return {page: frozenset(str(key) for key in cast(list[object], keys))
+            for page, keys in cast(dict[str, object], stored).items() if isinstance(keys, list)}
+
+
+def _write_seen(folder: Path, seen: dict[str, frozenset[str]]) -> None:
+    atomic_file.write_text_atomic(folder / SEEN_NAME, json.dumps(
+        {page: sorted(keys) for page, keys in seen.items()}, indent=1) + "\n")
+
+
+def delivered_news(root: Path, items: frozenset[str]) -> frozenset[str]:
+    """Read the new rows without changing the seen record."""
+    seen = _read_seen(root / change_page.CONSOLE_FOLDER)
+    return items - seen.get("delivered", frozenset())
+
+
+def mark_delivered_seen(root: Path, shown: frozenset[str], current_items: Callable[[], frozenset[str]]) -> None:
+    """Save the shown keys that the version record still lists."""
+    folder = change_page.console_folder(root)
+    with file_lock.exclusive(folder / SEEN_LOCK):
+        seen = _read_seen(folder)
+        previous = seen.get("delivered", frozenset())
+        items = (previous | shown) & current_items()
+        if items != previous:
+            seen["delivered"] = items
+            _write_seen(folder, seen)
 
 
 def _record_news(root: Path, pages: tuple[ConsolePage, ...], opened: str,
@@ -221,28 +262,25 @@ def _record_news(root: Path, pages: tuple[ConsolePage, ...], opened: str,
     """Record the open page's items and report new items on other pages."""
     folder = change_page.console_folder(root)
     with file_lock.exclusive(folder / SEEN_LOCK):
-        try:
-            stored = cast(object, json.loads((folder / SEEN_NAME).read_text(encoding="utf-8")))
-        except FileNotFoundError:
-            stored = {}
-        if not isinstance(stored, dict):
-            raise ValueError(f"{SEEN_NAME}: expected an object")
-        seen = {page: frozenset(str(key) for key in cast(list[object], keys))
-                for page, keys in cast(dict[str, object], stored).items() if isinstance(keys, list)}
+        seen = _read_seen(folder)
+        delivered = read_news_items(root, tuple(page for page in pages if page.identity == "delivered"))
         fresh: list[str] = []
         updated = dict(seen)
         identities = {page.identity for page in pages}
         if "list" in seen and "list" not in identities and "studio" in identities:
             _ = updated.setdefault("studio", updated.pop("list"))
-        for identity, items in item_sets.items():
+        for identity, items in {**item_sets, **delivered}.items():
+            if identity == "delivered":
+                if identity != opened and items - seen.get(identity, frozenset()):
+                    fresh.append(identity)
+                continue
             # A page with no record starts from its current item keys.
             if identity == opened or identity not in updated:
                 updated[identity] = items
             elif items - updated[identity]:
                 fresh.append(identity)
         if updated != seen:
-            atomic_file.write_text_atomic(folder / SEEN_NAME, json.dumps(
-                {page: sorted(keys) for page, keys in updated.items()}, indent=1) + "\n")
+            _write_seen(folder, updated)
     return tuple(fresh)
 
 
