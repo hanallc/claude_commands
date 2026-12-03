@@ -3804,7 +3804,7 @@ sys.exit(status)
 
         cancel = shell_functions(trial.ROOT / 'scripts/direct/verify.sh',
                                  'remove_tool_folder', 'remove_tree_watch', 'stop_assigned_gpu_unit',
-                                 'cancel_tree_run', 'forward_mac_runner_signal')
+                                 'finish_hana_gpu_cost', 'cancel_tree_run', 'forward_mac_runner_signal')
         cancel += """
 after_tree_change() { return 0; }
 find_mac_runner_pid() { runner_pid=42; }

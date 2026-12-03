@@ -3072,14 +3072,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             --result-file "$MAC_RESULT_FILE" --kind "$remote_kind"
             ${GPU_RUN_FLAGS[@]+"${GPU_RUN_FLAGS[@]}"} -- "${PLACEMENT_COMMAND[@]}")
     fi
-    local runner_stdout_pid runner_stderr_pid
-    exec 74> >(
+    local runner_stdout_fd runner_stderr_fd runner_stdout_pid runner_stderr_pid
+    exec {runner_stdout_fd}> >(
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
         exec tee -a /dev/fd/9
     )
     runner_stdout_pid=${!:-}
-    exec 75> >(
-        exec 74>&-
+    exec {runner_stderr_fd}> >(
+        exec {runner_stdout_fd}>&-
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
         exec tee -a /dev/fd/9 >&2
     )
@@ -3099,10 +3099,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             VERIFY_PY_HELPER=VERIFY_MAC_ENV_PY exec_verify_live_python -c "$VERIFY_MAC_ENV_PY" "$runner" "${runner_args[@]}" \
                 3< <(printf '%s\0' "${VERIFY_MAC_ENVIRONMENT[@]}")
         fi
-    ) >&74 2>&75 74>&- 75>&- &
+    ) >&"$runner_stdout_fd" 2>&"$runner_stderr_fd" {runner_stdout_fd}>&- {runner_stderr_fd}>&- &
     MAC_RUNNER_PID=$!
     MAC_RUNNER_LAUNCHING=0
-    exec 74>&- 75>&-
+    exec {runner_stdout_fd}>&- {runner_stderr_fd}>&-
     if wait "$MAC_RUNNER_PID"; then
         runner_status=0
     else
