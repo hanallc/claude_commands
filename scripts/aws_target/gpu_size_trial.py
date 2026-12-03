@@ -17,6 +17,7 @@ from email.utils import parsedate_to_datetime
 import fcntl
 from functools import cache
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -32,7 +33,9 @@ from tempfile import TemporaryDirectory
 import time
 import tomllib
 from typing import cast, final, Literal, Protocol
+from urllib.parse import quote
 from uuid import uuid4
+from xml.etree import ElementTree
 
 from scripts.aws_target import cloud_gate, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_cli import AwsExecutor, aws_error_code, execute_command
@@ -65,6 +68,11 @@ ARCHIVE_PROFILE = 'gpu-size-trial-archive'
 NEXTEST_INFRASTRUCTURE_EXIT = 125
 NEXTEST_LOG_TAIL_CHUNK_BYTES = 64 * 1024
 GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS = 20
+HANA_ARCHIVE_NAME = 'hana-tests.tar.zst'
+HANA_ARCHIVE = 'hana_archive'
+ARCHIVE_SINGLE_PUT_BYTES = 5_000_000_000
+ARCHIVE_PART_BYTES = 128 * 1024**2
+ARCHIVE_MULTIPART_STEP = 'archive multipart'
 PENDING_END_NOTICE = 'end of the machine requested, not yet confirmed'
 SPOT_RECLAIMED_PREFIX = 'Spot reclaimed: '
 EARLIER_GPU_BOOKING_OPEN = 'An earlier GPU trial booking remains open. Complete cleanup for that run, then retry.'
@@ -138,8 +146,13 @@ class CargoStep:
     verb: str
 
 
+@dataclass(frozen=True)
+class ArchiveStep:
+    """Build the Hana workspace test archive on Standard Spot."""
+
+
 NEXTEST_STEP = NextestStep()
-type HanaGpuStep = NextestStep | CargoStep
+type HanaGpuStep = NextestStep | CargoStep | ArchiveStep
 
 
 @dataclass(frozen=True)
@@ -155,6 +168,12 @@ class HanaGpuRequest:
     def __post_init__(self) -> None:
         if not self.instance_types or len(set(self.instance_types)) != len(self.instance_types):
             raise ValueError('Supply a list of distinct Hana GPU types')
+        if isinstance(self.step, ArchiveStep):
+            if any(ledger.spot_quota_class(size) is not ledger.SpotQuotaClass.STANDARD for size in self.instance_types):
+                raise ValueError('Hana archive requires standard Spot instance types')
+            if self.arguments or self.test_environment:
+                raise ValueError('Hana archive uses the workspace and accepts no extra arguments')
+            return
         if any(ledger.spot_quota_class(size) is not self.quota_class for size in self.instance_types):
             raise ValueError('A Hana request cannot mix standard and GPU Spot types')
         if isinstance(self.step, CargoStep):
@@ -180,6 +199,7 @@ class HanaGpuRequest:
                 **({REGION_PIN: self.region.value} if isinstance(self.region, Pinned) else {}),
                 **({OUTSIDE_DAILY_LIMIT: self.daily_limit.words} if isinstance(self.daily_limit, OutsideDailyLimit) else {}),
                 **({HANA_CARGO: self.step.verb} if isinstance(self.step, CargoStep) else {}),
+                **({HANA_ARCHIVE: True} if isinstance(self.step, ArchiveStep) else {}),
                 **({HANA_TEST_ENVIRONMENT: dict(self.test_environment)} if self.test_environment else {})}
 
     def regions(self, candidates: Sequence[str]) -> tuple[str, ...]:
@@ -195,6 +215,16 @@ class HanaGpuNextestResult:
     exit_code: int
     stdout: str
     stderr: str
+
+
+@dataclass(frozen=True)
+class HanaArchiveResult(HanaGpuNextestResult):
+    archive_bytes: int
+    archive_gb: float
+    archive_minutes: float
+    archive_s3_key: str
+    archive_region: str
+    archive_upload_error: str
 
 
 def mapping(value: object) -> dict[str, object]:
@@ -285,10 +315,17 @@ def nextest_request(document: dict[str, object]) -> GpuSizeComparison | HanaGpuR
     if 'hana_nextest' not in document:
         return GPU_SIZE_COMPARISON
     request = mapping(document['hana_nextest'])
+    step: HanaGpuStep = NEXTEST_STEP
+    if HANA_CARGO in request:
+        step = CargoStep(str(request[HANA_CARGO]))
+    if HANA_ARCHIVE in request:
+        if request[HANA_ARCHIVE] is not True or HANA_CARGO in request:
+            raise ValueError('The Hana archive request has an invalid step')
+        step = ArchiveStep()
     return HanaGpuRequest(string_list(request['arguments']), string_list(request['instance_types']),
                                  saved_pin(request).region,
                                  daily_limit_scope(str(request.get(OUTSIDE_DAILY_LIMIT, ''))),
-                                 CargoStep(str(request[HANA_CARGO])) if HANA_CARGO in request else NEXTEST_STEP,
+                                 step,
                                  tuple(read_test_environment(request.get(HANA_TEST_ENVIRONMENT, {})).items()))
 
 
@@ -354,7 +391,28 @@ def nextest_result(document: dict[str, object], attempt: str, manifest: Mapping[
             raise ValueError('Cargo nextest selected no tests')
         if code == 0:
             check_nextest_pass(stdout, stderr, request.arguments)
+    if isinstance(request, HanaGpuRequest) and isinstance(request.step, ArchiveStep):
+        if 'archive' in result:
+            archive = mapping(result['archive'])
+            size = ledger.nonnegative_integer(archive, 'archive_bytes')
+            minutes = archive.get('archive_minutes')
+            key = ledger.text(archive, 'archive_s3_key')
+            region = ledger.text(archive, 'archive_region')
+            upload_error = archive.get('archive_upload_error')
+            if (isinstance(minutes, bool) or not isinstance(minutes, (float, int))
+                    or not math.isfinite(minutes) or minutes < 0 or size == 0
+                    or key != hana_archive_key(str(manifest['trial']), attempt) or not region
+                    or not isinstance(upload_error, str) or bool(code) != bool(upload_error)):
+                raise ValueError('The Hana archive result has invalid archive evidence')
+            return HanaArchiveResult(attempt, str(commit), str(tree), code, stdout, stderr,
+                                     size, size / 10**9, minutes, key, region, upload_error)
+        if code == 0:
+            raise ValueError('The Hana archive result has no archive evidence')
     return HanaGpuNextestResult(attempt, str(commit), str(tree), code, stdout, stderr)
+
+
+def hana_archive_key(trial_id: str, attempt: str) -> str:
+    return f'{GPU_TRIAL_REQUEST_PREFIX}{trial_id}/{attempt}/{HANA_ARCHIVE_NAME}'
 
 
 def required_vcpus(limits: TrialLimits) -> int:
@@ -1567,6 +1625,74 @@ def upload_gpu_progress(root: Path, links: dict[str, object], step: str, line: s
         pass
 
 
+def archive_transfer(operation: str, deadline: float, *arguments: str, body: str = '') -> str:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ValueError(operation + ': the upload reached its deadline')
+    try:
+        return subprocess.run(['curl', '--fail', '--silent', '--max-time', str(remaining), *arguments],
+                              input=body, capture_output=True, text=True, check=True, timeout=remaining).stdout
+    except subprocess.TimeoutExpired:
+        raise ValueError(operation + ': the upload reached its deadline') from None
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f'{operation}: curl exited with status {error.returncode}') from None
+    except OSError as error:
+        raise ValueError(f'{operation}: {error.strerror}') from None
+
+
+def upload_hana_archive(path: Path, size: int, links: dict[str, object]) -> None:
+    deadline = time.monotonic() + max(0, int(str(links['archive_stop_at'])) - time.time())
+    if size <= ARCHIVE_SINGLE_PUT_BYTES:
+        _ = archive_transfer('Upload the archive', deadline, '-T', str(path), str(links['archive_put']))
+        return
+
+    progress = path.with_name('progress.json')
+    write_json(progress, {'step': ARCHIVE_MULTIPART_STEP, 'at': int(time.time()), 'line': str(size)})
+    _ = archive_transfer('Request multipart links', deadline, '-T', str(progress), str(links['progress']))
+    # Leave time to publish the measurements if the worker cannot supply the links.
+    plan_deadline = min(deadline, time.monotonic() + int(str(links['archive_plan_wait_seconds'])))
+    plan_json = archive_transfer('Read multipart links', plan_deadline, '--retry', '30', '--retry-delay', '2',
+                                 '--retry-all-errors', '--retry-max-time', str(max(1, plan_deadline - time.monotonic())),
+                                 str(links['archive_plan']))
+    plan = mapping(cast(object, json.loads(plan_json)))
+    if 'error' in plan:
+        raise ValueError(str(plan['error']))
+    part_file = path.with_name('archive.part')
+    try:
+        parts = string_list(plan['parts'])
+        if len(parts) != (size + ARCHIVE_PART_BYTES - 1) // ARCHIVE_PART_BYTES:
+            raise ValueError('The archive multipart plan has the wrong number of parts')
+        completed = ElementTree.Element('CompleteMultipartUpload')
+        with path.open('rb') as archive:
+            for number, url in enumerate(parts, 1):
+                length = min(ARCHIVE_PART_BYTES, size - (number - 1) * ARCHIVE_PART_BYTES)
+                chunk = archive.read(length)
+                if len(chunk) != length:
+                    raise ValueError('The archive ended before all parts were read')
+                _ = part_file.write_bytes(chunk)
+                headers = archive_transfer(f'Upload archive part {number}', deadline, '-D', '-', '-o', '/dev/null',
+                                           '-T', str(part_file), url)
+                etag = re.search(r'^etag:[ \t]*(\S+)', headers, re.IGNORECASE | re.MULTILINE)
+                if etag is None:
+                    raise ValueError(f'Archive part {number} has no ETag')
+                part = ElementTree.SubElement(completed, 'Part')
+                ElementTree.SubElement(part, 'PartNumber').text = str(number)
+                ElementTree.SubElement(part, 'ETag').text = etag[1]
+        response = archive_transfer('Complete the archive upload', deadline, '-X', 'POST', '-H',
+                                    'Content-Type: application/xml', '--data-binary', '@-', str(plan['complete']),
+                                    body=ElementTree.tostring(completed, encoding='unicode'))
+        result = ElementTree.fromstring(response)
+        if result.tag.split('}')[-1] != 'CompleteMultipartUploadResult':
+            raise ValueError('S3 did not complete the archive upload (' + str(result.findtext('./{*}Code') or 'no code') + ')')
+    except (ValueError, OSError, KeyError, ElementTree.ParseError):
+        with suppress(ValueError, KeyError):
+            _ = archive_transfer('Abort the archive upload', time.monotonic() + 5, '-X', 'DELETE', str(plan['abort']))
+        raise
+    finally:
+        with suppress(OSError):
+            part_file.unlink(missing_ok=True)
+
+
 def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], links: dict[str, object],
                      environment: dict[str, str], *, require_hardware_vulkan: bool = True) -> dict[str, object]:
     if require_hardware_vulkan:
@@ -1574,6 +1700,7 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
     request = mapping(manifest['hana_nextest'])
     arguments = string_list(request['arguments'])
     verb = str(request.get('hana_cargo', ''))
+    is_archive = request.get(HANA_ARCHIVE) is True
     build_options = arguments[:arguments.index('--')] if '--' in arguments else arguments
     locked = [] if '--locked' in build_options or '--frozen' in build_options else ['--locked']
     offline = [] if '--offline' in build_options or '--frozen' in build_options else ['--offline']
@@ -1581,7 +1708,11 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
     target.mkdir()
     environment.update(CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS='8', NEXTEST_EXPERIMENTAL_LIBTEST_JSON='1')
     cargo = environment.get('GPU_TRIAL_CARGO', 'cargo')
-    if verb:
+    archive = root / HANA_ARCHIVE_NAME
+    if is_archive:
+        command = [cargo, 'nextest', 'archive', '--workspace', '--archive-file', str(archive), *locked, *offline,
+                   '--color', 'never']
+    elif verb:
         if verb == 'doc':
             environment['RUSTDOCFLAGS'] = '-D warnings'
         command = [cargo, verb, *locked, *offline, '--color', 'never', *arguments]
@@ -1599,6 +1730,7 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
     partial_line = b''
     with (root / 'stdout').open('w+b') as stdout, (root / 'stderr').open('w+b') as stderr:
         upload_gpu_progress(root, links, step)
+        build_start = time.monotonic()
         with subprocess.Popen(command, cwd=source, env=environment, stdout=stdout, stderr=stderr) as process:
             while True:
                 try:
@@ -1623,15 +1755,30 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
                     lines = tail.decode('utf-8', errors='replace').splitlines()
                     line = next((line.strip()[:200] for line in reversed(lines) if line.strip()), '')
                     upload_gpu_progress(root, links, step, line)
-        if status < 0:
+        build_minutes = (time.monotonic() - build_start) / 60
+        if status < 0 and not is_archive:
             raise ValueError(f'Cargo {verb or "nextest"} stopped on signal {-status}')
-        if status == 4 and not verb:
+        if status == 4 and not verb and not is_archive:
             raise ValueError('Cargo nextest selected no tests')
-        _ = stdout.seek(0)
-        _ = stderr.seek(0)
-        return {'attempt': links['attempt'], 'commit': manifest['commit'], 'tree': manifest['tree'],
-                'exit_code': status, 'stdout': stdout.read().decode('utf-8', errors='replace'),
-                'stderr': stderr.read().decode('utf-8', errors='replace')}
+        _ = stdout.seek(max(0, os.fstat(stdout.fileno()).st_size - tail_bytes) if is_archive else 0)
+        _ = stderr.seek(max(0, os.fstat(stderr.fileno()).st_size - tail_bytes) if is_archive else 0)
+        result: dict[str, object] = {'attempt': links['attempt'], 'commit': manifest['commit'], 'tree': manifest['tree'],
+            'exit_code': status if status >= 0 else 128 - status, 'stdout': stdout.read().decode('utf-8', errors='replace'),
+            'stderr': stderr.read().decode('utf-8', errors='replace')}
+    if is_archive and status == 0:
+        size = archive.stat().st_size
+        if size == 0:
+            raise ValueError('Cargo nextest made an empty archive')
+        upload_error = ''
+        try:
+            upload_hana_archive(archive, size, links)
+        except (ValueError, OSError, KeyError, ElementTree.ParseError) as error:
+            upload_error = str(error)
+            result['exit_code'] = 1
+        result['archive'] = {'archive_bytes': size, 'archive_gb': size / 10**9, 'archive_minutes': build_minutes,
+                             'archive_s3_key': links['archive_key'], 'archive_region': links['archive_region'],
+                             'archive_upload_error': upload_error}
+    return result
 
 
 GUEST = r'''
@@ -1708,13 +1855,17 @@ finally:
 def guest_program(*, require_hardware_vulkan: bool = True) -> str:
     definitions = (mapping, read_json, write_json, open_regular_input, digest, checked, hardware_vulkan, trial_environment,
                    _trial_entry, remove_trial_folder, archive_arguments, junit_config, no_publish, measure_machine, string_list,
-                   verify_hana_nextest, upload_gpu_progress, read_test_environment, run_hana_nextest)
+                   verify_hana_nextest, upload_gpu_progress, read_test_environment, archive_transfer,
+                   upload_hana_archive, run_hana_nextest)
     return ('from __future__ import annotations\n'
             + 'from pathlib import Path\nfrom collections.abc import Callable, Generator, Mapping, Sequence\n'
-            + 'from contextlib import contextmanager\n'
+            + 'from contextlib import contextmanager, suppress\nfrom xml.etree import ElementTree\n'
             + 'from typing import cast\nimport hashlib, json, os, re, shlex, shutil, subprocess, sys, tarfile, time\n'
             + f'GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS = {GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS}\n'
             + f'HANA_TEST_ENVIRONMENT = {HANA_TEST_ENVIRONMENT!r}\n'
+            + f'HANA_ARCHIVE = {HANA_ARCHIVE!r}\nHANA_ARCHIVE_NAME = {HANA_ARCHIVE_NAME!r}\n'
+            + f'ARCHIVE_SINGLE_PUT_BYTES = {ARCHIVE_SINGLE_PUT_BYTES}\nARCHIVE_PART_BYTES = {ARCHIVE_PART_BYTES}\n'
+            + f'ARCHIVE_MULTIPART_STEP = {ARCHIVE_MULTIPART_STEP!r}\n'
             + f'REQUIRE_HARDWARE_VULKAN = {require_hardware_vulkan!r}\n'
             + '\n'.join(inspect.getsource(definition) for definition in definitions) + GUEST)
 
@@ -1941,6 +2092,33 @@ def gpu_signing_key(api: AwsCli) -> s3_presign.SigningKey:
     return s3_presign.SigningKey(ledger.text(reply, 'AccessKeyId'), ledger.text(reply, 'SecretAccessKey'),
                                 str(reply.get('SessionToken', '')))
 
+
+def signed_archive_parts(bucket: str, region: str, key: str, upload_id: str, part_count: int,
+                         credentials: s3_presign.SigningKey, now: int, expires: int) -> dict[str, object]:
+    """Sign the operations for one multipart upload, including its query fields."""
+    host = f'{bucket}.s3.{region}.amazonaws.com'
+    path = '/' + quote(key, safe='/~')
+    stamp = datetime.fromtimestamp(now, UTC).strftime('%Y%m%dT%H%M%SZ')
+    scope = f'{stamp[:8]}/{region}/s3/aws4_request'
+    fields = {'X-Amz-Algorithm': 'AWS4-HMAC-SHA256', 'X-Amz-Credential': f'{credentials.access}/{scope}',
+              'X-Amz-Date': stamp, 'X-Amz-Expires': str(max(1, expires - now)), 'X-Amz-SignedHeaders': 'host',
+              'uploadId': upload_id}
+    if credentials.token:
+        fields['X-Amz-Security-Token'] = credentials.token
+    signing = ('AWS4' + credentials.secret).encode()
+    for value in (stamp[:8], region, 's3', 'aws4_request'):
+        signing = hmac.digest(signing, value.encode(), 'sha256')
+
+    def url(method: str, **query_fields: str) -> str:
+        query = '&'.join(f'{quote(name, safe="")}={quote(value, safe="")}'
+                         for name, value in sorted((fields | query_fields).items()))
+        canonical = f'{method}\n{path}\n{query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD'
+        content = f'AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{hashlib.sha256(canonical.encode()).hexdigest()}'
+        signature = hmac.new(signing, content.encode(), hashlib.sha256).hexdigest()
+        return f'https://{host}{path}?{query}&X-Amz-Signature={signature}'
+
+    return {'parts': [url('PUT', partNumber=str(number)) for number in range(1, part_count + 1)],
+            'complete': url('POST'), 'abort': url('DELETE')}
 
 @dataclass(frozen=True)
 class PricedSubnet:
@@ -2529,12 +2707,47 @@ class GpuTrialWorker:
                          cargo_home_sha256=cargo_hash)
         if isinstance(nextest_request(manifest), HanaGpuRequest):
             links['attempt'] = str(request['attempt'])
+            if 'archive_key' in request:
+                key = ledger.text(request, 'archive_key')
+                poll_seconds = cloud_gate.settings().whole('gpu_size_trial_result_poll_s')
+                links.update(archive_key=key, archive_region=bucket_region, archive_put=url('PUT', key),
+                             archive_plan=url('GET', key + '.upload.json'),
+                             archive_plan_wait_seconds=str(max(60, 2 * poll_seconds)),
+                             archive_stop_at=str(ledger.instant(request, 'stop_at') - GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS))
         else:
             links.update(archive=url('GET', prefix + '/hana-tests.tar.zst'),
                          archive_sha256=str(hashes['hana-tests.tar.zst']),
                          **{f'result-{number}': url('PUT', f'{result_prefix}/result-{number}.tar.gz')
                             for number in (1, 2)})
         return links
+
+    def offer_archive_multipart(self, box: Path, request: dict[str, object], online: dict[str, object], size: str) -> None:
+        key = ledger.text(request, 'archive_key')
+        bucket, region = ledger.text(online, 'bucket'), ledger.text(online, 'bucket_region')
+        location = ('--bucket', bucket, '--key', key)
+        api = self.gates.api
+        upload_id = ''
+        with TemporaryDirectory(prefix='archive-urls-', dir=box) as directory:
+            path = Path(directory) / 'upload.json'
+            try:
+                size_bytes = int(size)
+                part_count = (size_bytes + ARCHIVE_PART_BYTES - 1) // ARCHIVE_PART_BYTES
+                if size_bytes <= ARCHIVE_SINGLE_PUT_BYTES or part_count > 10_000:
+                    raise ValueError('The archive size is outside the multipart limits')
+                credentials = gpu_signing_key(api)
+                started = api.call('create-multipart-upload', *location, service='s3api')
+                upload_id = ledger.text(started, 'UploadId')
+                plan = signed_archive_parts(bucket, region, key, upload_id, part_count, credentials,
+                                            int(self.gates.clock()), ledger.instant(request, 'expires'))
+                write_json(path, plan)
+                self.upload(bucket, key + '.upload.json', path, GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS)
+            except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
+                if upload_id:
+                    with suppress(AwsUnavailable, OSError, subprocess.SubprocessError):
+                        _ = api.call('abort-multipart-upload', *location, '--upload-id', upload_id, service='s3api')
+                with suppress(AwsUnavailable, OSError, subprocess.SubprocessError):
+                    write_json(path, {'error': 'Prepare the archive multipart upload: ' + type(error).__name__})
+                    self.upload(bucket, key + '.upload.json', path, GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS)
 
     def open_trial_bookings(self, trial_id: str) -> list[ledger.GateReservation]:
         return [reservation for reservation in self.gates.book.read_snapshot().gate_reservations
@@ -2685,6 +2898,7 @@ class GpuTrialWorker:
         boot_minutes = cloud_gate.settings().whole('gpu_size_trial.boot_report_minutes')
         boot_deadline = started + boot_minutes * 60
         boot_report_pending = True
+        multipart_offered = False
         while True:
             poll_time = self.gates.clock()
             progress = self.read_nextest_progress(bucket, prefix + '/progress.json', box / 'progress.json')
@@ -2692,6 +2906,10 @@ class GpuTrialWorker:
                 return
             if poll_time >= stop_at:
                 break
+            if (not multipart_offered and 'archive_key' in request and isinstance(progress, GpuProgressRecord)
+                    and progress.step == ARCHIVE_MULTIPART_STEP):
+                self.offer_archive_multipart(box, request, online, progress.line)
+                multipart_offered = True
             if isinstance(progress, GpuProgressRecord) and progress.step == 'start failed':
                 raise ValueError(f'The Hana GPU box start script failed {progress.launch_offset(started)}; '
                                  + 'the worker ended it early')
@@ -3004,6 +3222,8 @@ class GpuTrialWorker:
             booked_seconds = reservation_expires - now
             request: dict[str, object] = {'attempt': attempt, 'trial': online['trial'], 'mode': 'gpu-size-trial',
                 'commit': manifest['commit'], 'instance_type': size, 'started': now, 'expires': expires, 'stop_at': stop_at}
+            if isinstance(mode, HanaGpuRequest) and isinstance(mode.step, ArchiveStep):
+                request['archive_key'] = hana_archive_key(trial_id, attempt)
             poll_window_seconds, keys_per_check = (
                 (stop_at - now, 2) if isinstance(mode, HanaGpuRequest) else (booked_seconds, 3))
             extra_cost = gpu_box_extra_cost(gate_settings, account, region, root_gib=root_gib, booked_seconds=booked_seconds,
@@ -3283,7 +3503,7 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
 
 
 def main(arguments: Sequence[str]) -> int:
-    if arguments and arguments[0] != 'nextest' and ('--worker' in arguments or '--cleanup' in arguments):
+    if arguments and arguments[0] not in ('nextest', 'archive') and ('--worker' in arguments or '--cleanup' in arguments):
         return online_main(arguments)
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument('--prepare-worker', type=Path, help=argparse.SUPPRESS)
@@ -3300,6 +3520,10 @@ def main(arguments: Sequence[str]) -> int:
     _ = nextest.add_argument('--commit', required=True)
     _ = nextest.add_argument('--instance-types', required=True, help='A comma-separated list of permitted GPU types')
     _ = nextest.add_argument('nextest_arguments', nargs=argparse.REMAINDER)
+    archive = commands.add_parser('archive', help='Build the Hana workspace test archive on Standard Spot')
+    _ = archive.add_argument('--repo', type=Path, required=True)
+    _ = archive.add_argument('--commit', required=True)
+    _ = archive.add_argument('--instance-types', required=True, help='A comma-separated list of permitted Standard Spot types')
     args = parser.parse_args(arguments)
     command = cast(str | None, args.command)
     try:
@@ -3311,16 +3535,21 @@ def main(arguments: Sequence[str]) -> int:
                     host_trial_folder(cast(Path, args.trial_folder)))
         elif command == 'compare':
             print(compare(host_trial_folder(cast(Path, args.trial_folder))), end='')
-        elif command == 'nextest':
-            arguments = cast(list[str], args.nextest_arguments)
-            if arguments[:1] != ['--']:
-                raise ValueError('Put -- before the nextest arguments')
-            request = HanaGpuRequest(tuple(arguments[1:]), tuple(cast(str, args.instance_types).split(',')))
+        elif command in ('nextest', 'archive'):
+            types = tuple(cast(str, args.instance_types).split(','))
+            if command == 'archive':
+                request = HanaGpuRequest((), types, step=ArchiveStep())
+                _ = hana_nextest_limits(request)
+            else:
+                arguments = cast(list[str], args.nextest_arguments)
+                if arguments[:1] != ['--']:
+                    raise ValueError('Put -- before the nextest arguments')
+                request = HanaGpuRequest(tuple(arguments[1:]), types)
             result = run_nextest(cast(Path, args.repo).expanduser().resolve(), cast(str, args.commit), request)
             print(json.dumps(asdict(result)))
             return result.exit_code
         else:
-            parser.error('Choose prepare, compare, or nextest')
+            parser.error('Choose prepare, compare, nextest, or archive')
     except (OSError, ValueError, KeyError, subprocess.SubprocessError, GateRefused) as error:
         if command == 'nextest':
             print('Hana GPU infrastructure failure: ' + str(error), file=sys.stderr)

@@ -1872,6 +1872,17 @@ The runner uploads each run's report and memory rows separately.
 The wrapper records `ru_maxrss` for the largest single process of each test.
 The report excludes GPU memory.
 
+`gpu_size_trial.py archive --repo PATH --commit SHA --instance-types TYPES` builds a Hana workspace test archive on a Standard Spot box.
+The command accepts only Standard Spot types with a `hana_cpu_spot_max_usd_per_hour` cap.
+The guest runs `cargo nextest archive --workspace --archive-file` in the prepared tree with the locked, offline Cargo environment.
+The guest measures build minutes on its monotonic clock and reads the archive size in bytes after Cargo exits.
+It uploads the archive through a presigned PUT under the run's request prefix in the bucket that stores the inputs.
+For archives over 5 GB, the worker prepares URLs for a multipart upload in that bucket.
+The bucket applies `GateArtifactDays` to the archive and aborts incomplete multipart uploads after one day.
+The result reports bytes, GB, build minutes, the S3 key, and the bucket region.
+A build failure returns Cargo's exit status and the last lines of output.
+An upload failure returns a failure status with the build measurements, the intended S3 key, and the upload error.
+
 The ledger stores the mode, trial budget, and root size with each reservation.
 The USD6 check includes completed costs and full open reservations under the accounting lock.
 The daily and monthly limits still apply.
