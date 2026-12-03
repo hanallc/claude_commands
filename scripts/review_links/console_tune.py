@@ -11,6 +11,7 @@ import argparse
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from enum import IntEnum
 from fractions import Fraction
 import os
 from pathlib import Path
@@ -30,9 +31,16 @@ TUNE = (str(Path(__file__).resolve().parents[1] / "lib/py"),
         str(Path(__file__).resolve().parents[1] / "lib/tune.py"))
 CONSOLE_TUNE = (TUNE[0], str(Path(__file__).resolve()))
 CREDIT_USE = CONSOLE_TUNE
-BUILD_LIMIT_CONFLICT = 3
 WHOLE_VALUE = re.compile(r"[+-]?[0-9]+")
 CHANGED_LIMIT = "The limit changed. Check the current value and try again."
+
+
+class BuildSaveExit(IntEnum):
+    """Exit codes for the Builds Save command."""
+
+    SAVED = 0
+    REFUSED = 2
+    CONFLICT = 3
 
 
 @dataclass(frozen=True)
@@ -186,7 +194,7 @@ def publish_build_limit(key: str, value: str, shown_value: str,
         done = subprocess.run(command, capture_output=True, text=True, check=False)
     except OSError as error:
         return SaveFailed(" ".join(str(error).split()))
-    if done.returncode == BUILD_LIMIT_CONFLICT:
+    if done.returncode == BuildSaveExit.CONFLICT:
         observed = done.stdout.split()
         if len(observed) == 2 and WHOLE_VALUE.fullmatch(observed[0]):
             try:
@@ -285,16 +293,16 @@ def build_limit_main(argv: list[str]) -> int:
             return main_publish.forward("review_links/console_tune.py", argv, label="tune",
                                         ssh_program=os.environ.get("ZONE_SSH") or "ssh")
         stage_build_limit(args.key, args.value, args.shown_value, args.local_time)
-        return 0
+        return BuildSaveExit.SAVED
     except BuildLimitChanged as conflict:
         print(conflict.value, conflict.read_at)
         print(str(conflict), file=sys.stderr)
-        return BUILD_LIMIT_CONFLICT
+        return BuildSaveExit.CONFLICT
     except SystemExit as error:
-        return error.code if isinstance(error.code, int) else 2
+        return error.code if isinstance(error.code, int) else BuildSaveExit.REFUSED
     except (conf.InvalidKey, conf.Unusable, main_publish.Refusal, OSError, UnicodeError) as error:
         print(f"tune: {error}", file=sys.stderr)
-        return 2
+        return BuildSaveExit.REFUSED
 
 
 class BuildLimitArguments(argparse.Namespace):

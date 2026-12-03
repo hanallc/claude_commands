@@ -18271,7 +18271,7 @@ addEventListener('DOMContentLoaded', async () => {
 
         def save(args: tuple[str, ...], **_options: object) -> subprocess.CompletedProcess[str]:
             if args[5] == "5":
-                return subprocess.CompletedProcess(args, console_tune.BUILD_LIMIT_CONFLICT, stdout="3 123.0")
+                return subprocess.CompletedProcess(args, console_tune.BuildSaveExit.CONFLICT, stdout="3 123.0")
             _ = config.write_text(initial.replace("gpu_test_slots=4", "gpu_test_slots=3"), encoding="utf-8")
             return subprocess.CompletedProcess(args, 0, stdout="")
 
