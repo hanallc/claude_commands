@@ -1014,6 +1014,8 @@ class ReservationRecord:
     gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
     cloud_launch_seen: bool = False
     trace_sampling: wire.TraceSampling = wire.ScopeTraceSampling()
+    # None marks old grants. An empty key marks grants that took no Verify slot.
+    verify_slot_key: str | None = None
 
 
 def admitted_gate_job(request: wire.AdmitRequest, proc: Path) -> StepJob | GateJobNotRecorded:
@@ -1368,6 +1370,7 @@ class VerifyRunSlot:
     repository: str
     owner: wire.Owner
     use: PendingVerifyGrants | UsedVerifySlot = UsedVerifySlot()
+    remote_attempts: frozenset[str] = frozenset()
 
     @property
     def run_key(self) -> str:
@@ -1376,6 +1379,14 @@ class VerifyRunSlot:
     @property
     def key(self) -> str:
         return f"{self.run_key}:{self.repository}"
+
+
+def reservation_uses_verify_slot(record: ReservationRecord, slot: VerifyRunSlot) -> bool:
+    if record.verify_slot_key is not None:
+        return record.verify_slot_key == slot.key
+    # An old grant can outlive the process that linked it to the slot owner.
+    return (isinstance(record.place, wire.LocalPlace) and "verify" in record.queue_waiter
+            and record.queue_waiter.get("repository_name", record.repo) == slot.repository)
 
 
 @dataclass(frozen=True)
@@ -2838,7 +2849,7 @@ class StateIntents:
                  advance_generation: Callable[[], None], episode: str,
                  persist: Callable[[], None], fault: Callable[[str], None],
                  places: dict[str, WaiterPlace], writes: ServiceStateWrites | RegisteredServiceWrites, *,
-                 retire_verify_grant: Callable[[str], None] | None = None,
+                 retire_verify_grant: Callable[[ReservationRecord], None] | None = None,
                  forget_lost_move: Callable[[str], None] | None = None) -> None:
         boundary = writes.writes if isinstance(writes, RegisteredServiceWrites) else writes
         selected = (reservations[episode],) if isinstance(writes, RegisteredServiceWrites) else reservations.values()
@@ -2851,7 +2862,7 @@ class StateIntents:
         self.episode: str = episode
         self.persist: Callable[[], None] = persist
         self.fault: Callable[[str], None] = fault
-        self.retire_verify_grant: Callable[[str], None] | None = retire_verify_grant
+        self.retire_verify_grant: Callable[[ReservationRecord], None] | None = retire_verify_grant
         self.forget_lost_move: Callable[[str], None] | None = forget_lost_move
 
     def _require_record(self) -> None:
@@ -2890,7 +2901,7 @@ class StateIntents:
                 self.forget_lost_move(place.move_id)
         del self.reservations[self.episode]
         if self.retire_verify_grant is not None:
-            self.retire_verify_grant(record.reservation_id)
+            self.retire_verify_grant(record)
 
 
 @dataclass(frozen=True)
@@ -3216,6 +3227,9 @@ class AdmissionServer:
             self.placement_received_at = dict.fromkeys(self.placement_requests, self.clock.now())
             self.assignments = state.assignments
             self.current_assignments = state.current_assignments
+            for slot in tuple(self.verify_run_slots.values()):
+                if slot.remote_attempts:
+                    self._release_unused_remote_verify_slot(slot)
             self.mac_outages = state.mac_outages
             self.pending_cloud_groups = state.pending_cloud_groups
             self._check_saved_remote_slots()
@@ -3785,6 +3799,12 @@ class AdmissionServer:
                 del self.verify_run_slots[key]
             return
 
+    def _retire_verify_grant(self, record: ReservationRecord) -> None:
+        self._finish_verify_grant(record.reservation_id, started=False)
+        for slot in tuple(self.verify_run_slots.values()):
+            if slot.remote_attempts and reservation_uses_verify_slot(record, slot):
+                self._release_unused_remote_verify_slot(slot)
+
     def _verify_slot_owner(self, owner: wire.Owner, run: wire.RunIdentity | wire.NoRun,
                            repository: str) -> wire.Owner:
         if VerifyRunSlot(repository, owner).key in self.verify_run_slots:
@@ -3812,21 +3832,24 @@ class AdmissionServer:
             child = parent
         return owner
 
-    def _release_remote_verify_slot(self, request: wire.PlacementRequest) -> None:
-        if not isinstance(run := request.run, wire.RunIdentity) or not isinstance(request.identity.verify, records.VerifyCall):
+    def _release_remote_verify_slot(self, request: wire.PlacementRequest, attempt: str) -> None:
+        if not isinstance(request.identity.verify, records.VerifyCall):
             return
-        owner = wire.Owner(run.pid, run.start_time)
         repository = profile_repository_name(request.profile)
-        key = VerifyRunSlot(repository, owner).key
-        if key not in self.verify_run_slots:
-            return
-        # A local step can still use this slot through the same run or an ancestor.
-        if any(isinstance(record.place, wire.LocalPlace) and "verify" in record.queue_waiter
-                and record.queue_waiter.get("repository_name", record.repo) == repository
-                and (record.run == run or self._verify_slot_owner(record.owner, record.run, repository) == owner)
-                for record in self.reservations.values()):
-            return
-        del self.verify_run_slots[key]
+        owner = self._verify_slot_owner(wire.Owner(request.owner.pid, request.owner.start_time), request.run, repository)
+        slot = self.verify_run_slots.get(VerifyRunSlot(repository, owner).key)
+        if slot is not None:
+            self._release_unused_remote_verify_slot(replace(slot, remote_attempts=slot.remote_attempts | {attempt}))
+
+    def _release_unused_remote_verify_slot(self, slot: VerifyRunSlot) -> None:
+        active = frozenset(key for key in slot.remote_attempts
+            if (saved := self.assignments.get(key)) is not None
+            and self.current_assignments.get(saved.assignment.episode) == key
+            and isinstance(saved.terminal_report, placement.NoTerminalReport))
+        if active and not any(reservation_uses_verify_slot(record, slot) for record in self.reservations.values()):
+            del self.verify_run_slots[slot.key]
+        else:
+            self.verify_run_slots[slot.key] = replace(slot, remote_attempts=active)
 
     def _verify_slot_requests(self, inputs: records.QueueInputs, limits: records.RepositoryRunLimits
                               ) -> dict[str, VerifyRunSlot]:
@@ -5718,10 +5741,11 @@ class AdmissionServer:
                 if (line := self._gate_gap_start(admission, now)) is not None:
                     gap_starts.append(line)
                 self._save_gate_rank(admission, waiting.row.get("move_id", ""))
+                slot = verify_slots.get(started)
+                admission = replace(admission, verify_slot_key=slot.key if slot is not None else "")
                 self.reservations[request.episode] = admission
                 if isinstance(request, wire.AdmitRequest) and isinstance(admission.place, wire.LocalPlace):
                     self._granted(request.run, _local_step(admission))
-                slot = verify_slots.get(records.waiter_owner(waiting.row))
                 if slot is not None:
                     current = self.verify_run_slots.get(slot.key)
                     if current is None:
@@ -5814,7 +5838,7 @@ class AdmissionServer:
             _ = gate.finalize_reservation(path, row, outcome, datetime.fromtimestamp(ended_at, UTC), status,
                 intents=StateIntents(self.reservations, self._advance_build_history, episode, self.persist, self.fault,
                                     self.places, RegisteredServiceWrites(self.writes),
-                                    retire_verify_grant=lambda reservation: self._finish_verify_grant(reservation, started=False),
+                                    retire_verify_grant=self._retire_verify_grant,
                                     forget_lost_move=self.lost_move_ids.discard),
                 end_kind=end_kind)
         except Exception:
@@ -8220,7 +8244,7 @@ done
         # A speculative copy repeats a step of the run, so it is not a step of its own.
         if destination.provider != "local" and not isinstance(submitted.purpose, placement.SpeculativeCopy):
             self._granted(submitted.run, _placed_step(submitted))
-            self._release_remote_verify_slot(submitted)
+            self._release_remote_verify_slot(submitted, key)
         self._watch_owner(wire.Owner(request.holder.pid, request.holder.start_time))
         status = wire.DispatchStatus(assignment, saved.state, saved.permission)
         self.ledger["dispatch:" + key] = ReplayEntry(status, LiveGrant())

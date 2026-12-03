@@ -1928,6 +1928,8 @@ The slot belongs to the outer Verify process.
 If the caller returns all local grants before any step starts, the service releases the slot.
 The run keeps its slot between local steps.
 When the queue authorizes a remote step, it releases the run's natedev slot if no local step uses it.
+If a local grant still uses the slot, the queue checks again when that grant ends.
+The slot becomes free when the last local grant ends during the remote step.
 A speculative copy keeps the slot with its local step.
 A later local step takes a slot through the queue with its memory grant.
 The service releases any remaining slot when the outer Verify process exits.
@@ -1937,7 +1939,9 @@ The service verifies each process in that chain by PID, start time, and parent P
 A run that never receives a local grant takes no natedev slot.
 The exempt unit takes no natedev slot.
 A run that waits only for its repository limit holds back no step of another repository.
-The service saves slots with their local grant and restores the owner watches after restart.
+The service saves the resolved slot owner with each local grant.
+The service uses this owner after a child exits and restores the owner watches after restart.
+If an older grant has no saved owner, a local Verify grant for the same repository prevents remote release.
 Local `gate` and `test-affected` runs count while they hold a reservation.
 `max_runs.natedev.claude_commands` permits one run at a time and applies this rule to the repository's `gate` and `test-affected` steps.
 The admission service uses the Git repository name when a gate profile supplies an absolute path.
