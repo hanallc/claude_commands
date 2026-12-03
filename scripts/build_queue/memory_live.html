@@ -2204,6 +2204,7 @@ function stepTooltip(key, data) {
   const row = stepRow(key, data);
   if (!row) return [];
   const waiting = key.startsWith('wait:');
+  const candidateReasons = detailRows('Waits for', row.candidate_reasons);
   const duration = tipDuration(key, row, data);
   const state = waiting ? 'waiting' : row.between_steps ? 'between steps' : 'running';
   const verify = row.verify;
@@ -2247,7 +2248,7 @@ function stepTooltip(key, data) {
     ...(!waiting && !placed && hasGateReasons(row) ? [machineField('Runs on', machine)] : []),
     ...namedTargets, ...runningReasons,
     ...(missingMemory ? [field('Memory', MISSING_MEMORY_LABEL)] : []),
-    ...(waiting && (namesGuest || hasGateReasons(row)) ? routeFields(row) : []),
+    ...candidateReasons, ...(waiting && (candidateReasons.length || namesGuest || hasGateReasons(row)) ? routeFields(row) : []),
     ...groupRows(row.guest_run ? [field('In queue cap', 'no')] : [])];
   if (group) return [...rows, field('Started by', 'not the queue'),
     ...groupRows((row.parts || []).map((part, index) => {
@@ -2263,8 +2264,9 @@ function stepTooltip(key, data) {
     if (row.place) rows.push(field('Place in line', row.place));
     // List 1076: the Waiting table has no Pid column, so the row tooltip names the PID.
     if (recorded(row.pid)) rows.push(field('PID', String(row.pid)));
-    rows.push(field('Waits for', row.kind === 'cloud' ? 'AWS slot' : row.why || 'its turn'), ...routeFields(row));
-    if (['build space', 'build hold'].includes(row.why)) rows.push(field('Reason', row.reason));
+    rows.push(...(candidateReasons.length ? candidateReasons
+      : [field('Waits for', row.kind === 'cloud' ? 'AWS slot' : row.why || 'its turn')]), ...routeFields(row));
+    if (!candidateReasons.length && ['build space', 'build hold'].includes(row.why)) rows.push(field('Reason', row.reason));
     if (row.order_note) rows.push(field('Order', row.order_note));
     if (row.job_start) rows.push(field('Job start', row.job_start));
     // The user, 11-30 (List 880): a waiting row keeps only Needs, a reminder to look for the memory detail.
@@ -4309,7 +4311,7 @@ function renderWalk(d) {
     const target = targetCell("", w.targets?.length ? w.targets : w.machine ? [w.machine] : [], "", true);
     const labels = queueRowLabels(w);
     cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", w.name);
-    const reason = w.order_note
+    const reason = w.candidate_reasons || w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
     rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, reason)}` +
       (w.kind === "cloud" ? cloudStatus(w, tip) : rowMemory(tip)) +

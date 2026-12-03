@@ -5525,6 +5525,38 @@ const refresh = createPageRefresh(tick);
             self.assertEqual(row.get("runs_on"), "natedev or Mac")
             self.assertEqual(row.get("targets"), ["natedev", "mac"])
 
+    def mac_wait_during_local_pressure_page(self) -> memory_feed.MemoryPage:
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate
+        from scripts.mac_test import eligibility
+
+        with PlacementFixture() as fixture:
+            fixture.hold_starts()
+            step = placement_request(fixture)
+            _ = publish_candidate(fixture, step, placement.TemporaryExclusion("busy"))
+            local = local_candidate(fixture)
+            request = replace(step, identity=replace(step.identity, step="doc", name="demo",
+                verify=admission_records.VerifyCall("doc", "verify doc demo", 1, 1)),
+                constraints=replace(step.constraints, candidates=(local, *step.constraints.candidates)))
+            reply, = fixture.connect(request).replies()
+            assert isinstance(reply, wire.PlacementWait), reply
+            view, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(view, wire.ViewReply)
+            job = targets.RunningJob("doc fixture", datetime.now(UTC), targets.NotSeenIdle())
+            snapshots = (snapshot(MAC, targets.Running((job,))), snapshot(NATEDEV, targets.Free()))
+            with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(view.reading)),
+                  mock.patch.object(target_availability, "read_snapshots", return_value=snapshots),
+                  mock.patch.object(build_targets, "step_policy",
+                                    return_value=eligibility.KnownRepository("fixture", str(fixture.root)))):
+                return memory_feed.reading()
+
+    def test_verify_wait_row_names_the_local_pressure_and_busy_mac(self) -> None:
+        page = self.mac_wait_during_local_pressure_page()
+        expected = "natedev: memory pressure · mac: busy"
+        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+        tips, table = self.render_assignment_table(payload)
+        self.assertIn(f'<span class="wait-note">{expected}</span>', table)
+        self.assertEqual(sum(expected in line for line in tips["waiters"][0]), 1)
+
     def verify_call_page(self) -> memory_feed.MemoryPage:
         """Read the verify facts from admissions through the private service socket."""
         with AdmissionFixture() as fixture:
@@ -8465,6 +8497,8 @@ def write_browser_fixture(folder: Path) -> None:
         pages["three_target_gate_wait"] = json.loads(memory_feed.page_json(
             fixture.gate_wait_page(placement.AllowedHost())))
         pages["macroute"] = json.loads(memory_feed.page_json(fixture.macroute_page()))
+        pages["mac_wait_during_local_pressure"] = json.loads(memory_feed.page_json(
+            fixture.mac_wait_during_local_pressure_page()))
         pages["macroute_reason"] = json.loads(memory_feed.page_json(fixture.macroute_page(
             local_reason="it edits the merged checkout on natedev with mend and fmt, and the push goes from there")))
         for name, reading in readings.items():

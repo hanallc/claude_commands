@@ -689,6 +689,9 @@ A waiting step's hover puts each field on its own line: the wait time, the reaso
 `can run on` is one line that names the targets that can take the step now.
 A local step shows `natedev or Mac`, `natedev only`, or `natedev only (Mac state unknown)`.
 `MacRoutes.fit()` in `target_availability.py` gives the Mac answer, and `memory_feed.local_runs_on()` makes the line.
+A waiting row with several candidates shows each candidate's reason in its note and hover.
+The feed reads the published placement evidence and uses the local memory decision only for a candidate with the `local` provider.
+For example, the row shows `natedev: memory pressure · mac: busy` when both conditions apply.
 Claude gate rows show the reason for each excluded machine in the existing Because field.
 The feed reads the gate's target selection and the queue's eligibility for each candidate.
 The feed keeps a busy candidate in the waiting row and shows its reason.

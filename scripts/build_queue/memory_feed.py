@@ -1532,6 +1532,7 @@ class MemoryWaitRow(WaitRow):
 
     place: int
     order_since: float
+    candidate_reasons: NotRequired[str]
     move: NotRequired[admission_records.QueueMoveMember]
     order_note: NotRequired[str]
     job_start: NotRequired[str]
@@ -2343,6 +2344,28 @@ def wait_why(reason: admission_records.WaitingStepReason) -> str:
             return wait_why(reason.cause)
         case _:
             assert_never(reason)
+
+
+def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
+    """Pair each candidate with the reason from the completed queue pass."""
+    reasons: dict[str, str] = {}
+    local_cause = step.reason.cause if isinstance(step.reason, admission_records.HeadAdmissionStatus) else step.reason
+    for candidate in step.placement_candidates:
+        state = candidate.eligibility
+        if isinstance(state, placement.FixedExclusion):
+            continue
+        destination = candidate.destination
+        if destination.provider == "local" and isinstance(local_cause, (admission_records.HomeHeld,
+                                                                       admission_records.BuildSpaceHold)):
+            reason = reason_phrase(local_cause, ())
+        elif isinstance(state, placement.AllowedHost):
+            reason = wait_why(local_cause) if destination.provider == "local" else "eligible"
+        else:
+            reason = placement.PLACEMENT_REASON_TEXT.get(state.reason, state.reason)
+            if reason == placement.PLACEMENT_REASON_TEXT["busy"]:
+                reason = "busy"
+        _ = reasons.setdefault(destination.target, route_reason(reason) or GATE_REASON_NOT_RECORDED)
+    return " · ".join(f"{target}: {reason}" for target, reason in reasons.items()) if len(reasons) > 1 else ""
 
 
 def route_reason(reason: str) -> str:
@@ -4709,6 +4732,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                         **local_call_notes(waiter),
                         **notes,
                         **job_notes(job, names, step=waiter.step, verify=waiter.verify, ci=bool(ci_label))}
+        if candidate_reasons := waiting_candidate_reasons(waiter):
+            waiters[place]["candidate_reasons"] = candidate_reasons
         if waiter.speculative_copy:
             waiters[place]["order_note"] = "Newest eligible copy starts first"
         elif waiter.took_place:
