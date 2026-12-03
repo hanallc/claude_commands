@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import chdir, redirect_stderr, redirect_stdout
 import io
 import os
+import platform
 from pathlib import Path
 import fcntl
 import shlex
@@ -698,22 +699,30 @@ class TuneTests(PublicationTestCase):
         notes = (str(scripts / "maintenance/agent_notes_job.py"), "--now", "quota")
         aws = (str(scripts / "aws_target/aws_page.py"), "publish", "--quiet")
         builds = (str(scripts / "build_queue/memory_feed.py"), "refresh-report")
-        for stems, commands, lines in (
-            (("example",), (notes,), ["started now: the quota pass"]),
-            (("missing",), (), []),
-            (("accounts",), (notes,), ["started now: the quota pass"]),
-            (("cloud_gate",), (aws, builds), ["started now: the AWS page", "started now: the Builds report"]),
-            (("cloud_gate", "aws_target", "accounts"), (notes, aws, builds),
+        for system, stems, commands, lines in (
+            ("Linux", ("example",), (notes,), ["started now: the quota pass"]),
+            ("Linux", ("missing",), (), []),
+            ("Linux", ("accounts",), (notes,), ["started now: the quota pass"]),
+            ("Linux", ("cloud_gate",), (aws, builds), ["started now: the AWS page", "started now: the Builds report"]),
+            ("Linux", ("cloud_gate", "aws_target", "accounts"), (notes, aws, builds),
              ["started now: the quota pass", "started now: the AWS page", "started now: the Builds report"]),
-            (("console",), (aws,), ["started now: the AWS page"]),
-            (("user_zone",), (aws,), ["started now: the AWS page"]),
-            (("aws_target",), (aws, builds), ["started now: the AWS page", "started now: the Builds report"]),
-            (("build_steps",), (aws, builds), ["started now: the AWS page", "started now: the Builds report"]),
+            ("Linux", ("console",), (aws,), ["started now: the AWS page"]),
+            ("Linux", ("user_zone",), (aws,), ["started now: the AWS page"]),
+            ("Linux", ("aws_target",), (aws, builds), ["started now: the AWS page", "started now: the Builds report"]),
+            ("Linux", ("build_steps",), (aws, builds), ["started now: the AWS page", "started now: the Builds report"]),
+            ("Darwin", ("user_zone",), (aws,), ["started now: the AWS page"]),
         ):
-            with (self.subTest(stems=stems), mock.patch.dict(os.environ, repo.env, clear=True),
+            with (self.subTest(system=system, stems=stems), mock.patch.dict(os.environ, repo.env, clear=True),
+                  mock.patch.object(platform, "system", return_value=system),
                   mock.patch.object(subprocess, "Popen") as child,
                   mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as started):
                 self.assertEqual(live_settings.start_readers(*stems), lines)
+                if system == "Darwin":
+                    started.assert_not_called()
+                    child.assert_called_once_with([str(scripts / "lib/py"), *aws], start_new_session=True,
+                                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                  stderr=subprocess.DEVNULL)
+                    continue
                 child.assert_not_called()
                 self.assertEqual(started.call_count, len(commands))
                 for call, command in zip(started.call_args_list, commands, strict=True):

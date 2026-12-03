@@ -160,10 +160,11 @@ It records the change in `$XDG_STATE_HOME/live-settings/waiting.json` under a lo
 `/tune` starts the readers from `config/live_settings.conf` after the natedev write.
 It starts each reader in a transient systemd user service and prints the start result.
 `/tune` then writes the value live on the Mac over ssh.
-Main synchronization and promotion use the same code to move the live checkout.
+Main synchronization, publish setup and promotion use the same code to move the live checkout.
 The code records the changed file stems and target commit in the checkout's Git directory before it moves HEAD.
 It starts the readers after it restores waiting rows and records each successful start.
 Main synchronization retries the remaining readers for installed commits, including when HEAD is current.
+If Git cannot resolve one recorded commit, synchronization continues with the other records.
 `/tune`, `/zone` and CLI row edits do not commit or push. They print `main: waiting; the next merge or the notes timer adds this row`.
 The merge push publishes the waiting rows to main under the main push lock that the merge holds.
 `promotion.publish` and `publish_legacy_main` call `live_settings.publish_in_merge` after the destinations land, inside that hold.

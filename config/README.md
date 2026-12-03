@@ -105,9 +105,10 @@ because of a Save.
 `readers` in `config/live_settings.conf` lists the jobs to start for each config file.
 Each entry pairs a file stem with a reader name, as in `accounts:quota`.
 `/tune` starts each reader after it writes the value on natedev.
-Main synchronization and promotion record the changed file stems before they move the live checkout.
+Main synchronization, publish setup and promotion record the changed file stems before they move the live checkout.
 They start the readers after the checkout move and the restoration of waiting rows.
-Each reader runs in a transient systemd user service.
+On Linux, each reader runs in a transient systemd user service.
+On macOS, each reader runs in a detached process.
 Main synchronization retries failed starts for installed commits, even when the checkout is current.
 The `aws-page` reader publishes the AWS page from saved readings and live settings.
 The `builds-report` reader requests a refresh on the next Builds feed cycle.

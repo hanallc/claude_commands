@@ -36,7 +36,7 @@ from typing import cast
 from uuid import uuid4
 
 from scripts.alerts import switch
-from scripts.lib import conf, live_settings, waiting_rows
+from scripts.lib import conf, main_publish, waiting_rows
 from scripts.lib.file_lock import exclusive
 from scripts.message import session_send
 from scripts.lib.process_failure import failure_detail
@@ -253,14 +253,14 @@ def sync(checkout: Path) -> Outcome:
 
 def _advance(checkout: Path, move: waiting_rows.CheckoutMove, pending: waiting_rows.LockedJournal) -> Outcome:
     if move.head == move.tip:
-        live_settings.retry_live_readers(checkout)
+        main_publish.retry_live_readers(checkout)
         return Outcome(CURRENT, move.head[:8])
     blocking_details: list[str] = []
     waiting = set(waiting_rows.waiting_files(checkout)) | waiting_rows.pending_files(checkout, pending).keys()
     interrupted = _finish_interrupted_update(checkout, move, blocking_details, waiting)
     if blocking_details:
         return Outcome("dirty", f"{checkout} has local changes that block the update ({', '.join(blocking_details)})")
-    live_settings.apply_live_move(checkout, move, pending)
+    main_publish.apply_live_move(checkout, move, pending)
     suffix = "; finished an interrupted update" if interrupted else ""
     return Outcome(ADVANCED, f"{move.head[:8]}..{move.tip[:8]}{suffix}")
 

@@ -15,16 +15,15 @@ import os
 import platform
 from pathlib import Path, PurePosixPath
 import shlex
-import subprocess
 import sys
 import tempfile
-from typing import Literal, NamedTuple, TypedDict, cast
+from typing import Literal, NamedTuple
 
 from scripts.lib import conf, mac_wake, main_publish, main_push_lock, models_registry
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.process_failure import failure_detail
+from scripts.lib.main_publish import start_readers as start_readers
 from scripts.lib.waiting_rows import (
-    CLI_TIER_LIMIT, NAMED_ROWS, ORDER_PATH, AcceptedSave, CheckoutMove, LockedJournal, SaveAction, SaveOrders,
+    CLI_TIER_LIMIT, NAMED_ROWS, ORDER_PATH, AcceptedSave, LockedJournal, SaveAction, SaveOrders,
     WaitingChange as WaitingChange, append_setting, apply_move, check_move, cli_tier_key, cli_tier_text, git,
     journal_path as journal_path, live_text, locked_journal, migrated_setting_name, model_color_host, model_color_key,
     model_color_value, move_target, named_row, publish_setting_text, published_orders, replace_value, show, tree_value,
@@ -423,135 +422,6 @@ def write_mac(stem: str, key: str, value: str, *, order: int) -> str | MacWriteS
     if done.stdout.strip() == MacWriteSuperseded.NEWER_SAVE:
         return MacWriteSuperseded.NEWER_SAVE
     return f"mac: live now: {key}={value}"
-
-
-def readers_for(stems: set[str]) -> list[str]:
-    pairs = (pair.partition(":") for pair in conf.read_or_repository("live_settings").words("readers"))
-    return list(dict.fromkeys(reader for stem, separator, reader in pairs if stem in stems and separator and reader))
-
-
-def launch_reader(reader: str) -> None:
-    scripts = Path(__file__).resolve().parents[1]
-    if reader == "aws-page":
-        command = [str(scripts / "aws_target/aws_page.py"), "publish", "--quiet"]
-    elif reader == "builds-report":
-        command = [str(scripts / "build_queue/memory_feed.py"), "refresh-report"]
-    else:
-        command = [str(scripts / "maintenance/agent_notes_job.py"), "--now", reader]
-    environment = [f"--setenv={key}={os.environ[key]}" for key in (
-        "CONF_DIR", "HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "BUILD_TARGETS_STATE_DIR", "ZONE_STATE",
-    ) if key in os.environ]
-    done = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", "--service-type=exec",
-                           *environment, "--", str(scripts / "lib/py"), *command],
-                          stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=15)
-    if done.returncode:
-        raise OSError(failure_detail(done, lines=1))
-
-
-class ReaderStart(NamedTuple):
-    started: bool
-    notice: str
-
-
-def reader_start_notice(reader: str) -> ReaderStart:
-    names = {"aws-page": "the AWS page", "builds-report": "the Builds report"}
-    name = names.get(reader, f"the {reader} pass")
-    try:
-        launch_reader(reader)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        return ReaderStart(False, f"could not start {name}: {error}")
-    return ReaderStart(True, f"started now: {name}")
-
-
-def start_readers(*stems: str) -> list[str]:
-    """Start each reader for the changed files in a transient user service."""
-    return [reader_start_notice(reader).notice for reader in readers_for(set(stems))]
-
-
-class PendingConfigReaders(TypedDict):
-    stems: list[str]
-    started: list[str]
-
-
-def reader_journal(checkout: Path) -> Path:
-    return Path(git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "live-settings-readers.json").strip())
-
-
-def pending_readers(path: Path) -> dict[str, PendingConfigReaders]:
-    try:
-        contents = cast(object, json.loads(path.read_text(encoding="utf-8")))
-    except FileNotFoundError:
-        return {}
-    if not isinstance(contents, dict):
-        raise ValueError(f"{path} must contain the pending readers by commit")
-    return cast(dict[str, PendingConfigReaders], contents)
-
-
-def changed_config_stems(checkout: Path, move: CheckoutMove) -> list[str]:
-    command = ["git", "-C", str(checkout), "diff", "--name-only", "--no-renames", "-z",
-               move.head, move.tip, "--", ":(glob)config/*.conf"]
-    try:
-        done = subprocess.run(command, capture_output=True, text=True, errors="surrogateescape", check=False, timeout=30)
-    except subprocess.TimeoutExpired as error:
-        raise OSError("The config diff took more than 30 seconds") from error
-    if done.returncode:
-        raise OSError(f"Cannot list the changed config files: {failure_detail(done, lines=1)}")
-    return [Path(name).stem for name in done.stdout.split("\0") if name]
-
-
-def retry_live_readers(checkout: Path) -> None:
-    """Start pending readers for installed commits under the settings journal lock."""
-    if (checkout / "config").resolve() != conf.directory().resolve():
-        return
-    try:
-        path = reader_journal(checkout)
-        pending = pending_readers(path)
-        ready = {tip: batch for tip, batch in pending.items()
-                 if git(checkout, "merge-base", tip, "HEAD").strip() == tip}
-        readers = {tip: readers_for(set(batch["stems"])) for tip, batch in ready.items()}
-        starts: dict[str, list[PendingConfigReaders]] = {}
-        for tip, batch in ready.items():
-            for reader in readers[tip]:
-                if reader not in batch["started"]:
-                    starts.setdefault(reader, []).append(batch)
-        for reader, batches in starts.items():
-            started, notice = reader_start_notice(reader)
-            print(notice)
-            if started:
-                for batch in batches:
-                    batch["started"].append(reader)
-                write_text_atomic(path, json.dumps(pending) + "\n", new_file_mode=0o600)
-        complete = [tip for tip, batch in ready.items() if set(readers[tip]) <= set(batch["started"])]
-        if complete:
-            for tip in complete:
-                del pending[tip]
-            write_text_atomic(path, json.dumps(pending) + "\n", new_file_mode=0o600)
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        print(f"Could not finish the config reader journal: {error}", file=sys.stderr)
-
-
-def apply_live_move(checkout: Path, move: CheckoutMove, pending: LockedJournal) -> None:
-    """Record changed stems before moving HEAD under the settings journal lock."""
-    rows = check_move(checkout, move, pending)
-    if (checkout / "config").resolve() == conf.directory().resolve():
-        stems = changed_config_stems(checkout, move)
-        if stems:
-            path = reader_journal(checkout)
-            readers = pending_readers(path)
-            readers[move.tip] = PendingConfigReaders(stems=stems, started=[])
-            write_text_atomic(path, json.dumps(readers) + "\n", new_file_mode=0o600)
-    apply_move(checkout, rows, pending)
-    retry_live_readers(checkout)
-
-
-def install_live_checkout(checkout: Path, target: str, *, expected_head: str) -> None:
-    """Install the approved commit and start its readers."""
-    with locked_journal(journal_path()) as pending:
-        move = move_target(checkout, target, pending, fast_forward=True, expected_head=expected_head)
-        if move.head != move.tip:
-            apply_live_move(checkout, move, pending)
-        else:
-            retry_live_readers(checkout)
 
 
 def _seconds(key: str) -> int:

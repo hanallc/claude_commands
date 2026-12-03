@@ -270,11 +270,11 @@ class AwsPageLaunchStateTests(PageCostFixture):
         size = 'g6.4xlarge'
         stamp = self.now
         read_log = self.root / 'page-config-reads.log'
-        _ = (self.state / 'spot-prices.json').write_text(json.dumps({
-            'regions': [{'region': 'us-east-1', 'read_at': stamp, 'standard_vcpus': '64', 'gpu_vcpus': '32'}],
-            'prices': [{'region': 'us-east-1', 'zone': 'us-east-1a', 'instance_type': 'g6.2xlarge',
-                        'usd_per_hour': '0.16', 'read_at': stamp}],
-        }))
+        reading = {'region': 'us-east-1', 'read_at': stamp, 'standard_vcpus': '64', 'gpu_vcpus': '32'}
+        price = {'region': 'us-east-1', 'zone': 'us-east-1a', 'instance_type': 'g6.2xlarge',
+                 'usd_per_hour': '0.16', 'read_at': stamp}
+        snapshot = self.state / 'spot-prices.json'
+        _ = snapshot.write_text(json.dumps({'regions': [reading], 'prices': [price]}))
         output = StringIO()
         with (redirect_stdout(output),
               mock.patch.object(time, 'time', return_value=stamp),
@@ -290,6 +290,20 @@ class AwsPageLaunchStateTests(PageCostFixture):
             self.assertEqual(tables.prices[1].rows, (('us-east-1', '0.1600', 'price not read yet'),))
             self.assertEqual(tables.prices[1].not_sold, frozenset())
             self.assertTrue('price not read yet' in leaf.read_text())
+            for requested, other_offer, expected, marked in (
+                (['g6.2xlarge'], True, 'price not read yet', False),
+                (['g6.2xlarge', size], False, spot_table.NOT_SOLD, True),
+            ):
+                with self.subTest(requested=requested, other_offer=other_offer):
+                    prices = [price]
+                    if other_offer:
+                        prices.append({**price, 'region': 'us-east-2', 'zone': 'us-east-2a', 'instance_type': size})
+                    _ = snapshot.write_text(json.dumps({
+                        'regions': [{**reading, 'requested_types': requested}], 'prices': prices,
+                    }))
+                    gpu_prices = spot_table.spot_tables(self.state, stamp, settings_path=self.settings).prices[1]
+                    self.assertEqual(gpu_prices.rows, (('us-east-1', '0.1600', expected),))
+                    self.assertEqual(gpu_prices.not_sold, frozenset({(0, 2)}) if marked else frozenset())
         registry = conf.repository_root() / 'config/live_settings.conf'
         readers = conf.read(registry).words('readers')
         page_stems = {pair.removesuffix(':aws-page') for pair in readers if pair.endswith(':aws-page')}
@@ -488,7 +502,8 @@ class AwsCombinedTableTests(PageCostFixture):
             {'region': region, 'subnets': [{'id': 'subnet-' + region, 'zone': region + 'a'}]} for region in regions
         ]}))
         readings = [
-            {'region': region, 'read_at': now - age, 'standard_vcpus': '137', 'gpu_vcpus': '8' if quota_history and region != 'us-east-2' else '32'}
+            {'region': region, 'read_at': now - age, 'standard_vcpus': '137',
+             'gpu_vcpus': '8' if quota_history and region != 'us-east-2' else '32', 'requested_types': (*standard, gpu)}
             for region, age in zip(regions, (240, 7201, 240), strict=True)
         ]
         failures = [{'region': regions[0], 'at': now - 120, 'read': 'price', 'error': 'FixtureError'}]
