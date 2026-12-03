@@ -3567,7 +3567,7 @@ def mac_mirror_selector_script(scope: MirrorScope, fixed: HeldOffloadFolder | Re
         f"mirror_command_pattern={shlex.quote(command_pattern)}\n"
         + f"mirror_file_pattern={shlex.quote(file_pattern)}\n"
         + r'''select_leftovers() {
-    for tool in pgrep lsof id awk; do
+    for tool in pgrep lsof id awk ps; do
         if ! command -v "$tool" >/dev/null; then
             printf 'the checkout scan requires %s\n' "$tool" >&2
             return 1
@@ -3584,7 +3584,14 @@ def mac_mirror_selector_script(scope: MirrorScope, fixed: HeldOffloadFolder | Re
         + f'    file_records=$(lsof -n -P -a -u "$(id -u)"{file_scope} -Fpn) || return 1\n'
         + r'''\
     file_pids=$(printf '%s\n' "$file_records" | awk -v pattern="$mirror_file_pattern" '/^p/ { pid = substr($0, 2) } $0 ~ pattern { print pid }') || return 1
-    printf '%s\n%s\n' "$command_pids" "$file_pids" | awk '/^[0-9]+$/ && !seen[$0]++ { print }'
+'''
+        # Apple system processes, such as the Spotlight indexer, read new checkout files but never change them.
+        # A process that ends before ps reads it holds no file.
+        + r'''    work_pids=$(for file_pid in $file_pids; do
+        executable=$(ps -o comm= -p "$file_pid" 2>/dev/null) || continue
+        case $executable in /System/*) ;; *) printf '%s\n' "$file_pid" ;; esac
+    done)
+    printf '%s\n%s\n' "$command_pids" "$work_pids" | awk '/^[0-9]+$/ && !seen[$0]++ { print }'
 }
 '''
     )

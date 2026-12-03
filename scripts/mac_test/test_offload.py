@@ -1691,6 +1691,24 @@ class FixedFolderRouteTests(unittest.TestCase):
                                                     include_open_files=True)
         self.assertIn('file_records=$(lsof -n -P -a -u "$(id -u)" -Fpn) || return 1', script)
 
+    def test_mac_clearance_scan_ignores_apple_system_readers(self) -> None:
+        # Dec 3: after a Mac restart, the Spotlight indexer read new checkout files, and each check kept the Mac busy.
+        tools = self.root / "scan-tools"
+        tools.mkdir()
+        write_stdlib_tool(tools / "pgrep", "raise SystemExit(1)\n")
+        indexer = "/System/Library/Frameworks/CoreServices.framework/Frameworks/Metadata.framework/Support/mdworker_shared"
+        write_stdlib_tool(tools / "ps", f"import sys\nprint({{'71': {indexer!r}, '72': '/Users/fixture/.cargo/bin/cargo-nextest'}}[sys.argv[-1]])\n")
+        script = offload.mac_mirror_selector_script(eligibility.KnownRepository("hana"),
+                                                    offload.RecordedOffloadCheckout(self.checkout), include_open_files=True)
+        for holders, expected in ((("71",), "leftovers=0\nrc=0\n"), (("71", "72"), "leftovers=1\nrc=0\n")):
+            with self.subTest(holders=holders):
+                records = "".join(f"p{pid}\nf3\nn{self.checkout}/crates/hana/src/main.rs\n" for pid in holders)
+                write_stdlib_tool(tools / "lsof", f"print({records!r}, end='')\n")
+                result = subprocess.run(["sh", "-c", script + "\n" + offload.SELECT_LEFTOVERS + offload.COUNT_LEFTOVERS],
+                                        capture_output=True, text=True, check=False,
+                                        env={**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"]})
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected, ""))
+
     def test_stale_fixed_folder_keeps_a_checkout_with_an_open_file(self) -> None:
         _ = self.enterContext(mock.patch.object(offload, "HOST_PLATFORM", "darwin"))
         write_mac_target_registry(self.root, "mac_test.conf")
