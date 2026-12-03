@@ -1479,6 +1479,9 @@ def _move_failure(move: moves.MoveProgress, member: moves.MoveMember,
     return f'<p class="mv-line mv-fault"><span class="error">{message}</span> {text}{stopped}{retry}</p>'
 
 
+MOVE_MEMBER_PREVIEW = 9
+
+
 def _move_members(move: moves.MoveProgress) -> str:
     rows: list[str] = []
     for row in move.members:
@@ -1520,10 +1523,16 @@ def _move_members(move: moves.MoveProgress) -> str:
         rows.append("<tr>" + _cell(html.escape(row.member.name)) + _cell(word) + _cell(elapsed, "right") + "</tr>")
     if not rows:
         return ""
+    preview = "".join(rows[:MOVE_MEMBER_PREVIEW])
+    extra = rows[MOVE_MEMBER_PREVIEW:]
+    if extra:
+        preview += ('<tr><td colspan="3"><button type="button" class="mv-more" data-show-move-members aria-expanded="false">'
+                    + f'<span>… {len(extra)} more</span><span>Show fewer</span></button></td></tr>')
+    remainder = f'<tbody data-more-move-members>{"".join(extra)}</tbody>' if extra else ""
     return (f'<details class="mv-units" data-move-details="{html.escape(move.batch_id, quote=True)}">'
             + f'<summary>All {len(rows)} {html.escape(move.group)}</summary><div class="scroll"><table aria-label="Units of this move">'
             + '<thead><tr><th class="left">unit</th><th class="left">state</th><th class="right">time</th></tr></thead>'
-            + "<tbody>" + "".join(rows) + "</tbody></table></div></details>")
+            + f"<tbody>{preview}</tbody>{remainder}</table></div></details>")
 
 
 def _move_holder_notes(move: moves.MoveProgress, wait_seconds: float | Literal["configured"]) -> str:
@@ -1614,7 +1623,9 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
     lines = [head]
     start_verb = "starts" if len(starting) == 1 else "start"
     if any(row.kind is not moves.MoveMemberKind.REQUEST for row in move.members):
-        segments = (("done", len(moved)), ("stopped", len(starting)), ("now", len(stopping)), ("failed", len(failed)))
+        track = total - len(moved) - len(moving) - len(failed)
+        segments = (("done", len(moved)), ("start", len(starting)), ("now", len(stopping)), ("failed", len(failed)),
+                    ("track", track))
         bar = "".join(f'<span class="mv-{state}" style="width:{count / total:.3%}"></span>'
                       for state, count in segments if count)
         starting_summary = f"{len(starting)} {start_verb}" if starting else ""
@@ -1919,19 +1930,33 @@ h2{margin:16px 0 4px}
 [data-accounts] .card>h2:first-child{margin-top:0}
 .mv-head,.mv-line{margin:0 0 6px;font-size:.93rem}
 .mv-head{margin-bottom:8px}
-.mv-bar{display:flex;height:10px;margin:0 0 8px;border-radius:5px;overflow:hidden;background:var(--line)}
-.mv-done{background:var(--room)}
-.mv-stopped{background:color-mix(in srgb,var(--room) 70%,var(--line))}
-.mv-now{background:color-mix(in srgb,var(--room) 45%,var(--line))}
+.mv-bar{--mv-track:light-dark(#8c8e8a,#727470);display:flex;height:10px;margin:0 0 8px;border-radius:5px;
+overflow:hidden;background:var(--mv-track)}
+.mv-bar:has(> :is(.mv-start,.mv-now):only-child){outline:2px solid var(--mv-track)}
+.mv-track{flex-grow:1}
+.mv-done{background:light-dark(#00442f,#80edc0)}
+.mv-start{background:light-dark(#f7f7f8,#242529)}
+.mv-stopped{background:var(--mv-track)}
+.mv-now{background:light-dark(#f3faf6,#112a20)}
 .mv-failed{background:var(--error)}
+/* The separator contrasts with both fills when the fills have similar luminance. */
+:is(.mv-done+.mv-failed,.mv-failed+.mv-track,.mv-start+.mv-now){position:relative;margin-inline-start:2px}
+:is(.mv-done+.mv-failed,.mv-failed+.mv-track,.mv-start+.mv-now)::before{
+content:"";position:absolute;inset-block:0;inset-inline-end:100%;width:2px;background:light-dark(#fff,#000)}
+.mv-start+.mv-now::before{background:light-dark(#000,#fff)}
 .mv-current+.mv-current,.mv-units{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
 .mv-fault button,.mv-action,[data-read-logins]{margin-left:8px;border:0;border-radius:7px;padding:3px 12px;background:var(--filter-selected-bg);
 color:var(--filter-selected-ink);font:inherit;font-weight:600;cursor:pointer}
+.mv-card :is(.mv-action,.mv-fault button){border:1px solid var(--accent)}
 .fable-dim{opacity:.4}
 .mv-fault button:disabled,.mv-action:disabled,[data-read-logins]:disabled{opacity:.5;cursor:default}
 .mv-card summary{width:fit-content;margin-left:-6px;padding:2px 6px;border-radius:4px;font-weight:700;cursor:pointer}
 .mv-card :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .mv-units summary{font-size:.93rem}
+.mv-more{padding:0;border:0;background:none;color:var(--ink-2);font:inherit;cursor:pointer}
+.mv-more:hover{text-decoration:underline}
+.mv-more[aria-expanded=false]>span:last-child,.mv-more[aria-expanded=true]>span:first-child,
+.mv-units:not(:has(.mv-more[aria-expanded=true])) [data-more-move-members]{display:none}
 #accounts-moves-dialog{--column-gap:1.125rem;--table-font-size:.86rem;width:min(943px,calc(100vw - 32px))}
 #accounts-faults-dialog{width:min(1040px,calc(100vw - 32px))}
 .mv-clear-all{display:flex;justify-content:flex-end;margin:0 0 8px}
@@ -2395,11 +2420,20 @@ function keepOpenSteps(fresh){
  for(const node of fresh.querySelectorAll('details[data-token]')) node.open=open.has(node.dataset.token);
 }
 function keepMoveDetails(fresh,old=view){
- const open=new Map([...old.querySelectorAll('[data-move-details]')].map(node=>[node.dataset.moveDetails,node.open]));
+ const details=new Map([...old.querySelectorAll('[data-move-details]')].map(node=>[node.dataset.moveDetails,node]));
  for(const node of fresh.querySelectorAll('[data-move-details]')){
-  if(open.has(node.dataset.moveDetails)) node.open=open.get(node.dataset.moveDetails);
+  const previous=details.get(node.dataset.moveDetails);
+  if(!previous) continue;
+  node.open=previous.open;
+  if(previous.querySelector('[data-show-move-members][aria-expanded=true]')){
+   node.querySelector('[data-show-move-members]')?.setAttribute('aria-expanded','true');
+  }
  }
 }
+document.addEventListener('click',event=>{
+ const button=event.target instanceof Element ? event.target.closest('[data-show-move-members]') : null;
+ if(button) button.setAttribute('aria-expanded',String(button.getAttribute('aria-expanded')!=='true'));
+});
 // The Moves and Active faults dialogs lie outside the refreshed view, so a refresh replaces their bodies apart.
 // A clear acts at once: the rows leave the dialog before the server answers.
 document.addEventListener('click',async event=>{
@@ -2709,10 +2743,12 @@ function keepMoveFocus(){
   return ()=>[...document.querySelectorAll('[data-retry-move]')].find(button=>button.dataset.retryMove===retryMove
     && button.dataset.moveMember===moveMember)?.focus({preventScroll:true});
  }
- if(focused?.matches('[data-move-details]>summary')){
-  const key=focused.parentElement.dataset.moveDetails;
-  return ()=>[...document.querySelectorAll('[data-move-details]')].find(node=>node.dataset.moveDetails===key)
-    ?.querySelector('summary')?.focus({preventScroll:true});
+ if(focused?.matches('[data-move-details]>summary,[data-show-move-members]')){
+  const key=focused.closest('[data-move-details]').dataset.moveDetails;
+  const control=focused.matches('summary') ? 'summary' : '[data-show-move-members]';
+  const dialog=focused.closest('dialog');
+  return ()=>[...(dialog ?? view).querySelectorAll('[data-move-details]')].find(node=>node.dataset.moveDetails===key)
+    ?.querySelector(control)?.focus({preventScroll:true});
  }
  return null;
 }
