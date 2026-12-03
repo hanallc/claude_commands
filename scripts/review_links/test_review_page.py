@@ -7381,8 +7381,7 @@ window.fetch=async(url,options)=>{
    const loadedShow=new Promise(resolve=>legacyShow.addEventListener('load',resolve,{once:true}));
    document.body.append(legacyShow);await loadedShow;await flush();await flush();
    const legacyPage=legacyShow.contentDocument;
-   check(selected('open',legacyPage) &&
-    [...legacyPage.querySelectorAll('[data-list-item]')].filter(row=>!row.hidden).every(row=>row.dataset.state==='Open') &&
+   check(selected('open',legacyPage) && exactKeys('open',legacyPage) &&
     new URLSearchParams(legacyShow.contentWindow.location.hash.slice(1)).get('show')==='open',
     'the legacy Show spelling opens Open: '+spelling);
    legacyShow.remove();
@@ -7694,12 +7693,15 @@ window.fetch=async(url,options)=>{
   all.click();
   check(rows().length===allCount,'The All count equals the number of Questions after the click.');
   const answers=chip('type','response');
-  check(!answers.hidden && answers.textContent.trim()==='Answers 1','Answers counts the saved question.');
+  check(!answers.hidden && answers.textContent.trim()==='Answers 1','Answers counts the waiting question under Show All.');
   chip('show','open').click();
+  check(answers.textContent.trim()==='Answers 0','Open excludes the waiting question from the Answers count.');
   answers.click();
-  check(content.dataset.show==='open' && rows().length===1 &&
+  check(content.dataset.show==='open' && rows().length===0,'Answers under Open excludes the waiting question.');
+  chip('show','all').click();
+  check(content.dataset.show==='all' && rows().length===1 &&
    rows()[0].dataset.key===answered && rows()[0].dataset.state==='Waiting',
-   'Answers in Open shows the question that waits for a reply.');
+   'Answers under All shows the question that waits for a reply.');
   const answer=rows()[0];
   check(answer.querySelector('.list-state').textContent==='Answering','The Answers row displays Answering.');
   check(JSON.parse(answer.dataset.sortValues)[4]==='Answering','State sort uses Answering.');
@@ -7718,6 +7720,40 @@ window.fetch=async(url,options)=>{
             'SAVED_RESPONSE', saved_response)
         page = markup.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>', 1)
         self.assertEqual(self.firefox_probe_results(page.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_pending_followup_counts_and_shows_under_all_and_answers_in_open(self) -> None:
+        waiting_change = 'page-owner/C1'
+        _ = review_page.submit(self.root, self.body(waiting_change, 'question', 'Which setup did you use?'), self.status)
+        key = self.file_response(self.ready_submission_recipient().id)
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        body = self.card_body(cache.get(), key, 'question', 'Can I use the wide layout on a phone?')
+        _ = cache.save(body, self.status)
+        records = [item for item in review_items.read(self.root) if item.key in (waiting_change, key)]
+        with patch.object(review_items, 'read', return_value=records):
+            markup = browser_markup(self.root)
+        probe = r'''<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+ const review=document.querySelector('[data-review]');
+ const type=value=>review.querySelector('[data-filter-row="type"] [data-filter-value="'+value+'"]');
+ try{
+  for(const value of ['response','all']){
+   const button=type(value);
+   check(button.querySelector('b').textContent==='1',value+' counts the pending follow-up before selection.');
+   button.click();
+   const rows=[...review.querySelectorAll('[data-list-item]:not([hidden])')];
+   check(button.getAttribute('aria-pressed')==='true' && review.dataset.show==='open',
+    value+' keeps Open selected.');
+   check(button.querySelector('b').textContent==='1',value+' counts the pending follow-up after selection.');
+   check(rows.length===1 && rows[0].dataset.key===FOLLOWUP_KEY && rows[0].dataset.state==='Waiting',
+    value+' shows the pending follow-up.');
+  }
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>'''.replace('FOLLOWUP_KEY', json.dumps(key))
+        page = markup.replace('</body>', probe+'</body>').encode()
+        self.assertEqual(self.firefox_probe_results(page, width=1280), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_each_review_chip_counts_the_rows_after_its_click(self) -> None:
