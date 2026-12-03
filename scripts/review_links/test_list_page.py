@@ -6140,7 +6140,7 @@ document.body.append(result);
         markup = self.render_card_fixture(root, status=status, include_counts=False).decode()
         controls = markup.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
         # A park at or after the answer reads the answer and puts item 21 in Parked.
-        self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["21", "3", "3", "1", "0", "0", "1", "1", "1", "2", "2", "7"])
+        self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["21", "3", "1", "1", "0", "3", "1", "1", "1", "1", "2", "7"])
         probe = '''<script>
 const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
 // List 1037: the Question and Answering chips hide while they hold no item.
@@ -6150,8 +6150,8 @@ const total=document.querySelector('[data-list-count]');
 // The static page cannot read the Closed rows, so All and Closed count items 8 and 16 and show no row for them.
 const entries=[
  ['all',[1,2,3,4,5,7,9,10,11,12,13,15,17,18,19,20,21,22,23],21],
- ['new',[1,22,23],3],['working',[2,18,19],3],['needs-me',[4],1],['answered',[20],1],['blocked',[3],1],['paused',[7],1],
- ['delivered',[5,17],2],['closed',[],2],['parked',[9,10,11,12,13,15,21],7],
+ ['new',[1,22,23],3],['working',[2],1],['needs-me',[4],1],['answering',[17,18,19],3],['answered',[20],1],
+ ['blocked',[3],1],['paused',[7],1],['delivered',[5],1],['closed',[],2],['parked',[9,10,11,12,13,15,21],7],
 ];
 const count=button=>Number(button.dataset.filterCount);
 const visible=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')]
@@ -6175,21 +6175,20 @@ for(const [number,mark] of [[3,'Blocked'],[4,'Needs me'],[7,'Paused'],[20,'New a
 }
 const expand=number=>row(number).querySelector('.list-toggle').click();
 const detail=number=>(recordIsOpen(row(number)) ? recordDetails(row(number)) : null);
-chip('delivered').click();
+chip('answering').click();
 expand(17);
 check(!row(17).hidden && detail(17)?.querySelector('[data-waiting-note]')?.textContent==='dwight will answer.',
- 'Delivered shows the saved recipient in the waiting note.');
+ 'Answering shows the saved recipient in the waiting note.');
 const producerChips=document.querySelector('[data-filter-row="producer"]');
 producerChips.querySelector('[data-filter-value="staff:'+row(17).dataset.producer+'"]').click();
-check(count(chip('delivered'))===1 && visible().join()==='17','Delivered shows and counts the selected producer’s items.');
+check(count(chip('answering'))===1 && visible().join()==='17','Answering counts the selected producer’s items.');
 producerChips.querySelector('[data-filter-value="all"]').click();
-chip('working').click();
+chip('answering').click();
 expand(19);
 check(!row(19).hidden && detail(19)?.textContent.includes('Which check passed?') &&
  !detail(19).querySelector('[data-question-delivery-failed]'),
- 'Working keeps the question with no delivery warning.');
-// Item 18 was asked after its park, so it acts as unparked and shows under its state.
-chip('working').click();expand(18);
+ 'Answering shows the question with no delivery warning.');
+expand(18);
 const waitingPanel=detail(18);
 check(!row(18).hidden && waitingPanel?.querySelector('[data-waiting-note]') &&
  waitingPanel.querySelector('[data-parked-detail]').getClientRects().length &&
@@ -6222,10 +6221,10 @@ document.body.append(result);
             for item in items:
                 self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", "It passed."]), 0)
 
-        def check_counts(page: str, answered: int, working: int, parked: int) -> None:
+        def check_counts(page: str, answered: int, answering: int, parked: int) -> None:
             controls = page.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
             self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls),
-                             ["2", "0", str(working), "0", "0", "0", str(answered), "0", "0", "0", "0", str(parked)])
+                             ["2", "0", "0", "0", "0", str(answering), str(answered), "0", "0", "0", "0", str(parked)])
 
         check_counts(initial, 0, 2, 0)
         answered = self.render_card_fixture(root, include_counts=False).decode()
@@ -6251,7 +6250,7 @@ document.body.append(result);
  const receipts=READ_RESPONSES;
  const parkNote=number=>item(number).querySelector('[data-parked-note]').textContent;
  const parks=[parkNote(1),parkNote(2)];
- check(count('working')==='2' && count('parked')==='0','Both questions start in Working.');
+ check(count('answering')==='2' && count('parked')==='0','Both questions start in Answering.');
  refreshMarkup=ANSWERED_PAGE;
  document.dispatchEvent(new Event('visibilitychange'));
  await flush();
@@ -9750,7 +9749,6 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             with self.subTest(state=state):
                 self.assertIs(list_page.list_chip(state, parked=False), expected)
                 self.assertIs(list_page.list_chip(state, parked=True), chips.PARKED)
-                self.assertIs(list_page.list_chip(state, parked=False, open_followup=True), chips.WORKING)
         self.assertIs(list_page.list_chip(the_list.ItemState.CLOSED, parked=False), chips.CLOSED)
         self.assertIs(list_page.list_chip(the_list.ItemState.CLOSED, parked=False, unread_answer=True,
                                           question=True), chips.ANSWERED)
@@ -9758,8 +9756,6 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             with self.subTest(parked_state=state):
                 self.assertIs(list_page.list_chip(state, parked=True, unread_answer=True), chips.NEEDS_ME)
                 self.assertIs(list_page.list_chip(state, parked=True, open_ask=True), chips.NEEDS_ME)
-        self.assertIs(list_page.list_chip(the_list.ItemState.WORKING, parked=True, open_followup=True,
-                                         question=True), chips.PARKED)
 
     def test_a_question_on_a_parked_item_goes_through_the_answer_chips(self) -> None:
         # nate, Review I219 (List 868): a question on a parked item goes into the answer process.
@@ -9770,23 +9766,23 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
 
         def counts() -> dict[str, int]:
             page = without_scripts(list_page.render(root, include_counts=False, status=status).decode())
-            return {chip: int(match[1]) for chip in ("parked", "working", "answered")
+            return {chip: int(match[1]) for chip in ("parked", "answering", "answered")
                     if (match := re.search(rf'data-filter-value="{chip}"[^>]*data-filter-count="(\d+)"', page))}
 
-        self.assertEqual(counts(), {"parked": 1, "working": 0, "answered": 0})
+        self.assertEqual(counts(), {"parked": 1, "answering": 0, "answered": 0})
         current = the_list.load(MORTY.id, item.id)
         delivery = list_page.submit(root, urlencode(self.fields(current, "question", words="Is this ready?")), status)
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
               patch.object(change_page, "send_to_staff", return_value=None)):
             list_page.deliver(delivery)
         self.assertTrue(the_list.parking_active(the_list.load(MORTY.id, item.id).parked_until, datetime.now(UTC)))
-        self.assertEqual(counts(), {"parked": 0, "working": 1, "answered": 0})
+        self.assertEqual(counts(), {"parked": 0, "answering": 1, "answered": 0})
         with (patch.object(staff, "caller_identity", return_value=MORTY.current_session),
               redirect_stdout(io.StringIO())):
             self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", "Not yet."]), 0)
-        self.assertEqual(counts(), {"parked": 0, "working": 0, "answered": 1})
+        self.assertEqual(counts(), {"parked": 0, "answering": 0, "answered": 1})
         _ = the_list.mark_read(MORTY.id, item.id, source=the_list.PAGE_SOURCE)
-        self.assertEqual(counts(), {"parked": 1, "working": 0, "answered": 0})
+        self.assertEqual(counts(), {"parked": 1, "answering": 0, "answered": 0})
 
     def test_list_chip_unread_answer_on_an_ordinary_item(self) -> None:
         for state, expected in STATE_CHIPS.items():
@@ -9799,10 +9795,10 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         chips, states = list_page.ListChip, the_list.ItemState
 
         def chip(state: the_list.ItemState, *, parked: bool = False, unread_answer: bool = False,
-                 open_ask: bool = False, open_followup: bool = False,
+                 open_ask: bool = False,
                  marks: frozenset[the_list.ItemMark] = the_list.NO_ITEM_MARKS) -> list_page.ListChip:
             return list_page.list_chip(state, parked=parked, unread_answer=unread_answer, open_ask=open_ask,
-                                       question=True, open_followup=open_followup, marks=marks)
+                                       question=True, marks=marks)
 
         self.assertIs(chip(states.WORKING, marks=frozenset({the_list.ItemMark.NEEDS_ME})), chips.QUESTION)
         self.assertIs(chip(states.WORKING, open_ask=True), chips.QUESTION)
@@ -9817,7 +9813,6 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         for state in (states.ANSWERED, states.DELIVERED):
             with self.subTest(answered_state=state):
                 self.assertIs(chip(state), chips.ANSWERED)
-        self.assertIs(chip(states.WORKING, open_followup=True, marks=frozenset({the_list.ItemMark.NEEDS_ME})), chips.ANSWERING)
         self.assertIs(chip(states.CLOSED), chips.CLOSED)
         self.assertIs(chip(states.CLOSED, unread_answer=True), chips.ANSWERED)
 
@@ -9882,6 +9877,8 @@ document.body.append(result);
         pending: list[int] = []
         for state, parked in states:
             item = replace(base, state=state, unread_since=the_list.NoTimestamp.UNSET)
+            if state is the_list.ItemState.NEW:
+                item = replace(item, item_type=the_list.ItemType.QUESTION, marks=frozenset({the_list.ItemMark.NEEDS_ME}))
             if parked:
                 item = replace(item, parked_until=NOW + timedelta(days=1))
             if state is the_list.ItemState.SCHEDULED:
@@ -9891,11 +9888,8 @@ document.body.append(result);
             if state is the_list.ItemState.ANSWERED:
                 item = replace(item, item_type=the_list.ItemType.QUESTION, native_question=the_list.NativeQuestionItem(
                     the_list.QuestionItemKind.FROM_NATE, "submission/question/chip-matrix"))
-            # The producer has the next move before the answer, and nate after it.
-            before_answer = list_page.ListChip.PARKED if parked else STATE_CHIPS[state]
-            # A question item shows its unread answer under Answered.
-            after_answer = (list_page.ListChip.ANSWERED if state is the_list.ItemState.ANSWERED
-                            else list_page.ListChip.NEEDS_ME)
+            before_answer = list_page.ListChip.PARKED if parked else list_page.ListChip.ANSWERING
+            after_answer = list_page.ListChip.ANSWERED
             pending.append(len(rows) + 1)
             for saved, chip in ((question, before_answer), (answered, after_answer)):
                 number = len(rows) + 1
@@ -10779,18 +10773,16 @@ document.body.append(result);
                     _ = self.studio_evaluate(f"""{form}.elements.words.value='Does the check pass?';
  {form}.elements.words.dispatchEvent(new Event('input'));""")
                     self.studio_click(f'{form}.querySelector(\'[value="question"]\')')
-                    # The question keeps the chip. The answer moves the row until Mark read.
                     waiting = f'document.querySelector("#filter-show-{chip}")'
                     self.studio_wait(f'{row}.dataset.waitingForAnswer==="true"')
-                    self.studio_click(waiting)
+                    self.studio_click('document.querySelector("#filter-show-answering")')
                     self.assertIs(self.studio_evaluate(f'!{row}.hidden && {row}.dataset.state==={json.dumps(state)}'), True)
 
                     if chip == "needs-me":
                         _ = the_list.update(MORTY.id, item.id, {"latest_status": "Review the new result."}, source="morty")
                     self.answer_studio_question(item)
                     _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
-                    answer_chip = "answered" if state is states.WORKING else "needs-me"
-                    answers = f'document.querySelector("#filter-show-{answer_chip}")'
+                    answers = 'document.querySelector("#filter-show-answered")'
                     self.studio_wait(f'{row}.dataset.unreadAnswer==="true"')
                     self.studio_click(answers)
                     self.assertIs(self.studio_evaluate(f'!{row}.hidden && {row}.dataset.state==={json.dumps(state)}'), True)
