@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 from typing import cast, override
@@ -92,6 +93,30 @@ if [ -f "$TEST_HOOK_FAIL" ]; then exit 9; fi
                 expected.append(f"{self.repo}|{commit}|{branch}")
                 self.assertEqual(self.hook_runs(), expected)
                 self.assertEqual(self.completion().read_text(), commit + "\n")
+
+        with self.subTest(branch="main", public_item="waiting for approval"):
+            main = self.git("--git-dir", str(self.remote), "rev-parse", "refs/heads/main").stdout.strip()
+            _ = self.write(self.repo / "crates/sample/Cargo.toml", '[package]\nname = "sample"\n')
+            _ = self.write(self.repo / "crates/sample/src/lib.rs", "pub fn waiting() {}\n")
+            _ = self.git("add", "crates/sample")
+            commit = self.next_commit("add a public name\n")
+            _ = self.git("remote", "set-url", "origin", "ssh://git@github.com/hanallc/hana.git")
+            ssh = self.stub("hana-ssh", f'''import os, shlex, sys
+host, command = sys.argv[1:]
+program, repository = shlex.split(command)
+if host != "git@github.com" or repository != "/hanallc/hana.git" or program not in (
+    "git-upload-pack", "git-receive-pack",
+):
+    raise SystemExit("unexpected SSH command")
+os.execvp(program, [program, {str(self.remote)!r}])
+''')
+            review_root = self.root / "reviews"
+            with mock.patch.dict(os.environ, {"GIT_SSH_COMMAND": shlex.quote(str(ssh)), "GIT_SSH_VARIANT": "simple",
+                                              "REVIEW_LINKS_ROOT": str(review_root)}):
+                with self.assertRaisesRegex(land_main.LandError, "sample crates/sample/src/lib.rs fn waiting"):
+                    _ = land_main.land(self.repo, commit, install_checkout=lambda: self.fail("checkout installed"))
+            self.assertEqual(self.git("--git-dir", str(self.remote), "rev-parse", "refs/heads/main").stdout.strip(), main)
+            self.assertEqual(self.hook_runs(), expected)
 
     def test_an_unchanged_tip_with_a_completion_record_skips_the_push_and_hook(self) -> None:
         self.install_hook()

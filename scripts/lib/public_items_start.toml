@@ -1,0 +1,40 @@
+# Public names nate approved before the public item check started. dwight wrote the rows; morty checks them.
+# The check pins the SHA-256 hash of this file. A row change needs a hash change through review.
+
+[[approved]]
+crate = "hana_diegetic"
+kind = "struct"
+name = "FineAdjustmentChanged"
+words = "approve"
+time = 2026-11-22T00:29:00-05:00
+# adhoc review item 16; no List item
+
+[[approved]]
+crate = "hana_conduit"
+kind = "struct"
+name = "CableSettled"
+words = "CableSettled is fine"
+time = 2026-11-22T10:30:00-05:00
+
+[[approved]]
+crate = "hana_catalyst"
+kind = "struct"
+name = "ConnectionActivated"
+words = "Yes ConnectionActivated and ConnectionDeactivated"
+time = 2026-11-22T10:37:00-05:00
+
+[[approved]]
+crate = "hana_catalyst"
+kind = "struct"
+name = "ConnectionDeactivated"
+words = "Yes ConnectionActivated and ConnectionDeactivated"
+time = 2026-11-22T10:37:00-05:00
+
+[[approved]]
+crate = "hana_catalyst"
+kind = "enum"
+name = "ToolboxAssemblyReconstructionReason"
+words = "approve all 3"
+time = 2026-11-19T15:59:00-05:00
+list_item = "L138"
+# rename of ToolboxAssemblyReconstructionFailureReason, which is on main

@@ -28,7 +28,7 @@ import subprocess
 import sys
 import tempfile
 
-from scripts.lib import main_push_lock
+from scripts.lib import main_push_lock, public_items
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import behavior_check
 
@@ -240,6 +240,10 @@ def land(checkout: Path, commit: str, branch: str = "main", *,
     def checked(*arguments: str) -> str:
         return checked_git(checkout, *arguments, time_limit=time_limit, environment=environment)
 
+    def read_blobs(identities: set[str]) -> dict[str, bytes]:
+        timeout = time_limit.seconds if isinstance(time_limit, CommandTimeLimit) else None
+        return public_items.read_blobs(checkout, identities, timeout=timeout, environment=environment)
+
     with main_push_lock.main_push_lock(checkout):
         sha = checked("rev-parse", "--verify", f"{commit}^{{commit}}")
         ref = f"refs/heads/{branch}"
@@ -249,13 +253,22 @@ def land(checkout: Path, commit: str, branch: str = "main", *,
         remote_default = default_branch(advertisement)
         # One merge-base call answers both ancestry questions: it names sha when origin contains sha,
         # and origin when sha fast-forwards origin.
-        base = git("merge-base", sha, origin) if origin != sha else None
+        base = git("--no-replace-objects", "merge-base", sha, origin) if origin != sha else None
         base_commit = base.stdout.strip() if base is not None and base.returncode == 0 else ""
         contained = origin != sha and base_commit == sha
         needs_push = origin != sha and not contained
+        lease: tuple[str, ...] = ()
         if needs_push:
             if base_commit != origin:
                 raise NotFastForward(f"origin/{branch} does not fast-forward to {sha}")
+            try:
+                public_review = public_items.check(checked, read_blobs, ref, origin, sha)
+            except (public_items.PublicCheckError, OSError, UnicodeError) as error:
+                raise LandError(str(error)) from error
+            if isinstance(public_review, public_items.WaitingPromotion):
+                raise LandError(public_review.message())
+            if isinstance(public_review, public_items.ApprovedPromotion):
+                lease = (f"--force-with-lease={ref}:{origin}",)
             if branch == remote_default:
                 git_timeout = time_limit.seconds if isinstance(time_limit, CommandTimeLimit) else None
                 try:
@@ -268,7 +281,7 @@ def land(checkout: Path, commit: str, branch: str = "main", *,
             return Landed(sha, branch, AlreadyLanded(), HookSkipped())
         pushed: Pushed | AlreadyLanded = AlreadyLanded()
         if needs_push:
-            _ = checked("push", "origin", f"{sha}:{ref}")
+            _ = checked("push", *lease, "origin", f"{sha}:{ref}")
             pushed = Pushed()
         if branch != remote_default:
             return Landed(sha, branch, pushed, HookSkipped())
