@@ -1090,6 +1090,35 @@ def no_publish(_run: Path) -> None:
     pass
 
 
+def gpu_output_sizes(target: Path, archive: Path) -> dict[str, object]:
+    """Count regular file bytes in the target and archive."""
+    sizes: dict[str, object] = {'cargo_target_bytes': None, 'nextest_archive_bytes': None}
+    with suppress(OSError):
+        if stat.S_ISDIR(target.lstat().st_mode):
+            pending = [target]
+            hard_links: set[tuple[int, int]] = set()
+            total = 0
+            while pending:
+                with os.scandir(pending.pop()) as entries:
+                    for entry in entries:
+                        info = entry.stat(follow_symlinks=False)
+                        if stat.S_ISDIR(info.st_mode):
+                            pending.append(Path(entry.path))
+                        elif stat.S_ISREG(info.st_mode):
+                            if info.st_nlink > 1:
+                                identity = (info.st_dev, info.st_ino)
+                                if identity in hard_links:
+                                    continue
+                                hard_links.add(identity)
+                            total += info.st_size
+            sizes['cargo_target_bytes'] = total
+    with suppress(OSError):
+        info = archive.lstat()
+        if stat.S_ISREG(info.st_mode):
+            sizes['nextest_archive_bytes'] = info.st_size
+    return sizes
+
+
 def measure_machine(folder: Path, machine: str, source: Path, environment: Mapping[str, str], *,
                     prefix: Sequence[str] = ('nix', 'develop', '--no-write-lock-file', '.#default', '-c'),
                     vulkaninfo: str = 'vulkaninfo',
@@ -1125,7 +1154,8 @@ def measure_machine(folder: Path, machine: str, source: Path, environment: Mappi
             with (run / 'nextest.log').open('wb') as output:
                 status = subprocess.run(command, cwd=run_source, env=run_environment,
                                         stdout=output, stderr=subprocess.STDOUT, check=False).returncode
-            write_json(run / 'run.json', {'status': status, 'config_sha256': digest(config)})
+            write_json(run / 'run.json', {'status': status, 'config_sha256': digest(config),
+                                         **gpu_output_sizes(run / 'cargo-target', folder / 'hana-tests.tar.zst')})
             publish(run)
             if status not in (0, 100):
                 raise ValueError(f'Nextest could not complete run {number}; exit {status}')
@@ -1701,20 +1731,23 @@ except Exception as error:
     reason = str(error)
 finally:
     finished = root / 'finished.json'
+    finished_at = time.time()
     write_json(finished, {'status': status, 'reason': reason,
-                         'setup': read_json(root / 'setup.json'), 'finished': time.time(), **result})
+                         'setup': read_json(root / 'setup.json'), 'finished': finished_at, **result,
+                         **gpu_output_sizes(root / 'target', root / 'hana-tests.tar.zst')})
     transfer('Upload GPU final result', '--max-time', '60', '-T', str(finished), str(links['finished']))
 '''
 
 
 def guest_program(*, require_hardware_vulkan: bool = True) -> str:
     definitions = (mapping, read_json, write_json, open_regular_input, digest, checked, hardware_vulkan, trial_environment,
-                   _trial_entry, remove_trial_folder, archive_arguments, junit_config, no_publish, measure_machine, string_list,
+                   _trial_entry, remove_trial_folder, archive_arguments, junit_config, no_publish, gpu_output_sizes,
+                   measure_machine, string_list,
                    verify_hana_nextest, upload_gpu_progress, read_test_environment, run_hana_nextest)
     return ('from __future__ import annotations\n'
             + 'from pathlib import Path\nfrom collections.abc import Callable, Generator, Mapping, Sequence\n'
-            + 'from contextlib import contextmanager\n'
-            + 'from typing import cast\nimport hashlib, json, os, re, shlex, shutil, subprocess, sys, tarfile, time\n'
+            + 'from contextlib import contextmanager, suppress\n'
+            + 'from typing import cast\nimport hashlib, json, os, re, shlex, shutil, stat, subprocess, sys, tarfile, time\n'
             + f'GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS = {GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS}\n'
             + f'HANA_TEST_ENVIRONMENT = {HANA_TEST_ENVIRONMENT!r}\n'
             + f'REQUIRE_HARDWARE_VULKAN = {require_hardware_vulkan!r}\n'
@@ -2201,17 +2234,23 @@ def record_hana_gpu_result_steps(path: Path, result_path: Path, received_at: flo
         record_hana_gpu_steps(path, times)
 
 
-def print_hana_gpu_step_times(path: Path) -> None:
+def print_hana_gpu_run_report(path: Path, result: Mapping[str, object]) -> None:
+    times: dict[str, object] = {}
     with suppress(OSError, ValueError, ArithmeticError, RecursionError):
         times = read_json(path)
-        durations: list[str] = []
-        for label, first, last in (('setup', 'launch', 'build start'), ('compile', 'build start', 'test start'),
-                                   ('test', 'test start', 'end')):
-            start, end = times.get(first), times.get(last)
-            minutes = (f'{(end - start) / 60:.1f} min' if isinstance(start, int) and isinstance(end, int)
-                       and 0 <= start <= end else 'unavailable')
-            durations.append(f'{label} {minutes}')
-        print('GPU step times — ' + ', '.join(durations), file=sys.stderr, flush=True)
+    fields: list[str] = []
+    for label, first, last in (('setup', 'launch', 'build start'), ('compile', 'build start', 'test start'),
+                               ('test', 'test start', 'end')):
+        start, end = times.get(first), times.get(last)
+        minutes = (f'{(end - start) / 60:.1f} min' if isinstance(start, int) and isinstance(end, int)
+                   and 0 <= start <= end <= sys.maxsize else 'unavailable')
+        fields.append(f'{label} {minutes}')
+    for label, key in (('Cargo target', 'cargo_target_bytes'), ('nextest archive', 'nextest_archive_bytes')):
+        size = result.get(key)
+        gigabytes = (f'{size / 1_000_000_000:.2f} GB'
+                     if isinstance(size, int) and not isinstance(size, bool) and 0 <= size <= sys.maxsize else '—')
+        fields.append(f'{label} {gigabytes}')
+    print('GPU step times — ' + ', '.join(fields), file=sys.stderr, flush=True)
 
 
 class GpuBoxEnded(ValueError):
@@ -3371,7 +3410,7 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
             document = read_complete_result(finished) if cleanup_pending else read_json(finished)
             if document is not None:
                 result = nextest_result(document, attempt, manifest)
-                print_hana_gpu_step_times(box / 'steps.json')
+                print_hana_gpu_run_report(box / 'steps.json', document)
                 if cleanup_pending:
                     print(PENDING_END_NOTICE, file=sys.stderr, flush=True)
                 return result

@@ -198,6 +198,11 @@ elif name == 'cargo':
     else:
         assert args[:2] == ['nextest', 'run'], args
         assert Path(args[args.index('--extract-to') + 1]).is_dir(), 'The extraction directory must exist'
+        target = Path(os.environ['CARGO_TARGET_DIR'])
+        target.mkdir()
+        artifact = target / 'fixture-build'
+        artifact.write_bytes(b'fixture build output')
+        os.link(artifact, target / 'hard-link')
         config = Path(args[args.index('--config-file') + 1])
         junit = Path(tomllib.loads(config.read_text())['profile']['ci']['junit']['path'])
         junit.write_text('<testsuites/>')
@@ -219,10 +224,17 @@ elif name == 'cargo':
         self.assertEqual(result.returncode, 0, result.stderr)
         finished = trial.read_json(uploaded / 'finished.json')
         self.assertEqual(finished['status'], 'complete', finished)
+        self.assertEqual(finished['nextest_archive_bytes'], downloaded_archive.stat().st_size)
         self.assertEqual(trial.read_json(uploaded / 'progress.json')['step'], 'runner start')
         for number in (1, 2):
             with tarfile.open(uploaded / f'result-{number}.tar.gz') as bundle:
                 names = bundle.getnames()
+                run = bundle.extractfile(f'machines/g6.xlarge/{number}/run.json')
+                assert run is not None
+                with run:
+                    report = trial.mapping(cast(object, json.load(run)))
+                self.assertEqual(report['cargo_target_bytes'], len(b'fixture build output'))
+                self.assertEqual(report['nextest_archive_bytes'], downloaded_archive.stat().st_size)
                 machine = bundle.extractfile('machines/g6.xlarge/machine.json')
                 assert machine is not None
                 with machine:
@@ -295,6 +307,7 @@ elif name == 'cargo':
             print(json.dumps(args), file=log)
         assert Path('Cargo.toml').is_file()
         assert target.is_dir() and not list(target.iterdir())
+        (target / 'fixture-build').write_bytes(b'fixture build output')
         assert os.environ['CARGO_BUILD_JOBS'] == '8'
         assert os.environ['CARGO_NET_OFFLINE'] == 'true'
         if progress_mode in ('empty package', 'empty target'):
@@ -367,6 +380,8 @@ elif name == 'cargo':
                     self.assertFalse((folder / 'cargo-invocations').exists())
                     shutil.rmtree(folder / 'source')
                     continue
+                self.assertEqual(document['cargo_target_bytes'], len(b'fixture build output'))
+                self.assertIsNone(document['nextest_archive_bytes'])
                 calls = folder / 'cargo-invocations'
                 call, = calls.read_text().splitlines()
                 shutil.rmtree(folder / 'source')
@@ -3405,9 +3420,10 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
 
         self.assertEqual(code, 0, errors)
         self.assertEqual(pause.call_args_list, [mock.call(10), mock.call(10)])
+        self.assertIn('Cargo target —, nextest archive —', errors)
 
-        for seen_test_start in (True, False):
-            with self.subTest(seen_test_start=seen_test_start):
+        for seen_test_start, archive_bytes, archive_size in ((True, 750_000_000, '0.75 GB'), (False, None, '—')):
+            with self.subTest(seen_test_start=seen_test_start, archive_bytes=archive_bytes):
                 launch_at = int(self.fake.now)
                 self.fake.launch_time = datetime.fromtimestamp(launch_at, UTC).isoformat()
                 self.fake.lose_nextest_result = True
@@ -3431,6 +3447,9 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                             'build start': launch_at + 240, 'test start': launch_at + 360,
                         }
                         document['finished'] = launch_at + 550
+                        document['cargo_target_bytes'] = 2_500_000_000
+                        if archive_bytes is not None:
+                            document['nextest_archive_bytes'] = archive_bytes
                         self.fake.objects[finished] = json.dumps(document).encode()
 
                 self.fake.on_progress_download = report_step
@@ -3438,7 +3457,8 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
 
                 self.assertEqual(code, 0, errors)
                 self.assertEqual([line for line in errors.splitlines() if line.startswith('GPU step times')],
-                                 ['GPU step times — setup 2.0 min, compile 4.0 min, test 3.0 min'])
+                                 ['GPU step times — setup 2.0 min, compile 4.0 min, test 3.0 min, '
+                                  + f'Cargo target 2.50 GB, nextest archive {archive_size}'])
                 trial_id = ledger.text(self.fake.manifest, 'trial')
                 attempt = self.fake.launch_requests[-1][3]
                 box = trial.gpu_box(trial.trial_root() / trial_id, trial_id, size, attempt)
