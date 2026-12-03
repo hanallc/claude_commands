@@ -27,6 +27,7 @@
 // Use <output-folder> --tip-design for the six dark tooltip captures.
 // Use <output-folder> --running-tip to capture the running step tooltip and its row.
 // Use <output-folder> --running-card-shots to capture the Running card, GPU tooltip, and preparation row.
+// Use --lane-limits with an output PNG path to capture the Build limits card.
 // Use --handler-tip after the output folder to capture the handler tooltip.
 // Use <output-folder> --aws-cost-shots to capture the approved AWS costs example.
 // Add a folder with live memory.json, report.json, and memory_live.html for the Day images.
@@ -84,6 +85,7 @@ const requestedShot = gateMode ? undefined : process.env.MEMORY_PAGE_SHOT;
 const stepCallProof = previousPage === '--step-call';
 const buildToolsProof = previousPage === '--build-tools';
 const ciServicesProof = previousPage === '--ci-services';
+const laneLimitsProof = previousPage === '--lane-limits';
 const outsideQueueProof = previousPage === '--outside-queue';
 const queueDragProof = previousPage === '--queue-drag';
 const queueConflictProof = previousPage === '--queue-conflict';
@@ -110,7 +112,7 @@ const killProof = killShot || killVerifyShot || killControlProof || killBothShot
   || killEveryRow;
 const focusedProof = stepCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueConflictProof
   || queueRowsProof || guestTipProof || guestMemoryProof || runningTipProof || runningCardShots || standingProof || handlerTipProof
-  || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof || capMotionProof;
+  || laneLimitsProof || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof || capMotionProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 // nate, 11-30 (List 919): the Moved column is removed from both tables.
@@ -956,7 +958,22 @@ try {
     if (unnamedPlace >= 0) members.splice(unnamedPlace, 0, unnamed);
     return {revision:reading.move_revision, members, kept_runs:(reading.held_places ?? []).map(row => row.key)};
   };
+  const lanePosts = [];
   const server = createServer(async (req, res) => {
+    if (laneLimitsProof && req.url === '/console/tune') {
+      res.writeHead(200, {'Content-Type':'application/json'});
+      if (req.method === 'GET') {
+        res.end(JSON.stringify({token:'lane-token'}));
+      } else {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const fields = Object.fromEntries(new URLSearchParams(Buffer.concat(chunks).toString()));
+        lanePosts.push(fields);
+        res.end(JSON.stringify({state:'saved', live_value:fields.key === 'cloud_gate_slots' ? '9' : '2',
+          live_read_at:readings.lane_limits.build_limits.lane_read_at + 1}));
+      }
+      return;
+    }
     if (req.url.split('?', 1)[0] === '/console/review/new-item') {
       res.writeHead(200, {'Content-Type':'application/json'});
       if (req.method === 'POST') {
@@ -1286,6 +1303,165 @@ try {
             console.log(JSON.stringify({pass:true,proof:'Cap motion',checks}));
             break browserProof;
           }
+        }
+        if (laneLimitsProof) {
+          await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});
+          servedReading = readings.lane_limits;
+          await navigate('memory_live.html');
+          const fixtureCard = await evaluate(`(() => {
+            const section = document.querySelector('#build-limits');
+            section.open = true;
+            renderBuildLimits(proofData.build_limits);
+            const cell = key => document.querySelector('[data-tip="' + key + '"]');
+            const values = key => [...cell(key).querySelectorAll('.build-limit-value')].map(box => box.textContent);
+            const marks = key => [...cell(key).querySelectorAll('[data-lane-mark="run"]')].map(mark => mark.ariaLabel);
+            const tip = key => pageTooltipHtml(key, proofData);
+            const claudeAws = 'limit:cell:aws:claude_commands';
+            const cargoAws = 'limit:cell:aws:cargo-liner';
+            const hanaAws = 'limit:cell:aws:hana';
+            const gpuAws = 'limit:gpu:aws:hana GPU tests';
+            const macNateroids = 'limit:cell:mac:nateroids';
+            const limits = proofData.build_limits;
+            const unavailable = ${JSON.stringify(readings.lane_limits_mac_unavailable.build_limits)};
+            renderBuildLimits(unavailable);
+            const unknown = values(macNateroids)[0];
+            const gpuActive = structuredClone(limits);
+            gpuActive.aws_hana_gpu.used = 2;
+            renderBuildLimits(gpuActive);
+            const activeGpuMarks = marks(gpuAws);
+            const activeCpuMarks = marks(hanaAws);
+            renderBuildLimits(limits);
+            const {top, bottom} = section.getBoundingClientRect();
+            const battery = section.querySelector('.build-limit-battery.on-mains');
+            const gpu = cell('limit:gpu:natedev:hana GPU tests');
+            const hana = cell('limit:cell:natedev:hana');
+            const off = [macNateroids, 'limit:cell:aws:bevy_brp', 'limit:gpu:mac:hana GPU tests']
+              .map(key => [values(key)[0], cell(key).querySelector('[data-step="-1"]').disabled]);
+            return {clip:{x:0,y:Math.floor(top + scrollY - 8),width:innerWidth,height:Math.ceil(bottom - top + 16),scale:1},
+              text:section.textContent, battery:battery.textContent.trim(), batteryTip:pageTooltipHtml(battery.dataset.tip, proofData),
+              editable:[...section.querySelectorAll('[data-lane-key]')].map(cell => cell.dataset.laneKey),
+              states:[...section.querySelectorAll('.build-limit-state')].map(state => state.textContent),
+              off, unknown,
+              claudeMarks:marks(claudeAws), claudeTip:tip(claudeAws), shared:cell(claudeAws).textContent,
+              cargoMarks:marks(cargoAws), cargoShared:cell(cargoAws).textContent, cargoTip:tip(cargoAws),
+              hanaAws:values(hanaAws), gpuAws:values(gpuAws), hanaMarks:marks(hanaAws), gpuMarks:marks(gpuAws),
+              hanaTip:tip(hanaAws), gpuAwsTip:tip(gpuAws), activeGpuMarks, activeCpuMarks,
+              gpuShared:[gpu, cell(gpuAws)].map(cell => cell.querySelector('.build-limit-note').textContent),
+              hanaWait:hana.querySelector('[data-wait-count]')?.dataset.waitCount,
+              gpuWait:gpu.querySelector('[data-wait-count]')?.dataset.waitCount, gpuTip:tip(gpu.dataset.tip),
+              lowest:section.querySelector('[data-lane-key="max_runs.natedev.hana"] [data-step="-1"]').disabled};
+          })()`);
+          assert.doesNotMatch(fixtureCard.text, /Money today|Places|Memory for builds/);
+          assert.equal(fixtureCard.battery, '100%');
+          assert.match(fixtureCard.batteryTip, /100% charged · not in use/);
+          assert.equal(fixtureCard.lowest, true);
+          assert.deepEqual(fixtureCard.states, ['In use','On','In use']);
+          assert.deepEqual(fixtureCard.off, [['0',true],['0',true],['0',true]]);
+          assert.equal(fixtureCard.unknown, '—');
+          assert.deepEqual(fixtureCard.claudeMarks, ['1 running']);
+          assert.deepEqual(fixtureCard.cargoMarks, ['1 running']);
+          assert.match(fixtureCard.shared, /Shared/);
+          assert.match(fixtureCard.cargoShared, /Shared/);
+          assert.match(fixtureCard.claudeTip, /Shared AWS gate limit<\/dt><dd>8<\/dd>/);
+          assert.match(fixtureCard.cargoTip, /Shared AWS gate limit<\/dt><dd>8<\/dd>/);
+          assert.deepEqual(fixtureCard.hanaAws, ['1']);
+          assert.deepEqual(fixtureCard.gpuAws, ['4']);
+          assert.deepEqual(fixtureCard.hanaMarks, ['1 running']);
+          assert.deepEqual(fixtureCard.gpuMarks, []);
+          assert.deepEqual(fixtureCard.gpuShared, ['Shared','Shared']);
+          assert.deepEqual(fixtureCard.activeCpuMarks, ['1 running']);
+          assert.deepEqual(fixtureCard.activeGpuMarks, ['2 running']);
+          assert.match(fixtureCard.hanaTip, /CPU limit/);
+          assert.match(fixtureCard.gpuAwsTip, /GPU runs<\/dt><dd>0<\/dd>/);
+          assert.equal(fixtureCard.hanaWait, '2');
+          assert.equal(fixtureCard.gpuWait, '1');
+          assert.match(fixtureCard.gpuTip, /all GPU test places are in use/);
+          assert.deepEqual(fixtureCard.editable,
+            ['max_runs.natedev.claude_commands','cloud_gate_slots','max_runs.natedev.hana','gpu_test_slots',
+              'gpu_test_slots','max_runs.natedev.cargo-liner','cloud_gate_slots']);
+          if (comparison) {
+            const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:fixtureCard.clip});
+            await writeFile(resolve(comparison), Buffer.from(shot.data, 'base64'));
+          }
+          const afterSave = await evaluate(`new Promise((resolve, reject) => {
+            const select = selector => document.querySelector(selector);
+            const noKey = select('[data-tip="limit:cell:mac:hana"] [data-step="1"]');
+            if (!noKey.disabled) return reject(new Error('The Mac cell needs disabled buttons.'));
+            noKey.click();
+            const key = 'limit:gpu:natedev:hana GPU tests';
+            const selector = '[data-tip="' + key + '"]';
+            const awsKey = 'limit:gpu:aws:hana GPU tests';
+            const awsSelector = '[data-tip="' + awsKey + '"]';
+            const value = (cell = selector) => select(cell + ' .build-limit-value').textContent;
+            const tipLimit = limits => limitTooltipRows(key, limits).find(row => row.label === 'Limit').value;
+            const send = requestSettingSave;
+            const sent = [];
+            requestSettingSave = fields => { sent.push(fields); return send(fields); };
+            const observer = new MutationObserver(() => {
+              if (value() !== '2') return;
+              observer.disconnect();
+              clearTimeout(timeout);
+              renderBuildLimits(proofData.build_limits);
+              const retained = value();
+              const awsRetained = value(awsSelector);
+              const confirmedTip = tipLimit(proofData.build_limits);
+              const openTip = select('#tip.on')?.innerHTML ?? '';
+              const missing = structuredClone(proofData.build_limits);
+              missing.lane_read_at += 2;
+              delete missing.lane_settings.natedev['hana GPU tests'];
+              renderBuildLimits(missing);
+              const unavailable = {value:value(), disabled:select(selector + ' [data-step="1"]').disabled,
+                awsValue:value(awsSelector), awsDisabled:select(awsSelector + ' [data-step="1"]').disabled,
+                tip:tipLimit(missing)};
+              const current = structuredClone(proofData.build_limits);
+              current.lane_read_at += 2;
+              current.lane_settings.natedev['hana GPU tests'].value = '5';
+              renderBuildLimits(current);
+              const currentValue = value();
+              const awsCurrent = value(awsSelector);
+              const absent = structuredClone(missing);
+              absent.aws_hana_gpu.limit = 0;
+              renderBuildLimits(absent);
+              resolve({retained,awsRetained,confirmedTip,openTip,unavailable,currentValue,awsCurrent,
+                currentTip:tipLimit(current),sent,awsAbsent:value(awsSelector),
+                awsAbsentDisabled:select(awsSelector + ' [data-step="1"]').disabled});
+            });
+            observer.observe(select('#build-limits-content'), {childList:true, subtree:true});
+            const timeout = setTimeout(() => {
+              const status = select('#build-limit-status').textContent;
+              reject(new Error('The live lane value is ' + value() + '. ' + status));
+            }, 3000);
+            select(awsSelector + ' [data-step="-1"]').click();
+            showTip(awsKey, 0, 0, select(awsSelector));
+            if (!select('#tip.on')?.innerHTML.includes('<dt>Limit</dt><dd>4</dd>')) {
+              reject(new Error('The open GPU tooltip does not show the original limit.'));
+            }
+          })`);
+          const request = {page:'builds',key:'gpu_test_slots',value:'3',shown_value:'4'};
+          assert.deepEqual(lanePosts, [{...request,token:'lane-token'}]);
+          const {openTip, ...gpuSave} = afterSave;
+          assert.match(openTip, /Limit<\/dt><dd>2<\/dd>/);
+          assert.deepEqual(gpuSave, {retained:'2',awsRetained:'2',confirmedTip:'2',
+            unavailable:{value:'2',disabled:true,awsValue:'2',awsDisabled:true,tip:'2'},
+            currentValue:'5',awsCurrent:'5',currentTip:'5',sent:[request],awsAbsent:'0',awsAbsentDisabled:true});
+          const sharedSave = await evaluate(`new Promise((resolve, reject) => {
+            const sharedValues = () => [...document.querySelectorAll('[data-lane-key="cloud_gate_slots"] .build-limit-value')]
+              .map(value => value.textContent);
+            renderBuildLimits(proofData.build_limits);
+            const observer = new MutationObserver(() => {
+              if (!sharedValues().includes('9')) return;
+              observer.disconnect();
+              clearTimeout(timeout);
+              resolve(sharedValues());
+            });
+            observer.observe(document.querySelector('#build-limits-content'), {childList:true, subtree:true});
+            const timeout = setTimeout(() => reject(new Error('The shared limit did not render.')), 3000);
+            document.querySelector('[data-tip="limit:cell:aws:cargo-liner"] [data-step="1"]').click();
+          })`);
+          assert.deepEqual(sharedSave, ['9','9']);
+          assert.deepEqual(lanePosts[1], {page:'builds',key:'cloud_gate_slots',value:'9',shown_value:'8',token:'lane-token'});
+          console.log(JSON.stringify({pass:true,proof:'Build limits',shot:comparison,rows:fixtureCard.editable.length}));
+          break browserProof;
         }
         if (handlerTipProof) {
           await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});
