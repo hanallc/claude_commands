@@ -3184,6 +3184,7 @@ The Studio uses the List status age limit and has no `status.studio` key.
 The Studio has two views: **List** and **Org chart** (List 1103). The switch sits at the right end of the Live status row (morty, Dec 1), so the frozen top stays short. On a phone, it has its own row under the status.
 The browser keeps the view and the open person in `localStorage` (`studio-view`, `studio-org-person`).
 In the Org chart view, the page hides the List filters and rows. A List refresh keeps the switch and the chart.
+The Org chart uses the same sticky header as the List. At phone widths, only the title stays in view.
 The body holds the current view. The switch updates the pressed state of both buttons.
 `org_chart.py` builds the chart. The browser reads it from `/console/studio.html?org-chart=1&person=<staff id>`.
 The chart fragment includes inline type icons so it also works in a Studio tab without the shared SVG symbols.

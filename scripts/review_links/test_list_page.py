@@ -747,6 +747,13 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
   check(parts.every(hidden) && !hidden(chart) && localStorage.getItem('studio-view')==='org-chart',
    'Org chart hides the rows and saves the view.');
   checkActiveView('org-chart');
+  chart.style.minHeight='200vh';
+  window.scrollTo({top:300,behavior:'instant'});
+  const header=document.querySelector(matchMedia('(max-width:640px)').matches ? '.page-title' : '.page-top');
+  const top=header.getBoundingClientRect().top;
+  check(window.scrollY===300 && Math.abs(top-parseFloat(getComputedStyle(header).top))<1,
+   'The Studio header stays at the top when the Org chart scrolls.');
+  window.scrollTo({top:0,behavior:'instant'});
   chart.querySelector('.org-num').click();
   check(parts.every(node=>!hidden(node)) && hidden(chart) && shown('list') &&
    localStorage.getItem('studio-view')==='list','An Org chart item link restores the List view.');
