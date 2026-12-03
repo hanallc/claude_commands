@@ -5124,6 +5124,7 @@ class AdmissionServer:
     def _placement_reading(self, reading: records.QueueRead) -> records.QueueRead:
         reading = self._local_placement_reading(self._placement_wait_reading(reading))
         remote: list[records.RunningStep] = []
+        local_owners = {(row["pid"], row["start_time"]) for row in reading.explanation.decided_from.reservations}
         # The build runs whose current step runs on another machine (List 718).
         remote_runs: set[tuple[int, str]] = set()
         now = self.clock.now()
@@ -5152,8 +5153,21 @@ class AdmissionServer:
             current = isinstance(saved.state, placement.CurrentAssignment)
             if not current and not retained:
                 continue
-            identity = request.identity
             guest = assignment.destination.target == "mac-linux"
+            holder = saved.holder
+            # The local preparation reserves memory under the same process that holds the remote claim.
+            if (assignment.destination.provider == "ssh" and not guest
+                    and isinstance(holder, placement.ClaimHolderIdentity) and holder.host == self.host
+                    and (holder.pid, holder.start_time) in local_owners):
+                continue
+            identity = self._placement_identity(request)
+            job = identity.job
+            kind = request.constraints.command_kind
+            if isinstance(job, GateJobNotRecorded):
+                if isinstance(identity.verify, records.VerifyCall):
+                    job = StepJob(identity.verify.verb)
+                elif isinstance(kind, str):
+                    job = StepJob(kind)
             permission = saved.permission
             consumed = (current and self.current_assignments.get(assignment.episode) == key
                         and isinstance(permission, placement.PermissionConsumed))
@@ -5190,11 +5204,10 @@ class AdmissionServer:
                 pid=pid, started_at=consumed_at,
                 unit=identity.unit, project=gate.step_project(request.profile.repo), execution=evidence,
                 assignment_host=assignment.destination.host, verify=identity.verify,
-                assignment_target=assignment.destination.target if guest or identity.gate_targets is not None else "",
+                assignment_target=assignment.destination.target,
                 placement_candidates=saved.placement_candidates or self._placement_candidate_reading(request),
                 confirmed_guest=confirmed, counter=counter, remote_use=use,
-                route=request.route if guest or identity.gate_targets is not None else records.DIRECT_CARGO,
-                job=identity.job if guest or identity.gate_targets is not None else GATE_JOB_NOT_RECORDED,
+                route=request.route, job=job,
                 gate_targets=identity.gate_targets,
                 mac_placement=f"{assignment.episode}/{assignment.attempt}"
                     if (assignment.destination.provider == "mac" or confirmed is not None
