@@ -131,8 +131,13 @@ def check(text: str, kind: Kind, *, key: review.QuestionKey | None = None,
     separate_title = bool(title) and title not in lines and heading not in lines
     if separate_title:
         failures += fast_check(title, "list field")
+    if failures:
+        outcome = review.QuestionReviewFailed(text, (), failures)
+        if key is not None:
+            review.save_question_review(key, outcome)
+        return outcome
     if kind in _FAST_ONLY:
-        return _with_code_failures(review.QuestionAccepted(text), failures, key)
+        return review.QuestionAccepted(text)
     draft = f"{heading}\n\n{text}" if separate_title else text
     model_key = key or review.QuestionKey(kind, draft)
     if title:
@@ -142,21 +147,7 @@ def check(text: str, kind: Kind, *, key: review.QuestionKey | None = None,
         result = review.review_question(model_key, draft, console_kind=kind)
     else:
         result = review.review_question(model_key, draft, console_kind=kind, caption_layout=caption_layout)
-    # The model also reads a draft that fails a code rule, so one refusal names both (List 2237).
-    return _with_code_failures(replace(result, question=text) if separate_title else result, failures, key)
-
-
-def _with_code_failures(result: review.QuestionOutcome, failures: tuple[review.RuleFailure, ...],
-                        key: review.QuestionKey | None) -> review.QuestionOutcome:
-    if not failures:
-        return result
-    if isinstance(result, (review.QuestionAwaitingFacts, review.QuestionReviewFailed)):
-        outcome = replace(result, failures=(*failures, *result.failures))
-    else:
-        outcome = review.QuestionReviewFailed(result.question, (), failures)
-    if key is not None:
-        review.save_question_review(key, outcome)
-    return outcome
+    return replace(result, question=text) if separate_title else result
 
 
 def require(text: str | Sequence[str], kind: Kind, *, identity: str | review.QuestionKey = "", title: str = "",

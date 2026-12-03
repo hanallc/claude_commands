@@ -1025,9 +1025,7 @@ New answers mark the navigation entry until the user visits the page.
 
 - `ask --ask "<one line>" [--context "<why now>"] [--item "<entry>" ...] [--recommend "<choice and why>"] [--choice "<answer>" ...] [--unit <unit>]` files a reviewed question without a reply to the user.
   The [Console text standard](../console_text_standard.md) applies to `ask` and to answers and replies from the writer.
-  The fast check tests text patterns. The model reviewer also reads a draft that fails the fast check,
-  so one refusal names both kinds of failure (List 2237).
-  So a draft that fails the fast check costs one model call.
+  The fast check tests text patterns before the existing model reviewer reads the draft.
   The model checks how the parts of a structured question relate and returns a draft verdict.
   The cache reuses an approval when the title, exact draft text, rules, date, time zone, and caption layout match.
   The model reviews a held split draft again.
