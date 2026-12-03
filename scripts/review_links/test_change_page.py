@@ -47,11 +47,12 @@ from scripts.lib import atomic_file, conf, limit_stops, scratch, urgency
 from scripts.message import send_result
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
-from scripts.production import change_routing, change_review, footer_counts, next_item, record_store, showrunners, staff, the_list, unrouted_alert, update_registration
+from scripts.production import change_routing, change_review, footer_counts, list_exchange, next_item, record_store, showrunners, staff, the_list, unrouted_alert, update_registration
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, production_staff_record
 from scripts.feature_log import feature_log
 from scripts.review_links import change_browser, change_page, serve, image_store, page_frame, review_events, review_link
+from scripts.review_links import answer_sources, list_page
 from scripts.review_links import new_item_dialog, question_record, reply_tokens, review_actions, review_items, review_page, review_submissions
 from scripts.review_links.server_test_support import started_review_server
 from scripts.rebuild import need
@@ -748,6 +749,10 @@ class ChangePageTests(unittest.TestCase):
                     with status.locked():
                         replacement = replace(original, question_id="replacement")
                         status.write_slots(page, row, replace(slots, question=replacement))
+                        path = status.path(page, row)
+                        fields = change_page.delivery_state.read_fields(path)
+                        _ = fields.pop("earlier_questions", None)
+                        _ = path.write_text(json.dumps(fields))
                     return review.QuestionAccepted(words)
 
                 with patch.object(review, "review_question", side_effect=read_draft) as reader:
@@ -766,6 +771,149 @@ class ChangePageTests(unittest.TestCase):
                 self.assertIn(words, source.read_text())
                 self.assertEqual(status.slots(page, row).question,
                                  change_page.AnsweredQuestion(original.question_id, original.text, words))
+
+    def log_sent_question(self, delivery: change_page.MessageDelivery, message: str) -> None:
+        path = self.temporary / "state/message/log.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        key = change_page.review_delivery_key(delivery.page.review_list, delivery.row, delivery.attempt)
+        with path.open("a", encoding="utf-8") as log:
+            _ = log.write(json.dumps({"from": change_page.SENDER, "outcome": "sent", "key": key, "text": message,
+                                      "time": datetime.now().astimezone().isoformat()}) + "\n")
+
+    def test_answer_question_saves_three_replies_when_the_first_arrives_last(self) -> None:
+        key = self.file_user_question()
+        status = change_page.DeliveryStatus(self.root)
+        prompts = ("For: the narrow screen\n\nWhich layout is ready?", "Where is its preview?", "Who checked it?")
+        answers = ("The wide layout is ready.\n\nIt has room for all controls.", "The preview is attached.", "Bob checked it.")
+        members = staff.snapshot()
+
+        def question_item() -> review_items.ReviewItem:
+            item, = review_items.read(self.root, members=members, reply_target=key)
+            return review_items.read_current(self.root, item, members)
+
+        item = question_item()
+        assert isinstance(item.source, review_items.QuestionSource)
+        answer_sources.file_saved_question(item.source.record, members)
+        target = review_actions.studio_question_target(question_item())
+        list_id = f"L{target.number}"
+
+        def ask(prompt: str) -> str:
+            item = question_item()
+            assert isinstance(item.source, review_items.QuestionSource)
+            record = item.source.record
+            route = change_browser.question_route(record, members)
+            delivery, _ = review_actions.studio_question_action(
+                item, record, "question", prompt, status, route, target, verify_revision=question_item)
+            change_page.deliver(delivery, status)
+            page = review_actions.delivery_page(item, status)
+            current = status.slots(page, page.rows[0]).question
+            assert isinstance(current, change_page.OpenQuestion)
+            notice = change_browser.question_message("question", "", item.title, "", prompt, key)
+            message = notice.replace(change_page.reply_command(key), change_page.reply_command(key, current.question_id))
+            self.log_sent_question(delivery, message)
+            return current.question_id
+
+        first, second = ask(prompts[0]), ask(prompts[1])
+        page = review_actions.delivery_page(question_item(), status)
+        row, = page.rows
+        path = status.path(page, row)
+        fields = change_page.delivery_state.read_fields(path)
+        _ = fields.pop("earlier_questions")
+        _ = path.write_text(json.dumps(fields))
+        third = ""
+
+        def ask_while_reviewing(*_args: object, **_kwargs: object) -> review.QuestionAccepted:
+            nonlocal third
+            third = ask(prompts[2])
+            return review.QuestionAccepted(answers[1])
+
+        with patch.object(review, "review_question", side_effect=ask_while_reviewing) as review_reply:
+            self.assertTrue(change_page.answer_item(key, answers[1], second, status))
+        review_reply.assert_called_once()
+        self.assertEqual(status.slots(page, row).question, change_page.OpenQuestion(third, prompts[2], change_page.NoDelivery()))
+        item = question_item()
+        assert isinstance(item.source, review_items.QuestionSource)
+        self.assertEqual(item.source.record.item["followup"]["text"], prompts[2])
+        _ = change_page.console_folder(self.root)
+        waiting_card = review_page.build_snapshot(self.root).body(key, view=review_page.ReviewBodyView.STUDIO_QUESTION)
+        self.assertIn(f'"waitingWhy": "{prompts[2]}"', html.unescape(waiting_card.decode()))
+        self.assertIn(f'"state": "{review_items.ReviewState.WAITING}"', html.unescape(waiting_card.decode()))
+        with self.assertRaisesRegex(question_record.AnswerRefused, "does not match"):
+            _ = change_page.answer_item(key, answers[0], "unknown", status)
+        self.assertTrue(change_page.answer_item(key, answers[2], third, status))
+
+        command = ["answer-question", "--item", key, "--question", first, "--text", answers[0]]
+        with patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")):
+            self.assertEqual(change_page.main(command), 0)
+        before_retry = the_list.load(target.keeper, list_id)
+        self.assertEqual(len(before_retry.filed_exchanges), 3)
+        with patch.object(review, "review_question") as review_reply:
+            self.assertFalse(change_page.answer_item(key, answers[0], first, status))
+        review_reply.assert_not_called()
+
+        stored = the_list.load(target.keeper, list_id)
+        filed = [(exchange.question, exchange.answer.text) for exchange in stored.filed_exchanges
+                 if isinstance(exchange.answer, list_exchange.ExchangeAnswer)]
+        self.assertEqual(filed, [(prompts[i], answers[i]) for i in (1, 2, 0)])
+        detail = list_page.render_item_detail(self.root, list_page.ListRecord(target.keeper, stored), status=status,
+                                              review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        for answer in answers:
+            for paragraph in answer.split("\n\n"):
+                self.assertIn(paragraph, detail)
+
+    def test_legacy_reply_retry_keeps_the_original_answer_when_a_later_ask_repeats_the_text(self) -> None:
+        key = self.file_user_question()
+        status = change_page.DeliveryStatus(self.root)
+        prompt, answer = "Which layout fits?", "The wide layout fits."
+
+        def ask(words: str) -> tuple[str, Path]:
+            item, = review_items.read(self.root, reply_target=key)
+            delivery, _ = review_actions.question_action(item, "question", words, status)
+            change_page.deliver(delivery, status)
+            current = status.slots(delivery.page, delivery.row).question
+            assert isinstance(current, change_page.OpenQuestion)
+            self.log_sent_question(delivery, delivery.message)
+            return current.question_id, delivery.page.review_list
+
+        first, path = ask(prompt)
+        self.assertTrue(change_page.answer_item(key, answer, first, status))
+        record = update_registration.read_question_record(path)
+        _ = record.item["followups"][0].pop("question_id")
+        update_registration.write_question_record(record)
+        _ = ask(prompt)
+        _ = ask("Who reviewed it?")
+
+        before = path.read_bytes()
+        with patch.object(review, "review_question") as review_reply:
+            self.assertFalse(change_page.answer_item(key, answer, first, status))
+        review_reply.assert_not_called()
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_latest_question_reply_saves_when_an_earlier_reply_finishes_during_review(self) -> None:
+        key = self.file_user_question()
+        status = change_page.DeliveryStatus(self.root)
+
+        def ask(words: str) -> str:
+            item, = review_items.read(self.root, reply_target=key)
+            delivery, _ = review_actions.question_action(item, "question", words, status)
+            change_page.deliver(delivery, status)
+            current = status.slots(delivery.page, delivery.row).question
+            assert isinstance(current, change_page.OpenQuestion)
+            return current.question_id
+
+        first, latest = ask("Which layout fits?"), ask("Who reviewed it?")
+        earlier_reply, latest_reply = "The wide layout fits.", "Bob reviewed it."
+
+        def review_reply(_record: update_registration.QuestionRecord, _words: str, question_id: str) -> None:
+            if question_id == latest:
+                self.assertTrue(change_page.answer_item(key, earlier_reply, first, status))
+
+        with patch.object(update_registration, "review_console_reply", side_effect=review_reply):
+            self.assertTrue(change_page.answer_item(key, latest_reply, latest, status))
+        item, = review_items.read(self.root, reply_target=key)
+        assert isinstance(item.source, review_items.QuestionSource)
+        self.assertNotIn("followup", item.source.record.item)
+        self.assertEqual([pair["reply"] for pair in item.source.record.item["followups"]], [earlier_reply, latest_reply])
 
     def test_answer_question_saves_without_reading_a_bad_unrelated_question(self) -> None:
         key = self.file_user_question()

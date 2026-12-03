@@ -142,6 +142,7 @@ class StoredDeliverySlots(TypedDict, total=False):
     validation: StoredValidationIntent | StoredValidationRequested
     verdict: StoredDeliveryIntent
     question: StoredOpenQuestion | StoredAnsweredQuestion
+    earlier_questions: dict[str, str]
     user_answer: StoredUserAnswer
     review_message: StoredReviewMessage
 
@@ -1772,6 +1773,16 @@ class DeliveryStatus:
         if isinstance(slots.verdict, DeliveryIntent):
             fields["verdict"] = stored_intent(slots.verdict)
         question = slots.question
+        earlier = slots.earlier_questions
+        if row == page.review_list.stem and row.startswith("question-") and isinstance(question, OpenQuestion):
+            previous = self.slots(page, row)
+            # A rollback restores the history from before the new question.
+            if question.question_id not in previous.earlier_questions:
+                earlier = previous.earlier_questions
+                if isinstance(previous.question, OpenQuestion) and previous.question.question_id != question.question_id:
+                    earlier = {**earlier, previous.question.question_id: previous.question.text}
+        if earlier:
+            fields["earlier_questions"] = earlier
         if isinstance(question, OpenQuestion):
             fields["question"] = {"question_id": question.question_id, "text": question.text, "delivery": (
                 stored_intent(question.delivery)
@@ -4015,6 +4026,130 @@ def _save_and_file_change_reply(status: DeliveryStatus, page: ReviewPage, row: s
     return changed
 
 
+def sent_native_question(record: update_registration.QuestionRecord, key: str,
+                         question_id: str) -> OpenQuestion | AnsweredQuestion | NoQuestion:
+    """Recover an old ID from its delivered Review message."""
+    from scripts.message.review_hold import message_state_directory
+
+    events = review_events.decode(record.item.get("review_log", ""))
+    asks = [index for index, event in enumerate(events)
+            if event.who == "nate" and event.words.startswith("question: ")]
+    command = "\nAnswer with this command:\n" + reply_command(key, question_id)
+    delivered: set[int] = set()
+    try:
+        with (message_state_directory() / "log.jsonl").open(encoding="utf-8") as log:
+            for line in log:
+                if question_id not in line:
+                    continue
+                try:
+                    entry = cast(object, json.loads(line))
+                    match entry:
+                        case {"from": sender, "outcome": "sent", "key": str(delivery_key),
+                              "time": str(stamp), "text": str(message)} if (
+                            sender == SENDER and delivery_key.startswith(REVIEW_DELIVERY_KEY_PREFIX)
+                            and message.rstrip().endswith(command)
+                        ):
+                            sent = datetime.fromisoformat(stamp)
+                        case _:
+                            continue
+                except ValueError:
+                    continue
+                title, _, words = message.rstrip().removesuffix(command).partition("\n")
+                if not title.startswith("From the user (via Review), Ask question: "):
+                    continue
+                index = next((index for index in reversed(asks) if events[index].time <= sent), -1)
+                if index == -1:
+                    continue
+                prompt = " ".join(events[index].words.removeprefix("question: ").split())
+                body = words.partition("\n")[2] if words.startswith("For: ") else words
+                if prompt in (" ".join(words.split()), " ".join(body.split())):
+                    delivered.add(index)
+    except FileNotFoundError:
+        pass
+    if len(delivered) != 1:
+        return NoQuestion()
+    start, = delivered
+    end = next((index for index in asks if index > start), len(events))
+    prompt = events[start].words.removeprefix("question: ").strip()
+    positions = record.item.get("reply_log_positions", {})
+    for index, exchange in enumerate(record.item.get("followups", [])):
+        if start < positions.get(str(index), -1) < end and exchange["followup"].split() == prompt.split():
+            return AnsweredQuestion(question_id, exchange["followup"], exchange["reply"])
+    superseded = "Superseded followup: " + " ".join(prompt.split())
+    if any(event.who == "nate" and " ".join(event.words.split()) == superseded
+           for event in events[start + 1:end]):
+        return OpenQuestion(question_id, prompt, NoDelivery())
+    return NoQuestion()
+
+
+def answer_native_question(record: update_registration.QuestionRecord, page: ReviewPage, row: str, key: str,
+                           question_id: str, text: str, who: str, status: DeliveryStatus,
+                           members: staff.StaffSnapshot) -> bool:
+    """Save a tracked reply and file it on the linked Studio item."""
+    from scripts.review_links.answer_sources import file_saved_question
+
+    def reply_target(current: update_registration.QuestionRecord, slots: DeliverySlots,
+                     recovered: OpenQuestion | AnsweredQuestion | NoQuestion) -> OpenQuestion | AnsweredQuestion:
+        for exchange in current.item.get("followups", []):
+            if exchange.get("question_id") == question_id:
+                saved = AnsweredQuestion(question_id, exchange["followup"], exchange["reply"])
+                return status.question_for_reply(replace(slots, question=saved), question_id, text)
+        if isinstance(slots.question, NoQuestion) or slots.question.question_id != question_id:
+            prompt = slots.earlier_questions.get(question_id)
+            if prompt is not None:
+                return OpenQuestion(question_id, prompt, NoDelivery())
+            if not isinstance(recovered, NoQuestion):
+                return status.question_for_reply(replace(slots, question=recovered), question_id, text)
+        return status.question_for_reply(slots, question_id, text)
+
+    def read_current() -> update_registration.QuestionRecord:
+        current = update_registration.read_question_record(record.path, record.owner)
+        identity = record.item.get("review_id", "")
+        if (current.owner != record.owner or current.item.get("review_id", "") != identity
+                or "review_submission" in current.item):
+            raise update_registration.RegistrationFailure("reply", f"{record.path}: The selected Question changed.")
+        if current.status != "open":
+            raise update_registration.RegistrationFailure("reply", f"{record.owner}/{identity or record.path.name}: no longer open")
+        return current
+
+    record = read_current()
+    slots = status.slots(page, row)
+    recovered = NoQuestion()
+    try:
+        selected = reply_target(record, slots, recovered)
+    except question_record.AnswerRefused:
+        recovered = sent_native_question(record, key, question_id)
+        selected = reply_target(record, slots, recovered)
+    if not text:
+        raise update_registration.RegistrationFailure("reply", "the reply is empty")
+    unavailable = (update_registration.review_console_reply(record, text, question_id)
+                   if isinstance(selected, OpenQuestion) else None)
+    with status.locked(), update_registration.wrap_question_locks(record.owner):
+        current = read_current()
+        slots = status.slots(page, row)
+        question = reply_target(current, slots, recovered)
+        latest = isinstance(slots.question, OpenQuestion) and slots.question.question_id == question_id
+        changed = isinstance(question, OpenQuestion)
+        if changed:
+            pending = current.item.get("followup")
+            if latest:
+                if (question.text != selected.text or current.item.get("followup", {}).get("text")
+                        != record.item.get("followup", {}).get("text")):
+                    raise update_registration.RegistrationFailure("reply", "The selected Question changed.")
+            else:
+                current.item["followup"] = {"text": question.text, "sent": ""}
+            update_registration.record_followup_reply(current.item, text, who, review_unavailable=unavailable)
+            current.item["followups"][-1].update(question_id=question_id, replied_at=current.item["answered_at"])
+            if not latest and pending is not None:
+                current.item["followup"] = pending
+            update_registration.write_question_record(current)
+        if latest:
+            answered = AnsweredQuestion(question_id, question.text, text)
+            status.write_slots(status.metadata_page(page), row, replace(slots, question=answered))
+    file_saved_question(current, members)
+    return changed
+
+
 def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) -> bool:
     from scripts.review_links import decision_store, efficiency_reviews, review_items, review_submissions
     if key.startswith(review_submissions.KEY_PREFIX):
@@ -4052,6 +4187,8 @@ def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) 
             path, row = efficiency_reviews.path(source.path), decision_store.efficiency_identity(item)
         page = ReviewPage(path, path.parent, (row,), '')
         text = words.strip()
+        if question_id and isinstance(source, review_items.QuestionSource) and "review_submission" not in source.record.item:
+            return answer_native_question(source.record, page, row, item.key, question_id, text, who, status, members)
         slots = status.slots(page, row)
         selected = slots.question
         tracked = not isinstance(selected, NoQuestion) or bool(question_id)
