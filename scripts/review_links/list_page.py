@@ -5645,6 +5645,7 @@ async function saveListTag(key,edit,draft,undo){
 
 # Use the Python case-folding table for browser search.
 SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + page_frame.MOTION_SCRIPT + record_table.SCRIPT
+          + page_frame.LIST_ROW_TOGGLE_SCRIPT
           + review_legacy.SHOW_ALIAS_SCRIPT
           + review_page.REVIEW_FORM_SCRIPT
           + record_table.DATE_TIME_SCRIPT + '''(() => {
@@ -7633,7 +7634,7 @@ function bindFeedbackForm(form,view=tableView){
    const changesParking=parks || action==='unpark' || scheduleWrite;
    const closeSavedCard=()=>{
     view.closeCard(key,{focusShow:parkForDelivery});
-    if(view===tableView) inlineHost?.dispatchEvent(new Event('list-item-closed'));
+    publishListItemClosed(view);
    };
    const focusUnpark=buttonAction==='unpark' && document.activeElement===unpark;
    const rejectsRepair=action==='not works';
@@ -8588,8 +8589,8 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  let beforeApply=pauseForTyping();
  if(beforeApply) await beforeApply;
  if(!current()) return;
- const titleEditor=document.querySelector(':is([data-title-editor],[data-description-editor]):not([hidden])');
- const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,()=>saving>0 || Boolean(titleEditor));
+ const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,
+  ()=>inlineHost ? listItemHasWork() : saving>0 || listEditorOpen());
  if(newer || saving) return newer;
  const freshEtag=page?.querySelector('[data-page-status]')?.dataset.studioEtag;
  let rows;
@@ -8611,7 +8612,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   await refreshListOverlay(item,view,{snapshot,current});
   return;
  }
- const held=()=>newer || saving || document.querySelector(':is([data-title-editor],[data-description-editor]):not([hidden])') ||
+ const held=()=>newer || saving || listEditorOpen() ||
   document.querySelector('.list-schedule-dialog[open]') ||
   parkPickerBlocksRefresh() || listOverlayBlocksRefresh() ||
   (!_supersede && document.activeElement?.closest('[data-studio-question-card]') &&
@@ -8858,8 +8859,15 @@ function hideReviewCard(card){
 function reopenReturnedReview(){
  if(!activeReview && !activeListCard && returnedReviews.length) showReviewCard(returnedReviews.shift());
 }
+function listEditorOpen(){
+ return Boolean(document.querySelector(':is([data-title-editor],[data-description-editor]):not([hidden])'));
+}
 function listItemHasWork(){
- return Boolean(saving || undoItems.size || reviewDialog.querySelector('iframe[data-saving]'));
+ return Boolean(saving || undoItems.size || linkedReviewDrafts.size ||
+  reviewDialog.querySelector('iframe[data-saving]') || listEditorOpen() || pageHoldsInput());
+}
+function publishListItemClosed(view){
+ if(view===tableView) inlineHost?.dispatchEvent(new Event('list-item-closed'));
 }
 function publishListItemIdle(){
  if(inlineHost?.hidden && !listItemHasWork()) inlineHost.dispatchEvent(new Event('list-item-idle'));
@@ -8983,8 +8991,8 @@ function nameOverlayFields(item){
  }
 }
 
-function showListCard(link,key){
- const source=rowIn(content,key);
+async function showListCard(link,key){
+ let source=rowIn(content,key),unavailable=false;
  if(!activeListCard){
   if(activeReview) return;
   pageRefresh.abandon();
@@ -8997,6 +9005,28 @@ function showListCard(link,key){
  card.item=null;
  card.view=null;
  reviewTitle.textContent=link.textContent;
+ reviewClose.disabled=false;
+ if(!reviewDialog.open) showListReviewDialog();
+ reviewClose.focus({preventScroll:true});
+ if(!source && inlineHost){
+  const status=document.createElement('p');
+  status.role='status';
+  status.textContent='Loading the item…';
+  listOverlay.append(status);
+  try{
+   const query=new URLSearchParams({item:key,detail:'row'});
+   const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
+   if(response.ok){
+    const page=new DOMParser().parseFromString(await response.text(),'text/html');
+    const list=page.querySelector('[data-list]');
+    if(!list) throw new Error('The page has no list.');
+    decodeListKeys(list);
+    source=rowIn(list,key);
+   }else unavailable=response.status!==404;
+  }catch(_){unavailable=true;}
+  if(activeListCard!==card || !status.isConnected) return;
+  status.remove();
+ }
  if(source){
   const item=source.cloneNode(true),detail=recordDetails(item);
   const openDetails=source.openDetails;
@@ -9014,8 +9044,7 @@ function showListCard(link,key){
   item.querySelector('[data-detail]').hidden=false;
   item.querySelector('.list-row').classList.add('open');
   const toggle=item.querySelector('.list-toggle');
-  toggle.setAttribute('aria-expanded','true');
-  toggle.setAttribute('aria-label','Hide item '+item.dataset.number);
+  setListRowToggle(toggle,true,'Hide item '+item.dataset.number);
   toggle.addEventListener('click',()=>closeListCard());
   const table=document.createElement('table');
   table.setAttribute('aria-label',link.textContent);
@@ -9032,13 +9061,10 @@ function showListCard(link,key){
   const notice=document.createElement('p');
   notice.role='status';
   const number=key.match(/\/L([1-9]\d*)$/)?.[1];
-  notice.textContent=number ? 'Item #'+number+' is not on the List' : 'The List item is unavailable.';
+  notice.textContent=!unavailable && number ? 'Item #'+number+' is not on the List' : 'The List item is unavailable.';
   listOverlay.append(notice);
  }
- reviewClose.disabled=false;
- if(!reviewDialog.open) showListReviewDialog();
  placeUndoNotices();
- reviewClose.focus({preventScroll:true});
 }
 function studioReviewCard(link,row){
  const marked=link.hasAttribute('data-list-review-card');
@@ -9534,7 +9560,7 @@ document.addEventListener('click',event=>{
  if(!row) return;
  if(link.hasAttribute('data-list-linked-card')){
   const key=new URLSearchParams(link.hash.slice(1)).get('item');
-  if(key){event.preventDefault();showListCard(link,key);}
+  if(key){event.preventDefault();void showListCard(link,key);}
   return;
  }
  const href=studioReviewCard(link,row);
@@ -9611,6 +9637,7 @@ content.addEventListener('keydown',event=>{
  event.preventDefault();
  tableView.closeCard(item.dataset.key);
  tableView.apply();
+ publishListItemClosed(tableView);
 });
 addEventListener('popstate',tableView.restorePlace);
 addEventListener('hashchange',tableView.restorePlace);

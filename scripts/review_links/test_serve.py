@@ -8240,13 +8240,15 @@ addEventListener('DOMContentLoaded', async () => {
  const title=()=>row().querySelector('.delivered-title');
  const toggle=()=>row().querySelector('[data-delivered-toggle]');
  const expanded=()=>toggle().getAttribute('aria-expanded');
+ const label=()=>toggle().getAttribute('aria-label');
  const chevron=()=>toggle().querySelector('.list-chevron');
  const transform=()=>frame.contentWindow.getComputedStyle(chevron()).transform;
  const pointsDown=()=>transform()!=='none' && new frame.contentWindow.DOMMatrixReadOnly(transform()).b>0.99;
  const toggles=[...page.querySelectorAll('[data-delivered-key] .list-toggle')];
  check(toggles.length===3 && toggles.every(control=>control.firstElementChild?.matches('.list-chevron[aria-hidden=true]')),
   'Each row starts with the Studio chevron.');
- check(expanded()==='false' && transform()==='none','The closed chevron points right.');
+ check(expanded()==='false' && transform()==='none' && label()==='Open item #504',
+  'The closed chevron points right and offers to open the item.');
  const item=()=>row()?.querySelector('iframe.delivered-item');
  const locationBefore=location.href;
  title().click();
@@ -8261,6 +8263,7 @@ addEventListener('DOMContentLoaded', async () => {
   child.location.pathname.startsWith('/console/delivered-item/'),'Opening the row keeps the browser on Delivered.');
  check(expanded()==='true' && item().getBoundingClientRect().top>=title().getBoundingClientRect().bottom,
   'The item opens below the row.');
+ check(label()==='Close item #504','The open chevron offers to close the item.');
  await until(pointsDown,'The open chevron did not point down.');
  const box=panel().getBoundingClientRect();
  check(box.width>0 && box.left>=0 && box.right<=child.documentElement.clientWidth+1,'The panel fits the item frame.');
@@ -8286,6 +8289,7 @@ addEventListener('DOMContentLoaded', async () => {
  await until(()=>!frame.hidden && row()?.querySelector('[data-delivered-mark]').hidden,
   'Delivered did not refresh its new marks after reopening.');
  check(expanded()==='true' && item().contentDocument===child,'A refresh keeps the open item.');
+ check(label()==='Close item #504','A refresh keeps the close label on the open chevron.');
  await until(pointsDown,'The refreshed chevron did not point down.');
  const clear=()=>row()?.querySelector('button[name="clear"]');
  const failure=page.querySelector('#delivered-failure');
@@ -8382,16 +8386,98 @@ addEventListener('DOMContentLoaded', async () => {
  document.querySelector('[data-page="delivered"]').click();
  await until(()=>reads>before,'The item did not refresh when the console showed Delivered.');
 
+ const linked=panel().querySelector('[data-linked-items] a[data-list-linked-card]');
+ check(linked?.textContent.startsWith('#499'),'The item has a link to item 499.');
+ linked.click();
+ const dialog=child.querySelector('[data-list-review-dialog]');
+ await until(()=>dialog.open && dialog.querySelector('[data-number="499"] [data-feedback-form] textarea[name="words"]'),
+  'The linked item did not open in the shared List dialog.');
+ dialog.querySelector('.list-review-close').click();
+ check(!dialog.open && words(),'Closing the linked item returns to the original words box.');
+ words().focus();
+ words().dispatchEvent(new win.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ await until(()=>!expanded() && !item(),'Escape in the words box did not collapse the Delivered row.');
+ toggle().click();
+ await until(words,'The item did not reopen after Escape.');
+
+ const delivered=frame.contentDocument,deliveredWin=delivered.defaultView;
+ const refreshDelivered=()=>delivered.dispatchEvent(new deliveredWin.Event('visibilitychange'));
+ const fetchDelivered=deliveredWin.fetch.bind(deliveredWin);
+ let newerScript=false;
+ deliveredWin.fetch=async(url,options)=>{
+  const response=await fetchDelivered(url,options);
+  if(!newerScript || url!==delivered.location.pathname || options?.method || !response.ok) return response;
+  const next=new deliveredWin.DOMParser().parseFromString(await response.text(),'text/html');
+  next.querySelector('[data-page-status]').dataset.scriptVersion='new-fixture-script';
+  return new deliveredWin.Response(next.documentElement.outerHTML);
+ };
+ const reloadHeld=()=>deliveredWin.eval('Boolean(pageReloadHeld)');
+ const checkReloadHold=async message=>{
+  newerScript=true;
+  refreshDelivered();
+  await until(()=>frame.contentDocument!==delivered || reloadHeld(),'Delivered did not check the new script version.');
+  check(frame.contentDocument===delivered && reloadHeld(),message);
+ };
+ const restoreScript=async()=>{
+  newerScript=false;
+  refreshDelivered();
+  await until(()=>!reloadHeld(),'Delivered did not clear the fixture reload request.');
+ };
+ const review=()=>item()?.contentDocument.querySelector('[data-list-review-dialog]');
+ const reviewLink=()=>panel()?.querySelector('[data-list-review-links] [data-list-review-card]');
+ const feedback=()=>review()?.querySelector('iframe')?.contentDocument.querySelector('textarea[name="feedback"]');
+ const reviewWords='Keep this linked Review draft.';
+ await until(reviewLink,'The item did not show its linked Review card.');
+ reviewLink().click();
+ await until(feedback,'The linked Review card did not show its feedback box.');
+ const writeFeedback=text=>{
+  const field=feedback();
+  field.value=text;
+  field.dispatchEvent(new field.ownerDocument.defaultView.Event('input',{bubbles:true}));
+ };
+ writeFeedback(reviewWords);
+ review().querySelector('.list-review-close').click();
+ await checkReloadHold('A closed linked Review card holds the script reload.');
+ await restoreScript();
+ reviewLink().click();
+ await until(()=>feedback()?.value===reviewWords,'Reopening Review did not restore its feedback draft.');
+ writeFeedback('');
+ review().querySelector('.list-review-close').click();
+
+ const description=()=>panel()?.querySelector('[data-description-editor]:not([hidden]) textarea');
+ panel().querySelector('[data-edit-description]').click();
+ const editedFrame=item();
+ description().value='Keep this description edit across rows.';
+ description().dispatchEvent(new editedFrame.contentWindow.Event('input',{bubbles:true}));
+ toggle(499).click();
+ await until(()=>panel(499),'The other item did not open.');
+ check(editedFrame.isConnected && editedFrame.hidden,'Switching rows keeps the frame with the description edit.');
+ toggle().click();
+ check(item()===editedFrame && description()?.value==='Keep this description edit across rows.',
+  'Reopening the row keeps the description edit.');
+ description().form.querySelector('[data-cancel-description]').click();
+
+ const domOrder=()=>[...delivered.querySelectorAll('[data-delivered-key] [name="clear"]')].map(button=>button.value).join();
+ const initialOrder=domOrder();
  write('Keep this draft across rows.');
  toggle(499).click();
  await until(()=>panel(499),'The other item did not open.');
+ const secondDocument=item(499).contentDocument,secondToggle=toggle(499);
+ refreshDelivered();
+ await until(()=>toggle(499)!==secondToggle,'Delivered did not refresh the second row.');
+ check(domOrder()===initialOrder && item(499).contentDocument===secondDocument,
+  'Refresh keeps the row order and the open item document.');
+
+ await checkReloadHold('A draft in another row holds the script reload.');
+ await restoreScript();
  toggle().click();
  await until(()=>words()?.value==='Keep this draft across rows.','Switching rows did not preserve the draft.');
  action('tell').click();
  await until(undo,'Tell did not show Undo.');
  const pending=item();
  toggle(499).click();
- check(pending.isConnected && pending.hidden && undo(),'Switching rows keeps the pending Undo.');
+ check(pending.isConnected && pending.hidden && undo() && pending.contentDocument.listItemHasWork(),
+  'Switching rows keeps the pending Undo and holds the script reload.');
  undo().click();
  await until(()=>!undo(),'Undo did not finish.');
  toggle().click();
@@ -8413,6 +8499,19 @@ addEventListener('DOMContentLoaded', async () => {
  toggle().click();
  await until(()=>panel()?.closest('[data-list-item]')?.dataset.state==='Closed' &&
   panel().textContent.includes('Close from Delivered.'),'Reopening the row did not show the closed item.');
+
+ toggle(499).click();
+ const otherWords=()=>panel(499)?.querySelector('[data-feedback-form] textarea[name="words"]');
+ await until(otherWords,'The item to clear did not show its words box.');
+ const draftText='Keep this draft after Clear.';
+ const draftKey=row(499).dataset.deliveredKey;
+ const field=otherWords();
+ field.value=draftText;
+ field.dispatchEvent(new field.ownerDocument.defaultView.Event('input',{bubbles:true}));
+ await checkReloadHold('The draft holds the script reload before Clear.');
+ row(499).querySelector('[name="clear"]').click();
+ await until(()=>frame.contentDocument!==delivered && !row(499),'Clear did not release the script reload hold.');
+ check(frame.listDrafts.get(draftKey)?.words===draftText,'Clear keeps the draft in the shared map.');
 """), undo_seconds=2, console_page="delivered")
         item = next(change for change in notice.changes if change.number == 504)
         keeper, identity = item.key.split("/")
@@ -8717,6 +8816,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.server.verified_tailscale_address = "127.0.0.1"
         case = self.review_fixture(changes=1)
         keeper = fixture_member("producer", name="morty")
+        linked_review = review_items.investigation_record_key(case.investigation()) if console_page == "delivered" else None
         cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)
         _ = self.enterContext(patch.object(self.server, "root", case.root))
@@ -8737,12 +8837,15 @@ addEventListener('DOMContentLoaded', async () => {
                 changes_for_item["item_type"] = {
                     493: the_list.ItemType.TASK, 499: the_list.ItemType.ENHANCEMENT, 504: the_list.ItemType.BUG,
                 }[number]
+                if number == 504:
+                    changes_for_item["related_to"] = (499,)
             item = the_list.add(keeper.id, title, owner=the_list.UnassignedOwner.NATE, source="nate", number=number,
                                 changes=changes_for_item)
             if number == 493:
                 _ = the_list.close(keeper.id, item.id, "The List item is closed.", source="nate")
             if number == 504:
-                _ = the_list.link(keeper.id, item.id, (change.key,), source="nate")
+                keys = (change.key, linked_review) if linked_review is not None else (change.key,)
+                _ = the_list.link(keeper.id, item.id, keys, source="nate")
                 if console_page == "delivered":
                     _ = the_list.update(keeper.id, item.id, {"description": "Read this line.\n\n" * 52}, source="nate")
                     _ = the_list.deliver(keeper.id, item.id, the_list.DeliveryFacts(

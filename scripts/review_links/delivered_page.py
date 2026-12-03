@@ -187,12 +187,13 @@ background:var(--card);color:var(--ink);border:1px solid var(--line);border-radi
 </style>
 """
 
-SCRIPT = page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.HELD_SEND_SCRIPT + r"""(() => {
+SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.HELD_SEND_SCRIPT
+          + page_frame.LIST_ROW_TOGGLE_SCRIPT + r"""(() => {
 let content=document.querySelector('[data-delivered]'),saving=false,itemFrame=null;
 const failure=document.querySelector('#delivered-failure');
-const listDrafts=new Map();
-const freshKeys=new Set();
 const frame=window.frameElement;
+const listDrafts=frame ? (frame.listDrafts ??= new Map()) : new Map();
+const freshKeys=new Set();
 const focusDocument=frame?.ownerDocument ?? document;
 let lastSeenBody='',sendingSeen=false;
 function saveShownRows(){
@@ -233,10 +234,15 @@ addEventListener('message',event=>{
   itemFrame?.contentWindow?.postMessage('console-shown',location.origin);
  }
 });
-function showItem(frame,shown){
- frame.hidden=!shown;
- frame.parentElement.querySelector('[data-delivered-toggle]').setAttribute('aria-expanded',String(shown));
- if(shown) frame.contentWindow?.postMessage('console-shown',location.origin);
+function setDeliveredToggle(row,shown){
+ const button=row.querySelector('[data-delivered-toggle]');
+ const number=button.querySelector('.list-toggle-number').textContent;
+ setListRowToggle(button,shown,(shown ? 'Close item ' : 'Open item ')+number);
+}
+function showItem(card,shown){
+ card.hidden=!shown;
+ setDeliveredToggle(card.parentElement,shown);
+ if(shown) card.contentWindow?.postMessage('console-shown',location.origin);
 }
 function removeItem(card){
  const row=card.parentElement;
@@ -294,23 +300,24 @@ document.addEventListener('click',event=>{
 function replaceRows(form){
  const cards=content.querySelectorAll('.delivered-item');
  if(!cards.length){content.replaceWith(form);content=form;return;}
- // Moving a row reloads its frame. Keep rows with frames in place and set their order.
+ // Move rows with frames without disconnecting them.
  const rows=new Map(Array.from(cards,card=>[card.dataset.itemKey,card.parentElement]));
  const list=content.querySelector('ul');
  for(const row of [...list.children]) if(!row.querySelector('.delivered-item')) row.remove();
- for(const [index,fresh] of [...form.querySelectorAll('[data-delivered-key]')].entries()){
+ let cursor=list.firstElementChild;
+ for(const fresh of form.querySelectorAll('[data-delivered-key]')){
   const key=fresh.dataset.deliveredKey,row=rows.get(key) ?? fresh;
-  if(row===fresh) list.append(row);
+  if(row===fresh) list.insertBefore(row,cursor);
   else{
    rows.delete(key);
    for(const node of [...row.children]) if(!node.matches('.delivered-item')) node.remove();
    row.prepend(...fresh.children);
    row.dataset.deliveredKey=key;
    row.hidden=false;
-   row.querySelector('[data-delivered-toggle]').setAttribute('aria-expanded',
-    String(itemFrame?.parentElement===row && !itemFrame.hidden));
+   setDeliveredToggle(row,itemFrame?.parentElement===row && !itemFrame.hidden);
+   if(row!==cursor) list.moveBefore(row,cursor);
   }
-  row.style.order=index;
+  cursor=row.nextElementSibling;
  }
  for(const row of rows.values()){
   if(itemFrame?.parentElement===row) releaseItem(itemFrame);
@@ -322,6 +329,13 @@ function replaceRows(form){
  content.elements.revision.value=form.elements.revision.value;
  Object.assign(content.dataset,form.dataset);
 }
+function deliveredHoldsReload(keys){
+ return saving || keys.some(key=>{
+  const draft=listDrafts.get(key);
+  return draft?.words || draft?.schedule || draft?.unconfirmed?.size;
+ }) || [...content.querySelectorAll('.delivered-item')].some(card=>
+  keys.includes(card.dataset.itemKey) && card.contentDocument?.listItemHasWork?.());
+}
 async function refresh(_supersede,current){
  const response=await fetch(location.pathname,{cache:'no-store',
   signal:AbortSignal.timeout(Number(content.dataset.requestTimeoutSeconds)*1000)});
@@ -330,7 +344,8 @@ async function refresh(_supersede,current){
  if(!current() || saving || window.frameElement?.hidden) return;
  const form=page.querySelector('[data-delivered]');
  if(!form) throw new Error('The delivered items are unavailable.');
- const newer=reloadForNewScript(page,()=>saving);
+ const keys=[...form.querySelectorAll('[data-delivered-key]')].map(row=>row.dataset.deliveredKey);
+ const newer=reloadForNewScript(page,()=>deliveredHoldsReload(keys));
  if(newer) return newer;
  markRows(form);
  const focus=document.activeElement;
@@ -381,6 +396,6 @@ document.addEventListener('submit',async event=>{
   if(refreshRows) void refreshPage.refresh(true);
  }
 });
-})();"""
+})();""")
 
 SCRIPT_VERSION = page_version.script_version(change_page.DOCUMENT_ASSETS, STYLE, SCRIPT)
