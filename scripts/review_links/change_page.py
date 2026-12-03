@@ -80,7 +80,7 @@ IMAGE_QUESTION_ROW_PREFIX = "Images "
 # A question or words with Approved on a picture bring the changed picture when they imply a change.
 PICTURE_CHANGE_LINE = ("If the user's words imply a change, change the mockup and send the new picture with your answer. "
                        "Send text alone only when nothing changes. "
-                       "The new picture goes to the item's producer first, as each picture does.")
+                       "Send the new picture by the same path as the first one.")
 
 
 class BrowserManifest(TypedDict):
@@ -524,8 +524,9 @@ class SavedQuestionDelivery:
 
     def matches_message(self, message: str) -> bool:
         if not self.source.row.startswith("List item "):
-            # Picture questions saved before the change line carry the message without it.
-            return message in (self.message, self.message.replace(f"\n{PICTURE_CHANGE_LINE}", "", 1))
+            # Picture questions saved before the change line carry the summary without it.
+            title = self.title.removesuffix("\n" + PICTURE_CHANGE_LINE)
+            return message in (self.message, f"{self.heading}\n{title}\n{self.message_body}")
         parts = message.split("\n", 2)
         if len(parts) != 3:
             return False
