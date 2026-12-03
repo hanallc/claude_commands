@@ -7,24 +7,31 @@ accounts table has each account's newest numbers and the time they were read.
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import math
 import os
+import re
+import stat
 import tempfile
+from time import time_ns
+from bisect import bisect_left
 from dataclasses import dataclass
-from collections.abc import Generator
-from contextlib import contextmanager
+from collections.abc import Generator, Iterable, Sequence
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from functools import cache
 from pathlib import Path
-from typing import Literal, NotRequired, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, TypeGuard, cast
 
-
+from scripts.lib import conf
+from scripts.whoami import note_file, run_out
 from scripts.whoami.agent_accounts import AccountSourceUnspecified, ClaudeDirectorySource, CodexHomeSource, KnownUsageLogin, NoWeeklyReadSkip, Quota, Report, StaleTokenSkip, UsageReadOutcome, UsageReadClaim, UsageReadHeld
-from scripts.whoami.agent_accounts import FABLE_WEEKLY_QUOTA_LABEL, LoginEndUnknown, login_end_from_iso, login_end_iso
+from scripts.whoami.agent_accounts import (CLAUDE_ACCOUNT_OVERRIDE_NAMES, FABLE_WEEKLY_QUOTA_LABEL, LoginEndUnknown,
+    claude_on_disk, login_end_from_iso, login_end_iso, parse_reset)
 from scripts.whoami.agent_accounts import ClaudeCreditAmountUnavailable, ClaudeCreditUsage, ClaudeProviderCreditUse, NoClaudeCreditReading, claude_usd_number
 from scripts.whoami.agent_accounts import ClaudeCreditsCanPay
-from scripts.whoami.note_file import canonical_label
 
 
 class StoredWindow(TypedDict):
@@ -60,6 +67,7 @@ class StoredUsage(TypedDict, total=False):
     weekly: StoredWindow
     # Claude only: the scoped weekly window for Fable.
     weekly_fable: StoredWindow
+    fable_history: list[StoredWindow]
     # Codex only: the credits that carry work once an allowance is used up.
     credits: StoredCredits
     claude_credits: StoredClaudeCredits
@@ -115,9 +123,40 @@ class LabelWindow(TypedDict):
     at: int
 
 
+class FableRateSettings(TypedDict):
+    lookback_us: int
+    reach_us: int
+
+
+class _FableRateHistory(FableRateSettings):
+    changed_us: int
+    first_us: int
+    spans: list[tuple[int, int, float]]
+    last_rise: NotRequired[tuple[int, float]]
+
+
+# Microseconds since the reading and the display text. None restores the measured text.
+type FableDisplayChange = tuple[int, str | None]
+
+
+class LabelFableWindow(TypedDict):
+    left: float
+    display_text: str
+    account_id: NotRequired[str]
+    at: NotRequired[float]
+    resets_at: NotRequired[float | None]
+    display_changes: NotRequired[list[FableDisplayChange]]
+
+
+class FableDisplay(TypedDict):
+    left: float
+    text: str
+
+
 class LabelUsage(TypedDict, total=False):
     five_hour: LabelWindow
     weekly: LabelWindow
+    weekly_fable: LabelFableWindow
 
 
 def store_file() -> Path:
@@ -291,16 +330,11 @@ def finish_read(login: str, claim: UsageReadClaim, report: Report) -> None:
         if usage is None or usage.get("attempted_at") != claim.at.isoformat():
             return  # A newer reader owns the login now.
         usage["attempt_outcome"] = report.usage_read_outcome
-        _ = merge(stored, [report], claim.at)
-        write(stored)
+        _save_readings(stored, [report], claim.at, None, attempt_changed=True)
 
 
 def label_file() -> Path:
-    """Each Claude account's readings under its note label, for the status line.
-
-    The status line knows its session's label (CLAUDE_CONFIG_DIR/account-label)
-    and not its login, and runs too often to look one up. It holds no login.
-    """
+    """Return the snapshot path for Claude readings by label."""
     return store_file().with_name("by-label.json")
 
 
@@ -374,17 +408,26 @@ def _merge_claude_credits(usage: StoredUsage, report: Report, at: datetime) -> b
 def load() -> UsageReadings:
     """Every login's stored readings, keyed by `key`. Empty when the file cannot be read."""
     try:
-        decoded = cast(object, json.loads(store_file().read_text(encoding="utf-8")))
+        return _load_readings()
     except (OSError, ValueError):
         return UsageReadings()
+
+
+def _usage_document() -> dict[str, object]:
+    decoded = cast(object, json.loads(store_file().read_text(encoding="utf-8")))
     if not isinstance(decoded, dict):
-        return UsageReadings()
+        raise ValueError("The usage store must contain an object.")
+    return cast(dict[str, object], decoded)
+
+
+def _load_readings() -> UsageReadings:
+    decoded = _usage_document()
     stored = UsageReadings()
-    links = cast(dict[str, object], decoded).get("_directory_logins")
+    links = decoded.get("_directory_logins")
     if isinstance(links, dict):
         stored.directory_logins.update({directory: login for directory, login in
             cast(dict[str, object], links).items() if isinstance(login, str) and login})
-    for login, value in cast(dict[str, object], decoded).items():
+    for login, value in decoded.items():
         if login == "_directory_logins" or not isinstance(value, dict):
             continue
         held = cast(dict[str, object], value)
@@ -397,6 +440,10 @@ def load() -> UsageReadings:
             usage["weekly"] = weekly
         if not login.startswith("codex:") and (fable := _window(held.get("weekly_fable"))) is not None:
             usage["weekly_fable"] = fable
+        history = held.get("fable_history")
+        if not login.startswith("codex:") and isinstance(history, list):
+            usage["fable_history"] = [sample for value in cast(list[object], history)
+                                      if (sample := _window(value)) is not None]
         if (credits := _credits(held.get("credits"))) is not None:
             usage["credits"] = credits
         if not login.startswith("codex:") and (claude_credits := _claude_credits(held.get("claude_credits"))) is not None:
@@ -448,6 +495,36 @@ def _merge_login_end(usage: StoredUsage, report: Report) -> bool:
         return False
     usage["login_ends_at"] = value
     return True
+
+
+def _fable_time(text: str) -> datetime | None:
+    at = parse_reset(text)
+    return at if at is not None and at.tzinfo is not None else None
+
+
+def _fable_reading(window: StoredWindow, reset: datetime) -> run_out.Reading | None:
+    at = _fable_time(window["at"])
+    if (at is None or not timedelta() < reset - at <= run_out.WEEK or not 0 <= window["left"] <= 100
+            or _fable_time(window["resets"]) != reset):
+        return None
+    return run_out.Reading(at, 100 - window["left"])
+
+
+def _merge_fable(usage: StoredUsage, report: Report, read_at: datetime) -> None:
+    previous = usage.pop("weekly_fable", None)
+    window = _read(report.weekly_fable, read_at) if isinstance(report.weekly_fable, Quota) else None
+    if window is None:
+        return
+    usage["weekly_fable"] = window
+    reset = _fable_time(window["resets"])
+    if reset is None or (current := _fable_reading(window, reset)) is None:
+        return
+    history = list(usage.get("fable_history", ()))
+    if previous is not None:
+        history.append(previous)
+    by_time = {sample.at: entry for entry in history if (sample := _fable_reading(entry, reset)) is not None}
+    by_time[current.at] = window
+    usage["fable_history"] = list(by_time.values())
 
 
 def merge(stored: UsageReadings, reports: list[Report], checked_at: datetime) -> bool:
@@ -511,12 +588,8 @@ def merge(stored: UsageReadings, reports: list[Report], checked_at: datetime) ->
         if weekly is None:
             continue
         usage["weekly"] = weekly
-        if report.tool == "Claude":
-            fable = _read(report.weekly_fable, read_at) if isinstance(report.weekly_fable, Quota) else None
-            if fable is None:
-                _ = usage.pop("weekly_fable", None)
-            else:
-                usage["weekly_fable"] = fable
+        if report.tool == "Claude" and report.email:
+            _merge_fable(usage, report, read_at)
         if report.credit_balance is not None:
             usage["credits"] = StoredCredits(
                 balance=report.credit_balance, at=read_at.isoformat(timespec="seconds"),
@@ -551,48 +624,376 @@ def _label_window(window: StoredWindow) -> LabelWindow | None:
     return LabelWindow(left=window["left"], resets_at=resets_at, at=at)
 
 
-def by_label(stored: dict[str, StoredUsage], logins: dict[str, str]) -> dict[str, LabelUsage]:
-    """The stored Claude readings of each label in `logins` (label to login).
+FABLE_RATE_KEYS = ("rate.lookback_minutes", "rate.last_rise_reach_minutes")
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_MICROSECOND = timedelta(microseconds=1)
+FABLE_DISPLAY_HORIZON = run_out.MAX_GAP
 
-    A label that is itself a login is left out, so no address reaches the file.
-    """
+
+def fable_account_id(login: str) -> str:
+    """Identify the account in the snapshot without storing its login."""
+    return hashlib.sha256(key("Claude", login).encode()).hexdigest()
+
+
+def measured_fable_text(left: float) -> str:
+    return f"{round(left)}%"
+
+
+def _read_fable_settings() -> FableRateSettings | None:
+    settings = conf.read("accounts")
+    try:
+        return FableRateSettings(lookback_us=settings.whole(FABLE_RATE_KEYS[0]) * 60_000_000,
+                                 reach_us=settings.whole(FABLE_RATE_KEYS[1]) * 60_000_000)
+    except conf.Unusable:
+        return None
+
+
+def _fable_rate_history(current: run_out.Reading, readings: Sequence[run_out.Reading],
+                        settings: FableRateSettings) -> _FableRateHistory:
+    at = current.at
+    changed = at
+    for reading in reversed(readings):
+        if reading.used_percent != current.used_percent:
+            break
+        changed = reading.at
+
+    # Use the last reading at each time.
+    by_time = {reading.at: reading.used_percent for reading in readings}
+    by_time[at] = current.used_percent
+    points = sorted(by_time.items())
+    spans: list[tuple[int, int, float]] = []
+    for (before, left), (after, right) in zip(points, points[1:]):
+        if after - before <= run_out.MAX_GAP and left < 100 and left <= right and right != 0:
+            spans.append(((before - at) // _MICROSECOND, (after - at) // _MICROSECOND, right - left))
+
+    result = _FableRateHistory(changed_us=(changed - at) // _MICROSECOND,
+                               first_us=(points[0][0] - at) // _MICROSECOND, spans=spans, **settings)
+    # Apply the reach at render time.
+    step = run_out.observed_quota_rate(readings, current, at, lookback=timedelta(),
+                                      last_rise_reach=at - points[0][0])
+    if isinstance(step, run_out.LastStepRate):
+        rise = next(when for when, _ in points if when > step.usage.first_reading_at)
+        result["last_rise"] = ((rise - at) // _MICROSECOND, step.points_per_hour)
+    return result
+
+
+def _fable_spend(elapsed_us: int, history: _FableRateHistory) -> float | None:
+    cutoff = elapsed_us - history["lookback_us"]
+    used = 0.0
+    duration_us = 0
+    if history["first_us"] <= cutoff:
+        for before, after, amount in history["spans"]:
+            if cutoff < after:
+                observed = after - max(before, cutoff)
+                used += amount * (observed / (after - before))
+                duration_us += observed
+    step = history.get("last_rise")
+    if used > 0:
+        rate = used * 3600 / (duration_us / 1_000_000)
+    elif step is not None and history["lookback_us"] <= elapsed_us - step[0] <= history["reach_us"]:
+        rate = step[1]
+    else:
+        return None
+    return rate * ((elapsed_us - history["changed_us"]) / 3_600_000_000)
+
+
+def _fable_rate_boundaries(history: _FableRateHistory, end_us: int) -> list[int]:
+    """Split the estimate into intervals where usage moves in one direction."""
+    lookback = history["lookback_us"]
+    boundaries = {0, end_us + 1, history["first_us"] + lookback}
+    step = history.get("last_rise")
+    if step is not None:
+        boundaries.update((step[0] + lookback, step[0] + history["reach_us"] + 1))
+
+    later_duration = 0
+    later_used = 0.0
+    for before, after, amount in reversed(history["spans"]):
+        start, stop = before + lookback, after + lookback
+        boundaries.update((start, stop))
+        # With a partial span, the rate is the span rate plus a term divided by the remaining duration.
+        # The estimate can peak once inside this interval when the rest of the window has a lower rate.
+        duration_end = stop + later_duration
+        if amount > 0 and duration_end > history["changed_us"]:
+            excess = later_duration - later_used * (after - before) / amount
+            if excess > 0:
+                peak = duration_end - math.sqrt(excess * (duration_end - history["changed_us"]))
+                if start < peak < stop:
+                    boundaries.update((math.floor(peak), math.ceil(peak)))
+        later_duration += after - before
+        later_used += amount
+    return sorted(point for point in boundaries if 0 <= point <= end_us + 1)
+
+
+def _fable_display_changes(left: float, history: _FableRateHistory, end_us: int) -> list[FableDisplayChange]:
+    def value(at_us: int) -> int | None:
+        spent = _fable_spend(at_us, history)
+        if spent is None:
+            return None
+        capped = min(spent, run_out.ESTIMATE_STEP_LIMIT)
+        remaining = max(100 - (100 - left + capped), 0)
+        return round(round(remaining, 1) * 10)
+
+    changes: list[FableDisplayChange] = []
+    previous: int | None = None
+    boundaries = _fable_rate_boundaries(history, end_us)
+    for start, stop in zip(boundaries, boundaries[1:]):
+        at_us = start
+        while at_us < stop:
+            tenths = value(at_us)
+            if tenths != previous:
+                changes.append((at_us, f"{tenths / 10:.1f}%" if tenths is not None else None))
+                previous = tenths
+            times = range(at_us + 1, stop)
+            at_us += 1 + bisect_left(times, True, key=lambda elapsed: value(elapsed) != tenths)
+    return changes
+
+
+def shown_fable_text(snapshot: LabelFableWindow, now: datetime) -> str:
+    """Select the last saved display text at or before the render time."""
+    at = snapshot.get("at")
+    if at is not None:
+        elapsed_us = (now - _EPOCH) // _MICROSECOND - round(at * 1_000_000)
+        if 0 <= elapsed_us <= FABLE_DISPLAY_HORIZON // _MICROSECOND:
+            for change_at, display_text in reversed(snapshot.get("display_changes", ())):
+                if change_at <= elapsed_us:
+                    return display_text if display_text is not None else snapshot["display_text"]
+    return snapshot["display_text"]
+
+
+def _label_fable_window(window: StoredWindow, history: Sequence[StoredWindow],
+                        settings: FableRateSettings | None) -> LabelFableWindow | None:
+    at, reset = _fable_time(window["at"]), _fable_time(window["resets"])
+    if at is None or (reset is None and window["resets"]) or not 0 <= window["left"] <= 100:
+        return None
+    measured = window["left"]
+    result = LabelFableWindow(left=measured, display_text=measured_fable_text(measured), at=at.timestamp(),
+                              resets_at=reset.timestamp() if reset is not None else None)
+    if settings is not None and reset is not None and timedelta() < reset - at <= run_out.WEEK:
+        current = run_out.Reading(at, 100 - measured)
+        readings = sorted(sample for entry in history
+                          if (sample := _fable_reading(entry, reset)) is not None and sample.at < at)
+        if readings:
+            end_us = min(FABLE_DISPLAY_HORIZON // _MICROSECOND, (reset - at) // _MICROSECOND - 1)
+            if changes := _fable_display_changes(measured, _fable_rate_history(current, readings, settings), end_us):
+                result["display_changes"] = changes
+    return result
+
+
+def by_label(stored: dict[str, StoredUsage], logins: dict[str, str]) -> dict[str, LabelUsage]:
+    """Export readings under numbered Claude labels."""
+    fable_settings = cache(_read_fable_settings)
     labelled: dict[str, LabelUsage] = {}
     for label, login in sorted(logins.items()):
+        parsed = note_file.parse_account_label(label)
+        if not isinstance(parsed, note_file.NumberedAccountLabel) or parsed.tool != "claude":
+            continue
         usage = stored.get(key("Claude", login))
-        if usage is None or "@" in label:
+        if usage is None:
             continue
         entry = LabelUsage()
         if "five_hour" in usage and (five_hour := _label_window(usage["five_hour"])) is not None:
             entry["five_hour"] = five_hour
         if "weekly" in usage and (weekly := _label_window(usage["weekly"])) is not None:
             entry["weekly"] = weekly
+        if (fable := usage.get("weekly_fable")) is not None:
+            window = _label_fable_window(fable, usage.get("fable_history", ()), fable_settings())
+            if window is not None:
+                window["account_id"] = fable_account_id(login)
+                entry["weekly_fable"] = window
         if entry:
-            labelled[canonical_label(label)] = entry
+            labelled[parsed.label] = entry
     return labelled
 
 
-def _replace(path: Path, text: str) -> None:
+def _snapshot_number(value: object) -> TypeGuard[int | float]:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and -math.inf < value < math.inf
+
+
+def _snapshot_timestamp(value: object) -> TypeGuard[int | float]:
+    # UTC epoch seconds from year 1 up to year 10000.
+    return _snapshot_number(value) and -62_135_596_800 <= value < 253_402_300_800
+
+
+def _display_changes(value: object) -> list[FableDisplayChange]:
+    if not isinstance(value, list):
+        return []
+    result: list[FableDisplayChange] = []
+    previous = -1
+    for item in cast(list[object], value):
+        if not isinstance(item, list) or len(cast(list[object], item)) != 2:
+            return []
+        at, display_text = cast(list[object], item)
+        if not _snapshot_number(at) or at % 1 or at <= previous:
+            return []
+        if display_text is not None:
+            if _snapshot_number(display_text) and not display_text % 1 and 0 <= display_text <= 1000:
+                display_text = f"{display_text / 10:.1f}%"
+            if not isinstance(display_text, str) or not re.fullmatch(r"(?:[0-9]|[1-9][0-9])\.[0-9]%|100\.0%", display_text):
+                return []
+        previous = int(at)
+        result.append((previous, display_text))
+    return result
+
+
+def _read_fable_window(value: object) -> LabelFableWindow | None:
+    if not isinstance(value, dict):
+        return None
+    entry = cast(dict[str, object], value)
+    left = entry.get("left")
+    if not _snapshot_number(left) or not 0 <= left <= 100:
+        return None
+    measured = measured_fable_text(left)
+    display_text = entry.get("display_text")
+    window = LabelFableWindow(left=left,
+                              display_text=display_text if isinstance(display_text, str) and display_text == measured else measured)
+    if isinstance(account_id := entry.get("account_id"), str):
+        window["account_id"] = account_id
+    at, reset = entry.get("at"), entry.get("resets_at")
+    if _snapshot_timestamp(at):
+        window["at"] = at
+    if _snapshot_timestamp(reset):
+        window["resets_at"] = reset
+        if "at" in window and window["at"] < reset:
+            window["display_changes"] = _display_changes(entry.get("display_changes"))
+    return window
+
+
+def _read_label_snapshot() -> dict[str, object]:
+    try:
+        value = cast(object, json.loads(label_file().read_bytes()))
+    except (OSError, ValueError):
+        return {}
+    return cast(dict[str, object], value) if isinstance(value, dict) else {}
+
+
+def _fable_in_label(entry: object) -> LabelFableWindow | None:
+    return _read_fable_window(cast(dict[str, object], entry).get("weekly_fable")) if isinstance(entry, dict) else None
+
+
+def read_fable_snapshot() -> dict[str, LabelFableWindow]:
+    """Read the measured and estimated Fable values from the same snapshot."""
+    return {label: window for label, entry in _read_label_snapshot().items()
+            if (window := _fable_in_label(entry)) is not None}
+
+
+def latest_fable_measurements(logins: Iterable[str]) -> dict[str, StoredWindow]:
+    """Read the last Fable measurement for each requested login."""
+    keys = {key("Claude", login) for login in logins if login}
+    if not keys:
+        return {}
+    try:
+        stored = _usage_document()
+    except (OSError, ValueError):
+        return {}
+    measurements: dict[str, StoredWindow] = {}
+    for login in keys:
+        usage = stored.get(login)
+        if isinstance(usage, dict) and (window := _window(cast(dict[str, object], usage).get("weekly_fable"))) is not None:
+            measurements[login] = window
+    return measurements
+
+
+def current_fable_window(snapshot: LabelFableWindow | None, measured: StoredWindow | None,
+                         login: str) -> LabelFableWindow | None:
+    """Use the matching snapshot unless the store has a newer measurement."""
+    if not login:
+        return None
+    if snapshot is not None and snapshot.get("account_id") != fable_account_id(login):
+        snapshot = None
+    current = _label_fable_window(measured, (), None) if measured is not None else None
+    if snapshot is None:
+        return current
+    if current is not None and (current_at := current.get("at")) is not None and (at := snapshot.get("at")) is not None:
+        if current_at > at or (current_at == at and (current["left"], current.get("resets_at"))
+                               != (snapshot["left"], snapshot.get("resets_at"))):
+            return current
+    return snapshot
+
+
+def fresh_fable_display(window: LabelFableWindow | None, now: datetime) -> FableDisplay | None:
+    """Show a status line value for ten minutes or until the reset."""
+    if window is None or (at := window.get("at")) is None:
+        return None
+    reset = window.get("resets_at")
+    if now.timestamp() - at > 600 or (reset is not None and reset <= now.timestamp()):
+        return None
+    return FableDisplay(left=window["left"], text=shown_fable_text(window, now))
+
+
+def statusline_fable_display(label: str, *, now: datetime | None = None) -> FableDisplay | None:
+    """Read the session's current Fable display."""
+    if any(name in os.environ for name in CLAUDE_ACCOUNT_OVERRIDE_NAMES):
+        return None
+    try:
+        login = claude_on_disk().email
+    except (OSError, ValueError, OverflowError):
+        return None
+    if not login:
+        return None
+    snapshot = _fable_in_label(_read_label_snapshot().get(note_file.canonical_label(label)))
+    measured = latest_fable_measurements((login,)).get(key("Claude", login))
+    return fresh_fable_display(current_fable_window(snapshot, measured, login), now or datetime.now(timezone.utc))
+
+
+def _replace(path: Path, text: str, *, modified_ns: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}-")
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as output:
             _ = output.write(text)
+        if modified_ns is not None:
+            os.utime(temporary, ns=(modified_ns, modified_ns))
         os.replace(temporary, path)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise
 
 
-def save(reports: list[Report], checked_at: datetime, logins: dict[str, str] | None = None) -> None:
-    """Keep every reading `reports` hold beside the ones already stored.
+def _publish_labels(stored: UsageReadings, logins: dict[str, str] | None) -> bool:
+    labels = {note_file.canonical_label(Path(source.removeprefix("Claude:")).name.removeprefix(".")): login
+              for source, login in stored.directory_logins.items() if source.startswith("Claude:")}
+    current = (logins if logins is not None else {note.label: login for note in note_file.read_notes()
+                                                 if note.tool == "claude" and (login := note.get("login"))})
+    labels.update((note_file.canonical_label(label), login) for label, login in current.items())
+    if not labels and logins is None:
+        return False
+    # Keep a settings edit during export newer than the snapshot.
+    started = time_ns()
+    text = json.dumps(by_label(stored, labels), indent=1, sort_keys=True) + "\n"
+    _replace(label_file(), text, modified_ns=started)
+    return True
 
-    With `logins` (Claude note label to login), also rewrite the by-label file
-    from the whole store, so a label keeps its last good reading when this read
-    was refused; the status line judges its age.
-    """
+
+def _settings_newer_than_snapshot(settings: Path, snapshot: Path) -> bool:
+    try:
+        configured = settings.stat()
+        exported = snapshot.stat()
+    except OSError:
+        return False
+    return (stat.S_ISREG(configured.st_mode) and stat.S_ISREG(exported.st_mode)
+            and configured.st_mtime_ns > exported.st_mtime_ns)
+
+
+def refresh_fable_snapshot() -> None:
+    """Refresh the saved Fable estimate when the rate settings file is newer."""
+    settings = conf.path("accounts")
+    snapshot = label_file()
+    if not _settings_newer_than_snapshot(settings, snapshot):
+        return
+    with suppress(OSError, ValueError, conf.Unusable), read_lock():
+        if _settings_newer_than_snapshot(settings, snapshot):
+            _ = _publish_labels(_load_readings(), None)
+
+
+def _save_readings(stored: UsageReadings, reports: list[Report], checked_at: datetime,
+                   logins: dict[str, str] | None, *, attempt_changed: bool = False) -> None:
+    if merge(stored, reports, checked_at) or attempt_changed:
+        write(stored)
+    if logins is not None or any(report.tool == "Claude" for report in reports):
+        _ = _publish_labels(stored, logins)
+
+
+def save(reports: list[Report], checked_at: datetime, logins: dict[str, str] | None = None) -> None:
+    """Save usage and export the readings for the status line under the same lock."""
     with read_lock():
-        stored = load()
-        if merge(stored, reports, checked_at):
-            write(stored)
-        if logins is not None:
-            _replace(label_file(), json.dumps(by_label(stored, logins), indent=1, sort_keys=True) + "\n")
+        _save_readings(load(), reports, checked_at, logins)

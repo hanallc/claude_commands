@@ -23,7 +23,7 @@ from scripts.lib import atomic_file, conf, file_lock, live_settings, waiting_row
 from scripts.production import staff
 from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link
 from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
-from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry
+from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry, usage_store
 from scripts.whoami.note_file import InvalidAccountLabel, NoResetKnown
 # The alias keeps the module apart from this page's quota_state() path function.
 from scripts.whoami import quota_state as worker_quota_state
@@ -773,25 +773,6 @@ def _shown_weekly_left(row: accounts.StatusRow, current: run_out.Reading | run_o
     return run_out.estimated_weekly_left(readings, current, points_per_hour, now)
 
 
-def _shown_fable_left(row: accounts.StatusRow, measured_left: float, inputs: accounts.AccountUsageRateInputs) -> int | float:
-    measured = round(measured_left)
-    observation = row.fable_observation_time
-    if not isinstance(observation, accounts.FableObservationTime) or not isinstance(observation.reset, datetime):
-        return measured
-    reset = observation.reset
-    current = run_out.Reading(observation.at, 100 - measured_left)
-    if not run_out.is_current_weekly_reading(current, inputs.now, reset):
-        return measured
-    history = [entry.reading for entry in inputs.history.fable.get(row.label, [])
-               if entry.reset == reset and entry.reading.at >= reset - run_out.WEEK]
-    rate = run_out.observed_quota_rate(history, current, inputs.now, lookback=inputs.lookback,
-                                      last_rise_reach=inputs.last_rise_reach)
-    if isinstance(rate, run_out.NoUsageRate):
-        return measured
-    estimated = run_out.estimated_weekly_left(history, current, rate.points_per_hour, inputs.now)
-    return round(estimated, 1)
-
-
 def _left_spans(spans: list[accounts.BoardSpan], weekly_left: float | None) -> list[accounts.BoardSpan]:
     """Show the weekly percent left with one decimal place."""
     if weekly_left is None:
@@ -811,6 +792,9 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
     settings = conf.read("accounts")
     fable_dim_left = conf.read("review_links").whole(FABLE_DIM_LEFT_KEY)
     now = reading.checked_at
+    usage_store.refresh_fable_snapshot()
+    labels_snapshot = usage_store.read_fable_snapshot()
+    measurements = usage_store.latest_fable_measurements(row.login for row in reading.rows if row.tool == "claude")
     rate_inputs = accounts.read_account_usage_rate_inputs(reading.rows, now, account_config=settings,
                                                          role_arrivals=role_arrivals)
     rows: list[str] = []
@@ -828,9 +812,15 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         row, cells = facts[label], lines[0]["cells"]
         dot = "Current reading" if cells["dot"][0]["tone"] == "success" else "Reading unavailable or stale"
         left_tone = cells["left"][0]["tone"]
-        fable = row.fable_left_percent if row.tool == "claude" and isinstance(row.fable_left_percent, (int, float)) else None
-        shown_fable = _shown_fable_left(row, fable, rate_inputs) if fable is not None else None
-        fable_left = f"{shown_fable}%" if shown_fable is not None else "—"
+        window = (usage_store.current_fable_window(labels_snapshot.get(label),
+                  measurements.get(usage_store.key("Claude", row.login)), row.login) if row.tool == "claude" else None)
+        if window is not None and (reset_at := window.get("resets_at")) is not None and reset_at <= now.timestamp():
+            window = None
+        fable = (window["left"] if window is not None else row.fable_left_percent
+                 if row.tool == "claude" and isinstance(row.fable_left_percent, (int, float)) else None)
+        shown_fable = (usage_store.shown_fable_text(window, now) if window is not None
+                       else usage_store.measured_fable_text(fable) if fable is not None else None)
+        fable_left = shown_fable if shown_fable is not None else "—"
         fable_text = "" if row.tool == "codex" else DASH
         if fable is not None:
             fable_tone = "success" if fable > 0 else "error" if fable == 0 else "default"
@@ -895,7 +885,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         account_values: SortValues = {
             "account": label.casefold(),
             "left": weekly_left,
-            "Fable left": shown_fable, "used / hour": rate,
+            "Fable left": float(shown_fable.removesuffix("%")) if shown_fable is not None else None, "used / hour": rate,
             "empty at": empty.at.timestamp() if isinstance(empty, run_out.RunOutAt) else None,
             "resets": reset.timestamp() if isinstance(reset, datetime) else None, "reset count": reset_count,
             "credits": float("inf") if credit_sort == "unlimited" else

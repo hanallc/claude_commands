@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from threading import Barrier
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 import urllib.error
@@ -18,8 +20,12 @@ from typing import cast, final, override
 from unittest.mock import patch
 
 
+from scripts.accounts import accounts
+from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.whoami import usage_store
+from scripts.lint.memory_test_support import copy_config_fixture, write_config_fixture
+from scripts.review_links import accounts_page
+from scripts.whoami import run_out, usage_store
 from scripts.whoami import agent_accounts
 from scripts.whoami.agent_accounts import NoWeeklyReadSkip, Quota, Report, StaleTokenSkip, UsageReadOutcome
 
@@ -36,8 +42,11 @@ class UsageStoreTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        environment: object = cast(object, self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)})))
+        environment: object = cast(object, self.enterContext(patch.dict(os.environ, {
+            "HOME": str(self.home), "AGENT_NOTES_DIR": str(self.home / "notes"),
+        })))
         del environment
+        _ = self.enterContext(patch.object(run_out, "READINGS_LOG", self.home / "readings.jsonl"))
 
     def test_timer_reuse_keeps_original_time_windows_and_failed_read(self) -> None:
         reports = [Report("Codex", email="timer@example.invalid",
@@ -144,7 +153,8 @@ class UsageStoreTests(unittest.TestCase):
             "Claude", email="Main@Example.invalid", quotas=[Quota("Weekly", 98.0, RESETS)],
             five_hour=Quota("5-hour", 36.0, READ + timedelta(hours=2)),
         )], READ, {"claude 2": "main@example.invalid", "claude3": "spare@example.invalid",
-                   "main@example.invalid": "main@example.invalid"})
+                   "main@example.invalid": "main@example.invalid", "private-login": "main@example.invalid",
+                   "codex2": "main@example.invalid"})
 
         text = usage_store.label_file().read_text(encoding="utf-8")
         self.assertEqual(json.loads(text), {"claude2": {
@@ -153,6 +163,7 @@ class UsageStoreTests(unittest.TestCase):
             "weekly": {"left": 2.0, "resets_at": int(RESETS.timestamp()), "at": int(READ.timestamp())},
         }})
         self.assertNotIn("@", text)
+        self.assertNotIn("private-login", text)
         self.assertEqual(usage_store.label_file(), self.home / ".local/state/agent-notes/by-label.json")
 
     def test_a_refused_read_keeps_the_label_s_last_reading(self) -> None:
@@ -164,6 +175,223 @@ class UsageStoreTests(unittest.TestCase):
 
         held = cast(dict[str, dict[str, dict[str, float]]], json.loads(usage_store.label_file().read_text(encoding="utf-8")))
         self.assertEqual(held["claude2"]["weekly"]["at"], int(READ.timestamp()))
+
+    def _fable_fixture(self, config_text: str) -> tuple[accounts.StatusRow, Report, Path]:
+        configuration = self.home / "config"
+        source = Path(__file__).resolve().parents[2]
+        _ = copy_config_fixture(source / "config", configuration)
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
+        settings = configuration / "accounts.conf"
+        _ = write_config_fixture(settings, config_text)
+        login = "fixture@example.invalid"
+        claude = self.home / ".claude7"
+        claude.mkdir()
+        _ = (claude / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": login}}))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude)})))
+        report = Report("Claude", email=login, source=agent_accounts.ClaudeDirectorySource(claude),
+                        quotas=[Quota("Weekly", 40, RESETS)],
+                        weekly_fable=Quota(agent_accounts.FABLE_WEEKLY_QUOTA_LABEL, 58, RESETS))
+        row = accounts.StatusRow(
+            label="claude7", tool="claude", folder="~/.claude7", login=login, roles=(),
+            weekly_left_percent=60, resets_at=RESETS, credits=0, on_credits="no", use_credits=False,
+            read_at=READ, read_outcome=UsageReadOutcome.OK, attempted_at=READ, fable_left_percent=42)
+        return row, report, settings
+
+    def _assert_fable_displays(self, row: accounts.StatusRow, now: datetime, expected: str) -> None:
+        board = accounts_page.board(accounts.StatusReading((row,), (), (), timezone.utc, now))
+        cell = board.split('data-account-row="claude7"', 1)[1].split("</tr>", 1)[0]
+        self.assertIn(f'<span class="success">{expected}%</span>', cell)
+        self.assertIn(f"claude7 | Fable 5.2 {expected}%\n", self._fable_status_line(now))
+
+    def _fable_status_line(self, now: datetime) -> str:
+        jq = Path(__file__).resolve().parents[1] / "statusline/statusline.jq"
+        display = usage_store.statusline_fable_display("claude7", now=now)
+        return subprocess.run(["jq", "-r", "--arg", "pwd", "/tmp", "--arg", "account", "claude7",
+            "--argjson", "fable_display", json.dumps(display),
+            "-f", str(jq)], input='{"model":{"display_name":"Fable 5.2"}}',
+            encoding="utf-8", capture_output=True, check=True).stdout
+
+    def _fable_report(self, report: Report, left: int) -> Report:
+        return replace(report, weekly_fable=Quota(agent_accounts.FABLE_WEEKLY_QUOTA_LABEL, 100 - left, RESETS))
+
+    def test_fable_displays_use_saved_settings_without_a_new_read(self) -> None:
+        row, report, settings = self._fable_fixture("rate.lookback_minutes=40\nrate.last_rise_reach_minutes=81\n")
+        for age in (40, 31, 22, 13, 4):
+            usage_store.save([self._fable_report(report, 43 if age > 22 else 42)], READ - timedelta(minutes=age))
+        usage_store.save([report], READ)
+        stored = usage_store.store_file().read_bytes()
+        host = conf.local_host_key_name()
+        for lookback, reach, times in ((40, 81, ((0, "41.5"), (5, "41.2"), (9, "41.1"))),
+                                       (14, 81, ((0, "41.3"), (2, "41.2"), (9, "41.1"))),
+                                       (14, 20, ((0, "42"),))):
+            _ = write_config_fixture(settings, f"rate.lookback_minutes=40\nrate.lookback_minutes.{host}={lookback}\n"
+                                     + f"rate.last_rise_reach_minutes={reach}\n")
+            path = usage_store.label_file()
+            os.utime(path, (0, 0))
+            for minutes, expected in times:
+                with self.subTest(lookback=lookback, reach=reach, minutes=minutes):
+                    self._assert_fable_displays(row, READ + timedelta(minutes=minutes), expected)
+            self.assertGreaterEqual(path.stat().st_mtime_ns, settings.stat().st_mtime_ns)
+            self.assertEqual(usage_store.store_file().read_bytes(), stored)
+
+    def test_fable_displays_share_saved_history_and_round_a_fractional_time(self) -> None:
+        row, report, _ = self._fable_fixture("rate.lookback_minutes=1\nrate.last_rise_reach_minutes=81\n")
+        usage_store.save([report], READ)
+        now = READ + timedelta(seconds=21, microseconds=450_000)
+        self._assert_fable_displays(row, now, "42")
+        with usage_store.read_lock():
+            stored = usage_store.load()
+            _ = usage_store.merge(stored, [self._fable_report(report, 43)], READ - timedelta(seconds=39))
+            usage_store.write(stored)
+        self._assert_fable_displays(row, now, "42")
+        usage_store.save([report], READ)
+        self._assert_fable_displays(row, now, "41.5")
+
+    def test_fable_displays_restore_the_measurement_after_a_capped_rate_expires(self) -> None:
+        row, report, _ = self._fable_fixture("rate.lookback_minutes=8\nrate.last_rise_reach_minutes=12\n")
+        for age, left in ((12, 43), (10, 42)):
+            usage_store.save([self._fable_report(report, left)], READ - timedelta(minutes=age))
+        usage_store.save([report], READ)
+        expiry = READ + timedelta(minutes=2)
+        self._assert_fable_displays(row, expiry, "41.1")
+        self._assert_fable_displays(row, expiry + timedelta(microseconds=1), "42")
+
+    def test_fable_displays_share_the_measured_value_after_a_concurrent_save(self) -> None:
+        row, report, _ = self._fable_fixture("rate.lookback_minutes=1\nrate.last_rise_reach_minutes=81\n")
+        usage_store.save([report], READ - timedelta(seconds=39))
+        usage_store.save([report], READ)
+        usage_store.save([self._fable_report(report, 41)], READ)
+        now = READ + timedelta(seconds=21, microseconds=450_000)
+        self._assert_fable_displays(row, now, "40.5")
+
+    def test_fable_displays_share_the_whole_measurement_text(self) -> None:
+        row, report, _ = self._fable_fixture("rate.lookback_minutes=1\nrate.last_rise_reach_minutes=81\n")
+        measured = replace(report, weekly_fable=Quota(agent_accounts.FABLE_WEEKLY_QUOTA_LABEL, 57.6, RESETS))
+        usage_store.save([measured], READ)
+        snapshot = usage_store.read_fable_snapshot()[row.label]
+        self.assertAlmostEqual(snapshot["left"], 42.4)
+        self.assertEqual(snapshot["display_text"], "42%")
+        self._assert_fable_displays(row, READ, "42")
+
+    def test_fable_displays_use_the_newer_measurement_when_snapshot_publication_fails(self) -> None:
+        row, report, _ = self._fable_fixture("rate.lookback_minutes=1\nrate.last_rise_reach_minutes=81\n")
+        usage_store.save([report], READ)
+        later = READ + timedelta(seconds=39)
+        updated = self._fable_report(report, 36)
+        with (patch.object(usage_store, "_publish_labels", side_effect=OSError("fixture")),
+              self.assertRaises(OSError)):
+            usage_store.save([updated], later)
+        self.assertEqual(usage_store.read_fable_snapshot()[row.label]["left"], 42)
+        now = later + timedelta(seconds=21, microseconds=450_000)
+        self._assert_fable_displays(row, now, "36")
+        usage_store.save([updated], later)
+        self._assert_fable_displays(row, now, "35.1")
+
+    def test_fable_displays_ignore_the_previous_accounts_history_under_the_same_label(self) -> None:
+        row, report, _ = self._fable_fixture("rate.lookback_minutes=1\nrate.last_rise_reach_minutes=81\n")
+        previous = replace(self._fable_report(report, 43), email="previous@example.invalid")
+        earlier = READ - timedelta(minutes=1)
+        usage_store.save([previous], earlier)
+        _ = run_out.READINGS_LOG.write_text(json.dumps({"account": row.label, "at": earlier.isoformat(),
+            "fable_remaining": 43, "fable_reset": RESETS.isoformat()}) + "\n", encoding="utf-8")
+        usage_store.save([report], READ)
+        self._assert_fable_displays(row, READ + timedelta(minutes=1), "42")
+
+    def test_fable_snapshot_keeps_the_measurement_for_an_ancient_reset(self) -> None:
+        row, report, _ = self._fable_fixture("rate.lookback_minutes=1\nrate.last_rise_reach_minutes=81\n")
+        usage_store.save([report], READ - timedelta(minutes=1))
+        reset = datetime(1, 1, 5, tzinfo=timezone.utc)
+        usage_store.save([replace(report, weekly_fable=Quota(agent_accounts.FABLE_WEEKLY_QUOTA_LABEL, 58, reset))], READ)
+        window = usage_store.read_fable_snapshot()[row.label]
+        self.assertEqual(window["left"], 42)
+        self.assertEqual(window.get("resets_at"), reset.timestamp())
+        self.assertFalse(window.get("display_changes"))
+
+    def test_fable_displays_use_the_measured_value_for_invalid_or_future_estimates(self) -> None:
+        row, _, _ = self._fable_fixture("rate.lookback_minutes=1\nrate.last_rise_reach_minutes=81\n")
+        path = usage_store.label_file()
+        path.parent.mkdir(parents=True)
+        for at, changes in ((READ, [[0, 415], [1, "bad"]]),
+                            (READ, [[0, 415], [0, 414]]),
+                            (READ, [[0, 415], None]),
+                            (READ + timedelta(minutes=1), [[0, 415]])):
+            with self.subTest(at=at, changes=changes):
+                _ = path.write_text(json.dumps({"claude7": {"weekly_fable": {
+                    "account_id": usage_store.fable_account_id(row.login),
+                    "left": 43, "at": at.timestamp(), "resets_at": RESETS.timestamp(), "display_changes": changes,
+                }}}))
+                self._assert_fable_displays(row, READ, "43")
+        _ = path.write_text('{"claude7": null}')
+        self.assertEqual(usage_store.read_fable_snapshot(), {})
+        board = accounts_page.board(accounts.StatusReading((row,), (), (), timezone.utc, READ))
+        self.assertIn('<span class="success">42%</span>', board)
+
+    def test_fable_displays_reject_out_of_range_timestamps(self) -> None:
+        row, _, _ = self._fable_fixture("rate.lookback_minutes=1\nrate.last_rise_reach_minutes=81\n")
+        path = usage_store.label_file()
+        path.parent.mkdir(parents=True)
+        window = {"account_id": usage_store.fable_account_id(row.login), "left": 43,
+                  "at": READ.timestamp(), "resets_at": RESETS.timestamp(), "display_changes": [[0, 415]]}
+        for field in ("at", "resets_at"):
+            for timestamp in (-1e308, 1e308):
+                with self.subTest(field=field, timestamp=timestamp):
+                    _ = path.write_text(json.dumps({"claude7": {"weekly_fable": {**window, field: timestamp}}}))
+                    if field == "resets_at":
+                        self._assert_fable_displays(row, READ, "43")
+                    else:
+                        board = accounts_page.board(accounts.StatusReading((row,), (), (), timezone.utc, READ))
+                        self.assertIn('<span class="success">43%</span>', board)
+                        self.assertIn("Fable 5.2\n", self._fable_status_line(READ))
+
+    def test_refresh_retries_after_the_usage_store_becomes_readable(self) -> None:
+        row, report, settings = self._fable_fixture("rate.lookback_minutes=1\nrate.last_rise_reach_minutes=81\n")
+        usage_store.save([report], READ)
+        path = usage_store.label_file()
+        os.utime(path, (0, 0))
+        original = path.read_bytes()
+        failed_store = usage_store.store_file().with_name("unreadable")
+        failed_store.mkdir()
+        with patch.object(usage_store, "store_file", return_value=failed_store):
+            self._assert_fable_displays(row, READ, "42")
+            self.assertEqual(path.stat().st_mtime_ns, 0)
+            self.assertEqual(path.read_bytes(), original)
+        usage_store.refresh_fable_snapshot()
+        self.assertGreaterEqual(path.stat().st_mtime_ns, settings.stat().st_mtime_ns)
+
+    def test_unrelated_save_uses_the_current_note_mapping(self) -> None:
+        previous = "previous@example.invalid"
+        current = "current@example.invalid"
+        source = agent_accounts.ClaudeDirectorySource(self.home / ".claude7")
+        weekly = [Quota("Weekly", 40, RESETS)]
+        usage_store.save([Report("Claude", email=previous, source=source, quotas=weekly,
+            weekly_fable=Quota(agent_accounts.FABLE_WEEKLY_QUOTA_LABEL, 58, RESETS)),
+            Report("Claude", email=current, quotas=weekly,
+            weekly_fable=Quota(agent_accounts.FABLE_WEEKLY_QUOTA_LABEL, 19, RESETS))], READ)
+        notes = self.home / "notes"
+        notes.mkdir()
+        _ = (notes / "claude7.md").write_text(f"---\nlogin: {current}\n---\n", encoding="utf-8")
+        unrelated = Report("Claude", email="unrelated@example.invalid", quotas=weekly)
+        for mapping in (None, {"claude 7": current}):
+            usage_store.save([unrelated], READ + timedelta(minutes=1), mapping)
+            labels = cast(dict[str, usage_store.LabelUsage], json.loads(usage_store.label_file().read_bytes()))
+            self.assertEqual(labels["claude7"].get("weekly_fable"),
+                             {"left": 81, "at": READ.timestamp(), "resets_at": RESETS.timestamp(),
+                              "display_text": "81%",
+                              "account_id": usage_store.fable_account_id(current)})
+
+    def test_a_claimed_read_updates_the_export_without_a_caller_save(self) -> None:
+        login = "fixture@example.invalid"
+        claim = usage_store.claim_read(login, READ)
+        assert isinstance(claim, agent_accounts.UsageReadClaim)
+        usage_store.finish_read(login, claim, Report(
+            "Claude", email=login, source=agent_accounts.ClaudeDirectorySource(self.home / ".claude7"),
+            usage_read_claim=claim, quotas=[Quota("Weekly", 40, RESETS)],
+            weekly_fable=Quota(agent_accounts.FABLE_WEEKLY_QUOTA_LABEL, 58, RESETS)))
+        labels = cast(dict[str, usage_store.LabelUsage], json.loads(usage_store.label_file().read_bytes()))
+        self.assertEqual(labels["claude7"].get("weekly_fable"),
+                         {"left": 42, "at": int(READ.timestamp()), "resets_at": RESETS.timestamp(),
+                          "display_text": "42%",
+                          "account_id": usage_store.fable_account_id(login)})
 
     def test_a_none_open_five_hour_window_has_no_reset(self) -> None:
         usage_store.save([Report("Claude", email="main@example.invalid", quotas=[Quota("Weekly", 10.0, RESETS)])],

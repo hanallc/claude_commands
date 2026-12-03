@@ -7324,7 +7324,8 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         usage_store.save([stale, codex], now - timedelta(hours=2))
         usage_store.save([self.reading("fresh@example.invalid", None, agent_accounts.Quota("Weekly", 20, reset))], now)
         original = usage_store.store_file().read_bytes()
-        self.live[accounts.account_dir("claude2")] = stale
+        self.live[accounts.account_dir("claude2")] = replace(
+            stale, weekly_fable=agent_accounts.Quota(agent_accounts.FABLE_WEEKLY_QUOTA_LABEL, 58, reset))
         self.codex_reads.return_value = codex
         for flags in ((), ("--json",)):
             with self.subTest(flags=flags):
@@ -7335,6 +7336,10 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                 self.assertEqual((code, error), (0, ""))
                 self.live_reads.assert_called_once_with(accounts.account_dir("claude2"))
                 self.codex_reads.assert_awaited_once_with(codex_home)
+                labels = cast(dict[str, usage_store.LabelUsage], json.loads(usage_store.label_file().read_bytes()))
+                fable = labels["claude2"].get("weekly_fable")
+                assert fable is not None
+                self.assertEqual(fable["left"], 42)
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
     def test_stored_status_shows_old_readings_without_live_reads_subprocesses_or_network(self) -> None:
@@ -7898,9 +7903,11 @@ with path.with_name(path.name + ".lock").open("a") as lock:
 
     def test_login_renewal_uses_a_quiet_probe_and_keeps_the_new_reading(self) -> None:
         self.login_directory("claude2", "idle@example.invalid")
+        reset = datetime.now(timezone.utc) + timedelta(days=1)
         self.live[accounts.account_dir("claude2")] = agent_accounts.Report("Claude",
             email="idle@example.invalid", usage_read_outcome=agent_accounts.UsageReadOutcome.OK,
-            quotas=[agent_accounts.Quota("Weekly", 10, datetime.now(timezone.utc) + timedelta(days=1))])
+            quotas=[agent_accounts.Quota("Weekly", 10, reset)],
+            weekly_fable=agent_accounts.Quota(agent_accounts.FABLE_WEEKLY_QUOTA_LABEL, 58, reset))
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"private", b"private")) as probe:
             self.assertEqual(accounts.renew_login("claude2"), accounts.LoginRenewed())
         probe.assert_called_once_with([str(accounts.SCRIPTS / "lib/py"), str(accounts.SCRIPTS / "accounts" / "accounts.py"),
@@ -7909,6 +7916,10 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.live_reads.assert_called_once_with(accounts.account_dir("claude2"))
         self.assertEqual(usage_store.latest_read_outcome(usage_store.load()["idle@example.invalid"]),
                          agent_accounts.UsageReadOutcome.OK)
+        labels = cast(dict[str, usage_store.LabelUsage], json.loads(usage_store.label_file().read_bytes()))
+        fable = labels["claude2"].get("weekly_fable")
+        assert fable is not None
+        self.assertEqual(fable["left"], 42)
 
     def test_login_renewal_fails_without_exposing_probe_output(self) -> None:
         self.login_directory("claude2", "idle@example.invalid")
