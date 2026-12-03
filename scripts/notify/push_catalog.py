@@ -420,7 +420,7 @@ ENTRIES = (
         ActionTemplate("In the natedev session, type /agents move <role> <account>"),
         "",
         (PushExample("forecast", {"account": "claude3", "empty_at": "Sun 11-22 07:00 EST"}),),
-        purpose="A Claude account is expected to run out soon and has no scheduled move."),
+        purpose="Claude weekly quota is low and will run out before reset."),
     PushText("quota.token_expiry", "quota_alert", "note", "{token} expires {date}",
         ActionTemplate("Read the Accounts page."),
         "",

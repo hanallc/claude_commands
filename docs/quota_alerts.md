@@ -38,20 +38,18 @@ It skips refills and gaps over 15 minutes, including gaps that cross the lookbac
 It also skips spans that start at 100% used or have two readings at 0% used.
 The alert needs a positive rate and a known future reset.
 The weekly balance used for the forecast must come from the current weekly window.
-The quota check sends `quota.claude_expiry` when the forecast is before the reset and fewer than `claude_expiry.alert_hours` away.
+The quota check sends `quota.claude_expiry` at or below `claude_expiry.alert_percent` if the forecast is before the weekly reset.
+The threshold defaults to 10% in `config/showrunners.conf`.
+The quota check sends at most one expiry push per account per weekly period.
 Scheduled moves suppress the push when they cover every group on that account.
 Consumed moves give no coverage.
 The push title is `<account> runs out <time>`, with the forecast time in the user's zone.
 Its action is `Type /agents move <role> <account>`, and it has no body.
-The repeat interval starts at the attempt time and uses `claude_expiry.repeat_hours`.
-Both keys are in `config/showrunners.conf`.
-The lead time is 12 hours and the repeat interval is 2 hours.
 During silence, the quota check skips the expiry push and saves no attempt.
 The first quota check after silence uses the current forecast.
-A clear send failure removes the attempt so the next check can retry.
-An unconfirmed result keeps the attempt until the repeat interval ends.
-A forecast outside the alert window, a missing reading, or scheduled coverage suppresses the push.
-The next weekly window has its own repeat interval.
+A confirmed send failure removes the attempt so the next check can retry.
+An unconfirmed result keeps the attempt for the rest of the weekly period.
+A missing reading or a forecast at or after the reset leaves the push available for a later check.
 The expiry template requires current approval before sending.
 
 Claude sends no weekly session alert, 30-minute repeat, showrunner relay, `Quota restored:` notice or instruction to start no new work. `/quota_ack` and its acknowledgement state are removed. `/quota_refresh` still refreshes readings when the user reports a reset; routing restoration is recorded in the moves journal without a session notice. A scheduled move consumes its entry when its group selection is recorded, keeps the usual safe shutdown/showrunner notices, and sends no phone alert.
