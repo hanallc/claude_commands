@@ -115,6 +115,55 @@ def close_in_thread(server: service.AdmissionServer, closed: threading.Event) ->
 
 
 class PlacementStatusTests(unittest.TestCase):
+    def test_hana_gpu_claims_fill_selected_regions_and_leave_other_regions_free(self) -> None:
+        from scripts.aws_target.gate_pin import UNPINNED, Pinned, PinValue
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request
+        from scripts.build_targets.target_config import PinnedTarget
+        from scripts.mac_test.claim_state import RepositoryScope
+
+        with PlacementFixture() as fixture:
+            write_memory_config(fixture.root / "build_admission.conf", gpu_test_slots="4")
+            _ = (fixture.root / "build_targets.conf").write_text(
+                "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                + "pinned_targets=hana-gpu\nkind.hana-gpu=ssh\nplatform.hana-gpu=linux\n"
+                + "settings.hana-gpu=cloud_gate.conf\n# whole: 1..\nunreachable_wait_seconds=600\n")
+            _ = (fixture.root / "cloud_gate.conf").write_text(
+                "execution_transport=hana-gpu\n# range: 1..60\napi_timeout_s=30\n"
+                + "# whole: 1..\nhana_gpu_runs_per_region=1\n")
+            destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana"), 1)
+
+            claim_regions: tuple[tuple[str, Pinned], ...] = ()
+
+            def submit(region: PinValue) -> wire.Reply:
+                fixture.allow_next_start()
+                request = placement_request(fixture)
+                request = replace(request, route=PinnedTarget("hana-gpu"),
+                    constraints=replace(request.constraints, selection=placement.PinnedHost("hana-gpu"),
+                        candidates=(placement.PlacementCandidate(destination),), hana_gpu_region=region))
+                key = fixture.server.host_evidence_key(request, destination)
+                evidence = placement.HanaGpuHostEvidence(key, fixture.clock.now(), "fixture", placement.AllowedHost(),
+                    claim_regions=claim_regions)
+                fixture.provider_evidence[key] = evidence
+                fixture.server.publish_host_evidence(evidence)
+                reply, = fixture.connect(request).replies()
+                return reply
+
+            first = submit(UNPINNED)
+            assert isinstance(first, wire.Assignment), first
+            claim_regions = ((placement.assigned_claim_reference(first.assignment).claim_id, Pinned("eu-north-1")),)
+            waiting = submit(Pinned("eu-north-1"))
+            assert isinstance(waiting, wire.PlacementWait), waiting
+            reason = "Hana GPU region eu-north-1 is busy"
+            self.assertEqual(waiting.wait, wire.PlacementResourceWait("hana-gpu", reason))
+            self.assertEqual(waiting.eligibility, (placement.CandidateEligibility(
+                destination, placement.TemporaryExclusion(reason)),))
+            self.assertIsInstance(submit(Pinned("eu-west-2")), wire.Assignment)
+            waiting = submit(Pinned("eu-west-2"))
+            assert isinstance(waiting, wire.PlacementWait), waiting
+            self.assertEqual(waiting.wait, wire.PlacementResourceWait("hana-gpu", "Hana GPU region eu-west-2 is busy"))
+            self.assertIsInstance(submit(Pinned("eu-south-1")), wire.Assignment)
+            self.assertEqual(len(fixture.server.current_assignments), 3)
+
     def replace_waiting_placement(self, fixture: PlacementFixture) -> wire.PlacementRequest:
         from scripts.build_queue.test_place_take import mac_step, replacing, unit_request, wait_in_line
         from scripts.build_queue.placement_test_support import local_candidate
@@ -8553,6 +8602,7 @@ class RoomAndSlotTests(unittest.TestCase):
             self.assertEqual(running.step, "build")
 
     def test_remote_verify_job_keeps_its_place_and_local_preparation_has_one_row(self) -> None:
+        from scripts.build_queue import kill_action
         from scripts.build_queue.placement_test_support import placement_request
         from scripts.build_targets.target_config import PinnedTarget
 
@@ -8582,10 +8632,20 @@ class RoomAndSlotTests(unittest.TestCase):
             server.current_assignments[request.episode] = key
 
             with self.subTest(phase="local preparation"):
+                before, = (step for step in preparing.reading.view.running if step.pid == prep.owner.pid)
+                reservation, = (row for row in preparing.reading.explanation.decided_from.reservations
+                                if row["pid"] == prep.owner.pid)
+                stop = kill_action.candidate(before, reservation, "natedev")
+                self.assertIsInstance(stop, kill_action.KillCandidate)
                 reading = server._placement_reading(preparing.reading)  # pyright: ignore[reportPrivateUsage]
-                places = [(step.step, step.assignment_host) for step in reading.view.running
-                          if step.pid == prep.owner.pid or step.assignment_host == destination.host]
-                self.assertEqual(places, [("build", "")])
+                local, = (step for step in reading.view.running
+                          if step.pid == prep.owner.pid or step.assignment_host == destination.host)
+                self.assertEqual((local.step, local.assignment_host), ("build", ""))
+                self.assertEqual((local.project, local.what, local.route, local.assignment_target),
+                                 ("hana", "hana · test", route, destination.target))
+                self.assertEqual(local.job, before.job)
+                self.assertIn(local, [entry.step for entry in reading.explanation.running])
+                self.assertEqual(kill_action.candidate(local, reservation, "natedev"), stop)
 
             with self.subTest(phase="remote execution"):
                 evidence = execution_identity.ProcessExecution(destination.host, "fixture-boot", 710002, "fixture-start")

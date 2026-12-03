@@ -653,7 +653,7 @@ def read_gpu_evidence(transport: HanaGpuNextestTransport, key: placement.HostEvi
             cleanup_pending = record.get('cleanup_pending')
             reference = placement.ProviderClaimReference('ssh', destination.target, held.scope,
                 record['claim_id'], record['episode'], record['attempt'])
-            if region := record.get('gpu_region_pin', record.get('gpu_region', '')):
+            if region := record.get('gpu_region'):
                 claim_regions.append((reference.claim_id, Pinned(region)))
             if cleanup_pending:
                 cleanup.append(placement.RetainedCleanupClaim(reference, 'Hana GPU cleanup is pending'))
