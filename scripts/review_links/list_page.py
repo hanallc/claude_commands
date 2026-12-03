@@ -9206,11 +9206,15 @@ function restoreReviewLink({key,selector,detail,position},reveal=false){
   });
  }
 }
+function reviewLinkFocus(link){
+ const place=reviewLinkPlace(link);
+ return {key:place.key,restore:reveal=>restoreReviewLink(place,reveal)};
+}
 function showReviewCard(card){
  activeReview=card;
  card.frame.hidden=false;
  card.scrollTop=scrollY;
- card.rowTop=visibleRecordRow(rowIn(content,card.link.key))?.getBoundingClientRect().top;
+ card.rowTop=visibleRecordRow(rowIn(content,card.returnFocus.key))?.getBoundingClientRect().top;
  reviewTitle.textContent=card.title;
  card.frame.reviewDraft?.reveal();
  card.restoreHost=fitReviewDialog();
@@ -9229,10 +9233,10 @@ function hideReviewCard(card){
  card.restoreHost();
  card.frame.hidden=true;
  if(!listHost?.hidden && document.visibilityState==='visible'){
-  const currentTop=visibleRecordRow(rowIn(content,card.link.key))?.getBoundingClientRect().top;
+  const currentTop=visibleRecordRow(rowIn(content,card.returnFocus.key))?.getBoundingClientRect().top;
   const top=currentTop===undefined || card.rowTop===undefined ? card.scrollTop : scrollY+currentTop-card.rowTop;
   scrollTo({top,behavior:'instant'});
-  restoreReviewLink(card.link,true);
+  card.returnFocus.restore(true);
  }
 }
 function reopenReturnedReview(){
@@ -9268,7 +9272,7 @@ async function refreshSavedReview(){
  refreshingReview=true;
  const version=listSaveVersion;
  await pageRefresh.refresh(true);
- if(cards.some(card=>rowIn(content,card.link.key)?.hasAttribute('data-list-review-version'))) await listCounts;
+ if(cards.some(card=>rowIn(content,card.returnFocus.key)?.hasAttribute('data-list-review-version'))) await listCounts;
  refreshingReview=false;
  if(version!==listSaveVersion){
   void refreshSavedReview();
@@ -9307,22 +9311,22 @@ function closeListCard({resume=true}={}){
  listOverlay.replaceChildren();
  placeUndoNotices();
  scrollTo({top:card.scrollTop,behavior:'instant'});
- card.restoreFocus();
+ card.returnFocus.restore();
  if(resume){
   reopenReturnedReview();
   refreshAfterListSave(false);
  }
 }
 
-function keepListCardEditor(editor){
+function keepListCardEditor(editor,returnFocus){
  const previous=activeListCard;
  const nodes=[...listOverlay.childNodes],scrollTop=listOverlay.scrollTop,title=reviewTitle.textContent;
- activeListCard={restorePrevious(){
+ activeListCard={suspendedEditor:editor,returnFocus,restorePrevious(){
   activeListCard=previous;
   listOverlay.replaceChildren(...nodes);
   listOverlay.scrollTop=scrollTop;
   reviewTitle.textContent=title;
-  editor.elements.description.focus({preventScroll:true});
+  returnFocus.restore();
   placeUndoNotices();
  }};
 }
@@ -9397,12 +9401,12 @@ async function readListRow(key,signal=listRequestSignal()){
  return rowIn(list,key);
 }
 
-async function showListCard(key,label,restoreFocus,{readMissing=false}={}){
+async function showListCard(key,label,returnFocus,{readMissing=false}={}){
  let source=rowIn(content,key),unavailable=false;
  if(!activeListCard){
   if(activeReview) return;
   pageRefresh.abandon();
-  activeListCard={restoreFocus,scrollTop:scrollY,restoreHost:fitReviewDialog()};
+  activeListCard={returnFocus,scrollTop:scrollY,restoreHost:fitReviewDialog()};
  }
  const card=activeListCard;
  listOverlay.hidden=false;
@@ -9972,8 +9976,7 @@ document.addEventListener('click',event=>{
   const key=new URLSearchParams(link.hash.slice(1)).get('item');
   if(key){
    event.preventDefault();
-   const place=reviewLinkPlace(link);
-   void showListCard(key,link.textContent,()=>restoreReviewLink(place));
+   void showListCard(key,link.textContent,reviewLinkFocus(link));
   }
   return;
  }
@@ -9982,13 +9985,14 @@ document.addEventListener('click',event=>{
  event.preventDefault();
  if(activeReview || [...reviewDialog.querySelectorAll('iframe[data-saving]')].some(frame=>frame.src===href)) return;
  const listCard=activeListCard;
+ const returnFocus=listCard?.returnFocus ?? reviewLinkFocus(link);
  if(listCard) closeListCard({resume:false});
  const frame=document.createElement('iframe');
  frame.title='Review card';
  frame.linkedReviewDrafts=linkedReviewDrafts;
  frame.linkedReviewSaveReports=linkedReviewSaveReports;
  frame.src=href;
- const card={frame,link:listCard?.link ?? reviewLinkPlace(link),
+ const card={frame,returnFocus,
   title:'Item '+row.dataset.number+' · '+row.querySelector('[data-label="Item"] strong').textContent};
  if(!listCard && !recordIsOpen(row)){
   const top=row.getBoundingClientRect().top;
@@ -10061,15 +10065,18 @@ window.consoleNavigate=place=>{
  const key=params.get('item');
  const selector='[data-description-editor]:not([hidden])';
  const overlayEditor=recordDetails(activeListCard?.item)?.querySelector(selector);
- const editor=overlayEditor ?? recordDetails(tableView.openItem)?.querySelector(selector);
+ const editor=overlayEditor ?? activeListCard?.suspendedEditor ??
+  recordDetails(tableView.openItem)?.querySelector(selector);
  if(key && editor){
-  if(recordFromDetail(editor).dataset.key===resolveListKey(content,key)){
+  const editorKey=recordFromDetail(editor).dataset.key;
+  if(editorKey===resolveListKey(content,key)){
    if(!overlayEditor) closeListCard({resume:false});
    return;
   }
-  if(overlayEditor) keepListCardEditor(overlayEditor);
+  const returnFocus={key:editorKey,restore:()=>editor.elements.description.focus({preventScroll:true})};
+  if(overlayEditor) keepListCardEditor(overlayEditor,returnFocus);
   const label='Item #'+key.split('/').at(-1).replace(/^L/,'');
-  void showListCard(key,label,()=>editor.elements.description.focus({preventScroll:true}),{readMissing:true});
+  void showListCard(key,label,returnFocus,{readMissing:true});
   return;
  }
  while(activeListCard) closeListCard({resume:false});

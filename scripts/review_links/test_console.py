@@ -569,12 +569,21 @@ addEventListener('load',async()=>{
                 closed = the_list.add(keeper, target.title, owner=keeper, number=target.number, source="test",
                                       changes={})
                 closed = the_list.close(keeper, closed.id, "The check passed.", source="test")
-                draft = the_list.update(keeper, draft.id, {"related_to": (closed.number,)}, source="test")
+                dialog_draft = the_list.add(keeper, "Edit this item in the dialog", owner=keeper, number=2263,
+                                            source="test", changes={"description": "The saved dialog description."})
+                second = the_list.add(keeper, "Check the second result", owner=keeper, number=2264, source="test",
+                                      changes={})
+                draft = the_list.update(keeper, draft.id, {"related_to": (closed.number, dialog_draft.number)},
+                                         source="test")
                 status = change_page.DeliveryStatus(root)
                 details = {f"{keeper}/{item.id}": list_page.render_item_detail(
                     root, list_page.ListRecord(keeper, item), status=status, review_records={}).decode()
-                    for item in (draft, closed)}
+                    for item in (draft, closed, dialog_draft, second)}
                 studio_page = list_page.render(root, include_counts=False, status=status)
+            second_target = item_links.ItemLinkTarget(str(keeper), second.number, second.title, False)
+            second_link = item_links.link_html(
+                "Then check item 2264.", {second.number: second_target}.get, item_links.ItemLinkLocation.STUDIO_PAGE)
+            warm_question = question.replace("</details>", f"<p>{second_link}</p></details>")
             studio_setup = br"""<script>
 const fixtureDetails=FIXTURE_DETAILS,nativeFetch=window.fetch.bind(window);
 window.fetch=(path,options)=>{
@@ -622,6 +631,29 @@ addEventListener('load',async()=>{
   check(editor.isConnected && editor.elements.description.value===words,'Closing the target must keep the draft.');
   document.querySelector('[data-page="review"]').click();
   check(review.contentDocument.querySelector('details[open]')===question,'Review must keep the question open.');
+
+  document.querySelector('[data-page="studio"]').click();
+  editor.querySelector('[data-cancel-description]').click();
+  const draftLink=[...detail().querySelectorAll('[data-list-linked-card]')].find(link=>link.textContent==='#2263');
+  draftLink.click();
+  const dialogItem=number=>dialog.querySelector('[data-number="'+number+'"]');
+  const editDialog=()=>dialogItem(2263)?.querySelector('[data-edit-description]');
+  await until(editDialog,'The dialog Description editor did not load.');
+  editDialog().click();
+  const dialogEditor=dialogItem(2263).querySelector('[data-description-editor]');
+  const dialogWords='Keep the unsaved Description in the dialog.';
+  dialogEditor.elements.description.value=dialogWords;
+  for(const [index,number] of [[0,2262],[1,2264]]){
+   document.querySelector('[data-page="review"]').click();
+   question.querySelectorAll('a')[index].click();
+   await until(()=>dialogItem(number) || page.querySelector('[data-list] [data-number="'+number+'"] .list-row.open'),
+    'Studio did not open item '+number+'.');
+   check(dialog.open && dialogItem(number),'Review link '+(index+1)+' must open its target in the dialog.');
+  }
+  if(dialog.open) dialog.querySelector('[data-close]').click();
+  check(dialog.open && dialogItem(2263)?.contains(dialogEditor) && !dialogEditor.hidden &&
+    dialogEditor.elements.description.value===dialogWords && page.activeElement===dialogEditor.elements.description,
+    'Closing the last target must restore the dialog editor, its draft, and focus.');
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 },{once:true});
@@ -630,7 +662,7 @@ addEventListener('load',async()=>{
                 b"</body>", warm_probe + b"</body>")
             self.assertEqual(window_probe_results({
                 "/console/": warm_shell, page_frame.STUDIO_PAGE_PATH: studio_page,
-                "/console/review.html": question.encode(),
+                "/console/review.html": warm_question.encode(),
             }, "/console/?page=studio", "firefox"), [[]])
 
     def test_builds_url_resolves_from_its_public_function(self) -> None:

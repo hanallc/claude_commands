@@ -4707,6 +4707,8 @@ window.fetch=()=>new Promise(resolve=>{
             item = self.add("Check the evidence", number=1, evidence="\n".join(
                 (origin + linked, origin + wrapped, origin + unrelated, foreign)))
             _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
+            source = self.add("Open the item with evidence", number=2)
+            _ = the_list.update(MORTY.id, source.id, {"related_to": (item.number,)}, source="morty")
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const detail=await openRow(row(1));
@@ -4726,6 +4728,15 @@ window.fetch=()=>new Promise(resolve=>{
   },{once:true});
   link.click();
  }
+ const source=await openRow(row(2));
+ const studioLink=source.querySelector('[data-list-linked-card]');
+ studioLink.focus();studioLink.click();
+ const detailInDialog=await readyDetail(dialog.querySelector('[data-list-item]'));
+ const reviewLink=detailInDialog.querySelector('.item-links a');
+ const card=await open(reviewLink);
+ check(card.querySelector('.review-box')?.dataset.key===KEY,'The item dialog opens its linked Review card.');
+ close();
+ check(!dialog.open && document.activeElement===studioLink,'Close returns focus to the original Studio link.');
 """.replace("KEY", json.dumps(key)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
