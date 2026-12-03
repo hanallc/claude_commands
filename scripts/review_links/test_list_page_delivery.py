@@ -35,6 +35,7 @@ from scripts.review_links import review_actions, review_events, review_items, re
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import (ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW,
+                                                         DELIVERED_SEEN_FETCH_STUB,
                                                          without_scripts, AWAIT_STUDIO_FORM, load_tests as load_tests)
 
 
@@ -592,7 +593,9 @@ class ListPageDeliveryTests(ListPageFixture):
             _ = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
             after = self.render_card_fixture(root, include_counts=False, status=status).decode()
             self.assertRegex(after, r'data-filter-value="delivered"[^>]*data-filter-count="1"')
-        setup = "<script>window.fetch=()=>Promise.reject(new Error('Fixture does not send requests'));</script>"
+        setup = ("<script>" + DELIVERED_SEEN_FETCH_STUB
+                 + "window.fetch=withDeliveredSeenResponse(()=>Promise.reject(new Error('Fixture does not send requests')));"
+                 + "</script>")
         self.browser_actions(before, setup, r"""<script>
 const failures=[];
 const row=document.querySelector('[data-number="1"]');
@@ -1820,7 +1823,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  const undoOutcome=UNDO_OUTCOME;
  let undoPath='';
  const delivered={item_state:'Delivered',unread:'false',state_time_html:'<time>13:00</time>'};
- window.fetch=async(path,options={})=>{
+ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
   if(String(path).endsWith('/undo')){
    undos++;undoPath=String(path);
    if(undoOutcome===null) return new Response('Invalid JSON');
@@ -1840,7 +1843,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
     {status:202,headers:{'X-Send-Hold':'held'}});
   }
   return originalFetch(path,options);
- };
+ });
  const until=async(test,label)=>{
   const end=performance.now()+5000;
   while(!test()){

@@ -47,6 +47,7 @@ from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import (ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW,
                                                          STATE_CHIPS, LAYOUT_PROOF_FONT, without_scripts,
+                                                         DELIVERED_SEEN_FETCH_STUB,
                                                          FIXTURE_DATE, linked_rows, AWAIT_STUDIO_FORM, closes_idle_firefox,
                                                          load_tests as load_tests)
 from scripts.statusline import counts_row, rebuild_row
@@ -366,11 +367,11 @@ window.fetch=async (path,options={})=>{
                                         new_item_dialog.render).decode()
         _ = self.add("A Working item after the send", number=31)
         fresh = self.render_card_fixture(root, include_counts=False).decode()
-        setup = r"""<script>
+        setup = "<script>" + DELIVERED_SEEN_FETCH_STUB + r"""
 const owner=__OWNER__,fresh=__FRESH__;
 let reads=0;
 window.setInterval=()=>0;
-window.fetch=async (path,options={})=>{
+window.fetch=withDeliveredSeenResponse(async (path,options={})=>{
  if(path===location.pathname){
   if(options.method==='POST') return Response.json({});
   reads++;
@@ -380,7 +381,7 @@ window.fetch=async (path,options={})=>{
  if(request.search==='?page=list') return Response.json({token:'fixture',page_owner:owner,recipients:[{id:owner,name:'morty'}]});
  if(options.body && JSON.parse(options.body).page_capture) return Response.json({});
  return Response.json({id:'Q1',key:'fixture-review-key'});
-};
+});
 </script>""".replace("__OWNER__", json.dumps(MORTY.id)).replace(
             "__FRESH__", json.dumps(fresh).replace("<", r"\u003c"))
         probe = r"""<script>
