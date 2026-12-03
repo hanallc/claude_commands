@@ -78,7 +78,7 @@ class FakePane:
     refuses: bool = False
     status: str = ""
     model: str = ""
-    model_receipt: str = ""
+    selected_model: str = ""
     agent_status: herdr.AgentStatus = herdr.AgentStatus.IDLE
     marker: str = "›"
     codex_rollout: Path = Path()
@@ -86,7 +86,6 @@ class FakePane:
     final_status: str | None = None
     conversation: str = ""
     next_conversation: str = ""
-    scroll_offset: int = 0
 
     def screen(self) -> str:
         if self.family == "codex":
@@ -94,10 +93,6 @@ class FakePane:
         else:
             composer = f"────────\n❯ {self.draft}\n────────"
         return f"{self.history}\n{composer}\n\n  {self.status}"
-
-    def claude_rows(self) -> list[str]:
-        rows = self.screen().splitlines()
-        return rows + [""] * max(0, 20 - len(rows))
 
     def append_codex_records(self, *records: str) -> None:
         if not records:
@@ -127,10 +122,6 @@ class FakeHerdr(herdr.Herdr):
         match arguments:
             case ["agent", "get", pane]:
                 return {"agent": {"agent_status": self.fixtures[pane].agent_status, "interactive_ready": True}}
-            case ["pane", "get", pane]:
-                fixture = self.fixtures[pane]
-                return {"pane": {"scroll": {"viewport_rows": 20, "offset_from_bottom": fixture.scroll_offset,
-                                            "max_offset_from_bottom": len(fixture.claude_rows()) - 20}}}
             case _:
                 raise AssertionError(arguments)
 
@@ -138,13 +129,6 @@ class FakeHerdr(herdr.Herdr):
     def run(self, *arguments: str, deadline: float = math.inf) -> str:
         del deadline
         match arguments:
-            case ["pane", "read", pane, "--source", "visible", *_] if self.fixtures[pane].family == "claude":
-                fixture = self.fixtures[pane]
-                rows = fixture.claude_rows()
-                end = len(rows) - fixture.scroll_offset
-                return "\n".join(rows[end - 20:end])
-            case ["pane", "read", pane, "--source", "recent-unwrapped", "--lines", lines, *_] if self.fixtures[pane].family == "claude":
-                return "\n".join(self.fixtures[pane].claude_rows()[-int(lines):])
             case ["pane", "read", pane, *_]:
                 return self.fixtures[pane].screen()
             case ["agent", "prompt", pane, text]:
@@ -152,17 +136,6 @@ class FakeHerdr(herdr.Herdr):
                 return ""
             case _:
                 raise AssertionError(arguments)
-
-    @override
-    def socket_request(self, method: str, **params: object) -> dict[str, object]:
-        assert method == "pane.selection.read"
-        pane = cast(str, params["pane_id"])
-        anchor = cast(dict[str, int], params["anchor"])
-        cursor = cast(dict[str, int], params["cursor"])
-        rows = self.fixtures[pane].claude_rows()
-        assert anchor["col"] == cursor["col"] == 0
-        assert 0 <= anchor["row"] < cursor["row"] < len(rows)
-        return {"text": "\n".join((*rows[anchor["row"]:cursor["row"]], rows[cursor["row"]][:1]))}
 
     def submit(self, pane: str, text: str) -> None:
         fixture = self.fixtures[pane]
@@ -183,11 +156,9 @@ class FakeHerdr(herdr.Herdr):
             return
         match text.split():
             case ["/model", model]:
-                fixture.model = fixture.model_receipt or model.removeprefix("claude-").replace("-", " ", 1).replace("-", ".").title()
-                fixture.history += f"\n  ⎿  Set model to {fixture.model} for this session only"
+                fixture.model = fixture.selected_model or model.removeprefix("claude-").replace("-", " ", 1).replace("-", ".").title()
                 fixture.status = f"{fixture.model} medium"
             case ["/effort", effort]:
-                fixture.history += f"\n  ⎿  Set effort level to {effort.title()}: fixture"
                 fixture.status = f"{fixture.model} {effort}" if fixture.final_status is None else fixture.final_status
             case _:
                 raise AssertionError(text)
@@ -223,7 +194,6 @@ class SetModelTests(unittest.TestCase):
         _ = (config / "set_model.conf").write_text(
             "default_effort=high\n"
             + "# range: 0..10\nscreen_wait_seconds=0\n"
-            + "# whole: 1..10\nscreen_reads=1\n"
             + "# range: 0.1..120\npane_timeout_seconds=30\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "MODELS_CONFIG_PUBLISH": "0", "MODELS_CONFIG_TIER_ONLY": "0",
@@ -463,7 +433,7 @@ class SetModelTests(unittest.TestCase):
                 self.assert_panes(self.invoke("producers", "sol", panes=(pane,)),
                                   1, "brain: the footer did not confirm the model and effort\n")
 
-    def test_f002_current_status_can_disprove_a_new_receipt(self) -> None:
+    def test_f002_rejects_an_incorrect_claude_footer(self) -> None:
         for status in ("", "Fable 5.2 high", "Fable 5.2", "Opus 5.5 medium"):
             with self.subTest(status=status):
                 FakeHerdr.calls.clear()
@@ -474,84 +444,42 @@ class SetModelTests(unittest.TestCase):
                                   1, "brain: the screen did not confirm the model and effort\n")
                 self.assertEqual([call[-1] for call in FakeHerdr.calls], [OPUS_COMMAND, "/effort high"])
 
-    def test_claude_footer_requires_a_receipt_in_a_working_pane(self) -> None:
-        fixture = FakePane("claude", "Fixture history", status="Opus 5.5 medium", model="Opus 5.5",
-                           agent_status=herdr.AgentStatus.WORKING)
-        pane = self.row("brain", fixture)
-
-        def remove_receipt(_seconds: float) -> None:
-            fixture.history = fixture.history.removesuffix("\n  ⎿  Set effort level to High: fixture")
-
-        self.assert_panes(self.invoke("producers", "opus", panes=(pane,), on_wait=remove_receipt),
-                          1, "brain: the screen did not confirm the model and effort\n")
-        self.assertEqual(fixture.status, "Opus 5.5 high")
-
-    def test_claude_finds_new_receipt_when_the_last_streamed_line_changes(self) -> None:
-        history = "❯ /effort high\n  ⎿  Set effort level to High: earlier receipt\n● Partial output"
-        fixture = FakePane("claude", history, status="Opus 5.5 medium", model="Opus 5.5",
-                           agent_status=herdr.AgentStatus.WORKING)
-        pane = self.row("brain", fixture)
-
-        def stream_output(_seconds: float) -> None:
-            fixture.history = fixture.history.replace("● Partial output", "● Complete output") + "\n● More output"
-
-        self.assert_panes(self.invoke("producers", "opus", panes=(pane,), on_wait=stream_output),
-                          0, "100 percent\n")
-        self.assertEqual(FakeHerdr.calls, [("brain", "native-brain", "/effort high")])
-
-    def test_claude_finds_new_receipt_when_the_earlier_prompt_scrolls_away(self) -> None:
-        for earlier_prompt in ("Summarize the tests", "/effort high"):
-            with self.subTest(earlier_prompt=earlier_prompt):
-                FakeHerdr.calls.clear()
-                history = "\n".join((f"❯ {earlier_prompt}", *(f"Output line {n}" for n in range(59))))
-                fixture = FakePane("claude", history, status="Opus 5.5 medium", model="Opus 5.5",
-                                   agent_status=herdr.AgentStatus.WORKING)
-                pane = self.row("brain", fixture)
-
-                self.assert_panes(self.invoke("producers", "opus", panes=(pane,)),
-                                  0, "100 percent\n")
-                self.assertEqual(FakeHerdr.calls, [("brain", "native-brain", "/effort high")])
-
-    def test_claude_does_not_confirm_from_an_old_identical_receipt(self) -> None:
-        history = "\n".join(("❯ Earlier prompt", *("● Repeated output" for _ in range(65)),
-                            "❯ /effort high", "  ⎿  Set effort level to High: fixture", "● Partial output"))
-        fixture = FakePane("claude", history, status="Opus 5.5 medium", model="Opus 5.5",
+    def test_claude_confirms_working_pane_when_the_footer_changes(self) -> None:
+        fixture = FakePane("claude", "Fixture history", status="Fable 5.2 medium",
                            agent_status=herdr.AgentStatus.WORKING, refuses=True)
         pane = self.row("brain", fixture)
+        waited_for: list[str] = []
 
-        def repaint_and_scroll(_seconds: float) -> None:
-            fixture.history = fixture.history.replace("● Partial output", "● Complete output")
-            fixture.scroll_offset = 5
-            fixture.status = "Opus 5.5 high"
+        def update_footer(seconds: float) -> None:
+            del seconds
+            command = FakeHerdr.calls[-1][-1]
+            waited_for.append(command)
+            if waited_for.count(command) == 2:
+                fixture.status = "Opus 5.5 medium" if command == OPUS_COMMAND else "Opus 5.5 high"
 
-        self.assert_panes(self.invoke("producers", "opus", panes=(pane,), on_wait=repaint_and_scroll),
-                          1, "brain: the screen did not confirm the model and effort\n")
-
-    def test_claude_confirms_after_scrolling_and_repainting(self) -> None:
-        history = "\n".join(("❯ Earlier prompt", *(f"Output line {n}" for n in range(58)), "● Partial output"))
-        fixture = FakePane("claude", history, status="Opus 5.5 medium", model="Opus 5.5",
-                           agent_status=herdr.AgentStatus.WORKING)
-        pane = self.row("brain", fixture)
-
-        def repaint_and_scroll(_seconds: float) -> None:
-            fixture.history = fixture.history.replace("● Partial output", "● Complete output")
-            fixture.scroll_offset = 5
-
-        self.assert_panes(self.invoke("producers", "opus", panes=(pane,), on_wait=repaint_and_scroll),
+        self.assert_panes(self.invoke("producers", "opus", panes=(pane,), on_wait=update_footer),
                           0, "100 percent\n")
-        self.assertEqual(FakeHerdr.calls, [("brain", "native-brain", "/effort high")])
+        self.assertEqual([call[-1] for call in FakeHerdr.calls], [OPUS_COMMAND, "/effort high"])
+        self.assertEqual(waited_for, [OPUS_COMMAND, OPUS_COMMAND, "/effort high", "/effort high"])
 
-    def test_claude_rejects_a_receipt_for_a_later_prompt(self) -> None:
-        fixture = FakePane("claude", "Earlier output", status="Opus 5.5 medium", model="Opus 5.5",
+    def test_claude_waits_until_the_pane_deadline_without_a_footer_change(self) -> None:
+        fixture = FakePane("claude", "Fixture history", status="Opus 5.5 medium",
                            agent_status=herdr.AgentStatus.WORKING, refuses=True)
         pane = self.row("brain", fixture)
+        waits: list[float] = []
+        initial_budget = 0.0
 
-        def show_later_change(_seconds: float) -> None:
-            fixture.history = "Earlier output\n❯ /effort high\n❯ /effort high\n  ⎿  Set effort level to High: later receipt"
-            fixture.status = "Opus 5.5 high"
+        def record_wait(seconds: float) -> None:
+            nonlocal initial_budget
+            if not waits:
+                initial_budget = worker_lifecycle.effective_deadline() - time.monotonic()
+            waits.append(seconds)
 
-        self.assert_panes(self.invoke("producers", "opus", panes=(pane,), on_wait=show_later_change),
+        self.assert_panes(self.invoke("producers", "opus", panes=(pane,), on_wait=record_wait),
                           1, "brain: the screen did not confirm the model and effort\n")
+        self.assertEqual(FakeHerdr.calls, [("brain", "native-brain", "/effort high")])
+        self.assertGreater(initial_budget, 0)
+        self.assertAlmostEqual(sum(waits), initial_budget, delta=0.25)
 
     def test_f002_the_same_terminal_can_change_conversations(self) -> None:
         fixture = FakePane("codex", "Fixture history", next_conversation="native-other")
@@ -630,7 +558,7 @@ class SetModelTests(unittest.TestCase):
         pane = self.row("brain", FakePane("codex", "Fixture history"))
         self.assert_panes(self.invoke("producers", "sol", panes=(pane,)), 0, "100 percent\n")
         self.assertIn(("brain", "native-brain", "/model gpt-6.3-sol --reasoning=high"), FakeHerdr.calls)
-        pane = self.row("brain", FakePane("claude", "Fixture history", model_receipt="Opus 5.4"))
+        pane = self.row("brain", FakePane("claude", "Fixture history", selected_model="Opus 5.4"))
         self.assert_panes(self.invoke("producers", "opus", panes=(pane,)), 1, "brain: the screen did not confirm the model\n")
         self.assertEqual(FakeHerdr.calls[-1], ("brain", "native-brain", OPUS_COMMAND))
         (self.root / "cache/model-catalog/fixture-cc.json").unlink()
