@@ -1195,12 +1195,12 @@ function feedbackFor(link){
  const preview=link?.closest('[data-paste-image-previews]');
  const area=link?.closest('form,.list-panel,.studio-change-card,[data-review-card],article');
  const boxes=preview ? [preview.previousElementSibling] : [...(area?.querySelectorAll('textarea[data-paste-image]') || [])];
- const eligible=boxes.filter(box=>window.pasteImage?.accepts(box));
+ const eligible=boxes.filter(box=>document.pastedImageAttachments?.accepts(box));
  return eligible.length===1 ? eligible[0] : null;
 }
 function currentFeedback(){
  const box=feedback?.isConnected ? feedback : feedback?.id ? document.getElementById(feedback.id) : null;
- return window.pasteImage?.accepts(box) ? box : null;
+ return document.pastedImageAttachments?.accepts(box) ? box : null;
 }
 function closeFeedback(){
  mirror=null;feedbackPane.hidden=true;feedbackPane.replaceChildren();
@@ -1230,7 +1230,7 @@ function showFeedback(box){
   });
   feedbackPane.append(copy);
  }
- window.pasteImage.preview(field);
+ document.pastedImageAttachments.preview(field);
 }
 // The panel spans the area of the image: the item with its log, a dialog, or the page column.
 function measure(link){
@@ -1367,12 +1367,17 @@ async function attachCrop(){
  try{
   canvas.getContext('2d').drawImage(image,left,top,canvas.width,canvas.height,0,0,canvas.width,canvas.height);
   const png=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+  if(!stillOpen()) return;
   if(!png) throw new Error('Could not make the crop.');
-  const attached=await window.pasteImage.attach(()=>stillOpen() ? currentFeedback() : null,[png],true);
+  const box=currentFeedback();
+  if(!box) throw new Error('The feedback box is unavailable.');
+  const file=new File([png],'Crop.png',{type:png.type});
+  const attached=await document.pastedImageAttachments.attach(box,[file],true);
   if(!stillOpen()) return;
   const target=currentFeedback();
-  if(!attached || !target) throw new Error(window.pasteImage.status(target) || 'The crop was not saved.');
-  field.value=target.value;window.pasteImage.preview(field);
+  if(!target) throw new Error('The feedback box is unavailable.');
+  if(!attached){close();return;}
+  field.value=target.value;document.pastedImageAttachments.preview(field);
   leaveCrop();layout();cropper.focus({preventScroll:true});
   if(feedbackPane.hidden) cropStatus.textContent='Crop attached.';
  }catch(error){
