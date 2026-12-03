@@ -969,11 +969,12 @@ class MacMirrorProcess:
 
 @dataclass(frozen=True)
 class MacClaimProbe:
-    """The legacy mirror and fixed folder record for one claim."""
+    """The checkout paths and saved machine ID for one claim."""
 
     mirror: str
     folder: SavedOffloadFolder
     mirror_root: MacMirrorRoot | None = None
+    machine_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2721,15 +2722,19 @@ def record_reachable(target: str, *, probe_started_ns: int) -> None:
         print(f"mac_test: the {label} is reachable again", file=sys.stderr, flush=True)
 
 
+def read_probe_machine_id(output: str) -> str | None:
+    replies = [line.removeprefix("dispatch_mac_id=") for line in output.splitlines()
+               if line.startswith("dispatch_mac_id=")]
+    return claim_state.mac_machine_id(replies[0]) if len(replies) == 1 else None
+
+
 def save_mac_watch_origin(controller: ProcessController, host: str, root: MacMirrorRoot, output: str) -> None:
     """Save the origin of this claim's prepared fence."""
     identity = controller.claim_identity
     repository = controller.mac_repository
     if not isinstance(identity, claim_state.ClaimIdentity) or not isinstance(repository, claim_state.MacMirrorIdentity):
         return
-    replies = [line.removeprefix("dispatch_mac_id=") for line in output.splitlines()
-               if line.startswith("dispatch_mac_id=")]
-    machine_id = claim_state.mac_machine_id(replies[0]) if len(replies) == 1 else None
+    machine_id = read_probe_machine_id(output)
     controller.mac_machine_id = machine_id or ""
     origin: claim_state.MacWatchOrigin | None = (
         {"mirror_root": root.relative, "machine_id": machine_id} if machine_id is not None else None)
@@ -2805,13 +2810,16 @@ def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSe
     script = [_MAC_DISK_PROBE]
     timeout = config.probe_timeout_s
     if claims:
-        script.append('if uid=$(id -u) && mac_cwd_records=$(lsof -n -P -a -u "$uid" -d cwd -Fpn); then')
-        script.append('lsof() { printf "%s\\n" "$mac_cwd_records"; }')
+        if any(claim.machine_id is not None for claim in claims):
+            script.append(shlex.join(["python3", "-I", "-S", "-c",
+                                      "import sys\n" + MAC_MACHINE_ID_PROGRAM + REPORT_MAC_MACHINE_ID, str(timeout)]))
+        script.append('if uid=$(id -u) && mac_file_records=$(lsof -n -P -a -u "$uid" -Fpn); then')
+        script.append('lsof() { printf "%s\\n" "$mac_file_records"; }')
         pattern = shlex.quote(_MAC_FIXED_CHECKOUT_PATTERN)
         command_end = shlex.quote("([/'\"[:space:]]|$)")
         for index, claim in enumerate(claims):
             selector = mac_mirror_selector_script(KnownRepository(claim.mirror), NO_FIXED_OFFLOAD_FOLDER,
-                                                  mirror_root=claim.mirror_root, include_open_files=False)
+                                                  mirror_root=claim.mirror_root, include_open_files=True)
             folder = remote_home_path(str(claim.folder.path))
             script.extend(("(", selector, 'legacy_pids=$(select_leftovers) || exit 1',
                 f'fixed_pattern=$(python3 -I -S -c {pattern} {folder}) || exit 1',
@@ -2838,6 +2846,9 @@ def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSe
         disk = parse_probe(result.output)
         if isinstance(disk, ProbeSnapshot):
             record_reachable(target, probe_started_ns=started_ns)
+            if result.stderr:
+                return MacHostProbeSnapshot(disk, {})
+            machine_id = read_probe_machine_id(result.output)
             scans: dict[MacClaimProbe, MacMirrorProcess | MacClaimIdle] = {}
             for line in result.stdout.splitlines():
                 label, _, payload = line.partition("=")
@@ -2849,12 +2860,15 @@ def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSe
                 index = int(index_text)
                 if index >= len(claims):
                     continue
+                claim = claims[index]
+                if claim.machine_id is not None and claim.machine_id != machine_id:
+                    continue
                 if label == "mirror_empty" and not tab:
-                    scans[claims[index]] = MacClaimIdle()
+                    scans[claim] = MacClaimIdle()
                 elif label == "mirror_process" and tab:
                     pid_text, _, start_time = payload.partition("\t")
                     if pid_text.isascii() and pid_text.isdecimal() and int(pid_text) > 0 and start_time.strip():
-                        scans[claims[index]] = MacMirrorProcess(int(pid_text), start_time.strip())
+                        scans[claim] = MacMirrorProcess(int(pid_text), start_time.strip())
             return MacHostProbeSnapshot(disk, scans)
     return _record_probe_failure(target, _probe_failure_reason(result, timeout))
 

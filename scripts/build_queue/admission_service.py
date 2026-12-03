@@ -6214,7 +6214,8 @@ class AdmissionServer:
                 folder = offload.fixed_folder_record(claim_state.claim_identity(record), name, mirror.fence_scope_key())
                 origin = record.get("mac_watch_origin")
                 root = MacMirrorRoot(origin["mirror_root"]) if origin is not None else None
-                probed_claims[claim.path] = (claim, offload.MacClaimProbe(mirror.mirror_name, folder, root))
+                machine_id = origin["machine_id"] if origin is not None else None
+                probed_claims[claim.path] = (claim, offload.MacClaimProbe(mirror.mirror_name, folder, root, machine_id))
         scans = sorted((scan for _, scan in probed_claims.values()), key=lambda scan: (scan.mirror, scan.folder.path))
         probe_started = time.monotonic_ns()
         probe = self._probe_mac_host(name, settings, scans)

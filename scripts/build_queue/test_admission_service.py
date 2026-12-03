@@ -3661,6 +3661,58 @@ class LocalHoldPlacementTests(unittest.TestCase):
             reply, = server.handle_request(server.host_requests[key])
             self.assertIsInstance(reply, wire.PlacementWait)
 
+    def test_mac_cycle_requires_the_saved_machine_for_an_idle_claim(self) -> None:
+        from scripts.mac_test import claim_state, mac_test, offload
+        from scripts.mac_test.offload_test_commands import write_shell
+
+        saved_id = "11111111-2222-3333-4444-555555555555"
+        other_id = "99999999-2222-3333-4444-555555555555"
+
+        def configure_probe(fixture: MacBackoffTestFixture) -> Callable[[Sequence[str]], offload.CommandOutput]:
+            home = fixture.admission.root
+            request = fixture.admission.server.host_requests[fixture.key]
+            paths = claim_state.state_paths(fixture.key.destination.target)
+            repository = "https://fixture.invalid/team/hana"
+            mirror = claim_state.MacMirrorIdentity(repository, "hana", "hana.json", "hana").for_remote_claim()
+            record: claim_state.RemoteJobClaim = {
+                "claim_id": "kept", "episode": "previous", "attempt": "previous-attempt",
+                "submitting_session": "", "pid": request.owner.pid, "proc_start": "ended",
+                "remote_host": fixture.key.destination.host, "what": "check", "cleanup_pending": True,
+                "worktree": str(home / "hana"), "since": "2026-11-17T11:00:00+00:00",
+                "repo_name": "hana", "repo_key": repository, "mac_repository": mirror.record(),
+                "mac_watch_origin": {"mirror_root": ".local/state/mac-test/saved", "machine_id": saved_id},
+            }
+            paths.claims.mkdir(parents=True, exist_ok=True)
+            mac_test.write_json(paths.claims / mirror.claim_file, record)
+            inventory = f'"IOPlatformUUID" = "{machine_id.upper()}"' if machine_id else ""
+            write_shell(home / "ioreg", f"printf '%s\\n' {shlex.quote(inventory)}\n")
+            commands = (
+                f"export HOME={shlex.quote(str(home))} PATH={shlex.quote(str(home))}:$PATH\n"
+                + "osascript() { printf '176093659136\\n'; }\n"
+                + "hostname() { printf 'fixture-mac\\n'; }\n"
+                + "pgrep() { return 1; }\n"
+                + "lsof() { return 0; }\n"
+            )
+
+            def capture(arguments: Sequence[str]) -> offload.CommandOutput:
+                result = subprocess.run(["/bin/sh", "-c", commands + arguments[-1]], capture_output=True,
+                                        text=True, timeout=5, check=False)
+                return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
+
+            return capture
+
+        for machine_id in (other_id, "", saved_id):
+            with self.subTest(machine_id=machine_id), self.mac_cycle_fixture(
+                    keys=1, configure_probe=configure_probe) as (fixture, keys):
+                key, = keys
+                evidence = fixture.admission.server.host_evidence(key)
+                assert isinstance(evidence, placement.FreshHostEvidence), evidence
+                kept, = evidence.cleanup_claims
+                expected = (execution_identity.ExecutionNotStarted() if machine_id == saved_id
+                            else execution_identity.ExecutionEvidenceUnavailable(
+                                "remote execution remains unresolved", evidence.observed_at))
+                self.assertEqual(evidence.executions, ((kept.reference, expected),))
+
     @contextmanager
     def mac_disk_sweep_fixture(self) -> Generator[MacDiskSweepFixture]:
         from scripts.mac_test import offload

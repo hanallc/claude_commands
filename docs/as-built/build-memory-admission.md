@@ -139,8 +139,10 @@ A Mac claim whose holder and submitting owner ended can free its assignment whil
 For a kept claim with a pending start, the queue requires fresh provider evidence for the exact claim.
 Both the holder and the submitting owner must end.
 The Mac probe must complete the process scan for the exact claim and find no work.
-The scan checks the legacy mirror and the checkout in the claim's saved folder record.
-If the process scan fails or does not run, the assignment stays current.
+The scan checks process commands, working directories, and open files in both checkout paths.
+It uses the legacy mirror and the checkout in the claim's saved folder record.
+If the claim has a saved machine ID, the probe must report the same ID.
+The assignment stays current if the machine ID check fails or the scan gives no clean result.
 The next eligible step for the scope takes the claim and checks the exact pending start and leftovers before launch.
 The service watches each claim holder, so its end wakes the service loop.
 A settled decline requires provider evidence at or after the report time.

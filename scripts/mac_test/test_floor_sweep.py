@@ -107,7 +107,7 @@ class FloorSweepTests(unittest.TestCase):
         self.assertEqual(scans.read_text().splitlines(), ["scan"])
         command.assert_called_once()
 
-    def test_host_probe_finds_a_process_in_the_saved_fixed_checkout(self) -> None:
+    def test_host_probe_finds_a_process_with_an_open_file_in_the_saved_fixed_checkout(self) -> None:
         _ = write_config_fixture(self.settings, "host=fixture-mac\nmirror_root=~/fixture-mirrors\n")
         identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
         folder = offload.fixed_folder_record(identity, "mac", "hana")
@@ -120,7 +120,8 @@ class FloorSweepTests(unittest.TestCase):
             + "osascript() { printf '176093659136\n'; }\n"
             + "hostname() { printf 'fixture-mac\n'; }\n"
             + "pgrep() { return 1; }\n"
-            + f"lsof() {{ printf 'p41\\nn%s\\n' {shlex.quote(str(checkout))}; }}\n"
+            + 'lsof() { case " $* " in *" -d cwd "*) return 0;; esac; '
+            + f"printf 'p41\\nn%s\\n' {shlex.quote(str(checkout / 'output.log'))}; }}\n"
             + "ps() { printf 'fixture-start-41\\n'; }\n"
         )
 
@@ -155,7 +156,14 @@ class FloorSweepTests(unittest.TestCase):
                                     capture_output=True, text=True, timeout=5, check=False)
             return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
 
-        for failure in ("lsof() { return 1; }\n", "pgrep() { return 2; }\n", "ps() { return 1; }\n", ""):
+        for failure in (
+            "lsof() { return 1; }\n",
+            "lsof() { printf 'lsof: incomplete process list\\n' >&2; }\n",
+            "pgrep() { return 2; }\n",
+            "pgrep() { printf 'pgrep: incomplete process list\\n' >&2; }\nlsof() { return 0; }\n",
+            "ps() { return 1; }\n",
+            "",
+        ):
             with self.subTest(failure=failure), mock.patch.object(self.controller, "capture", side_effect=capture):
                 if not failure:
                     _ = record.write_text("relative/path\n")
