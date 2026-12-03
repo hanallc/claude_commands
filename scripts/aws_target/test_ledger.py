@@ -2261,11 +2261,18 @@ class LedgerTests(CostFixture):
         with self.assertRaises(ledger.ChargeReadError):
             self.book.probe_charges(self.settings, lambda: at + 60, fetch)
         self.assertEqual(active.active(now=at + 60)[68].since, at)
+        status = self.state / 'cost-read-status.json'
+        self.assertIs(ledger.mapping(cast(object, json.loads(status.read_bytes())))['failure_streak'], True)
 
         with mock.patch.object(active, 'clear', side_effect=OSError('permission denied')):
             self.book.probe_charges(self.settings, lambda: at + 120, mock.Mock(return_value=()))
         self.assertEqual(self.book.read_snapshot().charge_read_notice, ledger.NoChargeReadNotice())
         self.assertIn(68, active.active(now=at + 120))
+        saved_status = ledger.mapping(cast(object, json.loads(status.read_bytes())))
+        self.assertIs(saved_status['failure_streak'], False)
+        status.unlink()
+        self.assertFalse(ledger.CostLedger(self.state).check_cost_read_overdue(self.settings, at + 120))
+        self.assertEqual(json.loads(status.read_bytes()), saved_status)
 
         self.book.probe_charges(self.settings, lambda: at + 180, mock.Mock(return_value=()))
         self.assertNotIn(68, active.active(now=at + 180))
@@ -2274,21 +2281,41 @@ class LedgerTests(CostFixture):
         at = self.start + 60
         recipient = conf.read(self.settings).text('cost_explorer_change_recipient')
         failure = mock.Mock(side_effect=ledger.ChargeReadError('The read failed', Decimal(0)))
-        for allowed, status, output, sent_to in (
-                (True, 3, 'FAILED: fixture', ''),
-                (False, 0, 'SENT: fixture', ''),
-                (True, 0, 'KEPT: fixture', ''),
-                (True, 0, 'SENT: fixture', recipient)):
-            with self.subTest(allowed=allowed, output=output):
+
+        def fail_confirmation(path: Path, content: str) -> None:
+            if path == self.book.path and '"sent_to"' in content:
+                raise OSError('fixture delivery confirmation write failed')
+            write_text_atomic(path, content)
+
+        for allowed, status, output, sent_to, retry in (
+                (True, 3, 'FAILED: fixture', '', False),
+                (False, 0, 'SENT: fixture', '', False),
+                (True, 0, 'KEPT: fixture', '', False),
+                (True, 0, 'SENT: fixture', recipient, False),
+                (True, 0, 'SENT: fixture', recipient, True)):
+            with self.subTest(allowed=allowed, output=output, retry=retry):
                 result = subprocess.CompletedProcess[str]([], status, output, '')
                 with (mock.patch.object(switch, 'allowed', return_value=allowed),
                       mock.patch.object(subprocess, 'run', return_value=result) as sender,
+                      mock.patch.object(ledger, 'write_text_atomic',
+                                        side_effect=fail_confirmation if retry else write_text_atomic),
                       self.assertRaises(ledger.ChargeReadError)):
                     self.book.probe_charges(self.settings, lambda: at, failure)
                 recorded = active.active(now=at)[68].sent_to
-                self.book.probe_charges(self.settings, lambda: at + 1, lambda _start, _end, _at, _fee: ())
                 self.assertEqual(sender.call_count, int(allowed))
                 self.assertEqual(recorded, sent_to)
+                if retry:
+                    self.assertEqual(self.book.read_snapshot().charge_read_notice, ledger.ChargeReadNoticePending(at))
+                    skipped = subprocess.CompletedProcess[str]([], 0, 'SKIPPED: the earlier copy has durable acceptance', '')
+                    fresh = ledger.CostLedger(self.state)
+                    with (mock.patch.object(switch, 'allowed', return_value=True),
+                          mock.patch.object(subprocess, 'run', return_value=skipped) as retry_sender,
+                          self.assertRaises(ledger.ChargeReadError)):
+                        fresh.probe_charges(self.settings, lambda: at + 1, failure)
+                    retry_sender.assert_called_once()
+                    self.assertEqual(active.active(now=at + 1)[68].sent_to, recipient)
+                    self.assertEqual(fresh.read_snapshot().charge_read_notice, ledger.ChargeReadNoticeDelivered(at, recipient))
+                self.book.probe_charges(self.settings, lambda: at + 2, lambda _start, _end, _at, _fee: ())
             at += 60
 
     def test_notice_error_preserves_the_aws_error_and_credential_hold(self) -> None:
@@ -2620,12 +2647,12 @@ class LedgerTests(CostFixture):
                 'last_attempt_at': good, 'last_success_at': good, 'failure_streak': False,
                 'utc_day_start': self.start, 'reads_in_day': 2,
             })
-            self.assertEqual(len(publications), 4)
+            self.assertEqual(len(publications), 5)
             status.unlink()
             fetch = mock.Mock(side_effect=AssertionError('The saved bill is current'))
             self.assertEqual(self.book.refresh_charges(self.settings, good + 1, fetch), bill)
             fetch.assert_not_called()
-            self.assertEqual(publications[4], publications[3])
+            self.assertEqual(publications[5], publications[4])
 
     def test_overdue_watch_only_stats_the_ledger_when_status_is_current(self) -> None:
         self.replace('cost_explorer_interval_seconds', '60')
@@ -2750,6 +2777,9 @@ class LedgerTests(CostFixture):
             state.charge_refresh_at = good
             state.charge_read_failures.append(ledger.ChargeReadFailure(failed, 'fixture', Decimal(0)))
             state.cost_explorer_reads.extend((good, failed))
+        document = ledger.mapping(cast(object, json.loads(self.book.path.read_bytes())))
+        del document['charge_read_notice']
+        write_text_atomic(self.book.path, json.dumps(document))
         os.utime(self.book.path, (good, good))
         status = self.state / 'cost-read-status.json'
         self.assertFalse(status.exists())

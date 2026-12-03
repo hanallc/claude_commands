@@ -129,7 +129,7 @@ def detail(row: Row) -> str:
                  ("Repair", alert.sender.repair), ("Switch", f"{registry.Switch.LOCKED.value} until a sender exists."))
     else:
         return ""
-    cells = "".join(f'<dt>{html.escape(name)}</dt><dd{QUOTE if name == "Notice" else ""}>{html.escape(value)}</dd>'
+    cells = "".join(f'<dt>{html.escape(name)}</dt><dd{QUOTE if name == "Notice" else ""}>{html.escape(value or "—")}</dd>'
                     for name, value in items)
     return (f'<tr class="detail" data-detail="{alert.number}" hidden><td colspan="{len(HEADS)}">'
             f'<dl class="alert-detail">{cells}</dl></td></tr>')

@@ -1195,7 +1195,7 @@ class _CostReadStatus:
         attempt = state.last_cost_read_at()
         newest_counted = max(state.cost_explorer_reads, default=0)
         day_start = newest_counted - newest_counted % 86400
-        return cls(attempt, state.charge_refresh_at, attempt > state.charge_refresh_at, day_start,
+        return cls(attempt, state.charge_refresh_at, not isinstance(state.charge_read_notice, NoChargeReadNotice), day_start,
                    sum(at >= day_start for at in state.cost_explorer_reads))
 
     @classmethod
@@ -1203,7 +1203,7 @@ class _CostReadStatus:
         attempt = instant(row, 'last_attempt_at')
         success = instant(row, 'last_success_at')
         streak = row.get('failure_streak')
-        if not isinstance(streak, bool) or attempt < success or streak != (attempt > success):
+        if not isinstance(streak, bool) or attempt < success:
             raise LedgerUnavailable('invalid cost read failure streak')
         day_start = instant(row, 'utc_day_start')
         if day_start % 86400:
@@ -3824,6 +3824,7 @@ class CostLedger:
                 if not isinstance(state.charge_read_notice, NoChargeReadNotice):
                     state.charge_read_notice = NoChargeReadNotice()
                     self._save(state)
+                    _ = self._write_cost_read_status(state)
                 clear_alert = True
                 yield state, readings
         finally:
@@ -3860,12 +3861,19 @@ class CostLedger:
         with self._locked() as state:
             state.charge_read_failures.append(ChargeReadFailure(now, reason, query_usd))
             notice = state.charge_read_notice
+            new_streak = False
             if isinstance(notice, NoChargeReadNotice):
+                new_streak = True
                 notice = ChargeReadNoticePending(now)
                 state.charge_read_notice = notice
             self._save(state)
             _ = self._write_cost_read_status(state)
         sent_to = notice.sent_to if isinstance(notice, ChargeReadNoticeDelivered) else ''
+        if isinstance(notice, ChargeReadNoticePending) and not new_streak:
+            # The active row keeps the recipient if the ledger write after delivery fails.
+            previous = active.active().get(COST_READ_FAILED_ALERT)
+            if previous is not None and previous.since == notice.at:
+                sent_to = previous.sent_to
 
         def mark_sent(recipient: str) -> None:
             nonlocal sent_to
