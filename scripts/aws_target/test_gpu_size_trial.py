@@ -2096,6 +2096,34 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertEqual(self.book.read_snapshot().gate_reservations, [])
         self.assertEqual(self.fake.launches, [])
 
+    def test_hana_resume_uses_the_uploaded_bucket_region_for_signing_and_transfer(self) -> None:
+        _ = self.prepare_assigned_trial()
+        bucket_region = self.worker.gates.api.region
+        _, remote, _ = conf.read('cloud_gate').words('spot_candidate_regions')
+        self.fake.quotas = {remote: 8}
+        self.fake.live_prices = {(remote, 'g6.2xlarge'): Decimal('.44')}
+        with (mock.patch.object(self.book, 'reserve_gate', side_effect=InterruptedError('before booking')),
+              self.assertRaisesRegex(InterruptedError, 'before booking')):
+            self.worker.run_trial(self.folder, self.deployment, self.fake.manifest)
+
+        self.replace('region', remote)
+        with mock.patch.object(self.worker.gates, 'api', self.worker.gates.api.in_region(remote)):
+            self.worker.run_trial(self.folder, self.deployment, self.fake.manifest)
+
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertEqual(booking.region, remote)
+        online = trial.read_json(self.folder / 'online.json')
+        sizes = ledger.mapping(online['bundle_sizes'])
+        size_bytes = sum(ledger.nonnegative_integer(sizes, name) for name in ('closure.export', 'payload.tar'))
+        self.assertEqual(booking.gpu_bundle_transfer,
+                         ledger.GpuBundleTransfer(size_bytes, Decimal(size_bytes) * Decimal('0.00000000002')))
+        self.assertEqual(online.get('bucket_region'), bucket_region)
+        launch, = self.fake.launches
+        user_data = ledger.text(launch, 'UserData')
+        download = next(line for line in user_data.splitlines() if '-o "$root/closure.export"' in line)
+        url = next(word for word in shlex.split(download) if word.startswith('https://'))
+        self.assertEqual(urlsplit(url).hostname, f'fixture-bucket.s3.{bucket_region}.amazonaws.com')
+
     def test_hana_offer_checks_used_quota_and_rechecks_after_upload(self) -> None:
         size = 'g6.2xlarge'
         first, second, _third = conf.read('cloud_gate').words('spot_candidate_regions')

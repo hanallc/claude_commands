@@ -1995,7 +1995,11 @@ class GpuTrialWorker:
     def artifacts(self, folder: Path, online: dict[str, object]) -> None:
         folder = host_trial_folder(folder)
         if online.get('uploaded'):
+            if 'bucket_region' not in online:
+                online['bucket_region'] = self.gates.api.region
+                save_online_trial(folder / 'online.json', online)
             return
+        bucket_region = self.gates.api.region
         payload = folder / 'payload.tar'
         _ = (folder / 'guest.py').write_text(guest_program())
         payload_names = ['source.tar', 'cargo-home', 'runtime.env', 'gpu-trial.nix', 'closure.json', 'request.json',
@@ -2028,6 +2032,7 @@ class GpuTrialWorker:
                             continue
                     self.upload(bucket, key, folder / name, lifetime_minutes * 60)
                 online['uploaded'] = True
+                online['bucket_region'] = bucket_region
                 online['closure_by_sha256'] = True
                 online['payload_sha256'] = digest(payload)
                 online['bundle_sizes'] = {'closure.export': (folder / 'closure.export').stat().st_size,
@@ -2049,11 +2054,12 @@ class GpuTrialWorker:
     def signed_links(self, folder: Path, online: dict[str, object], request: dict[str, object]) -> dict[str, str]:
         signing = gpu_signing_key(self.gates.api)
         now = int(self.gates.clock())
-        home = self.gates.api.region
+        bucket_region = ledger.text(online, 'bucket_region')
         prefix = GPU_TRIAL_REQUEST_PREFIX + str(online['trial'])
         def url(method: str, key: str) -> str:
-            return s3_presign.presign(method, str(online['bucket']) + '.s3.' + home + '.amazonaws.com', key,
-                                    home, signing, datetime.fromtimestamp(now, UTC), max(1, int(str(request['expires'])) - now))
+            return s3_presign.presign(method, str(online['bucket']) + '.s3.' + bucket_region + '.amazonaws.com', key,
+                                    bucket_region, signing, datetime.fromtimestamp(now, UTC),
+                                    max(1, int(str(request['expires'])) - now))
         result_prefix = GPU_TRIAL_ARTIFACT_PREFIX + str(request['attempt'])
         manifest = read_json(folder / 'manifest.json')
         hashes = mapping(manifest['sha256'])
@@ -2447,7 +2453,7 @@ class GpuTrialWorker:
                 raise ValueError('The GPU trial lifetime is too short for the expiry schedule')
             account = conf.read(self.gates.settings_path)
             transfer: ledger.GpuBundleTransfer | ledger.NoGpuBundleTransfer = ledger.NoGpuBundleTransfer()
-            if region != account.text('region'):
+            if region != ledger.text(online, 'bucket_region'):
                 if 'bundle_sizes' not in online:
                     raise ValueError('The uploaded GPU bundle has no saved sizes. Prepare a new trial for this region.')
                 sizes_bytes = mapping(online['bundle_sizes'])
