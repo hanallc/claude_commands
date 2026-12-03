@@ -5424,10 +5424,26 @@ try {
           assert.ok(beforePage, 'The queued comparison needs the previous page.');
           const reading = readings.queued_none;
           const title = 'Queued, in order of submission';
+          const queuedTextOffsets = `(() => {
+            const walk=document.querySelector('#walk');
+            const textBottom=element=>{
+              const range=document.createRange();
+              range.selectNodeContents(element);
+              return range.getBoundingClientRect().bottom;
+            };
+            const titleBottom=textBottom(walk.querySelector('.walk-chart .queue-title > :first-child'));
+            const freeBottom=textBottom(walk.querySelector('.walk-chart .queue-head .free-amount'));
+            const columnBottom=textBottom(walk.querySelector('.walk-table tr.queue-head th'));
+            return {free:freeBottom-titleBottom,column:columnBottom-titleBottom};
+          })()`;
           for (const theme of ['light','dark']) {
             await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:theme}]});
             for (const width of [1400,900,390]) {
               await call('Emulation.setDeviceMetricsOverride', {width,height:1200,deviceScaleFactor:1,mobile:false});
+              await navigate('before.html');
+              await show(reading);
+              const beforeText=await evaluate(queuedTextOffsets);
+              if (width===1400) await capture(`before-${theme}-queued`,'#walk');
               await navigate('memory_live.html');
               await show(reading);
               const state=await evaluate(`(() => {
@@ -5440,10 +5456,6 @@ try {
                   const {fontFamily,fontSize,fontWeight}=getComputedStyle(element);
                   return [fontFamily,fontSize,fontWeight];
                 };
-                const firstColumn=columns.querySelector('th');
-                const columnStyle=getComputedStyle(firstColumn);
-                const columnTextTop=firstColumn.getBoundingClientRect().top
-                  + parseFloat(columnStyle.paddingTop) + parseFloat(columnStyle.borderTopWidth);
                 return {title:heading.textContent,font:font(heading),
                   hover:tipText(heading.dataset.tip,latest).join('\\n'),
                   headers:[...columns.querySelectorAll('th:not(.row-action, .kill)')].map(${headerName}),
@@ -5452,7 +5464,6 @@ try {
                   headerHeight:header.getBoundingClientRect().height,
                   columnsHeight:columns.getBoundingClientRect().height,
                   headerOffset:header.getBoundingClientRect().top-columns.getBoundingClientRect().top,
-                  headingOffset:heading.getBoundingClientRect().top-columnTextTop,
                   nextGap:header.nextElementSibling.getBoundingClientRect().top-header.getBoundingClientRect().bottom,
                   extraRow:!!walk.querySelector('.wrow.room, tr.room, tr.queue-title'),
                   runningFont:font(document.querySelector('#walk-title')),
@@ -5471,18 +5482,20 @@ try {
               assert.equal(state.headerHeight,state.columnsHeight);
               assert.equal(state.nextGap,0);
               assert.equal(state.extraRow,false);
+              const afterText=await evaluate(queuedTextOffsets);
+              const freeShift=beforeText.free-afterText.free;
+              const columnShift=beforeText.column-afterText.column;
+              assert.ok(Math.abs(freeShift)<=1,
+                `The Waiting title text moved ${freeShift}px relative to Free at ${width}px in ${theme} mode.`);
+              assert.ok(Math.abs(columnShift)<=1,
+                `The Waiting title text moved ${columnShift}px relative to the first column at ${width}px in ${theme} mode.`);
               if(state.beside) {
                 assert.equal(state.aligned,true);
                 assert.ok(Math.abs(state.headerOffset)<=1,'The title and columns use different rows.');
-                assert.ok(Math.abs(state.headingOffset)<=1,'The title and column text start at different heights.');
               }
-              if (comparisonImages) comparisons.push({theme,width,name:'queued_none',...state});
+              if (comparisonImages) comparisons.push({theme,width,name:'queued_none',...state,beforeText,afterText});
               if (width===1400) await capture(`after-${theme}-queued`,'#walk');
             }
-            await call('Emulation.setDeviceMetricsOverride', {width:1400,height:1200,deviceScaleFactor:1,mobile:false});
-            await navigate('before.html');
-            await show(reading);
-            await capture(`before-${theme}-queued`,'#walk');
           }
         }
         if (blocksComparison) {
