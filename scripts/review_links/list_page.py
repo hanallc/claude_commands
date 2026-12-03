@@ -1119,15 +1119,20 @@ def work_item_kind(action: str) -> the_list.WorkItemKind | None:
     return next((kind for kind in the_list.WorkItemKind if work_item_action(kind) == action), None)
 
 
-def work_item_menu(number: int) -> str:
-    """Offer each work kind for an answered question item."""
+def work_item_menu(item: the_list.ListItem) -> str:
+    """Offer conversion when the question has an answer."""
+    if the_list.question_item(item) is the_list.NoQuestionItem.ORDINARY or not (
+        any(isinstance(exchange.answer, list_exchange.ExchangeAnswer) for exchange in the_list.question_item_exchanges(item))
+        or any(isinstance(question.answer, question_record.Answer) for question in item.questions)
+    ):
+        return ''
     choices = ''.join(f'<button role="menuitem" name="action" value="{work_item_action(kind)}">'
                       + f'<b>{kind.value}</b><span>{html.escape(line)}</span></button>'
                       for kind, line in WORK_ITEM_LINES.items())
     return ('<div class="work-item-menu" data-work-item-menu>'
             + '<button type="button" aria-haspopup="menu" aria-expanded="false" data-work-item-toggle>'
-            + 'Make it a work item ▾</button><div role="menu" hidden>'
-            + f'<p>Item {number} keeps its number and your words.</p>{choices}</div></div>')
+            + 'Make it a work item ▾</button><div role="menu" popover="manual" hidden>'
+            + f'<p>Item {item.number} keeps its number and your words.</p>{choices}</div></div>')
 FEEDBACK_FORM = '<form method="post" data-feedback-form onsubmit="return false"'
 
 
@@ -1136,6 +1141,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                   unread_answers: frozenset[the_list.UnreadAnswerId],
                   mark: TopPriorityMark = TopPriorityMark.HIDDEN, change_read: str = '') -> str:
     question = the_list.question_item(entry.item) is not the_list.NoQuestionItem.ORDINARY
+    menu = work_item_menu(entry.item)
     unread = (bool(change_read or unread_answers) or the_list.ItemMark.NEW_ANSWER in entry.item.marks
               or isinstance(entry.item.unread_at, datetime))
     if question and entry.item.state is the_list.ItemState.ANSWERED:
@@ -1156,7 +1162,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                 + review_page.words_field(field, "words", 4, maxlength=10000).replace('<textarea', '<div class="list-composer"><textarea', 1)
                 + '<div class="list-composer-bar"><div class="list-tell"><span role="status" data-send-status hidden></span>'
                 + ask + mark_read_button(suggestion, tooltip=tooltip)
-                + work_item_menu(entry.item.number) + '</div></div></div></form>')
+                + menu + '</div></div></div></form>')
     can_read = (the_list.question_can_mark_read(entry.item, unread_answers, shown_linked_answer=bool(change_read))
                 if question else unread)
     has_report = isinstance(entry.item.report, the_list.ListReport)
@@ -1212,7 +1218,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                 picker_label, field="until", action="action", value="park", identity="park-" + key, allow_delivery=True)
             + '</div></div></div>'
             + '<div class="list-tell"><span role="status" data-send-status hidden></span>'
-            + ask + tell + '</div></div></div>' + repair + schedule_editor + '</form>')
+            + ask + tell + menu + '</div></div></div>' + repair + schedule_editor + '</form>')
 
 
 def review_card_link(key: str, label: str) -> str:
@@ -2474,10 +2480,10 @@ def review_version(item: the_list.ListItem) -> str:
 
 
 def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, members: staff.StaffSnapshot, *, unread: bool,
-                          mark: TopPriorityMark, change_read: str = '') -> str:
+                          mark: TopPriorityMark, menu: str, change_read: str = '') -> str:
     top = top_button(mark)
     repair = repair_buttons(entry, members, repaired=False) if isinstance(entry.item.report, the_list.ListReport) else ''
-    if not parking_label and not unread and not top and not repair:
+    if not parking_label and not unread and not top and not repair and not menu:
         return ""
     parked = '' if parking_label else ' hidden'
     unpark = parked if entry.item.state != the_list.ItemState.CLOSED else ' hidden'
@@ -2488,7 +2494,7 @@ def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, me
     return (FEEDBACK_FORM + f' data-waiting-actions{closed}>' + signed_form_fields(entry, secret, change_read=change_read)
             + '<input type="hidden" name="words"><input type="hidden" name="until">'
             + f'<p data-parked-detail{parked}>{note}</p>'
-            + '<div class="list-actions">' + read + top
+            + '<div class="list-actions">' + read + top + menu
             + '<div class="list-parking-actions">'
             + f'<button name="action" value="unpark" id="unpark-{key}"{unpark}>Unpark</button></div></div>'
             + repair + '<span role="status" data-send-status hidden></span></form>')
@@ -2623,7 +2629,7 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
     if waits_for_answer:
         can_read = the_list.question_can_mark_read(item, unread_answers, shown_linked_answer=bool(change_read))
         form = waiting_feedback_form(entry, secret, "", names.members, unread=can_read,
-                                     mark=TopPriorityMark.HIDDEN, change_read=change_read)
+                                     mark=TopPriorityMark.HIDDEN, menu=work_item_menu(item), change_read=change_read)
     else:
         form = feedback_form(entry, secret, members=names.members, parking_label=parking_label, schedule=schedule,
                              today=today, mark=mark, routing=routing, unread_answers=unread_answers, change_read=change_read)
@@ -2641,8 +2647,11 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
     can_read = the_list.question_can_mark_read(item, unread_answers)
     sections = _report_review_details(item, reviews) + closed_note(item, names, today.tzinfo)
     if can_read:
-        sections += panel_questions(item, today, unread_answers, answer_links=AnswerLinks(entry.keeper, links)) + waiting_feedback_form(
-            entry, secret, "", names.members, unread=True, mark=TopPriorityMark.HIDDEN)
+        sections += panel_questions(item, today, unread_answers, answer_links=AnswerLinks(entry.keeper, links))
+    menu = work_item_menu(item)
+    if can_read or menu:
+        sections += waiting_feedback_form(entry, secret, "", names.members, unread=can_read,
+                                          mark=TopPriorityMark.HIDDEN, menu=menu)
     return detail_panel(entry, sections, today, names, unread_answers if can_read else frozenset(), progress,
                         linked_items=linked_items, description=description_section(entry, secret), links=links)
 
@@ -3012,6 +3021,8 @@ class SavedActionState(TypedDict):
     linked_items_html: NotRequired[str]
     title: NotRequired[str]
     title_sort: NotRequired[str]
+    item_type: NotRequired[str]
+    type_icon_html: NotRequired[str]
     description: NotRequired[str]
     description_html: NotRequired[str]
 
@@ -3453,6 +3464,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     edits_links = action in ("unlink-item", "undo-unlink-item", "link-order", "link-item", "start-delay")
     edits_title = action == "edit-title"
     edits_description = action == "edit-description"
+    kind = None
     if action in {"schedule", "unschedule", "start-now", "remove", "park"}:
         submitted = SchedulePageAction.parse(fields)
     else:
@@ -3527,9 +3539,14 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         if edits_tags:
             state["tags"] = [tag.text for tag in item.tags]
             state["removed_tags"] = removed_tags
-        if edits_title:
+        if edits_title or kind is not None:
             state["title"] = item.title
             state["title_sort"] = item.title.casefold()
+        if kind is not None:
+            current_type = the_list.item_type(item)
+            state["item_type"] = type_value(current_type)
+            state["type_icon_html"] = type_icon(current_type)
+            state["tags"] = [tag.text for tag in item.tags]
         if edits_description:
             state["description"] = the_list.item_description(item)
             state["description_html"] = description_body_html(item)
@@ -5004,8 +5021,8 @@ overflow-wrap:anywhere}
 }
 .list-table[data-park-overflow],.list-table tbody[data-park-overflow]{overflow:visible}
 .list-tell{display:flex;justify-content:flex-end;align-items:center;gap:10px;flex-wrap:wrap}
-.work-item-menu{position:relative}
-.work-item-menu>[role=menu]{position:absolute;right:0;bottom:calc(100% + 6px);z-index:10;min-width:330px;padding:6px;border:1px solid var(--line);border-radius:8px;background:var(--card);box-shadow:0 6px 20px #0006}
+.work-item-menu>[role=menu]{position:fixed;inset:auto;margin:0;box-sizing:border-box;width:min(344px,calc(100% - 16px));
+ overflow:auto;padding:6px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);box-shadow:0 6px 20px #0006}
 .work-item-menu>[role=menu] p{margin:4px 8px 6px;color:var(--ink-2);font-size:13px}
 .work-item-menu [role=menuitem]{display:grid;grid-template-columns:110px 1fr;gap:8px;width:100%;padding:7px 8px;border:0;border-radius:5px;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
 .work-item-menu [role=menuitem]:is(:hover,:focus-visible){background:color-mix(in srgb,var(--ink) 8%,transparent)}
@@ -7584,10 +7601,11 @@ function bindFeedbackForm(form,view=tableView){
   const submit=async submitter=>{
    const formKey=form.elements.keeper.value+'/'+form.elements.id.value;
    const current=recordFromDetail(form);
-   const closedRead=closedKeys.has(key) && submitter?.value==='read' && current?.dataset.questionItem!==undefined;
-   if((closedKeys.has(key) && !closedRead) || clearsAwaitingSnapshot.has(key) ||
-    !view.canSubmit(form,formKey) || current!==view.openItem || !form.isConnected || view.rowFading(key)) return;
    const buttonAction=submitter?.value || 'tell';
+   const makesWorkItem=buttonAction.startsWith(''' + json.dumps(WORK_ITEM_ACTION_PREFIX) + r''');
+   const closedRead=buttonAction==='read' && current?.dataset.questionItem!==undefined;
+   if((closedKeys.has(key) && !closedRead && !makesWorkItem) || clearsAwaitingSnapshot.has(key) ||
+    !view.canSubmit(form,formKey) || current!==view.openItem || !form.isConnected || view.rowFading(key)) return;
    if(buttonAction==='top' || buttonAction==='clear-top'){
     if(submitter.disabled || closingListForms.has(form) || prioritySaves.has(current.dataset.producer)) return;
     if(buttonAction==='top' && form.dataset.sending){void saveTopDuringSend();return;}
@@ -7919,6 +7937,17 @@ function bindFeedbackForm(form,view=tableView){
     }
     if(!latestRequest()) return;
     saved=true;
+    if(makesWorkItem){
+     closedKeys.delete(key);
+     item.removeAttribute('data-closed-row');
+     delete item.dataset.questionItem;
+     if(typeof result.item_type==='string'){
+      item.dataset.itemType=result.item_type;
+      item.querySelector('[data-label="Item"] [data-item-type]').outerHTML=result.type_icon_html;
+      updateListTags(item,result.tags,listOwnsFocus());
+      showListTitle(key,result.title,result.title_sort);
+     }
+    }
     if(action==='remove' && result.detail_unavailable){
      const current=await readSavedItem();
      if(!latestRequest()) return;
@@ -9155,12 +9184,43 @@ document.addEventListener('submit',event=>{
  event.preventDefault();
  if(!hiddenListControl(event.target)) void submitTitleEditor(event.target);
 });
-// The work item menu opens from its button and closes on a choice, Escape or a click outside it.
+function placeWorkItemMenu(panel){
+ const button=panel.previousElementSibling.getBoundingClientRect();
+ const {clientWidth:width,clientHeight:height}=document.documentElement;
+ const gap=6,edge=8;
+ panel.style.maxHeight='';
+ const {width:menuWidth,height:menuHeight}=panel.getBoundingClientRect();
+ const table=panel.closest('.list-table').getBoundingClientRect();
+ let leftEdge=Math.max(edge,table.left+edge),rightEdge=Math.min(width,table.right)-edge;
+ if(rightEdge-leftEdge<menuWidth){leftEdge=edge;rightEdge=width-edge;}
+ const rightAligned=button.right-menuWidth;
+ const left=rightAligned>=leftEdge ? rightAligned : button.left;
+ const above=Math.min(height-edge,button.top-gap)-edge;
+ const below=height-edge-Math.max(edge,button.bottom+gap);
+ const openAbove=above>=menuHeight || above>=below;
+ panel.style.maxHeight=Math.max(0,openAbove ? above : below)+'px';
+ panel.style.left=Math.max(leftEdge,Math.min(left,rightEdge-menuWidth))+'px';
+ panel.style.top=(openAbove ? edge+above-panel.offsetHeight : height-edge-below)+'px';
+}
 function setWorkItemMenu(menu,open){
  const toggle=menu.querySelector('[data-work-item-toggle]');
+ const panel=menu.querySelector('[role=menu]');
  toggle.setAttribute('aria-expanded',String(open));
- menu.querySelector('[role=menu]').hidden=!open;
+ if(open){
+  panel.hidden=false;
+  panel.showPopover();
+  placeWorkItemMenu(panel);
+ }else{
+  panel.hidePopover();
+  panel.hidden=true;
+ }
 }
+function moveOpenWorkItemMenu(event){
+ const panel=document.querySelector('[data-work-item-menu]>:popover-open');
+ if(panel && event.target!==panel) placeWorkItemMenu(panel);
+}
+document.addEventListener('scroll',moveOpenWorkItemMenu,true);
+window.addEventListener('resize',moveOpenWorkItemMenu);
 document.addEventListener('click',event=>{
  const target=event.target instanceof Element ? event.target : null;
  const toggle=target?.closest('[data-work-item-toggle]');
@@ -9171,11 +9231,12 @@ document.addEventListener('click',event=>{
   setWorkItemMenu(menu,toggle.getAttribute('aria-expanded')!=='true');
  }
 });
-// The capture phase runs before the card's Escape handler, so Escape closes only the menu.
 document.addEventListener('keydown',event=>{
- const menu=event.target instanceof Element && event.target.closest('[data-work-item-menu]');
- if(!menu || event.key!=='Escape' || menu.querySelector('[role=menu]').hidden) return;
+ if(event.key!=='Escape' || !(event.target instanceof Element)) return;
+ const menu=event.target.closest('[data-work-item-menu]');
+ if(!menu?.querySelector(':scope > :popover-open')) return;
  event.preventDefault();
+ event.stopPropagation();
  setWorkItemMenu(menu,false);
  menu.querySelector('[data-work-item-toggle]').focus();
 },true);

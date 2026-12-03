@@ -3312,18 +3312,24 @@ A link to another number leaves the reserved destination in use.
 The fallback preserves the route for recovery if the keeper returns before the claim.
 The pending delivery marker remains if row verification or fallback saving fails.
 A reply to the native question or a Studio follow-up changes the item from **Working** to **Answered**.
-An **Answered** question item shows **Make it a work item ▾** after **Mark read**.
+An open question card shows **Make it a work item ▾** after an answer to its own source exchange or a Studio follow-up.
+The menu also shows under **Needs me**, after **Mark read**, and on **Delivered** and **Closed** questions.
 The open question item shows the words of the question one time (List 1029, nate 2026-12-01).
 The question card shows the question, so the body omits a description with the same words.
 A latest status that repeats the question shows `Answered by <name>.` or nothing.
 The log omits each field whose value is the question or its start.
 The open item body has no State section; the state pill in the row shows the state (List 1030).
 The menu lists Bug, Enhancement, Investigation, Proposal and Efficiency.
+The menu opens next to its button and fits inside the browser window.
 A choice keeps the item number, its words and its log.
-The item becomes an ordinary item in **Working**, and its unread mark clears.
+The item saves the chosen type and moves to **Working**. Its unread mark clears.
+An open linked card immediately shows the saved type icon, title and tags.
+Efficiency saves the **Proposal** type and adds the `efficiency` tag.
 Bug and Enhancement put the kind before the title, for example `Bug: <title>`.
 Investigation, Proposal and Efficiency add the tag of the same name.
-The save sends no message. `the_list.make_work_item` refuses a closed item and an item that is not a question.
+The save sends no message. The converted item has no conversion menu.
+An older conversion could leave a stored **Question** type with no question source.
+The card uses the stored type and has no conversion menu in this case.
 Question rules follow the item's current type (List 1102).
 An item with a type other than Question keeps its question record but follows the ordinary item rules.
 An answer does not set **Answered**, and **Mark read** does not close it. A reopen passes.

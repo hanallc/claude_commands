@@ -4068,7 +4068,7 @@ _QUESTION_TRANSITIONS: frozenset[QuestionTransition] = frozenset({
     *((kind, ItemState.WORKING, QuestionMove.REPLY, ItemState.ANSWERED) for kind in QuestionItemKind),
     *((kind, ItemState.ANSWERED, QuestionMove.FOLLOW_UP, ItemState.WORKING) for kind in QuestionItemKind),
     *((kind, state, QuestionMove.MAKE_WORK_ITEM, ItemState.WORKING) for kind in QuestionItemKind
-      for state in (ItemState.NEW, ItemState.ANSWERED)),
+      for state in (ItemState.NEW, ItemState.ANSWERED, ItemState.DELIVERED, ItemState.CLOSED)),
     *((QuestionItemKind.TO_NATE, state, QuestionMove.FILE, target)
       for state in (ItemState.NEW, ItemState.WORKING, ItemState.ANSWERED)
       for target in (ItemState.NEW, ItemState.WORKING, ItemState.CLOSED)),
@@ -7169,20 +7169,21 @@ def work_item_title(title: str, kind: WorkItemKind) -> str:
 
 
 def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, source: str) -> ListItem:
-    """Make an open question item a Working item of the kind; it keeps its number, words and log."""
+    """Make a question a Working item and keep its number, words and log."""
+    item_type = ItemType.PROPOSAL if kind is WorkItemKind.EFFICIENCY else ItemType(kind.value)
+
     def edit(item: ListItem, _: datetime) -> ListItem:
         if not isinstance(item.question_kind, QuestionItemKind):
             raise ListError("Only a question item can become a work item.")
-        if item.state is ItemState.CLOSED:
-            raise ListError("This question is closed.")
         tag = WORK_ITEM_TAGS.get(kind)
         tags = item.tags if tag is None or tag in item.tags else (*item.tags, tag)
-        return replace(item, title=work_item_title(item.title, kind), state=ItemState.WORKING,
+        return replace(item, title=work_item_title(item.title, kind), state=ItemState.WORKING, item_type=item_type,
+                       closed=NoTimestamp.UNSET, closing_words="",
                        native_question=NoQuestionItem.ORDINARY, keyless_question_kind=NoQuestionItem.ORDINARY, tags=tags)
 
     # The edit logs the tag change after this entry.
     return _change(keeper, identity, edit,
-                   lambda item: FieldChange("Updated", {"title": item.title, "state": item.state}), source,
+                   lambda item: FieldChange("Updated", {"title": item.title, "state": item.state, "item_type": item_type}), source,
                    unread=False, question_move=QuestionMove.MAKE_WORK_ITEM).item
 
 

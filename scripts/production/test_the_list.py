@@ -4664,6 +4664,29 @@ the_list.fire_scheduled(timedelta(minutes=2))
         old = self.old_record("No type yet")
         self.assertIs(old.item_type, the_list.NoItemType.ABSENT)
         self.assertNotIn("\nitem_type:", (the_list.folder(MORTY.id) / f"{old.id}.md").read_text())
+        for kind, expected in (
+            (the_list.WorkItemKind.BUG, the_list.ItemType.BUG),
+            (the_list.WorkItemKind.ENHANCEMENT, the_list.ItemType.ENHANCEMENT),
+            (the_list.WorkItemKind.INVESTIGATION, the_list.ItemType.INVESTIGATION),
+            (the_list.WorkItemKind.PROPOSAL, the_list.ItemType.PROPOSAL),
+            (the_list.WorkItemKind.EFFICIENCY, the_list.ItemType.PROPOSAL),
+        ):
+            with self.subTest(conversion=kind):
+                key = f"submission/question/convert-{kind.value.lower()}"
+                exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+                    list_exchange.Direction.ANSWER_TO_NATE, "Which width?", START, list_exchange.Nate.USER, RUNNER.id,
+                    list_exchange.ExchangeAnswer("Use 800 pixels.", START, list_exchange.AnswerRead.UNREAD))
+                with the_list.lock_exchange_source(key) as source:
+                    row = the_list.file_exchanges(source, (exchange,), exchange.question,
+                        linked=the_list.NextNumber.AVAILABLE, owner=RUNNER.id, members=staff.snapshot())
+                identity = f"L{row.number}"
+                question = the_list.mark_read(row.keeper, identity, source="nate")
+                self.assertIs(question.state, the_list.ItemState.CLOSED)
+                _ = the_list.make_work_item(row.keeper, identity, kind, source="nate")
+                converted = the_list.load(row.keeper, identity)
+                self.assertEqual((converted.item_type, converted.state), (expected, the_list.ItemState.WORKING))
+                self.assertIs(converted.closed, the_list.NoTimestamp.UNSET)
+                self.assertEqual(converted.filed_exchanges, question.filed_exchanges)
 
     def test_every_new_item_gets_a_type(self) -> None:
         picked: the_list.ItemChanges = {"item_type": the_list.ItemType.TASK}
