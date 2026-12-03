@@ -3781,7 +3781,8 @@ with (patch.object(conf, 'read', read_config),
               patch.object(mac_linux, 'GUEST_KILL_GRACE_SECONDS', 1),
               patch.object(mac_linux.GuestSettings, 'transfer_timeout_seconds', 6),
               self.assertRaisesRegex(GateResultUnknown, 'SSH or guest run exceeded 6 seconds') as result):
-            _ = self.route('hang')
+            returned = self.route('hang')
+            self.fail(f'Expected GateResultUnknown. route() returned {returned!r}.')
         group = (self.root / 'run.group').read_text()
         self.assertIn('Guest cleanup: ended', str(result.exception))
         self.assertEqual(self.run_lock().read_text().split()[0], group)

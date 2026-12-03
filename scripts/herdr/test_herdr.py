@@ -35,6 +35,7 @@ from uuid import UUID
 from unittest.mock import Mock, call, patch
 
 
+from scripts.agents import member_launch
 from scripts.herdr import herdr, message_proof
 from scripts.herdr import pane_launch
 from scripts.herdr import fake_herdr
@@ -49,8 +50,13 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff, fake_unit_host
 from scripts.production.cli_fixture import process_boundary, process_boundary_for_case
 from scripts.message import sessions, session_records
+from scripts.message.codex_test_support import write_codex_account
 from scripts.message.sessions_test_support import copy_session_modules
-from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, isolated_staff_file, unit_membership
+from scripts.production.staff_test_support import (
+    StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, isolated_staff_file,
+    unit_membership,
+)
+from scripts.whoami.note_file import NumberedAccountLabel
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 GIT_BINARY = shutil.which("git") or "git"
@@ -3717,6 +3723,8 @@ class LaunchDestinationTests(StaffTestCase):
 
     def test_a_member_claude_launch_starts_in_the_member_session_folder(self) -> None:
         member = fixture_member("showrunner", name="boss")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"AGENT_NOTES_DIR": str(Path.home() / "launch-notes")})))
+        create_staff_launch_claude_account("claude2", "claude2@example.invalid")
         account = self.root / "folder-account"
         account.mkdir()
         session_root = Path(os.environ["SESSION_TEMP_ROOT"])
@@ -5470,7 +5478,9 @@ class HerdrTests(unittest.TestCase):
         copy_session_modules(message)
         _ = shutil.copytree(Path(herdr.__file__).resolve().parents[1] / "lib", isolated.parent / "lib", dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns("__pycache__", "test_*"))
-        for relative in ("agents/remote.py", "agents/worker_lifecycle.py", "message/session_send.py",
+        for relative in ("accounts/moves.py", "accounts/role_map.py", "accounts/worker_names.py",
+                         "agents/member_launch.py", "agents/remote.py", "agents/stop_results.py",
+                         "agents/worker_lifecycle.py", "message/session_send.py", "whoami/note_file.py",
                          "production/production_doc.py", "production/production_names.py",
                          "production/showrunners.py", "production/staff.py", "production/behavior_check.py"):
             destination = isolated.parent / relative
@@ -6298,13 +6308,14 @@ class HerdrTests(unittest.TestCase):
 
         with self.subTest(launch="one client before either agent starts"):
             world = LayoutHerdr()
-            with (patch.object(world, "assign_session", return_value=None),
+            with (layout_codex_launch(Path.home()) as configured,
+                  patch.object(world, "assign_session", return_value=None),
                   patch.object(world, "run_in_pane"),
                   patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired())):
                 for title in ("boss", "alpha"):
                     _ = herdr.launch_prepared_agent("fixture", herdr.NewTab("boss", title),
                         herdr.PreparedAgentEnvironment(self.root, {}), "codex", [],
-                        herdr.NoOpeningPrompt(), 5000, agent=title, client=world)
+                        herdr.NoOpeningPrompt(), 5000, agent=title, client=world, configured=configured)
             self.assertEqual(world.layout(), [("boss", ["boss", "alpha"])])
 
     def test_new_tab_and_split_keep_the_terminal_environment(self) -> None:
@@ -8324,6 +8335,16 @@ def layout_row_ids(names: list[str]) -> list[str]:
     return [next(row.id for row in rows if row.name == name) for name in names]
 
 
+@contextmanager
+def layout_codex_launch(home: Path) -> Generator[member_launch.ConfiguredLaunch]:
+    """Supply a private Codex account for tests that exercise pane layout."""
+    notes = home / "layout-launch-notes"
+    write_codex_account(home / ".codex1", notes, "codex1")
+    with patch.dict(os.environ, {"AGENT_NOTES_DIR": str(notes)}):
+        yield member_launch.ConfiguredLaunch(
+            NumberedAccountLabel("codex", 1), member_launch.ModelId("gpt-test"), member_launch.Effort("high"))
+
+
 class LayoutHerdr(herdr.Herdr):
     """An in-memory herdr session: workspaces and tabs in order, one pane per tab."""
 
@@ -9517,12 +9538,13 @@ class SavedLayoutTests(unittest.TestCase):
         with self.subTest(launch="prepared launches use the client that reserves the workspaces"):
             fresh = LayoutHerdr()
             fresh.prepare_restore_workspaces(frozenset(space for space, _ in self.BEFORE))
-            with (patch.object(fresh, "run_in_pane"),
+            with (layout_codex_launch(self.root) as configured,
+                  patch.object(fresh, "run_in_pane"),
                   patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired())):
                 for space, title in reversed(launches):
                     _ = herdr.launch_prepared_agent("fixture", herdr.NewTab(space, title),
                         herdr.PreparedAgentEnvironment(self.root, {}), "codex", [],
-                        herdr.NoOpeningPrompt(), 5000, agent=title, client=fresh)
+                        herdr.NoOpeningPrompt(), 5000, agent=title, client=fresh, configured=configured)
             self.assertEqual([name for _, name in fresh.spaces], [space for space, _ in self.BEFORE])
             fresh.close_restore_placeholders()
             self.assertEqual(fresh.layout(), self.BEFORE)
@@ -9721,14 +9743,16 @@ class SavedLayoutTests(unittest.TestCase):
                     if member:
                         created["session_id"] = alpha.current_session
                     return herdr.PromptSubmissionNotRequired()
-                with (patch.object(herdr, "Herdr", return_value=client),
+                with (layout_codex_launch(self.root) as configured,
+                      patch.object(herdr, "Herdr", return_value=client),
                       patch.object(client, "assign_session"),
                       patch.object(client, "run_in_pane"),
                       patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
                       patch.object(herdr, "start_agent", side_effect=start)):
                     launched = herdr.launch_prepared_agent(client.session, herdr.NewTab("boss", title),
                         herdr.PreparedAgentEnvironment(self.root, {}), "codex", [],
-                        herdr.NoOpeningPrompt(), 5000, agent=member)
+                        herdr.NoOpeningPrompt(), 5000, agent=member,
+                        configured=configured if member else member_launch.LAUNCH_WITHOUT_STAFF)
                 self.assertIsInstance(launched.outcome, herdr.PromptSubmissionNotRequired)
 
     def test_sort_tabs_uses_staff_identity_and_membership_after_hand_resume_or_transfer(self) -> None:

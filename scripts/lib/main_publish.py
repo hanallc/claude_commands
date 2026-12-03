@@ -234,7 +234,9 @@ def ssh(remote: str, *, ssh_program: str, host: str = "mac",
     """Run a remote command; a string describes why it could not run."""
     command = [ssh_program, "-o", "BatchMode=yes", host, remote]
     try:
-        return subprocess.run(command, capture_output=True, text=True, timeout=time_limit.seconds, check=False)
+        result = subprocess.run(command, capture_output=True, timeout=time_limit.seconds, check=False)
+        return subprocess.CompletedProcess(command, result.returncode, result.stdout.decode(errors="replace"),
+                                           result.stderr.decode(errors="replace"))
     except subprocess.TimeoutExpired as error:
         return _timeout_detail(error)
     except OSError as error:
@@ -296,11 +298,13 @@ def pull_mac(checkout: Path, *, ssh_program: str, mac: PurePosixPath = DEFAULT_M
 
 def run_mac_pull(command: str, *, ssh_program: str,
                  time_limit: CommandTimeLimit = ZONE_SSH_LIMIT) -> MacPulled | MacPullFailed:
+    from scripts.mac_test import mac_transport
+
     done = ssh(command, ssh_program=ssh_program, time_limit=time_limit)
     if isinstance(done, str):
         return MacPullFailed(done)
-    match = re.search(r"(?:^|\n)rc=(\d+)", done.stdout)
-    if done.returncode or match is None or int(match.group(1)):
+    status = mac_transport.read_mac_status(done.returncode, done.stdout, done.stderr, final_marker=True)
+    if not isinstance(status, mac_transport.MacCommandExited) or status.status != 0:
         return MacPullFailed(first_line(done))
     return MacPulled()
 

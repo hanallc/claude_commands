@@ -1528,6 +1528,37 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                              ['m7a.8xlarge', 'c7a.8xlarge', 'm7a.4xlarge'])
             self.assertEqual(args[args.index('--product-descriptions') + 1], 'Linux/UNIX')
 
+    def test_launch_saves_the_aws_launch_time_from_the_reply(self) -> None:
+        worker, _ = self.live_price_fixture()
+        launch_time = '2026-01-15T00:01:00Z'
+        self.fake.launch_reply = {'Instances': [{'InstanceId': 'i-fixture', 'LaunchTime': launch_time}]}
+        self.assertEqual(worker.launch(self.folder, self.request, self.deployment), 'i-fixture')
+        saved = cloud_gate.read(self.folder / 'launch.json')
+        self.assertEqual((saved['instance'], saved['launched_at']), ('i-fixture', 1768435260))
+        self.assertFalse(any('describe-instances' in args for args in self.fake.commands))
+
+    def test_first_instance_check_fills_a_missing_launch_time(self) -> None:
+        path = self.folder / 'launch.json'
+        acceptance_ns = 1768435300_000_000_000
+        checks = 0
+        self.fake.launch_reply = {'Instances': [{'InstanceId': 'i-fixture'}]}
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            nonlocal checks
+            if 'describe-instances' in arguments and not self.fake.terminated:
+                checks += 1
+                self.assertIn('i-fixture', arguments)
+                self.assertNotIn('launched_at', cloud_gate.read(path))
+                os.utime(path, ns=(acceptance_ns, acceptance_ns))
+            return self.fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+            self.book, self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+        self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
+        self.assertEqual(checks, 1)
+        self.assertEqual(cloud_gate.read(path)['launched_at'], 1768435200)
+        self.assertEqual(path.stat().st_mtime_ns, acceptance_ns)
+
     def test_live_price_timeout_keeps_hourly_rows_and_bounds_the_whole_read(self) -> None:
         worker, variants = self.live_price_fixture()
         hourly = (self.state / 'spot-prices.json').read_bytes()
@@ -2229,7 +2260,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         query, = (args for args in self.fake.commands if 'Name=client-token,Values=attempt-4' in args)
         self.assertEqual(query[query.index('--region') + 1], 'us-west-2')
         self.assertEqual(len(self.fake.launches), 5)
-        self.assertEqual(cloud_gate.read(self.folder / 'launch.json'), {**saved, 'instance': 'i-fixture'})
+        self.assertEqual(cloud_gate.read(self.folder / 'launch.json'),
+                         {**saved, 'instance': 'i-fixture', 'launched_at': 1768435200})
 
     def test_launch_journal_keeps_only_metadata_and_recovers_a_legacy_token(self) -> None:
         self.current_files_fixture()
@@ -2253,7 +2285,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
         self.fake.has_instance = True
         self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
-        self.assertEqual(cloud_gate.read(path), {**journal, 'instance': 'i-fixture'})
+        self.assertEqual(cloud_gate.read(path),
+                         {**journal, 'instance': 'i-fixture', 'launched_at': 1768435200})
         queries = [row for row in self.fake.commands if 'Name=client-token,Values=attempt-0' in row]
         self.assertEqual(len(queries), 2)
         self.assertEqual(self.fake.launches, [arguments])

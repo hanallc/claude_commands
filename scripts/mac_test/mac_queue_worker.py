@@ -116,19 +116,33 @@ def hold_offload_folder(machine: str, repository_request: str, unit: str, state:
     """Hold the folder until the offload coordinator confirms clearance."""
     from scripts.agents import remote
     from scripts.lib import build_folders
-    from scripts.mac_test.offload import retire_fixed_offload_fence
+    from scripts.mac_test.offload import check_fixed_folder_clearance, recover_idle_fixed_offload_folder, retire_fixed_offload_fence
 
     if "/" in repository_request:
         raise ValueError("the offload request must name only a repository")
     if state.is_absolute() or ".." in state.parts or state.suffix != ".folder":
         raise ValueError("the offload record must name a relative folder record")
+    target = machine
     if machine != "mac-linux":
         machine = remote.this_machine()
     record = Path.home() / state
-    if record.exists() or record.is_symlink():
+    if os.path.lexists(record):
         raise BlockingIOError(f"{record}: the attempt already has a saved build folder")
     name = build_folders.build_repository_name(repository_request)
-    with build_folders.fixed_repository_build_folder(name, machine=machine, unit=unit) as checkout:
+    with contextlib.ExitStack() as lease:
+        try:
+            checkout = lease.enter_context(build_folders.fixed_repository_build_folder(name, machine=machine, unit=unit))
+        except BlockingIOError:
+            path = build_folders.check_fixed_repository_placement(name, machine=machine)
+            try:
+                recovered = recover_idle_fixed_offload_folder(path, target)
+            except (OSError, ValueError) as error:
+                raise BlockingIOError(str(error)) from error
+            if not recovered:
+                raise
+            checkout = lease.enter_context(build_folders.fixed_repository_build_folder(name, machine=machine, unit=unit))
+        if os.path.lexists(record):
+            raise BlockingIOError(f"{record}: the attempt already has a saved build folder")
         _ = build_folders.fixed_cargo_folder(checkout)
         fence = record.with_suffix(".lock")
         fence.parent.mkdir(parents=True, exist_ok=True)
@@ -136,7 +150,7 @@ def hold_offload_folder(machine: str, repository_request: str, unit: str, state:
         with fence.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if not os.path.samestat(fence.stat(), os.fstat(lock.fileno())):
-                return os.EX_TEMPFAIL
+                raise BlockingIOError(f"{fence}: the dispatch fence changed")
             print("build_folder=" + json.dumps(str(checkout)), flush=True)
             if sys.stdin.read(1) != "+":
                 fence.unlink()
@@ -148,10 +162,16 @@ def hold_offload_folder(machine: str, repository_request: str, unit: str, state:
         if sys.stdin.read(1) != "\n":
             return 1
         with retire_fixed_offload_fence(fence):
+            try:
+                check_fixed_folder_clearance(checkout)
+            except BlockingIOError as error:
+                print(f"mac queue: {error}", file=sys.stderr, flush=True)
+                raise
             marker.unlink()
             sync_folder(marker.parent)
             record.unlink()
             sync_folder(record.parent)
+        print("build_folder_cleared", flush=True)
         return 0
 
 
@@ -478,9 +498,12 @@ def main(words: list[str]) -> int:
         machine, repository, unit, state = arguments
         try:
             return hold_offload_folder(machine, repository, unit, Path(state))
+        except BlockingIOError as error:
+            print("build_folder_held=" + json.dumps(str(error)), flush=True)
+            return os.EX_TEMPFAIL
         except (OSError, ValueError) as error:
             print(f"mac queue: {error}", file=sys.stderr)
-            return os.EX_TEMPFAIL if isinstance(error, BlockingIOError) else 2
+            return 2
     if action == "smoke-recover":
         try:
             return recover_smoke_folder(arguments[0])
