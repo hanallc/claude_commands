@@ -910,6 +910,7 @@ class HanaGpuQueueTests(unittest.TestCase):
             repository = 'https://github.com/fixture/hana'
             _ = settings.write_text('enabled=on\nexecution_transport=hana-gpu\nhana_gpu_route_enabled=on\n'
                 + f'hana_gpu_repository={repository}\nhana_gpu_instance_types=g6.2xlarge\n'
+                + 'hana_cpu_spot_max_usd_per_hour={"c7a.4xlarge":0.25}\n'
                 + '# range: 1..60\napi_timeout_s=30\n')
             _ = (fixture.root / 'build_targets.conf').write_text(
                 'targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n'

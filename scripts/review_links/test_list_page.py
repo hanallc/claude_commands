@@ -38,8 +38,8 @@ from scripts.production import (change_review, change_routing, delivery_state, i
                                 session_pane, session_staff, staff, the_list, unrouted_alert, update_registration)
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.update_registration import QuestionStaff
-from scripts.review_links import (console, go_ledger, image_store, list_page, org_chart, page_frame, serve, settings_page,
-                                  staff_names, studio_page)
+from scripts.review_links import (console, delivered_page, go_ledger, image_store, list_page, org_chart, page_frame,
+                                  serve, settings_page, staff_names, studio_page, version_notice)
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
 from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions
 from scripts.review_links.browser_test_support import Chrome, assert_status_states, firefox_probe_results
@@ -5319,12 +5319,22 @@ window.fetch=()=>new Promise(resolve=>{
     def test_open_item_body_shows_no_state_section(self) -> None:
         """List 1030 and 1087: the row shows the state and the ETA; the open item body repeats neither."""
         root = self.root / "reviews"
-        item = self.add("Show the state once", the_list.ItemState.WORKING)
-        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
-                                              status=change_page.DeliveryStatus(root),
+        marks = frozenset({the_list.ItemMark.PAUSED})
+        item = self.add("Show the state once", the_list.ItemState.WORKING, marks=marks)
+        entry = list_page.ListRecord(MORTY.id, item)
+        status = change_page.DeliveryStatus(root)
+        detail = list_page.render_item_detail(root, entry, status=status,
                                               review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
         self.assertNotIn('class="list-field-state"', detail)
         self.assertNotIn('class="list-field-eta"', detail)
+        delivery = version_notice.Change(item.number, entry.key, item.title)
+        with patch.object(version_notice, "read", return_value=version_notice.Notice(changes=(delivery,))):
+            page = delivered_page.render_item(root, entry.key, status=status, review_records={}).decode()
+        row = page.split(f'data-key="{entry.key}"', 1)[1].split('</tbody>', 1)[0]
+        state = row.split('data-label="State">', 1)[1].split('</td>', 1)[0]
+        self.assertEqual(re.findall(r'<span class="list-state [^"]+">([^<]+)</span>', state), ["Paused"])
+        saved = the_list.load(MORTY.id, item.id)
+        self.assertEqual((saved.state, saved.marks), (the_list.ItemState.WORKING, marks))
 
     def test_legacy_log_text_renders_with_a_new_field_change(self) -> None:
         item = self.add("Keep the original log")
@@ -5630,6 +5640,55 @@ document.body.append(result);
 
         self.assertEqual({words: shown(words) for words in ("camra", "cabel camera", "#523", "524", "zebra")},
                          {"camra": True, "cabel camera": True, "#523": True, "524": False, "zebra": False})
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_paused_item_search_uses_the_displayed_state(self) -> None:
+        item = self.add("Check the cable", number=1, marks=frozenset({the_list.ItemMark.PAUSED}))
+        _ = self.add("Compare the colors", number=2)
+        root = self.root / "reviews"
+        for search, hidden in (("Working", True), ("Paused", False)):
+            with self.subTest(search=search):
+                markup = self.render_card_fixture(root, include_counts=False, query=urlencode({"q": search})).decode()
+                row = re.search(rf'<tbody data-list-item data-key="{MORTY.id}/{item.id}"([^>]+)>', markup)
+                assert row is not None
+                self.assertEqual(row[1].endswith(" hidden"), hidden)
+        self.browser_row_expansion(r'''
+const paused=rows.find(row=>row.dataset.number==='1'),working=rows.find(row=>row.dataset.number==='2');
+const input=document.querySelector('#list-search');
+const search=async value=>{
+ const changed=new Promise(resolve=>input.addEventListener('filterchange',resolve,{once:true}));
+ input.value=value;input.dispatchEvent(new Event('input'));
+ await changed;
+};
+await search('Working');
+check(paused.hidden && !working.hidden,'Working matches only the Working item.');
+await search('Paused');
+check(!paused.hidden && working.hidden,'Paused matches only the Paused item.');
+''')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_state_sort_uses_paused_before_and_after_a_save(self) -> None:
+        _ = self.add("Compare the colors", number=1)
+        _ = self.add("Check the cable", number=2, marks=frozenset({the_list.ItemMark.PAUSED}))
+        _ = self.add("Read the page", the_list.ItemState.NEW, number=3)
+        self.browser_action_sequence(r'''
+const order=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>row.dataset.number).join();
+const sortKey=()=>JSON.parse(row.dataset.sortValues)[4];
+document.querySelector('[data-sort="4"]').click();
+check(order()==='3,2,1','The State sort puts New, Paused and Working in order.');
+submit('read');
+finishPost({item_state:'Working',item_marks:'[]',unread:'true'});
+await flush();
+check(sortKey()==='working','Clearing the mark gives the Working sort key.');
+submit('read');
+finishPost({item_state:'Working',item_marks:'["Paused"]',open_followup:'true',unread:'false'});
+await flush();
+check(sortKey()==='paused' && order()==='3,2,1','Restoring Paused gives the Paused sort key.');
+check(row.dataset.state==='Working' && row.querySelector('.list-state').textContent==='Paused',
+ 'The updated pill shows Paused and the saved state stays Working.');
+show('paused');
+check(order()==='2','The Paused filter includes the item during a follow-up.');
+''', add_item=False, open_number=2, reduced_motion=True)
 
     def test_list_publishes_the_first_active_timed_park_deadline(self) -> None:
         earlier = NOW + timedelta(minutes=2)
@@ -6276,13 +6335,19 @@ entries.forEach(([name,shown,counted],index)=>{
 });
 const row=number=>document.querySelector('[data-number="'+number+'"]');
 chip('all').click();
-for(const [number,mark] of [[3,'Blocked'],[4,'Needs me'],[7,'Paused'],[20,'New answer']]){
+for(const [number,mark] of [[3,'Blocked'],[4,'Needs me'],[20,'New answer']]){
  const state=row(number).querySelector('.list-state');
  check(state?.textContent==='Working' && state.nextElementSibling?.textContent===mark,
        mark+' shows beside the Working state.');
 }
 const expand=number=>row(number).querySelector('.list-toggle').click();
 const detail=number=>(recordIsOpen(row(number)) ? recordDetails(row(number)) : null);
+const paused=row(7);
+const pills=()=>[...paused.querySelectorAll('.list-row [data-label="State"] .list-state')].map(pill=>pill.textContent).join();
+check(pills()==='Paused','The paused row shows one Paused pill.');
+chip('paused').click();
+expand(7);
+check(!paused.hidden && detail(7) && pills()==='Paused','The open item shows one Paused pill.');
 chip('delivered').click();
 expand(17);
 check(!row(17).hidden && detail(17)?.querySelector('[data-waiting-note]')?.textContent==='dwight will answer.',
@@ -7033,7 +7098,7 @@ window.fetch=async(_path,options={})=>{
  const submit=(number,action)=>{const form=recordDetails(row(number)).querySelector('[data-feedback-form]');form.requestSubmit(form.querySelector('[value="'+action+'"]'));return form;};
  try{
   for(const [query,expected] of [['105','105'],['L105','105'],['#105','105'],['BUILDS','105'],
-    ['Straße','106'],['WORKING','105,106,41,58'],['Needs me','58'],['Parked','41'],['Closed',''],
+    ['Straße','106'],['WORKING','105,106,58'],['Paused','41'],['Needs me','58'],['Parked','41'],['Closed',''],
     ['tELL mORTY','107'],['& confirm the "release result"','107'],['missing request phrase','']]){
    await choose('all',query);check(visible()===expected,'Search '+query+' shows '+visible()+'. Expected '+expected+'.');
   }
@@ -9868,6 +9933,8 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                 self.assertIs(list_page.list_chip(state, parked=True, open_ask=True), chips.NEEDS_ME)
         self.assertIs(list_page.list_chip(the_list.ItemState.WORKING, parked=True, open_followup=True,
                                          question=True), chips.PARKED)
+        self.assertIs(list_page.list_chip(the_list.ItemState.WORKING, parked=False, open_followup=True,
+                                         marks=frozenset({the_list.ItemMark.PAUSED})), chips.PAUSED)
 
     def test_a_question_on_a_parked_item_goes_through_the_answer_chips(self) -> None:
         # nate, Review I219 (List 868): a question on a parked item goes into the answer process.

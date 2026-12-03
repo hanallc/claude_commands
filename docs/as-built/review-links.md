@@ -2159,7 +2159,8 @@ If the add fails, the open item editor restores the query and its suggestions if
 The editor shows a save error only for the latest edit.
 
 Each item shows under one Show chip.
-New, Working, Delivered and Closed follow the state. Needs me, Blocked and Paused follow the marks.
+New, Working, Delivered and Closed follow the saved state. Needs me, Blocked and Paused follow the marks.
+A Paused mark on a Working item keeps it out of the Working count, including when a producer owes a follow-up.
 Answered includes items with New answer and Answered Question items.
 New also holds Scheduled items, because no one works on them before their start time.
 The scheduler sets Working at the start time.
@@ -2373,7 +2374,9 @@ A segment wraps within a word only if the segment exceeds the available width.
 The Owner menu includes record owners without a current staff row.
 The Producer menu beside it lists each producer that a record names.
 An address with a producer that no record names shows all producers.
-The State column shows the saved state of each item.
+The State column shows the saved state of each item. A Paused mark replaces the Working pill.
+The expanded item and the item on the Delivered page use the same pill.
+State sorting and search use the displayed state for paused work.
 Closing an item clears its unread mark.
 An older address with `show=done` or `state=Closed` opens Closed.
 An older address with `show=unread` or `unread=1` opens All and ignores the retired Unread only filter.
