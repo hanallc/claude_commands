@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from decimal import Decimal
+import json
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope
@@ -515,6 +517,7 @@ def read_evidence(key: placement.HostEvidenceKey, request: HanaEvidenceRequest, 
         tuple(adopted), tuple(cleanup), tuple(executions), holder, diagnostic)
 
 
+GPU_SETUP_REQUIRED = 'Hana GPU setup is required. On natedev, run deploy.py up --workload gates --approve-resources'
 GPU_COMMAND_REQUIRED = 'This target requires a Hana verify command'
 GPU_MEND_REFUSED = 'cargo-mend is not on the Hana GPU box'
 GPU_CARGO_KINDS = {'check': 'check', 'build': 'build', 'doc': 'doc', 'lint': 'clippy', 'example': 'clippy',
@@ -555,15 +558,67 @@ def gpu_cargo_command(kind: str, command: tuple[str, ...]) -> GpuCargoCommand | 
     return GpuCargoCommand(verb, arguments)
 
 
+def price_caps(text: str) -> dict[str, Decimal]:
+    """Read the price cap for each instance type."""
+    from scripts.lib import conf
+
+    prices = cast(object, json.loads(text))
+    if not isinstance(prices, dict):
+        raise ValueError('Expected an object with text keys')
+    maximums: dict[str, Decimal] = {}
+    for name, value in cast(dict[str, object], prices).items():
+        price = conf.decimal(str(value))
+        if not 0 < price <= 10:
+            raise ValueError('GPU trial prices must be greater than zero and at most 10 USD/hour')
+        maximums[name] = price
+    if not maximums:
+        raise ValueError('The GPU trial needs at least one type')
+    return maximums
+
+
+def hana_cpu_spot_caps(settings: conf.ConfigRead) -> dict[str, Decimal]:
+    """Read the price caps for Standard Spot types that can run Hana."""
+    from scripts.aws_target import ledger
+
+    caps = settings.value('hana_cpu_spot_max_usd_per_hour', price_caps, default={}, recover_invalid=False)
+    for size in caps:
+        if ledger.spot_quota_class(size) is not ledger.SpotQuotaClass.STANDARD or not ledger.gate_vcpus(size):
+            raise ValueError('Unsupported Hana standard Spot type: ' + size)
+    return caps
+
+
 def gpu_setup(transport: HanaGpuNextestTransport, *, standard_spot: bool = False,
               configuration: conf.ConfigRead | None = None
               ) -> tuple[str, ...] | HanaStepRefused:
     """Read the cloud gate switch, the enabled route and the saved gate grants without calling AWS."""
-    from scripts.aws_target import gpu_size_trial
+    from scripts.aws_target.config import AwsOn, aws_switch, cloud_gate_off_reason
+    from scripts.build_targets.target_config import ssh_target_state_directory
+    from scripts.mac_test import claim_state
     from scripts.lib import conf
 
     settings = conf.read(transport.settings) if configuration is None else configuration
-    return gpu_size_trial.hana_spot_setup(settings, standard_spot=standard_spot)
+    switch = aws_switch(settings)
+    if not isinstance(switch, AwsOn):
+        return HanaStepRefused(cloud_gate_off_reason(switch))
+    try:
+        if settings.text('hana_gpu_route_enabled') != 'on':
+            return HanaStepRefused(GPU_SETUP_REQUIRED)
+        if standard_spot:
+            try:
+                sizes = tuple(hana_cpu_spot_caps(settings))
+            except ValueError as error:
+                return HanaStepRefused(str(error))
+            key = 'instance_types'
+        else:
+            sizes = tuple(settings.words('hana_gpu_instance_types'))
+            key = 'gpu_instance_types'
+        record = claim_state.read_json_object(ssh_target_state_directory('aws') / 'gate-deployment.json')
+        granted = record.get(key) if record else None
+        if sizes and isinstance(granted, list) and all(size in granted for size in sizes):
+            return sizes
+    except (OSError, ValueError):
+        pass
+    return HanaStepRefused(GPU_SETUP_REQUIRED)
 
 
 def gpu_step(transport: HanaGpuNextestTransport, repository: str, package: str, kind: str,
@@ -765,7 +820,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
     import time
 
     from scripts.aws_target import gpu_size_trial
-    from scripts.aws_target.gate_pin import Pinned
+    from scripts.aws_target.gate_pin import BOX_TYPE_FLAG, Pinned
     from scripts.build_queue import admission_client, admission_protocol as wire, placement
     from scripts.build_targets import target_config
     from scripts.buildlog import store, treekey
@@ -827,6 +882,8 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
     claimed = False
     source_changed = False
     try:
+        if isinstance(pin.box_type, Pinned) and 'final' in (kind, os.environ.get('BUILDLOG_VERIFY_VERB')):
+            raise ValueError(f'Hana final cannot use {BOX_TYPE_FLAG} because check and nextest need different box types')
         sizes = pinned_gpu_types(check_step(), pin)
         request = gpu_request(kind, command, sizes, pin, daily_limit)
         if isinstance(request.step, gpu_size_trial.NextestStep):
