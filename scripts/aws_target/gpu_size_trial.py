@@ -597,7 +597,7 @@ def report_kept_run_inputs(folder: Path, reason: str) -> None:
         print(f'kept for a manual removal list: {folder / name} (gpu_size_trial, {reason})', file=sys.stderr)
 
 
-def require_cleanup_trial(folder: Path, trial_id: str) -> None:
+def require_cleanup_trial(folder: Path, trial_id: str, *, allow_unreadable_record: bool = False) -> None:
     online = folder / 'online.json'
     try:
         if read_json(online).get('trial') == trial_id:
@@ -605,11 +605,21 @@ def require_cleanup_trial(folder: Path, trial_id: str) -> None:
     except FileNotFoundError:
         return
     except (OSError, ValueError) as error:
+        if allow_unreadable_record:
+            return
         reason = f'Cannot read the saved trial record: {error}'
     else:
         reason = 'The saved trial ID differs from the manifest'
     report_kept_run_inputs(folder, reason)
     raise ValueError(reason)
+
+
+def cleanup_trial_id(folder: Path) -> str:
+    trial_id = ledger.text(read_json(folder / 'manifest.json'), 'trial')
+    if trial_id != folder.name:
+        raise ValueError('The trial folder name differs from the manifest')
+    require_cleanup_trial(folder, trial_id, allow_unreadable_record=True)
+    return trial_id
 
 
 def keep_comparison_inputs(folder: Path, mode: HanaGpuRequest | GpuSizeComparison) -> bool:
@@ -2084,8 +2094,7 @@ class GpuTrialWorker:
                 and reservation.trial.trial_id == trial_id and ledger.gate_is_open(reservation)]
 
     def cleanup(self, folder: Path) -> bool:
-        trial_id = ledger.text(read_json(folder / 'manifest.json'), 'trial')
-        require_cleanup_trial(folder, trial_id)
+        trial_id = cleanup_trial_id(folder)
         attempts: list[cloud_gate.GateCleanupAttempt] = []
         unreadable_launch = False
         for reservation in self.open_trial_bookings(trial_id):
@@ -2629,10 +2638,7 @@ def online_main(arguments: Sequence[str]) -> int:
     try:
         if cleanup is not None:
             with control_lock(directory / 'gpu-size-trial'), held_trial(folder):
-                trial_id = ledger.text(read_json(folder / 'manifest.json'), 'trial')
-                if assigned and trial_id != folder.name:
-                    raise ValueError('The Hana GPU service does not match its assigned trial')
-                require_cleanup_trial(folder, trial_id)
+                trial_id = cleanup_trial_id(folder)
                 try:
                     confirmed = worker.cleanup(folder)
                 finally:

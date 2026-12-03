@@ -1645,7 +1645,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.costs({'ipv4_usd_per_month': '3.65'})
         candidates = conf.read('cloud_gate').words('spot_candidate_regions')
         region = candidates[0]
-        self.folder = trial.trial_root() / 'gpu-trial'
+        self.folder = trial.trial_root() / 'stable-fixture-trial'
         self.folder.mkdir(parents=True)
         limits = trial.settings()
         prices = limits.spot_max_usd_per_hour
@@ -1654,7 +1654,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             _ = (self.folder / name).write_text('fixture ' + name)
         (self.folder / 'cargo-home').mkdir()
         trial.write_json(self.folder / 'inventory.json', {'tests': [{'binary': 'fixture', 'test': 'test'}]})
-        manifest: dict[str, object] = {'schema': 2, 'toolchain_source': 'nix', 'state': 'prepared', 'trial': 'stable-fixture-trial', 'commit': 'a' * 40,
+        manifest: dict[str, object] = {'schema': 2, 'toolchain_source': 'nix', 'state': 'prepared', 'trial': self.folder.name, 'commit': 'a' * 40,
             'system': '/nix/store/fixture-system', 'toolchain': '/nix/store/fixture-rust',
             'limits': {'limit_usd': str(limits.limit_usd), 'spot_max_usd_per_hour': {key: str(value) for key, value in prices.items()}},
             'sha256': {name: trial.digest(path) for path in self.folder.iterdir() if path.is_file()
@@ -3146,10 +3146,35 @@ sys.exit(status)
             self.assertEqual(trial.online_main(args), 1)
 
         self.assertEqual(self.fake.events, [])
-        self.assertIn('The saved trial ID differs from the manifest', errors.getvalue())
+        self.assertIn('The trial folder name differs from the manifest', errors.getvalue())
         self.assertFalse((self.folder / 'run-error.json').exists())
         self.assertFalse(trial.cleanup_receipt(self.folder).exists())
         self.assertEqual(self.fake.instances['i-other-trial'], 'running')
+
+    def test_stop_cleanup_checks_the_folder_even_without_a_saved_trial_record(self) -> None:
+        wrong_folder = shutil.copytree(self.folder, self.folder.with_name('wrong-trial'))
+        trial_id = ledger.text(self.fake.manifest, 'trial')
+        size = self.fake.types[0]
+        attempt = trial.gpu_attempt_id(trial_id, size)
+        now = int(self.fake.now)
+        booking = ledger.GateReservation(attempt, now, now + 600, Decimal('.2'), Decimal(0),
+            instance_type=size, region=self.fake.region, mode='gpu-size-trial',
+            trial=ledger.GateTrialBudget(trial_id, Decimal('6')))
+        self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateReserved)
+        instance = 'i-original-trial'
+        self.book.resolve_gate(attempt, ledger.GateRunning(instance))
+        self.fake.instances[instance] = 'running'
+        args = ['--cleanup', str(wrong_folder), '--directory', str(self.state), '--settings', str(self.settings)]
+
+        with (mock.patch.object(cloud_gate, 'GateWorker', return_value=self.worker.gates),
+              redirect_stderr(StringIO()) as errors):
+            status = trial.online_main(args)
+
+        self.assertEqual(self.fake.events, [])
+        self.assertEqual(status, 1)
+        self.assertIn('The trial folder name differs from the manifest', errors.getvalue())
+        self.assertEqual(self.fake.instances[instance], 'running')
+        self.assertFalse((wrong_folder / 'run-error.json').exists())
 
     def test_worker_keeps_a_payload_file_it_did_not_create(self) -> None:
         payload = self.folder / 'payload.tar'
@@ -3173,7 +3198,7 @@ sys.exit(status)
               redirect_stderr(StringIO()) as stop_errors):
             self.assertEqual(trial.online_main(['--cleanup', str(self.folder), '--directory', str(self.state),
                                                '--settings', str(self.settings)]), 1)
-        cleanup.assert_called_once_with(self.folder)
+        cleanup.assert_not_called()
         self.assertEqual(self.fake.events, [])
         for path in inputs:
             notice = f'kept for a manual removal list: {path} (gpu_size_trial, The saved trial ID differs from the manifest)'
