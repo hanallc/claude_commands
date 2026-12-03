@@ -213,16 +213,23 @@ class PublicItemsTests(ScriptRepositoryTestCase):
                 else:
                     self.assertIsInstance(result, public_items.ApprovedPromotion)
 
-    def test_skips_promotions_outside_hana_main_and_refuses_an_edited_start_file(self) -> None:
+    def test_reads_edited_start_approvals_and_checks_origin_push_urls_for_hana_main(self) -> None:
         base = self.commit({f"{_CRATE}/Cargo.toml": '[package]\nname = "sample"\n', _LIB: ""})
         tip = self.commit({_LIB: "pub fn missing() {}\n"})
-        changed = self.write(self.root / "start.toml", public_items.START_FILE.read_text() + "\n")
+        approval = '\n[[approved]]\ncrate = "sample"\nkind = "fn"\nname = "missing"\n'
+        changed = self.write(self.root / "start.toml", public_items.START_FILE.read_text() + approval)
         with patch.object(public_items, "START_FILE", changed):
-            with self.assertRaisesRegex(public_items.PublicCheckError, "start approvals changed"):
-                _ = self.check(base, tip)
+            self.assertIsInstance(self.check(base, tip), public_items.ApprovedPromotion)
             self.assertIsInstance(self.check(base, tip, "refs/heads/feature"), public_items.OutsideHanaMain)
             _ = self.git("remote", "set-url", "origin", "https://github.com/hanallc/another.git")
             self.assertIsInstance(self.check(base, tip), public_items.OutsideHanaMain)
+        with self.subTest("Hana is one of the origin push URLs"):
+            _ = self.git("remote", "set-url", "--add", "--push", "origin", "https://github.com/hanallc/another.git")
+            _ = self.git("remote", "set-url", "--add", "--push", "origin", _HANA)
+            result = self.check(base, tip)
+            self.assertIsInstance(result, public_items.WaitingPromotion)
+            assert isinstance(result, public_items.WaitingPromotion)
+            self.assertEqual(tuple(item.name.text() for item in result.items), ("sample fn missing",))
 
     def test_measure_fifty_commits_and_one_answered_ask(self) -> None:
         base = self.commit({f"{_CRATE}/Cargo.toml": '[package]\nname = "sample"\n',

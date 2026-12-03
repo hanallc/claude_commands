@@ -25,7 +25,7 @@ A `pub use` can use an approval for a declaration of the same name and a differe
 The check reads the List only for new names that still need approval.
 
 The start file holds the five prior approvals.
-The check pins the file's SHA-256 hash.
+Review of the start file is the guard for changes to the start approvals.
 Remove the file and its code path after the approved names reach main.
 
 The gate lists the crate, file, and declaration for each name that still needs approval.

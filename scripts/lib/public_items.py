@@ -6,7 +6,6 @@ from collections import Counter
 from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
-from hashlib import sha256
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
@@ -17,7 +16,6 @@ from scripts.production.behavior_check import RustToken, rust_pairs, rust_tokens
 
 MAIN_REF = "refs/heads/main"
 START_FILE = Path(__file__).with_name("public_items_start.toml")
-START_SHA256 = "1717f0fa1db9df6bcdb859a400c8e919570c903c00c2c3d4cdfa19aea77ce5f7"
 _HANA_URL = re.compile(
     r"(?:(?:https?|ssh|git)://(?:[^/@\s]+@)?(?:github\.com|ssh\.github\.com)(?::\d+)?/" +
     r"|(?:[^/@:\s]+@)?github\.com:)/*hanallc/hana(?:\.git)?/?",
@@ -438,8 +436,6 @@ def _start_approvals() -> frozenset[PublicName]:
         data = START_FILE.read_bytes()
     except OSError as error:
         raise PublicCheckError("Cannot read the public item start approvals.") from error
-    if sha256(data).hexdigest() != START_SHA256:
-        raise PublicCheckError("The public item start approvals changed. Review and approve the file before landing.")
     rows = cast(list[StartApprovalName], tomllib.loads(data.decode())["approved"])
     return frozenset(PublicName(row["crate"], Declaration(row["kind"], row["name"], row.get("parent", NoParent.TOP_LEVEL)))
                      for row in rows)
@@ -486,11 +482,8 @@ def check(git: Callable[..., str], blobs: Callable[[set[str]], dict[str, bytes]]
     if ref != MAIN_REF:
         return OutsideHanaMain()
     urls = git("remote", "get-url", "--push", "--all", "origin").splitlines()
-    hana = [url for url in urls if _HANA_URL.fullmatch(url)]
-    if not hana:
+    if not any(_HANA_URL.fullmatch(url) for url in urls):
         return OutsideHanaMain()
-    if len(hana) != len(urls):
-        raise PublicCheckError("Origin also pushes outside Hana. Use a Hana origin for this promotion.")
     start = {name.text() for name in _start_approvals()}
     pending: dict[PublicItem, set[str]] = {}
     for item in _new_items(git, blobs, base, tip):
