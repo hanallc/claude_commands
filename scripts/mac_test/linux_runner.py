@@ -325,12 +325,22 @@ def read_process_identity(pid: int, proc_root: Path, uid: int) -> ProcessIdentit
     return ProcessIdentity(uid, int(fields[1]), int(fields[2]), int(fields[19]), fields[0])
 
 
-def confirm_clearance_process_exit(process: Path, error: OSError) -> None:
+# The kernel sets this stat flag when a process starts to exit, before it closes its files.
+PF_EXITING = 0x4
+
+
+def process_exiting(process: Path) -> bool:
+    """The process is gone, a zombie, or past the start of its exit, so it can hold no checkout file."""
     try:
-        _ = process.lstat()
+        fields = process_stat.process_fields(int(process.name), process.parent)
     except (FileNotFoundError, ProcessLookupError):
-        return
-    raise SlotProcessesUnresolved(f'process {process.name} has an incomplete file inventory') from error
+        return True
+    return fields[0] in ('Z', 'X') or int(fields[6]) & PF_EXITING != 0
+
+
+def confirm_clearance_process_exit(process: Path, error: OSError) -> None:
+    if not process_exiting(process):
+        raise SlotProcessesUnresolved(f'process {process.name} has an incomplete file inventory') from error
 
 
 @contextmanager
@@ -488,6 +498,8 @@ def check_process_open_files(descriptors: Sequence[Path], checkout: Path) -> Non
             try:
                 link = os.readlink(fd)
             except FileNotFoundError as error:
+                if process_exiting(fd.parent.parent):
+                    continue
                 raise SlotProcessesUnresolved(f'{fd}: a live file descriptor is unreadable') from error
         target = Path(link.removesuffix(' (deleted)'))
         if target.is_absolute() and target.is_relative_to(checkout):

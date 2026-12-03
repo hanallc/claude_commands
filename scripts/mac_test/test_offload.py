@@ -1607,6 +1607,8 @@ class FixedFolderRouteTests(unittest.TestCase):
             (owner, "closed-link", errno.ENOENT, 0, skipped_none),
             (owner, "retry-link", errno.ENOENT, 0, skipped_none),
             (owner, "link", errno.ENOENT, unresolved, "a live file descriptor is unreadable"),
+            (owner, "exiting-link", errno.ENOENT, 0, skipped_none),
+            (owner, "exiting-cwd", errno.ENOENT, 0, skipped_one),
             (owner, "link", errno.ESRCH, unresolved, incomplete),
             (owner, "link", errno.EIO, 1, os.strerror(errno.EIO)),
             (owner + 1, "open-file", 0, unresolved, "a process has a checkout file open"),
@@ -1620,7 +1622,9 @@ class FixedFolderRouteTests(unittest.TestCase):
                     shutil.rmtree(process)
                 descriptors.mkdir(parents=True)
                 fd.symlink_to(self.checkout / "output" if unreadable == "open-file" else self.root / "output")
-                fields = ["S", "1", "200", *(["0"] * 16), "230"]
+                # Field 9 holds the kernel flags; 4 marks a process that has started to exit.
+                flags = "4" if unreadable.startswith("exiting-") else "0"
+                fields = ["S", "1", "200", "0", "0", "0", flags, *(["0"] * 12), "230"]
                 _ = (process / "stat").write_text("200 (fixture) " + " ".join(fields) + "\n")
                 _ = marker.write_text(json.dumps({"pid": 100, "process_group": 100, "start_time": 189,
                                                   "token": "old", "boot_id": "fixture-boot"}))
@@ -1659,14 +1663,14 @@ class FixedFolderRouteTests(unittest.TestCase):
 
                 def readlink(path: Path) -> str:
                     nonlocal link_reads
-                    if path == cwd and unreadable in ("cwd", "token-then-denied-cwd", "denied-cmdline-and-cwd"):
+                    if path == cwd and unreadable in ("cwd", "exiting-cwd", "token-then-denied-cwd", "denied-cmdline-and-cwd"):
                         raise read_error(path)
                     if path == fd:
                         link_reads += 1
                         if unreadable == "closed-link":
                             fd.unlink()
                             raise read_error(path)
-                        if unreadable == "link" or unreadable == "retry-link" and link_reads == 1:
+                        if unreadable in ("link", "exiting-link") or unreadable == "retry-link" and link_reads == 1:
                             raise read_error(path)
                     return read_link(path)
 
