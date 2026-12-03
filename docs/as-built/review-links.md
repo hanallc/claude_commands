@@ -3613,8 +3613,9 @@ The server resolves each recipient to its current session at each try.
 The send uses `delivery_tries` and `delivery_pause_seconds` from `config/review_links.conf`.
 An answer message gives the verdict and any feedback.
 **Send Feedback** asks the recipients to show the user a new picture unless the feedback asks them to skip it.
+Words with **Approved** add a change line: if the words imply a change, the owner answers with a changed picture.
 For a current picture it also gives the image links, the title, the look-for points, the subject, and the delete command.
-The question message also includes the title and the look-for points.
+The question message also includes the title, the look-for points and the same change line.
 For a removed picture it gives the picture id.
 The message includes the List id for a linked picture.
 
