@@ -193,19 +193,19 @@ A live agent in the holder list causes an immediate refusal.
 The `no foreground agent` refusal lists each blocking command and its position relative to the shell tree.
 The default reason is `resumed by name`.
 
-The shared resume path reads the saved environment, arguments, and folder.
-`member_account.resume_account` selects the account for both families at invocation.
-The source account does not select the target account.
-A named Codex resume uses the configured `workers` account, with or without a staff row.
-Claude units and showrunners use their configured role account, even without a pane launch record.
-Claude producers use the configured producers account, or the showrunners account while the producers group has no selection.
-Other Claude sessions use the configured units account.
-A configured producer without a staff row uses the producer first-start account rule.
-When the account does not change, the resume message names no move.
-`--to ACCOUNT` overrides the account for either family.
-Restart without ACCOUNT and folder moves use the role account.
-Explicit pane restore keeps the saved account for both families.
-It passes the saved home to `restart.start_row` as an `AccountSelection`.
+The shared resume path keeps the conversation ID, folder and options such as Code Mode.
+`member_launch.configured_launch` reads the model and effort from `config/models.conf`.
+It reads the account from the member pin or the current group selection.
+Staff resumes, restarts and pane restores use these settings.
+An explicit account move records a member pin before the stop.
+The next move of the group ends that pin.
+Standalone sessions retain the account selection on their normal resume path.
+Use `/set_model` to change the configured model or effort.
+A new process reads the current configuration at launch.
+The Herdr Claude helper sends its prepared environment to the Accounts exec gate.
+The Nix helper also sends the Codex shell launch through this gate.
+The background Claude worker uses this gate with the configured role.
+The worker launcher holds the session folder until Claude reports its startup.
 Explicit pane restore restores a closed tab when a saved launch exists.
 Producer upkeep uses shared resume and selects the current family account.
 An explicit CLI resume can restore an intentionally stopped session.
@@ -1093,8 +1093,8 @@ The record holds only rows that a restart starts:
 - `stop --all` and scoped `held-sessions` save no worker that `worker.restore` would not start.
 - `worker.not_restored` names that worker: a Codex worker in no-worker mode, or a worker with no active dispatch and no detached run.
 - `restart` removes a saved id with no staff row or a saved worker that `worker.not_restored` names.
-- A Code Mode unit never restarts, because a normal launch cannot resume it. `stop --all` saves no Code Mode unit, and `restart` removes its saved id, also for `--only`.
-- `restart --all` does not stop a Code Mode unit. It prints one anomaly line for the unit.
+- A director row marked `code_mode` converts on its first `agents restart` or `agents resume` if its saved conversation uses ordinary tools. The launcher binds a new Code Mode session to the same row. The opening prompt names the old session, its transcript, and the run folder. A conversation already in Code Mode resumes normally. An unavailable transcript prevents the takeover. The `accounts.py exec` command and terminal relaunch use plain resume.
+  The `set-code-mode` and `clear-code-mode` verbs of `staff.py` set and remove the mark.
 - The report names the removed entry and gives the reason.
 - `restart --dry-run` prints the same line with `would leave the restart record` and changes nothing.
 - Staff removal, `worker_panes.close`, and the Codex worker stop in `worker_capacity.py` remove IDs with `shutdown_record.forget`.
@@ -1193,6 +1193,15 @@ After the command ends, the supervisor starts a new Python process to deliver th
 The supervisor waits for delivery before it marks the run finished.
 The result goes to the worker's fixed staff row and its current conversation.
 A stopped worker's result goes to its parent. A stopped parent's result waits in its queue.
+The relay uses the sender's saved staff ID to read its current account, even after a restart.
+If the role has no account selection, the relay uses the caller account path.
+An account refusal uses the result retry and alert path.
+A failed alert send waits for `result_push_retry_seconds` before it tries to claim the transport again.
+If another caller records a failure during that pause, the next attempt requires a new pause.
+The alert can retry up to `result_push_retries` times after its first send.
+The run record saves failed alert sends across restarts.
+When the alert reaches this limit, the run retains the failed result and reports the exhausted alert in its log.
+A result in the message queue counts as accepted.
 
 `verify.sh final` detaches by itself only for a registered Codex worker.
 A bare call from a Claude director stays attached.

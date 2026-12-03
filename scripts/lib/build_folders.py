@@ -367,11 +367,18 @@ class ExistingWorktreeBranch:
 
 
 @dataclass(frozen=True)
+class DetachedWorktreeCommit:
+    """Create a detached worktree with a Git lock from the start."""
+    commit: str
+    lock_reason: str
+
+
+@dataclass(frozen=True)
 class LinkedEditableRepository:
     """Create a persistent linked worktree at the exact caller path."""
     path: Path
     source: Path
-    branch: NewWorktreeBranch | ExistingWorktreeBranch
+    branch: NewWorktreeBranch | ExistingWorktreeBranch | DetachedWorktreeCommit
     allow_empty: bool = False
 
 
@@ -3217,7 +3224,12 @@ def _create_build_folder(request: _AllocationRequest,
                     if isinstance(original, (LinkedEditableRepository, RemoteEditableRepository)):
 
                         if isinstance(original, LinkedEditableRepository):
-                            command = ["git", "-C", str(original.source), "worktree", "add", str(path), original.branch.name]
+                            command = ["git", "-C", str(original.source), "worktree", "add"]
+                            if isinstance(original.branch, DetachedWorktreeCommit):
+                                command.extend(("--detach", "--lock", "--reason", original.branch.lock_reason,
+                                                "--", str(path), original.branch.commit))
+                            else:
+                                command.extend((str(path), original.branch.name))
                         else:
                             command = ["git", "clone", "--depth", str(original.depth), "--branch", original.ref,
                                        "--", original.url, str(path)]
@@ -4270,6 +4282,15 @@ class FixedFolderKeepAbsent:
     """This attempt has no keep file to clear."""
 
 
+def read_fixed_folder_keep(path: Path) -> KeptCopy | FixedFolderKeepAbsent:
+    """Read the keep reason for a fixed folder."""
+    try:
+        with build_folder_lock.open_folder_parent(path, path.parent, create=False) as directory:
+            return _read_kept_copy(path, directory)
+    except FileNotFoundError:
+        return FixedFolderKeepAbsent()
+
+
 @contextmanager
 def fixed_folder_cleanup_lease(path: Path, record: Path) -> Generator[HeldFixedFolderCleanup | FixedFolderKeepAbsent]:
     """Lock the exact folder of a saved attempt for cleanup."""
@@ -4297,13 +4318,6 @@ def fixed_folder_cleanup_lease(path: Path, record: Path) -> Generator[HeldFixedF
             yield HeldFixedFolderCleanup(path, directory)
         else:
             yield FixedFolderKeepAbsent()
-
-
-def clear_fixed_folder_keep(path: Path, record: Path) -> None:
-    """Clear the keep file after proof for its exact run."""
-    with fixed_folder_cleanup_lease(path, record) as lease:
-        if isinstance(lease, HeldFixedFolderCleanup):
-            lease.clear_keep()
 
 
 @contextmanager

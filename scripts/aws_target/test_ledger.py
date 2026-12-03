@@ -761,6 +761,35 @@ class LedgerTests(CostFixture):
         self.assertIsInstance(rows[0].state, ledger.GateTerminated)
         self.assertIsInstance(rows[1].state, ledger.GateLaunchPending)
 
+    def test_gpu_trial_reserves_the_cap_and_reprices_the_closed_box(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        request = ledger.GateReservation('gpu-first', self.start, self.start + 3600, Decimal('.8'), Decimal('.052'),
+            instance_type='g6.2xlarge', region='eu-south-2', mode='gpu-size-trial',
+            trial=ledger.GateTrialBudget('gpu-trial', Decimal(1)),
+            gpu_bundle_transfer=ledger.GpuBundleTransfer(9_750_000_000, Decimal('.195')))
+        ledger.write_spot_prices(self.state, (ledger.RegionalSpotPrice(
+            request.region, 'eu-south-2a', request.instance_type, Decimal('.32'), self.start),))
+        self.assertIsInstance(self.book.reserve_gate(self.settings, request), ledger.GateReserved)
+        self.book.resolve_gate(request.attempt, ledger.GateRunning('i-gpu'))
+        open_box, = self.book.priced_snapshot(self.start + 900).gate_reservations
+        minimum = config.read_settings(self.settings).box_minimum_seconds
+        self.assertEqual(open_box.rate, ledger.cap_rate(Decimal('.8')))
+        self.assertEqual(ledger.trial_gate_cost(open_box, minimum), Decimal('.852'))
+
+        self.book.resolve_gate(request.attempt, ledger.GateTerminated(self.start + 900, 'i-gpu'))
+        closed, = self.book.priced_snapshot(self.start + 900).gate_reservations
+        self.assertEqual(closed.rate, ledger.BoxRate(Decimal('.32'), ledger.SAVED_SPOT_PRICE))
+        self.assertEqual(ledger.trial_gate_cost(closed, minimum), Decimal('.132'))
+
+        midnight = self.start + 86400
+        self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-15', midnight, self.start, midnight,
+            Decimal('.06'), Decimal(0), Decimal(0), (
+                ledger.UsageTypeCost('EUS2-SpotUsage:g6.2xlarge', Decimal('.06'), Decimal('.25'), 'Hrs'),)))
+        billed, = self.book.priced_snapshot(midnight).gate_reservations
+        self.assertEqual(billed.rate, ledger.BoxRate(Decimal('.24'), 'AWS bill 2026-01-15'))
+        self.assertEqual(ledger.trial_gate_cost(billed, minimum), Decimal('.112'))
+
     def test_gpu_trial_restart_cannot_increase_its_budget(self) -> None:
         self.inventory(self.start)
         self.observe(self.start, 'stopped')
@@ -1778,6 +1807,34 @@ class LedgerTests(CostFixture):
         notice, = self.notices
         self.assertEqual(notice.estimate_usd, accrued.limit_count)
         self.assertEqual(accrued.limit_count, Decimal('7.03'))
+
+    def test_spend_days_give_the_card_parts(self) -> None:
+        """List 1023: bill machine time by usage type, the bill so far of an unsettled day, and the booked rest."""
+        first = instant('2026-01-01T00:00:00+00:00')
+        second = first + 86400
+        third = second + 86400
+        now = third + 3600
+        self.running(first)
+        self.observe(first + 4 * 3600, 'stopped')
+        self.observe(second, 'running')
+        self.observe(second + 3 * 3600, 'stopped')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(ledger.GateReservation(
+                'open', third, third + 3 * 3600, Decimal(1), Decimal(0), ledger.GateRunning('open'), region='us-east-2'))
+        self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-01', now, first, second, Decimal(2), Decimal(0),
+            Decimal(0), (ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal('1.5')),
+                         ledger.UsageTypeCost('USE2-EBS:VolumeUsage.gp3', Decimal('.5')))))
+        self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-02', now, second, third, Decimal(5), Decimal(0),
+            Decimal(0), (ledger.UsageTypeCost('USE2-BoxUsage:m7a.8xlarge', Decimal(4)),), provisional=False))
+
+        days = {day.day: day for day in self.book.spend_days(config.read_settings(self.settings), now)}
+        billed, unsettled, today = days['2026-01-01'], days['2026-01-02'], days['2026-01-03']
+        self.assertEqual((billed.source, billed.parts.machine, billed.bill_so_far), ('AWS bill', Decimal('1.5'), None))
+        self.assertNotEqual(unsettled.source, 'AWS bill')
+        self.assertEqual(unsettled.bill_so_far, ledger.BillSoFar(Decimal(5), Decimal(4)))
+        # The open gate ran one hour of three at 1 USD an hour.
+        self.assertEqual((today.parts.machine, today.parts.booked, today.parts.booked_outside),
+                         (Decimal(1), Decimal(2), Decimal(0)))
 
     def test_accrued_cost_estimates_a_day_with_a_damaged_charge_file(self) -> None:
         start = self.start

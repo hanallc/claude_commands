@@ -318,6 +318,7 @@ SEAT = "22222222-2222-2222-2222-222222222222"
 STOP_SESSION = stop_resume.stop
 
 SHUTDOWN_FIXTURE_SETTINGS = {
+    "accounts": "trust.folders=\n",
     "staff": """\
 # range: 0.001..
 operation_lock_seconds=30
@@ -809,7 +810,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
                         self.assertIn(f"Run agents retire {unit.id} again.", output)
                         self.assertNotIn("Traceback", output)
                         self.assertEqual(current.by_id(parent.id), parent)
-                        self.assertEqual(current.by_id(unit.id), replace(unit, name="renamed-alpha"))
+                        self.assertEqual(current.by_id(unit.id), replace(unit, name="renamed-alpha", former_names=(unit.name,)))
                         self.assertEqual(case.stops()[first_stop:], [])
                     else:
                         self.assertEqual(code, 0, output)
@@ -1885,7 +1886,8 @@ class RetireUnitTests(ShutdownRepositoryFixture):
                         case.assertNotIn(f"removed {tree}", output)
                         case.assertEqual(code, 1, output)
                         case.assertIn("The unit changed before retirement. Retirement removed nothing.", output)
-                        case.assertEqual(staff.by_id(row.id), replace(retired, name=renamed))
+                        case.assertEqual(staff.by_id(row.id), replace(
+                            retired, name=renamed, former_names=(*retired.former_names, retired.name)))
                         case.assertEqual(git(tree, "rev-parse", "HEAD"), git(case.checkout, "rev-parse", "HEAD"))
                         continue
                     if scenario == "authority already removed the row":
@@ -5919,7 +5921,7 @@ class UnitRenameTests(UnitRenameFixture):
         self.assertEqual(result.stderr, "")
         self.assertFalse(folder.exists())
         self.assertEqual(self.git("branch", "--show-current", cwd=destination), "topic-alpha")
-        self.assertEqual(staff.by_id(row.id), replace(row, name="alpha",
+        self.assertEqual(staff.by_id(row.id), replace(row, name="alpha", former_names=(*row.former_names, row.name),
             worktree=staff.PresentWorktree("natedev", destination)))
 
     def test_review_push_uses_an_explicit_refspec_for_the_move_and_retry(self) -> None:
@@ -6476,7 +6478,7 @@ class UnitRenameTests(UnitRenameFixture):
                         self.assertTrue(all("gamma" in message[1] for message in messages), messages)
                         self.assertTrue(all(message[2] == "agents rename" for message in messages), messages)
                         self.assertIn("folder and branch", result.stdout)
-                        self.assertEqual(staff.by_id(row.id), replace(row, name="gamma"))
+                        self.assertEqual(staff.by_id(row.id), replace(row, name="gamma", former_names=(*row.former_names, row.name)))
                         self.assertEqual(self.git("branch", "--show-current", cwd=folder), original_branch)
                         self.assertEqual((displays.pane, displays.tab), ("gamma", "gamma"))
                         _ = commands[0].communicate(timeout=TEST_HANG_GUARD_SECS)
@@ -6496,7 +6498,7 @@ class UnitRenameTests(UnitRenameFixture):
                             self.assertIn("the pending rename record is invalid", retry.stderr)
                             self.assertIn(str(path), retry.stderr)
                             self.assertNotIn("unchanged", retry.stdout)
-                            self.assertEqual(staff.by_id(row.id), replace(row, name="gamma"))
+                            self.assertEqual(staff.by_id(row.id), replace(row, name="gamma", former_names=(*row.former_names, row.name)))
                             self.assertTrue(folder.is_dir())
                             self.assertFalse(destination.exists())
                             self.assertEqual(self.git("branch", "--show-current", cwd=folder), "feature")
@@ -6511,7 +6513,8 @@ class UnitRenameTests(UnitRenameFixture):
                         self.assertEqual(len(messages), 2)
                     self.assertEqual(staff.snapshot().by_id(row.id), staff.StaffRow(
                         row.id, "unit", "gamma", row.parent, current_session=row.id,
-                        worktree=staff.PresentWorktree("natedev", destination), doc=row.doc, unit_type=staff.UnitDetails("direct")))
+                        worktree=staff.PresentWorktree("natedev", destination), doc=row.doc,
+                        unit_type=staff.UnitDetails("direct"), former_names=(*row.former_names, row.name)))
                     self.assertEqual(staff.snapshot().by_id(worker.id), worker)
                     self.assertEqual(self.git("branch", "--show-current", cwd=destination), final_branch)
                     if followup == "rename again with pending notice":
@@ -6700,7 +6703,7 @@ class FolderRenameTests(ShutdownFolderRenameFixture):
                             result = self.command()
                         self.assertEqual((result.returncode, result.stderr), (0, ""))
                         self.assertEqual(result.stdout.splitlines()[-1], "done")
-                        self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="x",
+                        self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="x", former_names=(self.owner.name,),
                             worktree=staff.PresentWorktree("natedev", destination)))
                         self.assertEqual(self.git("branch", "--show-current", cwd=destination), "cargo-liner-x")
                         self.assertEqual((destination / "kept.txt").read_text(), "Keep this work.\n")
@@ -6749,7 +6752,7 @@ class FolderRenameTests(ShutdownFolderRenameFixture):
             result = self.command()
             self.assertEqual((result.returncode, result.stderr), (0, ""))
             self.assertEqual(result.stdout.splitlines()[-1], "unchanged")
-            self.assertEqual(staff.by_id(renamed.id), replace(self.owner, name="x",
+            self.assertEqual(staff.by_id(renamed.id), replace(self.owner, name="x", former_names=(self.owner.name,),
                 worktree=staff.PresentWorktree("natedev", self.destination)))
             self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "cargo-liner-x")
             before = file_versions(self.root)
@@ -6812,7 +6815,7 @@ class FolderRenameTests(ShutdownFolderRenameFixture):
         self.assertEqual(self.destination, self.home / "rust/cargo-liner-x")
         self.assertTrue(self.destination.is_dir())
         self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "cargo-liner-x")
-        self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="x",
+        self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="x", former_names=(self.owner.name,),
             worktree=staff.PresentWorktree("natedev", self.destination)))
         self.assertFalse((self.home / "worktrees/x").exists())
 
@@ -6834,7 +6837,7 @@ class FolderRenameTests(ShutdownFolderRenameFixture):
         self.assertTrue(self.source.is_dir())
         self.assertFalse(self.destination.exists())
         self.assertEqual(self.git("branch", "--show-current", cwd=self.source), "cargo-liner-x")
-        self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="x"))
+        self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="x", former_names=(self.owner.name,)))
 
 
 @final
@@ -6856,7 +6859,7 @@ class StartupRenameTests(ShutdownFolderRenameFixture):
         result = self.restore_startup_name()
 
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "done\n", ""))
-        self.assertEqual(staff.by_id(self.owner.id), self.owner)
+        self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, former_names=("startup-unit",)))
         self.assertTrue(self.source.is_dir())
         self.assertEqual(self.git("branch", "--show-current", cwd=self.source), "cargo-liner-startup")
         self.assertIsNone(unit_move.pending_rename(self.owner.id))
@@ -6871,7 +6874,7 @@ class StartupRenameTests(ShutdownFolderRenameFixture):
 
         self.assertEqual((result.returncode, result.stdout, result.stderr),
                          (0, "done\n", f"anomaly: folder {folder} does not end with -startup-unit\n"))
-        self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, worktree=location))
+        self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, worktree=location, former_names=("startup-unit",)))
         self.assertTrue(folder.is_dir())
         self.assertEqual(self.git("branch", "--show-current", cwd=folder), "cargo-liner-startup")
         self.assertIsNone(unit_move.pending_rename(self.owner.id))
@@ -6907,4 +6910,5 @@ class UnitRenameSessionsTests(UnitRenameFixture):
         displays.assert_called_once_with("w1:p1", "gamma")
         launches.assert_not_called()
         self.assertEqual(staff.by_id(row.id), replace(
-            row, name="gamma", worktree=staff.PresentWorktree("natedev", self.rust / "claude-demo-gamma")))
+            row, name="gamma", former_names=(row.name,),
+            worktree=staff.PresentWorktree("natedev", self.rust / "claude-demo-gamma")))

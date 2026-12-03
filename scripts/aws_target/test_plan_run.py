@@ -747,14 +747,14 @@ class GatePlanTests(CostFixture):
     def write_gate_configuration(self) -> None:
         _ = conf.path('cloud_gate').write_text(f'''\
 regions={' '.join(self.regions)}
-instance_types=m7a.8xlarge
+instance_types.default=m7a.8xlarge
+instance_types.allowed_for_testing=
 packages=git python3
 credential_file={self.credentials_path}
 hana_gpu_instance_types={GATE_HANA_GPU_TYPE}
 hana_gpu_spot_max_usd_per_hour={json.dumps({GATE_HANA_GPU_TYPE: '0.5'})}
 gpu_size_trial_spot_max_usd_per_hour={json.dumps({GATE_TRIAL_GPU_TYPE: '0.25'})}
 gpu_size_trial_limit_usd=2
-gpu_size_trial_box_extra_usd=0.05
 # whole: 1..
 gpu_size_trial_lifetime_minutes=10
 # range: 1..

@@ -1098,6 +1098,12 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
     def deadline_reply(expired: DeadlineStop = AcquisitionDeadline.LAUNCH) -> wire.Refused:
         if expired is AcquisitionDeadline.UNREACHABLE:
             assert not isinstance(configuration, wire.CleanupTiming)
+            if isinstance(configuration, records.MemoryConfig):
+                from scripts.lib import limit_stops
+
+                work = request.identity.step if isinstance(request, wire.PlacementRequest) else ""
+                limit_stops.record(limit_stops.ConfigLimit("build_admission", "unreachable_limit_seconds"),
+                                   configuration.unreachable_limit_seconds, work or type(request).__name__)
             raise _unreachable(configuration, holds_step=not placement_control)
         return wire.Refused(LAUNCH_WAIT_LIMIT_REASON) if generation_query else refuse(LAUNCH_WAIT_LIMIT_REASON, checker=True)
 
@@ -1299,6 +1305,14 @@ def _acquire(request: AdmissionRequest, on_wait: Callable[[wire.Wait], None],
     if cause is AcquisitionDeadline.LAUNCH:
         return refuse(LAUNCH_WAIT_LIMIT_REASON, checker=True)
     if cause is AcquisitionDeadline.UNREACHABLE:
+        from scripts.build_queue import admission_records as records
+
+        if isinstance(configuration, records.MemoryConfig):
+            from scripts.lib import limit_stops
+
+            work = request.job if isinstance(request, wire.ServiceEstimateRequest) else request.identity.step
+            limit_stops.record(limit_stops.ConfigLimit("build_admission", "unreachable_limit_seconds"),
+                               configuration.unreachable_limit_seconds, work or type(request).__name__)
         raise _unreachable(configuration, holds_step=True)
     if isinstance(cause, _QueueUnreachable):
         raise cause
@@ -2258,6 +2272,7 @@ class ClientArguments(argparse.Namespace):
     kind: str = ""
     source_key: str = ""
     target: str = ""
+    region: str = ""
     run: str = ""
     parent_episode: str = ""
     call_started: float = 0.0
@@ -2395,6 +2410,10 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             routing, selection,
             writes_tree=args.writes_tree)
         constraints = replace(constraints, cargo_folder=cargo_folder)
+        if args.target == "hana-gpu" and args.region:
+            from scripts.aws_target.gate_pin import gate_pin
+
+            constraints = replace(constraints, hana_gpu_region=gate_pin("", args.region).region)
         if args.mac_only and not args.writes_tree:
             constraints = replace(constraints, selection=placement.MacOnlyHost())
         prerequisite = (placement.TokenRequired(placement.TokenReadinessUnchecked())
@@ -2531,6 +2550,7 @@ def main(argv: list[str] | None = None) -> int:
     placement_parser = subcommands.add_parser("place-step")
     for name in ("episode", "repo-root", "package", "kind", "source-key", "target", "session-id", "run", "sidecar", "parent-episode"):
         _ = placement_parser.add_argument("--" + name, default="")
+    _ = placement_parser.add_argument("--region", default="")
     _ = placement_parser.add_argument("--cargo-folder", type=Path)
     _ = placement_parser.add_argument("--pid", type=int, default=os.getppid())
     _ = placement_parser.add_argument("--since", type=float, required=True)

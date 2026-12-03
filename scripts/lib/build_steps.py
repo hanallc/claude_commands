@@ -81,6 +81,25 @@ def verify_command(argv: Sequence[str]) -> VerifyCommand | OtherCommand:
     return VerifyCommand(tuple(program[1]))
 
 
+def shell_function(source: str, name: str) -> str:
+    """Read one function from shell source."""
+    match = re.search(
+        rf"(?ms)^{re.escape(name)}\(\) (?:(?P<brace>\{{)|\()\n.*?^(?(brace)\}}|\))",
+        source,
+    )
+    if match is None:
+        raise AssertionError(f"missing shell function: {name}")
+    return match.group(0)
+
+
+def shell_functions(path: Path, *names: str) -> str:
+    """Return shell functions in the requested dependency order."""
+    if not names:
+        raise ValueError("At least one shell function name is required")
+    source = path.read_text(encoding="utf-8")
+    return "".join(shell_function(source, name) + "\n" for name in names)
+
+
 def command_program(argv: Sequence[str]) -> str:
     """Name the script after interpreter arguments."""
     program = parse_command_program(argv)

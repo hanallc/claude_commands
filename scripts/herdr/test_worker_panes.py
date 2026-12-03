@@ -31,17 +31,20 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import fake_unit_host, staff, test_holds, worker_admission
 from scripts.production.production_doc import EnrolledPaths
 from scripts.herdr import herdr_types
-from scripts.agents import pane_record, restart, stop_resume
+from scripts.agents import member_launch, pane_record, restart, stop_resume
 from scripts.agents.stop_results import SourceReleased
-from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_session, fixture_worker
+from scripts.production.staff_test_support import (
+    StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, fixture_session, fixture_worker,
+)
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import models_registry, process_start, unit_runs
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.message import sessions
+from scripts.message.codex_test_support import write_codex_account
 from scripts.whoami import quota_state
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
-from scripts.accounts import accounts
+from scripts.accounts import accounts, role_map
 from scripts.whoami import agent_accounts
 from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.direct import progress_history
@@ -49,6 +52,7 @@ from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 LAUNCH_PREPARED_AGENT = herdr.launch_prepared_agent
+type LaunchConfiguration = member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff
 
 
 def prepare_recorder_history(path: Path) -> Path:
@@ -156,19 +160,24 @@ class PaneWorld(herdr.Herdr):
         _ = write_config_fixture(config / "codex_daemon.conf", "# range: 0.001..\ntimeout_seconds=1\n"
                           + "agents_slice=app-agents.slice\n")
         _ = write_config_fixture(config / "script_prompts.conf", "# whole: 1..\nmax_records=4096\n")
-        for name in ("detached_runs.conf", "postmaster.conf", "staff.conf", "user_zone.conf"):
+        for name in ("accounts.conf", "detached_runs.conf", "postmaster.conf", "staff.conf", "user_zone.conf"):
             _ = write_config_fixture(config / name)
         _ = write_registry(config / "models.conf")
+        codex_home = Path.home() / ".codex1"
+        notes = Path.home() / "rust/hanadocs/agents"
+        write_codex_account(codex_home, notes, "codex1")
         _ = cast(object, test.enterContext(patch.dict(os.environ, {
             "XDG_STATE_HOME": str(test.root / "state"), "CONF_DIR": str(config),
             "MODELS_CONFIG_PUBLISH": "0",
+            "AGENT_NOTES_DIR": str(notes),
             "HERDR_PROC": str(test.root / "proc"), "HERDR_PLATFORM": "linux",
             "HERDR_PANE_RECORD_DIR": str(test.root / "pane-records"),
-            "CLAUDE_CONFIG_DIR": str(test.root / "claude"), "CODEX_HOME": str(test.root / "codex"),
+            "CLAUDE_CONFIG_DIR": str(test.root / "claude"), "CODEX_HOME": str(codex_home),
             "HERDR_BIN": MISSING_HERDR_BIN, "TMPDIR": str(test.root),
             "UNIT_RUN_DIR": str(test.root / "run"), "ROSTER_RUN_ROOT": str(test.root),
             "SHUTDOWN_STATE_DIR": str(test.root / "shutdown"),
         })))
+        create_staff_launch_claude_account("claude2", "worker-fixture@example.invalid")
         _ = test.enterContext(patch.object(herdr, "herdr_binary", return_value=MISSING_HERDR_BIN))
         _ = test.enterContext(patch.object(herdr, "Herdr", return_value=self))
         _ = test.enterContext(patch.object(herdr, "native_process", side_effect=self.native_process))
@@ -351,7 +360,8 @@ class PaneWorld(herdr.Herdr):
                             prepared: herdr.PreparedAgentEnvironment, kind: str, agent_arguments: list[str],
                             opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *, agent: str,
                             reported_unknown: str = "",
-                            agent_name: str | herdr.AgentNameSource = herdr.AgentNameSource.MEMBER_REFERENCE) -> herdr.AgentLaunched:
+                            agent_name: str | herdr.AgentNameSource = herdr.AgentNameSource.MEMBER_REFERENCE,
+                            configured: LaunchConfiguration = member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
         """Use the real command builder with the private pane transport."""
         server_result = self.result
 
@@ -378,14 +388,15 @@ class PaneWorld(herdr.Herdr):
               patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
               patch.object(herdr, "start_agent", side_effect=start)):
             return LAUNCH_PREPARED_AGENT(name, destination, prepared, kind, agent_arguments, opening, timeout_ms,
-                agent=agent, reported_unknown=reported_unknown, agent_name=agent_name)
+                agent=agent, reported_unknown=reported_unknown, agent_name=agent_name, configured=configured)
 
     def launch(self, name: str, destination: herdr.NewTab | herdr.SplitPane | herdr.ExistingPane,
                prepared: herdr.PreparedAgentEnvironment, kind: str, agent_arguments: list[str],
                opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *, agent: str,
                reported_unknown: str = "",
-               agent_name: str | herdr.AgentNameSource = herdr.AgentNameSource.MEMBER_REFERENCE) -> herdr.AgentLaunched:
-        del name, opening, reported_unknown
+               agent_name: str | herdr.AgentNameSource = herdr.AgentNameSource.MEMBER_REFERENCE,
+               configured: LaunchConfiguration = member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
+        del name, opening, reported_unknown, configured
         if isinstance(destination, herdr.NewTab):
             raise AssertionError("a worker must not create a tab")
         server_name = agent_name if isinstance(agent_name, str) else agent
@@ -592,7 +603,7 @@ class WorkerPaneTests(StaffTestCase):
         _ = self.enterContext(patch.object(restart, "stop_row", side_effect=self.world.stop))
 
     def worker(self, name: str = "impl2", *, family: Literal["claude", "codex"] = "claude") -> staff.StaffRow:
-        backend = staff.ClaudeBackend() if family == "claude" else staff.CodexBackend(self.root / "codex")
+        backend = staff.ClaudeBackend() if family == "claude" else staff.CodexBackend(Path(os.environ["CODEX_HOME"]))
         row = fixture_worker(name, self.parent.id, backend=backend)
         current = staff.native_id(fixture_runtime_id("current-" + name))
         result = staff.update_current_session(row.current_session, current)
@@ -675,9 +686,11 @@ class WorkerPaneTests(StaffTestCase):
                             prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
                             opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *, agent: str,
                             reported_unknown: str = "",
-                            agent_name: str | herdr.AgentNameSource = herdr.AgentNameSource.MEMBER_REFERENCE) -> herdr.AgentLaunched:
+                            agent_name: str | herdr.AgentNameSource = herdr.AgentNameSource.MEMBER_REFERENCE,
+                            configured: LaunchConfiguration = member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
                     result = self.world.launch(session, destination, prepared, kind, arguments, opening, timeout_ms,
-                                               agent=agent, reported_unknown=reported_unknown, agent_name=agent_name)
+                                               agent=agent, reported_unknown=reported_unknown, agent_name=agent_name,
+                                               configured=configured)
                     process = self.world.processes[self.world.foreground[result.pane][0]]
                     identity = process.identity.id
                     self.assertIsNone(staff.snapshot().by_current_session(identity))
@@ -1481,7 +1494,9 @@ class WorkerPaneTests(StaffTestCase):
         row = self.worker(family="codex")
         self.world.add(row, "w1:p1", family="codex")
         self.completed_dispatch(row, "review")
-        source = worker_admission.transcript_source(row, staff.CodexBackend(self.root / "codex"))
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.CodexBackend)
+        source = worker_admission.transcript_source(row, backend)
         transcript = source.read_text()
         observed = self.observation(row)
         assert isinstance(observed, worker_panes.OpenWorker)
@@ -1567,7 +1582,7 @@ class WorkerPaneTests(StaffTestCase):
         self.assertEqual(len(self.world.launches), 1)
         self.assertEqual(self.world.stops, [])
 
-        selected_home = self.root / "selected-claude"
+        selected_home = Path.home() / ".claude2"
         caller = claude_catalog_environment(self.root / "caller-claude", {"opus": "claude-opus-caller-fixture"})
         _ = claude_catalog_environment(selected_home, {"opus": "claude-opus-reuse-fixture"})
         policy = worker_panes.worker_policy(models_registry.LaunchSettings("claude", "opus", "high", ""))
@@ -1596,22 +1611,24 @@ class WorkerPaneTests(StaffTestCase):
             _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": family}})
             launches_before = len(self.world.launches)
             stops_before = self.world.stops.copy()
-            source = self.root / family
-            selected = (accounts.CodexWorkersAccount("codex1", source) if family == "codex"
-                        else accounts.NamedAccount("claude1", source))
-            first = self.start("account-" + family, account=selected)
+            source_label, target_label = (("codex1", "codex2") if family == "codex" else ("claude2", "claude3"))
+            if family == "codex":
+                write_codex_account(Path.home() / ".codex2", Path(os.environ["AGENT_NOTES_DIR"]), "codex2")
+            else:
+                create_staff_launch_claude_account("claude3", "second-worker-fixture@example.invalid")
+            first = self.start("account-" + family)
             assert isinstance(first, worker_panes.OpenWorker)
             self.completed_dispatch(first.row, "impl")
-            for destination in (source, self.root / (family + "2")):
-                with (self.subTest(family=family, destination=destination.name),
-                      patch.object(accounts, "role_account", return_value=accounts.CodexWorkersAccount("codex2", destination)),
-                      patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.NamedAccount("claude2", destination))):
+            for label in (source_label, target_label):
+                destination = Path.home() / f".{label}"
+                with (self.subTest(family=family, destination=label),
+                      role_map.supplied_role_map(self.account_route(label))):
                     result = self.start(first.row.name)
                 assert isinstance(result, worker_panes.OpenWorker)
                 self.assertEqual(result.row.id, first.row.id)
                 self.assertEqual(result.row.current_session, first.row.current_session)
                 self.assertEqual((result.pane, result.terminal), (first.pane, first.terminal))
-                if destination == source:
+                if label == source_label:
                     self.assertEqual(result, first)
                     self.assertEqual(len(self.world.launches), launches_before + 1)
                     self.assertEqual(self.world.stops, stops_before)
@@ -1623,6 +1640,15 @@ class WorkerPaneTests(StaffTestCase):
                     self.assertEqual(self.world.requests[-1][2][key], str(destination))
                     self.assertIn(str(first.row.current_session), self.world.requests[-1][1])
                 self.assertEqual(self.world.closed, [])
+
+    @staticmethod
+    def account_route(label: str) -> role_map.RoleMap:
+        routes = role_map.read_role_map()
+        if label.startswith("codex"):
+            return replace(routes, workers=label)
+        groups = routes.groups.copy()
+        groups["showrunners"] = label
+        return replace(routes, groups=groups)
 
     def test_standalone_start_and_resume_keep_the_recorded_phase_session(self) -> None:
         run = self.run_state()
@@ -1649,8 +1675,10 @@ class WorkerPaneTests(StaffTestCase):
                                          "phase": {"id": "earlier", "instance_id": "earlier-phase"}}}
         write_text_atomic(path, json.dumps(state))
         self.assertTrue(self.world.stop(retained.row, self.world))
-        account = accounts.CodexWorkersAccount("codex2", self.root / "codex2")
-        resumed = self.start(account=account)
+        account = accounts.CodexWorkersAccount("codex2", Path.home() / ".codex2")
+        write_codex_account(account.home, Path(os.environ["AGENT_NOTES_DIR"]), account.label)
+        with role_map.supplied_role_map(replace(role_map.read_role_map(), workers=account.label)):
+            resumed = self.start(account=account)
         assert isinstance(resumed, worker_panes.OpenWorker)
         self.assertEqual((resumed.terminal, resumed.row.current_session), (opened.terminal, opened.row.current_session))
         self.assertEqual(self.world.requests[-1][2].get(key), expected)
@@ -1962,9 +1990,11 @@ class WorkerPaneTests(StaffTestCase):
                             prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
                             opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *, agent: str,
                             reported_unknown: str = "",
-                            agent_name: str | herdr.AgentNameSource = herdr.AgentNameSource.MEMBER_REFERENCE) -> herdr.AgentLaunched:
+                            agent_name: str | herdr.AgentNameSource = herdr.AgentNameSource.MEMBER_REFERENCE,
+                            configured: LaunchConfiguration = member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
                     launched = launch(session, destination, prepared, kind, arguments, opening, timeout_ms,
-                                      agent=agent, reported_unknown=reported_unknown, agent_name=agent_name)
+                                      agent=agent, reported_unknown=reported_unknown, agent_name=agent_name,
+                                      configured=configured)
                     if mode == "cached":
                         _ = scope.enter_context(herdr.observation_snapshot())
                     return launched
@@ -2556,7 +2586,8 @@ class WorkerPaneTests(StaffTestCase):
                             prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
                             opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *,
                             agent: str, agent_name: str | herdr.AgentNameSource,
-                            code: str = "pane_not_found") -> herdr.AgentLaunched:
+                            code: str = "pane_not_found",
+                            configured: LaunchConfiguration = member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
         panes = deepcopy(self.world.locations)
         launches = self.world.launches.copy()
         path = pane_launch.record_directory() / f"{session}.json"
@@ -2569,7 +2600,7 @@ class WorkerPaneTests(StaffTestCase):
               patch.object(pane_launch, "write") as write,
               self.assertRaises(herdr_types.HerdrFailure) as failed):
             _ = LAUNCH_PREPARED_AGENT(session, destination, prepared, kind, arguments, opening, timeout_ms,
-                                     agent=agent, agent_name=agent_name, client=self.world)
+                                     agent=agent, agent_name=agent_name, client=self.world, configured=configured)
         self.assertEqual(split.call_count, 1)
         self.assertEqual(split.call_args.args[:3], ("pane", "split", destination.of_pane))
         label.assert_not_called()
@@ -2594,7 +2625,8 @@ class WorkerPaneTests(StaffTestCase):
             def split(session: str, destination: herdr.NewTab | herdr.SplitPane | herdr.ExistingPane,
                       prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
                       opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *, agent: str,
-                      agent_name: str | herdr.AgentNameSource = herdr.AgentNameSource.MEMBER_REFERENCE) -> herdr.AgentLaunched:
+                      agent_name: str | herdr.AgentNameSource = herdr.AgentNameSource.MEMBER_REFERENCE,
+                      configured: LaunchConfiguration = member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
                 assert isinstance(destination, herdr.SplitPane)
                 attempts.append(destination)
                 if len(attempts) == 1:
@@ -2602,11 +2634,11 @@ class WorkerPaneTests(StaffTestCase):
                     close_anchor()
                     self.assertNotIn(sibling.pane, self.world.locations)
                     return self.failed_native_split(session, destination, prepared, kind, arguments, opening,
-                                                    timeout_ms, agent=agent, agent_name=agent_name)
+                                                    timeout_ms, agent=agent, agent_name=agent_name, configured=configured)
                 self.assertEqual(len(attempts), 2)
                 self.assertEqual(destination, herdr.SplitPane("w1:p0", "right", 0.667, "unit-impl"))
                 return self.world.launch(session, destination, prepared, kind, arguments, opening, timeout_ms,
-                                         agent=agent, agent_name=agent_name)
+                                         agent=agent, agent_name=agent_name, configured=configured)
 
             with patch.object(herdr, "launch_prepared_agent", side_effect=split):
                 return self.start("impl")
@@ -2702,12 +2734,13 @@ class WorkerPaneTests(StaffTestCase):
         def split(session: str, destination: herdr.NewTab | herdr.SplitPane | herdr.ExistingPane,
                   prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
                   opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *, agent: str,
-                  agent_name: str | herdr.AgentNameSource = herdr.AgentNameSource.MEMBER_REFERENCE) -> herdr.AgentLaunched:
+                  agent_name: str | herdr.AgentNameSource = herdr.AgentNameSource.MEMBER_REFERENCE,
+                  configured: LaunchConfiguration = member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
             assert isinstance(destination, herdr.SplitPane)
             attempts.append(destination)
             self.assertLessEqual(len(attempts), len(codes))
             return self.failed_native_split(session, destination, prepared, kind, arguments, opening,
-                timeout_ms, agent=agent, agent_name=agent_name, code=codes[len(attempts) - 1])
+                timeout_ms, agent=agent, agent_name=agent_name, code=codes[len(attempts) - 1], configured=configured)
 
         with patch.object(herdr, "launch_prepared_agent", side_effect=split), redirect_stderr(io.StringIO()):
             result = self.start("failed")
@@ -2826,9 +2859,11 @@ class WorkerPaneTests(StaffTestCase):
                     prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
                     opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *, agent: str,
                     reported_unknown: str = "",
-                    agent_name: str | herdr.AgentNameSource = herdr.AgentNameSource.MEMBER_REFERENCE) -> herdr.AgentLaunched:
+                    agent_name: str | herdr.AgentNameSource = herdr.AgentNameSource.MEMBER_REFERENCE,
+                    configured: LaunchConfiguration = member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
             result = self.world.launch(session, destination, prepared, kind, arguments, opening, timeout_ms,
-                                       agent=agent, reported_unknown=reported_unknown, agent_name=agent_name)
+                                       agent=agent, reported_unknown=reported_unknown, agent_name=agent_name,
+                                       configured=configured)
             process = self.world.processes[self.world.foreground[result.pane][0]]
             entry = pane_launch.launch(result.pane, process.identity.id, str(prepared.directory), prepared.env,
                                        [kind, *arguments], kind=cast(Literal["claude", "codex"], kind))
@@ -3390,11 +3425,11 @@ class WorkerPaneTests(StaffTestCase):
                 else:
                     claude_role.assert_not_called()
 
-    def test_typed_account_selections_reach_their_launch_homes_without_label_resolution(self) -> None:
+    def test_typed_caller_account_selections_do_not_override_configured_launch_homes(self) -> None:
         _ = cast(object, self.enterContext(patch.dict(os.environ, claude_catalog_environment(
             self.root / "caller-claude", {"opus": "claude-opus-caller-fixture"}))))
-        _ = claude_catalog_environment(self.root / ".claude", {"opus": "claude-opus-selected-fixture"})
-        for family in ("codex", "claude"):
+        _ = claude_catalog_environment(Path.home() / ".claude2", {"opus": "claude-opus-selected-fixture"})
+        for family in ("claude", "codex"):
             with self.subTest(family=family):
                 _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": family}})
                 row = self.worker("typed-" + family, family=family)
@@ -3403,7 +3438,8 @@ class WorkerPaneTests(StaffTestCase):
                 destination = self.root / (".codex" if family == "codex" else ".claude")
                 selected = (accounts.CodexWorkersAccount("codex", destination) if family == "codex" else
                             accounts.NamedAccount("claude", destination))
-                with (patch.object(agent_accounts, "codex_account_home", wraps=agent_accounts.codex_account_home) as codex,
+                with (patch.object(accounts, "configured_launch_account",
+                                   wraps=accounts.configured_launch_account) as resolve,
                       patch.object(accounts, "prepare_claude_launch", wraps=accounts.prepare_claude_launch) as claude,
                       patch.object(herdr, "launch_prepared_agent", side_effect=self.world.launch_through_herdr)):
                     result = self.start(row.name, account=selected)
@@ -3412,11 +3448,15 @@ class WorkerPaneTests(StaffTestCase):
                 self.assertEqual(result.row.current_session, row.current_session)
                 self.assertEqual(result.pane, pane)
                 self.assertEqual(self.world.requests[-1][2]["CODEX_HOME" if family == "codex" else
-                                                          "CLAUDE_CONFIG_DIR"], str(destination))
+                                                          "CLAUDE_CONFIG_DIR"],
+                                 str(Path.home() / (".codex1" if family == "codex" else ".claude2")))
                 if family == "claude":
                     arguments = self.world.requests[-1][1]
                     self.assertEqual(arguments[arguments.index("--model") + 1], "claude-opus-selected-fixture")
-                codex.assert_not_called()
+                resolve.assert_called_once()
+                chosen = cast(member_launch.ConfiguredLaunch, resolve.call_args.args[0])
+                self.assertEqual(chosen.account.tool, family)
+                self.assertEqual(chosen.account.label, "codex1" if family == "codex" else "claude2")
                 claude.assert_not_called()
 
     def test_each_family_resumes_on_destination_and_source_accounts_in_the_same_pane(self) -> None:
@@ -3429,7 +3469,8 @@ class WorkerPaneTests(StaffTestCase):
                 closed_before = len(self.world.closed)
                 for label in (family + "2", family + "1"):
                     target = self.root / label
-                    with (patch.object(agent_accounts, "codex_account_home",
+                    with (role_map.supplied_role_map(self.account_route(label)),
+                          patch.object(agent_accounts, "codex_account_home",
                                        return_value=agent_accounts.CodexHomeHoldingLogin(label, target, "fixture-login")),
                           patch.object(accounts, "account_directory_readiness", return_value=accounts.AccountDirectoryReady("fixture-login")),
                           patch.object(accounts, "prepare_claude_launch",
@@ -3474,8 +3515,8 @@ class WorkerPaneTests(StaffTestCase):
         sibling = self.worker("sibling", family="codex")
         selected = staff.update_current_session(selected.current_session, staff.native_id("11111111-1111-4111-8111-111111111111"))
         sibling = staff.update_current_session(sibling.current_session, staff.native_id("11111111-1111-4111-8111-111111112222"))
-        fixture_session(selected.current_session, staff.CodexBackend(self.root / "codex"))
-        fixture_session(sibling.current_session, staff.CodexBackend(self.root / "codex"))
+        fixture_session(selected.current_session, staff.CodexBackend(Path(os.environ["CODEX_HOME"])))
+        fixture_session(sibling.current_session, staff.CodexBackend(Path(os.environ["CODEX_HOME"])))
         self.world.add(selected, "w1:p9", family="codex", label="changed")
         self.world.add(sibling, "w1:p2", family="codex")
         self.completed_dispatch(selected, "impl")
@@ -3778,6 +3819,8 @@ class WorkerPaneTests(StaffTestCase):
             for live, busy, passed in ((False, False, "none"), (True, False, "none"), (True, True, "none"),
                                        (True, False, "stale active"), (True, False, "completed")):
                 with self.subTest(family=family, live=live, busy=busy, passed=passed):
+                    if family == "codex":
+                        self.select_codex_account("codex1")
                     name = f"move-{family}-{live}-{busy}-{passed.replace(' ', '-')}"
                     if live:
                         opened = self.start(name)
@@ -3808,6 +3851,8 @@ class WorkerPaneTests(StaffTestCase):
                     prompts = self.prompts()
                     launches = list(self.world.launches)
                     closed = list(self.world.closed)
+                    if family == "codex":
+                        self.select_codex_account("codex2")
                     with (patch.object(pane_moves, "_request", return_value=common) as request,
                           patch.object(pane_moves, "_confirm") as confirm,
                           patch.object(pane_moves, "_source_account", return_value=family + "1"),
@@ -3854,6 +3899,8 @@ class WorkerPaneTests(StaffTestCase):
         pairs: tuple[tuple[Literal["claude", "codex"], Literal["claude", "codex"]], ...] = (("codex", "claude"), ("claude", "codex"))
         for family, other in pairs:
             with self.subTest(family=family):
+                if family == "codex":
+                    self.select_codex_account("codex1")
                 _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": family}})
                 opened = self.start("keep-" + family)
                 assert isinstance(opened, worker_panes.OpenWorker)
@@ -3863,6 +3910,8 @@ class WorkerPaneTests(StaffTestCase):
                 _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": other}})
                 target = self.root / (family + "2")
                 common = moves.MoveCommon(at="2026-11-13T21:21:24+00:00", tool=family, subject=row.id, move_id=row.name)
+                if family == "codex":
+                    self.select_codex_account("codex2")
                 with (patch.object(pane_moves, "_request", return_value=common),
                       patch.object(pane_moves, "_confirm"),
                       patch.object(stop_resume, "running_on_account",
@@ -3881,6 +3930,11 @@ class WorkerPaneTests(StaffTestCase):
                                  models_registry.launch_settings("direct", "impl", family).model)
                 self.assertEqual(environment["CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"], str(target))
                 self.assertEqual(environment.get("CARGO_BERTH_SESSION_ID"), f"{self.parent.current_session}.phase-earlier")
+
+    @staticmethod
+    def select_codex_account(label: str) -> None:
+        role_map.write_role_map(role_map.RoleMapChange("workers", label, "fixture selection",
+                                                      datetime.now(timezone.utc).isoformat()))
 
     def test_account_move_to_the_current_account_does_nothing(self) -> None:
         from scripts.accounts import pane_moves
@@ -3914,7 +3968,9 @@ class WorkerPaneTests(StaffTestCase):
     def test_account_readiness_failure_keeps_the_stopped_terminal(self) -> None:
         row = self.worker(family="codex")
         self.world.add(row, "w1:p1", live=False)
-        with patch.object(agent_accounts, "codex_account_home", return_value=agent_accounts.CodexSetupHome("codex2", self.root / "codex2")):
+        with (role_map.supplied_role_map(replace(role_map.read_role_map(), workers="codex2")),
+              patch.object(agent_accounts, "codex_account_home",
+                           return_value=agent_accounts.CodexSetupHome("codex2", self.root / "codex2"))):
             result = self.start(account=worker_panes.DestinationWorkerAccount("codex2"))
         self.assertIsInstance(result, worker_panes.StartRefused)
         assert isinstance(result, worker_panes.StartRefused)

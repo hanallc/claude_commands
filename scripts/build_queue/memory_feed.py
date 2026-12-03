@@ -23,6 +23,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, tzinfo
+from decimal import Decimal
 from enum import Enum, auto
 from functools import cached_property, lru_cache
 from pathlib import Path
@@ -48,6 +49,8 @@ from scripts.build_queue import admission_code
 # Preserve the schema check across the imports below.
 ADMISSION_VERSION_AT_IMPORT = admission_code.admission_code_version(installed.code_root / "scripts")
 
+from scripts.aws_target import gate_dispatch, ledger, run_cost
+from scripts.aws_target.config import money
 from scripts.aws_target.daily_limit import OutsideDailyLimit, command_daily_limit
 from scripts.buildlog import aws_costs, charts, cost_actions, index, mac_idle, mac_idle_alert, machine_facts, parse
 from scripts.buildlog.store import host_name, root
@@ -73,7 +76,7 @@ from scripts.lib.build_steps import CommandUnreadable as CommandUnreadable
 from scripts.build_queue.queue_wait import QueueRowName as QueueRowName
 from scripts.build_queue.queue_wait import (SHELLS, NoNamedStep, QueueKind, command_programs,
                                            public_queue_text, recorded_step, verify_value_options)
-from scripts.build_queue.scope_activity import LiveBuildRun, NotServiceSlice, ScopeProcesses
+from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun, NotServiceSlice, ScopeProcesses
 from scripts.build_queue import admission_records, target_availability
 from scripts.build_queue.memory_files import DATA_NAME, PAGE_NAME, PAGE_SOURCE, configured_output_folder
 from scripts.build_targets import target_config
@@ -87,6 +90,7 @@ from scripts.lib import agent_program, code_version, conf, process_start, waits
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.user_zone import user_zone
+from scripts.mac_test import claim_state
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.review_links import console_theme, page_frame, review_link
 from scripts.review_links import staff_names
@@ -316,6 +320,25 @@ def _page_action_button(action: str, icon: str, label: str, dialog_id: str) -> s
             + page_frame.icon_svg(icon) + '</button>')
 
 
+class RunningTableRule(TypedDict):
+    kinds: tuple[str, ...]
+    flags: dict[str, tuple[str, ...]]
+
+
+RUNNING_TABLE_RULE: RunningTableRule = {
+    "kinds": ("cloud", "mac-build", "mac-unavailable"),
+    "flags": {"guest_run": (), "guest_unconfirmed": (), "scaler_run": (),
+              "assignment_target": (), "queued": ("ci",)},
+}
+
+
+def shown_in_running_table(row: Mapping[str, object]) -> bool:
+    return row.get("kind") in RUNNING_TABLE_RULE["kinds"] or any(
+        row.get(flag) and not any(row.get(exclusion) for exclusion in exclusions)
+        for flag, exclusions in RUNNING_TABLE_RULE["flags"].items()
+    )
+
+
 def page_document(interval_seconds: float) -> str:
     """Fill the Builds page template: the frame, the section buttons and dialogs, and the refresh interval."""
     source = console_theme.with_theme(PAGE_SOURCE.read_text(encoding="utf-8"))
@@ -328,6 +351,7 @@ def page_document(interval_seconds: float) -> str:
     page = (page_frame.template(source, "Builds", "builds")
             .replace("__BUILDS_PAGE_ACTIONS__", actions).replace("__BUILDS_PAGE_DIALOGS__", dialogs)
             .replace("__BUILD_LIMIT_ICONS__", json.dumps(build_limit_icons()))
+            .replace("__RUNNING_TABLE_RULE__", json.dumps(RUNNING_TABLE_RULE))
             .replace("__MEMORY_FEED_INTERVAL_SECONDS__", json.dumps(interval_seconds)))
     # The Kill send uses the console held send, so the page needs heldFetch even with no New item dialog.
     held_send = f'<script>{page_frame.HELD_SEND_SCRIPT}</script>'
@@ -619,6 +643,23 @@ class ScalerRun(TypedDict):
     target: str
 
 
+class RunningSpotPrice(TypedDict):
+    usd_per_hour: str
+    source: str
+    zone: str
+
+
+class RunningLaunch(TypedDict):
+    launch_id: str
+    elapsed_seconds: NotRequired[float]
+
+
+class RunningMachineFields(TypedDict):
+    machine_name: NotRequired[str]
+    launch: NotRequired[RunningLaunch]
+    spot_price: NotRequired[RunningSpotPrice]
+
+
 class RowQueueNotes(CallNotes):
     caller: NotRequired[str]
     owner_text: NotRequired[str]
@@ -665,6 +706,223 @@ class PageOwnerLabels(TypedDict):
 LOCAL_TARGET = "natedev"
 MAC_TARGET = "mac"
 TARGET_WORDS = {MAC_TARGET: "Mac"}
+
+
+@dataclass(frozen=True)
+class AdmissionStateUnavailable:
+    """The saved queue assignments are unavailable."""
+
+
+@lru_cache(maxsize=1)
+def running_cost_state(admission: Path, _stamp: conf.ConfigurationStamp
+                       ) -> admission_service.ServiceState | AdmissionStateUnavailable:
+    """Read the saved assignments for this version of the queue state."""
+    try:
+        return admission_service.read_state(admission)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return AdmissionStateUnavailable()
+
+
+@lru_cache(maxsize=1)
+def running_cost_bookings(directory: Path, _stamp: conf.ConfigurationStamp) -> tuple[ledger.GateReservation, ...]:
+    """Read running bookings for this version of the cost ledger."""
+    return tuple(row for row in ledger.CostLedger(directory).read_snapshot().gate_reservations
+                 if isinstance(row.state, ledger.GateRunning))
+
+
+@dataclass(frozen=True)
+class RunningAwsPrices:
+    """Read machine and price evidence for one queue reading."""
+    admission: Path
+    now: float
+    read_at: float
+
+    @cached_property
+    def state(self) -> admission_service.ServiceState | AdmissionStateUnavailable:
+        stamp = conf.file_stamp(self.admission / "state.json")
+        if not isinstance(stamp, conf.ConfigurationStamp):
+            return AdmissionStateUnavailable()
+        return running_cost_state(self.admission, stamp)
+
+    @cached_property
+    def directory(self) -> Path:
+        return target_config.ssh_target_state_directory("aws").resolve()
+
+    @cached_property
+    def bookings(self) -> tuple[ledger.GateReservation, ...]:
+        stamp = conf.file_stamp(ledger.CostLedger(self.directory).path)
+        if not isinstance(stamp, conf.ConfigurationStamp):
+            return ()
+        try:
+            return running_cost_bookings(self.directory, stamp)
+        except (OSError, ValueError, RecursionError):
+            return ()
+
+    def assignment(self, step: admission_records.RunningStep, target: str,
+                   provider: Literal["scaler", "ssh"]) -> admission_records.SavedPlacementAssignment | None:
+        run = step.owner_run
+        if not isinstance(run, LiveBuildRun) or not isinstance(state := self.state, admission_service.ServiceState):
+            return None
+        owner = wire.RunIdentity(run.pid, run.start_time)
+        matches: list[admission_records.SavedPlacementAssignment] = []
+        for episode, key in state.current_assignments.items():
+            saved = state.assignments[key]
+            request = state.placement_requests.get(episode)
+            destination = saved.assignment.destination
+            # The consumed time rejects a queue view from an earlier assignment of the same run.
+            if (request is not None and request.run == owner and destination.provider == provider
+                    and destination.target == target and destination.host == step.assignment_host
+                    and (request.identity.session_id or claim_state.session_id(request.constraints.session)) == step.session_id
+                    and (request.identity.step or request.profile.step) == step.step
+                    and (request.identity.folder or request.profile.worktree) == step.folder
+                    and isinstance(saved.permission, placement.PermissionConsumed)
+                    and saved.permission.consumed_at == step.started_at):
+                matches.append(saved)
+        return matches[0] if len(matches) == 1 else None
+
+    def scaler(self, step: admission_records.RunningStep, target: str) -> RunningMachineFields:
+        saved = self.assignment(step, target, "scaler")
+        if saved is None:
+            return {}
+        claim = placement.assigned_claim_reference(saved.assignment)
+        journal = gate_dispatch.GateDispatchJournal(self.admission / f"aws-gate-{claim.claim_id}.json")
+        try:
+            dispatch = journal.read()
+        except (OSError, ValueError, KeyError, TypeError):
+            return {}
+        if (dispatch.state != "prelaunch" or dispatch.binding.claim != claim
+                or dispatch.holder != saved.holder or not dispatch.folders):
+            return {}
+        return self.launched(dispatch.folders[-1], dispatch.binding.directory)
+
+    def gpu(self, step: admission_records.RunningStep) -> RunningMachineFields:
+        saved = self.assignment(step, "hana-gpu", "ssh")
+        if saved is None:
+            return {}
+        from scripts.aws_target import gpu_size_trial
+
+        claim = placement.assigned_claim_reference(saved.assignment)
+        trial = gpu_size_trial.trial_root() / claim.claim_id
+        fallback: ledger.GateReservation | None = None
+        try:
+            online_path = trial / "online.json"
+            if online_path.is_file():
+                online = gpu_size_trial.read_json(online_path)
+                size, = gpu_size_trial.string_list(online.get("types"))
+                if online.get("trial") != claim.claim_id:
+                    return {}
+                attempt = gpu_size_trial.online_gpu_attempt_id(online, size)
+            else:
+                fallback, = (row for row in self.bookings if isinstance(row.trial, ledger.GateTrialBudget)
+                             and row.trial.trial_id == claim.claim_id)
+                size, attempt = fallback.instance_type, fallback.attempt
+            if Path(size).name != size or size in ("", ".."):
+                return {}
+            box = gpu_size_trial.gpu_box(trial, claim.claim_id, size, attempt)
+            request = gpu_size_trial.read_json(box / "request.json")
+            fields: RunningMachineFields = {"machine_name": ledger.text(request, "instance_type")}
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            return {}
+        try:
+            launch = gpu_size_trial.read_json(box / "launch.json")
+            region = ledger.text(launch, "region")
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            return fields if fallback is None else {}
+        instance = launch.get("instance")
+        if fallback is not None:
+            if (request.get("attempt") != fallback.attempt or fields["machine_name"] != fallback.instance_type
+                    or region != fallback.region or not isinstance(fallback.state, ledger.GateRunning)
+                    or instance and instance != fallback.state.instance_id):
+                return {}
+            instance = fallback.state.instance_id
+        if not isinstance(instance, str) or not instance:
+            instance = next((row.state.instance_id for row in self.bookings
+                if isinstance(row.state, ledger.GateRunning) and row.attempt == request.get("attempt")
+                and row.region == region and isinstance(row.trial, ledger.GateTrialBudget)
+                and row.trial.trial_id == claim.claim_id), "")
+        if instance:
+            fields["launch"] = self.launch_timing(region, instance, launch.get("launched_at"))
+        try:
+            price = ledger.mapping(launch.get("spot_price"))
+            rate = money(str(price.get("usd_per_hour")))
+            zone = ledger.text(price, "zone")
+        except (ValueError, ArithmeticError):
+            return fields
+        fields["spot_price"] = {"usd_per_hour": format(rate.normalize(), "f"),
+                                "source": ledger.SAVED_SPOT_PRICE, "zone": zone}
+        return fields
+
+    def legacy(self, cloud: wire.CloudRow) -> RunningMachineFields:
+        if not isinstance(state := self.state, admission_service.ServiceState):
+            return {}
+        sidecars = {row.sidecar for row in state.reservations.values()
+                    if isinstance(row.place, wire.CloudPlace) and row.owner == cloud.owner and row.sidecar}
+        if len(sidecars) != 1:
+            return {}
+        workers: list[tuple[Path, str]] = []
+        for row in self.bookings:
+            if (row.placement_claim or not isinstance(row.owner, ledger.GateWorkerOwner)
+                    or not isinstance(row.state, ledger.GateRunning)):
+                continue
+            argv = live_process_arguments(PROC / str(row.owner.pid), row.owner.start)
+            if not isinstance(argv, list) or "--sidecar" not in argv or "--worker" not in argv:
+                continue
+            sidecar = argv[argv.index("--sidecar") + 1:][:1]
+            folder = argv[argv.index("--worker") + 1:][:1]
+            if sidecar and sidecar[0] in sidecars and folder == [row.owner.folder]:
+                workers.append((Path(row.owner.folder), row.state.instance_id))
+        if len(workers) != 1:
+            return {}
+        folder, instance = workers[0]
+        return self.launched(folder, self.directory, expected_instance=instance)
+
+    def launched(self, folder: Path, directory: Path, *, expected_instance: str = "") -> RunningMachineFields:
+        try:
+            outcome_path = folder / "outcome.json"
+            if outcome_path.is_file():
+                outcome = ledger.mapping(cast(object, json.loads(outcome_path.read_text())))
+                if outcome.get("status") != "pending":
+                    return {}
+            launch = ledger.mapping(cast(object, json.loads((folder / "launch.json").read_text())))
+            instance = ledger.text(launch, "instance")
+            if not instance or expected_instance and expected_instance != instance:
+                return {}
+            size = ledger.text(ledger.mapping(launch["arguments"]), "InstanceType")
+            region, zone = ledger.text(launch, "region"), ledger.text(launch, "zone")
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            return {}
+        fields: RunningMachineFields = {"machine_name": size} if size else {}
+        if not region:
+            return fields
+        fields["launch"] = self.launch_timing(region, instance, launch.get("launched_at"))
+        rate = self.zone_prices(directory).get((region, size, zone))
+        if rate is not None:
+            fields["spot_price"] = {"usd_per_hour": format(rate.normalize(), "f"),
+                                    "source": ledger.SAVED_SPOT_PRICE, "zone": zone}
+        return fields
+
+    def launch_timing(self, region: str, instance: str, launched_at: object) -> RunningLaunch:
+        launch_id = hashlib.sha256(f"{region}:{instance}".encode()).hexdigest()[:24]
+        timing: RunningLaunch = {"launch_id": launch_id}
+        if isinstance(launched_at, (int, float)) and not isinstance(launched_at, bool) and 0 < launched_at < float("inf"):
+            if launched_at <= self.now + self.launch_clock_tolerance:
+                timing["elapsed_seconds"] = self.read_at - min(self.read_at, launched_at)
+        return timing
+
+    @cached_property
+    def launch_clock_tolerance(self) -> int:
+        return conf.read_or_repository("build_queue").whole("aws_launch_clock_tolerance_seconds")
+
+    @cached_property
+    def max_price_age(self) -> int:
+        return conf.read_or_repository("aws_target").whole("price_max_age_seconds")
+
+    @lru_cache(maxsize=1)
+    def zone_prices(self, directory: Path) -> dict[tuple[str, str, str], Decimal]:
+        try:
+            return run_cost.current_zone_prices(directory, self.now, self.max_price_age)
+        except (OSError, ValueError, KeyError):
+            return {}
 
 
 @dataclass(frozen=True)
@@ -1014,9 +1272,13 @@ class CpuUse(TypedDict):
 
 
 class CpuShare(TypedDict):
-    """The percent of its whole machine's CPU that a running row uses now, and the mean over the run when known."""
+    """The latest percent of machine CPU and the run mean, when available."""
     now: float
     average: NotRequired[float]
+
+
+def box_cpu_share(cpu: remote_use.BoxCpu) -> CpuShare:
+    return {"now": cpu.now, "average": cpu.average}
 
 
 class MachineRun(TypedDict):
@@ -1027,7 +1289,9 @@ class MachineRun(TypedDict):
     aws_ended: bool
 
 
-class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField):
+class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField, RunningMachineFields):
+    assignment_target: NotRequired[str]
+    preparation_target: NotRequired[str]
     run_key: NotRequired[str]
     machine_runs: NotRequired[list[MachineRun]]
     kill_ref: NotRequired[str]
@@ -1083,6 +1347,12 @@ def job_step(job: StepJobReading, step: str) -> str:
     return job.step if isinstance(job, StepJob) else step
 
 
+def assignment_job_name(step: admission_records.RunningStep, job: StepJobReading, names: StepNames) -> str:
+    if step.assignment_target and step.project and isinstance(job, StepJob):
+        return f"{step.project} · {names.shown(job.step)}"
+    return ""
+
+
 CARGO_STEP_ALIASES = {"b": "build", "c": "check", "d": "doc", "r": "run", "t": "test", "cargo-nextest": "nextest"}
 
 
@@ -1107,6 +1377,8 @@ def job_notes(job: StepJobReading, names: StepNames, *, step: str = "",
         described = StepJob(verb if verb == "cargo" else f"cargo-{verb}" if verb else kind)
 
     about = names.about(described)
+    if not about and isinstance(verify, admission_records.VerifyCall) and described.step == verify.verb:
+        about = names.about(StepJob(f"verify-{verify.verb}"))
     if not about and described.step != fallback:
         about = names.about(StepJob(fallback))
     if not about:
@@ -1316,10 +1588,12 @@ class TooltipOwnerOverride(TypedDict):
     step_is_unit: NotRequired[Literal[True]]
 
 
-class MacBuildRow(RowQueueNotes, NamedQueueRow, RunFolderField):
+class MacBuildRow(RowQueueNotes, NamedQueueRow, RunFolderField, RunningMachineFields):
     kind: Literal["mac-build"]
+    kill_ref: NotRequired[str]
     row_owner: QueueRowName
     cpu: NotRequired[CpuUse]
+    cpu_share: NotRequired[CpuShare]
     row_step: str
     repository: str
     gate_label: str
@@ -1336,7 +1610,7 @@ class MacBuildRow(RowQueueNotes, NamedQueueRow, RunFolderField):
     vcpus: int | queue_view.MacJobsUnavailable
 
 
-class MacReadingUnavailableRow(RowQueueNotes, NamedQueueRow):
+class MacReadingUnavailableRow(RowQueueNotes, NamedQueueRow, RunningMachineFields):
     kind: Literal["mac-unavailable"]
     unit: Literal["—"]
     pid: admission_records.PidNotRecorded
@@ -1371,7 +1645,7 @@ class CloudWorkRow(RowQueueNotes, NamedQueueRow):
     outside_daily_limit: NotRequired[str]
 
 
-class CloudRunRow(CloudWorkRow, RunFolderField):
+class CloudRunRow(CloudWorkRow, RunFolderField, RunningMachineFields):
     started_at: float
 
 
@@ -1996,6 +2270,8 @@ def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading
             row["because_parts"] = placement_notes["because_parts"]
     if isinstance(build.cpu_seconds, float):
         row["cpu"] = {"seconds": build.cpu_seconds}
+    if isinstance(cpu := reading.cpu.share_for(build.pid, build.started_at), remote_use.BoxCpu):
+        row["cpu_share"] = box_cpu_share(cpu)
     return row
 
 
@@ -3916,6 +4192,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     admission = root() / "admission"
     with codec.snapshot_staff(staff_display.members):
         published = queue_snapshot.read_view_snapshot(admission)
+    aws_prices = RunningAwsPrices(admission, time.time(), published.written_at)
     parsed = published.reading
     admission_records.warn_configuration_diagnostics(parsed.diagnostics)
     explanation = parsed.explanation
@@ -4051,11 +4328,13 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                   for slot in sorted((gate.between_steps(state) for state in explanation.decided_from.slots
                                       if gate.slot_in_force(state, explanation.now)),
                                      key=lambda slot: (slot.expires_at, slot.reservation))}
+    held_run_rows: dict[str, RunRow] = {}
     walk: list[RunRow] = []
     cpu_records = local_cpu_records()
     step_seconds: dict[str, float] = {}
     step_rows: dict[str, RunRow] = {}
     for hold in captured.runs:
+        preparation_target = ""
         running = by_owner.get(hold.memory.owner)
         if running is None:
             step = None
@@ -4085,6 +4364,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             reservation_caller = reservation.get("queue_waiter", {}).get("session_name", reservation.get("session_name", ""))
             owner = step_page_owner(step, labels, ci_runners, members, machine, ci_label=ci_label,
                                     reservation_caller=reservation_caller)
+            preparation_target = step.assignment_target
             shown = replace(step, step=job_step(job, step.step), unit=owner.labels.unit)
             named = local_step_name(shown, owner, names, labels, ci_label, job)
             if isinstance(named, NoNamedStep):
@@ -4098,8 +4378,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         row_labels = queue_row_labels(title_step, display_name, unit=owner.unit, ci_label=ci_label, caller=owner.caller)
         step_host = admission_records.execution_host(step, machine) if step is not None else machine
         step_home = run_homes.get(step_host, "")
+        run_key = hashlib.sha256(hold.memory.owner.encode()).hexdigest()[:24]
         walk.append({**row_labels,
-                     "run_key": hashlib.sha256(hold.memory.owner.encode()).hexdigest()[:24],
+                     "run_key": run_key,
                      "name_parts": parts if staff_names.parts_text(parts) == display_name else staff_names.text_parts(display_name),
                      **owner.fields(ci_label=ci_label), "between_steps": step is None,
                      "state": "", "pid": pid, "detail": detail, "used": use,
@@ -4115,6 +4396,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                      **(local_call_notes(step) if step is not None else CallNotes()),
                      **(job_notes(job, names, step=step.step, verify=step.verify, ci=bool(ci_label))
                         if step is not None else job_notes(job, names, kind="between-steps"))})
+        if preparation_target:
+            walk[-1]["preparation_target"] = preparation_target
         if (cpu_records is not None and step is not None and step_host == machine
                 and (cpu := step_cpu_use(step, cpu_records)) is not None):
             walk[-1]["cpu"] = cpu
@@ -4135,6 +4418,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
               and (reference := between_steps_kill_reference(
                   held.run, kill_action.staff_session(members.members, held.identity.staff_id)))):
             walk[-1]["kill_ref"] = reference
+        if step is None:
+            held_run_rows[hold.memory.owner] = walk[-1]
         if program_memory is not None:
             trace_rows.append((hold.memory.owner, walk[-1]["started_at"]))
     if program_memory is not None:
@@ -4147,6 +4432,18 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     # One run has one row: a run that shows through its hold or its step needs no scope row (List 718).
     run_rows = {row["pid"] for row in walk if isinstance(row["pid"], int)}
     remote_groups: set[str] = set()
+    hidden_hold_keys: set[str] = set()
+
+    def replace_hold_with_remote_row(run: LiveBuildRun | NoLiveBuildRun, row: RunRow | MacBuildRow) -> None:
+        if not isinstance(run, LiveBuildRun):
+            return
+        held = held_run_rows.get(admission_records.run_owner(run.pid, run.start_time))
+        if held is None or (key := held.get("run_key")) is None:
+            return
+        hidden_hold_keys.add(key)
+        if "kill_ref" not in row and (reference := held.get("kill_ref")):
+            row["kill_ref"] = reference
+
     guest_placements: set[str] = set()
     guest_start_limit_seconds: float | None = None
     memory_now = time.time()
@@ -4171,10 +4468,14 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             if key in remote_groups:
                 continue
             job = NotGateStep() if guest_gate and not isinstance(step.job, StepJob) else local_job(step)
+            remote_job_title = ""
             if guest_gate:
                 guest_labels = replace(identity, unit=step.unit or identity.unit)
                 owner = replace(owner, labels=guest_labels, unit=staff_unit(guest_labels))
                 shown_step = replace(shown_step, step=job_step(job, step.step), unit=guest_labels.unit)
+            elif scaler is None and not step.mac_placement and (job_name := assignment_job_name(step, job, names)):
+                remote_job_title = job_name
+                shown_step = replace(shown_step, what=job_name)
             named = local_step_name(shown_step, owner, names, labels, "",
                                     job if guest_gate or step.gate_targets is not None else NotGateStep())
             if isinstance(named, NoNamedStep):
@@ -4193,7 +4494,10 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             elif (not guest_gate and isinstance(step.remote_use, remote_use.RemoteUse)
                   and isinstance(step.remote_use.vcpus, int)):
                 row_vcpus = step.remote_use.vcpus
-            remote_row: RunRow = {**queue_row_labels(named.title, named.name, unit=owner.unit, caller=owner.caller),
+            row_labels = queue_row_labels(named.title, named.name, unit=owner.unit, caller=owner.caller)
+            if remote_job_title and not row_labels["title"]["unit"]:
+                row_labels["title"]["step"] = named.title
+            remote_row: RunRow = {**row_labels,
                 "name_parts": named.parts if staff_names.parts_text(named.parts) == named.name else staff_names.text_parts(named.name),
                 **owner.fields(),
                 "state": ("running" if guest_gate or scaler is not None
@@ -4225,15 +4529,18 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                         and admission_records.guest_memory_fresh(sample.read_at, memory_now)):
                     remote_row["used"] = gib(sample.resident_bytes)
                     remote_row["read_at"] = sample.read_at
+                    if isinstance(sample.cpu, remote_use.BoxCpu):
+                        remote_row["cpu_share"] = box_cpu_share(sample.cpu)
                 if step.mac_placement:
                     guest_placements.add(step.mac_placement)
             elif scaler is not None:
                 remote_row["scaler_run"] = scaler
+                remote_row.update(aws_prices.scaler(step, scaler["target"]))
                 if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.used, int):
                     remote_row["read_at"] = step.remote_use.at
                 if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(box_cpu := step.remote_use.cpu,
                                                                                   remote_use.BoxCpu):
-                    remote_row["cpu_share"] = {"now": box_cpu.now, "average": box_cpu.average}
+                    remote_row["cpu_share"] = box_cpu_share(box_cpu)
                 if placed is None:
                     scaler_only = RunsOn((scaler["target"],))
                     remote_row["runs_on"] = scaler_only.text()
@@ -4244,8 +4551,16 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     guest_start_limit_seconds = TRANSFER_ALLOWANCE_SECONDS + report_timeout
                 deadline = step.started_at + guest_start_limit_seconds
                 remote_row["guest_unconfirmed"] = "starting" if published.written_at < deadline else "not confirmed"
+            elif not step.mac_placement and (step.started_at > 0
+                    or isinstance(step.execution, execution_identity.ObservedExecution)):
+                remote_row["assignment_target"] = step.assignment_target or step.assignment_host
+                if remote_row["machine"] == "hana-gpu":
+                    remote_row.update(aws_prices.gpu(step))
             if reference := gate_kill_reference(step):
                 remote_row["kill_ref"] = reference
+            if (remote_row.get("guest_run") or remote_row.get("guest_unconfirmed")
+                    or remote_row.get("scaler_run") or remote_row.get("assignment_target")):
+                replace_hold_with_remote_row(step.owner_run, remote_row)
             walk.append(remote_row)
             continue
         if isinstance(memory, admission_records.UnownedSliceMemory):
@@ -4439,6 +4754,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                                    verify_source_missing=verify_source_missing,
                                    tooltip_owner=members.placement_tooltip_owner(placed) if placed is not None else None)
             work_rows.append(mac_row)
+            if placed is not None:
+                replace_hold_with_remote_row(placed.owner_run, mac_row)
+    # The held slot still contributes to memory totals (List 718).
+    work_rows = [row for row in work_rows
+                 if not row.get("between_steps") or row.get("run_key") not in hidden_hold_keys]
     work_rows.sort(key=lambda row: row["started_at"])
     model = queue_view.QueueModel(parsed, labels, names=names)
     limit_cloud_names: dict[wire.Owner, str] = {}
@@ -4524,7 +4844,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     "runs_on": CLOUD_RUNS_ON, "because": gate_reasons or "natedev when AWS cannot start", "targets": ["aws"]}
             else:
                 work_rows.append({**values, "started_at": cloud.started_at or cloud.since,
-                                  "run_folder": RunFolderNotReported()})
+                                  "run_folder": RunFolderNotReported(), **aws_prices.legacy(cloud)})
         work_rows.sort(key=lambda row: row["started_at"])
     visible_waits = limits_view.visible_waits(model, {place: row["name"] for place, row in waiters.items()},
                                               {owner: row["name"] for owner, row in cloud_waiters.items()})
@@ -4566,6 +4886,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         wait_row["key"] = step_key(wait_row)
     for running_row in work_rows:
         running_row["key"] = step_key(running_row)
+        if "machine_name" not in running_row and shown_in_running_table(running_row):
+            host_label = running_row.get("machine") or LOCAL_TARGET
+            running_row["machine_name"] = {
+                MAC_TARGET: "Mac", MAC_LINUX_TARGET: "Mac", "aws": "AWS", "claude-aws": "AWS",
+            }.get(host_label, host_label)
     pressure = explanation.decided_from.pressure
     policy = explanation.policy.pressure
     # Without the recorded builds and CI swap, the page reads host swap now instead of failing.
@@ -4756,6 +5081,7 @@ def main(argv: Sequence[str]) -> int:
                             and not admission_records.guest_memory_fresh(row["read_at"], payload["error_at"])):
                         expired: RunRow = {**row, "used": admission_records.RunUseUnavailable("remote memory is unavailable")}
                         _ = expired.pop("read_at")
+                        _ = expired.pop("cpu_share", None)
                         payload["walk"][index] = expired
         write_text_atomic(target, page_json(payload), new_file_mode=0o644)
         if args.once:

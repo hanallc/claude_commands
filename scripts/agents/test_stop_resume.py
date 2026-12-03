@@ -41,7 +41,7 @@ from scripts.accounts import accounts, moves, role_map, worker_names
 from scripts.accounts.move_test_support import write_claude_move_credentials
 from scripts.whoami import account, agent_accounts, quota_state, usage_store
 from scripts.whoami.account_test_support import write_codex_auth
-from scripts.agents import (code_mode, member_account, producer_creation, producer_transfer, restart,
+from scripts.agents import (code_mode, member_account, member_launch, producer_creation, producer_transfer, restart,
                             restart_support, shutdown_record, stop_resume, stop_results)
 from scripts.lib import (agent_program, atomic_file, autocompact, conf, limit_stops, lock_holder, models_registry, operation_deadline,
                          process_start, process_stop, unit_runs)
@@ -55,7 +55,11 @@ from scripts.agents.stop_results import SourceReleased, SourceReleaseUnknown
 from scripts.agents.launch_names import LaunchNames
 from scripts.production import showrunners, staff, staff_sources, stall_watch, worker_admission
 from scripts.lib.resume_message import ClaudeChildResume
-from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_worker, fixture_runtime_id, isolated_staff_file
+from scripts.production.staff_test_support import (
+    StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_worker, fixture_runtime_id,
+    isolated_staff_file, write_staff_launch_accounts,
+)
+from scripts.message.codex_test_support import write_codex_account
 from scripts.usage import agents_log
 from scripts.herdr import herdr, pane_launch
 from scripts.worktree import worktree_links
@@ -92,7 +96,7 @@ class ProducerAdmissionWorld:
         self.kind: Literal["claude", "codex"] = kind
         self.identity: str = fixture_runtime_id("first-producer-" + kind)
         self.folder: Path = case.root / "producer-documents/dwight"
-        self.home: Path = case.root / (".claude3" if kind == "claude" else ".codex3")
+        self.home: Path = case.root / (".claude3" if kind == "claude" else ".codex1")
         self.arguments: list[list[str]] = []
         self.started_panes: list[str] = []
         self.openings: list[herdr.OpeningPrompt | herdr.NoOpeningPrompt] = []
@@ -144,6 +148,8 @@ def producer_first_fixture(kind: Literal["claude", "codex"]) -> Generator[Produc
     try:
         case.setUp()
         world = ProducerAdmissionWorld(case, kind)
+        if kind == "codex":
+            write_codex_account(world.home, case.root / "notes", "codex1")
         staff_configuration = case.root / "configuration/staff.conf"
         _ = write_config_fixture(staff_configuration, f"producer_folder_root={world.folder.parent}\n")
         configuration = case.root / "configuration/models.conf"
@@ -193,7 +199,7 @@ def producer_first_fixture(kind: Literal["claude", "codex"]) -> Generator[Produc
 
         def role_account(role: str) -> accounts.AccountSelection:
             return (accounts.NamedAccount("claude3", world.home) if role == "producer" else
-                    accounts.CodexWorkersAccount("codex3", world.home))
+                    accounts.CodexWorkersAccount(world.home.name.removeprefix("."), world.home))
 
         def conversation(identity: str, family: str = "", *, codex: herdr.CodexConversations | None = None
                          ) -> herdr.LiveConversation | herdr.StoppedConversation:
@@ -892,11 +898,10 @@ class StopResumeTests(unittest.TestCase):
             self.assertEqual(staff.initial_snapshot().rows, ())
             self.assertEqual(world.environment["CLAUDE_CONFIG_DIR"], str(world.home))
             target = world.case.root / ".claude4"
-            with patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude4", target)) as select:
-                result = stop_resume.resume("dwight")
+            world.case.select_launch_account("producers", "claude4")
+            result = stop_resume.resume("dwight")
             self.assertIsInstance(result, stop_resume.ClaudeUp, result)
             assert isinstance(result, stop_resume.ClaudeUp)
-            select.assert_called_once_with("producer")
             self.assertEqual((result.session_id, result.pane_id, result.account), (world.identity, "w1:p3", "claude4"))
             self.assertEqual(world.environment["CLAUDE_CONFIG_DIR"], str(target))
             self.assertEqual(staff.initial_snapshot().rows[0].home, staff.SessionHome(target))
@@ -1465,6 +1470,8 @@ class StopResumeTests(unittest.TestCase):
 
     def test_resume_uses_the_group_account_unless_the_target_is_explicit(self) -> None:
         identity = staff.StaffId(self.entry["session_id"])
+        for group in role_map.CLAUDE_GROUPS:
+            self.select_launch_account(group, "claude4")
         for kind in ("unit", "showrunner", "producer", "missing"):
             for target in (None, "claude3"):
                 with self.subTest(kind=kind, target=target):
@@ -1488,9 +1495,8 @@ class StopResumeTests(unittest.TestCase):
                         self.assertEqual(str(cast(staff.SessionHome, pane_launch.config_home(entry)).path), str(self.root / f".{expected}"))
                     else:
                         self.assertNotIn("config_dir", entry)
-                    if target is None:
-                        role = kind if kind in ("unit", "showrunner", "producer") else "unit"
-                        selection.assert_called_once_with(role)
+                    if target is None and kind == "missing":
+                        selection.assert_called_once_with("unit")
                     else:
                         selection.assert_not_called()
 
@@ -1780,14 +1786,13 @@ class StopResumeTests(unittest.TestCase):
         identity = staff.StaffId(self.entry["session_id"])
         row = staff.StaffRow(identity, "showrunner", "alpha", staff.STAFF_ROOT, current_session=identity, worktree=staff.PresentWorktree(remote.local_machine(), self.root))
         self.client.rows.clear()
+        self.select_launch_account("showrunners", "claude4")
         with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
-              patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude4", self.root / ".claude4")) as role,
               patch.object(self.client, "open_tab", return_value="w1:p3"),
               patch.object(self.client, "tab_sessions", return_value=[herdr.TabSession("w1:p3", "alpha", "w1", "")]),
               patch.object(stop_resume, "_start_session", return_value=sessions.LiveSessionProcess(456)) as start):
             result = stop_resume.resume("alpha")
         self.assertIsInstance(result, stop_resume.ClaudeUp)
-        role.assert_called_once_with("showrunner")
         self.assertEqual(start.call_args.args[1]["environment"]["CLAUDE_CONFIG_DIR"], str(self.root / ".claude4"))
 
     def test_closed_row_resumes_in_its_own_pane_or_refuses_with_no_new_tab(self) -> None:
@@ -2287,13 +2292,15 @@ class StopResumeTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 _ = stop_resume.resume("alpha")
         trust.assert_not_called()
-        role.assert_called_once_with("workers")
+        role.assert_not_called()
         entry = cast(pane_launch.CurrentLaunch, execute.call_args.args[1])
         self.assertNotIn("config_dir", entry)
         self.assertEqual(entry["environment"]["CODEX_HOME"], str(workers))
 
     def test_codex_own_pane_exec_publishes_the_target_home(self) -> None:
         source, target = self.root / ".codex1", self.root / ".codex2"
+        write_codex_account(target, self.root / "notes", "codex2")
+        self.select_launch_account("workers", "codex2")
         row = fixture_member("producer", name="own-codex", runtime_id=self.entry["session_id"])
         _ = staff.set_home(row.id, staff.SessionHome(source))
         entry = self.entry.copy()
@@ -2327,7 +2334,7 @@ class StopResumeTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 _ = stop_resume.resume("alpha")
         trust.assert_not_called()
-        role.assert_called_once_with("workers")
+        role.assert_not_called()
         message.assert_called_once()
         arguments = cast(list[str], execute.call_args.args[1])
         self.assertEqual(arguments[arguments.index("resume"):arguments.index("resume") + 2], ["resume", identity])
@@ -2339,13 +2346,13 @@ class StopResumeTests(unittest.TestCase):
         self.assertNotIn("Continue this conversation.", arguments)
         self.assertNotIn(str(stop_resume.SCRIPTS / "accounts/accounts.py"), arguments)
 
-    def test_saved_codex_resume_uses_explicit_account(self) -> None:
+    def test_saved_codex_resume_uses_the_configured_workers_account(self) -> None:
         _ = write_registry(self.root / "configuration/models.conf", {"producers": {"alpha": "codex:gpt-test:high"}}, update=True)
         identity = self.entry["session_id"]
         row = staff.StaffRow(staff.StaffId("saved-codex-owner"), "producer", "alpha", staff.STAFF_ROOT,
                              current_session=staff.StaffId(identity))
         home = self.root / ".codex2"
-        target = self.root / ".codex3"
+        target = self.root / ".codex1"
         self.entry.update(kind="codex", config_dir=str(home), model="")
         self.entry["environment"] = {"CLAUDE_CONFIG_DIR": str(home)}
         pane_record.write("agents", self.entry)
@@ -2400,6 +2407,9 @@ class StopResumeTests(unittest.TestCase):
                 variable = "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"
                 source = self.root / (".codex1" if family == "codex" else ".claude3")
                 target = self.root / (".codex2" if family == "codex" else ".claude4")
+                if family == "codex":
+                    write_codex_account(target, self.root / "notes", "codex2")
+                    self.select_launch_account("workers", "codex2")
                 _ = staff.set_home(row.id, staff.SessionHome(source))
                 retained = self.entry.copy()
                 retained.update(staff_id=row.id, kind=family, environment={variable: str(source)}, config_dir=str(source))
@@ -2625,13 +2635,13 @@ class StopResumeTests(unittest.TestCase):
         transcript = home / "projects/resume-worker" / f"{worker.current_session}.jsonl"
         tab = herdr.TabSession("w1:p2", worker.name, "w1", worker.current_session)
 
-        for family, saved_model, turn_model, turn_effort, expected_model, expected_effort in (
-            ("claude", "sonnet", "opus", "", "opus", "high"),
-            ("claude", "sonnet", "opus", "xhigh", "opus", "xhigh"),
-            ("claude", "opus", "", "", "opus", "high"),
-            ("claude", "", "", "", "sonnet", "high"),
-            ("codex", "sonnet", "opus", "xhigh", "opus", "xhigh"),
-            ("codex", "opus", "", "", "opus", ""),
+        for family, saved_model, turn_model, turn_effort in (
+            ("claude", "sonnet", "opus", ""),
+            ("claude", "sonnet", "opus", "xhigh"),
+            ("claude", "opus", "", ""),
+            ("claude", "", "", ""),
+            ("codex", "sonnet", "opus", "xhigh"),
+            ("codex", "opus", "", ""),
         ):
             with self.subTest(family=family, saved_model=saved_model, turn_model=turn_model, turn_effort=turn_effort):
                 _ = write_registry(self.root / "configuration/models.conf", {
@@ -2648,12 +2658,8 @@ class StopResumeTests(unittest.TestCase):
                 _ = stop_resume._start_session(tab, entry, "claude3", "")  # pyright: ignore[reportPrivateUsage]
                 arguments = self._typed(cast(tuple[str, ...], self.start.call_args.args))
                 self.assertEqual(arguments[arguments.index("--resume") + 1], worker.current_session)
-                model_flag = arguments.index("--model")
-                self.assertEqual(arguments[model_flag:model_flag + 2], ("--model", expected_model))
-                if expected_effort:
-                    self.assertEqual(arguments[model_flag + 2:model_flag + 4], ("--effort", expected_effort))
-                else:
-                    self.assertNotIn("--effort", arguments)
+                self.assertNotIn("--model", arguments)
+                self.assertNotIn("--effort", arguments)
 
     def test_a_moved_or_relaunched_member_gets_its_role_compact_window(self) -> None:
         _ = write_registry(self.root / "configuration/models.conf", {"compact_windows": {
@@ -2728,6 +2734,10 @@ class StopResumeTests(unittest.TestCase):
                 variable = "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"
                 source_home = self.root / (".codex1" if family == "codex" else ".claude3")
                 target_home = self.root / (".codex2" if family == "codex" else ".claude4" if stale else ".claude3")
+                if family == "codex":
+                    write_codex_account(target_home, self.root / "notes", "codex2")
+                self.select_launch_account("workers" if family == "codex" else "producers",
+                                           target_home.name.removeprefix("."))
                 saved = self.entry.copy()
                 saved.update(kind=family, environment={variable: str(source_home)}, config_dir=str(source_home))
                 self.client.rows[:] = [dict(retained)]
@@ -2819,11 +2829,15 @@ class StopResumeTests(unittest.TestCase):
                     return native(pid, kind)
                 def launch(session: str, destination: herdr.NewTab | herdr.SplitPane | herdr.ExistingPane,
                            prepared: herdr.PreparedAgentEnvironment, kind: Literal["claude", "codex"], arguments: list[str],
-                           opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout: int, *, agent: str, client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW) -> herdr.AgentLaunched:
+                           opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout: int, *, agent: str,
+                           client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW,
+                           configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff =
+                           member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
                     nonlocal foreign_live
                     foreign_live = False
                     _ = client
                     del opening, timeout
+                    self.assertIsInstance(configured, member_launch.ConfiguredLaunch)
                     self.assertIsInstance(destination, herdr.ExistingPane)
                     assert isinstance(destination, herdr.ExistingPane)
                     self.assertEqual((session, kind, agent), ("agents", family, row.name))
@@ -2951,12 +2965,6 @@ class StopResumeTests(unittest.TestCase):
                                    "agent_session": {"kind": "id", "value": "019b3a40-4250-7000-8000-000000000102"}}])
         self.client_result = self.client.result
         self.tab_titles: dict[str, str] = {"w1:t9": "alpha"}
-        for label in ("claude3", "claude4"):
-            config = self.root / f".{label}"
-            config.mkdir()
-            _ = (config / ".claude.json").write_text(json.dumps({
-                "projects": {str(self.root): {"hasTrustDialogAccepted": True}},
-            }))
         self.live = Mock(return_value=sessions.SessionNotLive())
         self.process = Mock(return_value=sessions.LiveSessionProcess(123))
         self.kill = Mock()
@@ -3003,8 +3011,29 @@ class StopResumeTests(unittest.TestCase):
             "CLAUDE_CODE_SESSION_ID": "", "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"),
         })))
         self.assertTrue(moves.store_file().is_relative_to(self.root))
+        write_staff_launch_accounts(self.root, claude="claude3")
+        for label in ("claude2", "claude3", "claude4"):
+            login = f"{label}@example.invalid"
+            create_staff_launch_claude_account(label, login)
+            atomic_file.write_text_atomic(self.root / f".{label}/.claude.json", json.dumps({
+                "oauthAccount": {"emailAddress": login},
+                "projects": {str(self.root): {"hasTrustDialogAccepted": True}},
+            }))
+        write_codex_account(self.root / ".codex1", self.root / "notes", "codex1")
         sessions.sessions_dir().mkdir(parents=True, exist_ok=True)
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        read_local_staff = staff.local_snapshot
+
+        def local_staff() -> staff.StaffSnapshot:
+            # Use the same fixture rows for local reads and name lookups.
+            lookup = staff.initial_snapshot
+            if isinstance(lookup, Mock):
+                rows = cast(object, lookup.return_value)
+                if isinstance(rows, staff.StaffSnapshot):
+                    return rows
+            return read_local_staff()
+
+        _ = self.enterContext(patch.object(staff, "local_snapshot", side_effect=local_staff))
         _ = self.enterContext(patch.object(herdr, "shared_session", return_value="agents"))
         _ = self.enterContext(patch.object(herdr, "Herdr", return_value=self.client))
         _ = self.enterContext(patch.object(pane_record, "RECORD_DIR", self.root / "panes"))
@@ -3062,6 +3091,10 @@ class StopResumeTests(unittest.TestCase):
 
     def run_in_pane(self, pane: str, command: list[str], *, terminal: str = "") -> None:
         RUN_IN_PANE(self.client, pane, command, terminal=terminal)
+
+    def select_launch_account(self, role: role_map.Role, label: str) -> None:
+        role_map.write_role_map(role_map.RoleMapChange(role, label, "fixture selection",
+                                                      datetime.now(timezone.utc).isoformat()))
 
     def process_account(self, _pid: int) -> account.ConfiguredClaudeFolder:
         return account.ConfiguredClaudeFolder(self.root / (".claude4" if self.launched else ".claude3"))
@@ -5526,7 +5559,9 @@ class StopResumeTests(unittest.TestCase):
         parent = staff.StaffRow(staff.StaffId("director"), "unit", "director", staff.STAFF_ROOT,
                                 current_session=staff.StaffId("native-director"), worktree=staff.PresentWorktree(remote.local_machine(), self.root), unit_type=staff.UnitDetails("direct"))
         row = staff.StaffRow(staff.StaffId("fixed-worker"), "worker", "alpha", staff.ReportsTo(parent.id),
-                             current_session=staff.StaffId(self.entry["session_id"]), worktree=staff.PresentWorktree(remote.local_machine(), self.root))
+                             current_session=staff.StaffId(self.entry["session_id"]),
+                             worktree=staff.PresentWorktree(remote.local_machine(), self.root),
+                             role=staff.KnownWorkerRole("impl"))
         record = staff.StaffSnapshot((parent, row))
         for active in (progress_history.ActiveDispatch("own-dispatch", ("assign.sh",)), progress_history.NoActiveDispatch()):
             with (self.subTest(active=active),
@@ -5554,7 +5589,9 @@ class StopResumeTests(unittest.TestCase):
         parent = staff.StaffRow(staff.StaffId("director"), "unit", "director", staff.STAFF_ROOT,
                                 current_session=staff.StaffId("native-director"), worktree=staff.PresentWorktree(remote.local_machine(), self.root), unit_type=staff.UnitDetails("direct"))
         row = staff.StaffRow(staff.StaffId("fixed-worker"), "worker", "alpha", staff.ReportsTo(parent.id),
-                             current_session=staff.StaffId(self.entry["session_id"]), worktree=staff.PresentWorktree(remote.local_machine(), self.root))
+                             current_session=staff.StaffId(self.entry["session_id"]),
+                             worktree=staff.PresentWorktree(remote.local_machine(), self.root),
+                             role=staff.KnownWorkerRole("impl"))
         record = staff.StaffSnapshot((parent, row))
         with (patch.object(staff, "initial_snapshot", return_value=record),
               patch.object(worker_panes, "worker_run", return_value=self.root),
@@ -5655,7 +5692,7 @@ class StopResumeTests(unittest.TestCase):
         index = command.index("exec")
         self.assertTrue(command[index - 1].endswith("accounts/accounts.py"))
         self.assertEqual(command[index + 1:], ("claude3", "--resume", "019b3a40-4250-7000-8000-000000000102", "-n", "alpha",
-            "--remote-control", "alpha", "--model", "sonnet", "--settings", '{"disableAgentView": true}'))
+            "--remote-control", "alpha", "--settings", '{"disableAgentView": true}'))
         self.assertEqual(len(self.client.prompts), 1)
         pane, opening = self.client.prompts[0]
         self.assertEqual(pane, "w1:p2")
@@ -5683,6 +5720,42 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(json.loads(settings.read_text(encoding="utf-8")),
                          {**original, "codeModeCaveatsAcceptedV1": True,
                           "codeModeAutoModeCaveatAcceptedV1": True})
+
+    def test_resume_checks_the_new_session_after_a_code_mode_takeover(self) -> None:
+        source = self.entry["session_id"]
+        fresh = staff.native_id(fixture_runtime_id("resumed-code-mode-takeover"))
+        account_home = self.root / ".claude3"
+        transcript = account_home / "projects" / "fixture" / f"{source}.jsonl"
+        _ = transcript.write_text('{"type":"repl-mode","replMode":false}\n', encoding="utf-8")
+        _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
+        document = self.root / "production.md"
+        _ = document.write_text("# Fixture production\n")
+        stored = fixture_member("showrunner", name="alpha", runtime_id=source,
+                                doc=staff.LiveDoc(remote.local_machine(), document))
+        _ = staff.set_home(stored.id, staff.SessionHome(account_home))
+
+        marked = staff.set_code_mode(stored.id)
+
+        def start(row: staff.StaffRow, _record: staff.StaffSnapshot, _client: herdr.Herdr, *,
+                  source_switch: code_mode.CodeModeSwitch, **_options: object) -> str:
+            self.assertEqual(row, marked)
+            self.assertEqual(source_switch.transcript, transcript)
+            _ = staff.update_current_session(staff.native_id(source), fresh)
+            return "w1:p9"
+
+        def running(identity: str, pane: str, *, kind: str) -> stop_resume.ClaudeUp | sessions.SessionNotLive:
+            self.assertEqual(kind, "claude")
+            if identity == source:
+                return sessions.SessionNotLive()
+            self.assertEqual((identity, pane), (fresh, "w1:p9"))
+            return stop_resume.ClaudeUp(identity, pane, "claude3")
+
+        with (patch.object(restart, "start_row", side_effect=start) as started,
+              patch.object(stop_resume, "running_on_account", side_effect=running)):
+            result = stop_resume.resume("alpha", keep_workers=True)
+            self.assertEqual(result, stop_resume.ClaudeUp(fresh, "w1:p9", "claude3"), repr(result))
+        started.assert_called_once()
+        self.start.assert_not_called()
 
     def test_resume_in_normal_mode_clears_the_key_and_keeps_remote_control(self) -> None:
         account_home = self.root / ".claude3"

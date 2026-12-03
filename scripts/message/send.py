@@ -135,6 +135,7 @@ import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -150,7 +151,7 @@ from scripts.herdr import herdr_types, message_proof as _message_proof
 from scripts.lib import process_group
 from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, STAFF_PREFIX, USER as USER, WORKER_PREFIX
 from scripts.production import session_staff, staff, unit_lookup, unit_names
-from scripts.lib import agent_program, conf, file_lock, operation_deadline, process_start, session_folder
+from scripts.lib import agent_program, conf, file_lock, machines, operation_deadline, process_start, session_folder
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_bytes_atomic
 from scripts.lib.atomic_file import write_text_atomic as write_atomic
 from scripts.notify import decision_priority
@@ -361,6 +362,7 @@ KeyedMessage = TypedDict(
         "reason": str,
         "shown_sender": NotRequired[str],
         "sender_native_id": NotRequired[str],
+        "sender_staff_id": NotRequired[staff.StaffId],
         "review_batch": NotRequired[bool],
         "urgent": NotRequired[bool],
         "socket_recovery": NotRequired[str],
@@ -383,6 +385,7 @@ UnkeyedMessage = TypedDict(
         "reason": str,
         "shown_sender": NotRequired[str],
         "sender_native_id": NotRequired[str],
+        "sender_staff_id": NotRequired[staff.StaffId],
         "review_batch": NotRequired[bool],
         "urgent": NotRequired[bool],
         "socket_recovery": NotRequired[str],
@@ -548,8 +551,14 @@ class RuntimeSender:
 
 
 @dataclass(frozen=True)
+class NoStaffSender:
+    """No staff row identifies the sender."""
+
+
+@dataclass(frozen=True)
 class ForwardedSender:
     stamp: SenderStamp
+    relay_staff: staff.StaffId | NoStaffSender = NoStaffSender()
 
 
 @dataclass(frozen=True)
@@ -739,6 +748,7 @@ class Message:
     producer_repeat_aliases: tuple[str, ...] = field(default=(), compare=False, repr=False)
     direct_relay_claim: DirectRelayClaim | NoDirectRelayClaim = field(
         default_factory=NoDirectRelayClaim, compare=False, repr=False)
+    message_kind: review_hold.SessionMessageKind = review_hold.SessionMessageKind.ORDINARY
 
     def __post_init__(self) -> None:
         if not self.shown_sender:
@@ -1059,9 +1069,18 @@ class NoStaffRecipient:
     """The target keeps its transport resolution because no staff row matches."""
 
 
-@dataclass(frozen=True)
-class NoStaffSender:
-    """The environment does not identify a current staff sender."""
+_relay_sender_staff: ContextVar[staff.StaffId | NoStaffSender] = ContextVar(
+    "relay_sender_staff", default=NoStaffSender())
+
+
+@contextmanager
+def relay_from_staff(identity: staff.StaffId | NoStaffSender) -> Generator[None]:
+    """Use the saved staff ID to select the relay account."""
+    token = _relay_sender_staff.set(identity)
+    try:
+        yield
+    finally:
+        _relay_sender_staff.reset(token)
 
 
 @dataclass(frozen=True)
@@ -1202,6 +1221,7 @@ class Options(NamedTuple):
     user_asked: bool = False
     once_per_key: bool = False
     producer_release: review_hold.ReservedMessageBatch | LegacyReviewDelivery | review_hold.NoReservedMessageBatch = review_hold.NoReservedMessageBatch.EMPTY
+    message_kind: review_hold.SessionMessageKind = review_hold.SessionMessageKind.ORDINARY
 
     @property
     def to(self) -> str:
@@ -1342,6 +1362,8 @@ def _queued_message(value: object) -> QueuedMessage | None:
             _ = read_sender_stamp(values["sender_native_id"])
         except ValueError:
             return None
+    if "sender_staff_id" in values and not as_str(values["sender_staff_id"]):
+        return None
     if "reference" in values:
         try:
             values["reference"] = push_reference.read_reference(values["reference"])
@@ -1456,6 +1478,9 @@ def enqueue(message: Message, reason: str, at: datetime, *,
             "sender_native_id": sender_native_id(message.stamp),
             "from": message.sender,
         }
+    sender = _relay_sender_row(message.stamp, membership)
+    if isinstance(sender, staff.StaffRow):
+        entry["sender_staff_id"] = sender.id
     if isinstance(recipient, StableRecipient):
         entry["stable_recipient"] = recipient.value
     if not isinstance(mailbox, NoRelayReplyMailbox):
@@ -3289,7 +3314,9 @@ def recover_socket_queues(registry: sessions.RegistryRead, at: datetime) -> tupl
                 append_record(STATE / "socket-recovery-attempts.jsonl",
                               SocketRecoveryAttempt(key=identity, time=started.isoformat()), durable=True)
                 row = checkpoint.save_identity(remaining, row, identity)
-                _, result = relay_socket(plan.message, delivery_timeout())
+                sender_staff_id = entry.get("sender_staff_id")
+                with relay_from_staff(sender_staff_id if sender_staff_id else NoStaffSender()):
+                    _, result = relay_socket(plan.message, delivery_timeout())
                 if isinstance(result, UncertainRelayDelivery):
                     lines.append(f"UNCONFIRMED: socket queue {path}: {result.detail}; the next drain archives it")
                     code = EXIT["failed"]
@@ -3954,6 +3981,17 @@ def _local_worker(member: staff.StaffRow, membership: staff.StaffSnapshot) -> bo
                                    or holder.worktree.machine == machine_routes.local_machine())
 
 
+def _peer_has_live_session(host: str, address: str) -> bool:
+    """Check one session in the peer registry without sending or queueing a message."""
+    command = ["ssh", "-o", "BatchMode=yes", host,
+               '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/message/sessions.py" id ' + shlex.quote(address)]
+    try:
+        reply = subprocess.run(command, input="", capture_output=True, text=True, timeout=20, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return reply.returncode == 0 and reply.stdout.strip() == address.removeprefix(SESSION_PREFIX)
+
+
 def resolve_recipient(
     target: str | FixedStaffLookup, scope: RecipientResolutionScope, observed: roster.Roster, *,
     membership: staff.StaffSnapshot | None = None, records: list[sessions.SessionRecord] | None = None,
@@ -4042,6 +4080,12 @@ def resolve_recipient(
                     and isinstance(member, staff.StaffRow)):
                 return RemoteDelivery(route.host, staff_queue_key(member.id))
             return route
+        if native and isinstance(resolution_scope, LocalThenPeer) and (
+                observed.problems or isinstance(result, RecipientSearchFailed)):
+            here = machines.this_machine()
+            for workstation in machines.workstations():
+                if workstation.alias != here and _peer_has_live_session(workstation.alias, to):
+                    return RemoteDelivery(workstation.alias, to, selected_conversation=True)
         if isinstance(result, LocalRosterIncomplete):
             usage_error(f"absence of {to} here is not proven; use an address or --machine")
         if isinstance(result, RecipientSearchFailed):
@@ -4192,7 +4236,7 @@ class RelayRequestForwarded:
 
 
 class RefusedRelayRequest(Result):
-    """The proxy refused the request before it wrote any bytes."""
+    """The relay refused the request before it wrote any bytes."""
 
 
 RelayForward = RelayRequestNotForwarded | RelayRequestInterrupted | RelayRequestForwarded | RefusedRelayRequest
@@ -4247,9 +4291,11 @@ def read_relay(observed: RelayTransportResponse, text: str, *, summary: str | No
     mode = next((as_str(event.get("permissionMode")) for event in events
                  if event.get("type") == "system" and event.get("subtype") == "init"), "unknown")
     if not sends:
-        said = next((as_str(event.get("result")) for event in reversed(events) if event.get("type") == "result"), "")
-        return _unaccepted_relay(forward, f"the relay made no SendMessage call: {one_line(said) or 'no output'}",
-                                 queue_if_unsent=True)
+        reason = "the relay made no SendMessage call"
+        if observed.tool_output is RelayToolOutput.INCLUDE:
+            said = next((as_str(event.get("result")) for event in reversed(events) if event.get("type") == "result"), "")
+            reason += f": {one_line(said) or 'no output'}"
+        return _unaccepted_relay(forward, reason, queue_if_unsent=True)
     if len(sends) == 1:
         call = sends[0]
     else:
@@ -4276,15 +4322,18 @@ def read_relay(observed: RelayTransportResponse, text: str, *, summary: str | No
     result = results[0]
     answer = result_text(result.get("content"))
     success = as_dict(loads(answer)).get("success")
+    tool_detail = describe(answer) if observed.tool_output is RelayToolOutput.INCLUDE else ""
     if review_delivery and success is False and approved_forward:
-        return Result("failed", describe(answer) or "SendMessage rejected the message")
+        return Result("failed", tool_detail or "SendMessage rejected the message")
     if result.get("is_error") is True or success is not True:
         rejected = result.get("is_error") is True or success is False
-        return _unaccepted_relay(forward, describe(answer) or "SendMessage did not confirm success",
+        return _unaccepted_relay(forward, tool_detail or (
+            "SendMessage rejected the message" if rejected and observed.tool_output is RelayToolOutput.OMIT
+            else "SendMessage did not confirm success"),
                                  queue_if_unsent=rejected)
     if not approved_forward:
         return _unaccepted_relay(forward, "SendMessage has no matching completed proxy forward")
-    detail = f"mode {mode}; verbatim; {describe(answer)}"
+    detail = f"mode {mode}; verbatim; {tool_detail}"
     if changed:
         detail += "; guard set the approved input"
     if len(sends) > 1:
@@ -4313,6 +4362,11 @@ class SocketAttemptValidated:
     """The fixed recipient still owns the socket."""
 
 
+class RelayToolOutput(Enum):
+    INCLUDE = "include tool output in the result"
+    OMIT = "omit tool output from the result"
+
+
 @dataclass(frozen=True)
 class RelayTransportResponse:
     code: int | None
@@ -4320,6 +4374,7 @@ class RelayTransportResponse:
     stderr: str
     target: str
     forward: RelayForward
+    tool_output: RelayToolOutput = RelayToolOutput.INCLUDE
 
 
 RELAY_TOOL_GUARD = """
@@ -4941,6 +4996,64 @@ def _relay_token_login(observed: RelayTransportResponse) -> mac_fallback_token.R
     return RelayLogin.UNCONFIRMED
 
 
+def _relay_sender_row(stamp: SenderStamp, membership: staff.StaffSnapshot | None = None) -> staff.StaffRow | NoStaffSender:
+    owner = _relay_sender_staff.get()
+    if isinstance(owner, NoStaffSender) and isinstance(stamp, UnavailableSender):
+        return NoStaffSender()
+    try:
+        if membership is None:
+            membership = staff.snapshot()
+        if not isinstance(owner, NoStaffSender):
+            member = membership.by_id(owner)
+        elif isinstance(stamp, (ClaudeSender, CodexSender)):
+            identity = stamp.session_id if isinstance(stamp, ClaudeSender) else stamp.thread_id
+            member = membership.by_member_reference(identity)
+        else:
+            return NoStaffSender()
+    except staff.StaffAbsent:
+        return NoStaffSender()
+    if member is None or member.kind == "session" or member.awaits_legacy_removal:
+        return NoStaffSender()
+    return member
+
+
+def _staff_relay_fallback() -> accounts.ClaudeLaunchAccount | accounts.LegacyHomeLaunch:
+    from scripts.accounts import accounts
+
+    selected = accounts.account_for_unscoped_launch(os.environ)
+    if isinstance(selected, accounts.LegacyHomeLaunch):
+        accounts.check_claude_launch_credit(accounts.main_config_dir(), datetime.now(timezone.utc))
+    return selected
+
+
+def _relay_account(message: Message) -> accounts.ClaudeLaunchAccount | accounts.LegacyHomeLaunch:
+    from scripts.accounts import accounts, role_map
+
+    member = _relay_sender_row(message.stamp)
+    if isinstance(member, NoStaffSender):
+        return accounts.account_for_unscoped_launch(os.environ)
+
+    reading = accounts.read_role_map(fresh=True)
+    if not isinstance(reading.provenance, role_map.CurrentRoleMap):
+        raise accounts.AccountsError("accounts: the current role map is unavailable")
+    with role_map.supplied_role_map(reading):
+        if member.kind == "worker":
+            route = reading.workers_claude
+            if not isinstance(route, role_map.NamedWorkersClaudeAccount) or datetime.now(timezone.utc) >= route.until:
+                return _staff_relay_fallback()
+            selected = accounts.claude_workers_account(route.label)
+        else:
+            group: role_map.ClaudeGroup = ("units" if member.kind == "unit"
+                                         else "producers" if member.kind == "producer" else "showrunners")
+            if role_map.effective_claude_group(reading.groups, group) not in reading.groups:
+                return _staff_relay_fallback()
+            if member.kind in ("unit", "showrunner"):
+                return accounts.account_for_group_launch(member.kind, resume=False)
+            selected = accounts.role_account("producer")
+        _ = accounts.prepare_claude_launch(selected.label, resume=False)
+        return selected
+
+
 def relay(message: Message, timeout: float) -> Result:
     from scripts.lib import models_registry
     attempt = message.claude_attempt
@@ -4958,9 +5071,9 @@ def relay(message: Message, timeout: float) -> Result:
         from scripts.whoami.account import named_account_environment
 
     try:
-        selected = accounts.account_for_unscoped_launch(os.environ)
-    except accounts.AccountsError as error:
-        return Result("queued", str(error))
+        selected = _relay_account(message)
+    except (accounts.AccountsError, staff.StaffUnreadable) as error:
+        return RefusedRelayRequest("refused", str(error))
     if not isinstance(selected, accounts.LegacyHomeLaunch):
         env.update(named_account_environment(selected.dir))
     model = models_registry.claude_model(MODEL, env)
@@ -4990,12 +5103,16 @@ def relay(message: Message, timeout: float) -> Result:
     if isinstance(observed, Result):
         return observed
     code, out, err = observed.code, observed.stdout, observed.stderr
+    mac_token_relay = isinstance(token_made, datetime)
+    mac_announcement = mac_token_relay and message.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT
+    if mac_announcement:
+        observed = replace(observed, tool_output=RelayToolOutput.OMIT)
+    login = _relay_token_login(observed) if mac_token_relay else mac_fallback_token.RelayLogin.UNCONFIRMED
     result = read_relay(observed, agent_text(message, via_relay=True), summary=quote_sender_lines(message.summary),
                         review_delivery=message.review_delivery)
     if isinstance(result, CheckedRelayAcceptance) and isinstance(message.direct_relay_claim, DirectRelayClaim):
         record_once(message.direct_relay_claim.key)
     if isinstance(token_made, datetime):
-        login = _relay_token_login(observed)
         try:
             mac_fallback_token.record_relay(token_made, login, datetime.now(timezone.utc))
         except (OSError, ValueError):
@@ -5008,15 +5125,24 @@ def relay(message: Message, timeout: float) -> Result:
         except OSError as error:
             print(f"message relay log: {error}", file=sys.stderr)
     if isinstance(result, CheckedRelayAcceptance):
-        if isinstance(token_made, datetime):
+        if mac_token_relay:
             return Result("sent", "the relay confirmed delivery")
         return Result("sent", result.detail)
     if code is None:
         if isinstance(observed.forward, RelayRequestForwarded) and not isinstance(result, UncertainRelayDelivery):
             return (result._replace(detail="the relay did not confirm delivery")
-                    if isinstance(token_made, datetime) else result)
+                    if mac_token_relay and not mac_announcement else result)
         return _unaccepted_relay(observed.forward, f"relay timed out after {timeout:g} s")
-    if isinstance(token_made, datetime):
+    if mac_announcement:
+        if login is mac_fallback_token.RelayLogin.FAILED and isinstance(observed.forward, RelayRequestNotForwarded):
+            return result._replace(detail="Mac relay login failed")
+        events = (as_dict(loads(line)) for line in reversed(out.splitlines()))
+        error_text = one_line(next((as_str(event.get("result")) for event in events
+                                    if event.get("type") == "result" and event.get("is_error") is True), ""))
+        if error_text:
+            return result._replace(detail=f"relay exit {code}: {result.detail}: {error_text}")
+        return result._replace(detail=f"relay exit {code}: {result.detail}") if code else result
+    if mac_token_relay:
         return result._replace(detail="the relay did not confirm delivery")
     if result.outcome == "queued" and code != 0:
         return Result("queued", f"relay exit {code}: {result.detail}; {one_line(err, 200)}")
@@ -5429,6 +5555,9 @@ def remote(message: Message, host: str, options: Options) -> Result:
     if isinstance(selection, FixedStaffLookup):
         forwarded += ["--recipient-kind", selection.kind]
     forwarded += ["--forwarded-sender-stamp", sender_native_id(message.stamp)]
+    relay_staff = _relay_sender_staff.get()
+    if not isinstance(relay_staff, NoStaffSender) and message.to != USER:
+        forwarded += ["--forwarded-relay-staff", relay_staff]
     if isinstance(options.selection, ForwardedConversation):
         forwarded += ["--forwarded-conversation"]
     if options.skip_closed:
@@ -5437,6 +5566,8 @@ def remote(message: Message, host: str, options: Options) -> Result:
         forwarded += ["--forwarded-shown-sender", message.shown_sender]
         if options.urgent:
             forwarded += ["--urgent"]
+        if options.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT:
+            forwarded += ["--announcement"]
     if options.human:
         forwarded += ["--human"]
     if message.key is not None:
@@ -5739,6 +5870,9 @@ def parse(argv: list[str]) -> Options:
     _ = parser.add_argument("--recipient-kind", choices=get_args(staff.Kind),
                             help="require a current staff row of this kind at the fixed staff ID in --to")
     _ = parser.add_argument("--urgent", action="store_true", help="release an active producer batch now")
+    _ = parser.add_argument("--announcement", dest="message_kind", action="store_const",
+                            const=review_hold.SessionMessageKind.USER_ANNOUNCEMENT,
+                            default=review_hold.SessionMessageKind.ORDINARY, help=argparse.SUPPRESS)
     _ = parser.add_argument("--skip-closed", action="store_true", help="return CLOSED for a closed Codex worker or ABSENT for a confirmed missing Codex thread")
     _ = parser.add_argument("--text-id", default="", help="registered script push")
     _ = parser.add_argument("--value", action="append", default=[], help="registry template key=value")
@@ -5752,6 +5886,7 @@ def parse(argv: list[str]) -> Options:
     _ = parser.add_argument("--report-recipient", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--forwarded-shown-sender", help=argparse.SUPPRESS)
     _ = parser.add_argument("--forwarded-sender-stamp", help=argparse.SUPPRESS)
+    _ = parser.add_argument("--forwarded-relay-staff", help=argparse.SUPPRESS)
     _ = parser.add_argument("--forwarded-conversation", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--summary", help="SendMessage's short label, default the first line; the title to `user`")
     _ = parser.add_argument("--priority", choices=("0", "1", "2"), help=argparse.SUPPRESS)
@@ -5784,6 +5919,9 @@ def parse(argv: list[str]) -> Options:
     _ = body.add_argument("--file")
     args = parser.parse_args(argv)
     forwarded_stamp = optional_str(attr(args, "forwarded_sender_stamp"))
+    relay_staff = optional_str(attr(args, "forwarded_relay_staff"))
+    if relay_staff is not None and forwarded_stamp is None:
+        parser.error("--forwarded-relay-staff needs --forwarded-sender-stamp")
     origin: RuntimeSender | ForwardedSender = RuntimeSender()
     if forwarded_stamp is not None:
         if attr(args, "here") is not True:
@@ -5791,7 +5929,8 @@ def parse(argv: list[str]) -> Options:
         if "SSH_CONNECTION" not in os.environ:
             parser.error("--forwarded-sender-stamp needs an SSH receive environment (SSH_CONNECTION)")
         try:
-            origin = ForwardedSender(read_sender_stamp(forwarded_stamp))
+            origin = ForwardedSender(read_sender_stamp(forwarded_stamp),
+                                     staff.StaffId(relay_staff) if relay_staff else NoStaffSender())
         except ValueError as error:
             parser.error(str(error))
     to = as_str(attr(args, "to"))
@@ -5924,7 +6063,8 @@ def parse(argv: list[str]) -> Options:
                       recipient_identity=LogicalRecipientIdentity(recipient_key) if recipient_key else TransportRecipientIdentity(),
                       review_delivery=get["review_delivery"] is True, urgent=get["urgent"] is True,
                       skip_closed=get["skip_closed"] is True, user_asked=get["user_asked"] is True,
-                      once_per_key=get["once_per_key"] is True)
+                      once_per_key=get["once_per_key"] is True,
+                      message_kind=cast(review_hold.SessionMessageKind, get["message_kind"]))
     if options.skip_closed and (not to.startswith("codex:") or not isinstance(selection, RosterLookup)):
         parser.error("--skip-closed needs a codex: thread address")
     if options.to == USER and options.summary is None:
@@ -6111,7 +6251,7 @@ def send(options: Options) -> Result:
     if (off := switched_off(options)) is not None:
         return off
     try:
-        review_hold.sweep_legacy_reviews(staff.local_snapshot)
+        review_hold.sweep_legacy_reviews(staff.local_snapshot, message_kind=options.message_kind)
     except (OSError, ValueError, staff.StaffRefused) as error:
         print(f"saved review messages: {error}", file=sys.stderr)
     once = options.key if options.once_per_key else None
@@ -6122,7 +6262,8 @@ def send(options: Options) -> Result:
                 return Result("retry", f"key {once!r} has a delivery in progress")
             result = send_once(options, once)
             files = pause_files_for_key(once)
-            if (files is not None and once == files.continuation_key
+            if (options.message_kind is not review_hold.SessionMessageKind.USER_ANNOUNCEMENT
+                    and files is not None and once == files.continuation_key
                     and options.sender == "shutdown" and options.summary == "agents lifecycle"
                     and (result.outcome == "sent" or result.outcome == "skipped" and result.detail == ONCE_ACCEPTED)):
                 return finish_pause_delivery(options, files, result)
@@ -6674,6 +6815,9 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
 
 def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
     with ExitStack() as notices, ExitStack() as delivery_access:
+        origin = options.sender_origin
+        if isinstance(origin, ForwardedSender) and not isinstance(origin.relay_staff, NoStaffSender):
+            _ = delivery_access.enter_context(relay_from_staff(origin.relay_staff))
         return _send_with_review(options, membership, delivery_access, notices)
 
 
@@ -6976,7 +7120,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                       review_batch=batch_delivery,
                       urgent=(options.urgent and (claude_route or claude_worker)
                               or isinstance(producer_release, review_hold.ReservedMessageBatch) and bool(producer_release.urgent_id)),
-                      once_per_key=options.once_per_key)
+                      once_per_key=options.once_per_key, message_kind=options.message_kind)
     if claude_route and fixed:
         assert isinstance(mailbox, StaffClaudeRecipient)
         plan = _claude_delivery_plan(message, mailbox, registry, running)
@@ -6993,6 +7137,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                        or isinstance(route, RecipientLookupFailed) and raw_socket)
     if isinstance(plan, ClaudeRoutingFailed) and claude_route:
         route = RecipientLookupFailed(plan.failure.reason)
+    announcement = options.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT
+    announcement_to_open_session = announcement and (
+        isinstance(plan, RelayAttempt) or isinstance(route, (CodexPaneRecipient, CodexSessionRecipient)))
     recipient: ClaudeRecipientIdentity | NoRelayReplyMailbox = mailbox
     if isinstance(plan, RelayAttempt):
         attempt = plan.message.claude_attempt
@@ -7014,9 +7161,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     wait = review_hold.batch_wait(director.kind) if isinstance(director, staff.StaffRow) else review_hold.NoBatchWait.DIRECT
     if isinstance(director, staff.StaffRow) and isinstance(wait, review_hold.BatchWait):
         message = replace(message, producer_repeat_aliases=(staff_queue_key(director.id),))
-    pause_delivery = PauseDelivery.ORDINARY if options.urgent else _pause_delivery(message)
+    pause_delivery = PauseDelivery.ORDINARY if options.urgent or announcement_to_open_session else _pause_delivery(message)
     keyed_pause = pause_delivery in (PauseDelivery.CONTINUATION, PauseDelivery.FOLLOWUP)
-    if (not batch_delivery and pause_delivery is PauseDelivery.ORDINARY
+    if (not announcement and not batch_delivery and pause_delivery is PauseDelivery.ORDINARY
             and not isinstance(route, (RemoteDelivery, UserDelivery, RecipientAbsent, RecipientClosed))
             and not isinstance(recipient, RelayProcessRecipient)):
         conversation = (route.thread_id if isinstance(route, (CodexPaneRecipient, CodexSessionRecipient))
@@ -7030,7 +7177,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                 print(f"saved review messages: {error}", file=sys.stderr)
     if keyed_pause and not isinstance(director, staff.StaffRow) and not isinstance(route, RemoteDelivery):
         return Result("failed", "the pause message requires a staff director")
-    if isinstance(director, staff.StaffRow):
+    if isinstance(director, staff.StaffRow) and (key is not None or not announcement_to_open_session):
         try:
             _ = delivery_access.enter_context(review_hold.pause_lock(director.id))
             current = staff.authority_snapshot().by_id(director.id)
@@ -7062,7 +7209,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                     and key.startswith(f"agents-resume:{director.id}:")):
                 return Result("refused", "the key does not match a pending resume continuation")
             if isinstance(pause_hold, review_hold.DirectorPauseHold):
-                if pause_delivery is PauseDelivery.ORDINARY:
+                if pause_delivery is PauseDelivery.ORDINARY and not announcement_to_open_session:
                     if isinstance(member, staff.StaffRow) and member.id != director.id:
                         return Result("failed", "the pause recipient differs from the requested member")
                     if isinstance(wait, review_hold.BatchWait) and not batch_delivery:
@@ -7116,7 +7263,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                            or isinstance(plan, SessionIdWithoutLiveRecipient)):
         return Result("retry", "the producer has no live local transport")
     batch_key = review_hold.BatchRecipientKey(str(director.id)) if isinstance(director, staff.StaffRow) else None
-    if (not batch_delivery and pause_delivery is PauseDelivery.ORDINARY
+    if (not announcement_to_open_session and not batch_delivery and pause_delivery is PauseDelivery.ORDINARY
             and isinstance(director, staff.StaffRow) and batch_key is not None
             and (wait is review_hold.BatchWait.GROUP or wait is review_hold.BatchWait.WHILE_TYPING and (
                 review_hold.typing_recent(batch_key, started.timestamp())

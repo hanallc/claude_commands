@@ -33,7 +33,8 @@ from scripts.direct.step_selection import Pinned, ROUTED
 
 class RoutingRuleTests(unittest.TestCase):
     def test_routing_flag_errors_describe_commands_and_configured_targets(self) -> None:
-        parser = shell_functions(Path(__file__).with_name("verify.sh"), "parse_routing_arguments")
+        parser = shell_functions(Path(__file__).with_name("verify.sh"),
+                                 "verify_option_takes_value", "parse_routing_arguments")
         cases = (
             ("--target", "--target needs one configured target, including natedev."),
             ("--mac", '--mac needs a reason: --mac "<why this command must run on macOS>".'),
@@ -50,7 +51,8 @@ class RoutingRuleTests(unittest.TestCase):
                     self.assertIn(message, result.stderr)
 
     def test_gpu_box_flags_need_a_value_and_the_hana_gpu_target(self) -> None:
-        parser = shell_functions(Path(__file__).with_name("verify.sh"), "parse_routing_arguments")
+        parser = shell_functions(Path(__file__).with_name("verify.sh"),
+                                 "verify_option_takes_value", "parse_routing_arguments")
         script = parser + '\nCMD=test\nparse_routing_arguments "$@"\nprintf "%s|" "${GPU_RUN_FLAGS[@]}" "${ARGS[@]}"'
         cases = (
             (("--region",), 2, "--region needs a value."),
@@ -70,7 +72,8 @@ class RoutingRuleTests(unittest.TestCase):
                     self.assertIn(text, result.stderr if status else result.stdout)
 
     def test_attached_is_a_build_flag_that_leaves_the_command_words(self) -> None:
-        parser = shell_functions(Path(__file__).with_name("verify.sh"), "parse_routing_arguments") + r'''
+        parser = shell_functions(Path(__file__).with_name("verify.sh"),
+                                 "verify_option_takes_value", "parse_routing_arguments") + r'''
 VERIFY_CALL_ENVIRONMENT=()
 CMD=$1
 shift
@@ -103,7 +106,8 @@ printf '%s\n' "${ARGS[@]}"
                     writing = build_targets.step_routing_rule(command, routing, selection, writes_tree=True)
                     self.assertIsInstance(writing, build_targets.NatedevOnly)
 
-        parser = shell_functions(Path(__file__).with_name("verify.sh"), "parse_routing_arguments") + r'''
+        parser = shell_functions(Path(__file__).with_name("verify.sh"),
+                                 "verify_option_takes_value", "parse_routing_arguments") + r'''
 VERIFY_CALL_ENVIRONMENT=()
 for CMD in check test doc lint example build final; do
     for flag in --target --mac --local; do

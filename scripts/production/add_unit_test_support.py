@@ -606,7 +606,7 @@ def submit_command(argv):
                            claude_set: bool = True) -> None:
         overrides: dict[str, dict[str, str | None]] = {
             "assignments": {"production": family},
-            "production.claude": {"director": director if claude_set else None},
+            "production.claude": {"director": director} if claude_set else {"director": None, "showrunner": None},
         }
         if family == "codex":
             overrides["production.codex"] = {"director": "gpt-test:high"}
