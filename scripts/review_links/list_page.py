@@ -414,6 +414,13 @@ def short_list_time(moment: datetime, zone: tzinfo | None) -> str:
     return f"{local:%b} {local.day} {local:%H:%M %Z}"
 
 
+def item_created_text(opened: the_list.Timestamp, zone: tzinfo | None) -> str:
+    if not isinstance(opened, datetime):
+        return ""
+    local = opened.astimezone(zone)
+    return f"Created {local:%b} {local.day}, {local:%H:%M %Z}"
+
+
 @dataclass(frozen=True)
 class UpcomingSeriesRun:
     selected: the_list.SeriesRun
@@ -2239,10 +2246,13 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     newest_card = max((card.time for card in shown_cards if card.time is not None), default=None)
     # Item 1087: a question that is newer than the status takes the first place alone.
     question_is_newest = newest_card is not None and (status_time is None or newest_card > status_time)
+    created = item_created_text(item.opened, today.tzinfo)
+    created_line = f'<span class="list-created">{html.escape(created)}</span>' if created else ''
     status = ''
     if latest_status and not duplicate_status and not (question_is_newest and not question):
         stamp = " · " + time_html(status_time, today) if status_time is not None else ""
-        status = (f'<section class="list-field-latest_status list-lead"><h3>{FIELD_LABELS["latest_status"]}{stamp}</h3>'
+        status = ('<section class="list-field-latest_status list-lead"><div class="list-status-heading">'
+                  + f'<h3>{FIELD_LABELS["latest_status"]}{stamp}</h3>' + created_line + '</div>'
                   + field_html("latest_status", latest_status, today, names) + '</section>')
     fields = ''.join(
         f'<section class="list-field-{field}"><h3>'
@@ -2268,7 +2278,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                       for label, _, text in (line.partition(": ") for line in delivered))
             + '</section>') if delivered else ''
     count = log.markup.count(' data-log-index="')
-    return ('<div class="list-panel list-panel-column"><div>' + needs_me_html(item) + done + report + asks
+    return ('<div class="list-panel list-panel-column"><div>' + ('' if status else created_line)
+            + needs_me_html(item) + done + report + asks
             + '<div class="list-lead-cards">' + lead + '</div>'
             + '<div class="list-item-fields">' + description + from_question_html(entry, links, today, names) + fields
             + '</div>' + changes_html + linked_items + item_links
@@ -2805,8 +2816,10 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         attrs += f' data-{name}="{escaped}"'
     row_id = key.replace("/", "-")
     panel = f"list-detail-{row_id}"
+    created = item_created_text(item.opened, today.tzinfo)
     number = page_frame.list_row_toggle(str(item.number), f"Show item {item.number}",
-                                        aria_controls=panel, id=f"list-toggle-{row_id}")
+                                        aria_controls=panel, id=f"list-toggle-{row_id}",
+                                        **({"aria_description": created} if created else {}))
     row_id, panel = html.escape(row_id), html.escape(panel)
     title = type_icon(the_list.item_type(item)) + '<strong>' + html.escape(item.title) + '</strong>'
     if mark is TopPriorityMark.TOP_ITEM:
@@ -4799,6 +4812,8 @@ font-weight:700}
 .item-links li{padding:6px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
 .item-links li:first-child{padding-top:0;border-top:0}
 .list-panel.list-panel-column{display:block}
+.list-panel .list-created{display:block;margin:0 0 5px;font-size:12px;line-height:18px;color:var(--ink-2)}
+.list-status-heading{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:0 12px}
 .list-lead-cards:empty{display:none}
 .list-panel .list-lead-cards>section{margin:12px 0 14px;padding:12px 14px;border:1px solid var(--line);border-left:3px solid var(--accent);
  border-radius:10px;background:var(--card)}
@@ -4940,11 +4955,16 @@ a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:a
  [data-feedback-form]:has([value="read"]):has(:is([value="top"],[value="clear-top"]))
  .list-actions:not(.list-repair-actions){column-gap:6px}
 .list-tell>[data-send-status]:empty{display:none}
-[data-feedback-form] button[value="read"][aria-description]{position:relative}
-[data-feedback-form] button[value="read"][aria-description]:is(:hover,:focus-visible)::after{
- content:attr(aria-description);position:absolute;z-index:3;right:0;bottom:calc(100% + 6px);
+:is(.list-toggle,[data-feedback-form] button[value="read"])[aria-description]{position:relative}
+:is(.list-toggle,[data-feedback-form] button[value="read"])[aria-description]:is(:hover,:focus-visible)::after{
+ content:attr(aria-description);position:absolute;z-index:3;
  white-space:nowrap;padding:6px 8px;background:var(--card);color:var(--ink);
  border:1px solid var(--ink-3);border-radius:6px;font-size:13px;font-weight:normal;pointer-events:none
+}
+[data-feedback-form] button[value="read"][aria-description]::after{right:0;bottom:calc(100% + 6px)}
+.list-toggle[aria-description]::after{
+ inset-inline-start:calc(100% + 6px);inset-block-start:50%;transform:translateY(-50%);
+ width:max-content;max-width:calc(100vw - 90px);white-space:normal;box-shadow:0 3px 10px #0006
 }
 .list-ask{border:1px solid var(--warning);border-radius:8px;padding:12px 14px;margin:0 0 12px}
 .list-ask h3{color:var(--warning);margin:0 0 8px}

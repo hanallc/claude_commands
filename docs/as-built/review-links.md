@@ -2384,6 +2384,10 @@ A row opens to show one column (List 1084, 1087 and 1088):
 5. the folded log.
 The Log row spans the open item and uses the same chevron as the rows.
 The latest status card is the only accent card. The description has no box border.
+The open item shows its creation time beside **Latest status** (List 2238).
+If the status card is absent, the creation time appears at the top of the detail.
+Hover over the item number or give it keyboard focus to see the same time in a tooltip.
+Both use the saved opening time in the user's time zone.
 The open row and its body are one block, with one accent bar on the left side.
 The open item shows the newest question card and each question that waits for nate; the log holds the others (List 1087).
 A question that is newer than the latest status comes first, and the status card does not show.

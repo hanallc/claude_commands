@@ -5110,6 +5110,35 @@ window.fetch=()=>new Promise(resolve=>{
             body = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
             self.assertIn(f'<h3>Latest status · <time datetime="{updated.isoformat()}">{expected}</time></h3>', body)
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_item_shows_its_created_time_in_the_detail_and_tooltip(self) -> None:
+        opened = datetime(2026, 11, 16, 2, 12, tzinfo=UTC)
+        with patch.object(the_list, "now", return_value=opened):
+            item = self.add("Check the creation time", number=1)
+        _ = the_list.update(MORTY.id, item.id, {"latest_status": "The report is ready."}, source="morty")
+
+        self.browser_action_sequence(r'''
+ const expected='Created Nov 15, 21:12 EST';
+ const number=row.querySelector('.list-toggle');
+ const line=recordDetails(row).querySelector('.list-status-heading .list-created');
+ check(line?.textContent===expected && line.getClientRects().length>0,
+  'The open item shows its creation time beside Latest status in the user zone.');
+ check(number.getAttribute('aria-description')===expected,'The item number has the same description.');
+ number.focus({focusVisible:true});
+ check(getComputedStyle(number,'::after').content===JSON.stringify(expected),
+  'Keyboard focus shows the creation time in the tooltip.');
+''', add_item=False)
+
+    def test_item_shows_its_created_time_without_latest_status(self) -> None:
+        item = self.add("Check the creation time without a status")
+        item = the_list.update(MORTY.id, item.id, {"latest_status": ""}, source="morty")
+        root = self.root / "reviews"
+        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                              status=change_page.DeliveryStatus(root), review_records={}).decode()
+        panel = detail.split('<div class="list-panel list-panel-column"><div>', 1)[1]
+        self.assertTrue(panel.startswith('<span class="list-created">Created Nov 16, 13:00 EST</span>'))
+        self.assertNotIn('class="list-status-heading"', panel)
+
     def test_report_hides_latest_status_only_when_it_repeats_the_report_words(self) -> None:
         item = self.file_repaired_report("Fix the menu")
         assert isinstance(item.report, the_list.ListReport)
