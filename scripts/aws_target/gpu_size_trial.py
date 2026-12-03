@@ -673,6 +673,12 @@ def keep_run_inputs(folder: Path, manifest: dict[str, object]) -> bool:
     if not online_path.exists():
         return not error.is_file() or read_json(error).get('terminal') is not True
     online = read_json(online_path)
+    mode = nextest_request(manifest)
+    if (isinstance(mode, HanaGpuRequest) and mode.quota_class is ledger.SpotQuotaClass.G_AND_VT
+            and not isinstance(mode.region, Pinned)):
+        if 'ranked_offers' not in online or any(row['region'] != online.get('region')
+                                                for row in ledger.rows(online, 'ranked_offers')):
+            return True
     confirmation = online.get('confirmed_inputs')
     if confirmation is None or online.get('input_bucket_pending') or online.get('input_refresh_pending'):
         return True
@@ -2150,7 +2156,7 @@ def gpu_attempt_id(trial_id: str, size: str, region: str = '', zone: str = '') -
     return hashlib.sha256(':'.join(parts).encode()).hexdigest()
 
 
-def gpu_launch_timestamp(aws_time: object) -> float | Literal['unreported']:
+def aws_timestamp(aws_time: object) -> float | Literal['unreported']:
     if isinstance(aws_time, str):
         try:
             launched = datetime.fromisoformat(aws_time)
@@ -2169,7 +2175,7 @@ def gpu_launch_report(launched: dict[str, object], instance: str, region: str, z
     reply_size = launched.get('InstanceType')
     launched_size = reply_size if isinstance(reply_size, str) and reply_size else size
     report: dict[str, object] = {'region': region, 'zone': launched_zone, 'instance': instance}
-    launched_at = gpu_launch_timestamp(launched.get('LaunchTime'))
+    launched_at = aws_timestamp(launched.get('LaunchTime'))
     if launched_at != 'unreported':
         report['launched_at'] = launched_at
     if launched_zone == offer.subnet.get('zone') and launched_size == size:
@@ -2207,7 +2213,7 @@ class GpuLaunchTimeRecorder:
                     if instance.get('InstanceId') != pending.instance:
                         continue
                     if 'launched_at' not in pending.report:
-                        launched_at = gpu_launch_timestamp(instance.get('LaunchTime'))
+                        launched_at = aws_timestamp(instance.get('LaunchTime'))
                         if launched_at == 'unreported':
                             continue
                         pending = replace(pending, report=dict(pending.report, launched_at=launched_at))
@@ -2607,10 +2613,14 @@ class GpuTrialWorker:
             for number, part in enumerate(parts, 1):
                 # S3 requires a source larger than 5 MB when the request specifies a range.
                 byte_range = ('--copy-source-range', f'bytes={part.first}-{part.last}') if len(parts) > 1 else ()
-                self.gates.book.record_gpu_closure_copy_part(booking.identity, part.last + 1)
+                requested_at = int(self.gates.clock())
+                self.gates.book.start_gpu_closure_copy_part(booking.identity, part.last + 1, requested_at)
                 copied = api.call('upload-part-copy', *location, *upload, *copy_from, *byte_range,
                                   '--part-number', str(number), service='s3api', timeout_s=timeout_s)
                 result = mapping(copied['CopyPartResult'])
+                reported_at = aws_timestamp(result.get('LastModified'))
+                transferred_at = int(self.gates.clock() if reported_at == 'unreported' else reported_at)
+                self.gates.book.finish_gpu_closure_copy_part(booking.identity, part.last + 1, transferred_at)
                 expected = base64.b64encode(part.sha256).decode('ascii')
                 if result.get('ChecksumSHA256') != expected:
                     raise ValueError('The copied GPU closure part differs from the prepared closure')
@@ -2636,8 +2646,7 @@ class GpuTrialWorker:
                                 daily_limit: DailyLimitScope) -> Generator[list[tuple[str, Path]]]:
         bucket = gpu_input_bucket(online)
         origin = gpu_result_bucket(online)
-        locks = self.gates.book.directory / 'gpu-size-trial' / 'uploads'
-        with control_lock(locks), ExitStack() as staging:
+        with self.gates.book.gpu_input_uploads(self.gates.clock), ExitStack() as staging:
             uploads: list[tuple[str, Path]] = []
             for entry in inputs:
                 key = entry.key

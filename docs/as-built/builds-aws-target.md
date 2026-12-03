@@ -1891,18 +1891,23 @@ The worker checks the size and SHA-256 before it signs the regional download.
 Later runs reuse the verified closure in that region.
 The worker signs input links for the bucket's region and sends results to the home bucket.
 The spend guard reserves the estimated transfer cost before the worker starts the closure copy.
-An open copy counts against the current spending periods.
+The reservation counts against the current spending periods while the worker holds the upload lock.
+Before a spending decision, the ledger settles reservations if the upload lock has no holder.
+It releases a reservation if the worker sent no parts.
 The ledger records the completed copy against the trial, even if EC2 refuses the launch.
 Another trial can verify the copied object and complete the original ledger record.
 The ledger releases the reservation if S3 refuses to start the upload.
-If a part fails, the ledger keeps the estimated charge for bytes that may have transferred.
-The estimate uses the recorded copy charges and preserves the remaining transfer charges from the latest bill.
+The ledger records each part on the UTC day of its transfer.
+If the part reply is lost, the ledger uses the request time to estimate when the bytes transferred.
+The estimate matches copy charges to billed transfer by UTC day and route.
+It preserves the remaining transfer charges from the latest bill.
 Later runs with regional inputs have no download transfer estimate.
 Runs that use the home bucket from another region retain the bundle download estimate.
 The worker checks the cost tag on a saved regional bucket before a new launch.
 If the check fails, the worker verifies the inputs in the Ohio bucket before signing the download links.
 If the local inputs are already gone, the worker stops and asks for a new trial.
-Cleanup keeps the prepared inputs until the worker confirms their bucket, keys, and checksums or the trial ends.
+Cleanup keeps the prepared inputs while a retry can select another region.
+For a fixed destination, cleanup can remove local inputs after the worker confirms their bucket, keys, and checksums.
 The prepared system enables NVIDIA Vulkan and starts the trial runner.
 The runner uploads each run's report and memory rows separately.
 The wrapper records `ru_maxrss` for the largest single process of each test.

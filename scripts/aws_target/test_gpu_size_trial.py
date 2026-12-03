@@ -1811,6 +1811,7 @@ class FakeGpuAws:
                 raise subprocess.TimeoutExpired(arguments, timeout=5)
             digest = hashlib.sha256(data)
             reply = {'CopyPartResult': {'ETag': digest.hexdigest(),
+                                        'LastModified': datetime.fromtimestamp(self.now, UTC).isoformat(),
                                         'ChecksumSHA256': base64.b64encode(digest.digest()).decode()}}
         elif operation == 'complete-multipart-upload':
             key = arguments[arguments.index('--key') + 1]
@@ -2982,13 +2983,38 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertNotIn('describe-spot-instance-requests', self.fake.events)
 
         with self.subTest(case='The retry bucket fails setup'):
+            frankfurt = 'eu-central-1'
+            override_fixture_settings(conf.path('cloud_gate'), f'spot_candidate_regions={first} {frankfurt}\n')
+            self.deployment['regions'] = [
+                dict(row, region=frankfurt, subnets=[{'id': 'subnet-fixture', 'zone': frankfurt + 'a'}])
+                if row['region'] == second else row for row in ledger.rows(self.deployment, 'regions')]
+            trial.write_json(self.root / 'targets/aws/gate-deployment.json', self.deployment)
+            self.fake.quotas[frankfurt] = self.fake.quotas[second]
+            self.fake.live_prices[frankfurt, size] = self.fake.live_prices[second, size]
+            second = frankfurt
             _ = self.prepare_assigned_trial()
             self.fake.allow_regional_buckets = True
+            cleanup = ['--cleanup', str(self.folder), '--directory', str(self.state), '--settings', str(self.settings)]
+            save = cloud_gate.save
+
+            def stop_after_refusal(path: Path, row: dict[str, object]) -> None:
+                save(path, row)
+                if path.name == 'result.json' and 'quota_refusal' in row:
+                    raise KeyboardInterrupt('The EC2 refusal is saved')
+
+            with mock.patch.object(cloud_gate, 'save', stop_after_refusal):
+                with self.assertRaisesRegex(KeyboardInterrupt, 'The EC2 refusal is saved'):
+                    self.execute()
+            with mock.patch.object(trial, 'AwsCli', return_value=self.worker.gates.api):
+                self.assertEqual(trial.online_main(cleanup), 0)
+            self.assertEqual(trial.read_json(self.folder / 'online.json')['region'], first)
+            self.assertEqual((self.folder / 'closure.export').read_bytes(), b'fixture closure.export')
+            self.assertTrue((self.folder / 'cargo-home').is_dir())
+
             self.fake.bucket_policy_errors.add(second)
             with self.assertRaisesRegex(AwsUnavailable, 'put-bucket-policy: SlowDown'):
                 self.execute()
 
-            cleanup = ['--cleanup', str(self.folder), '--directory', str(self.state), '--settings', str(self.settings)]
             with mock.patch.object(trial, 'AwsCli', return_value=self.worker.gates.api):
                 self.assertEqual(trial.online_main(cleanup), 0)
             online = trial.read_json(self.folder / 'online.json')
