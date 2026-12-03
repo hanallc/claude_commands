@@ -29,9 +29,9 @@ SCALER_CALLS: dict[str, frozenset[tuple[str, str]]] = {
     'gpu_size_trial.py': frozenset({
         ('configure', 'export-credentials'), ('ec2', 'describe-instance-type-offerings'),
         ('ec2', 'describe-instance-types'), ('ec2', 'describe-instances'), ('ec2', 'describe-spot-price-history'),
-        ('ec2', 'run-instances'), ('s3api', 'abort-multipart-upload'), ('s3api', 'complete-multipart-upload'),
+        ('ec2', 'run-instances'), ('s3', 'cp'), ('s3api', 'abort-multipart-upload'), ('s3api', 'complete-multipart-upload'),
         ('s3api', 'create-bucket'), ('s3api', 'create-multipart-upload'), ('s3api', 'get-bucket-tagging'),
-        ('s3api', 'head-bucket'), ('s3api', 'head-object'), ('s3api', 'list-objects-v2'),
+        ('s3api', 'get-object'), ('s3api', 'head-bucket'), ('s3api', 'head-object'), ('s3api', 'list-objects-v2'),
         ('s3api', 'put-bucket-encryption'), ('s3api', 'put-bucket-lifecycle-configuration'),
         ('s3api', 'put-bucket-policy'), ('s3api', 'put-bucket-tagging'), ('s3api', 'put-object'),
         ('s3api', 'put-public-access-block'), ('s3api', 'upload-part-copy'), ('service-quotas', 'get-service-quota'),
@@ -45,6 +45,7 @@ SCALER_CALLS: dict[str, frozenset[tuple[str, str]]] = {
 SERVICE_PREFIXES = {'s3api': 's3', 'service-quotas': 'servicequotas'}
 IAM_ACTIONS: dict[tuple[str, str], tuple[str, ...]] = {
     ('configure', 'export-credentials'): (),
+    ('s3', 'cp'): ('s3:PutObject', 's3:AbortMultipartUpload'),
     ('s3api', 'complete-multipart-upload'): ('s3:PutObject',),
     ('s3api', 'create-bucket'): ('s3:CreateBucket', 's3:TagResource'),
     ('s3api', 'create-multipart-upload'): ('s3:PutObject',),
@@ -68,13 +69,12 @@ def aws_calls(path: Path) -> frozenset[tuple[str, str]]:
         if not node.args or not isinstance(node.args[0], ast.Constant) or not isinstance(node.args[0].value, str):
             continue
         operation = node.args[0].value
-        if '-' not in operation:
-            continue
         service = 'ec2'
         for keyword in node.keywords:
             if keyword.arg == 'service' and isinstance(keyword.value, ast.Constant) and isinstance(keyword.value.value, str):
                 service = keyword.value.value
-        found.add((service, operation))
+        if '-' in operation or service == 's3':
+            found.add((service, operation))
     return frozenset(found)
 
 

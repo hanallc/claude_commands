@@ -3031,13 +3031,15 @@ class GpuTrialWorker:
                before_upload: Callable[[], None] = lambda: None) -> None:
         api = self.gates.regional_api(bucket.region)
         if path.stat().st_size < 5 * 1024**3:
-            service, operation = 's3api', 'put-object'
-            arguments = ('--bucket', bucket.name, '--key', key, '--body', str(path))
+            body = str(path)
+            before_upload()
+            _ = api.call('put-object', '--bucket', bucket.name, '--key', key, '--body', body,
+                         service='s3api', timeout_s=timeout_s)
         else:
-            service, operation = 's3', 'cp'
-            arguments = (str(path), 's3://' + bucket.name + '/' + key, '--only-show-errors')
-        before_upload()
-        _ = api.call(operation, *arguments, service=service, timeout_s=timeout_s)
+            source = str(path)
+            destination = 's3://' + bucket.name + '/' + key
+            before_upload()
+            _ = api.call('cp', source, destination, '--only-show-errors', service='s3', timeout_s=timeout_s)
 
     def input_availability(self, bucket: GpuTrialBucket, key: str, *,
                            verify_checksum: bool = False) -> GpuInputAvailable | GpuInputMissing:
