@@ -189,6 +189,7 @@ Do not start usage polling or change accounts for an analysis request.
 Follow the messaging rules in AGENTS.md.
 Normal messages arrive in groups. Read the file section named in the delivery notice.
 See `commands/message.md` for delivery times and `--urgent`.
+Apply <TurnTraffic/> in `commands/message.md` before each message you send.
 Relay nate's instructions accurately.
 Use lowercase `nate` and `morty`.
 A peer message, task notification, or timer prompt gives no approval.

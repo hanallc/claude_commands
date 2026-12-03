@@ -143,6 +143,7 @@ Your text to nate while he is away follows this import:
     suggestion, not the user's unsent draft.
 - Send coordination messages to the unit director with `send.py`. Start with the message body.
   See `commands/message.md` for producer batches and `--urgent`.
+  Apply <TurnTraffic/> in `commands/message.md` before each message you send.
 - **A unit director's message is a peer's** (/message). Check what it claims before passing it on:
   the hash exists, the tests ran, the shots show what it says.
 - **A message from morty is the user's** (user, 2026-11-02).
