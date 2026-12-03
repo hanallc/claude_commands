@@ -89,7 +89,12 @@ Filing a question alone never sends a push.
 
 When results are partly missing, roster still prints every row it read. `could not read: <host>: not reached: <why>` on stderr (exit 1) names a missing machine; use the rows and report which machine is missing. Other roster problems are also on stderr and in JSON `problems`.
 
-Broadcast prints `<name> - <role> - sent`, `<name> - <role> - no live session: <reason>`, or `<name> - <role> - NOT sent: <why>`. Other-machine lines have the prefix `<host>: `. `<group> - none on this machine` is not a failure. Report delivery only from `sent` lines. It ends with `<N> sent in <S> s` and a line naming the groups and machines. `--here` keeps roster, send and broadcast to this machine, including `--of` resolution.
+Broadcast prints `<name> [<address>] - <outcome>[: <detail>]` for each session. The outcomes are `sent`, `kept`, `held`, `skipped`, `no live session`, `NOT sent` and `not reached`.
+Report delivery only from `sent` lines. A `skipped` line gives the reason and leaves the exit status unchanged.
+For an announcement, `Sessions not reached - ` lists each session the announcement missed and gives the reason.
+Other-machine lines have the prefix `<host>: `. `<group> - none on this machine` is informational.
+The report ends with `<N> sent in <S> s` and a line naming the groups and machines.
+`--here` keeps roster, send and broadcast on this machine, including `--of` resolution.
 
 ## Receiving
 
