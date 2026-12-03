@@ -1396,18 +1396,34 @@ try {
           const local = {...measured, name:'fixture: nextest', unit:'', showrunner:'', title:{unit:'',step:'nextest'},
             machine:'natedev', used:1, reserved:9, counted:10, vcpus:32, started_at:remote.read_at,
             progress:{kind:'NoProgress'}};
-          const card = `document.querySelector('#walk').closest('.card')`;
-          const contrast = `(a, b) => {
-            const luminance = color => {
-              const channels = color.match(/^rgba?\\(([^)]+)\\)/)[1].split(',').slice(0, 3).map(Number);
+          const card = `document.querySelector('.running-card')`;
+          const contrast = `(foreground, background, opacity = 1) => {
+            const canvas = document.createElement('canvas');
+            canvas.width = canvas.height = 1;
+            const pixel = canvas.getContext('2d', {willReadFrequently:true});
+            const luminance = () => {
+              const channels = Array.from(pixel.getImageData(0, 0, 1, 1).data.slice(0, 3));
               const linear = channels.map(value => {
                 const s = value / 255;
                 return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
               });
               return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
             };
-            const first = luminance(a), second = luminance(b);
+            pixel.fillStyle = background;
+            pixel.fillRect(0, 0, 1, 1);
+            const second = luminance();
+            pixel.fillStyle = foreground;
+            pixel.globalAlpha = opacity;
+            pixel.fillRect(0, 0, 1, 1);
+            const first = luminance();
             return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
+          }`;
+          const capHeight = `selector => {
+            const style = getComputedStyle(document.querySelector(selector));
+            const canvas = document.createElement('canvas').getContext('2d');
+            canvas.font = [style.fontWeight, style.fontSize, style.fontFamily].join(' ');
+            const size = canvas.measureText('H');
+            return size.actualBoundingBoxAscent + size.actualBoundingBoxDescent;
           }`;
           async function save(name, selector) {
             const clip = await evaluate(`(() => {
@@ -1432,18 +1448,16 @@ try {
           const metrics = await evaluate(`(() => {
             const ratio = ${contrast};
             const color = getComputedStyle(${card}).backgroundColor;
+            const add = getComputedStyle(document.querySelector('.row-add'));
+            const machine = getComputedStyle(document.querySelector('.walk-table .machine-icon.run'));
+            const shadow = machine.boxShadow.match(/^[a-z]+\\([^)]*\\)/)?.[0];
+            if (!shadow) throw new Error('The Running machine icon has no outline color.');
             const outlines = [
-              getComputedStyle(document.querySelector('.row-add')).borderTopColor,
-              getComputedStyle(document.querySelector('.walk-table .machine-icon.run')).boxShadow,
+              ratio(add.borderTopColor, color, Number(add.opacity)),
+              ratio(shadow, color, Number(machine.opacity)),
             ];
-            const canvas = document.createElement('canvas').getContext('2d');
-            const capHeights = ['used-amount', 'reserved-amount'].map(name => {
-              const style = getComputedStyle(document.querySelector('.wrow .' + name));
-              canvas.font = [style.fontWeight, style.fontSize, style.fontFamily].join(' ');
-              const size = canvas.measureText('H');
-              return size.actualBoundingBoxAscent + size.actualBoundingBoxDescent;
-            });
-            return {outlines:outlines.map(outline => ratio(outline, color)), capHeights};
+            const capHeights = ['.wrow .used-amount', '.wrow .reserved-amount'].map(${capHeight});
+            return {outlines, capHeights};
           })()`);
           for (const ratio of metrics.outlines) assert.ok(ratio >= 3, `Control outline contrast is ${ratio}:1.`);
           assert.deepEqual(metrics.capHeights, [9, 9], 'Both memory readouts must have a 9 px cap height.');
@@ -1483,8 +1497,10 @@ try {
             return [row.querySelector('.step').textContent, row.querySelector('td.machine > span:last-child').textContent];
           })()`);
           assert.deepEqual(labels, ['hana · test', '→ hana-gpu']);
+          const freeCapHeight = await evaluate(`(${capHeight})('.free-amount')`);
+          assert.ok(freeCapHeight >= 9, `The Free readout cap height is ${freeCapHeight} px.`);
           await save('preparation', card);
-          console.log(JSON.stringify({pass:true,output,width:1440,height:1400,scale:1,...metrics,machineContrast}));
+          console.log(JSON.stringify({pass:true,output,width:1440,height:1400,scale:1,...metrics,freeCapHeight,machineContrast}));
           break browserProof;
         }
         if (killEveryRow) {

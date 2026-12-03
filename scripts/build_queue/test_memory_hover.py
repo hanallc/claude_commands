@@ -1077,11 +1077,16 @@ document.body.style.paddingBottom = '100vh';
 const row = document.querySelector('tr[data-tip="row:layout-run"]');
 const neighbor = document.querySelector('tr[data-tip="row:' + guest.key + '"]');
 const bounds = element => element.getBoundingClientRect();
-scrollBy(0, bounds(row).top - 120);
-row.dispatchEvent(new PointerEvent('pointermove', {bubbles:true, pointerType:'mouse',
+const hover = () => row.dispatchEvent(new PointerEvent('pointermove', {bubbles:true, pointerType:'mouse',
   clientX:bounds(row.querySelector('.step')).left + 4, clientY:bounds(row).top + 10}));
+scrollBy(0, bounds(row).top - 120);
+hover();
+// Leave room above the first row but too little room above its headings.
+scrollBy(0, bounds(row).top - bounds(tip.firstElementChild).height - 20);
+hover();
 const overlaps = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
 const card = bounds(tip.firstElementChild);
+const runningHeadings = bounds(document.querySelector('.walk-table thead'));
 const title = tip.querySelector('dt.title');
 const range = document.createRange();
 range.selectNodeContents(title);
@@ -1091,11 +1096,18 @@ const bar = heading.parentElement.querySelector('.roomb');
 const titleStatus = bounds(tip.querySelector('dd.title'));
 const highlighted = document.querySelector('.wrow.queue-highlight');
 const band = document.querySelector('.queue-emphasis');
+const runningCard = row.closest('.card');
+const cardStyle = getComputedStyle(runningCard);
+const lastBadge = Math.max(...[...runningCard.querySelectorAll('.machine-key .machine-badge')]
+  .map(badge => bounds(badge).bottom));
 document.querySelector('#result').textContent = JSON.stringify({
   rowOverlap:overlaps(card, bounds(row)) || overlaps(card, bounds(neighbor)),
+  columnHeadingOverlap:overlaps(card, runningHeadings),
   highlightOffset:Math.round(bounds(band).top - bounds(highlighted).top),
   titleLines:lines.size, titleStatusOverlap:overlaps(range.getBoundingClientRect(), titleStatus),
   headingOverlap:[...heading.children].some(text => overlaps(bounds(text), bounds(bar))),
+  bottomPaddingMatches:cardStyle.paddingBottom === cardStyle.paddingLeft,
+  legendClearance:Math.round(bounds(runningCard).bottom - parseFloat(cardStyle.borderBottomWidth) - lastBadge),
   titleWidth:bounds(title).width, textWidth:range.getBoundingClientRect().width,
   cardWidth:card.width, statusWidth:titleStatus.width,
 });
@@ -1111,9 +1123,9 @@ document.querySelector('#result').textContent = JSON.stringify({
         output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
         measured = cast(dict[str, object], json.loads(output))
         self.assertNotIn("error", measured, measured)
-        for check, expected in (("rowOverlap", False), ("highlightOffset", 0),
+        for check, expected in (("rowOverlap", False), ("columnHeadingOverlap", False), ("highlightOffset", 0),
                                 ("titleLines", 1), ("titleStatusOverlap", False),
-                                ("headingOverlap", False)):
+                                ("headingOverlap", False), ("bottomPaddingMatches", True), ("legendClearance", 18)):
             with self.subTest(check=check):
                 self.assertEqual(measured[check], expected, measured)
 

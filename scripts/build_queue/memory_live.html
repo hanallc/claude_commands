@@ -47,7 +47,9 @@ __PAGE_FRAME_STYLE__
   padding: 4px 14px; border: 1px solid var(--cap); border-radius: 999px; background: var(--card); color: var(--cap); font-weight: 600; pointer-events: none; }
 .paused-badge[hidden] { display: none; }
 .paused-badge .pb { width: 10px; height: 11px; border-left: 3px solid currentColor; border-right: 3px solid currentColor; }
-.card, :root.layout-measuring .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px 18px 14px; margin: 0 0 16px; }
+.card, :root.layout-measuring .card { --card-side-padding: 18px; background: var(--card); border: 1px solid var(--line);
+  border-radius: 12px; padding: 18px var(--card-side-padding) var(--card-bottom-padding, 14px); margin: 0 0 16px; }
+.running-card { --card-bottom-padding: var(--card-side-padding); }
 .answer { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin-bottom: 6px; }
 .answer .big { font-size: 2.6rem; font-weight: 700; line-height: 1; letter-spacing: -0.02em; }
 .answer .big small { font-size: 1.1rem; font-weight: 600; color: var(--ink-2); }
@@ -584,7 +586,7 @@ body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 .walk-axis .ticks { position: relative; height: 16px; line-height: 16px; }
 .walk-axis .ticks span { position: absolute; transform: translateX(-50%); }
 @media (max-width: 560px) {
-  .card { padding: 14px 12px; }
+  .card { --card-side-padding: 12px; padding: 14px var(--card-side-padding) var(--card-bottom-padding, 12px); }
   .walk-head { flex-wrap: wrap; gap: 4px; }
   .walk-tokens { margin-left: 0; }
   .gauge { grid-template-columns: minmax(0, 1fr); row-gap: 6px; font-size: 0.75rem; }
@@ -602,7 +604,8 @@ body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 .pressure-reason { color: var(--ink-2); overflow-wrap: anywhere; }
 .walk-key, .machine-key { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 24px; color: var(--ink-2); font-size: 0.85rem; }
 .walk-key { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
-.machine-key { margin-top: 8px; }
+/* Leave room for the badges below the legend icons. */
+.machine-key { margin-top: 8px; padding-bottom: 7px; }
 .walk-key .key, .machine-key .key { display: inline-flex; align-items: center; gap: 6px; }
 .walk-key .key { cursor: help; }
 .machine-key .key { gap: 12px; color: var(--ink); }
@@ -842,7 +845,7 @@ small .aws-point { cursor: help; }
     </details>
   </section>
 
-  <section class="card">
+  <section class="card running-card">
     <div id="kill-results" role="status" aria-live="polite"></div>
     <div class="walk-head"><span class="section-head" id="walk-title" data-tip="walkhead">Running, in start order</span><div class="walk-tokens num" data-tip="tokens"><span>Tokens</span><dl id="walk-tokens"></dl></div></div>
     <div class="bump-notices wait-note" id="bump-notices" role="status" hidden></div>
@@ -2741,7 +2744,7 @@ function fitProgramCharts(box) {
 }
 function runningRowBounds(key) {
   if (!/^(call:)?row:/.test(key)) return null;
-  const rows = [...$("walk").querySelectorAll('.wrow[data-run], .walk-table tr[data-tip^="row:"]')]
+  const rows = [...$("walk").querySelectorAll('.wrow[data-run], .walk-table thead tr, .walk-table tr[data-tip^="row:"]')]
     .map(row => row.getBoundingClientRect());
   if (!rows.length) return null;
   return {top:Math.min(...rows.map(row => row.top)), bottom:Math.max(...rows.map(row => row.bottom)),
