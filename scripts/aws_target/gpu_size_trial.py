@@ -2021,6 +2021,10 @@ def regional_closure_metadata(head: dict[str, object], entry: SharedGpuInput, si
     return metadata
 
 
+class GpuClosureCopyBudgetStop(ValueError):
+    pass
+
+
 def saved_shared_inputs(folder: Path, online: dict[str, object], manifest: dict[str, object]) -> list[SharedGpuInput]:
     hashes = mapping(manifest['sha256'])
     inputs = [SharedGpuInput('closure.export', folder / 'closure.export', ledger.text(hashes, 'closure.export'))]
@@ -2543,7 +2547,9 @@ class GpuTrialWorker:
         return evidence.expires_at
 
     def copy_regional_closure(self, origin: GpuTrialBucket, destination: GpuTrialBucket,
-                              entry: SharedGpuInput, size: int, owner: str, timeout_s: int) -> None:
+                              entry: SharedGpuInput, request: ledger.GpuClosureCopy,
+                              timeout_s: int) -> ledger.GpuBundleTransfer:
+        size = request.transfer.size_bytes
         parts = closure_copy_parts(entry, size)
         source = self.input_availability(origin, entry.key)
         if isinstance(source, GpuInputMissing):
@@ -2556,7 +2562,12 @@ class GpuTrialWorker:
         location = ('--bucket', destination.name, '--key', entry.key)
         composite = hashlib.sha256(b''.join(part.sha256 for part in parts)).digest()
         checksum = base64.b64encode(composite).decode('ascii') + f'-{len(parts)}'
-        metadata = {'sha256': entry.checksum, 'multipart-sha256': checksum, 'copied-for': owner}
+        request = replace(request, reserved_at=int(self.gates.clock()))
+        booking = self.gates.book.reserve_gpu_closure_copy(self.gates.settings_path, request)
+        if isinstance(booking, ledger.GateCapReached):
+            raise GpuClosureCopyBudgetStop(booking.reason)
+        metadata = {'sha256': entry.checksum, 'multipart-sha256': checksum,
+                    'copied-for': booking.trial.trial_id, 'closure-copy-id': booking.copy_id}
         created = api.call('create-multipart-upload', *location, '--checksum-algorithm', 'SHA256',
                            '--metadata', json.dumps(metadata), service='s3api')
         upload = ('--upload-id', ledger.text(created, 'UploadId'))
@@ -2580,12 +2591,15 @@ class GpuTrialWorker:
             with suppress(AwsUnavailable, subprocess.SubprocessError):
                 _ = api.call('abort-multipart-upload', *location, *upload, service='s3api')
             raise
+        _ = self.gates.book.complete_gpu_closure_copy(booking.copy_id, int(self.gates.clock()))
         verified = api.call('head-object', *location, '--checksum-mode', 'ENABLED', service='s3api')
         _ = regional_closure_metadata(verified, entry, size)
+        return booking.transfer
 
     @contextmanager
     def verified_shared_uploads(self, folder: Path, online: dict[str, object], inputs: Sequence[SharedGpuInput], *,
-                                last_stop_at: int, timeout_s: int) -> Generator[list[tuple[str, Path]]]:
+                                last_stop_at: int, timeout_s: int,
+                                daily_limit: DailyLimitScope) -> Generator[list[tuple[str, Path]]]:
         bucket = gpu_input_bucket(online)
         origin = gpu_result_bucket(online)
         locks = self.gates.book.directory / 'gpu-size-trial' / 'uploads'
@@ -2600,13 +2614,33 @@ class GpuTrialWorker:
                     size = ledger.nonnegative_integer(sizes, entry.name) if entry.name in sizes else entry.path.stat().st_size
                     owner = ledger.text(online, 'trial')
                     copies = mapping(online.get('regional_closure_copies', {}))
-                    if isinstance(evidence, GpuInputAvailable) and evidence.expires_at > last_stop_at:
-                        item = regional_closure_metadata(evidence.metadata, entry, size)
-                        if item.get('copied-for') != owner or bucket.name in copies:
+                    recorded: dict[str, object] = {'size_bytes': size}
+                    reusable = False
+                    if isinstance(evidence, GpuInputAvailable):
+                        item = mapping(evidence.metadata.get('Metadata', {}))
+                        copy_id = item.get('closure-copy-id')
+                        same_trial = item.get('copied-for') == owner
+                        reusable = evidence.expires_at > last_stop_at
+                        if reusable or same_trial and isinstance(copy_id, str):
+                            _ = regional_closure_metadata(evidence.metadata, entry, size)
+                        if same_trial and isinstance(copy_id, str):
+                            done = self.gates.book.complete_gpu_closure_copy(copy_id, int(self.gates.clock()))
+                            recorded['usd'] = str(done.transfer.usd)
+                        if reusable and (not same_trial or bucket.name in copies):
                             continue
-                    else:
-                        self.copy_regional_closure(origin, bucket, entry, size, owner, timeout_s)
-                    copies[bucket.name] = {'size_bytes': size}
+                    if not reusable:
+                        values = conf.read_or_repository('cloud_gate', missing_keys_from_repository=True)
+                        rate = values.value('gpu_size_trial.transfer_usd_per_gb', money)
+                        scope = ledger.GateTrialBudget(owner, conf.decimal(ledger.text(online, 'limit_usd')))
+                        request = ledger.GpuClosureCopy(uuid4().hex, scope, bucket.name, key,
+                            ledger.GpuBundleTransfer(size, Decimal(size) * rate / 10**9),
+                            int(self.gates.clock()), daily_limit)
+                        transfer = self.copy_regional_closure(origin, bucket, entry, request, timeout_s)
+                        if bucket.name in copies:
+                            # The launch estimate already has a copy for this bucket.
+                            continue
+                        recorded['usd'] = str(transfer.usd)
+                    copies[bucket.name] = recorded
                     online['regional_closure_copies'] = copies
                     save_online_trial(folder / 'online.json', online)
                     continue
@@ -2668,7 +2702,8 @@ class GpuTrialWorker:
                     inputs = [SharedGpuInput(name, cargo if name == cargo.name else folder / name,
                                              ledger.text(hashes, name)) for name in GPU_SHARED_INPUTS]
                     with self.verified_shared_uploads(folder, online, inputs, last_stop_at=last_stop_at,
-                                                      timeout_s=lifetime_s) as uploads:
+                            timeout_s=lifetime_s,
+                            daily_limit=mode.daily_limit if isinstance(mode, HanaGpuRequest) else COUNTED_IN_DAILY_LIMIT) as uploads:
                         self.upload(bucket, prefix + '/payload.tar', payload, lifetime_s)
                         for key, path in uploads:
                             self.upload(bucket, key, path, lifetime_s)
@@ -2703,8 +2738,10 @@ class GpuTrialWorker:
             return
         bucket = gpu_input_bucket(online)
         inputs = saved_shared_inputs(folder, online, manifest)
+        mode = nextest_request(manifest)
         with self.verified_shared_uploads(folder, online, inputs, last_stop_at=last_stop_at,
-                                          timeout_s=lifetime_s) as uploads:
+                timeout_s=lifetime_s,
+                daily_limit=mode.daily_limit if isinstance(mode, HanaGpuRequest) else COUNTED_IN_DAILY_LIMIT) as uploads:
             for key, path in uploads:
                 self.upload(bucket, key, path, lifetime_s)
         online['shared_inputs_valid_through'] = last_stop_at
@@ -3070,6 +3107,12 @@ class GpuTrialWorker:
                 self.run_boxes(folder, deployment, manifest, mode, online, allowed_types,
                                ranked_offers=ranked_offers, regional_claim=regional_claim)
                 return
+            except GpuClosureCopyBudgetStop as error:
+                if online.pop('input_bucket_pending', False):
+                    save_online_trial(path, online)
+                print(f'GPU size trial stopped: {error}', flush=True)
+                cloud_gate.save(receipt, {'trial': trial_id, 'status': 'budget stop', 'reason': str(error)})
+                return
             except cloud_gate.AwsServiceFailure as error:
                 if (not isinstance(mode, HanaGpuRequest) or not error.first_attempt
                         or error.code not in HANA_GPU_OFFER_REFUSALS):
@@ -3246,9 +3289,11 @@ class GpuTrialWorker:
                 size_bytes = sum(ledger.nonnegative_integer(sizes_bytes, name) for name in bundle_names)
             elif regional_copy and not any(row.attempt == regional_copy.get('attempt') for row in reservations):
                 size_bytes = ledger.nonnegative_integer(regional_copy, 'size_bytes')
+                if 'usd' in regional_copy:
+                    transfer = ledger.GpuBundleTransfer(size_bytes, money(ledger.text(regional_copy, 'usd')))
                 regional_copy['attempt'] = attempt
                 save_online_trial(path, online)
-            if size_bytes or region != bucket.region:
+            if isinstance(transfer, ledger.NoGpuBundleTransfer) and (size_bytes or region != bucket.region):
                 values = conf.read_or_repository('cloud_gate', missing_keys_from_repository=True)
                 rate = values.value('gpu_size_trial.transfer_usd_per_gb', money)
                 transfer = ledger.GpuBundleTransfer(size_bytes, Decimal(size_bytes) * rate / 10**9)

@@ -1643,6 +1643,7 @@ class FakeGpuAws:
         self.object_headers: dict[tuple[str, str], dict[str, object]] = {}
         self.copy_parts: dict[int, bytes] = {}
         self.copies: list[tuple[str, str, str]] = []
+        self.on_copy_start: Callable[[str, str], None] | None = None
         self.put_locations: list[tuple[str, str, str]] = []
         self.expirations: dict[str, str] = {}
         self.put_keys: list[str] = []
@@ -1778,6 +1779,8 @@ class FakeGpuAws:
                 reply['Expiration'] = self.expirations[key]
         elif operation == 'create-multipart-upload':
             key = arguments[arguments.index('--key') + 1]
+            if self.on_copy_start is not None:
+                self.on_copy_start(bucket, key)
             self.object_headers[bucket, key] = {'Metadata': cast(object, json.loads(arguments[arguments.index('--metadata') + 1]))}
             self.copy_parts.clear()
             reply = {'UploadId': 'fixture-copy'}
@@ -3292,19 +3295,68 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         ledger.mapping(self.fake.manifest['sha256'])['closure.export'] = trial.digest(closure)
         _ = self.enterContext(mock.patch.object(trial, 'GPU_CLOSURE_COPY_PART_BYTES', 5 * 1024**2))
         name = f"cloud-claude-gate-{'d' * 32}-{remote}"
+
+        def require_copy_reservation(bucket: str, key: str) -> None:
+            trial_id = ledger.text(self.fake.manifest, 'trial')
+            saved, = (row for row in self.book.read_snapshot().gpu_closure_copies if row.trial.trial_id == trial_id)
+            self.assertEqual((saved.bucket, saved.key), (bucket, key))
+            self.assertIsInstance(saved.state, ledger.GpuClosureCopyPending)
+            self.assertEqual(saved.transfer.usd, Decimal(closure.stat().st_size) * Decimal('.02') / 10**9)
+
+        self.fake.on_copy_start = require_copy_reservation
         for case, region, grant, copied in (('old grant', remote, False, False), ('home', home, False, False),
                                              ('long name', long_region, False, False),
                                              ('first regional run', remote, True, True),
-                                             ('next regional run', remote, True, False)):
+                                             ('next regional run', remote, True, False),
+                                             ('copy budget refusal', remote, True, False),
+                                             ('EC2 refusal after copy', remote, True, True)):
             with self.subTest(case=case):
                 self.fake.allow_regional_buckets = grant
                 started = len(self.fake.events)
                 puts = len(self.fake.put_locations)
                 launches = len(self.fake.launches)
+                booking_start = len(self.book.read_snapshot().gate_reservations)
+                charge_start = len(self.book.read_snapshot().gpu_closure_copies)
+                if case == 'copy budget refusal':
+                    with closure.open('ab') as stream:
+                        _ = stream.write(b'new closure')
+                    ledger.mapping(self.fake.manifest['sha256'])['closure.export'] = trial.digest(closure)
+                    override_fixture_settings(values, 'gpu_size_trial.transfer_usd_per_gb=1000')
+                elif case == 'EC2 refusal after copy':
+                    override_fixture_settings(values, 'gpu_size_trial.transfer_usd_per_gb=0.02')
+                    first, second = remote + 'a', remote + 'b'
+                    remote_deployment = next(row for row in ledger.rows(self.deployment, 'regions') if row['region'] == remote)
+                    remote_deployment['subnets'] = [*ledger.rows(remote_deployment, 'subnets'),
+                                                    {'id': 'subnet-retry', 'zone': second}]
+                    self.fake.subnet_zones['subnet-retry'] = second
+                    self.fake.zone_prices[remote, size] = {first: Decimal('.32'), second: Decimal('.44')}
+                    self.fake.launch_errors[remote, size, first] = (
+                        'An error occurred (InsufficientInstanceCapacity) when calling the RunInstances operation: fixture')
+                    trial.write_json(self.root / 'targets/aws/gate-deployment.json', self.deployment)
                 code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(region))
+                saved = self.book.read_snapshot()
+                if case == 'copy budget refusal':
+                    self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT, errors)
+                    self.assertIn('gpu_size_trial_limit_usd', errors)
+                    self.assertNotIn('create-multipart-upload', self.fake.events[started:])
+                    self.assertEqual(saved.gpu_closure_copies[charge_start:], [])
+                    self.assertEqual(saved.gate_reservations[booking_start:], [])
+                    continue
+                if case == 'EC2 refusal after copy':
+                    self.assertEqual(code, 0, errors)
+                    refused, launched = saved.gate_reservations[booking_start:]
+                    self.assertIsInstance(refused.state, ledger.GateAbsent)
+                    self.assertIsInstance(launched.state, ledger.GateTerminated)
+                    charge, = saved.gpu_closure_copies[charge_start:]
+                    self.assertIsInstance(charge.state, ledger.GpuClosureCopyCompleted)
+                    self.assertEqual(charge.trial, refused.trial)
+                    self.assertEqual(charge.trial, launched.trial)
+                    self.assertEqual(self.fake.events[started:].count('complete-multipart-upload'), 1)
+                    self.fake.launch_errors.clear()
+                    continue
                 self.assertEqual(code, 0, errors)
                 trial_id = ledger.text(self.fake.manifest, 'trial')
-                booking = self.book.read_snapshot().gate_reservations[-1]
+                booking = saved.gate_reservations[-1]
                 self.assertEqual(booking.region, region)
                 if grant:
                     events = self.fake.events[started:]

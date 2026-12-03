@@ -761,6 +761,24 @@ class LedgerTests(CostFixture):
         self.assertIsInstance(rows[0].state, ledger.GateTerminated)
         self.assertIsInstance(rows[1].state, ledger.GateLaunchPending)
 
+        at = self.start + 10
+        copy = ledger.GpuClosureCopy('copy', scope, 'gpu-bucket', 'closure.export',
+            ledger.GpuBundleTransfer(75_000_000_000, Decimal('1.50')), at, COUNTED_IN_DAILY_LIMIT)
+        admitted = self.book.reserve_gpu_closure_copy(self.settings, copy)
+        self.assertEqual(admitted, copy)
+        for state in ('pending', 'complete'):
+            with self.subTest(copy=state):
+                proposed = replace(next_box, at=at, usd_per_hour=limit / 6)
+                self.assertEqual(self.book.reserve_gate(self.settings, proposed),
+                                 ledger.GateCapReached('gpu_size_trial_limit_usd'))
+                _ = self.book.complete_gpu_closure_copy(copy.copy_id, at)
+        charge, = self.book.read_snapshot().gpu_closure_copies
+        self.assertEqual(charge, replace(copy, state=ledger.GpuClosureCopyCompleted(at)))
+        days = self.book.spend_days(config.read_settings(self.settings), at + 1)
+        day = next(row for row in days if row.day == datetime.fromtimestamp(at, UTC).date().isoformat())
+        transfer, = (row for row in day.groups if row.group == 'data transfer')
+        self.assertEqual(transfer.usd, copy.transfer.usd)
+
     def test_gpu_trial_reserves_the_cap_and_reprices_the_closed_box(self) -> None:
         self.inventory(self.start)
         self.observe(self.start, 'stopped')
@@ -810,6 +828,13 @@ class LedgerTests(CostFixture):
         request = ledger.GateReservation('gpu-daily', self.start, self.start + 3600, limit / 2, Decimal(0),
             mode='gpu-size-trial', region='us-east-2', trial=ledger.GateTrialBudget('trial', limit))
         self.assertEqual(self.book.reserve_gate(self.settings, request), ledger.GateCapReached('daily_limit'))
+        copy = ledger.GpuClosureCopy('copy', ledger.GateTrialBudget('trial', limit), 'gpu-bucket', 'closure.export',
+            ledger.GpuBundleTransfer(150_000_000_000, limit / 2), self.start, COUNTED_IN_DAILY_LIMIT)
+        for cap, daily, monthly in (('daily_limit', limit / 3, limit), ('monthly_limit', limit, limit / 3)):
+            with self.subTest(cap=cap):
+                self.costs({'daily_limit_usd': str(daily), 'monthly_limit_usd': str(monthly)})
+                self.assertEqual(self.book.reserve_gpu_closure_copy(self.settings, copy), ledger.GateCapReached(cap))
+                self.assertEqual(self.book.read_snapshot().gpu_closure_copies, [])
         self.assertEqual(self.book.read_snapshot().gate_reservations, [])
 
     def test_a_refused_gate_booking_sends_one_limit_notice_each_day(self) -> None:

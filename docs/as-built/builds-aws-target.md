@@ -1890,7 +1890,8 @@ On a regional closure cache miss, the worker seeds the home bucket if necessary 
 The worker checks the size and SHA-256 before it signs the regional download.
 Later runs reuse the verified closure in that region.
 The worker signs input links for the bucket's region and sends results to the home bucket.
-The worker records the closure transfer estimate on the launch reservation.
+The spend guard reserves the estimated transfer cost before the worker starts the closure copy.
+The ledger records the completed copy against the trial, even if EC2 refuses the launch.
 Later runs with regional inputs have no download transfer estimate.
 Runs that use the home bucket from another region retain the bundle download estimate.
 The prepared system enables NVIDIA Vulkan and starts the trial runner.
