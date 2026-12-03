@@ -3073,20 +3073,23 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             ${GPU_RUN_FLAGS[@]+"${GPU_RUN_FLAGS[@]}"} -- "${PLACEMENT_COMMAND[@]}")
     fi
     local runner_stdout_fd runner_stderr_fd runner_stdout_pid runner_stderr_pid
-    exec {runner_stdout_fd}> >(
+    runner_stdout_fd=$(first_free_fd 74)
+    eval "exec $runner_stdout_fd> "'>(
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
         exec tee -a /dev/fd/9
-    )
+    )'
     runner_stdout_pid=${!:-}
-    exec {runner_stderr_fd}> >(
-        exec {runner_stdout_fd}>&-
+    runner_stderr_fd=$(first_free_fd 74)
+    eval "exec $runner_stderr_fd> "'>(
+        eval "exec $runner_stdout_fd>&-"
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
         exec tee -a /dev/fd/9 >&2
-    )
+    )'
     runner_stderr_pid=${!:-}
     MAC_RUNNER_PRIOR_JOB=${!:-}
     MAC_RUNNER_LAUNCHING=1
     (
+        eval "exec $runner_stdout_fd>&- $runner_stderr_fd>&-"
         if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then eval "exec $VERIFY_SESSION_TEMP_FD<&-"; fi
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
         if [[ -n "$MAC_SOURCE_ROOT" && "$runner_root" == "$MAC_SOURCE_ROOT" ]]; then
@@ -3099,10 +3102,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             VERIFY_PY_HELPER=VERIFY_MAC_ENV_PY exec_verify_live_python -c "$VERIFY_MAC_ENV_PY" "$runner" "${runner_args[@]}" \
                 3< <(printf '%s\0' "${VERIFY_MAC_ENVIRONMENT[@]}")
         fi
-    ) >&"$runner_stdout_fd" 2>&"$runner_stderr_fd" {runner_stdout_fd}>&- {runner_stderr_fd}>&- &
+    ) >&"$runner_stdout_fd" 2>&"$runner_stderr_fd" &
     MAC_RUNNER_PID=$!
     MAC_RUNNER_LAUNCHING=0
-    exec {runner_stdout_fd}>&- {runner_stderr_fd}>&-
+    eval "exec $runner_stdout_fd>&- $runner_stderr_fd>&-"
     if wait "$MAC_RUNNER_PID"; then
         runner_status=0
     else
