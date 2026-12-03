@@ -1,14 +1,10 @@
 """Admission socket client, with bounded queries and replay-safe acquisitions."""
 from __future__ import annotations
-try:
-    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
-except FileNotFoundError:
-    pass
 
 import argparse
 from collections import deque
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -19,6 +15,7 @@ import json
 import math
 import os
 from pathlib import Path
+from runpy import run_path
 from selectors import DefaultSelector, EVENT_READ, EVENT_WRITE, SelectorKey
 import socket
 import shlex
@@ -27,6 +24,37 @@ import sys
 from types import TracebackType
 from typing import TYPE_CHECKING, Callable, Protocol, cast
 import uuid
+
+
+def _placement_startup_lock() -> int | None:
+    """Restart the place-step CLI with its read lock held."""
+    if __name__ != "__main__" or sys.argv[1:2] != ["place-step"]:
+        return None
+    marker = "DEVTOOLS_PLACEMENT_MOVE_LOCK_FD"
+    inherited = os.environ.pop(marker, "")
+    if inherited:
+        fd = int(inherited)
+        os.set_inheritable(fd, False)
+        return fd
+    root = Path(__file__).resolve().parents[2]
+    lock_file = root / "scripts/lib/checkout_move_lock.py"
+    shared = cast(Callable[[], AbstractContextManager[int]], run_path(str(lock_file))["shared"])
+    with shared() as fd:
+        os.set_inheritable(fd, True)
+        environment = {**os.environ, marker: str(fd)}
+        if __spec__ is not None:
+            inherited_path = environment.get("PYTHONPATH", "")
+            startup = str(root / "scripts/lib/python_startup")
+            environment["PYTHONPATH"] = os.pathsep.join(filter(None, (startup, inherited_path)))
+        os.execve(sys.executable, sys.orig_argv, environment)
+
+
+_PLACEMENT_STARTUP_LOCK = _placement_startup_lock()
+
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_code, placement, snapshot_codec
@@ -65,7 +93,8 @@ class PlacementConstraintBuilder(Protocol):
                  kind: placement.CommandKind,
                  command: tuple[str, ...], session: placement.SubmittingSession,
                  source_key: execution_identity.SourceIdentity, routing: target_config.Routing,
-                 selection: step_selection.TargetSelection, *, writes_tree: bool) -> placement.PlacementConstraints: ...
+                 selection: step_selection.TargetSelection, *, writes_tree: bool,
+                 gpu_test_targets: tuple[str, ...] = ()) -> placement.PlacementConstraints: ...
 
 
 def placement_constraint_builder() -> PlacementConstraintBuilder:
@@ -1070,6 +1099,12 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
     def deadline_reply(expired: DeadlineStop = AcquisitionDeadline.LAUNCH) -> wire.Refused:
         if expired is AcquisitionDeadline.UNREACHABLE:
             assert not isinstance(configuration, wire.CleanupTiming)
+            if isinstance(configuration, records.MemoryConfig):
+                from scripts.lib import limit_stops
+
+                work = request.identity.step if isinstance(request, wire.PlacementRequest) else ""
+                limit_stops.record(limit_stops.ConfigLimit("build_admission", "unreachable_limit_seconds"),
+                                   configuration.unreachable_limit_seconds, work or type(request).__name__)
             raise _unreachable(configuration, holds_step=not placement_control)
         return wire.Refused(LAUNCH_WAIT_LIMIT_REASON) if generation_query else refuse(LAUNCH_WAIT_LIMIT_REASON, checker=True)
 
@@ -1271,6 +1306,14 @@ def _acquire(request: AdmissionRequest, on_wait: Callable[[wire.Wait], None],
     if cause is AcquisitionDeadline.LAUNCH:
         return refuse(LAUNCH_WAIT_LIMIT_REASON, checker=True)
     if cause is AcquisitionDeadline.UNREACHABLE:
+        from scripts.build_queue import admission_records as records
+
+        if isinstance(configuration, records.MemoryConfig):
+            from scripts.lib import limit_stops
+
+            work = request.job if isinstance(request, wire.ServiceEstimateRequest) else request.identity.step
+            limit_stops.record(limit_stops.ConfigLimit("build_admission", "unreachable_limit_seconds"),
+                               configuration.unreachable_limit_seconds, work or type(request).__name__)
         raise _unreachable(configuration, holds_step=True)
     if isinstance(cause, _QueueUnreachable):
         raise cause
@@ -2230,6 +2273,8 @@ class ClientArguments(argparse.Namespace):
     kind: str = ""
     source_key: str = ""
     target: str = ""
+    gpu_test_targets: str = ""
+    region: str = ""
     run: str = ""
     parent_episode: str = ""
     call_started: float = 0.0
@@ -2365,8 +2410,14 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             cast(placement.CommandKind, kind), tuple(step_argv), session,
             execution_identity.SourceKeyKnown(args.source_key) if args.source_key else execution_identity.SourceKeyUnavailable("source key is unavailable"),
             routing, selection,
-            writes_tree=args.writes_tree)
+            writes_tree=args.writes_tree, gpu_test_targets=tuple(args.gpu_test_targets.split()))
+        if args.gpu_test_targets and not constraints.candidates:
+            raise ValueError("No configured candidate matches gpu_test_targets")
         constraints = replace(constraints, cargo_folder=cargo_folder)
+        if args.target == "hana-gpu" and args.region:
+            from scripts.aws_target.gate_pin import gate_pin
+
+            constraints = replace(constraints, hana_gpu_region=gate_pin("", args.region).region)
         if args.mac_only and not args.writes_tree:
             constraints = replace(constraints, selection=placement.MacOnlyHost())
         prerequisite = (placement.TokenRequired(placement.TokenReadinessUnchecked())
@@ -2383,6 +2434,12 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             route=constrained_step_route(target_config.step_route(
                 local=args.local_only, mac_only=args.mac_only, target=args.target,
                 writes_tree=args.writes_tree, local_reason=args.local_reason, mac_queue=args.mac_queue), constraints))
+        if _PLACEMENT_STARTUP_LOCK is not None:
+            # Load the dependencies of cancellation, socket lookup, and estimate refresh.
+            for module in ("scripts.build_queue.admission_protocol", "scripts.build_hold.override_guard",
+                           "scripts.lint.tmp_sweep"):
+                _ = import_module(module)
+            os.close(_PLACEMENT_STARTUP_LOCK)
         if args.request_file is not None:
             write_text_atomic(args.request_file, wire.encode_request(request), new_file_mode=0o600)
             return 0
@@ -2497,6 +2554,8 @@ def main(argv: list[str] | None = None) -> int:
     placement_parser = subcommands.add_parser("place-step")
     for name in ("episode", "repo-root", "package", "kind", "source-key", "target", "session-id", "run", "sidecar", "parent-episode"):
         _ = placement_parser.add_argument("--" + name, default="")
+    _ = placement_parser.add_argument("--region", default="")
+    _ = placement_parser.add_argument("--gpu-test-targets", default="")
     _ = placement_parser.add_argument("--cargo-folder", type=Path)
     _ = placement_parser.add_argument("--pid", type=int, default=os.getppid())
     _ = placement_parser.add_argument("--since", type=float, required=True)

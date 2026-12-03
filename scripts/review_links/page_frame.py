@@ -19,12 +19,29 @@ from urllib.parse import urlencode
 from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import staff
-from scripts.review_links import console_theme, send_hold, setting_controls
+from scripts.review_links import send_hold, setting_controls
 
 ICONS = Path(__file__).with_name("lucide")
 QUESTION_WAITING = "The {owner_role} will answer this"
 LIST_PAGE_PATH = "/console/list.html"
 STUDIO_PAGE_PATH = "/console/studio.html"
+
+
+def list_row_toggle(number: str, label: str, **attributes: str) -> str:
+    """Render the button that opens and closes a List row."""
+    fields = "".join(f' {key.replace("_", "-")}="{html.escape(value, quote=True)}"'
+                     for key, value in attributes.items())
+    return ('<button type="button" class="list-toggle" aria-expanded="false"'
+            + f' aria-label="{html.escape(label, quote=True)}"{fields}>'
+            + '<span class="list-chevron" aria-hidden="true">›</span>'
+            + f'<span class="list-toggle-number">{html.escape(number)}</span></button>')
+
+
+LIST_ROW_TOGGLE_SCRIPT = """function setListRowToggle(button, expanded, label){
+ button.setAttribute('aria-expanded',String(expanded));
+ button.setAttribute('aria-label',label);
+}
+"""
 
 
 def list_item_fragment(keeper: str, number: int, *, only_item: bool = False) -> str:
@@ -47,7 +64,7 @@ def snapshot_generation() -> str:
     return _snapshot_generation
 
 
-OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "disks", "images", "list", "aws_machines", "placement_disk",
+OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "delivered", "disks", "images", "list", "aws_machines", "placement_disk",
                          "rebuilds", "review", "settings", "studio"))
 TITLE_ELEMENT = re.compile(rb"<h1(?=[\s>])[^>]*>.*?</h1>", re.DOTALL)
 STATUS_ELEMENT = re.compile(rb'\s*<p class="page-status"(?=[\s>])[^>]*>.*?</p>', re.DOTALL)
@@ -173,7 +190,7 @@ OWNER_STYLE = """<style>
 .page-owner{display:flex;align-items:center;gap:8px;min-width:0;font:600 14px/1.4 system-ui,sans-serif}
 .page-owner-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .page-owner button{display:grid;place-items:center;flex:none;width:36px;height:36px;min-height:36px;
-margin:0;padding:7px;background:var(--card,#1a1a19);color:var(--ink-2,#c3c2b7);border:1px solid var(--line,#34332f);border-radius:8px;cursor:pointer}
+margin:0;padding:7px;background:var(--card,#1a1a19);color:var(--ink-2,#c3c2b7);border-radius:8px;cursor:pointer}
 .page-owner svg{width:18px;height:18px}
 [data-page-actions]{position:relative;flex:0 0 100%;display:flex;
 justify-content:flex-end;align-items:flex-start;gap:8px;max-width:100%;margin-bottom:8px;color:var(--ink,CanvasText)}
@@ -445,281 +462,6 @@ def action_failure(notice: str | None, message: str = "") -> str:
     return f'<p class="action-failure"{identity} role="alert"{hidden}>{html.escape(message)}</p>'
 
 
-def with_version_notice(content: bytes, endpoint: str) -> bytes:
-    """Place the notice above all console page frames."""
-    notice = ('<section class="version-notice" aria-labelledby="version-notice-title" hidden>'
-              + '<header><h2 id="version-notice-title">New version loaded</h2>'
-              + '<button type="submit" form="version-clear" name="clear" value="all">Clear all</button></header>'
-              + f'<form id="version-clear" action="{html.escape(endpoint, quote=True)}" method="post">'
-              + action_failure("version-clear-failure") + '<ul></ul><div data-version-cards></div></form></section>')
-    return (content.replace(b"</head>", (_VERSION_STYLE + "</head>").encode(), 1)
-            .replace(b'<main class="workspace">', ('<main class="workspace">' + notice).encode(), 1)
-            .replace(b"</body>", ("<script>" + _VERSION_SCRIPT + "</script></body>").encode(), 1))
-
-
-_VERSION_STYLE = '<style>' + console_theme.scoped_tokens(' .workspace:has(>.version-notice:not([hidden]))') + '''
-.workspace:has(>.version-notice:not([hidden])){background:var(--bg)}
-.version-notice{flex:none;margin:16px auto 0;width:min(1060px,calc(100% - 48px));max-height:45dvh;overflow:auto;
-border:1px solid var(--line);border-inline-start:3px solid var(--accent);border-radius:12px;
-background:var(--card);color:var(--ink);padding:6px 16px;font:15px/1.45 system-ui,sans-serif}
-.version-notice header,.version-notice li{display:flex;align-items:center;gap:16px;padding-block:4px}
-.version-notice h2{margin:0;font-size:16px;font-weight:650}
-.version-notice button{margin-inline-start:auto;flex:none;padding:5px 12px;border-radius:8px;
-background:var(--card);color:var(--ink);border:1px solid var(--line);font:13px/18px system-ui,sans-serif;cursor:pointer}
-.version-notice button:hover{background:var(--hover)}
-.version-notice ul{list-style:none;padding:0;margin:0}
-.version-notice li{border-top:1px solid var(--line);color:var(--ink-2)}
-.version-notice li span{min-width:0;overflow-wrap:anywhere}
-.version-notice a{flex:none;color:var(--accent);font-weight:600;text-underline-offset:3px}
-.version-notice a[aria-expanded=true]{color:var(--ink)}
-.version-notice [role=alert]{color:var(--error)}
-.version-notice form{display:flex;flex-direction:column}
-.version-notice :is(ul,[data-version-cards]){display:contents}
-.version-notice iframe[data-version-card]{display:block;width:100%;height:160px;border:0;border-top:1px solid var(--line);
-background:transparent}
-/* A hidden item keeps its document live for its save and Undo, out of view. */
-.version-notice iframe[data-version-card][hidden]{display:block!important;position:fixed;inset:0 auto auto 0;
-visibility:hidden;pointer-events:none}
-.version-notice[hidden]:has(iframe[data-version-card]){display:block!important;position:absolute;width:0;height:0;
-margin:0;padding:0;border:0;overflow:hidden;visibility:hidden}
-/* An open item shows whole: the notice has no height limit, and the page moves down below it. */
-.version-notice:has(iframe[data-version-card]:not([hidden])){max-height:none;overflow:visible}
-.workspace:has(>.version-notice iframe[data-version-card]:not([hidden])){overflow-y:auto;scrollbar-color:var(--ink-3) var(--bg)}
-.workspace:has(>.version-notice iframe[data-version-card]:not([hidden]))>.frame-area{flex:none;height:100%}
-@media(max-width:480px){.version-notice{width:calc(100% - 24px);padding-inline:10px}
-.version-notice li,.version-notice header{gap:8px}.version-notice button{min-height:40px}}
-</style>'''
-
-_VERSION_SCRIPT = r'''(() => {
- const notice=document.querySelector('.version-notice'),form=notice.querySelector('form');
- const rows=form.querySelector('ul'),failure=form.querySelector('[role=alert]');
- const cards=form.querySelector('[data-version-cards]'),workspace=document.querySelector('.workspace');
- const shell=document.querySelector('#console-shell');
- const listDrafts=new Map(),hiddenCards=new Map(),heldKeys=new Set(),pendingClears=[];
- let current,visible='',reading=false,clearing=false,card,selected='',opener='',requested='',edit=0;
- let refreshPending=false,revealKey='';
- const itemLink=key=>rows.querySelector('a[data-version-item="'+CSS.escape(key)+'"]');
- const itemURL=key=>new URL('/console/studio.html?'+new URLSearchParams({item:key,reveal:'1'}),location.href);
- const cardBusy=()=>card?.contentDocument?.versionListBusy?.();
- function selectItem(key){
-  if(key===selected) return;
-  itemLink(selected)?.setAttribute('aria-expanded','false');
-  selected=key;
-  itemLink(selected)?.setAttribute('aria-expanded','true');
- }
- function closeCard(){
-  workspace.scrollTop=0;
-  if(card?.contentDocument?.versionListHasWork?.()){
-   card.hidden=true;
-   hiddenCards.set(requested,card);
-  }else card?.remove();
-  card=null;
-  requested='';
-  selectItem('');
-  const link=itemLink(opener);
-  if(link && !link.closest('li').hidden) link.focus({preventScroll:true});
-  opener='';
- }
- // A held action hides its row until Undo, a failure or the row clear.
- // An item shows under its row by the flex order, because a move of a frame loads its page again.
- function syncRows(){
-  const keys=[...rows.children].map(row=>row.querySelector('a').dataset.versionItem);
-  keys.forEach((key,index)=>{
-   const row=rows.children[index];
-   row.hidden=heldKeys.has(key);
-   row.style.order=String(2*index+1);
-  });
-  for(const frame of cards.children){
-   const index=keys.indexOf(frame.dataset.versionRow);
-   if(index>=0) frame.style.order=String(2*index+2);
-  }
-  const anchor=keys.indexOf(card?.dataset.versionRow);
-  if(card && !card.hidden && (anchor<0 || rows.children[anchor].hidden)) closeCard();
-  notice.hidden=![...rows.children].some(row=>!row.hidden) && failure.hidden;
- }
- // Bring the open item into view down to its buttons, but keep its row in view.
- function revealCard(frame){
-  const area=workspace.getBoundingClientRect(),box=frame.getBoundingClientRect();
-  const row=itemLink(frame.dataset.versionRow)?.closest('li') ?? frame;
-  const down=Math.min(box.bottom+16-area.bottom,row.getBoundingClientRect().top-area.top-8);
-  if(down>0) workspace.scrollBy({top:down,behavior:'instant'});
- }
- function render(data){
-  current=data;
-  const signature=JSON.stringify(data.changes);
-  const focused=notice.contains(document.activeElement);
-  const changed=signature!==visible;
-  const position=changed ? [...rows.children].findIndex(row=>row.contains(document.activeElement)) : -1;
-  if(changed){
-   visible=signature;
-   renderRows(data.changes);
-  }
-  syncRows();
-  if(focused && position>=0){
-   const target=rows.children[Math.min(position,rows.children.length-1)]?.querySelector('button');
-   (target || document.querySelector('.nav-entry[aria-current], [data-console-page]:not([hidden])'))
-    ?.focus({preventScroll:true});
-  }else if(focused && notice.hidden) document.querySelector('.nav-entry[aria-current]')?.focus({preventScroll:true});
- }
- function renderRows(changes){
-  rows.replaceChildren(...changes.map(change=>{
-   const row=document.createElement('li'),link=document.createElement('a');
-   const title=document.createElement('span'),button=document.createElement('button');
-   link.href=itemURL(change.key);
-   link.textContent='#'+change.number;
-   link.dataset.versionItem=change.key;
-   link.setAttribute('aria-haspopup','dialog');
-   link.setAttribute('aria-expanded',String(selected===change.key));
-   title.textContent=change.title;
-   button.type='submit';button.name='clear';button.value=String(change.number);button.textContent='Clear';
-   button.setAttribute('aria-label','Clear #'+change.number);
-   row.append(link,title,button);
-   return row;
-  }));
- }
- function reportFailure(message){
-  showActionFailure(failure,message);
-  notice.hidden=false;
- }
- async function refresh(){
-  if(document.visibilityState!=='visible') return;
-  if(reading){refreshPending=true;return;}
-  if(clearing) return;
-  refreshPending=false;
-  const started=edit;
-  reading=true;
-  try{
-   const response=await fetch(form.action,{cache:'no-store'});
-   if(response.ok){
-    const data=await response.json();
-    if(started===edit) render(data);
-   }
-  }catch(_){}finally{
-   reading=false;
-   if(refreshPending) void refresh();
-  }
- }
- async function clearChange(clear,heldKey=''){
-  clearing=true;
-  edit++;
-  showActionFailure(failure);
-  try{
-   const {revision,token}=current;
-   const response=await fetch(form.action,{method:'POST',body:new URLSearchParams({revision,token,clear})});
-   const data=await response.json();
-   if(!response.ok) throw new Error(data.reason || 'The change could not clear. Try again.');
-   render(data);
-  }catch(error){
-   reportFailure(error instanceof SyntaxError ? 'The change could not clear. Try again.' : error.message);
-  }finally{
-   clearing=false;
-   if(heldKey){heldKeys.delete(heldKey);syncRows();}
-   const next=pendingClears.shift();
-   if(next) void clearChange(...next);
-   else if(refreshPending && !reading) void refresh();
-  }
- }
- form.addEventListener('submit',event=>{
-  event.preventDefault();
-  if(!clearing && current) void clearChange(event.submitter.value);
- });
- function clearHeldRow(key){
-  const change=current?.changes.find(change=>change.key===key);
-  if(!change){heldKeys.delete(key);syncRows();return;}
-  if(clearing) pendingClears.push([String(change.number),key]);
-  else void clearChange(String(change.number),key);
- }
- // A linked item opens in the same place, under the row of the item it replaces.
- function openCard(key,anchor=key){
-  if(cardBusy() || key===requested) return false;
-  const hidden=hiddenCards.get(key);
-  if(hidden){
-   card?.remove();
-   hiddenCards.delete(key);
-   card=hidden;requested=key;
-   card.hidden=false;
-   syncRows();
-   if(card===hidden) revealCard(card);
-   hidden.dispatchEvent(new Event('version-card-shown'));
-   return true;
-  }
-  if(!card){
-   const frame=card=document.createElement('iframe');frame.title='List item';frame.dataset.versionCard='';
-   frame.listDrafts=listDrafts;
-   frame.addEventListener('version-card-closed',()=>{if(card===frame) closeCard();});
-   frame.addEventListener('version-card-held',event=>{
-    const key=frame.dataset.versionKey;
-    if(event.detail){
-     heldKeys.add(key);
-     if(card===frame) closeCard();
-    }else{
-     heldKeys.delete(key);
-     if(hiddenCards.get(key)===frame && openCard(key)) opener=key;
-    }
-    syncRows();
-   });
-   frame.addEventListener('version-card-saved',()=>{
-    const key=frame.dataset.versionKey;
-    heldKeys.add(key);
-    syncRows();
-    if(card===frame) closeCard();
-    clearHeldRow(key);
-   });
-   frame.addEventListener('version-card-idle',()=>{
-    if(!frame.hidden) return;
-    for(const [key,hidden] of hiddenCards){
-     if(hidden!==frame) continue;
-     hiddenCards.delete(key);
-     frame.remove();
-     break;
-    }
-   });
-   frame.addEventListener('version-card-item',event=>{
-    if(card===frame && (!event.detail || event.detail===requested)) selectItem(event.detail);
-   });
-   frame.addEventListener('version-card-target',event=>{
-    if(card===frame) openCard(event.detail,frame.dataset.versionRow);
-   });
-   frame.addEventListener('version-card-height',event=>{
-    frame.style.height=event.detail+'px';
-    if(card!==frame || revealKey!==frame.dataset.versionKey) return;
-    revealKey='';
-    revealCard(frame);
-   });
-   frame.addEventListener('load',()=>{
-    if(card!==frame || frame.contentDocument?.versionListBusy) return;
-    closeCard();
-    reportFailure('The List item could not open. Try again.');
-   });
-  }
-  requested=revealKey=key;
-  card.dataset.versionKey=key;
-  card.dataset.versionRow=anchor;
-  selectItem('');
-  const url=itemURL(key);
-  url.searchParams.set('version-card','1');
-  card.src=url;
-  if(!card.isConnected) cards.append(card);
-  syncRows();
-  return true;
- }
- rows.addEventListener('click',event=>{
-  const link=event.target.closest('a');
-  if(!link || event.button!==0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-  event.preventDefault();
-  const key=link.dataset.versionItem;
-  if(openCard(key)) opener=key;
- });
- document.addEventListener('keydown',event=>{
-  if(event.key==='Escape' && card && !event.defaultPrevented){event.preventDefault();closeCard();}
- });
- document.addEventListener('visibilitychange',refresh);
- window.addEventListener('focus',refresh);
- setInterval(refresh,Number(shell.dataset.refreshSeconds)*1000);
- void refresh();
-})();'''
-
-
 ACTION_STATUS_SCRIPT = r'''function showActionFailure(status,message=''){
  if(status.textContent!==message) status.textContent=message;
  status.hidden=!message;
@@ -857,13 +599,20 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  const line=document.querySelector('[data-page-status]');
  const options=line ? JSON.parse(line.dataset.statusOptions) : {};
  const hidden=()=>document.visibilityState!=='visible' || window.frameElement?.hidden===true;
+ const hiddenAncestor=()=>{
+  for(let frame=window.frameElement?.ownerDocument?.defaultView?.frameElement;
+      frame;frame=frame.ownerDocument?.defaultView?.frameElement)
+   if(frame.hidden) return true;
+  return false;
+ };
+ const pageHidden=()=>hidden() || hiddenAncestor();
  const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  const typingPause=pageTypingPause(options.typingQuietSeconds || 0);
  let last=null,failure='',reading=false,busy='',heldBeforeData='';
  let request=0,active=false,started=0,pending=null,timer,clock,delay;
  let trip=null,state='',nextAt=0;
  const duration=value=>Number(value)<10 ? Number(value).toFixed(2) : Number(value).toFixed(0);
- const held=()=>hidden() ? 'This page is hidden.' : hold();
+ const held=()=>pageHidden() ? 'This page is hidden.' : hold();
  function draw(){
   if(!line) return;
   const reason=held(),age=last ? Math.max(0,Math.floor(Date.now()/1000-last.readAt)) : 0;
@@ -908,6 +657,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  }
  async function refresh(supersede=false){
   if(hidden()){draw();return;}
+  if(hiddenAncestor()){draw();return;}
   if(active && !supersede) return;
   const own=++request,current=()=>own===request;
   const pauseForTyping=()=>typingPause(current);
@@ -915,7 +665,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
   try{
    const pause=pauseForTyping();
    if(pause) await pause;
-   if(!current() || hidden()) return;
+   if(!current() || pageHidden()) return;
    const began=performance.now();started=began;
    if(!last) reading=true;
    delay=setTimeout(()=>{if(current()){reading=true;draw();}},options.readingDelay*1000);
@@ -942,7 +692,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
   clearInterval(timer);clearInterval(clock);
   const period=Number(seconds());nextAt=performance.now()+period*1000;
   clock=setInterval(changed,1000);
-  if(!hidden() && period>0) timer=setInterval(()=>{
+  if(!pageHidden() && period>0) timer=setInterval(()=>{
    if(performance.now()>=nextAt){nextAt=performance.now()+period*1000;void refresh();}
   },period*1000);
   draw();
@@ -1012,6 +762,7 @@ def render_code_blocks(text: str, render_text: Callable[[str], str]) -> str:
 
 
 BUTTON_STATES = '''
+.page-owner button,.button-outline{border:1px solid color-mix(in srgb,var(--ink,CanvasText) 50%,var(--card,Canvas))}
 :where(button[aria-pressed=true]){--button-hover-tint:rgb(0 0 0 / 24%)}
 :where(:is(button:enabled,summary,th[aria-sort][tabindex="0"]):not([aria-disabled=true]):hover,
 label:hover>input:enabled+[data-button-face],tr[aria-expanded]:not([aria-disabled=true]):hover>:is(th,td)){
@@ -1136,14 +887,15 @@ def send_button(label: str, receiver: SendReceiver, attributes: str, *, show_rec
 
 
 def verdict_button(item_type: VerdictItemType, action: VerdictAction, *,
-                   primary: bool = False, selected: bool = False,
+                   primary: bool = False, selected: bool = False, suggested: bool = False,
                    receiver: SendReceiver = SendWithoutName.UNAVAILABLE,
                    with_words: SendReceiver = SendWithoutName.UNAVAILABLE) -> str:
     """Render the verdict for a change or a List repair."""
     label = "Works" if action is VerdictAction.WORKS else NEGATIVE_VERDICT_LABELS[item_type]
     pressed = 'aria-pressed="true" ' if selected else ""
+    highlight = 'data-suggested ' if suggested else ""
     style = ' class="primary"' if primary else ""
-    return send_button(label, receiver, f'{pressed}name="{item_type}" value="{action}"{style}',
+    return send_button(label, receiver, f'{pressed}{highlight}name="{item_type}" value="{action}"{style}',
                        with_words=with_words)
 
 
@@ -1993,7 +1745,7 @@ function setCardSubmitting(form,submitting,controls=form){
  if(submitting) form.dataset.sending='true';else delete form.dataset.sending;
  controls.querySelectorAll('button').forEach(button=>button.disabled=submitting);
 }
-function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false}={}){
+function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false,companions=[]}={}){
  let held=false,motion;
  function setHeld(value,undoEnded=false){
   if(held===value) return false;
@@ -2004,6 +1756,7 @@ function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false}={}){
    motion=document.querySelector('[data-record-motion-key="'+key+'"]');
   }
   card.toggleAttribute('data-send-held',held);
+  for(const companion of companions) companion.toggleAttribute('data-send-held',held);
   motion?.toggleAttribute('data-send-held',held);
   changed?.(held,undoEnded);
   return true;

@@ -501,9 +501,9 @@ class BatchProbeTests(GateSuitesFixture):
         production = ProductionDocument(self.quiet_production, "fixture", "integration", self.checkout,
                                         log, ZoneInfo("UTC"))
         record = merge_checkpoint.BatchResumeRecord(self.state / "batch", (), ())
-        rollback = merge_checkpoint.ResetBatchCheckout(production, self.base, self.base, self.base, record)
+        gate_run = merge_checkpoint.BatchGateRun(production, self.base, self.base, self.base, record)
         failure = checkpoint_gate.RedCheckpointTests("red fixture", "red fixture", (red,))
-        return merge_checkpoint.BatchRed(failure, (), rollback, pinned_main, log, {})
+        return merge_checkpoint.BatchRed(failure, (), gate_run, pinned_main, log, {})
 
     def test_parent_only_interrupt_reaps_the_probe_gate_and_releases_the_copy(self) -> None:
         pid_file = self.state / "probe-gate-pid"

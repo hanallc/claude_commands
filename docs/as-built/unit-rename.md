@@ -8,6 +8,19 @@ A rename sets the staff name and the display labels before it moves the folder.
 A same-name request sets the session, tab, and pane names to the staff name.
 A finished rename prints `unchanged`.
 
+## Former unit names
+
+The staff row keeps former unit names in order from oldest to newest.
+Older rows without a saved history start with an empty history.
+Admission and rename refuse a new unit name that matches another row's former name.
+This comparison ignores case.
+The staff row records the previous name even if another row still uses it.
+
+For a rename that predates this record, run `scripts/lib/py scripts/production/staff.py add-former-name <unit staff id> --name=<former name>`.
+The staff owner writes the name under the staff lock.
+The command refuses names that another row holds and leaves a repeat request unchanged.
+For multiple backfills, enter the newest former name first.
+
 ## Worker name migration
 
 Run `agents rename OWNER OWNER` once per owner at deploy.
@@ -98,6 +111,8 @@ A running build finishes in its copy and reports its result.
 Numbered copies retain their paths.
 A stopped session stays stopped.
 A retry reports stopped rows and keeps them stopped.
+A director that was not running gets one `was already stopped` line with its `agents restart --only` command.
+Idle workers get one count line: `<n> idle workers not running; a dispatch resumes them`.
 Git command limits come from `config/production.conf` at use.
 A finished rerun prints one `unchanged` line.
 

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import runpy
 import shlex
 import shutil
 import subprocess
@@ -12,6 +14,7 @@ import tempfile
 import textwrap
 import unittest
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 from scripts.hooks import hook_dispatch
@@ -186,6 +189,50 @@ class IsolatedHookTests(unittest.TestCase):
 
 
 class RealHookEquivalenceTests(IsolatedHookTests):
+    def test_claude_start_and_stop_pass_a_proved_start_outside_herdr(self) -> None:
+        from scripts.agents import pane_record
+        from scripts.message import session_records
+
+        identity = staff.native_id(fixture_runtime_id("start-hook"))
+        row = staff.StaffRow(identity, "unit", "fixture", staff.StaffRoot(), current_session=identity,
+                             exited=staff.Exited("2000-01-01T00:00:00+00:00", "operator", "fixture"))
+        pid, generation = 200, "1234"
+        proof = staff.ProvedSessionStart(row.id, identity, staff.SessionProcessGeneration(pid, generation))
+
+        def dispatch_stop() -> None:
+            stop = json.dumps({"session_id": identity, "hook_event_name": "Stop"})
+            with (mock.patch.object(sys, "argv", [str(DISPATCH), "stop"]),
+                  mock.patch.object(sys, "stdin", io.StringIO(stop)),
+                  mock.patch.dict(hook_dispatch.EVENTS, {"stop": ()}),
+                  self.assertRaises(SystemExit) as result):
+                hook_dispatch.main()
+            self.assertEqual(result.exception.code, 0)
+
+        with (mock.patch.dict(os.environ, self.environment, clear=True),
+              mock.patch.object(os, "getppid", return_value=pid),
+              mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((row,))) as read_staff,
+              mock.patch.object(staff, "runtime_id", return_value=identity),
+              mock.patch.object(pane_record, "process_arguments", return_value=["claude"]) as read_process,
+              mock.patch.object(session_records, "process_start", return_value=generation),
+              mock.patch.object(staff, "record_start") as record_start):
+            start = json.dumps({"session_id": identity, "hook_event_name": "SessionStart"})
+            with (mock.patch.object(sys, "stdin", io.StringIO(start)),
+                  self.assertRaises(SystemExit) as exit_result):
+                _ = runpy.run_path(str(HOOKS / "session-start-pane-record.py"), run_name="__main__")
+            self.assertEqual(exit_result.exception.code, 0)
+            record_start.assert_called_once_with(proof)
+            record_start.reset_mock()
+            dispatch_stop()
+            record_start.assert_called_once_with(proof)
+            read_staff.return_value = staff.StaffSnapshot((replace(row, exited=staff.Active()),))
+            read_staff.reset_mock()
+            read_process.reset_mock()
+            record_start.reset_mock()
+            dispatch_stop()
+            read_staff.assert_called_once_with()
+            read_process.assert_not_called()
+            record_start.assert_not_called()
+
     def test_context_deferral_block_reaches_the_caller(self) -> None:
         config = self.root / "config"
         _ = write_config_fixture(config / "context_deferral.conf", "# whole: 1..\nwindow=200\n")

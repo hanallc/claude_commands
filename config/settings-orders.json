@@ -15,7 +15,9 @@
     "limit_reserve_usd": 56
   },
   "build_admission": {
+    "agent_swap_share_percent": 74,
     "cloud_gate_slots": 49,
+    "gpu_test_slots": 75,
     "head_stall_alert_minutes": 9,
     "max_runs.natedev.claude_commands": 52,
     "max_runs.natedev.hana": 51
@@ -24,13 +26,15 @@
     "roots.gate.mac-linux": 67
   },
   "build_targets": {
-    "enabled.mac-linux": 22,
+    "enabled.mac-linux": 72,
     "notices.mac": 32
   },
   "cloud_gate": {
     "enabled": 53,
+    "gpu_size_trial_box_extra_usd": 73,
     "hana_gpu_route_enabled": 3,
-    "instance_types": 62,
+    "hana_gpu_spot_max_usd_per_hour": 76,
+    "instance_types.default": 62,
     "max_gate_minutes": 37
   },
   "console": {

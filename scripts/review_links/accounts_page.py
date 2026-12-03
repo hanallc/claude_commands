@@ -18,9 +18,7 @@ import time
 from typing import Literal, TypedDict, cast
 
 from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, role_activity
-from scripts.agents import shutdown_record
 from scripts.lib import atomic_file, conf, file_lock, live_settings, waiting_rows
-from scripts.production import staff
 from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link
 from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
 from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry
@@ -354,7 +352,13 @@ def clear_next_move(group: str) -> Saved | Refused | SaveFailed:
 
 
 def clear_moves(batch: str) -> Saved | Refused | SaveFailed:
-    """Remove one ended move from the Moves dialog, or all ended moves for "all"."""
+    """Handle a Moves card action through its same-origin POST form."""
+    action, separator, identity = batch.partition("/")
+    if separator and action == "stop":
+        group = moves.claude_move_group(identity)
+        return stop_move(group) if group is not None else Refused("Choose a running group move.")
+    if separator and action == "back" and re.fullmatch(r"[a-f0-9]{32}", identity):
+        return move_back(identity)
     if batch != "all" and not re.fullmatch(r"[a-f0-9]{32}", batch):
         return Refused("Choose one move or all moves.")
     try:
@@ -363,6 +367,34 @@ def clear_moves(batch: str) -> Saved | Refused | SaveFailed:
         return Refused(str(error))
     except (OSError, ValueError):
         return SaveFailed("The move could not be cleared.")
+    return Saved()
+
+
+def stop_move(group: accounts.ClaudeGroup) -> Saved | Refused | SaveFailed:
+    """Stop the group shown on the progress row."""
+    try:
+        _ = accounts.stop_group_move(group)
+    except (FileNotFoundError, ValueError, accounts.AccountsError) as error:
+        return Refused(moves.move_failure_reason(str(error)))
+    except (OSError, subprocess.SubprocessError) as error:
+        return SaveFailed(moves.move_failure_reason(str(error)))
+    return Saved()
+
+
+def move_back(batch_id: str) -> Saved | Refused | SaveFailed:
+    """Start a normal move of the members that moved in this batch."""
+    from scripts.agents import stop_resume
+
+    try:
+        progress = moves.read_tracked_move(batch_id).progress
+        if progress.stopped is None or not progress.stopped.source or not progress.moved_count:
+            return Refused("Choose a stopped move with members to move back.")
+        _ = stop_resume.detach(["console-move-back", batch_id], "move",
+                               program=Path(accounts.__file__), initiator=moves.MoveInitiator.CONSOLE)
+    except (FileNotFoundError, ValueError) as error:
+        return Refused(moves.move_failure_reason(str(error)))
+    except (OSError, subprocess.SubprocessError) as error:
+        return SaveFailed(moves.move_failure_reason(str(error)))
     return Saved()
 
 
@@ -729,6 +761,22 @@ def _current_credits(row: accounts.StatusRow) -> run_out.CurrentCreditBalance:
     return run_out.CreditBalanceUnavailable()
 
 
+def _has_reading_since_session_start(row: accounts.StatusRow, inputs: accounts.AccountUsageRateInputs,
+                                     current: run_out.Reading | run_out.WeeklyReadingUnavailable) -> bool:
+    start = row.running_since
+    if not isinstance(start, datetime):
+        return False
+    start = start.replace(microsecond=0)
+    history, label = inputs.history, row.label
+    current_times = (current.at if isinstance(current, run_out.Reading) else None,
+                     row.credit_read_at, row.claude_credit_read_at)
+    if any(isinstance(at, datetime) and start <= at <= inputs.now for at in current_times):
+        return True
+    return any(start <= reading.at <= inputs.now
+               for series in (history.weekly, history.credits, history.claude_spend)
+               for reading in series.get(label, ()))
+
+
 @dataclass(frozen=True)
 class ClaudeEmptyForecast:
     empty: run_out.RunOut
@@ -773,6 +821,25 @@ def _shown_weekly_left(row: accounts.StatusRow, current: run_out.Reading | run_o
     return run_out.estimated_weekly_left(readings, current, points_per_hour, now)
 
 
+def _shown_fable_left(row: accounts.StatusRow, measured_left: float, inputs: accounts.AccountUsageRateInputs) -> int | float:
+    measured = round(measured_left)
+    observation = row.fable_observation_time
+    if not isinstance(observation, accounts.FableObservationTime) or not isinstance(observation.reset, datetime):
+        return measured
+    reset = observation.reset
+    current = run_out.Reading(observation.at, 100 - measured_left)
+    if not run_out.is_current_weekly_reading(current, inputs.now, reset):
+        return measured
+    history = [entry.reading for entry in inputs.history.fable.get(row.label, [])
+               if entry.reset == reset and entry.reading.at >= reset - run_out.WEEK]
+    rate = run_out.observed_quota_rate(history, current, inputs.now, lookback=inputs.lookback,
+                                      last_rise_reach=inputs.last_rise_reach)
+    if isinstance(rate, run_out.NoUsageRate):
+        return measured
+    estimated = run_out.estimated_weekly_left(history, current, rate.points_per_hour, inputs.now)
+    return round(estimated, 1)
+
+
 def _left_spans(spans: list[accounts.BoardSpan], weekly_left: float | None) -> list[accounts.BoardSpan]:
     """Show the weekly percent left with one decimal place."""
     if weekly_left is None:
@@ -810,12 +877,14 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         dot = "Current reading" if cells["dot"][0]["tone"] == "success" else "Reading unavailable or stale"
         left_tone = cells["left"][0]["tone"]
         fable = row.fable_left_percent if row.tool == "claude" and isinstance(row.fable_left_percent, (int, float)) else None
+        shown_fable = _shown_fable_left(row, fable, rate_inputs) if fable is not None else None
+        fable_left = f"{shown_fable}%" if shown_fable is not None else "—"
         fable_text = "" if row.tool == "codex" else DASH
         if fable is not None:
             fable_tone = "success" if fable > 0 else "error" if fable == 0 else "default"
             dim = (isinstance(row.weekly_left_percent, (int, float)) and row.weekly_left_percent <= fable_dim_left)
             fable_text = (f'<span class="{fable_tone} fable-dim" title="{FABLE_DIM_TITLE.format(limit=fable_dim_left)}">'
-                          if dim else f'<span class="{fable_tone}">') + f'{round(fable)}%</span>'
+                          if dim else f'<span class="{fable_tone}">') + f'{fable_left}</span>'
         reset_count = row.limit_reset_count if row.tool == "codex" and isinstance(row.limit_reset_count, int) else None
         reset_count_text = (
             '<span class="next-muted" title="Claude does not give this count to our tools.">—</span>'
@@ -844,10 +913,14 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         if row.tool == "claude":
             claude_empty = _claude_empty_forecast(row, empty, empty_title, rate_inputs, reset)
             empty, empty_title = claude_empty.empty, claude_empty.title
-        empty_text = _empty_cell(empty, reading.zone, now, tone=left_tone, title=empty_title)
-        rate_text = f"{rate:.1f}{rate_unit}" if rate is not None else _forecast_dash("No usage rate is available.")
         weekly_left = _shown_weekly_left(row, current, reset, rate if rate_unit == "%" else None,
                                          rate_inputs.history.weekly.get(label, []), now)
+        if not _has_reading_since_session_start(row, rate_inputs, current):
+            forecast, rate, empty_title = run_out.NoUsageRate(), None, ""
+            if isinstance(empty, run_out.RunOutAt):
+                empty = run_out.weekly_run_out(forecast, reset, current, now)
+        empty_text = _empty_cell(empty, reading.zone, now, tone=left_tone, title=empty_title)
+        rate_text = f"{rate:.1f}{rate_unit}" if rate is not None else _forecast_dash("No usage rate is available.")
         left_spans = _left_spans(cells["left"], weekly_left)
         left = _spans(left_spans)
         if alert := alerts.get(label):
@@ -874,7 +947,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         account_values: SortValues = {
             "account": label.casefold(),
             "left": weekly_left,
-            "Fable left": fable, "used / hour": rate,
+            "Fable left": shown_fable, "used / hour": rate,
             "empty at": empty.at.timestamp() if isinstance(empty, run_out.RunOutAt) else None,
             "resets": reset.timestamp() if isinstance(reset, datetime) else None, "reset count": reset_count,
             "credits": float("inf") if credit_sort == "unlimited" else
@@ -886,7 +959,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             weekly_reset = row.resets_at if isinstance(row.resets_at, datetime) and row.resets_at > now else None
             targets.append((label, "".join(span["text"] for span in left_spans),
                             color.css if isinstance(color, accounts.AccountColor) else "", left_tone,
-                            f"{round(fable)}%" if fable is not None else "—",
+                            fable_left,
                             accounts.weekly_left_tone(fable) if fable is not None else "default",
                             weekly_reset.isoformat() if weekly_reset else "",
                             _reset_text(weekly_reset, reading.zone) if weekly_reset else ""))
@@ -1345,64 +1418,51 @@ def _move_cause(move: moves.MoveProgress) -> str:
     return f"by hand · {html.escape(source)}"
 
 
-def _move_result(moved: int, total: int, failed: int, already: int, stopped: int = 0) -> str:
+def _move_result(moved: int, total: int, failed: int, already: int, starting_summary: str = "") -> str:
     counts = f"{moved} of {total} moved"
     if moved == total:
         return f'<span class="success bold">{counts}</span>'
     return (f'<span class="bold">{counts}</span>'
-            + (f' · <span class="next-muted">{stopped} stopped</span>' if stopped else "")
+            + (f' · <span class="next-muted">{starting_summary}</span>' if starting_summary else "")
             + (f' · <span class="error">{failed} failed</span>' if failed else "")
             + (f' · <span class="next-muted">{already} already on target</span>' if already else ""))
 
 
 def _retryable_members(history: Sequence[moves.MoveProgress], reading: accounts.StatusReading) -> set[tuple[str, str]]:
-    failed = [(move.batch_id, row, row.state.target) for move in history for row in move.members
-              if row.kind is not moves.MoveMemberKind.REQUEST and isinstance(row.state, moves.MemberMoveFailed)
-              and isinstance(row.state.target, str)]
-    if not failed:
-        return set()
-    try:
-        try:
-            record = staff.local_snapshot()
-        except staff.StaffAbsent:
-            record = staff.StaffSnapshot(())
-        restarting: set[str] = set(shutdown_record.read()) if shutdown_record.active() else set()
-    except (OSError, ValueError, staff.StaffRefused):
-        return set()
+    local: list[moves.MoveProgress] = []
+    remote: dict[str, list[moves.MoveProgress]] = {}
+    routes = moves.recorded_move_routes({move.machine for move in history})
+    for move in history:
+        route = routes.get(move.machine)
+        if isinstance(route, moves.LocalMoveRoute):
+            local.append(move)
+        elif route is not None:
+            remote.setdefault(route.alias, []).append(move)
     live = reading.live_claude_accounts.union((observed["session"], account.label)
         for account in reading.rows for observed in account.sessions if observed["state"] in ("busy", "idle"))
-    retryable: set[tuple[str, str]] = set()
-    for batch_id, row, target in failed:
-        reference = row.member.reference
-        owner = record.by_id(staff.StaffId(reference)) if row.kind is moves.MoveMemberKind.STAFF else None
-        try:
-            if row.kind is moves.MoveMemberKind.STAFF and owner is None:
-                continue
-            identity = str(owner.current_session if owner is not None else staff.native_id(reference))
-            owner = owner or record.by_current_session(identity)
-            if ((identity, target) in live or not isinstance(staff.row_activity(moves.native_row_key(identity)), staff.RowAvailable)
-                    or (owner is not None and (owner.id in restarting
-                        or not isinstance(staff.row_activity(owner.id), staff.RowAvailable)))
-                    or moves.move_holds_session(identity)):
-                continue
-        except (OSError, ValueError, staff.StaffRefused):
-            continue
-        retryable.add((batch_id, reference))
+    retryable = moves.local_retryable_members(local, live, {move.batch_id for move in local})
+    for records in remote.values():
+        retryable.update(moves.recorded_retryable_members(records))
     return retryable
 
 
-def move_failure_text(kind: moves.MoveFailureKind, member_name: str = "") -> str:
+def move_failure_text(kind: moves.MoveFailureKind, member_name: str = "", *,
+                      source: Literal["retry request", "move row"] = "retry request") -> str:
+    """Give the text for a move row or a failed retry request."""
+    retry = source == "retry request"
     match kind:
         case moves.MoveFailureKind.MOVE_IN_PROGRESS:
-            return "Another move is in progress. Try again when it ends."
+            return "Another move is in progress." + (" Try again when it ends." if retry else "")
         case moves.MoveFailureKind.NO_SAVED_SESSION:
             return f"{member_name} has no saved session."
         case moves.MoveFailureKind.ROW_HELD:
-            return "Another task held its row. Try again when it ends."
+            return "Another task held its row." + (" Try again when it ends." if retry else "")
         case moves.MoveFailureKind.MOVE_ENDED:
-            return "The move ended before it reached this row. Try again."
+            return "The move ended before it reached this row." + (" Try again." if retry else "")
+        case moves.MoveFailureKind.USER_STOP:
+            return moves.USER_STOP_REASON
         case moves.MoveFailureKind.OTHER:
-            return "The retry did not start. Try again."
+            return "The retry did not start. Try again." if retry else ""
 
 
 def _move_failure(move: moves.MoveProgress, member: moves.MoveMember,
@@ -1416,8 +1476,12 @@ def _move_failure(move: moves.MoveProgress, member: moves.MoveMember,
     if (move.batch_id, member.reference) in retryable:
         retry = (f' <button type="button" data-retry-move="{html.escape(move.batch_id, quote=True)}"'
                  + f' data-move-member="{html.escape(member.reference, quote=True)}">Move {name} again</button>')
-    text = html.escape(move_failure_text(failure.failure_kind, member.name))
-    return f'<p class="mv-line mv-fault"><span class="error">{message}</span> {text}{stopped}{retry}</p>'
+    detail = move_failure_text(failure.failure_kind, member.name, source="move row")
+    text = f" {html.escape(detail)}" if detail else ""
+    return f'<p class="mv-line mv-fault"><span class="error">{message}</span>{text}{stopped}{retry}</p>'
+
+
+MOVE_MEMBER_PREVIEW = 9
 
 
 def _move_members(move: moves.MoveProgress) -> str:
@@ -1426,6 +1490,8 @@ def _move_members(move: moves.MoveProgress) -> str:
         if row.kind is moves.MoveMemberKind.REQUEST:
             continue
         state = row.state
+        if move.stopped is not None and isinstance(state, moves.MemberAlreadyOnTarget):
+            continue
         elapsed = ""
         if isinstance(state, moves.MemberMoved):
             destination = f" to {html.escape(state.target)}" if isinstance(state.target, str) and state.target != move.target else ""
@@ -1439,8 +1505,15 @@ def _move_members(move: moves.MoveProgress) -> str:
             word = f'<span class="next-muted">already on {html.escape(state.target)}</span>'
             elapsed = _move_duration(state.elapsed)
         elif isinstance(state, moves.MemberMoveFailed):
-            word = f'<span class="error">{"did not start" if state.stopped else "did not move"}</span>'
-            elapsed = _move_duration(state.elapsed)
+            if move.stopped is not None:
+                source = html.escape(row.account_if_skipped(move.stopped.source))
+                note = ("not moved, needs recovery" if state.stopped else
+                        f"not moved, stays on {source}" if source else "not moved")
+                word = f'<span class="next-muted">{note}</span>'
+            else:
+                word = f'<span class="error">{"did not start" if state.stopped else "did not move"}</span>'
+            if move.stopped is None or state.failure_kind is not moves.MoveFailureKind.USER_STOP or state.stopped:
+                elapsed = _move_duration(state.elapsed)
         elif isinstance(state, moves.MemberMoving) and not state.stopped:
             word = '<span class="mv-starting">stops</span>'
         elif isinstance(state, moves.MemberMoving):
@@ -1448,14 +1521,20 @@ def _move_members(move: moves.MoveProgress) -> str:
             word = (f'<span class="mv-starting">starts on {html.escape(label)}</span>' if isinstance(label, str)
                     else '<span class="mv-starting">moving</span>')
         else:
-            word = '<span class="next-muted">next</span>'
+            word = '<span class="next-muted">waits</span>'
         rows.append("<tr>" + _cell(html.escape(row.member.name)) + _cell(word) + _cell(elapsed, "right") + "</tr>")
     if not rows:
         return ""
+    preview = "".join(rows[:MOVE_MEMBER_PREVIEW])
+    extra = rows[MOVE_MEMBER_PREVIEW:]
+    if extra:
+        preview += ('<tr><td colspan="3"><button type="button" class="mv-more" data-show-move-members aria-expanded="false">'
+                    + f'<span>… {len(extra)} more</span><span>Show fewer</span></button></td></tr>')
+    remainder = f'<tbody data-more-move-members>{"".join(extra)}</tbody>' if extra else ""
     return (f'<details class="mv-units" data-move-details="{html.escape(move.batch_id, quote=True)}">'
             + f'<summary>All {len(rows)} {html.escape(move.group)}</summary><div class="scroll"><table aria-label="Units of this move">'
             + '<thead><tr><th class="left">unit</th><th class="left">state</th><th class="right">time</th></tr></thead>'
-            + "<tbody>" + "".join(rows) + "</tbody></table></div></details>")
+            + f"<tbody>{preview}</tbody>{remainder}</table></div></details>")
 
 
 def _move_holder_notes(move: moves.MoveProgress, wait_seconds: float | Literal["configured"]) -> str:
@@ -1469,6 +1548,46 @@ def _move_holder_notes(move: moves.MoveProgress, wait_seconds: float | Literal["
             lines.append(f'<p class="mv-line"><span class="next-muted">Note:</span> a hung {holder} held {name}. '
                          + f'The move ended it after {limit} and moved {name}.</p>')
     return "".join(lines)
+
+
+def _stopped_move_card(move: moves.MoveProgress, stop: moves.StoppedGroupMove, zone: tzinfo) -> str:
+    moved, not_moved = move.moved_count, move.not_moved_count
+    total = moved + not_moved
+    source = html.escape(stop.source)
+    destination = html.escape(move.target) if isinstance(move.target, str) else "the destination"
+    group = html.escape(move.group)
+    lines: list[str] = []
+    if total:
+        lines.append(f'<div class="mv-bar" role="img" aria-label="{moved} of {total} moved">'
+                     + f'<span class="mv-done" style="width:{moved / total:.3%}"></span>'
+                     + f'<span class="mv-stopped" style="width:{not_moved / total:.3%}"></span></div>')
+    lines.append(f'<p class="mv-line"><span class="bold">Stopped by nate</span> · '
+                 + f'<span class="success">{moved} of {total} moved</span> · '
+                 + f'<span class="next-muted">{not_moved} not moved · ended {_move_time(stop.ended, zone)}</span></p>')
+    recovery = 0
+    accounts_left: dict[str, int] = {}
+    for row in move.members:
+        if row.kind is moves.MoveMemberKind.REQUEST or not isinstance(row.state, moves.MemberMoveFailed):
+            continue
+        if row.state.stopped:
+            recovery += 1
+        elif account := row.account_if_skipped(stop.source):
+            accounts_left[account] = accounts_left.get(account, 0) + 1
+    stays = [f"The {count} {group} that did not move stay on {html.escape(account)}."
+             for account, count in sorted(accounts_left.items())]
+    restored_account = stop.source if stop.restored_account is None else stop.restored_account
+    if restored_account and stop.restored:
+        stays.append(f"New {group} start on {html.escape(restored_account)} again.")
+    if stays:
+        lines.append(f'<p class="mv-line">{" ".join(stays)}</p>')
+    if recovery:
+        lines.append(f'<p class="mv-line">{recovery} need recovery.</p>')
+    if moved:
+        batch = html.escape(move.batch_id, quote=True)
+        back = (f' <button type="button" class="mv-action" data-move-back="{batch}">'
+                + f'Move the {moved} back to {source}</button>' if isinstance(moves.move_destination(stop.source), str) else "")
+        lines.append(f'<p class="mv-line">The {moved} {group} that moved are on {destination}.{back}</p>')
+    return "".join(lines) + _move_members(move)
 
 
 def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_seconds: float | Literal["configured"],
@@ -1494,17 +1613,30 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
     cause = _move_cause(move)
     head = (f'<p class="mv-head"><span class="bold">{html.escape(move.group)} → {target}</span>'
             + f'<span class="next-muted"> · {cause} · started {_move_time(move.started, zone)}</span></p>')
+    if move.stopped is not None:
+        return head + _stopped_move_card(move, move.stopped, zone)
+    action = ""
+    if move.active and move.stop_allowed and moves.claude_move_group(move.group) is not None:
+        if move.stop_requested:
+            action = ' <span class="next-muted">Stop requested</span>'
+        else:
+            group = html.escape(move.group, quote=True)
+            action = f' <button type="button" class="mv-action" data-stop-move="{group}">Stop move</button>'
     lines = [head]
+    start_verb = "starts" if len(starting) == 1 else "start"
     if any(row.kind is not moves.MoveMemberKind.REQUEST for row in move.members):
-        segments = (("done", len(moved)), ("stopped", len(starting)), ("now", len(stopping)), ("failed", len(failed)))
+        track = total - len(moved) - len(moving) - len(failed)
+        segments = (("done", len(moved)), ("start", len(starting)), ("now", len(stopping)), ("failed", len(failed)),
+                    ("track", track))
         bar = "".join(f'<span class="mv-{state}" style="width:{count / total:.3%}"></span>'
                       for state, count in segments if count)
-        label = f"{len(moved)} of {total} moved" + (f", {len(starting)} stopped" if starting else "")
+        starting_summary = f"{len(starting)} {start_verb}" if starting else ""
+        label = f"{len(moved)} of {total} moved" + (f", {starting_summary}" if starting_summary else "")
         lines.extend((f'<div class="mv-bar" role="img" aria-label="{label}">{bar}</div>',
-                      f'<p class="mv-line">{_move_result(len(moved), total, len(failed), len(already), len(starting))}'
-                      + f'<span class="next-muted"> · {timing}</span></p>'))
+                      f'<p class="mv-line">{_move_result(len(moved), total, len(failed), len(already), starting_summary)}'
+                      + f'<span class="next-muted"> · {timing}</span>{action}</p>'))
     else:
-        lines.append(f'<p class="mv-line"><span class="next-muted">{timing}</span></p>')
+        lines.append(f'<p class="mv-line"><span class="next-muted">{timing}</span>{action}</p>')
     for row in move.members:
         if isinstance(row.state, moves.MemberWaiting):
             lines.append(f'<p class="mv-line"><span class="next-muted">Now:</span> '
@@ -1514,10 +1646,9 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
         names = html.escape(_joined([row.member.name for row, _ in stopping]))
         lines.append(f'<p class="mv-line"><span class="next-muted">Now:</span> {names} {verb}.</p>')
     if starting:
-        verb = "starts" if len(starting) == 1 else "start"
         targets = {state.target if isinstance(state.target, str) else move.target for _, state in starting}
         destination = next(iter(targets)) if len(targets) == 1 else moves.MoveDestinationUnselected()
-        motion = f"{verb} on {html.escape(destination)}" if isinstance(destination, str) else (
+        motion = f"{start_verb} on {html.escape(destination)}" if isinstance(destination, str) else (
             "is moving" if len(starting) == 1 else "are moving")
         names = html.escape(_joined([row.member.name for row, _ in starting]))
         lines.append(f'<p class="mv-line"><span class="next-muted">Now:</span> {names} {motion}.</p>')
@@ -1539,7 +1670,9 @@ def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo, wait_seco
         ended = [state.ended for state in (*moved, *already)] + [state.ended for _, state in failed]
         failures = "".join(_move_failure(move, member, failure, retryable) for member, failure in failed)
         holder_notes = _move_holder_notes(move, wait_seconds)
-        if all(row.kind is moves.MoveMemberKind.REQUEST for row in move.members):
+        if move.stopped is not None:
+            result = _stopped_move_card(move, move.stopped, zone)
+        elif all(row.kind is moves.MoveMemberKind.REQUEST for row in move.members):
             result = failures
         elif failures or holder_notes:
             result = (f'<details data-move-details="{html.escape(move.batch_id, quote=True)}"><summary>{result}</summary>'
@@ -1564,6 +1697,8 @@ def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo, wait_seco
 
 def _move_ended_at(move: moves.MoveProgress) -> datetime:
     """Give the time of the last member result, or the start when no member has a result."""
+    if move.stopped is not None:
+        return move.stopped.ended
     return max((row.state.ended for row in move.members
                 if isinstance(row.state, (moves.MemberMoved, moves.MemberAlreadyOnTarget, moves.MemberMoveFailed))),
                default=move.started)
@@ -1648,10 +1783,21 @@ def active_faults(reading: accounts.StatusReading) -> str:
 def moves_dialog(history: Sequence[moves.MoveProgress], zone: tzinfo,
                  wait_seconds: float | Literal["configured"] = "configured",
                  retryable: Collection[tuple[str, str]] = ()) -> str:
-    """Show the earlier moves in the dialog of the Moves page action."""
-    earlier = [move for move in history if not move.active]
+    """Show active and stopped moves above the earlier moves."""
+    latest = history[0] if history and history[0].stopped is not None else None
+    earlier = [move for move in history if not move.active and move is not latest]
+    now = datetime.now(timezone.utc)
+    current = "".join('<div class="mv-current">' + _move_current(move, now, zone, wait_seconds, retryable) + "</div>"
+                      for move in history if move.active)
+    if latest is not None:
+        batch = html.escape(latest.batch_id, quote=True)
+        current += (f'<div class="mv-current" data-move-row="{batch}">'
+                    + _move_current(latest, now, zone, wait_seconds, retryable)
+                    + f'<p class="mv-clear-all"><button type="button" class="mv-clear" data-clear-move="{batch}">'
+                    + 'Clear</button></p></div>')
+    earlier_html = _move_history(earlier, zone, wait_seconds, retryable) if earlier or not current else ""
     body = (page_frame.action_failure("moves-clear-failure")
-            + f'<div class="mv-card" data-moves-history>{_move_history(earlier, zone, wait_seconds, retryable)}</div>')
+            + f'<div class="mv-card" data-moves-history>{current}<div data-earlier-moves>{earlier_html}</div></div>')
     return page_frame.console_dialog(MOVES_DIALOG, "accounts-moves-title", "Moves", body)
 
 
@@ -1739,12 +1885,15 @@ def page() -> bytes:
     refresh_seconds = settings.number("page_refresh_seconds")
     move_refresh_seconds = settings.number(MOVE_REFRESH_KEY)
     request_timeout = settings.whole("page_request_timeout_seconds")
+    stop_timeout = request_timeout + conf.read("accounts").whole("group_stop_drain_seconds")
     retry_failure = html.escape(move_failure_text(moves.MoveFailureKind.OTHER), quote=True)
+    retry_refusals = html.escape(json.dumps([reason.value for reason in moves.MoveRetryRefusal]), quote=True)
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             + '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Accounts</title>'
             + f'{STYLE}</head><body><main data-refresh-seconds="{refresh_seconds}"'
             + f' data-move-refresh-seconds="{move_refresh_seconds}"'
-            + f' data-request-timeout-seconds="{request_timeout}" data-retry-failure="{retry_failure}">'
+            + f' data-request-timeout-seconds="{request_timeout}" data-stop-timeout-seconds="{stop_timeout}"'
+            + f' data-retry-failure="{retry_failure}" data-retry-refusals="{retry_refusals}">'
             + page_frame.title("Accounts", "accounts", SCRIPT_VERSION)
             + f'<div data-accounts>{body}</div></main>' + POPUP + MOVE_DIALOG + QUOTA_PANEL
             + moves_dialog(history, reading.zone, retryable=retryable) + active_faults(reading)
@@ -1783,20 +1932,34 @@ h2{margin:16px 0 4px}
 [data-accounts] .card>h2:first-child{margin-top:0}
 .mv-head,.mv-line{margin:0 0 6px;font-size:.93rem}
 .mv-head{margin-bottom:8px}
-.mv-bar{display:flex;height:10px;margin:0 0 8px;border-radius:5px;overflow:hidden;background:var(--line)}
-.mv-done{background:var(--room)}
-.mv-stopped{background:color-mix(in srgb,var(--room) 70%,var(--line))}
-.mv-now{background:color-mix(in srgb,var(--room) 45%,var(--line))}
+.mv-bar{--mv-track:light-dark(#8c8e8a,#727470);display:flex;height:10px;margin:0 0 8px;border-radius:5px;
+overflow:hidden;background:var(--mv-track)}
+.mv-bar:has(> :is(.mv-start,.mv-now):only-child){outline:2px solid var(--mv-track)}
+.mv-track{flex-grow:1}
+.mv-done{background:light-dark(#00442f,#80edc0)}
+.mv-start{background:light-dark(#f7f7f8,#242529)}
+.mv-stopped{background:var(--mv-track)}
+.mv-now{background:light-dark(#f3faf6,#112a20)}
 .mv-failed{background:var(--error)}
+/* The separator contrasts with both fills when the fills have similar luminance. */
+:is(.mv-done+.mv-failed,.mv-failed+.mv-track,.mv-start+.mv-now){position:relative;margin-inline-start:2px}
+:is(.mv-done+.mv-failed,.mv-failed+.mv-track,.mv-start+.mv-now)::before{
+content:"";position:absolute;inset-block:0;inset-inline-end:100%;width:2px;background:light-dark(#fff,#000)}
+.mv-start+.mv-now::before{background:light-dark(#000,#fff)}
 .mv-current+.mv-current,.mv-units{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
-.mv-fault button,[data-read-logins]{margin-left:8px;border:0;border-radius:7px;padding:3px 12px;background:var(--filter-selected-bg);
+.mv-fault button,.mv-action,[data-read-logins]{margin-left:8px;border:0;border-radius:7px;padding:3px 12px;background:var(--filter-selected-bg);
 color:var(--filter-selected-ink);font:inherit;font-weight:600;cursor:pointer}
+.mv-card :is(.mv-action,.mv-fault button){border:1px solid var(--accent)}
 .fable-dim{opacity:.4}
-.mv-fault button:disabled,[data-read-logins]:disabled{opacity:.5;cursor:default}
+.mv-fault button:disabled,.mv-action:disabled,[data-read-logins]:disabled{opacity:.5;cursor:default}
 .mv-card summary{width:fit-content;margin-left:-6px;padding:2px 6px;border-radius:4px;font-weight:700;cursor:pointer}
 .mv-card :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .mv-units summary{font-size:.93rem}
-#accounts-moves-dialog{--column-gap:1.125rem;--table-font-size:.86rem;width:min(943px,calc(100vw - 32px))}
+.mv-more{padding:0;border:0;background:none;color:var(--ink-2);font:inherit;cursor:pointer}
+.mv-more:hover{text-decoration:underline}
+.mv-more[aria-expanded=false]>span:last-child,.mv-more[aria-expanded=true]>span:first-child,
+.mv-units:not(:has(.mv-more[aria-expanded=true])) [data-more-move-members]{display:none}
+#accounts-moves-dialog{--column-gap:1.125rem;--table-font-size:.86rem;width:max-content;max-width:calc(100vw - 32px)}
 #accounts-faults-dialog{width:min(1040px,calc(100vw - 32px))}
 .mv-clear-all{display:flex;justify-content:flex-end;margin:0 0 8px}
 .mv-clear{padding:5px 12px;border-radius:8px;background:var(--card);color:var(--ink);border:1px solid var(--line);
@@ -1807,7 +1970,8 @@ font:13px/18px system-ui,sans-serif;cursor:pointer}
 #accounts-faults-dialog td:first-child{white-space:normal;min-width:24ch}
 #accounts-faults-dialog a{color:var(--accent)}
 .fault-note{margin:12px 0 0;font-size:.93rem}
-[data-moves-history] .mv-line{white-space:normal;min-width:16ch}
+[data-moves-history] td:nth-child(3),[data-moves-history] .mv-line{white-space:normal;overflow-wrap:anywhere;min-width:16ch}
+[data-moves-history] td:nth-child(4){width:100%}
 .card{--column-gap:1.125rem;--table-font-size:.86rem;width:fit-content;max-width:100%;padding-right:var(--column-gap)}
 .lg-card,.github-unlock-card{box-sizing:border-box;width:895px;max-width:100%}
 .lg-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}
@@ -2259,11 +2423,20 @@ function keepOpenSteps(fresh){
  for(const node of fresh.querySelectorAll('details[data-token]')) node.open=open.has(node.dataset.token);
 }
 function keepMoveDetails(fresh,old=view){
- const open=new Map([...old.querySelectorAll('[data-move-details]')].map(node=>[node.dataset.moveDetails,node.open]));
+ const details=new Map([...old.querySelectorAll('[data-move-details]')].map(node=>[node.dataset.moveDetails,node]));
  for(const node of fresh.querySelectorAll('[data-move-details]')){
-  if(open.has(node.dataset.moveDetails)) node.open=open.get(node.dataset.moveDetails);
+  const previous=details.get(node.dataset.moveDetails);
+  if(!previous) continue;
+  node.open=previous.open;
+  if(previous.querySelector('[data-show-move-members][aria-expanded=true]')){
+   node.querySelector('[data-show-move-members]')?.setAttribute('aria-expanded','true');
+  }
  }
 }
+document.addEventListener('click',event=>{
+ const button=event.target instanceof Element ? event.target.closest('[data-show-move-members]') : null;
+ if(button) button.setAttribute('aria-expanded',String(button.getAttribute('aria-expanded')!=='true'));
+});
 // The Moves and Active faults dialogs lie outside the refreshed view, so a refresh replaces their bodies apart.
 // A clear acts at once: the rows leave the dialog before the server answers.
 document.addEventListener('click',async event=>{
@@ -2275,7 +2448,10 @@ document.addEventListener('click',async event=>{
  const rows=[...history.querySelectorAll('[data-move-row]')];
  const gone=batch==='all' ? rows : rows.filter(row=>row.dataset.moveRow===batch);
  for(const row of gone) row.remove();
- if(!history.querySelector('[data-move-row]')) history.innerHTML='<p class="next-muted">No earlier moves.</p>';
+ const earlier=history.querySelector('[data-earlier-moves]');
+ if(!earlier.querySelector('[data-move-row]')){
+  earlier.innerHTML=history.querySelector('.mv-current') ? '' : '<p class="next-muted">No earlier moves.</p>';
+ }
  try{
   const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
    headers:{'Content-Type':'application/x-www-form-urlencoded'},
@@ -2286,6 +2462,31 @@ document.addEventListener('click',async event=>{
   failure.textContent=saveTimeoutWords(error) || error.message || 'The move could not be cleared.';
   failure.hidden=false;
  }finally{
+  if(!hold()) void updates.refresh(true);
+ }
+});
+document.addEventListener('click',async event=>{
+ const button=event.target instanceof Element ? event.target.closest('[data-stop-move],[data-move-back]') : null;
+ if(!button || button.disabled) return;
+ const {stopMove,moveBack}=button.dataset;
+ const form={clear_moves:stopMove ? 'stop/'+stopMove : 'back/'+moveBack};
+ const failure=button.closest('dialog') ? document.getElementById('moves-clear-failure') : message;
+ const fallback=stopMove ? 'The move could not be stopped.' : 'The move back could not start.';
+ const save={form};
+ button.disabled=true;pendingMoves.add(save);updates.abandon();
+ showActionFailure(failure);
+ try{
+  const signal=stopMove
+   ? AbortSignal.timeout(Number(document.querySelector('[data-stop-timeout-seconds]').dataset.stopTimeoutSeconds)*1000)
+   : pageRequestSignal();
+  const response=await fetch(location.pathname,{method:'POST',signal,
+   headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(form).toString()});
+  const result=await response.json().catch(()=>({}));
+  if(!response.ok) throw new Error(result.reason || fallback);
+ }catch(error){
+  showActionFailure(failure,saveTimeoutWords(error) || error.message || fallback);
+ }finally{
+  button.disabled=false;pendingMoves.delete(save);updates.changed();
   if(!hold()) void updates.refresh(true);
  }
 });
@@ -2545,28 +2746,34 @@ function keepMoveFocus(){
   return ()=>[...document.querySelectorAll('[data-retry-move]')].find(button=>button.dataset.retryMove===retryMove
     && button.dataset.moveMember===moveMember)?.focus({preventScroll:true});
  }
- if(focused?.matches('[data-move-details]>summary')){
-  const key=focused.parentElement.dataset.moveDetails;
-  return ()=>[...document.querySelectorAll('[data-move-details]')].find(node=>node.dataset.moveDetails===key)
-    ?.querySelector('summary')?.focus({preventScroll:true});
+ if(focused?.matches('[data-move-details]>summary,[data-show-move-members]')){
+  const key=focused.closest('[data-move-details]').dataset.moveDetails;
+  const control=focused.matches('summary') ? 'summary' : '[data-show-move-members]';
+  const dialog=focused.closest('dialog');
+  return ()=>[...(dialog ?? view).querySelectorAll('[data-move-details]')].find(node=>node.dataset.moveDetails===key)
+    ?.querySelector(control)?.focus({preventScroll:true});
  }
  return null;
 }
 async function saveMove(form,button=null){
  const save={form};
- const fallback=button ? document.querySelector('main').dataset.retryFailure : 'The move could not be saved.';
+ const failure=button?.closest('dialog') ? document.getElementById('moves-clear-failure') : message;
+ const {retryFailure,retryRefusals}=document.querySelector('main').dataset;
+ const fallback=button ? retryFailure : 'The move could not be saved.';
  if(button){button.disabled=true;updates.abandon();}
- pendingMoves.add(save);showActionFailure(message);
+ pendingMoves.add(save);showActionFailure(failure);
  try{
   const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
    headers:{'Content-Type':'application/x-www-form-urlencoded'},
    body:new URLSearchParams(form).toString()});
   const result=await response.json();
   if(!response.ok || (button && result?.state!=='saved')){
-   throw new Error(button ? fallback : result.reason || fallback);
+   if(!button) throw new Error(result.reason || fallback);
+   const refused=response.status===400 && JSON.parse(retryRefusals).includes(result?.reason);
+   showActionFailure(failure,refused ? result.reason : fallback);
   }
  }catch(error){
-  showActionFailure(message,button ? fallback : form.group+': '+(saveTimeoutWords(error) || error.message || fallback));
+  showActionFailure(failure,button ? fallback : form.group+': '+(saveTimeoutWords(error) || error.message || fallback));
  }finally{
   if(button) button.disabled=false;
   pendingMoves.delete(save);updates.changed();

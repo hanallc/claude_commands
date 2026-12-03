@@ -7,8 +7,8 @@ from scripts.production import checkpoint_gate
 from contextlib import redirect_stdout
 from io import StringIO
 import os
+import shutil
 import sys
-import tomllib
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -96,13 +96,57 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), result.before)
         self.assertEqual(self.events("validate_and_push.sh"), [[
             "--quick", "--to", "production", "--fix-commit",
-            "ci(example): format fixes after alpha phase 2",
+            "ci(example): format fixes after alpha phase 2", "--validate-only",
         ]])
+        self.assertEqual(self.events("push_direct.sh"), [])
         self.assertEqual(self.events("review_regime.py"), [])
-    def test_cancel_prior_reaches_validate_and_push_only_when_requested(self) -> None:
+
+    def test_a_commit_added_during_validation_never_reaches_origin(self) -> None:
         self.push = "validate_and_push"
         self.production_doc()
         self.executable(self.bin / "validate_and_push.sh", STUB + '''
+import subprocess
+tested = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, timeout=TEST_HANG_GUARD_SECS).strip()
+(state / "validated-tip").write_text(tested)
+''')
+        validation_push = merge_checkpoint.run_validation_push
+
+        def move_gate_before_publish(command: list[str], checkout: Path, log: Path, environment: dict[str, str],
+                                     *, pass_fds: tuple[int, ...] = ()) -> str:
+            if "--publish-only" in command:
+                self.assertEqual(checkout, self.gate_checkout)
+                _ = self.git("commit", "--allow-empty", "-m", "Operator commit during validation", cwd=checkout)
+            return validation_push(command, checkout, log, environment, pass_fds=pass_fds)
+
+        with mock.patch.object(merge_checkpoint, "run_validation_push", side_effect=move_gate_before_publish):
+            result = self.run_checkpoint(self.checkpoint())
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        operator = self.git("rev-parse", "HEAD", cwd=self.gate_checkout)
+        self.assertEqual(self.git("log", "-1", "--format=%s", cwd=self.gate_checkout),
+                         "Operator commit during validation")
+        tested = (self.state / "validated-tip").read_text()
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), tested)
+        self.assertEqual(self.git("rev-parse", "HEAD"), tested, result.process.stdout)
+        self.assertEqual(self.git("rev-parse", f"{operator}^"), tested)
+        self.assertNotIn(operator, self.git("rev-list", f"{result.before}..production", cwd=self.origin).splitlines())
+        self.assertEqual([call[:2] for call in self.events("push_direct.sh")],
+                         [["--publish-only", tested], ["--follow-published", tested]])
+
+    def test_a_validated_push_publishes_the_tested_commit(self) -> None:
+        self.push = "validate_and_push"
+        self.production_doc()
+        result = self.run_checkpoint(self.checkpoint())
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        tip = self.git("rev-parse", "HEAD")
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), tip)
+        self.assertEqual([call[:2] for call in self.events("push_direct.sh")],
+                         [["--publish-only", tip], ["--follow-published", tip]])
+
+    def test_cancel_prior_reaches_validate_and_push_only_when_requested(self) -> None:
+        self.push = "validate_and_push"
+        self.production_doc()
+        # The publication holds the main push lock; validation runs alone in its private copy.
+        self.executable(self.root / "home-stubs/push_direct.sh", STUB + '''
 with (state / "validation-locks").open("a") as output:
     output.write(os.environ.get("MAIN_PUSH_LOCK_HELD", "missing") + "\\n")
 ''')
@@ -250,7 +294,8 @@ with (state / "refreshed-test-locks").open("a") as output:
 '''
         for name in ("verify.sh", "checkpoint-test"):
             self.executable(self.bin / name, observer)
-        result = self.run_checkpoint(self.checkpoint())
+        checkpoint = self.checkpoint()
+        result = self.run_checkpoint(checkpoint)
         self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
         tip = self.git("rev-parse", "HEAD")
         self.assertEqual(self.events("style_sync.py"), [[
@@ -261,9 +306,11 @@ with (state / "refreshed-test-locks").open("a") as output:
         with self.subTest(refresh="main moved"):
             main = self.push_main_change("crates/main-proof/Cargo.toml",
                                          '[package]\nname = "main-proof"\nversion = "0.1.0"\n')
-            production = read_new_production(self.doc, "example")
-            with mock.patch.dict(os.environ, self.env):
-                refreshed = merge_checkpoint.refresh_pushed_tip(production, tip)
+            completion = merge_checkpoint.checkpoint_step_record(self.checkout, tip, "promotion")
+            completion.unlink()
+            resumed = self.run_checkpoint(checkpoint)
+            self.assertEqual(resumed.process.returncode, 0, resumed.process.stdout + resumed.process.stderr)
+            refreshed = self.git("rev-parse", "HEAD")
             self.assertEqual((self.state / "refreshed-test-locks").read_text().splitlines(), ["free", "held", "held"])
             self.assertEqual(refreshed, (self.state / "refreshed-test-tip").read_text())
             self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), refreshed)
@@ -276,8 +323,10 @@ with (state / "refreshed-test-locks").open("a") as output:
             _ = self.git("add", "crates/main-proof/Cargo.toml", cwd=writer)
             _ = self.git("commit", "-m", "malformed manifest on main", cwd=writer)
             _ = self.git("push", "origin", "main", cwd=writer)
-            with mock.patch.dict(os.environ, self.env), self.assertRaises(tomllib.TOMLDecodeError):
-                _ = merge_checkpoint.refresh_pushed_tip(production, before_refresh)
+            completion.unlink()
+            refused = self.run_checkpoint(checkpoint)
+            self.assertEqual(refused.process.returncode, 1, refused.process.stdout + refused.process.stderr)
+            self.assertIn("red: failed — Expected ']' at the end of a table declaration", refused.process.stdout)
             self.assertEqual(self.git("rev-parse", "HEAD"), before_refresh)
             self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), before_refresh)
             self.assertEqual(self.git("status", "--porcelain"), "")
@@ -318,47 +367,37 @@ with (state / "refreshed-test-locks").open("a") as output:
         self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), result.before)
 
-    def test_push_main_conflict_preserves_checkout_for_both_rollback_policies(self) -> None:
-        _ = self.checkpoint(content="unit alpha\n")
-        sha = self.checkpoint("src/beta.txt", "unit beta\n")
-        before_checkpoint_merge = self.git("rev-parse", "HEAD")
-        original_files = {path: (self.checkout / path).read_bytes() for path in ("src/alpha.txt", "src/beta.txt")}
-        _ = self.git("merge", "--no-ff", "-m", "merge checkpoint", sha)
-        _ = self.git("push", "origin", "production")
-        for path in ("src/alpha.txt", "src/beta.txt"):
-            self.write(self.promote, path, "main side\n")
-        _ = self.git("add", "src", cwd=self.promote)
-        _ = self.git("commit", "-m", "conflicting main edits", cwd=self.promote)
-        _ = self.git("push", "origin", "main", cwd=self.promote)
-        production = read_new_production(self.doc, "example")
-        before = self.git("rev-parse", "HEAD")
-        before_files = {path: (self.checkout / path).read_bytes() for path in ("src/alpha.txt", "src/beta.txt")}
-        for may_undo in (False, True):
-            with self.subTest(may_undo=may_undo):
-                with self.assertRaises(checkpoint_gate.Stop) as stopped:
-                    if may_undo:
-                        _ = merge_checkpoint.prepare_checkpoint(production, before)
-                        _ = merge_checkpoint.push_git(production, True)
-                    else:
-                        _ = merge_checkpoint.refresh_pushed_tip(production, before)
-                error = stopped.exception
-                output = StringIO()
-                with redirect_stdout(output):
-                    checkpoint_gate.report(error.step, error.state, error.detail)
-                self.assertIn("push: held", output.getvalue())
-                self.assertIn("src/alpha.txt, src/beta.txt", output.getvalue())
-                self.assertIn("merge origin/main into the merge branch", error.message)
-                self.assertIn("run the push again", error.message)
-                self.assertNotEqual(merge_checkpoint.git(self.checkout, "rev-parse", "-q", "--verify", "MERGE_HEAD").returncode, 0)
-                self.assertEqual(self.git("rev-parse", "HEAD"), before_checkpoint_merge if may_undo else before)
-                self.assertEqual(self.git("status", "--porcelain"), "")
-                if may_undo:
-                    for path, content in original_files.items():
-                        self.assertEqual((self.checkout / path).read_bytes(), content)
-                else:
-                    for path, content in before_files.items():
-                        self.assertEqual((self.checkout / path).read_bytes(), content)
+    def test_push_main_conflict_preserves_checkout_before_push_and_during_recovery(self) -> None:
+        for already_pushed in (False, True):
+            with self.subTest(already_pushed=already_pushed):
+                if already_pushed:
+                    shutil.rmtree(self.root)
+                    _ = shutil.copytree(self.fixture_snapshot, self.root)
+                    self.bind_fixture(self.root)
+                _ = self.checkpoint(content="unit alpha\n")
+                checkpoint = self.checkpoint("src/beta.txt", "unit beta\n")
+                if already_pushed:
+                    _ = self.git("merge", "--no-ff", "-m", "merge checkpoint", checkpoint)
+                    _ = self.git("push", "origin", "production")
+                for path in ("src/alpha.txt", "src/beta.txt"):
+                    self.write(self.promote, path, "main side\n")
+                _ = self.git("add", "src", cwd=self.promote)
+                _ = self.git("commit", "-m", "conflicting main edits", cwd=self.promote)
+                _ = self.git("push", "origin", "main", cwd=self.promote)
+                showrunner = self.showrunner_state()
+                published = self.git("rev-parse", "production", cwd=self.origin)
 
+                result = self.run_checkpoint(checkpoint).process
+
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("push: held", result.stdout)
+                self.assertIn("src/alpha.txt, src/beta.txt", result.stdout)
+                self.assertIn("merge origin/main into the merge branch", result.stdout)
+                self.assertIn("run the push again", result.stdout)
+                self.assertNotEqual(merge_checkpoint.git(self.checkout, "rev-parse", "-q", "--verify",
+                                                         "MERGE_HEAD").returncode, 0)
+                self.assertEqual(self.showrunner_state(), showrunner)
+                self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
 
     def test_red_package_resets_merge_and_known_flake_continues(self) -> None:
         self.write(self.unit, "crates/alpha/Cargo.toml", '[package]\nname = "alpha"\nversion = "0.1.0"\n')

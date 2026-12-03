@@ -27,6 +27,7 @@ import shutil
 import signal
 import subprocess
 import sys
+from sys import platform as HOST_PLATFORM
 import tempfile
 from threading import Event, Lock
 import time
@@ -53,7 +54,7 @@ else:
             return cast(object, getattr(import_module("scripts.build_queue.placement"), name))
 
     placement = _DeferredPlacement()
-from scripts.lib import process_group
+from scripts.lib import cancellation, process_group
 from scripts.lib import process_start as process_identity
 from scripts.mac_test.abandoned_sessions import removal_script
 from scripts.mac_test import fix_return
@@ -75,7 +76,8 @@ from scripts.buildlog import store
 from scripts.buildlog import repository as buildlog_repository
 from scripts.buildlog import transfer_bytes
 from scripts.build_targets import target_config
-from scripts.mac_test import eligibility, floor_claims, nextest_log
+from scripts.mac_test import eligibility, floor_claims, mac_transport, nextest_log
+from scripts.mac_test.mac_transport import CommandOutput as CommandOutput
 from scripts.mac_test.eligibility import (
     MacVerb,
     NonBusyMacDeclineReason,
@@ -135,6 +137,7 @@ class CopiedTree:
 class TreeCopyFailed:
     """The detail describes a failed source tree copy."""
     detail: str = ""
+    refusal: MirrorBusyRefusal | NoMirrorBusyRefusal = field(default_factory=lambda: NO_MIRROR_BUSY_REFUSAL)
 
 
 def read_tree_key(directory: Path) -> TreeKey:
@@ -558,11 +561,35 @@ def pending_start_path(target: str, identity: claim_state.ClaimIdentity, *, scop
     return claim_state.pending_start_path(claim_state.state_paths(target), identity, scope_key=scope_key)
 
 
-def start_fence_relative(identity: claim_state.ClaimIdentity, target: str, *, scope_key: str = "run") -> Path:
+MIRROR_OBSERVATION_ONLY = "mirror-observation-only"
+
+
+def mirror_observation_required(path: Path) -> bool:
+    """Check if a pending start permits only observation of mirror processes."""
+    try:
+        return path.read_text(encoding="ascii") == MIRROR_OBSERVATION_ONLY
+    except FileNotFoundError:
+        return False
+    except (OSError, UnicodeError):
+        return True
+
+
+def forget_settled_start(path: Path) -> None:
+    """Keep the observation restriction until release removes the claim."""
+    if not mirror_observation_required(path):
+        path.unlink(missing_ok=True)
+
+
+def start_fence_directory(target: str) -> Path:
+    """Name the remote directory for all claim scopes on a target."""
     state = (Path(".local/state/mac-test") if target in ("", "mac")
              else Path(".local/state/build-targets") / target)
+    return state / "dispatch-fences"
+
+
+def start_fence_relative(identity: claim_state.ClaimIdentity, target: str, *, scope_key: str = "run") -> Path:
     scope, _, _ = scope_key.partition("/")
-    return state / "dispatch-fences" / scope / claim_state.start_fence_name(identity, scope_key)
+    return start_fence_directory(target) / scope / claim_state.start_fence_name(identity, scope_key)
 
 
 MAC_MACHINE_ID_PROGRAM = r'''import re, subprocess
@@ -642,7 +669,7 @@ def clean_start_fences_command(identity: claim_state.ClaimIdentity, target: str,
     program = '''import fcntl, pathlib, sys
 base = pathlib.Path.home() / bytes.fromhex(sys.argv[1]).decode()
 for path in base.parent.glob("*.lock"):
-    if path == base.with_suffix(".lock"):
+    if path == base.with_suffix(".lock") or path.with_suffix(".folder").exists():
         continue
     try:
         with path.open("r") as lock:
@@ -650,7 +677,8 @@ for path in base.parent.glob("*.lock"):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 continue
-            path.unlink(missing_ok=True)
+            if not path.with_suffix(".folder").exists():
+                path.unlink(missing_ok=True)
     except FileNotFoundError:
         continue
 for suffix in (".verdict", ".verdict.new"):
@@ -678,9 +706,24 @@ base.with_suffix(".lock").touch()
     return shlex.join(["python3", "-c", program, *arguments])
 
 
+@dataclass(frozen=True)
+class CommandTimeLimit:
+    """Maximum seconds allowed for one child command."""
+
+    seconds: float
+
+
+class NoCommandTimeLimit:
+    """A child command allowed to run until it completes."""
+
+
+NO_COMMAND_TIME_LIMIT = NoCommandTimeLimit()
+
+
 def start_fence_command(identity: claim_state.ClaimIdentity, target: str, *, settle: bool = False,
                         scope_key: str = "run", report_holders: bool = False,
-                        leftover_observation: tuple[str, float, str] | None = None) -> str:
+                        leftover_observation: tuple[str, float, str] | None = None,
+                        fence_wait: CommandTimeLimit | NoCommandTimeLimit = NO_COMMAND_TIME_LIMIT) -> str:
     """Use the prepared identity without permitting recreation after release."""
     key = pending_start_key(identity)
     relative = str(start_fence_relative(identity, target, scope_key=scope_key))
@@ -696,7 +739,7 @@ def start_fence_command(identity: claim_state.ClaimIdentity, target: str, *, set
         except OSError:
             pass
 '''
-        observation = MAC_MACHINE_ID_PROGRAM + '''import os, pathlib, sys, time
+        observation = MAC_MACHINE_ID_PROGRAM + '''import os, pathlib, re, sys, time
 
 deadline = time.monotonic() + float(sys.argv[4])
 
@@ -715,12 +758,15 @@ def check_leftovers():
                                 check=False, timeout=remaining())
     except subprocess.TimeoutExpired:
         sys.exit("the mirror check timed out")
-    sys.stdout.buffer.write(result.stdout)
-    sys.stdout.flush()
-    if result.stderr:
+    if result.returncode != 0 or result.stderr:
         sys.stderr.buffer.write(result.stderr)
+        sys.stderr.buffer.write(result.stdout)
         sys.exit(1)
-    if result.returncode != 0 or result.stdout != b"leftovers=0\\nrc=0\\n":
+    if result.stdout != b"leftovers=0\\nrc=0\\n":
+        if re.fullmatch(rb"leftovers=[1-9][0-9]*\\nrc=0\\n", result.stdout):
+            sys.stdout.buffer.write(result.stdout)
+            sys.exit(0)
+        sys.stderr.buffer.write(result.stdout)
         sys.exit(1)
 
 def clear_folder(base):
@@ -729,7 +775,8 @@ def clear_folder(base):
         command = [
             str(pathlib.Path.home() / ".claude/scripts/lib/py"), "-c",
             "import sys; from pathlib import Path; from scripts.mac_test.offload import SavedOffloadFolder, clear_fixed_folder_record; "
-            "clear_fixed_folder_record(SavedOffloadFolder(Path(sys.argv[1])), fence_checked=True)", str(record),
+            "clear_fixed_folder_record(SavedOffloadFolder(Path(sys.argv[1])), fence_checked=True)",
+            str(record),
         ]
         try:
             subprocess.run(command, check=True, timeout=remaining())
@@ -741,6 +788,7 @@ def clear_folder(base):
         sys.exit(1)
     clear_folder(base)
     print("dispatch_start_missing=" + sys.argv[2], flush=True)
+    print("leftovers=0\\nrc=0", flush=True)
 ''' if leftover_observation is not None else '''    print("dispatch_start_settled=" + sys.argv[2], flush=True)
 ''')
         remove = ('''    check_leftovers()
@@ -766,15 +814,28 @@ with lock:
         sys.exit(0)
 ''' + remove + '''\
     print("dispatch_start_settled=" + sys.argv[2], flush=True)
-'''
+''' + ('''    print("leftovers=0\\nrc=0", flush=True)
+''' if leftover_observation is not None else "")
         arguments = ["python3", "-c", program, encoded, key]
         if leftover_observation is not None:
             script, timeout, machine_id = leftover_observation
             arguments.extend((script.encode().hex(), str(timeout), machine_id))
         return shlex.join(arguments)
+    acquire = '''import time
+deadline = time.monotonic() + float(sys.argv[3])
+while True:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        sys.exit("the dispatch fence wait timed out")
+    try:
+        fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        time.sleep(min(0.05, remaining))
+''' if isinstance(fence_wait, CommandTimeLimit) else "fcntl.flock(8, fcntl.LOCK_EX)\n"
     program = '''import fcntl, os, pathlib, sys
 base = pathlib.Path.home() / bytes.fromhex(sys.argv[1]).decode()
-fcntl.flock(8, fcntl.LOCK_EX)
+''' + acquire + '''\
 try:
     current = base.with_suffix(".lock").stat()
 except FileNotFoundError:
@@ -787,9 +848,10 @@ if not matches:
 '''
     lock = shlex.quote(relative + ".lock")
     missing = start_fence_command(identity, target, settle=True, scope_key=scope_key)
+    limit = [str(fence_wait.seconds)] if isinstance(fence_wait, CommandTimeLimit) else []
     return (f'if [ ! -f "$HOME"/{lock} ]; then {missing}; exit 75; fi\n'
             + f'exec 8<"$HOME"/{lock} || exit 75\n'
-            + shlex.join(["python3", "-c", program, encoded, key]) + " || exit 75\n")
+            + shlex.join(["python3", "-c", program, encoded, key, *limit]) + " || exit 75\n")
 
 
 MAC_VERDICT_REPORTER = r'''import pathlib, sys
@@ -835,9 +897,10 @@ DISPATCH_FENCE_DESCRIPTORS = floor_claims.MIRROR_LEASE_FDS
 INHERIT_DISPATCH_FENCE = f'export {DISPATCH_FENCE_DESCRIPTORS}="${{{DISPATCH_FENCE_DESCRIPTORS}:+${DISPATCH_FENCE_DESCRIPTORS},}}8"\n'
 
 
-def dispatch_fence_setup(identity: claim_state.ClaimIdentity, target: str, scope_key: str) -> str:
+def dispatch_fence_setup(identity: claim_state.ClaimIdentity, target: str, scope_key: str, *,
+                         fence_wait: CommandTimeLimit | NoCommandTimeLimit = NO_COMMAND_TIME_LIMIT) -> str:
     """Require the current fence and any fixed folder record."""
-    setup = start_fence_command(identity, target, scope_key=scope_key)
+    setup = start_fence_command(identity, target, scope_key=scope_key, fence_wait=fence_wait)
     if isinstance(offload_fixed_folder.get(), HeldOffloadFolder):
         record = fixed_folder_record(identity, target, scope_key)
         setup += f"test -f {remote_home_path(str(record.path))} || exit 75\n"
@@ -904,21 +967,12 @@ class MacMirrorProcess:
     start_time: str
 
 
-class MacMirrorSetup(Enum):
-    """The result of preparing a mirror for a step."""
-
-    READY = "ready"
-    FAILED = "failed"
-    UNREPORTED = "unreported"
-
-
 @dataclass(frozen=True)
 class MacHostProbeSnapshot:
-    """Disk space, mirror setup, and mirror processes from one SSH command."""
+    """Disk space and mirror processes from one SSH command."""
 
     disk: ProbeSnapshot
     processes: dict[str, MacMirrorProcess]
-    setup: dict[eligibility.LegacyMirrorName, MacMirrorSetup]
 
 
 @dataclass(frozen=True)
@@ -939,15 +993,6 @@ class LeftoverCheckFailed:
 
 
 LeftoverCheckResult = LeftoversEnded | LeftoversRemain | LeftoverCheckFailed
-
-
-@dataclass(frozen=True)
-class CommandOutput:
-    """Exit status and text from a command that completed."""
-
-    status: int
-    stdout: str
-    stderr: str
 
 
 class CommandTimedOut:
@@ -1018,19 +1063,7 @@ IgnoredPathListingResult = tuple[str, ...] | IgnoredPathListingFailed
 IGNORED_PATH_LISTING_FAILED = IgnoredPathListingFailed()
 
 
-@dataclass(frozen=True)
-class CommandTimeLimit:
-    """Maximum seconds allowed for one child command."""
-
-    seconds: float
-
-
-class NoCommandTimeLimit:
-    """A child command allowed to run until it completes."""
-
-
 CommandDeadline = CommandTimeLimit | ClaimReleaseDeadline | NoCommandTimeLimit
-NO_COMMAND_TIME_LIMIT = NoCommandTimeLimit()
 
 
 class IdleProcess:
@@ -1240,14 +1273,22 @@ class MacReconnectUnconfirmed:
 
 @dataclass(frozen=True)
 class MirrorBusyRefusal:
-    """A receiver or runner could not acquire the mirror."""
+    """The launcher refused before starting the mirror command."""
 
-    holder: RecordedMirrorSession | UnreadableMacHolder
+    holder: KnownMacJob | RecordedMirrorSession | UnreadableMacHolder
 
 
 @dataclass(frozen=True)
 class NoMirrorBusyRefusal:
-    """The diagnostic does not report a busy mirror."""
+    """The launcher supplied no busy refusal."""
+
+
+NO_MIRROR_BUSY_REFUSAL = NoMirrorBusyRefusal()
+
+
+@dataclass(frozen=True)
+class LegacyMirrorBusyRefusal:
+    """A busy diagnostic gives no proof of who started or holds the work."""
 
 
 @dataclass(frozen=True)
@@ -1270,7 +1311,8 @@ class CleanupOnly:
 
 
 RemoteRunStatus = (ReportedMacStatus | MacNextestSetupFailed | MissingMacStatus
-                   | UnresolvedSlotStartup | ToolVersionMismatch | MirrorBusyRefusal | MacSshDisconnected)
+                   | UnresolvedSlotStartup | ToolVersionMismatch | MirrorBusyRefusal | LegacyMirrorBusyRefusal
+                   | MacSshDisconnected)
 MISSING_MAC_STATUS = MissingMacStatus()
 
 
@@ -1354,43 +1396,51 @@ def bounded_output_lines(output: CommandOutputStream, remaining: Callable[[], fl
     streams = {output.fileno(): RunStream.RUNNER}
     if ssh_errors is not None:
         streams[ssh_errors.fileno()] = RunStream.SSH
-    partial = {fd: bytearray() for fd in streams}
     with selectors.PollSelector() as reader:
-        for fd in streams:
-            _ = reader.register(fd, selectors.EVENT_READ)
-        while reader.get_map():
-            timeout = remaining()
-            if timeout is not None and timeout <= 0:
-                raise TimeoutError
-            ready = reader.select(timeout)
-            if not ready:
-                raise TimeoutError
-            for key, _events in ready:
-                fd = key.fd
-                chunk = os.read(fd, 65536)
-                tail = partial[fd]
-                if not chunk:
-                    if tail:
-                        yield streams[fd], bytes(tail)
-                    _ = reader.unregister(fd)
-                    continue
-                *lines, last = chunk.split(b"\n")
-                if not lines:
-                    tail.extend(last)
-                    continue
-                tail.extend(lines[0])
-                yield streams[fd], bytes(tail) + b"\n"
-                for line in lines[1:]:
-                    yield streams[fd], line + b"\n"
-                partial[fd] = bytearray(last)
+        yield from _read_output_lines(reader, streams, remaining)
+
+
+def _read_output_lines(reader: selectors.PollSelector, streams: Mapping[int, RunStream],
+                       remaining: Callable[[], float | None]) -> Generator[tuple[RunStream, bytes]]:
+    """Read lines while the caller owns selector cleanup."""
+    tails = {fd: bytearray() for fd in streams}
+    for fd in streams:
+        _ = reader.register(fd, selectors.EVENT_READ)
+    while reader.get_map():
+        timeout = remaining()
+        if timeout is not None and timeout <= 0:
+            raise TimeoutError
+        ready = reader.select(timeout)
+        if not ready:
+            raise TimeoutError
+        for key, _events in ready:
+            fd = key.fd
+            chunk = os.read(fd, 65536)
+            tail = tails[fd]
+            if not chunk:
+                if tail:
+                    yield streams[fd], bytes(tail)
+                _ = reader.unregister(fd)
+                continue
+            *lines, last = chunk.split(b"\n")
+            if not lines:
+                tail.extend(last)
+                continue
+            tail.extend(lines[0])
+            yield streams[fd], bytes(tail) + b"\n"
+            for line in lines[1:]:
+                yield streams[fd], line + b"\n"
+            tails[fd] = bytearray(last)
 
 
 class FixedOffloadClearance(Enum):
-    """Track clearance of the fixed folder after the remote run."""
+    """Track fixed folder clearance and a confirmed launch refusal."""
 
     PENDING = "the holder must keep the folder"
     PERMITTED = "the holder can clear the folder"
+    LAUNCH_REFUSED = "the holder can check clearance after a confirmed launch refusal"
     CONFIRMED = "the holder confirmed clearance"
+    RETAINED_AFTER_LAUNCH_REFUSAL = "the holder exited after a confirmed launch refusal and kept the folder"
 
 
 class CaptureStopped(RuntimeError):
@@ -1424,6 +1474,11 @@ class FloorLockMode(Enum):
     RETURN_SHORT = "return short"
 
 
+class RsyncStallLimit(Enum):
+    CONFIGURED = "configured"
+    UNLIMITED = "unlimited"
+
+
 def run_probe_ssh(arguments: Sequence[str], timeout: float, environment: Mapping[str, str] | None = None,
                   *, errors: str = "strict") -> subprocess.CompletedProcess[str]:
     """Use the background controller when a worker owns this SSH command."""
@@ -1444,15 +1499,20 @@ class ProcessController:
     """Starts one child at a time and exposes it to signal cleanup."""
 
     def __init__(self, *, floor_lock_mode: FloorLockMode = FloorLockMode.WAIT,
-                 launch_gate: CaptureLaunchGate | None = None) -> None:
+                 launch_gate: CaptureLaunchGate | None = None,
+                 rsync_stall_limit: RsyncStallLimit = RsyncStallLimit.CONFIGURED) -> None:
         self.active: ActiveProcess = IDLE_PROCESS
         self.fixed_clearance: FixedOffloadClearance = FixedOffloadClearance.PENDING
         self.floor_lock_mode: FloorLockMode = floor_lock_mode
+        self.rsync_stall_limit: RsyncStallLimit = rsync_stall_limit
         self._capture_lock: Lock = Lock()
         self._capture_closed: bool = False
         self._launch_gate: CaptureLaunchGate | None = launch_gate
         self.attempt_evidence: AttemptEvidence = AttemptEvidence()
         self.copy_failure_detail: str = ""
+        self.copy_refusal: MirrorBusyRefusal | NoMirrorBusyRefusal = NoMirrorBusyRefusal()
+        self.mirror_launch_refusal_key: str = ""
+        self.mirror_launch_refusal: MirrorBusyRefusal | LegacyMirrorBusyRefusal | NoMirrorBusyRefusal = NoMirrorBusyRefusal()
         self.placement: DirectOffloadRequest | AssignedOffloadRequest = DirectOffloadRequest()
         self.pending: SettledDispatchOperations | PendingClaimOperation | PendingStartOperation | AcknowledgedStartOperation | PendingHanaOperation = SettledDispatchOperations()
         self.hana_output: HanaCommandOutput = HanaCommandOutput()
@@ -1613,11 +1673,17 @@ class ProcessController:
         environment: Mapping[str, str] | None = None,
         errors: str = "strict",
     ) -> CapturedCommandResult:
+        """Run one child and capture its output.
+
+        Known limit: a signal inside subprocess.Popen, or before its handle is assigned, can leave
+        the child running. A second signal while the launch guard reaps the child can do the same.
+        """
         if arguments[0] == "rsync":
-            # A copy that moves no data for the stall limit fails; a slow copy that still moves data goes on.
-            stall_seconds = conf.read("build_targets").whole(STALL_TIMEOUT_KEY)
-            arguments = [*arguments[:2], "--stats", *arguments[2:-2],
-                         f"--timeout={stall_seconds}", *arguments[-2:]]
+            stall_option: tuple[str, ...] = ()
+            if self.rsync_stall_limit is RsyncStallLimit.CONFIGURED:
+                stall_seconds = conf.read("build_targets").whole(STALL_TIMEOUT_KEY)
+                stall_option = (f"--timeout={stall_seconds}",)
+            arguments = [*arguments[:2], "--stats", *arguments[2:-2], *stall_option, *arguments[-2:]]
         if isinstance(deadline, ClaimReleaseDeadline) and deadline.remaining() <= 0:
             return COMMAND_TIMED_OUT
         background = _CAPTURE_OWNER.get()
@@ -1626,6 +1692,7 @@ class ProcessController:
         with owner._capture_lock, owner._launch_gate.starting() if owner._launch_gate is not None else nullcontext():
             if owner._capture_closed:
                 raise CaptureStopped
+            process: subprocess.Popen[bytes] | None = None
             try:
                 process = subprocess.Popen(
                     arguments,
@@ -1635,10 +1702,22 @@ class ProcessController:
                     start_new_session=group,
                     env=environment,
                 )
-            except OSError:
-                return COMMAND_COULD_NOT_START
-            active = RunningProcessGroup(process) if group else RunningProcess(process)
-            owner.active = active
+                active = RunningProcessGroup(process) if group else RunningProcess(process)
+                owner.active = active
+            except BaseException as error:
+                if process is None:
+                    if isinstance(error, OSError):
+                        return COMMAND_COULD_NOT_START
+                    raise
+                if process.returncode is None:
+                    with suppress(ProcessLookupError):
+                        if group:
+                            process_group.send_process_group(process.pid, signal.SIGKILL)
+                        else:
+                            process.kill()
+                    _ = process.wait()
+                owner.active = IDLE_PROCESS
+                raise
         try:
             try:
                 timeout = (deadline.remaining() if isinstance(deadline, ClaimReleaseDeadline)
@@ -1656,9 +1735,7 @@ class ProcessController:
                     self.attempt_evidence.traffic.transfers[-1]["complete"] = False
                 return COMMAND_TIMED_OUT
             self.observe_command(arguments, stdout, stderr)
-            return CommandOutput(process.returncode,
-                stdout.decode(errors=errors).replace("\r\n", "\n").replace("\r", "\n"),
-                stderr.decode(errors=errors).replace("\r\n", "\n").replace("\r", "\n"))
+            return CommandOutput(process.returncode, stdout.decode(errors=errors), stderr.decode(errors=errors))
         finally:
             with owner._capture_lock:
                 owner.active = IDLE_PROCESS
@@ -1685,8 +1762,10 @@ class ProcessController:
         result = self.capture(arguments, deadline)
         if isinstance(result, CommandOutput):
             if result.status != 0 and result.stderr.strip():
-                error = "; ".join(result.stderr.strip().splitlines())
-                self.copy_failure_detail = f"copy: {arguments[0]}: {error}"
+                error = "; ".join(line for line in result.stderr.strip().splitlines()
+                                  if not line.startswith(floor_claims.MIRROR_REFUSAL_RESULT))
+                if error:
+                    self.copy_failure_detail = f"copy: {arguments[0]}: {error}"
         else:
             error = "timed out" if isinstance(result, CommandTimedOut) else "could not start"
             self.copy_failure_detail = f"copy: {arguments[0]}: {error}"
@@ -1726,7 +1805,7 @@ class ProcessController:
         cleanup: CleanupOutcome = CleanupUnconfirmed()
         held_status_line = ""
         mismatch = ""
-        mirror_refusal: MirrorBusyRefusal | NoMirrorBusyRefusal = NoMirrorBusyRefusal()
+        self.mirror_launch_refusal = NoMirrorBusyRefusal()
         build_target_directory = ""
         received_bytes = 0
         finished_output = False
@@ -1747,17 +1826,18 @@ class ProcessController:
                 else:
                     received_bytes += len(raw_line.encode("utf-8"))
                     line = raw_line
-                line = line.replace("\r\n", "\n").replace("\r", "\n")
-                marker = line.rstrip("\r\n")
+                line = line.replace("\r\n", "\n")
+                marker = line[:-1] if line.endswith("\n") else ""
                 if marker.startswith("mac_trim="):
                     print(line, end="", flush=True)
                     continue
                 if origin is RunStream.SSH:
-                    if disconnect is None and eligibility.ssh_transport_failed(marker):
+                    diagnostic = line.removesuffix("\n")
+                    if disconnect is None and eligibility.ssh_transport_failed(diagnostic):
                         disconnect = MacSshDisconnected(
-                            time.time(), time.monotonic(), eligibility.ssh_keepalive_expired(marker))
-                    if not ssh_local_error and eligibility.ssh_local_error(marker):
-                        ssh_local_error = marker
+                            time.time(), time.monotonic(), eligibility.ssh_keepalive_expired(diagnostic))
+                    if not ssh_local_error and eligibility.ssh_local_error(diagnostic):
+                        ssh_local_error = diagnostic
                     print(line, end="", flush=True)
                     continue
                 identity = self.claim_identity
@@ -1765,7 +1845,7 @@ class ProcessController:
                         and marker == "dispatch_start_settled=" + pending_start_key(identity)):
                     self.pending = SettledDispatchOperations()
                     if isinstance(offload_fixed_folder.get(), NoFixedOffloadFolder):
-                        pending_start_path(self.claim_target, identity, scope_key=self.claim_scope_key).unlink(missing_ok=True)
+                        forget_settled_start(pending_start_path(self.claim_target, identity, scope_key=self.claim_scope_key))
                     if not isinstance(status, ReportedMacStatus):
                         self.attempt_evidence.execution = execution_identity.ExecutionNotStarted()
                     continue
@@ -1773,9 +1853,12 @@ class ProcessController:
                         and marker == "dispatch_start_pending=" + pending_start_key(identity)):
                     self.pending = PendingStartOperation()
                     continue
-                refusal = mirror_busy_refusal(marker)
+                refusal = mirror_busy_refusal(marker, self.mirror_launch_refusal_key)
                 if isinstance(refusal, MirrorBusyRefusal):
-                    mirror_refusal = refusal
+                    self.mirror_launch_refusal = refusal
+                    continue
+                if isinstance(self.mirror_launch_refusal, NoMirrorBusyRefusal) and legacy_mirror_busy_line(marker):
+                    self.mirror_launch_refusal = LegacyMirrorBusyRefusal()
                 if marker.startswith("build_target_directory="):
                     build_target_directory = marker.removeprefix("build_target_directory=")
                     continue
@@ -1791,7 +1874,12 @@ class ProcessController:
                     continue
                 if channel is not None and line == held_status_line:
                     continue
-                verdict = (parse_mac_verdict(marker) if channel is None else keyed_mac_verdict(line, channel))
+                if channel is None:
+                    # Only a valid legacy exit status can end at EOF.
+                    legacy_status = line.removesuffix("\n") if line.startswith("mac_exit=") else marker
+                    verdict = parse_mac_verdict(legacy_status)
+                else:
+                    verdict = keyed_mac_verdict(line, channel)
                 invalid_legacy_status = (channel is None and isinstance(verdict, MissingMacStatus)
                                          and re.fullmatch(r"mac_exit=[0-9]+", marker) is not None)
                 if (isinstance(verdict, MalformedMacVerdict)
@@ -1836,10 +1924,9 @@ class ProcessController:
                 self.stop()
             self.active = IDLE_PROCESS
             startup_refused = isinstance(status, UnresolvedSlotStartup)
-            mirror_refused = isinstance(mirror_refusal, MirrorBusyRefusal)
-            if isinstance(self.pending, AcknowledgedStartOperation) or mirror_refused or mismatch or startup_refused:
+            if isinstance(self.pending, AcknowledgedStartOperation) or mismatch or startup_refused:
                 self.pending = SettledDispatchOperations()
-            if (mirror_refused or mismatch or startup_refused) and not isinstance(status, ReportedMacStatus):
+            if (mismatch or startup_refused) and not isinstance(status, ReportedMacStatus):
                 self.attempt_evidence.execution = execution_identity.ExecutionNotStarted()
             output.close()
             if uses_ssh and process.stderr is not None:
@@ -1860,14 +1947,24 @@ class ProcessController:
             return MissingMacStatus(cleanup.detail(), cleanup)
         if mismatch:
             return ToolVersionMismatch(mismatch)
-        if isinstance(mirror_refusal, MirrorBusyRefusal):
-            return mirror_refusal
         if isinstance(status, UnresolvedSlotStartup):
             return status
         if (exit_status == 255 and disconnect is not None
                 and not (malformed_verdict or ssh_local_error)):
             return disconnect
+        if finished_output and exit_status != 255:
+            refusal = self.mirror_launch_refusal
+            if isinstance(refusal, MirrorBusyRefusal) and exit_status == copy_record.COPY_ERROR_STATUS:
+                return refusal
+            if isinstance(refusal, LegacyMirrorBusyRefusal):
+                return refusal
         return MissingMacStatus(f"runner exited with status {exit_status} without a final status")
+
+    def keep_mirror_observation(self) -> None:
+        """Record the restriction before a mirror copy or launch."""
+        if isinstance(identity := self.claim_identity, claim_state.ClaimIdentity):
+            path = pending_start_path(self.claim_target, identity, scope_key=self.claim_scope_key)
+            write_text_atomic(path, MIRROR_OBSERVATION_ONLY)
 
 
 def parse_cleanup(value: str) -> CleanupOutcome:
@@ -2033,19 +2130,36 @@ def write_mirror_busy(config: OffloadConfig, repository: str, target: str) -> No
     write_text_atomic(path, f"{time.time() + config.mirror_busy_backoff_s:.6f}\n")
 
 
-def mirror_busy_refusal(detail: str) -> MirrorBusyRefusal | NoMirrorBusyRefusal:
-    """Read the receiver or runner diagnostic, including older receivers."""
-    match = re.search(
-        r"(?:^copy: rsync: |^|; )copies: [^\r\n]+?: busy; held by session"
-        + r"(?: (?P<session>[^;\r\n]*?))?(?: \((?P<check>mirror (?:lease|process check))\))?(?=; |$)",
-        detail.rstrip(),
-    )
-    if match is None:
+def mirror_busy_refusal(line: str, key: str) -> MirrorBusyRefusal | NoMirrorBusyRefusal:
+    """Read the launcher result for this command."""
+    prefix = f"{floor_claims.MIRROR_REFUSAL_RESULT}{key} "
+    if not key or not line.startswith(prefix):
         return NoMirrorBusyRefusal()
-    session = (match["session"] or "").strip()
-    check = MirrorBusyCheck(match["check"] or "")
-    holder = RecordedMirrorSession(session, check) if session and session != "unreadable" else UnreadableMacHolder(check)
-    return MirrorBusyRefusal(holder)
+    try:
+        value = cast(object, json.loads(line[len(prefix):]))
+    except (ValueError, RecursionError):
+        return NoMirrorBusyRefusal()
+    match value:
+        case {"session": str(session), "what": str(what)}:
+            session = floor_claims.claim_display_field(session)
+            if session:
+                return MirrorBusyRefusal(KnownMacJob(f"session {session} ({floor_claims.claim_display_field(what)})"))
+            return MirrorBusyRefusal(UnreadableMacHolder())
+        case {"session": str(session)}:
+            fields = cast(dict[str, object], value)
+            check = next((item for item in MirrorBusyCheck if item.value == fields.get("check")),
+                         MirrorBusyCheck.UNREPORTED)
+            session = floor_claims.claim_display_field(session)
+            if session and session != "unreadable":
+                return MirrorBusyRefusal(RecordedMirrorSession(session, check))
+            return MirrorBusyRefusal(UnreadableMacHolder(check))
+        case _:
+            return NoMirrorBusyRefusal()
+
+
+def legacy_mirror_busy_line(line: str) -> bool:
+    """Recognize a busy diagnostic without reading its holder."""
+    return re.match(r"copies: [^\r\n]+?: busy; held by ", line) is not None
 
 
 PROBE_RESULT_LOCK_NAME = "probe-result.lock"
@@ -2106,7 +2220,7 @@ def remote_mirror(repository: KnownRepository, target: str = "mac", slot: int = 
     if isinstance(fixed := offload_fixed_folder.get(), HeldOffloadFolder):
         return str(fixed.path)
     if target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target or "mac").platform):
-        return f"{mac_mirror_root().relative}/{repository.legacy_mirror_name}"
+        raise ValueError("a Mac source checkout needs a fixed folder holder")
     if slot < 1:
         raise ValueError("slot must be positive")
     name = build_folders.repository_key_for(repository.policy_name, repository.key or repository.name)
@@ -2128,9 +2242,21 @@ def fixed_folder_record(identity: claim_state.ClaimIdentity, target: str, scope_
     return SavedOffloadFolder(start_fence_relative(identity, target, scope_key=scope_key).with_suffix(".folder"))
 
 
+def reports_held_build_folder(line: bytes) -> bool:
+    """Check for a complete refusal from the folder holder."""
+    prefix = b"build_folder_held="
+    if not line.startswith(prefix) or not line.endswith(b"\n"):
+        return False
+    try:
+        reason = cast(object, json.loads(line.removeprefix(prefix)))
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(reason, str) and bool(reason.strip())
+
+
 @contextmanager
 def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, request: OffloadRequest,
-                        repository: KnownRepository) -> Generator[None]:
+                        repository: KnownRepository) -> Generator[copies.RemoteFixedFolder]:
     """Hold the remote folder from source transfer through result transfer."""
     from scripts.copies import copies
 
@@ -2139,12 +2265,8 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
         raise ValueError("a fixed build folder needs an exact claim")
     target = request.target or "mac"
     state = fixed_folder_record(identity, target, controller.claim_scope_key)
-    repository_request = str(repository.policy_name)
-    if target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target).platform):
-        mirror = f"{mac_mirror_root().relative}/{repository.legacy_mirror_name}"
-        repository_request += "/" + mirror
     command = ("~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/mac_queue_run.py "
-               + shlex.join(["hold-offload-folder", target, repository_request, request.owner, str(state.path)]))
+               + shlex.join(["hold-offload-folder", target, repository.policy_name, request.owner, str(state.path)]))
     with (
         ExitStack() as inventory,
         subprocess.Popen([*ssh_prefix(config), command], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -2153,24 +2275,24 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
         assert holder.stdin is not None and holder.stdout is not None
         deadline = time.monotonic() + config.probe_timeout_s
         armed = False
-        clear_requested = False
-        holder_status = 1
+        cleared = False
+        reply = b""
         try:
             with closing(bounded_output_lines(holder.stdout, lambda: deadline - time.monotonic())) as replies:
                 _, line = next(replies, (RunStream.RUNNER, b""))
+                if line.startswith(b"build_folder_held="):
+                    if not line.endswith(b"\n"):
+                        raise ValueError("the remote host sent an incomplete build folder refusal")
+                    if not reports_held_build_folder(line):
+                        raise ValueError("the remote host sent an invalid build folder refusal")
+                    raise BlockingIOError("the fixed build folder is held")
                 if not line.startswith(b"build_folder="):
-                    holder.stdin.close()
-                    status = holder.wait(timeout=max(0.0, deadline - time.monotonic()))
-                    if status == build_folders.LEGACY_TARGET_MOVE_REFUSED_STATUS:
-                        raise build_folders.LegacyTargetMoveRefused
-                    if status == os.EX_TEMPFAIL:
-                        raise BlockingIOError("the fixed build folder is held")
                     raise ValueError("the remote host did not report its build folder")
                 value = cast(object, json.loads(line.removeprefix(b"build_folder=")))
                 if not isinstance(value, str) or not Path(value).is_absolute() or "\n" in value:
                     raise ValueError("the remote host reported an invalid build folder")
                 path = Path(value)
-                scope = request_mirror(config, request, repository).repository
+                scope = request_repository_scope(request, repository)
                 folder = copies.RemoteFixedFolder(request.owner, scope, config.host, value, request.holder_session)
                 _ = inventory.enter_context(copies.remote_lease(folder))
                 pending = pending_start_path(target, identity, scope_key=controller.claim_scope_key)
@@ -2181,37 +2303,41 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                 holder.stdin.flush()
                 _, confirmation = next(replies, (RunStream.RUNNER, b""))
                 if confirmation != b"build_folder_confirmed\n":
-                    if not confirmation and holder.wait(timeout=max(0.0, deadline - time.monotonic())) == (
-                            build_folders.LEGACY_TARGET_MOVE_REFUSED_STATUS):
-                        pending.unlink(missing_ok=True)
-                        armed = False
-                        raise build_folders.LegacyTargetMoveRefused
                     raise ValueError("the remote host did not confirm the build folder lease")
-            copies.record_remote_holder(folder)
-            _ = inventory.callback(copies.unregister_remote, folder.host, folder.path)
-            token = offload_fixed_folder.set(HeldOffloadFolder(path))
-            try:
-                yield
-            finally:
-                offload_fixed_folder.reset(token)
-                if (controller.fixed_clearance is FixedOffloadClearance.PERMITTED
-                        and isinstance(controller.pending, SettledDispatchOperations)):
-                    with suppress(BrokenPipeError):
-                        _ = holder.stdin.write(b"\n")
-                        holder.stdin.flush()
-                        clear_requested = True
+                copies.record_remote_holder(folder)
+                _ = inventory.callback(copies.unregister_remote, folder.host, folder.path)
+                token = offload_fixed_folder.set(HeldOffloadFolder(path))
+                try:
+                    yield folder
+                finally:
+                    offload_fixed_folder.reset(token)
+                    if (controller.fixed_clearance in (FixedOffloadClearance.PERMITTED,
+                                                      FixedOffloadClearance.LAUNCH_REFUSED)
+                            and isinstance(controller.pending, SettledDispatchOperations)):
+                        deadline = time.monotonic() + config.leftover_timeout_s
+                        with suppress(BrokenPipeError, TimeoutError):
+                            _ = holder.stdin.write(b"\n")
+                            holder.stdin.flush()
+                            _, reply = next(replies, (RunStream.RUNNER, b""))
+                            cleared = reply == b"build_folder_cleared\n"
         finally:
+            holder_reported_held = False
             try:
                 with suppress(BrokenPipeError):
                     holder.stdin.close()
                 try:
-                    holder_status = holder.wait(timeout=config.leftover_timeout_s)
+                    _ = holder.wait(timeout=config.leftover_timeout_s)
                 except subprocess.TimeoutExpired:
                     holder.kill()
                     _ = holder.wait()
+                else:
+                    holder_reported_held = reports_held_build_folder(reply)
             finally:
-                if clear_requested and holder_status == 0:
+                if cleared:
                     controller.fixed_clearance = FixedOffloadClearance.CONFIRMED
+                elif holder_reported_held and controller.fixed_clearance is FixedOffloadClearance.LAUNCH_REFUSED:
+                    # Claim release still has to settle the exact dispatch fence.
+                    controller.fixed_clearance = FixedOffloadClearance.RETAINED_AFTER_LAUNCH_REFUSAL
                 elif armed:
                     controller.pending = PendingStartOperation()
                     controller.attempt_evidence.cleanup = "unconfirmed"
@@ -2220,7 +2346,7 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
 _MAC_DISK_PROBE = (
     "free_bytes=$(" + free_space.important_usage_shell('"$HOME"') + ")\n"
     + 'free_gib=$(awk -v bytes="$free_bytes" \'BEGIN { if (bytes ~ /^[0-9]+$/) print bytes / 1073741824 }\')\n'
-    + 'printf \'free_gib=%s\\nhost=%s\\nrc=0\\n\' "$free_gib" "$(hostname -s)"'
+    + 'printf \'free_gib=%s\\nhost=%s\\n\' "$free_gib" "$(hostname -s)"'
 )
 
 
@@ -2240,8 +2366,6 @@ def parse_probe(output: str) -> ProbeResult:
         key, separator, value = line.partition("=")
         if separator:
             values[key] = value
-    if values.get("rc") != "0":
-        return UNAVAILABLE_PROBE
     try:
         free_gib = float(values["free_gib"])
         hostname = values["host"]
@@ -2545,10 +2669,20 @@ def copy_tracked_scripts(controller: ProcessController, config: OffloadConfig) -
             or not isinstance(current_commit, CommandOutput) or current_commit.status != 0
             or current_commit.stdout != commit.stdout):
         return False
-    stamp = controller.capture_copy([*ssh_prefix(config),
-        "printf '%s\\n' " + shlex.quote(commit.stdout.strip())
-        + ' > "$HOME/.claude/.build-target-script-commit"'], CommandTimeLimit(config.probe_timeout_s))
-    return isinstance(stamp, CommandOutput) and stamp.status == 0
+    command = ("printf '%s\\n' " + shlex.quote(commit.stdout.strip())
+               + ' > "$HOME/.claude/.build-target-script-commit"; printf "rc=%s\\n" "$?"')
+    stamp = mac_transport.run_mac_command(ssh_prefix(config), command,
+        lambda argv: controller.capture_copy(argv, CommandTimeLimit(config.probe_timeout_s)),
+        marker=mac_transport.MacStatusMarker.RC)
+    if isinstance(stamp, (mac_transport.MacCommandExited, mac_transport.MacCommandUnconfirmed)):
+        if isinstance(stamp, mac_transport.MacCommandExited) and stamp.status == 0:
+            return True
+        detail = "; ".join(stamp.stderr.strip().splitlines())
+        if not detail:
+            detail = (f"stamp exited with status {stamp.status}" if isinstance(stamp, mac_transport.MacCommandExited)
+                      else "the Mac did not confirm the stamp write")
+        controller.copy_failure_detail = f"copy: ssh: {detail}"
+    return False
 
 
 def record_reachable(target: str, *, probe_started_ns: int) -> None:
@@ -2616,73 +2750,27 @@ def _record_probe_failure(target: str, reason: str) -> UnavailableProbe:
     return UNAVAILABLE_PROBE
 
 
-def _probe_failure_reason(result: CapturedCommandResult, timeout_s: float) -> str:
+def _probe_failure_reason(result: mac_transport.MacCommandExited | mac_transport.MacCommandUnconfirmed
+                          | CommandTimedOut | CommandCouldNotStart, timeout_s: float) -> str:
     if isinstance(result, CommandTimedOut):
         return f"SSH probe timed out after {timeout_s:g} s"
     if isinstance(result, CommandCouldNotStart):
         return f"SSH probe could not start (time limit {timeout_s:g} s)"
-    if result.status != 0:
+    status = result.status if isinstance(result, mac_transport.MacCommandExited) else result.ssh_status
+    if status != 0:
         return next((line.strip() for line in reversed(result.stderr.splitlines()) if line.strip()),
-                    f"SSH probe exited with status {result.status}")
+                    f"SSH probe exited with status {status}")
     return "the probe answer could not be read"
 
 
-def prepare_mac_probe_mirrors(root: str, wait_seconds: float, mirrors: Sequence[str]) -> None:
-    """Prepare mirrors under leases with one deadline for the batch."""
-    from scripts.copies import copies
-
-    deadline = build_folders.MacFloorWaitDeadline(time.monotonic() + wait_seconds)
-    directory = MacMirrorRoot(root).local_path()
-    timed_out = False
-    for request in mirrors:
-        index, _, mirror = request.partition(":")
-        path = directory / mirror
-        try:
-            with build_folders.mac_mirror_hold(path, build_folders.MacMirrorHold.SHARED, deadline=deadline, root=directory):
-                copies.probe_remote_folder(str(path))
-        except TimeoutError as error:
-            if not timed_out:
-                print(error, file=sys.stderr)
-                timed_out = True
-            print(f"mirror_setup={index}\tfailed")
-        except (copies.CopyError, OSError) as error:
-            print(error, file=sys.stderr)
-            print(f"mirror_setup={index}\tfailed")
-        else:
-            print(f"mirror_setup={index}\tready")
-
-
 def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSettings, target: str,
-                   mirrors: Sequence[str], *, setup_mirrors: Sequence[eligibility.LegacyMirrorName] = (),
+                   mirrors: Sequence[str],
                    ) -> MacHostProbeSnapshot | UnavailableProbe:
-    """Read disk space, prepare step mirrors, and scan saved mirrors in one SSH command."""
-    script: list[str] = []
+    """Read disk space and scan saved mirrors in one SSH command."""
+    script = [_MAC_DISK_PROBE]
     timeout = config.probe_timeout_s
-    if setup_mirrors:
-        from scripts.copies import copies
-
-        # Admission keeps a reading for one probe time limit, so the floor wait stays inside it.
-        # Half of the limit is for the wait; the other half is for the disk and process readings.
-        wait_seconds = min(config.configuration.number("floor_sweep_timeout_s"), timeout / 2)
-        root = mac_mirror_root().relative
-        script.append("set --")
-        for index, mirror in enumerate(setup_mirrors):
-            mark = copies.mac_mirror_shell_path(str(Path(root) / mirror / floor_claims.MIRROR_MARK))
-            request = shlex.quote(f"{index}:{mirror}")
-            script.append(f'test -f {mark} && printf \'mirror_setup={index}\\tready\\n\' || set -- "$@" {request}')
-        program = ("import sys; from scripts.mac_test.offload import prepare_mac_probe_mirrors; "
-                   + "prepare_mac_probe_mirrors(bytes.fromhex(sys.argv[1]).decode(), float(sys.argv[2]), sys.argv[3:])")
-        setup = "~/.claude/scripts/lib/py " + shlex.join([
-            "-B", "-c", program, root.encode().hex(), str(wait_seconds),
-        ])
-        script.extend((
-            f'if [ "$#" -gt 0 ] && ! {setup} "$@"; then',
-            'for request in "$@"; do printf \'mirror_setup=%s\\tfailed\\n\' "${request%%:*}"; done',
-            "fi",
-        ))
-    script.append(_MAC_DISK_PROBE)
     if mirrors:
-        script.append('if mac_cwd_records=$(lsof -a -u "$(id -u)" -d cwd -Fpn); then')
+        script.append('if mac_cwd_records=$(lsof -n -P -a -u "$(id -u)" -d cwd -Fpn); then')
         script.append('lsof() { printf "%s\\n" "$mac_cwd_records"; }')
         for index, mirror in enumerate(mirrors):
             selector = mirror_selector_script(KnownRepository(mirror), target)
@@ -2692,33 +2780,26 @@ def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSe
                 "done", ")"))
         script.append("fi")
     started_ns = time.time_ns()
-    result = controller.capture([*ssh_prefix(config), "\n".join(script)], CommandTimeLimit(timeout))
-    if isinstance(result, CommandOutput):
-        for line in result.stderr.splitlines():
-            if line.startswith(("mac_test: waiting for the Mac floor sweep", build_folders.MAC_FLOOR_WAIT_TIMEOUT)):
-                print(line, file=sys.stderr, flush=True)
-    if isinstance(result, CommandOutput) and result.status == 0:
-        disk = parse_probe(result.stdout)
+    result = mac_transport.run_mac_command(ssh_prefix(config), "\n".join(script),
+                                           lambda argv: controller.capture(argv, CommandTimeLimit(timeout)))
+    if isinstance(result, mac_transport.MacCommandExited) and result.status == 0:
+        disk = parse_probe(result.output)
         if isinstance(disk, ProbeSnapshot):
             record_reachable(target, probe_started_ns=started_ns)
             processes: dict[str, MacMirrorProcess] = {}
-            setups = dict.fromkeys(setup_mirrors, MacMirrorSetup.UNREPORTED)
             for line in result.stdout.splitlines():
                 label, _, payload = line.partition("=")
-                if label not in ("mirror_setup", "mirror_process"):
+                if label != "mirror_process":
                     continue
                 index_text, tab, payload = payload.partition("\t")
                 if not (tab and index_text.isascii() and index_text.isdecimal()):
                     continue
                 index = int(index_text)
-                if label == "mirror_setup":
-                    if index < len(setup_mirrors) and payload in ("ready", "failed"):
-                        setups[setup_mirrors[index]] = MacMirrorSetup(payload)
-                elif index < len(mirrors):
+                if index < len(mirrors):
                     pid_text, _, start_time = payload.partition("\t")
                     if pid_text.isascii() and pid_text.isdecimal() and int(pid_text) > 0 and start_time.strip():
                         _ = processes.setdefault(mirrors[index], MacMirrorProcess(int(pid_text), start_time.strip()))
-            return MacHostProbeSnapshot(disk, processes, setups)
+            return MacHostProbeSnapshot(disk, processes)
     return _record_probe_failure(target, _probe_failure_reason(result, timeout))
 
 
@@ -2756,12 +2837,10 @@ def probe_mac(
                   + "if [ \"$probe_status\" -eq 0 ]; then\n"
                   + prepare + " || exit 1\nfi\n"
                   + 'exit "$probe_status"')
-    result = controller.capture(
-        [*ssh_prefix(config), script],
-        CommandTimeLimit(timeout_s),
-    )
-    if isinstance(result, CommandOutput) and result.status == 0:
-        probe = parse_probe(result.stdout)
+    result = mac_transport.run_mac_command(ssh_prefix(config), script,
+                                           lambda argv: controller.capture(argv, CommandTimeLimit(timeout_s)))
+    if isinstance(result, mac_transport.MacCommandExited) and result.status == 0:
+        probe = parse_probe(result.output)
         if isinstance(probe, ProbeSnapshot):
             if watch_root is not None:
                 with suppress(OSError, claim_state.StateReadError):
@@ -2862,16 +2941,19 @@ def ensure_mac_disk_floor(
                 sweep_command = ("~/.claude/scripts/lib/py ~/.claude/scripts/lint/sweep.py "
                                  + f"--mac-floor-deadline {mac_deadline} --floor-only --host mac")
                 # The dedicated terminal lets the Mac supervisor detect a closed connection.
-                result = controller.capture(
-                    ["ssh", "-n", "-tt", "-S", "none", *ssh_options(config), config.host, sweep_command],
-                    CommandTimeLimit(timeout),
-                )
+                result = mac_transport.run_mac_command(
+                    ["ssh", "-n", "-tt", "-S", "none", *ssh_options(config), config.host], sweep_command,
+                    lambda argv: controller.capture(argv, CommandTimeLimit(timeout)))
                 if isinstance(result, CommandTimedOut):
                     cause = f"floor sweep timed out after {timeout:g} s. {MAC_FLOOR_CLEANUP_UNCONFIRMED}"
                 elif isinstance(result, CommandCouldNotStart):
                     cause = "floor sweep could not start"
+                elif isinstance(result, mac_transport.MacCommandUnconfirmed):
+                    detail = " ".join((result.stdout + "\n" + result.stderr).split())
+                    cause = "floor sweep returned no valid status" + (f": {detail}" if detail else "")
+                    cause += f". {MAC_FLOOR_CLEANUP_UNCONFIRMED}"
                 elif result.status != 0:
-                    output = result.stdout.splitlines()
+                    output = result.output.rstrip("\n").splitlines()
                     confirmed = output[-1:] == [MAC_FLOOR_CLEANUP_RECORD]
                     if confirmed:
                         del output[-1]
@@ -2880,7 +2962,7 @@ def ensure_mac_disk_floor(
                     else:
                         detail = " ".join("\n".join((*output, result.stderr)).split())
                         cause = f"floor sweep exited with status {result.status}" + (f": {detail}" if detail else "")
-                    if not confirmed or result.status == 255 or result.status < 0:
+                    if not confirmed or result.status == 255:
                         cause += f". {MAC_FLOOR_CLEANUP_UNCONFIRMED}"
                 else:
                     cause = "ok"
@@ -2984,6 +3066,7 @@ def copy_tree(
     from scripts.copies import copies
 
     controller.copy_failure_detail = ""
+    controller.copy_refusal = NoMirrorBusyRefusal()
     ignored = () if isinstance(request.source, StagedDocSnapshot) else ignored_paths(controller, request.repo_root)
     if isinstance(ignored, IgnoredPathListingFailed):
         return False
@@ -2999,18 +3082,27 @@ def copy_tree(
     mirror = request_remote_folder(config, request, repository)
     try:
         with mirror_exclude_file(ignored) as exclude_path:
+            refusal_key = uuid.uuid4().hex
             mac = target_config.uses_legacy_mac_layout(
                 eligibility.configured_ssh_target(request.target or "mac").platform)
             arguments = copies.remote_rsync(
                 request.source_root, mirror, exclude_path, ssh_options(config.connection),
-                receiver_setup="" if mac else receiver_setup, protect_fixed_recovery=fixed)
+                receiver_setup="" if mac else receiver_setup, protect_fixed_recovery=fixed, refusal_key=refusal_key)
             if mac:
                 arguments = mac_floor_rsync(mirror.path, arguments, fence_setup=receiver_setup)
             result = controller.capture_copy(arguments)
             if isinstance(result, CommandOutput):
-                for line in result.stderr.splitlines():
-                    if line.startswith("mac_test: waiting for the Mac floor sweep"):
-                        print(line, file=sys.stderr, flush=True)
+                with cancellation.deferred_stops():
+                    for line in result.stderr.splitlines():
+                        cancellation.check()
+                        if result.status != 0:
+                            refusal = mirror_busy_refusal(line, refusal_key)
+                            if isinstance(refusal, MirrorBusyRefusal):
+                                controller.copy_refusal = refusal
+                            elif isinstance(controller.copy_refusal, NoMirrorBusyRefusal) and legacy_mirror_busy_line(line):
+                                controller.copy_refusal = MirrorBusyRefusal(UnreadableMacHolder())
+                        if line.startswith("mac_test: waiting for the Mac floor sweep"):
+                            print(line, file=sys.stderr, flush=True)
             return isinstance(result, CommandOutput) and result.status == 0
     except OSError as error:
         controller.copy_failure_detail = f"copy: {error}"
@@ -3025,7 +3117,7 @@ def copy_tree_with_key(
 ) -> CopiedTree | TreeCopyFailed:
     before = read_tree_key(request.source_root)
     if not copy_tree(controller, config, request, repository):
-        return TreeCopyFailed(controller.copy_failure_detail)
+        return TreeCopyFailed(controller.copy_failure_detail, controller.copy_refusal)
     after = read_tree_key(request.source_root)
     if isinstance(before, KnownTreeKey) and isinstance(after, KnownTreeKey) and before == after:
         return CopiedTree(before)
@@ -3090,7 +3182,8 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
         + """printf '\\n%s\\n' "$trim_status"; } 2>&1 | LC_ALL=C awk '"""
         + r'{ sub(/\r$/, "") } /[^[:space:]]/ { detail = last; last = $0 } '
         + 'END { gsub(/[^ -~]+/, " ", detail); '
-        + 'if (length(detail) > 240) detail = substr(detail, 1, 119) "..." substr(detail, length(detail) - 117); '
+        + f'if (length(detail) > {floor_claims.DIAGNOSTIC_FIELD_CHARS}) '
+        + 'detail = substr(detail, 1, 119) "..." substr(detail, length(detail) - 117); '
         + """printf "%s %s", last, detail }') """
         + "|| trim_report='1 cannot read trim output'; "
         + 'trim_status=${trim_report%% *}; trim_detail=${trim_report#* }; '
@@ -3280,12 +3373,14 @@ def fetch_folder(
     try:
         fetched.mkdir(parents=True, exist_ok=True)
         oldest = time.time() - config.fetch_retention_days * 24 * 60 * 60
-        for entry in fetched.iterdir():
-            if entry.lstat().st_mtime < oldest:
-                if entry.is_dir() and not entry.is_symlink():
-                    shutil.rmtree(entry)
-                else:
-                    entry.unlink()
+        with cancellation.deferred_stops():
+            for entry in fetched.iterdir():
+                cancellation.check()
+                if entry.lstat().st_mtime < oldest:
+                    if entry.is_dir() and not entry.is_symlink():
+                        shutil.rmtree(entry)
+                    else:
+                        entry.unlink()
         if destination.exists() or destination.is_symlink() or partial.exists() or partial.is_symlink():
             return FetchFailed("the fetched destination already exists")
         mirror = remote_mirror(repository, request.target, request.slot)
@@ -3296,12 +3391,14 @@ def fetch_folder(
             settings = eligibility.config_path() if isinstance(config.source, DefaultMacSettings) else config.source
             timeout += conf.read(settings).number("floor_sweep_timeout_s")
             size_command = after_mac_floor_group(mirror, shlex.join(["/bin/sh", "-c", size_command]))
-        size = controller.capture([*ssh_prefix(config), fence_setup + size_command], CommandTimeLimit(timeout))
-        if not isinstance(size, CommandOutput) or size.status != 0:
+        size = mac_transport.run_mac_command(ssh_prefix(config), fence_setup + size_command,
+                                             lambda argv: controller.capture(argv, CommandTimeLimit(timeout)),
+                                             marker=mac_transport.MacStatusMarker.RC, final_marker=True)
+        if not isinstance(size, mac_transport.MacCommandExited) or size.status != 0:
             return FetchFailed("the Mac folder size could not be read")
-        if size.stdout.strip() == "fetch=missing\nrc=0":
+        if size.output.strip() == "fetch=missing":
             return FetchMissing()
-        measured = re.fullmatch(r"fetch_kib=([0-9]+)\nrc=0\n?", size.stdout)
+        measured = re.fullmatch(r"fetch_kib=([0-9]+)\r?\n", size.output)
         if measured is None:
             return FetchFailed("the Mac folder size was not usable")
         kib = int(measured.group(1))
@@ -3434,12 +3531,12 @@ def extended_regex_literal(text: str) -> str:
 
 
 def mirror_selector_script(scope: MirrorScope, target: str = "mac", slot: int = 1, *,
-                           mirror_root: MacMirrorRoot | None = None, saved_checkout: RecordedOffloadCheckout | NoFixedOffloadFolder = NO_FIXED_OFFLOAD_FOLDER) -> str:
-    """Define select_leftovers: the user's processes running from the scoped mirrors.
+                           mirror_root: MacMirrorRoot | None = None) -> str:
+    """Define select_leftovers for the user's processes that use the checkout.
 
-    A repository's scope stops at its own mirror. Brackets around the first character prevent the pattern from matching its assignment.
+    Restrict each repository to its mirror. Use brackets around the first character to exclude the pattern assignment.
     """
-    fixed = saved_checkout if isinstance(saved_checkout, RecordedOffloadCheckout) else offload_fixed_folder.get()
+    fixed = offload_fixed_folder.get()
     if not target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target or "mac").platform):
         if not isinstance(scope, KnownRepository):
             raise ValueError("Linux cleanup requires a repository and slot")
@@ -3447,10 +3544,15 @@ def mirror_selector_script(scope: MirrorScope, target: str = "mac", slot: int = 
         folder = (Path(remote_mirror(scope, target, slot)) if isinstance(fixed, NoFixedOffloadFolder)
                   else fixed.path)
         return linux_runner.mirror_selector_script(str(folder), require_boot_identity=folder.is_absolute())
+    return mac_mirror_selector_script(scope, fixed, mirror_root=mirror_root, include_open_files=False)
+
+
+def mac_mirror_selector_script(scope: MirrorScope, fixed: HeldOffloadFolder | RecordedOffloadCheckout | NoFixedOffloadFolder, *,
+                               mirror_root: MacMirrorRoot | None = None, include_open_files: bool) -> str:
     if not isinstance(fixed, NoFixedOffloadFolder):
         mirror = "[/]" + extended_regex_literal(str(fixed.path)[1:])
         command_pattern = f"{mirror}([/'\"[:space:]]|$)"
-        cwd_pattern = f"^n{mirror}(/|$)"
+        file_pattern = f"^n{mirror}(/|$)"
     else:
         root = (mirror_root if mirror_root is not None else mac_mirror_root()).relative
         mirror = f"[{root[0]}]" + root[1:].replace(".", "[.]")
@@ -3459,20 +3561,30 @@ def mirror_selector_script(scope: MirrorScope, target: str = "mac", slot: int = 
             command_pattern = f"{mirror}([/'\"[:space:]]|$)"
         else:
             command_pattern = f"{mirror}/"
-        cwd_pattern = f"^n.*/{mirror}(/|$)"
+        file_pattern = f"^n.*/{mirror}(/|$)"
+    file_scope = "" if include_open_files else " -d cwd"
     return (
         f"mirror_command_pattern={shlex.quote(command_pattern)}\n"
-        + f"mirror_cwd_pattern={shlex.quote(cwd_pattern)}\n"
+        + f"mirror_file_pattern={shlex.quote(file_pattern)}\n"
         + r'''select_leftovers() {
+    for tool in pgrep lsof id awk; do
+        if ! command -v "$tool" >/dev/null; then
+            printf 'the checkout scan requires %s\n' "$tool" >&2
+            return 1
+        fi
+    done
     if command_pids=$(pgrep -u "$(id -u)" -f "$mirror_command_pattern"); then
         :
     else
         selector_result=$?
         [ "$selector_result" -eq 1 ] || return 1
     fi
-    cwd_records=$(lsof -a -u "$(id -u)" -d cwd -Fpn) || return 1
-    cwd_pids=$(printf '%s\n' "$cwd_records" | awk -v pattern="$mirror_cwd_pattern" '/^p/ { pid = substr($0, 2) } $0 ~ pattern { print pid }') || return 1
-    printf '%s\n%s\n' "$command_pids" "$cwd_pids" | awk '/^[0-9]+$/ && !seen[$0]++ { print }'
+'''
+        # -n and -P skip host and port name lookups; with them a full Mac scan takes 21 s, not under 1 s.
+        + f'    file_records=$(lsof -n -P -a -u "$(id -u)"{file_scope} -Fpn) || return 1\n'
+        + r'''\
+    file_pids=$(printf '%s\n' "$file_records" | awk -v pattern="$mirror_file_pattern" '/^p/ { pid = substr($0, 2) } $0 ~ pattern { print pid }') || return 1
+    printf '%s\n%s\n' "$command_pids" "$file_pids" | awk '/^[0-9]+$/ && !seen[$0]++ { print }'
 }
 '''
     )
@@ -3508,43 +3620,155 @@ def retire_fixed_offload_fence(fence: Path) -> Generator[None]:
         fence.unlink(missing_ok=True)
 
 
+def capture_fixed_folder_scan(command: list[str]) -> CommandOutput:
+    """Capture the scan receipt with its original line boundaries."""
+    from scripts.lib import process_supervisor
+
+    timeout = eligibility.read_target_settings().number("leftover_timeout_s")
+    with process_supervisor.launch(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False,
+                                  pass_fds=build_folders.held_build_folder_descriptors()) as scan:
+        output, errors = scan.communicate(timeout=timeout)
+        status = scan.wait(0)
+    diagnostics = errors.decode(errors="replace")
+    if HOST_PLATFORM == "linux":
+        remaining: list[str] = []
+        for line in diagnostics.splitlines(keepends=True):
+            if re.fullmatch(r"Linux clearance scan skipped [0-9]+ processes\n", line):
+                print(line, end="", file=sys.stderr, flush=True)
+            else:
+                remaining.append(line)
+        diagnostics = "".join(remaining)
+    return CommandOutput(status, output.decode(errors="replace"), diagnostics)
+
+
+def fixed_folder_selector_script(checkout: Path, *, include_open_files: bool) -> str:
+    """Use the platform of the host that runs the scan."""
+    match HOST_PLATFORM:
+        case "darwin":
+            return mac_mirror_selector_script(KnownRepository(checkout.parent.name), RecordedOffloadCheckout(checkout),
+                                              include_open_files=include_open_files)
+        case "linux":
+            from scripts.mac_test import linux_runner
+
+            source = str(Path(linux_runner.__file__).resolve().parents[2])
+            program = f"import sys; sys.path.insert(0, {source!r}); " + linux_runner.slot_selector_program(
+                require_boot_identity=True, include_open_files=include_open_files)
+            command = shlex.join([sys.executable, "-I", "-B", "-c", program, str(checkout)])
+            return f"select_leftovers() {{\n    {command}\n}}\n"
+        case platform:
+            raise BlockingIOError(f"{checkout}: the clearance scan does not support {platform}")
+
+
+def check_fixed_folder_clearance(checkout: Path) -> None:
+    """Check open files while the caller holds the folder and fence locks."""
+    selector = fixed_folder_selector_script(checkout, include_open_files=True)
+    command = ["sh", "-c", selector + "\n" + SELECT_LEFTOVERS + COUNT_LEFTOVERS]
+    try:
+        result = capture_fixed_folder_scan(command)
+    except subprocess.TimeoutExpired as error:
+        raise BlockingIOError(f"{checkout}: the clearance scan timed out") from error
+    if result.status or result.stderr or not isinstance(parse_leftover_check(result.stdout), LeftoversEnded):
+        detail = result.stderr.strip() or "the checkout can still have work"
+        raise BlockingIOError(f"{checkout}: {detail}")
+
+
 def clear_fixed_folder_record(record: SavedOffloadFolder, *, fence_checked: bool = False) -> None:
     """Clear the keep file for a saved attempt after confirmed clearance."""
     try:
         folder = read_fixed_folder_record(record)
     except FileNotFoundError:
         return
-    with nullcontext() if fence_checked else retire_fixed_offload_fence(record.path.with_suffix(".lock")):
-        build_folders.clear_fixed_folder_keep(folder.path, record.path)
-        record.path.unlink(missing_ok=True)
+    with build_folders.fixed_folder_cleanup_lease(folder.path, record.path) as lease:
+        with nullcontext() if fence_checked else retire_fixed_offload_fence(record.path.with_suffix(".lock")):
+            if isinstance(lease, build_folders.HeldFixedFolderCleanup):
+                check_fixed_folder_clearance(folder.path)
+                lease.clear_keep()
+            record.path.unlink(missing_ok=True)
 
 
-def recover_fixed_offload_folder(record: SavedOffloadFolder, repository: MirrorScope, target: str, slot: int,
-                                 checks: str, *, observe: bool) -> int:
+class SavedFolderRecovery(Enum):
+    OBSERVE = "observe"
+    CLEAR = "clear"
+
+
+@dataclass(frozen=True)
+class ReclaimIdleFixedFolder:
+    """Recover an exact folder only when no work remains."""
+    checkout: Path
+
+
+def recover_fixed_offload_folder(record: SavedOffloadFolder, checks: str, *,
+                                 recovery: SavedFolderRecovery | ReclaimIdleFixedFolder) -> int:
     """Select, stop, and clear work only while the saved attempt owns the folder."""
     try:
         folder = read_fixed_folder_record(record)
     except FileNotFoundError:
+        if isinstance(recovery, ReclaimIdleFixedFolder):
+            raise BlockingIOError(f"{record.path}: the saved attempt disappeared") from None
         print("leftovers=0\nrc=0", flush=True)
         return 0
-    with build_folders.fixed_folder_cleanup_lease(folder.path, record.path) as lease:
+    if isinstance(recovery, ReclaimIdleFixedFolder) and recovery.checkout != folder.path:
+        raise BlockingIOError(f"{record.path}: the saved attempt names a different folder")
+    with ExitStack() as locks:
+        lease = locks.enter_context(build_folders.fixed_folder_cleanup_lease(folder.path, record.path))
+        fence = record.path.with_suffix(".lock")
+        if isinstance(recovery, ReclaimIdleFixedFolder):
+            if not isinstance(lease, build_folders.HeldFixedFolderCleanup):
+                raise BlockingIOError(f"{record.path}: the keep file changed")
+            _ = locks.enter_context(retire_fixed_offload_fence(fence))
         output = "leftovers=0\nrc=0\n"
         if isinstance(lease, build_folders.HeldFixedFolderCleanup):
-            selector = mirror_selector_script(repository, target, slot, saved_checkout=folder)
-            result = subprocess.run(["sh", "-c", selector + "\n" + checks],
-                                    stdout=subprocess.PIPE, text=True, check=False,
-                                    pass_fds=build_folders.held_build_folder_descriptors())
+            selector = fixed_folder_selector_script(
+                folder.path, include_open_files=isinstance(recovery, ReclaimIdleFixedFolder))
+            command = ["sh", "-c", selector + "\n" + checks]
+            if isinstance(recovery, ReclaimIdleFixedFolder):
+                try:
+                    result = capture_fixed_folder_scan(command)
+                except subprocess.TimeoutExpired as error:
+                    raise BlockingIOError(f"{record.path}: the saved attempt scan timed out") from error
+            else:
+                raw = subprocess.run(command, stdout=subprocess.PIPE,
+                                     check=False, pass_fds=build_folders.held_build_folder_descriptors())
+                result = CommandOutput(raw.returncode, raw.stdout.decode(errors="replace"), "")
             output = result.stdout
-            if result.returncode or not isinstance(parse_leftover_check(output), LeftoversEnded):
+            if result.status or result.stderr or not isinstance(parse_leftover_check(output), LeftoversEnded):
+                if isinstance(recovery, ReclaimIdleFixedFolder):
+                    if result.stderr:
+                        print(result.stderr, file=sys.stderr, end="", flush=True)
+                    raise BlockingIOError(f"{record.path}: the saved attempt can still have work")
                 print(output, end="", flush=True)
-                return result.returncode
-        if not observe:
-            with retire_fixed_offload_fence(record.path.with_suffix(".lock")):
-                if isinstance(lease, build_folders.HeldFixedFolderCleanup):
-                    lease.clear_keep()
-                record.path.unlink(missing_ok=True)
-        print(output, end="", flush=True)
+                return result.status
+        if recovery is not SavedFolderRecovery.OBSERVE:
+            if recovery is SavedFolderRecovery.CLEAR:
+                _ = locks.enter_context(retire_fixed_offload_fence(fence))
+            if isinstance(lease, build_folders.HeldFixedFolderCleanup):
+                if recovery is SavedFolderRecovery.CLEAR:
+                    check_fixed_folder_clearance(folder.path)
+                lease.clear_keep()
+            record.path.unlink(missing_ok=True)
+        if isinstance(recovery, SavedFolderRecovery):
+            print(output, end="", flush=True)
         return 0
+
+
+SELECT_LEFTOVERS = 'leftover_pids=$(select_leftovers) || exit "$?"\n'
+COUNT_LEFTOVERS = r'''leftover_count=$(printf '%s\n' "$leftover_pids" | awk 'NF { count++ } END { print count+0 }') || exit 1
+printf 'leftovers=%s\nrc=0\n' "$leftover_count"
+'''
+
+
+def recover_idle_fixed_offload_folder(checkout: Path, target: str) -> bool:
+    """Recover the saved attempt under the local folder and fence locks."""
+    kept = build_folders.read_fixed_folder_keep(checkout)
+    if isinstance(kept, build_folders.FixedFolderKeepAbsent):
+        return False
+    root = Path.home() / start_fence_directory(target)
+    record = Path(kept.reason)
+    if (record.parent.parent != root or record.suffix != ".folder" or not record.is_file()
+            or record.resolve() != record):
+        return False
+    return recover_fixed_offload_folder(SavedOffloadFolder(record), SELECT_LEFTOVERS + COUNT_LEFTOVERS,
+                                        recovery=ReclaimIdleFixedFolder(checkout)) == 0
 
 
 def leftover_check_script(repository: MirrorScope, target: str = "mac", slot: int = 1, *,
@@ -3553,7 +3777,11 @@ def leftover_check_script(repository: MirrorScope, target: str = "mac", slot: in
     checks = ""
     if isinstance(saved_folder, NoFixedOffloadFolder) and fence is not None:
         saved_folder = SavedOffloadFolder(fence.with_suffix(".folder"))
-    if isinstance(repository, KnownRepository) and not observe:
+    may_signal = not observe
+    if may_signal and isinstance(saved_folder, SavedOffloadFolder):
+        pending = claim_state.state_paths(target).directory / "pending-starts" / saved_folder.path.stem
+        may_signal = not mirror_observation_required(pending)
+    if isinstance(repository, KnownRepository) and may_signal:
         checks += r'''leftover_pids=$(select_leftovers) || exit "$?"
 printf '%s\n' "$leftover_pids" | while IFS= read -r leftover_pid; do
     [ -n "$leftover_pid" ] && kill "$leftover_pid" 2>/dev/null
@@ -3564,7 +3792,7 @@ printf '%s\n' "$leftover_pids" | while IFS= read -r leftover_pid; do
     [ -n "$leftover_pid" ] && kill -9 "$leftover_pid" 2>/dev/null
 done
 '''
-    checks += 'leftover_pids=$(select_leftovers) || exit "$?"\n'
+    checks += SELECT_LEFTOVERS
     if fence is not None:
         program = FENCE_HOLDER_PROGRAM + '''import pathlib, sys
 path = pathlib.Path.home() / bytes.fromhex(sys.argv[1]).decode()
@@ -3578,26 +3806,23 @@ except OSError as error:
         checks += f"fence_pids=$({command}) || exit 1\n"
         checks += r'''leftover_pids=$(printf '%s\n%s\n' "$leftover_pids" "$fence_pids" | awk '/^[0-9]+$/ && !seen[$0]++ { print }') || exit 1
 '''
-    checks += r'''leftover_count=$(printf '%s\n' "$leftover_pids" | awk 'NF { count++ } END { print count+0 }') || exit 1
-'''
-    checks += '''printf 'leftovers=%s\\nrc=0\\n' "$leftover_count"\n'''
+    checks += COUNT_LEFTOVERS
     script = mirror_selector_script(repository, target, slot, mirror_root=mirror_root) + "\n" + checks
     if isinstance(saved_folder, SavedOffloadFolder) and isinstance(offload_fixed_folder.get(), NoFixedOffloadFolder):
         program = """import sys
 from pathlib import Path
 from scripts.mac_test import offload
-record, repo, target, slot, checks, observe = sys.argv[1:]
-repository = offload.KnownRepository(repo) if repo else offload.ALL_MIRRORS
+record, checks, recovery = sys.argv[1:]
 try:
     status = offload.recover_fixed_offload_folder(offload.SavedOffloadFolder(Path(record)),
-        repository, target, int(slot), checks, observe=observe == "observe")
+        checks, recovery=offload.SavedFolderRecovery(recovery))
 except (OSError, ValueError) as error:
     sys.exit(str(error))
 sys.exit(status)
 """
         path = remote_home_path(str(saved_folder.path))
-        name = repository.name if isinstance(repository, KnownRepository) else ""
-        arguments = shlex.join([name, target, str(slot), checks, "observe" if observe else "clear"])
+        recovery = SavedFolderRecovery.OBSERVE if observe else SavedFolderRecovery.CLEAR
+        arguments = shlex.join([checks, recovery.value])
         script = (f"if [ -e {path} ] || [ -L {path} ]; then\n"
                   + f'    "$HOME/.claude/scripts/lib/py" -c {shlex.quote(program)} {path} {arguments} || exit $?\n'
                   + "else\n" + script + "fi\n")
@@ -3605,15 +3830,24 @@ sys.exit(status)
 
 
 def parse_leftover_check(output: str) -> LeftoverCheckResult:
-    values: dict[str, str] = {}
-    for line in output.splitlines():
-        key, separator, value = line.partition("=")
-        if separator:
-            values[key] = value
-    count_text = values.get("leftovers", "")
-    if values.get("rc") != "0" or not count_text.isascii() or not count_text.isdecimal():
+    receipt = mac_transport.read_mac_status(0, output, "", final_marker=True)
+    if not isinstance(receipt, mac_transport.MacCommandExited) or receipt.status != 0:
         return LeftoverCheckFailed("the leftover check answer could not be read")
-    count = int(count_text)
+    return parse_leftover_count(receipt.output)
+
+
+def parse_leftover_count(output: str) -> LeftoverCheckResult:
+    counts = [line.removeprefix("leftovers=").removesuffix("\r")
+              for line in output.split("\n")[:-1] if line.startswith("leftovers=")]
+    if len(counts) != 1:
+        return LeftoverCheckFailed("the leftover check answer could not be read")
+    count_text, = counts
+    if not count_text.isascii() or not count_text.isdecimal():
+        return LeftoverCheckFailed("the leftover check answer could not be read")
+    try:
+        count = int(count_text)
+    except ValueError:
+        return LeftoverCheckFailed("the leftover check answer could not be read")
     return LeftoversEnded() if count == 0 else LeftoversRemain(count)
 
 
@@ -3633,49 +3867,58 @@ def read_leftovers(config: SshConnectionSettings, host: str, script: str,
                else config.leftover_timeout_s)
     if timeout <= 0:
         return LeftoverObservation(LeftoverCheckFailed("the claim release deadline expired before SSH"), "")
-    try:
-        arguments = ["ssh", *ssh_options(config), host, script]
-        result = subprocess.run(
+
+    def capture(arguments: list[str]) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
             arguments,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
             check=False,
             timeout=timeout,
         )
+    prefix = ["ssh", *ssh_options(config), host]
+    try:
+        result = mac_transport.run_mac_command(prefix, script, capture, marker=mac_transport.MacStatusMarker.RC,
+                                               final_marker=True)
     except subprocess.TimeoutExpired:
         return LeftoverObservation(LeftoverCheckFailed(f"SSH leftover check timed out after {timeout:g} s"), "")
     except OSError:
         return LeftoverObservation(LeftoverCheckFailed(f"SSH leftover check could not start (time limit {timeout:g} s)"), "")
     ledger = transfer_bytes.active_transfers.get()
     if isinstance(ledger, transfer_bytes.TransferLedger):
-        ledger.observe("ssh_cleanup", arguments, result.stdout, result.stderr)
-    if result.returncode != 0:
-        if not target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target or "mac").platform):
+        ledger.observe("ssh_cleanup", [*prefix, script], result.stdout, result.stderr)
+    if isinstance(result, mac_transport.MacCommandExited):
+        status = result.status
+        answer = parse_leftover_count(result.output)
+    else:
+        status = result.ssh_status
+        if status and not target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target or "mac").platform):
             from scripts.mac_test import linux_runner
-            if result.returncode == linux_runner.SLOT_PROCESSES_UNRESOLVED:
+
+            if status == linux_runner.SLOT_PROCESSES_UNRESOLVED:
                 return LeftoverObservation(LeftoversRemain(UnresolvedLeftoverCount()), result.stdout)
-        return LeftoverObservation(LeftoverCheckFailed(" ".join(result.stderr.split()) or f"SSH cleanup exited with status {result.returncode}"), result.stdout)
-    answer = parse_leftover_check(result.stdout)
-    if isinstance(answer, LeftoverCheckFailed):
-        reason = " ".join(result.stderr.split())
-        if reason:
-            return LeftoverObservation(LeftoverCheckFailed(reason), result.stdout)
+        answer = LeftoverCheckFailed("the leftover check answer could not be read")
+    if status != 0:
+        reason = " ".join(result.stderr.split()) or f"SSH cleanup exited with status {status}"
+        return LeftoverObservation(LeftoverCheckFailed(reason), result.stdout)
+    if isinstance(answer, LeftoverCheckFailed) and (reason := " ".join(result.stderr.split())):
+        return LeftoverObservation(LeftoverCheckFailed(reason), result.stdout)
     return LeftoverObservation(answer, result.stdout)
 
 
 def check_leftovers(config: SshConnectionSettings, host: str, repository: MirrorScope,
                    target: str = "mac", slot: int = 1, *,
                    saved_folder: SavedOffloadFolder | NoFixedOffloadFolder = NO_FIXED_OFFLOAD_FOLDER,
-                   fence_setup: str = "") -> LeftoverCheckResult:
+                   fence_setup: str = "", observe: bool = False) -> LeftoverCheckResult:
     """End and count one mirror's work on its recorded host."""
-    script = leftover_check_script(repository, target, slot, saved_folder=saved_folder)
+    script = (leftover_check_script(repository, target, slot, saved_folder=saved_folder, observe=True) if observe
+              else leftover_check_script(repository, target, slot, saved_folder=saved_folder))
     return read_leftovers(config, host, fence_setup + script, target).result
 
 
 def settle_pending_start(controller: ProcessController, config: OffloadConfig, host: str,
-                         repository: MirrorScope, target: str = "mac", slot: int = 1
+                         repository: MirrorScope, target: str = "mac", slot: int = 1, *, observe: bool = False
                          ) -> StartSettled | StartUnsettled:
     """Keep the claim until the remote fence prevents a delayed start."""
     identity = controller.claim_identity
@@ -3687,20 +3930,21 @@ def settle_pending_start(controller: ProcessController, config: OffloadConfig, h
         return StartUnsettled(str(error), LeftoverCheckFailed(f"cleanup settings unavailable: {error}"))
     if isinstance(offload_fixed_folder.get(), HeldOffloadFolder):
         setup = dispatch_fence_setup(identity, target, controller.claim_scope_key)
-        checked = check_leftovers(connection, host, repository, target, slot, fence_setup=setup)
+        observe = observe or mirror_observation_required(pending_start_path(target, identity, scope_key=controller.claim_scope_key))
+        checked = check_leftovers(connection, host, repository, target, slot, fence_setup=setup, observe=observe)
         if isinstance(checked, LeftoversEnded):
             controller.pending = SettledDispatchOperations()
             return StartSettled(checked)
         return StartUnsettled("the original remote start has not settled", checked)
-    command = (start_fence_command(identity, target, settle=True, scope_key=controller.claim_scope_key) + " || exit 1\n"
-               + leftover_check_script(repository, target, slot,
-                                       saved_folder=fixed_folder_record(identity, target, controller.claim_scope_key)))
+    record = fixed_folder_record(identity, target, controller.claim_scope_key)
+    checks = leftover_check_script(repository, target, slot, saved_folder=record, observe=observe)
+    command = start_fence_command(identity, target, settle=True, scope_key=controller.claim_scope_key) + " || exit 1\n" + checks
     observed = read_leftovers(connection, host, command, target)
     if (isinstance(observed.result, LeftoversEnded)
             and "dispatch_start_settled=" + pending_start_key(identity) in observed.output.splitlines()):
         controller.pending = SettledDispatchOperations()
         if isinstance(offload_fixed_folder.get(), NoFixedOffloadFolder):
-            pending_start_path(target, identity, scope_key=controller.claim_scope_key).unlink(missing_ok=True)
+            forget_settled_start(pending_start_path(target, identity, scope_key=controller.claim_scope_key))
         return StartSettled(observed.result)
     return StartUnsettled("the original remote start has not settled", observed.result)
 
@@ -3809,16 +4053,35 @@ def report_leftover_check(result: LeftoverCheckResult, request: OffloadRequest) 
 def check_current_leftovers(
     config: OffloadConfig, host: str, repository: MirrorScope, target: str = "mac", slot: int = 1,
     *, saved_folder: SavedOffloadFolder | NoFixedOffloadFolder = NO_FIXED_OFFLOAD_FOLDER,
-    fence_setup: str = "",
+    fence_setup: str = "", observe: bool = False,
 ) -> LeftoverCheckResult:
     """Read the current connection settings before checking retained work."""
     try:
         connection = eligibility.read_connection_settings(config.source)
     except (OSError, ValueError) as error:
         return LeftoverCheckFailed(f"cleanup settings unavailable: {error}")
+    if observe:
+        return check_leftovers(connection, host, repository, target, slot, saved_folder=saved_folder,
+                               fence_setup=fence_setup, observe=True)
     if isinstance(saved_folder, NoFixedOffloadFolder) and not fence_setup:
         return check_leftovers(connection, host, repository, target, slot)
     return check_leftovers(connection, host, repository, target, slot, saved_folder=saved_folder, fence_setup=fence_setup)
+
+
+def check_finished_fixed_offload(controller: ProcessController, config: OffloadConfig, request: OffloadRequest,
+                                 repository: KnownRepository) -> LeftoverCheckResult:
+    """Check for work when a verdict arrives without a complete cleanup stream."""
+    identity = controller.claim_identity
+    if not isinstance(identity, claim_state.ClaimIdentity):
+        return LeftoverCheckFailed("the exact start identity is unavailable")
+    try:
+        connection = eligibility.read_connection_settings(config.source)
+    except (OSError, ValueError) as error:
+        return LeftoverCheckFailed(f"cleanup settings unavailable: {error}")
+    setup = dispatch_fence_setup(identity, request.target, controller.claim_scope_key,
+                                 fence_wait=CommandTimeLimit(connection.leftover_timeout_s))
+    checks = leftover_check_script(repository, request.target, request.slot, observe=True)
+    return read_leftovers(connection, config.host, setup + checks, request.target).result
 
 
 def check_taken_over_claim(
@@ -3850,16 +4113,14 @@ def mac_cleanup_scope(saved: claim_state.SavedMacRepository) -> MirrorScope:
 
 @contextmanager
 def mac_cleanup_lease(saved: claim_state.SavedMacRepository,
-                      host: str, target: str, *, mirror_root: MacMirrorRoot | None = None) -> Generator[None, None, None]:
+                      host: str, _target: str, *, mirror_root: MacMirrorRoot | None = None) -> Generator[None, None, None]:
     """Protect the saved mirror or all mirrors on the recorded host during cleanup."""
     from scripts.copies import copies
 
     scope = mac_cleanup_scope(saved)
-    path = (f"{mirror_root.relative}/{scope.legacy_mirror_name}"
-            if mirror_root is not None and isinstance(scope, KnownRepository) else None)
     lease = (copies.remote_host_lease(host, exclusive=True) if isinstance(scope, AllMirrors) else
              copies.remote_lease(copies.RemoteMirror("", copies.SelectedRepository(scope.name), host,
-                                                      path if path is not None else remote_mirror(scope, target), "")))
+                 f"{(mirror_root if mirror_root is not None else mac_mirror_root()).relative}/{scope.name}", "")))
     with lease:
         yield
 
@@ -3953,8 +4214,15 @@ def claimed_run(
     fence_setup = (dispatch_fence_setup(identity, request.target, controller.claim_scope_key)
                    if fixed_folder and isinstance(identity, claim_state.ClaimIdentity) else "")
     post_fetch_cleanup = isinstance(request.fetch, FetchFolder)
+    post_fetch_started = False
 
-    def check_leftovers_for_run(settings: OffloadConfig) -> LeftoverCheckResult:
+    def check_leftovers_for_run(settings: OffloadConfig, *, observe: bool = False) -> LeftoverCheckResult:
+        if isinstance(identity, claim_state.ClaimIdentity):
+            observe = observe or mirror_observation_required(
+                pending_start_path(request.target, identity, scope_key=controller.claim_scope_key))
+        if observe:
+            return check_current_leftovers(settings, settings.host, repository, request.target, request.slot,
+                                           fence_setup=fence_setup, observe=True)
         if not fence_setup:
             return check_current_leftovers(settings, settings.host, repository, request.target, request.slot)
         return check_current_leftovers(settings, settings.host, repository, request.target, request.slot,
@@ -3971,13 +4239,16 @@ def claimed_run(
             return DeclinedMacRun("disk", elapsed_seconds(started), disk.cause)
         if isinstance(disk, SweepShort):
             return declined("disk", started)
+        controller.keep_mirror_observation()
         copy_started = time.monotonic()
         copied = copy_tree_with_key(controller, config, request, repository)
         if isinstance(copied, TreeCopyFailed):
+            if isinstance(copied.refusal, MirrorBusyRefusal):
+                write_mirror_busy(config, repository.name, request.target)
+                return BusyMacDecline(copied.refusal.holder, elapsed_seconds(started))
             return DeclinedMacRun("copy", elapsed_seconds(started), copied.detail)
         copy_seconds = elapsed_seconds(copy_started)
-        if not fixed_folder:
-            copies.register_remote(request_mirror(config, request, repository))
+        copies.precheck_copy_owner(request.owner)
         identity = controller.claim_identity
         native_verdict = (NativeMacVerdictChannel(
             start_fence_relative(identity, request.target, scope_key=controller.claim_scope_key),
@@ -4051,13 +4322,27 @@ def claimed_run(
         identity = controller.claim_identity
         mirror = request_remote_folder(config, request, repository)
         command = copies.remote_use_command(mirror, step_command)
+        controller.mirror_launch_refusal_key = uuid.uuid4().hex
+        command = floor_claims.mirror_refusal_command(command, controller.mirror_launch_refusal_key)
         command = after_mac_floor_group(mirror.path, command)
         if isinstance(identity, claim_state.ClaimIdentity):
             command = fenced_start_command(identity, request.target, command, scope_key=controller.claim_scope_key,
                                            retain_fence=fixed_folder or post_fetch_cleanup)
         arguments = [*ssh_prefix(config), f"(\n{command}\n) 2>&1"]
-        remote_status = (controller.stream_mac_run(arguments, CleanupAfterVerdict(after_verdict_seconds(config, request)))
-                         if routed_mac_command else controller.stream_mac_run(arguments))
+        try:
+            remote_status = (controller.stream_mac_run(arguments, CleanupAfterVerdict(after_verdict_seconds(config, request)))
+                             if routed_mac_command else controller.stream_mac_run(arguments))
+        finally:
+            controller.mirror_launch_refusal_key = ""
+        if (isinstance(identity, claim_state.ClaimIdentity)
+                and isinstance(controller.mirror_launch_refusal, NoMirrorBusyRefusal)
+                and not isinstance(remote_status, (MacSshDisconnected, MacSshLocalError, MalformedMacVerdict))
+                and not (isinstance(remote_status, MissingMacStatus)
+                         and isinstance(remote_status.cleanup, CleanupStreamTimedOut))):
+            path = pending_start_path(request.target, identity, scope_key=controller.claim_scope_key)
+            # A failed write can leave the stricter observation rule in place.
+            with suppress(OSError):
+                write_text_atomic(path, pending_start_key(identity))
         if isinstance(remote_status, MacSshDisconnected):
             outage = eligibility.mac_outage_window(config.unreachable_wait_s, remote_status.observed_at,
                                                    remote_status.observed_monotonic,
@@ -4079,17 +4364,26 @@ def claimed_run(
                 return LostMacRun(elapsed_seconds(started), "remote startup has no acknowledgement")
             if not recovered_pending and isinstance(identity, claim_state.ClaimIdentity):
                 controller.pending = SettledDispatchOperations()
-                pending_start_path(request.target, identity, scope_key=controller.claim_scope_key).unlink(missing_ok=True)
+                forget_settled_start(pending_start_path(request.target, identity, scope_key=controller.claim_scope_key))
         if (isinstance(remote_status, (MalformedMacVerdict, MacSshLocalError))
                 or isinstance(remote_status, MissingMacStatus) and isinstance(remote_status.cleanup, CleanupStreamTimedOut)):
             return MacCleanupUnconfirmed(elapsed_seconds(started), remote_status.detail)
         if isinstance(remote_status, MirrorBusyRefusal):
+            # The launcher ended before it could start work in this checkout.
+            controller.pending = SettledDispatchOperations()
+            if fixed_folder:
+                controller.fixed_clearance = FixedOffloadClearance.LAUNCH_REFUSED
+            evidence.execution = execution_identity.ExecutionNotStarted()
+            observe_cleanup(evidence, LeftoversEnded())
             release_allowed = True
             write_mirror_busy(config, repository.name, request.target)
             return BusyMacDecline(remote_status.holder, elapsed_seconds(started))
         if not isinstance(remote_status, (ReportedMacStatus, MacNextestSetupFailed)):
+            # A legacy diagnostic cannot identify any process as ours.
+            observe_only = not isinstance(controller.mirror_launch_refusal, NoMirrorBusyRefusal)
             if isinstance(controller.pending, PendingStartOperation):
-                settlement = settle_pending_start(controller, config, config.host, repository, request.target, request.slot)
+                settlement = settle_pending_start(controller, config, config.host, repository, request.target, request.slot,
+                                                  observe=observe_only)
                 if isinstance(settlement, StartUnsettled):
                     observe_cleanup(evidence, settlement.leftovers)
                     evidence.cleanup = "unconfirmed"
@@ -4099,10 +4393,13 @@ def claimed_run(
             elif not isinstance(controller.pending, SettledDispatchOperations):
                 return LostMacRun(elapsed_seconds(started), "remote startup has no acknowledgement")
             else:
-                checked = check_leftovers_for_run(config)
+                checked = check_leftovers_for_run(config, observe=observe_only)
             release_allowed = isinstance(checked, LeftoversEnded)
             observe_cleanup(evidence, checked)
             report_leftover_check(checked, request)
+            if release_allowed and isinstance(remote_status, LegacyMirrorBusyRefusal):
+                write_mirror_busy(config, repository.name, request.target)
+                return BusyMacDecline(UnreadableMacHolder(), elapsed_seconds(started))
             detail = (remote_status.detail if isinstance(remote_status, MissingMacStatus)
                       else "runner sent no final status")
             return LostMacRun(elapsed_seconds(started), detail)
@@ -4122,14 +4419,22 @@ def claimed_run(
             status_command = shlex.join(["printf", "%s\\n", *report])
             cleanup_command = copies.remote_use_command(
                 mirror, status_command + "; " + remote_cleanup_command(config, request, repository))
+            # This launch can refuse or lose its reply after the tests have ended.
+            post_fetch_started = True
+            controller.keep_mirror_observation()
+            controller.mirror_launch_refusal_key = uuid.uuid4().hex
+            cleanup_command = floor_claims.mirror_refusal_command(cleanup_command, controller.mirror_launch_refusal_key)
             cleanup_command = after_mac_floor_group(mirror.path, cleanup_command)
             if isinstance(identity, claim_state.ClaimIdentity):
                 cleanup_command = fenced_start_command(identity, request.target, cleanup_command,
                     scope_key=controller.claim_scope_key, retain_fence=fixed_folder)
             arguments = [*ssh_prefix(config), f"(\n{cleanup_command}\n) 2>&1"]
-            cleanup = (controller.stream_mac_run(arguments,
-                                                 CleanupOnly(config.leftover_timeout_s + mac_cleanup_seconds(config)))
-                       if routed_mac_command else controller.stream_mac_run(arguments))
+            try:
+                cleanup = (controller.stream_mac_run(arguments,
+                                                     CleanupOnly(config.leftover_timeout_s + mac_cleanup_seconds(config)))
+                           if routed_mac_command else controller.stream_mac_run(arguments))
+            finally:
+                controller.mirror_launch_refusal_key = ""
             remote_status = replace(remote_status, cleanup=(
                 cleanup.cleanup if isinstance(cleanup, (ReportedMacStatus, MissingMacStatus)) else CleanupUnconfirmed()))
         evidence.completion = "confirmed"
@@ -4137,22 +4442,31 @@ def claimed_run(
         report_cleanup(remote_status.cleanup, request.target,
                        path=output if Path(output).is_absolute() else f"~/{output}",
                        free_floor_gib=config.free_floor_gib)
-        if recovered_pending:
+        if isinstance(remote_status.cleanup, CleanupStreamTimedOut):
+            release_allowed = False
+        elif fixed_folder and (recovered_pending or isinstance(remote_status.cleanup, CleanupUnconfirmed)):
+            checked = check_finished_fixed_offload(controller, config, request, repository)
+            release_allowed = isinstance(checked, LeftoversEnded)
+            if release_allowed:
+                controller.pending = SettledDispatchOperations()
+            observe_cleanup(evidence, checked)
+            report_leftover_check(checked, request)
+        elif recovered_pending:
             release_allowed = False
         elif (post_fetch_cleanup and not fixed_folder and isinstance(identity, claim_state.ClaimIdentity)
                 and pending_start_path(request.target, identity, scope_key=controller.claim_scope_key).exists()
-                and (setup_failed or isinstance(remote_status.cleanup, CleanupUnconfirmed))
-                and not isinstance(remote_status.cleanup, CleanupStreamTimedOut)):
-            settlement = settle_pending_start(controller, config, config.host, repository, request.target, request.slot)
+                and (setup_failed or isinstance(remote_status.cleanup, CleanupUnconfirmed))):
+            settlement = settle_pending_start(controller, config, config.host, repository, request.target, request.slot,
+                                              observe=post_fetch_started)
             release_allowed = isinstance(settlement, StartSettled)
             observe_cleanup(evidence, settlement.leftovers)
             report_leftover_check(settlement.leftovers, request)
         elif isinstance(remote_status.cleanup, CleanupUnconfirmed):
-            checked = check_leftovers_for_run(config)
+            checked = check_leftovers_for_run(config, observe=post_fetch_started)
             release_allowed = isinstance(checked, LeftoversEnded)
             observe_cleanup(evidence, checked)
             report_leftover_check(checked, request)
-        elif not isinstance(remote_status.cleanup, CleanupStreamTimedOut):
+        else:
             release_allowed = True
         seconds = elapsed_seconds(started)
         if isinstance(remote_status, MacNextestSetupFailed):
@@ -4170,24 +4484,27 @@ def claimed_run(
         return FailedOnMac(remote_status.status, seconds, fetched)
     except OffloadInterrupted:
         controller.stop()
-        if not release_allowed:
+        if not release_allowed and isinstance(controller.mirror_launch_refusal, NoMirrorBusyRefusal):
             if post_fetch_cleanup and not fixed_folder:
-                settlement = settle_pending_start(controller, config, config.host, repository, request.target, request.slot)
+                settlement = settle_pending_start(controller, config, config.host, repository, request.target, request.slot,
+                                                  observe=post_fetch_started)
                 release_allowed = isinstance(settlement, StartSettled)
                 observe_cleanup(evidence, settlement.leftovers)
                 report_leftover_check(settlement.leftovers, request)
             elif isinstance(controller.pending, SettledDispatchOperations):
-                checked = check_leftovers_for_run(config)
+                checked = check_leftovers_for_run(config, observe=post_fetch_started)
                 release_allowed = isinstance(checked, LeftoversEnded)
                 observe_cleanup(evidence, checked)
                 report_leftover_check(checked, request)
         raise
     finally:
+        controller.mirror_launch_refusal = NO_MIRROR_BUSY_REFUSAL
         if not evidence.evidence_at:
             evidence.evidence_at = time.time()
         if release_allowed:
             if fixed_folder:
-                controller.fixed_clearance = FixedOffloadClearance.PERMITTED
+                if controller.fixed_clearance is FixedOffloadClearance.PENDING:
+                    controller.fixed_clearance = FixedOffloadClearance.PERMITTED
             else:
                 _ = finish_offload_claim(controller, request.target)
 
@@ -4478,78 +4795,85 @@ def hana_claimed_run(controller: ProcessController, transport: hana_placement.Ha
             evidence.execution = state.evidence
         if isinstance(state, (execution.DispatchFenced, execution.DispatchSettled)):
             accepted = execution.replay_accepted_result(lifecycle.directory, prepared)
-        while (not isinstance(state, (execution.DispatchFenced, execution.DispatchSettled,
-                                     execution_identity.HanaCommandAdmissionRefused))
-                and execution.dispatch_publication_attempted(lifecycle.directory, prepared)):
-            evidence.launch_authorized = True
-            if time.monotonic() + control_timeout + settlement_seconds >= deadline:
-                reason = short_window_reason
-                result_transfer_lost = True
-                break
-            evidence.execution = execution.observe_execution(lifecycle.directory, prepared, objects)
-            observation = execution.read_dispatch_observation(lifecycle.directory, prepared)
-            if (isinstance(observation, hana_protocol.HanaExecutionObservation)
-                    and isinstance(hana_protocol.command_admission_refusal(observation),
-                                   execution_identity.HanaCommandAdmissionRefused)):
-                break
-            if isinstance(observation, hana_protocol.HanaCommandObservation) and observation.terminated and observation.lease_free:
-                if (observation.accepted and not observation.fenced
-                        and isinstance(observation.evidence, execution_identity.ExecutionEvidenceUnavailable)
-                        and observation.evidence.reason.startswith((
-                            hana_result.RESULT_UPLOAD_TIMEOUT + ': ', hana_result.RESULT_UPLOAD_FAILED + ': '))):
-                    reason = observation.evidence.reason
-                    result_transfer_lost = True
-                    break
-                if observation.source_updated:
-                    from scripts.aws_target.hana_protocol import SourceIdentity
-
-                    sender.acknowledge(SourceIdentity(prepared.manifest.repository, prepared.manifest.commit,
-                                                     prepared.manifest.toolchain))
-                    reason = 'The captured Hana source was repaired without another command'
-                    break
-                basis = execution.missing_basis(observation, prepared)
-                if isinstance(basis, execution.NoMissingBasis):
-                    pass
-                elif source_update_sent:
-                    time.sleep(control_poll)
-                    continue
-                else:
-                    reason = 'The captured Hana source needs a complete bundle'
-                    source_update_sent = True
-                    try:
-                        with ExitStack() as repair:
-                            complete, upload = sender.retry_complete(request.source_root, prepared.manifest, basis,
-                                                                     staging=repair)
-                            if not execution.publish_source_update(lifecycle.directory, prepared, complete, objects,
-                                                                  upload_source=upload):
-                                raise hana_protocol.SourceRefused('The Hana source update was not published')
-                    except (OSError, ValueError, RuntimeError, TypeError, KeyError, subprocess.SubprocessError,
-                            copies.CopyError) as error:
-                        label = ('The Hana source update publication is unresolved'
-                                 if isinstance(error, subprocess.SubprocessError)
-                                 or isinstance(error.__cause__, subprocess.SubprocessError)
-                                 else 'The Hana full-payload repair failed')
-                        cause = ' '.join(str(error).splitlines())
-                        admission_refusal = execution_identity.HanaCommandAdmissionRefused(f'{label}: {cause}')
-                        break
-                    time.sleep(control_poll)
-                    continue
-                if time.monotonic() + result_timeout + settlement_seconds >= deadline:
+        with cancellation.deferred_stops():
+            while (not isinstance(state, (execution.DispatchFenced, execution.DispatchSettled,
+                                         execution_identity.HanaCommandAdmissionRefused))
+                    and execution.dispatch_publication_attempted(lifecycle.directory, prepared)):
+                cancellation.check()
+                evidence.launch_authorized = True
+                if time.monotonic() + control_timeout + settlement_seconds >= deadline:
                     reason = short_window_reason
                     result_transfer_lost = True
                     break
-                try:
-                    decision = execution.accept_result(lifecycle.directory, prepared, objects.execution_result(prepared.key),
-                        transport.host, lambda: hana_source_key(request.source_root))
-                    accepted = decision
-                    reason = decision.reason if isinstance(decision, hana_result.RejectedHanaResult) else 'The Hana command completed'
-                except hana_result.HanaResultDownloadTimedOut as error:
-                    reason = str(error)
-                    result_transfer_lost = True
-                except (OSError, ValueError, RuntimeError, ConnectionError):
-                    reason = 'The Hana terminal result transfer failed'
-                break
-            time.sleep(control_poll)
+                evidence.execution = cancellation.interruptible(partial(
+                    execution.observe_execution, lifecycle.directory, prepared, objects))
+                observation = cancellation.interruptible(partial(
+                    execution.read_dispatch_observation, lifecycle.directory, prepared))
+                if (isinstance(observation, hana_protocol.HanaExecutionObservation)
+                        and isinstance(hana_protocol.command_admission_refusal(observation),
+                                       execution_identity.HanaCommandAdmissionRefused)):
+                    break
+                if isinstance(observation, hana_protocol.HanaCommandObservation) and observation.terminated and observation.lease_free:
+                    if (observation.accepted and not observation.fenced
+                            and isinstance(observation.evidence, execution_identity.ExecutionEvidenceUnavailable)
+                            and observation.evidence.reason.startswith((
+                                hana_result.RESULT_UPLOAD_TIMEOUT + ': ', hana_result.RESULT_UPLOAD_FAILED + ': '))):
+                        reason = observation.evidence.reason
+                        result_transfer_lost = True
+                        break
+                    if observation.source_updated:
+                        from scripts.aws_target.hana_protocol import SourceIdentity
+
+                        sender.acknowledge(SourceIdentity(prepared.manifest.repository, prepared.manifest.commit,
+                                                         prepared.manifest.toolchain))
+                        reason = 'The captured Hana source was repaired without another command'
+                        break
+                    basis = execution.missing_basis(observation, prepared)
+                    if isinstance(basis, execution.NoMissingBasis):
+                        pass
+                    elif source_update_sent:
+                        cancellation.interruptible(partial(time.sleep, control_poll))
+                        continue
+                    else:
+                        reason = 'The captured Hana source needs a complete bundle'
+                        source_update_sent = True
+                        try:
+                            with ExitStack() as repair:
+                                complete, upload = cancellation.interruptible(partial(
+                                    sender.retry_complete, request.source_root, prepared.manifest, basis, staging=repair))
+                                if not cancellation.interruptible(partial(
+                                        execution.publish_source_update, lifecycle.directory, prepared, complete, objects,
+                                        upload_source=upload)):
+                                    raise hana_protocol.SourceRefused('The Hana source update was not published')
+                        except (OSError, ValueError, RuntimeError, TypeError, KeyError, subprocess.SubprocessError,
+                                copies.CopyError) as error:
+                            label = ('The Hana source update publication is unresolved'
+                                     if isinstance(error, subprocess.SubprocessError)
+                                     or isinstance(error.__cause__, subprocess.SubprocessError)
+                                     else 'The Hana full-payload repair failed')
+                            cause = ' '.join(str(error).splitlines())
+                            admission_refusal = execution_identity.HanaCommandAdmissionRefused(f'{label}: {cause}')
+                            break
+                        cancellation.interruptible(partial(time.sleep, control_poll))
+                        continue
+                    if time.monotonic() + result_timeout + settlement_seconds >= deadline:
+                        reason = short_window_reason
+                        result_transfer_lost = True
+                        break
+                    try:
+                        content = cancellation.interruptible(partial(objects.execution_result, prepared.key))
+                        cancellation.check()
+                        decision = execution.accept_result(lifecycle.directory, prepared, content,
+                            transport.host, lambda: hana_source_key(request.source_root))
+                        accepted = decision
+                        reason = decision.reason if isinstance(decision, hana_result.RejectedHanaResult) else 'The Hana command completed'
+                    except hana_result.HanaResultDownloadTimedOut as error:
+                        reason = str(error)
+                        result_transfer_lost = True
+                    except (OSError, ValueError, RuntimeError, ConnectionError):
+                        reason = 'The Hana terminal result transfer failed'
+                    break
+                cancellation.interruptible(partial(time.sleep, control_poll))
     except OffloadInterrupted:
         cancelled = True
         reason = 'The user cancelled the Hana command'
@@ -4695,6 +5019,7 @@ def run_offload(
     repository = decision
     try:
         with ExitStack() as admission_leases:
+            copies.precheck_copy_owner(request.owner)
             root_token = offload_mirror_root.set(mac_mirror_root())
             _ = admission_leases.callback(offload_mirror_root.reset, root_token)
             try:
@@ -4713,11 +5038,6 @@ def run_offload(
                 return BusyMacDecline(LostRunLeftovers(), elapsed_seconds(started))
             return run_offload(controller, config, replace(request, admission=UnclaimedMacRun()), started,
                                cleanup_takeover=False)
-        if isinstance(result, DeclinedMacRun) and result.reason == "copy":
-            refusal = mirror_busy_refusal(result.detail)
-            if isinstance(refusal, MirrorBusyRefusal):
-                write_mirror_busy(config, repository.name, request.target)
-                return BusyMacDecline(refusal.holder, result.seconds)
         return result
     except copies.BusyRemoteMirror:
         return BusyMacDecline(LostRunLeftovers(), elapsed_seconds(started))
@@ -4725,25 +5045,34 @@ def run_offload(
         return DeclinedMacRun("copy", elapsed_seconds(started), str(error))
 
 
-def request_mirror(config: OffloadConfig, request: OffloadRequest, repository: KnownRepository) -> copies.RemoteMirror:
+def request_repository_scope(request: OffloadRequest, repository: KnownRepository) -> copies.SelectedRepository:
     from scripts.copies import copies
 
     scope = request.repository_scope
-    if isinstance(scope, copies.AllRepositories):
-        scope = copies.SelectedRepository(repository.name)
-    return copies.RemoteMirror(request.owner, scope, config.host,
-                               remote_mirror(repository, request.target, request.slot),
-                               request.holder_session)
+    return copies.SelectedRepository(repository.name) if isinstance(scope, copies.AllRepositories) else scope
+
+
+def request_mirror(config: OffloadConfig, request: OffloadRequest, repository: KnownRepository) -> copies.RemoteMirror:
+    """Name the coordinator lease that excludes historical Mac cleanup."""
+    from scripts.copies import copies
+
+    target = request.target or "mac"
+    path = (f"{mac_mirror_root().relative}/{repository.name}"
+            if eligibility.configured_ssh_target(target).platform == "macos"
+            else remote_mirror(repository, target, request.slot))
+    return copies.RemoteMirror(request.owner, request_repository_scope(request, repository),
+                               config.host, path, request.holder_session)
 
 
 def request_remote_folder(config: OffloadConfig, request: OffloadRequest,
                           repository: KnownRepository) -> copies.RemoteFolderRegistration:
     from scripts.copies import copies
 
-    mirror = request_mirror(config, request, repository)
+    scope = request_repository_scope(request, repository)
+    path = remote_mirror(repository, request.target, request.slot)
     if isinstance(offload_fixed_folder.get(), HeldOffloadFolder):
-        return copies.RemoteFixedFolder(mirror.owner, mirror.repository, mirror.host, mirror.path, mirror.session)
-    return mirror
+        return copies.RemoteFixedFolder(request.owner, scope, config.host, path, request.holder_session)
+    return copies.RemoteMirror(request.owner, scope, config.host, path, request.holder_session)
 
 
 def cleanup_taken_over_claim(controller: ProcessController, config: OffloadConfig, request: OffloadRequest,
@@ -4849,25 +5178,17 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
     if not isinstance(saved, claim_state.MacRepositoryIdentity):
         _ = release_claim(controller, request.target)
         return declined("state", started)
-    if repository.legacy_mirror_name != saved.mirror_name:
+    if repository.name != saved.mirror_name:
         _ = release_claim(controller, request.target)
         return DeclinedMacRun("state", elapsed_seconds(started), "The claim has a different mirror than the lease")
     repository = KnownRepository(saved.mirror_name, saved.key)
     selected = replace(request, slot=claim.slot)
-    target = request.target or "mac"
-    fixed = False
     released: ClaimReleaseConfirmed | ClaimReleaseUnconfirmed = ClaimReleaseConfirmed()
     try:
         with ExitStack() as remote_folder:
             try:
-                if target == "mac" and isinstance(
-                        build_folders.build_folder_form(target), build_folders.FixedRepositoryBuildFolders):
-                    controller.fixed_clearance = FixedOffloadClearance.PENDING
-                    _ = remote_folder.enter_context(remote_fixed_folder(controller, config, selected, repository))
-                    fixed = True
-            except build_folders.LegacyTargetMoveRefused:
-                _ = release_claim(controller, request.target)
-                return declined("disk", started)
+                controller.fixed_clearance = FixedOffloadClearance.PENDING
+                _ = remote_folder.enter_context(remote_fixed_folder(controller, config, selected, repository))
             except (OSError, ValueError, subprocess.SubprocessError, copies.CopyError) as error:
                 if isinstance(controller.pending, SettledDispatchOperations):
                     _ = release_claim(controller, request.target)
@@ -4878,20 +5199,21 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
                 return DeclinedMacRun("state", elapsed_seconds(started), str(error))
             result = claimed_run(controller, config, selected, repository, started)
     finally:
-        if fixed and controller.fixed_clearance is FixedOffloadClearance.CONFIRMED:
+        release_ready = controller.fixed_clearance in (
+            FixedOffloadClearance.CONFIRMED, FixedOffloadClearance.RETAINED_AFTER_LAUNCH_REFUSAL)
+        if release_ready:
             released = finish_offload_claim(controller, request.target,
                 deadline=CommandTimeLimit(config.leftover_timeout_s))
-    if fixed:
-        if controller.fixed_clearance is not FixedOffloadClearance.CONFIRMED:
-            # These results already keep the claim with their own cause, such as a saved outage fence.
-            if isinstance(result, (MacCleanupUnconfirmed, MacRunOutage)):
-                return result
-            if isinstance(result, (PassedOnMac, FailedOnMac)):
-                print("mac_test: the fixed build folder clearance is unconfirmed", file=sys.stderr, flush=True)
-                return result
-            return MacCleanupUnconfirmed(elapsed_seconds(started), "the fixed build folder clearance is unconfirmed")
-        if isinstance(released, ClaimReleaseUnconfirmed):
-            return MacCleanupUnconfirmed(elapsed_seconds(started), released.reason)
+    if not release_ready:
+        # These results already keep the claim with their own cause, such as a saved outage fence.
+        if isinstance(result, (MacCleanupUnconfirmed, MacRunOutage)):
+            return result
+        if isinstance(result, (PassedOnMac, FailedOnMac)):
+            print("mac_test: the fixed build folder clearance is unconfirmed", file=sys.stderr, flush=True)
+            return result
+        return MacCleanupUnconfirmed(elapsed_seconds(started), "the fixed build folder clearance is unconfirmed")
+    if isinstance(released, ClaimReleaseUnconfirmed):
+        return MacCleanupUnconfirmed(elapsed_seconds(started), released.reason)
     return result
 
 
@@ -4909,7 +5231,7 @@ def interrupt_handlers(controller: ProcessController) -> Generator[None, None, N
         if controller.defer_claim_interrupt(signal_number):
             return
         controller.stop()
-        raise OffloadInterrupted(signal_number)
+        cancellation.stop(OffloadInterrupted(signal_number))
 
     _ = signal.signal(signal.SIGINT, stop_for_signal)
     _ = signal.signal(signal.SIGTERM, stop_for_signal)
@@ -5151,11 +5473,12 @@ def report_placement_result(controller: ProcessController, request: OffloadReque
         outcome = placement.AttemptCompleted(result.status)
     elif isinstance(result, NoTestMatchedOnMac):
         outcome = placement.AttemptDeclined("no_tests")
-    elif (isinstance(result, LostMacRun) and evidence.cleanup == "confirmed"
+    elif (isinstance(result, (LostMacRun, BusyMacDecline)) and evidence.cleanup == "confirmed"
           and isinstance(controller.pending, SettledDispatchOperations)):
-        outcome = (placement.PrelaunchRefused("lost")
+        reason = result.reason if isinstance(result, BusyMacDecline) else "lost"
+        outcome = (placement.PrelaunchRefused(reason)
                    if not evidence.launch_authorized and isinstance(evidence.execution, execution_identity.ExecutionNotStarted)
-                   else placement.AttemptDeclined("lost"))
+                   else placement.AttemptDeclined(reason))
     elif (isinstance(result, (DeclinedMacRun, BusyMacDecline))
           and isinstance(evidence.execution, execution_identity.ExecutionNotStarted)):
         outcome = placement.PrelaunchRefused(result.reason)

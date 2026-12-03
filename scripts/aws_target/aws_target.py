@@ -1,6 +1,11 @@
 #!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
 """Reconcile Hana lifecycle state and refresh regional prices and account charges."""
 from __future__ import annotations
+
+import time
+
+SERVE_IMPORT_STARTED_AT_NS = time.time_ns()
+
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
 except FileNotFoundError:
@@ -20,7 +25,6 @@ import re
 import os
 import subprocess
 import sys
-import time
 from time import monotonic
 from typing import cast, final
 from uuid import uuid4
@@ -29,7 +33,7 @@ from scripts.alerts import switch
 from scripts.aws_target import hana_spend, key_refusal, ledger, measurement, price_days, quota_requests, run_cost
 from scripts.aws_target.aws_cli import KEY_REFUSED_CODES, aws_error_code
 from scripts.aws_target.aws_cli import AwsCli as AwsCli, AwsExecutor as AwsExecutor, AwsUnavailable as AwsUnavailable, execute_command as execute_command
-from scripts.aws_target.config import AwsOff, AwsOn, aws_switch, read_settings
+from scripts.aws_target.config import AwsOff, AwsOn, allowed_gate_types, aws_switch, default_gate_types, read_settings
 from scripts.aws_target.controller_lock import control_lock as control_lock
 from scripts.build_targets.target_config import ssh_target_state_directory
 from scripts.for_you.action import ActionStore, ActionStoreError, PRICE_READ_REQUESTER, action_id
@@ -38,6 +42,7 @@ from scripts.message import send_budget, send_result
 from scripts.message.session_send import send_argv
 from scripts.notify import push_texts
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.code_version import changed_since, loaded_source_paths, source_version
 
 
 SNAPSHOT_ERROR_PATTERNS = (
@@ -191,7 +196,7 @@ def gpu_price_sizes(values: conf.ConfigRead) -> tuple[str, ...]:
 
 def gate_sizes(values: conf.ConfigRead) -> tuple[str, ...]:
     """Every type a cloud gate can launch or compare."""
-    return tuple(dict.fromkeys((*values.words('instance_types'), *values.words('price_compare_instance_types'),
+    return tuple(dict.fromkeys((*allowed_gate_types(values), *values.words('price_compare_instance_types'),
                                 *gpu_price_sizes(values))))
 
 
@@ -211,7 +216,7 @@ def spot_placement_requests(values: conf.ConfigRead) -> tuple[ledger.SpotPlaceme
     """Use the same ordered batches for each hour of the collection."""
     regions = tuple(dict.fromkeys(values.words('regions')))
     batches = tuple(regions[start:start + 10] for start in range(0, len(regions), 10))
-    gate_types = tuple(dict.fromkeys(values.words('instance_types')))
+    gate_types = tuple(dict.fromkeys(default_gate_types(values)))
     gate_32_vcpu = tuple(size for size in gate_types if ledger.gate_vcpus(size) == 32)
     pair, all_types = ledger.SpotPlacementTypeSet.GATE_32_VCPU, ledger.SpotPlacementTypeSet.ALL_GATE_TYPES
     regional, zonal = ledger.SpotPlacementScope.REGION, ledger.SpotPlacementScope.ZONE
@@ -788,10 +793,23 @@ def controller_tick(settings_path: Path, directory: Path, workload_path: Path, *
 
 def serve(settings_path: Path, directory: Path, workload_path: Path, *,
           run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-          pause: Callable[[float], None] = time.sleep, keep_running: Callable[[], bool] = lambda: True) -> int:
+          pause: Callable[[float], None] = time.sleep, keep_running: Callable[[], bool] = lambda: True,
+          code_version: Callable[[], str] | None = None) -> int:
     """Bound each tick in a child process and release all tick locks between attempts."""
     from scripts.aws_target.hana_box import read_settings as lifecycle_settings
+    if code_version is None:
+        source_root = Path(__file__).resolve().parents[2]
+        paths = loaded_source_paths(source_root)
+        code_version = partial(source_version, source_root, paths)
+        started_version = code_version()
+        if changed_since(source_root, paths, SERVE_IMPORT_STARTED_AT_NS):
+            started_version = 'source changed during import'
+    else:
+        started_version = code_version()
     while keep_running():
+        if code_version() != started_version:
+            print('aws_target: the installed code changed; exiting so systemd restarts the service', file=sys.stderr)
+            return 1
         settings = lifecycle_settings(conf.read(workload_path))
         try:
             _ = run([sys.executable, str(Path(__file__).resolve()), 'tick', '--settings', str(settings_path),

@@ -91,7 +91,7 @@ class PageCostFixture(ledger_test_support.CostFixture):
         self.configure_gate("""
 regions=us-east-1
 spot_candidate_regions=us-east-1
-instance_types=m7a.8xlarge
+instance_types.default=m7a.8xlarge
 price_compare_instance_types=c7a.8xlarge
 gpu_instance_types=g6.2xlarge
 hana_gpu_instance_types=g6.2xlarge
@@ -261,23 +261,67 @@ class AwsPageLaunchStateTests(PageCostFixture):
         self.assertEqual(conf.read('cloud_gate').words('spot_candidate_regions'), ('us-east-1',))
 
 
-class AwsPageOutsideDailyLimitTests(unittest.TestCase):
-    def test_spend_day_names_the_runs_outside_the_daily_limit_and_their_words(self) -> None:
-        counted = ledger.DailySpend('2026-11-30', 'estimate', (ledger.SpendGroupCost('compute', Decimal(2)),), 4)
-        outside = replace(counted, outside_daily_limit=ledger.OutsideDailyLimitSpend(
-            2, Decimal('1.25'), ('run the ten box trials', 'compare the box types')))
-        spend = aws_spend.Spend((outside,), Decimal(10), Decimal(400))
-        tile = aws_page.day_tile('Today', '2026-11-30', spend, True)
-        self.assertEqual(tile['usd'], '$0.75')
+class AwsPageSpendCardTests(unittest.TestCase):
+    """nate's List 1023 picture 58b35fc5f5fd: each card splits the cost inside the daily limit and names the rest."""
+
+    def test_today_splits_used_fixed_and_booked_and_keeps_the_outside_line_at_zero(self) -> None:
+        day = ledger.DailySpend('2026-11-30', 'estimate', (ledger.SpendGroupCost('compute', Decimal(2)),), 4,
+                                parts=ledger.SpendParts(Decimal('1.5'), Decimal('.2'), Decimal('.25')))
+        tile = aws_page.day_tile('Today', '2026-11-30', aws_spend.Spend((day,), Decimal(10), Decimal(400)))
+        self.assertEqual((tile['usd'], tile.get('inside'), tile.get('outside')),
+                         ('$2.25', 'inside the daily limit', {'usd': '$0.00', 'label': 'outside the daily limit'}))
+        self.assertEqual([(row['label'], row['usd'], row['kind']) for row in tile.get('breakdown', [])], [
+            ('Used', '$1.50', ''), ('Fixed', '$0.50', ''), ('Hana storage', '$0.20', 'sub'),
+            ('Booked rest of running machines', '$0.25', ''), ('Total', '$2.25', 'total')])
+        self.assertEqual(tile['note'], 'UTC 2026-11-30, estimate of the $10.00 daily limit. 4 gate runs.')
+        self.assertNotIn('title', tile)
+
+    def test_outside_runs_count_machine_time_only_and_keep_nate_words(self) -> None:
+        day = ledger.DailySpend('2026-11-30', 'estimate', (ledger.SpendGroupCost('compute', Decimal(2)),), 4,
+                                outside_daily_limit=ledger.OutsideDailyLimitSpend(
+                                    2, Decimal('1.25'), ('run the ten box trials', 'compare the box types')),
+                                parts=ledger.SpendParts(Decimal('1.5'), booked_outside=Decimal('.5')))
+        tile = aws_page.day_tile('Today', '2026-11-30', aws_spend.Spend((day,), Decimal(10), Decimal(400)))
+        self.assertEqual((tile['usd'], tile.get('outside')),
+                         ('$0.75', {'usd': '$1.75', 'label': 'outside the daily limit'}))
+        self.assertEqual([row['usd'] for row in tile.get('breakdown', [])], ['$0.25', '$0.50', '$0.00', '$0.00', '$0.75'])
         self.assertEqual(tile['note'], 'UTC 2026-11-30, estimate of the $10.00 daily limit. 2 gate runs inside the limit,'
-                                       + ' 2 outside. Day total $2.00.')
-        self.assertEqual((tile.get('inside'), tile.get('outside')),
-                         ('inside the daily limit', {'usd': '$1.25', 'label': 'outside the daily limit'}))
+                                       + ' 2 outside.')
         self.assertEqual(tile.get('title'), 'Outside the daily limit: run the ten box trials; compare the box types')
-        plain = aws_page.day_tile('Today', '2026-11-30', replace(spend, days=(counted,)), True)
-        self.assertNotIn('title', plain)
-        self.assertNotIn('outside', plain)
-        self.assertNotIn('outside', plain['note'])
+
+    def test_yesterday_shows_the_bill_so_far_and_the_highest_limit_of_that_day(self) -> None:
+        day = ledger.DailySpend('2026-11-30', 'estimated from the newest bill',
+                                (ledger.SpendGroupCost('compute', Decimal('64.65')),), 967,
+                                parts=ledger.SpendParts(Decimal(60)),
+                                bill_so_far=ledger.BillSoFar(Decimal('37.62'), Decimal('35.83')))
+        # nate's tunes of Nov 29 and Nov 30 (EST): 35 -> 70, 70 -> 10, 10 -> 20.
+        changes = aws_spend.limit_changes('\n'.join((
+            'commit 1795983001', '@@ -3 +3 @@', '-daily_limit_usd=35', '+daily_limit_usd=70',
+            'commit 1796079463', '-daily_limit_usd=70', '+daily_limit_usd=10', '-monthly_limit_usd=400',
+            'commit 1796079841', '-daily_limit_usd=10', '+daily_limit_usd=20')))
+        spend = aws_spend.Spend((day,), Decimal(20), Decimal(400))
+        tile = aws_page.day_tile('Yesterday', '2026-11-30', spend, past=True, limit_changes=changes)
+        self.assertEqual((tile['usd'], [row['usd'] for row in tile.get('breakdown', [])]),
+                         ('$37.62', ['$35.83', '$1.79', '$0.00', '$0.00', '$37.62']))
+        self.assertEqual(tile['note'], 'UTC 2026-11-30, AWS bill so far (it can still change), of the $70.00 daily limit'
+                                       + ' (the highest limit that day). 967 gate runs.')
+        # Today keeps the estimate of the same day.
+        self.assertEqual(aws_page.day_tile('Today', '2026-11-30', spend)['usd'], '$64.65')
+        self.assertEqual([aws_spend.highest_daily_limit(changes, Decimal(20), day) for day in
+                          ('2026-11-28', '2026-11-29', '2026-12-01')], [Decimal(35), Decimal(70), Decimal(20)])
+        self.assertEqual(aws_spend.highest_daily_limit((), Decimal(20), '2026-11-30'), Decimal(20))
+        midnight = ledger_test_support.instant('2026-11-30T00:00:00Z')
+        midnight_changes = (aws_spend.LimitChange(midnight, Decimal(70), Decimal(20)),)
+        self.assertEqual(aws_spend.highest_daily_limit(midnight_changes, Decimal(20), '2026-11-30'), Decimal(20))
+
+    def test_month_to_date_sums_the_day_cards_of_the_month(self) -> None:
+        def day(name: str, usd: str, machine: str, outside: str = '0') -> ledger.DailySpend:
+            return ledger.DailySpend(name, 'AWS bill', (ledger.SpendGroupCost('compute', Decimal(usd)),), 1,
+                                     outside_daily_limit=ledger.OutsideDailyLimitSpend(1, Decimal(outside)),
+                                     parts=ledger.SpendParts(Decimal(machine)))
+        days = (day('2026-12-02', '3', '2', '1'), day('2026-12-01', '2', '1.5'), day('2026-11-30', '9', '8'))
+        card = aws_spend.month_card(days, datetime(2026, 12, 2, tzinfo=UTC).date())
+        self.assertEqual(card, aws_spend.CardSpend(Decimal('2.5'), Decimal('1.5'), Decimal(0), Decimal(0), Decimal(1)))
 
 
 class AwsPageSettledAmountsTests(ledger_test_support.CostFixture):
@@ -394,7 +438,7 @@ class AwsCombinedTableTests(PageCostFixture):
         config = self.root / 'cloud_gate.conf'
         self.configure_gate('max_gate_minutes=60\n')
         for key, value in (
-            ('spot_candidate_regions', ' '.join(reversed(regions))), ('instance_types', ' '.join(standard)),
+            ('spot_candidate_regions', ' '.join(reversed(regions))), ('instance_types.default', ' '.join(standard)),
             ('price_compare_instance_types', standard[1]), ('gpu_instance_types', gpu),
             ('hana_gpu_instance_types', gpu),
         ):
@@ -417,7 +461,7 @@ class AwsCombinedTableTests(PageCostFixture):
             **({'quota_requests': quota_history} if quota_history else {}),
         }))
         events: list[dict[str, object]] = []
-        for mode, times in (('merge-gate', (3600, 360)), ('targeted-test', (600, 1800))):
+        for mode, times in (('gate', (3600, 360)), ('test-affected', (600, 1800))):
             for index, (size, seconds) in enumerate(zip(standard, times, strict=True)):
                 run = {'attempt': f'{mode}-{index}', 'instance_type': size, 'mode': mode, 'region': regions[0]}
                 events.extend(({**run, 'time': now - 60 - seconds, 'result': 'launched'},
@@ -755,9 +799,11 @@ class AwsCombinedTableTests(PageCostFixture):
     }
 """)
 
-    def test_old_gate_url_selects_the_gate_scope(self) -> None:
-        self.run_browser_checks('?prices=cost&runs=merge-gate', """
-    check(scope === "gate" && scopeCosts().scope === "gate", "The old URL selects the gate scope");
+    def test_run_url_selects_the_saved_scope(self) -> None:
+        for scope_name in ("gate", "test-affected"):
+            with self.subTest(scope=scope_name):
+                self.run_browser_checks(f'?prices=cost&runs={scope_name}', f"""
+    check(scope === "{scope_name}" && scopeCosts().scope === "{scope_name}", "The URL selects the run scope");
 """)
 
     def test_cost_switch_uses_the_configured_gate_name_without_standard_types(self) -> None:
@@ -765,7 +811,7 @@ class AwsCombinedTableTests(PageCostFixture):
         read_words = conf.ConfigRead.words
 
         def words(settings: conf.ConfigRead, key: str) -> tuple[str, ...]:
-            if key in ('instance_types', 'price_compare_instance_types'):
+            if key in ('instance_types.default', 'instance_types.allowed_for_testing', 'price_compare_instance_types'):
                 return ()
             return read_words(settings, key)
 
@@ -1019,7 +1065,7 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
         config = self.root / 'cloud_gate.conf'
         ledger_test_support.override_fixture_settings(config,
             f'regions={east} {west} {north}\nspot_candidate_regions={west} {east} {candidate_only}\n'
-            + f'instance_types={" ".join((*deployed_types, undeployed_type))}\n'
+            + f'instance_types.default={" ".join((*deployed_types, undeployed_type))}\n'
             + 'gate_wait_usd_per_minute=0.02\nmax_gate_minutes=12\n'
             + f'region_transfer_usd={json.dumps({east: 0.30, west: 0.08})}\n'
             + f'region_extra_gate_seconds={json.dumps({west: 30})}\n')
@@ -1194,7 +1240,7 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
         now = ledger_test_support.instant('2026-01-15T12:00:00Z')
         region, small, large = 'us-east-2', 'c7a.4xlarge', 'c7a.8xlarge'
         self.text_setting('region', region)
-        self.configure_gate(f'regions={region}\nspot_candidate_regions={region}\ninstance_types={small} {large}\n'
+        self.configure_gate(f'regions={region}\nspot_candidate_regions={region}\ninstance_types.default={small} {large}\n'
                             + 'max_gate_minutes=20\ngate_wait_usd_per_minute=0\n')
         zone = region + 'a'
         _ = (self.state / 'gate-deployment.json').write_text(json.dumps({'regions': [

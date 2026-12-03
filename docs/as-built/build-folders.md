@@ -325,6 +325,10 @@ The kernel lock determines when the copy is free.
 The owner passes the lock descriptor to children.
 The last holder releases the lock when it closes the descriptor.
 
+The held copy inventory skips a free copy without reading its lease.
+It reports an unknown lease when it cannot check the lock, the folder, or a held copy's lease.
+Using a copy still requires a prepared source record.
+
 A copy folder can be gone while its lock and lease files stay, for example after a hand removal or a killed maker.
 That pair uses no Git objects, so the borrower scan skips it when its lock is free and the lease marks no removal.
 A pair whose lock is held stays an unreadable record, because a maker can be creating the copy.
@@ -342,6 +346,13 @@ The sweep lists folders with `build_folders.form_folders`. It skips links, root 
 The sweep lists worktree output `<build root>/<repo>/<unit>/<short name>` at once, with no cutoff, when `~/worktrees/<repo>` exists and `~/worktrees/<repo>/<unit>/<short name>` does not.
 A worktree that exists keeps its output, because the next phase of the unit builds there.
 The sweep uses `finished_output.assess_whole_folder` to check finished folders and folders selected with `--target-dir`.
+The removal guard reads the repository names from producer and unit worktrees in the staff record.
+It uses the Git files to find the shared Git directory for each worktree.
+It reads the origin once per shared Git directory and applies the configured alias.
+The origin lookup clears inherited Git variables and uses the configured Git timeout.
+The guard applies the same build forms to `claude` as to other repositories.
+The `<unit>` part accepts current and former names from unit rows.
+The guard reserves the unit name `scratch` and refuses legacy paths under `claude/scratch`.
 The removal guard must accept the path. The sweep takes the folder locks without a wait and keeps the folder in these cases:
 
 1. The folder or a child holds a build folder lease.
@@ -399,9 +410,22 @@ Code that starts work inside a claimable folder takes the lock in shared mode.
 Folder creation takes shared claim locks from the first folder under the build root to the target folder.
 A nested temporary claim prevents lease creation on a parent with a temporary folder name.
 Git source setup takes the shared lock for the folders that hold the source's object directory, its alternates, or a link to a Git directory.
+Shared clone and worktree creation also hold the busy marks of Git directories that contain those paths.
 The SSH source holds the shared lock through its fetch.
 The claim checks lease locks, lease owners, busy marks, mounts, and current borrowers under the exclusive lock.
 The borrower scan checks Git directories, Git directory links, and alternates for scratch and numbered copies.
+The scan records the absolute path of a missing alternate when it can verify the existing parent folders.
+An object store inside the removal tree keeps the folder even if the store is absent.
+The borrower check verifies that a missing alternate is still absent before it approves removal.
+Numbered-copy removal keeps the missing paths from the claim and checks them again under the deletion locks.
+Each path must still be absent and outside the original removal tree.
+Each existing ancestor must be a real folder.
+Removal records the stage name and checkout identity in the copy lease before it renames the checkout.
+A retry locks and removes the recorded stage before it clears the Git registration and copy lease.
+Normal removal, unit release, and recovery delete only the recorded Git registration.
+Each path scans for borrowers again under the copy claim, copy lease and Git registration busy lock.
+The record stays if the final check keeps the Git registration.
+Broken links and unreadable alternate paths or files still leave the borrow evidence unknown.
 If a scratch checkout has no default object store, the scan keeps any Git objects it could use.
 The scan accepts a missing local store if a removal record identifies the checkout and the checkout is idle.
 One walk checks child leases and busy marks, including marks in external Git directories.
@@ -426,8 +450,10 @@ Cleanup keeps the folder and lease record if a reader holds the lock or the borr
 Cleanup also keeps review-only temporary folders.
 The inventory can list the folder after the owner ends and all borrowers release it.
 
-Run `scripts/lib/py scripts/lint/sweep.py --switch-removal-list` to list the former build folders at the switch.
-The list uses the `removal_guard.py` format. Legacy paths require manual review because they do not match the templates in `removal.path_templates.<machine>`.
+The guard excludes the legacy roots `cargo`, `paths`, `hana-ci`, and `session`.
+The sweep lists `cargo`, `paths`, and `hana-ci` for manual review.
+Run `scripts/lib/py scripts/lint/sweep.py --switch-removal-list` to list `cargo`, `paths`, `hana-ci`, and `old-claude` for manual review.
+The list uses the `removal_guard.py` format.
 
 ### Kept numbered copies
 

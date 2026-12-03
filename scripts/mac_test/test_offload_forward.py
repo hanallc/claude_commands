@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 import json
 import os
@@ -19,7 +20,7 @@ from scripts.mac_test import eligibility, nextest_log, offload
 from scripts.mac_test.abandoned_sessions import removal_script
 from scripts.mac_test.claim_state import RepositoryScope
 from scripts.buildlog import sync as buildlog_sync
-from scripts.mac_test.offload_test_support import HANA, CommandEvent, OffloadCommandFixture
+from scripts.mac_test.offload_test_support import HANA, CommandEvent, OffloadCommandFixture, hold_fixture_offload_folder
 from scripts.lib import conf, free_space, test_hang_guard
 
 
@@ -83,6 +84,7 @@ class OffloadForwardTests(OffloadCommandFixture):
         self.assert_wire("passed", "")
 
     def test_default_remote_command_is_byte_equal_and_fetch_alone_keeps_artifacts(self) -> None:
+        hold_fixture_offload_folder(self, Path("/fixture/build/hana/mac"))
         request = offload.OffloadRequest(self.repository, "hana", "call-forward", offload.NO_RESULT_FILE, ("--workspace",), owner="verify", holder_session="fixture-session")
         config = eligibility.read_config(self.config_path)
         expected_trim_program = """\
@@ -101,21 +103,22 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
                                mac_trim=sweep.MacRunTrim.LEASED_MIRROR))
 """
         setup = (
-            "cd .local/state/mac-test/test-mirror/hana && "
-            + removal_script('"$HOME"/.local/state/mac-test/test-mirror/hana/target', config.abandoned_session_minutes)
+            "cd /fixture/build/hana/mac && "
+            + removal_script("/fixture/build/hana/mac/target", config.abandoned_session_minutes)
             + " && "
         )
         expected = (
             setup
             + nextest_log.capture_function(nextest_log.output_limits(config.settings)) + " && "
             + 'PATH="$HOME/.claude/scripts/mac_test/cargo_gate/bin:$HOME/.cargo/bin:$PATH" '
+            + "CARGO_TARGET_DIR=/fixture/build/hana/mac/target CARGO_BUILD_BUILD_DIR=/fixture/build/hana/mac/target "
             + "BUILDLOG_CALLER=verify-mac BUILDLOG_PINNED_TARGET='' BUILDLOG_CALL_ID=call-forward BUILDLOG_SYNC=1 "
             + 'LINT_SKIP_SWEEP=1 LINT_SWEEP_BUDGET_GIB=64 MACOSX_DEPLOYMENT_TARGET=14.0 '
             + 'run_nextest_logged ~/.claude/scripts/lint/lint nextest --workspace || echo mac_nextest_setup=failed; '
-            + """{ if cd "$HOME"/'.local'/'state'/'mac-test'/'test-mirror'/'hana'; then trim_started=$(date +%s); """
+            + """{ if cd ''/'fixture'/'build'/'hana'/'mac'; then trim_started=$(date +%s); """
             + 'trim_report=$( { if PYTHONUNBUFFERED=1 LINT_SWEEP_BUDGET_GIB=64 "$HOME/.claude/scripts/lib/py" -B -c '
             + shlex.quote(f"exec({expected_trim_program!r})")
-            + """ "$HOME"/'.local'/'state'/'mac-test'/'test-mirror'/'hana'/'target'; then """
+            + """ ''/'fixture'/'build'/'hana'/'mac'/'target'; then """
             + 'trim_status=0; else trim_status=$?; fi; '
             + """printf '\\n%s\\n' "$trim_status"; } 2>&1 | LC_ALL=C awk '"""
             + r'{ sub(/\r$/, "") } /[^[:space:]]/ { detail = last; last = $0 } '
@@ -125,7 +128,7 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
             + "|| trim_report='1 cannot read trim output'; "
             + 'trim_status=${trim_report%% *}; trim_detail=${trim_report#* }; '
             + 'trim_elapsed=$(( $(date +%s) - trim_started )); '
-            + """if trim_size=$(du -sk "$HOME"/'.local'/'state'/'mac-test'/'test-mirror'/'hana'/'target' 2>/dev/null); then """
+            + """if trim_size=$(du -sk ''/'fixture'/'build'/'hana'/'mac'/'target' 2>/dev/null); then """
             + 'trim_size=${trim_size%%[[:space:]]*}; '
             + 'over_budget=$(awk -v size="$trim_size" -v budget=64 '
             + "'BEGIN { print (size > budget * 1048576) ? \"yes\" : \"no\" }'); "
@@ -169,6 +172,7 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
         self.assertFalse(self.claim_file.exists())
 
     def test_placed_mac_command_sends_the_assignment_placement_to_the_cargo_gate(self) -> None:
+        hold_fixture_offload_folder(self, Path("/fixture/build/hana/mac"))
         request = offload.OffloadRequest(self.repository, "hana", "call-forward", offload.NO_RESULT_FILE, ("--workspace",), owner="verify", holder_session="fixture-session")
         destination = placement.PlacementDestination("mac", "mac", "fixture-mac", RepositoryScope("hana"))
         assignment = placement.PlacementAssignment("episode-a", "attempt-b", destination, execution_identity.SourceKeyKnown("source-a"),
@@ -409,22 +413,53 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
         now = 1_800_000_000.0
         cutoff = now - days * 24 * 60 * 60
         old = cutoff - 1
-        for name, modified in (("old-call", old), ("old-call.partial", old), ("cutoff-call", cutoff)):
-            folder = fetched / name
-            folder.mkdir(parents=True)
-            _ = (folder / "keep").write_text(name)
-            os.utime(folder, (modified, modified))
+        cutoff_folder = fetched / "cutoff-call"
+        cutoff_folder.mkdir(parents=True)
+        _ = (cutoff_folder / "keep").write_text("cutoff-call")
+        os.utime(cutoff_folder, (cutoff, cutoff))
         self.configure_fetch(fetch_answer="fetch=missing\nrc=0")
-        with mock.patch.object(offload, "time", mock.Mock(wraps=time, time=lambda: now)):
-            answer = self.command(
-                "--workspace", runner_options=("--fetch", "target/shots"), call_id="call-forward",
-                separate_stderr=True, assigned_adapter=True,
-            )
-        self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)
-        self.assert_fetch_wire("missing")
-        self.assertFalse((fetched / "old-call").exists())
-        self.assertFalse((fetched / "old-call.partial").exists())
-        self.assertEqual((fetched / "cutoff-call/keep").read_text(), "cutoff-call")
+        expired = fetched / "old-call"
+        rmdir = os.rmdir
+
+        def rmdir_with_sigterm(
+            path: str | bytes | os.PathLike[str] | os.PathLike[bytes], *, dir_fd: int | None = None,
+        ) -> None:
+            if os.fsdecode(path) == str(expired):
+                signal.raise_signal(signal.SIGTERM)
+            rmdir(path, dir_fd=dir_fd)
+
+        cases = (
+            (False, ("old-call", "old-call.partial")),
+            (True, ("old-call",)),
+        )
+        for stop_during_prune, expired_names in cases:
+            with self.subTest(stop_during_prune=stop_during_prune):
+                for name in expired_names:
+                    folder = fetched / name
+                    folder.mkdir()
+                    _ = (folder / "keep").write_text(name)
+                    os.utime(folder, (old, old))
+                signal_at_rmdir = (
+                    mock.patch.object(os, "rmdir", rmdir_with_sigterm) if stop_during_prune else nullcontext()
+                )
+                expected_stop = self.assertRaises(offload.OffloadInterrupted)
+                stop_check = expected_stop if stop_during_prune else nullcontext()
+                with (
+                    signal_at_rmdir,
+                    mock.patch.object(offload, "time", mock.Mock(wraps=time, time=lambda: now)),
+                    stop_check,
+                ):
+                    answer = self.command(
+                        "--workspace", runner_options=("--fetch", "target/shots"), call_id="call-forward",
+                        separate_stderr=True, assigned_adapter=True,
+                    )
+                    self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)
+                    self.assert_fetch_wire("missing")
+                if stop_during_prune:
+                    self.assertEqual(expected_stop.exception.signal_number, signal.SIGTERM)
+                for name in expired_names:
+                    self.assertFalse((fetched / name).exists(), f"The expired entry {name} remains.")
+                self.assertEqual((cutoff_folder / "keep").read_text(), "cutoff-call")
 
     def test_signal_during_pull_removes_partial_and_checks_leftovers_before_release(self) -> None:
         self.configure_fetch(hold_pull=True)

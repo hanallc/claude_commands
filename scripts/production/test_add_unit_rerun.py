@@ -89,7 +89,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         with (patch.dict(os.environ, self.env),
               patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
               patch.object(unit_lookup, "labeled_session", return_value=None)):
-            self.assertEqual(add_unit.model_for_resume(request), "")
+            self.assertEqual(add_unit.model_for_resume(request), "opus")
             self.assertTrue(pending.exists(), "model discovery removed the pending opening")
             self.assertEqual(pending.read_bytes(), before)
             with patch.object(add_unit, "launch_session", side_effect=RuntimeError("stopped at new backend")) as launch:

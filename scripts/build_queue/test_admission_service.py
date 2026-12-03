@@ -115,6 +115,55 @@ def close_in_thread(server: service.AdmissionServer, closed: threading.Event) ->
 
 
 class PlacementStatusTests(unittest.TestCase):
+    def test_hana_gpu_claims_fill_selected_regions_and_leave_other_regions_free(self) -> None:
+        from scripts.aws_target.gate_pin import UNPINNED, Pinned, PinValue
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request
+        from scripts.build_targets.target_config import PinnedTarget
+        from scripts.mac_test.claim_state import RepositoryScope
+
+        with PlacementFixture() as fixture:
+            write_memory_config(fixture.root / "build_admission.conf", gpu_test_slots="4")
+            _ = (fixture.root / "build_targets.conf").write_text(
+                "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                + "pinned_targets=hana-gpu\nkind.hana-gpu=ssh\nplatform.hana-gpu=linux\n"
+                + "settings.hana-gpu=cloud_gate.conf\n# whole: 1..\nunreachable_wait_seconds=600\n")
+            _ = (fixture.root / "cloud_gate.conf").write_text(
+                "execution_transport=hana-gpu\n# range: 1..60\napi_timeout_s=30\n"
+                + "# whole: 1..\nhana_gpu_runs_per_region=1\n")
+            destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana"), 1)
+
+            claim_regions: tuple[tuple[str, Pinned], ...] = ()
+
+            def submit(region: PinValue) -> wire.Reply:
+                fixture.allow_next_start()
+                request = placement_request(fixture)
+                request = replace(request, route=PinnedTarget("hana-gpu"),
+                    constraints=replace(request.constraints, selection=placement.PinnedHost("hana-gpu"),
+                        candidates=(placement.PlacementCandidate(destination),), hana_gpu_region=region))
+                key = fixture.server.host_evidence_key(request, destination)
+                evidence = placement.HanaGpuHostEvidence(key, fixture.clock.now(), "fixture", placement.AllowedHost(),
+                    claim_regions=claim_regions)
+                fixture.provider_evidence[key] = evidence
+                fixture.server.publish_host_evidence(evidence)
+                reply, = fixture.connect(request).replies()
+                return reply
+
+            first = submit(UNPINNED)
+            assert isinstance(first, wire.Assignment), first
+            claim_regions = ((placement.assigned_claim_reference(first.assignment).claim_id, Pinned("eu-north-1")),)
+            waiting = submit(Pinned("eu-north-1"))
+            assert isinstance(waiting, wire.PlacementWait), waiting
+            reason = "Hana GPU region eu-north-1 is busy"
+            self.assertEqual(waiting.wait, wire.PlacementResourceWait("hana-gpu", reason))
+            self.assertEqual(waiting.eligibility, (placement.CandidateEligibility(
+                destination, placement.TemporaryExclusion(reason)),))
+            self.assertIsInstance(submit(Pinned("eu-west-2")), wire.Assignment)
+            waiting = submit(Pinned("eu-west-2"))
+            assert isinstance(waiting, wire.PlacementWait), waiting
+            self.assertEqual(waiting.wait, wire.PlacementResourceWait("hana-gpu", "Hana GPU region eu-west-2 is busy"))
+            self.assertIsInstance(submit(Pinned("eu-south-1")), wire.Assignment)
+            self.assertEqual(len(fixture.server.current_assignments), 3)
+
     def replace_waiting_placement(self, fixture: PlacementFixture) -> wire.PlacementRequest:
         from scripts.build_queue.test_place_take import mac_step, replacing, unit_request, wait_in_line
         from scripts.build_queue.placement_test_support import local_candidate
@@ -2441,7 +2490,7 @@ def mac_cycle_probe_ok(_fixture: MacBackoffTestFixture) -> Callable[[Sequence[st
     from scripts.mac_test import offload
 
     return lambda _arguments: offload.CommandOutput(
-        0, "free_gib=60\nhost=fixture-mac\nrc=0\nmirror_setup=0\tready\n", "")
+        0, "free_gib=60\nhost=fixture-mac\nrc=0\n", "")
 
 
 @dataclass(frozen=True)
@@ -3409,7 +3458,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 mac_test.write_json(paths.claims / "hana.json", cleanup)
                 mac_test.write_json(paths.claims / "replaced.json", {**replaced, "claim_id": "new"})
                 return offload.CommandOutput(0,
-                    "free_gib=60\nhost=fixture-mac\nrc=0\nmirror_setup=0\tready\n"
+                    "free_gib=60\nhost=fixture-mac\nrc=0\n"
                     + "mirror_process=0\t41\told-kept-start\nmirror_process=1\t42\told-replaced-start\n", "")
 
             return capture
@@ -3432,37 +3481,13 @@ class LocalHoldPlacementTests(unittest.TestCase):
             assert isinstance(reply, wire.Assignment)
             self.assertEqual(reply.assignment.destination, keys[0].destination)
 
-    def test_mac_cycle_applies_each_mirrors_setup_result(self) -> None:
-        from scripts.mac_test import floor_claims, offload
-
-        setup_reports: list[str] = []
-
-        def configure_probe(fixture: MacBackoffTestFixture) -> Callable[[Sequence[str]], offload.CommandOutput]:
-            root = fixture.admission.root
-            ready = root / offload.mac_mirror_root().relative / "hana"
-            ready.mkdir(parents=True)
-            (ready / floor_claims.MIRROR_MARK).touch()
-            runner = root / ".claude/scripts/lib/py"
-            runner.parent.mkdir(parents=True)
-            _ = runner.write_text("#!/bin/sh\nexit 1\n")
-            runner.chmod(0o700)
-            commands = "osascript() { printf '64424509440\\n'; }\nhostname() { printf 'fixture-mac\\n'; }\n"
-
-            def capture(arguments: Sequence[str]) -> offload.CommandOutput:
-                result = subprocess.run(["/bin/sh", "-c", commands + arguments[-1]], capture_output=True,
-                                        text=True, timeout=5, check=False)
-                setup_reports.extend(line for line in result.stdout.splitlines() if line.startswith("mirror_setup="))
-                return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
-
-            return capture
-
-        with self.mac_cycle_fixture(keys=2, repositories=("hana", "other"),
-                                    configure_probe=configure_probe) as (fixture, keys):
-            evidence = [fixture.admission.server.host_evidence(key) for key in keys]
-            results = [reading.eligibility for reading in evidence if isinstance(reading, placement.FreshHostEvidence)]
-            self.assertEqual(results, [placement.AllowedHost(), placement.TemporaryExclusion("copy")])
+    def test_mac_cycle_allows_both_repositories_without_old_mirrors(self) -> None:
+        with self.mac_cycle_fixture(keys=2, repositories=("hana", "other")) as (fixture, keys):
+            for key in keys:
+                evidence = fixture.admission.server.host_evidence(key)
+                assert isinstance(evidence, placement.FreshHostEvidence), evidence
+                self.assertEqual(evidence.eligibility, placement.AllowedHost())
             self.assertEqual(fixture.probe.call_count, 1)
-            self.assertEqual(setup_reports, ["mirror_setup=0\tready", "mirror_setup=1\tfailed"])
 
     @contextmanager
     def mac_disk_sweep_fixture(self) -> Generator[MacDiskSweepFixture]:
@@ -3483,7 +3508,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 return running
 
         def capture(arguments: Sequence[str]) -> offload.CommandOutput:
-            if arguments[-1].endswith("--floor-only --host mac"):
+            if any(line.endswith("--floor-only --host mac") for line in arguments[-1].split("\n")):
                 started.set()
                 thread = threading.current_thread()
                 if thread is caller or thread.name.startswith("placement-evidence-"):
@@ -3491,9 +3516,9 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 elif not release.wait(guard):
                     raise AssertionError("the test did not release the sweep")
                 disk_ready.set()
-                return offload.CommandOutput(0, "", "")
+                return offload.CommandOutput(0, "rc=0\n", "")
             free = 60 if disk_ready.is_set() else 59
-            return offload.CommandOutput(0, f"free_gib={free}\nhost=fixture-mac\nrc=0\nmirror_setup=0\tready\n", "")
+            return offload.CommandOutput(0, f"free_gib={free}\nhost=fixture-mac\nrc=0\n", "")
 
         def start_thread(thread: threading.Thread) -> None:
             start(thread)
@@ -3669,7 +3694,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                                      template="mac_test")
             low_floor = replace(fixture.other_key(), settings=placement.ExplicitProviderSettings(settings))
             server.host_requests[low_floor] = server.host_requests[fixture.other_key()]
-            fixture.probe.reply(offload.CommandOutput(0, "free_gib=45\nhost=fixture-mac\nrc=0\nmirror_setup=0\tready\n", ""))
+            fixture.probe.reply(offload.CommandOutput(0, "free_gib=45\nhost=fixture-mac\nrc=0\n", ""))
             _ = fixture.subscribe(low_floor)
             fresh = fixture.readings.get(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
             assert isinstance(fresh, placement.FreshHostEvidence)
@@ -3924,6 +3949,29 @@ class LocalHoldPlacementTests(unittest.TestCase):
             released = replace(evidence, observed_at=fixture.clock.now(), cleanup_claims=(), executions=())
             self.assertEqual(server.retained_claim_eligibility(request.episode, destination, released, placement.AllowedHost()),
                              placement.AllowedHost())
+
+    def test_settled_guest_without_start_allows_an_earlier_claim_free_reading(self) -> None:
+        from scripts.build_queue.placement_test_support import mac_linux_candidate, placement_request
+
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            destination = mac_linux_candidate().destination
+            request = placement_request(fixture)
+            request = replace(request, constraints=replace(request.constraints,
+                candidates=(placement.PlacementCandidate(destination),)))
+            key = self.open_assignment(fixture, request, request.episode, destination)
+            saved = server.assignments[key]
+            claim = placement.assigned_claim_reference(saved.assignment)
+            allowed = placement.AllowedHost()
+            evidence = placement.FreshHostEvidence(server.host_evidence_key(request, destination),
+                fixture.clock.now(), "fixture-generation", allowed)
+            fixture.clock.advance(1)
+            outcome = service.GUEST_SETTLED_WITHOUT_START
+            report = placement.TerminalAttemptReport(outcome, placement.DispatchPathSettled(), fixture.clock.now())
+            server.assignments[key] = replace(saved, state=placement.ClosedAssignment(outcome.reason),
+                permission=placement.PermissionConsumed(evidence.observed_at), provider=claim, terminal_report=report)
+
+            self.assertEqual(server.retained_claim_eligibility(request.episode, destination, evidence, allowed), allowed)
 
     def test_a_reading_older_than_a_recovered_outage_starts_a_reader(self) -> None:
         from scripts.build_queue.placement_test_support import ManualEvidenceWorker
@@ -4986,7 +5034,8 @@ class ReplyPublicationTests(unittest.TestCase):
             execution = execution_identity.ObservedExecution(execution_identity.CloudExecution(
                 "mac-linux", "fixture-boot", "fixture-machine", assignment.attempt))
             _ = fixture.server.handle_request(wire.ExecutionReport("guest-started", assignment, granted.claim, execution))
-            self.assertEqual(published_memory(sample), records.ConfirmedGuestMemory(**sample))
+            self.assertEqual(published_memory(sample), records.ConfirmedGuestMemory(
+                attempt=sample["attempt"], resident_bytes=sample["resident_bytes"], read_at=sample["read_at"]))
             for invalid in ({**sample, "attempt": "old"}, {**sample, "resident_bytes": True},
                             {**sample, "read_at": now + 60},
                             {**sample, "read_at": now - records.GUEST_MEMORY_MAX_AGE_SECONDS}):
@@ -7307,7 +7356,10 @@ class PlacementRestartTests(unittest.TestCase):
                 self.assertIsInstance(saved.permission, placement.PermissionConsumed)
                 reply, = fixture.connect(wire.ViewRequest()).replies()
                 assert isinstance(reply, wire.ViewReply)
-                projected, = (step for step in reply.reading.view.running if step.assignment_target == "mac")
+                mac_steps = {step.mac_placement: step for step in reply.reading.view.running if step.assignment_target == "mac"}
+                self.assertEqual(set(mac_steps), {f"{item.episode}/{item.attempt}"
+                                                for item in (pending_assignment, consumed_assignment)})
+                projected = mac_steps[f"{consumed_assignment.episode}/{consumed_assignment.attempt}"]
                 self.assertEqual(projected.gate_targets, targets)
                 status, = fixture.server.handle_request(consume)
                 self.assertIsInstance(status, wire.DispatchStatus)
@@ -8549,6 +8601,91 @@ class RoomAndSlotTests(unittest.TestCase):
             running, = (row for row in reply.reading.view.running if row.pid == prep.owner.pid)
             self.assertEqual(running.step, "build")
 
+    def test_remote_verify_job_keeps_its_place_and_local_preparation_has_one_row(self) -> None:
+        from scripts.build_queue import kill_action
+        from scripts.build_queue.placement_test_support import placement_request
+        from scripts.build_targets.target_config import PinnedTarget
+
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            initial, = server.handle_request(wire.ViewRequest())
+            assert isinstance(initial, wire.ViewReply)
+            prep = fixture.request(need=GIB, step="build")
+            _ = only_admitted(server.handle_request(prep))
+            _ = fixture.run_pass()
+            preparing, = server.handle_request(wire.ViewRequest())
+            assert isinstance(preparing, wire.ViewReply)
+
+            key = self.held_gpu_claim(fixture, prep, placement.CurrentAssignment())
+            saved = server.assignments[key]
+            destination = saved.assignment.destination
+            original = placement_request(fixture)
+            assert isinstance(original.profile, records.StepProfile)
+            verify = records.VerifyCall("test", "verify test hana_mimesis_tools --test shader_variants --target hana-gpu", 1, 1)
+            route = PinnedTarget(destination.target)
+            request = replace(original, episode=saved.assignment.episode, owner=saved.assignment.owner,
+                profile=replace(original.profile, repo="hana"), route=route,
+                identity=replace(original.identity, name="builds", verify=verify))
+            server.assignments[key] = replace(saved, placement_candidates=(
+                placement.CandidateEligibility(destination, placement.AllowedHost()),))
+            server.placement_requests[request.episode] = request
+            server.current_assignments[request.episode] = key
+
+            with self.subTest(phase="local preparation"):
+                before, = (step for step in preparing.reading.view.running if step.pid == prep.owner.pid)
+                reservation, = (row for row in preparing.reading.explanation.decided_from.reservations
+                                if row["pid"] == prep.owner.pid)
+                stop = kill_action.candidate(before, reservation, "natedev")
+                self.assertIsInstance(stop, kill_action.KillCandidate)
+                reading = server._placement_reading(preparing.reading)  # pyright: ignore[reportPrivateUsage]
+                local, = (step for step in reading.view.running
+                          if step.pid == prep.owner.pid or step.assignment_host == destination.host)
+                self.assertEqual((local.step, local.assignment_host), ("build", ""))
+                self.assertEqual((local.project, local.what, local.route, local.assignment_target),
+                                 ("hana", "hana · test", route, destination.target))
+                self.assertEqual(local.job, before.job)
+                self.assertIn(local, [entry.step for entry in reading.explanation.running])
+                self.assertEqual(kill_action.candidate(local, reservation, "natedev"), stop)
+
+            with self.subTest(phase="remote execution"):
+                evidence = execution_identity.ProcessExecution(destination.host, "fixture-boot", 710002, "fixture-start")
+                _ = server.handle_request(wire.ExecutionReport("gpu-started", saved.assignment, saved.provider,
+                    execution_identity.ObservedExecution(evidence)))
+                reading = server._placement_reading(initial.reading)  # pyright: ignore[reportPrivateUsage]
+                remote, = (step for step in reading.view.running if step.assignment_host == destination.host)
+                self.assertEqual((remote.project, remote.job, remote.route, remote.assignment_target),
+                                 ("hana", StepJob("test"), route, destination.target))
+
+    def test_placement_job_uses_the_request_kind_when_other_job_facts_are_missing(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, assignment_for, placement_request, publish_candidate,
+        )
+        from scripts.build_targets.target_config import PinnedTarget
+
+        verify = records.VerifyCall("final", "verify final --target hana-gpu", 2, 2)
+        for kind, recorded_job, call, expected in (
+            ("test", GateJobNotRecorded(), records.NotVerifyCall(), StepJob("test")),
+            ("test", GateJobNotRecorded(), verify, StepJob("final")),
+            ("test", StepJob("test-all"), verify, StepJob("test-all")),
+            (placement.CommandKindNotSent(), GateJobNotRecorded(), records.NotVerifyCall(), GateJobNotRecorded()),
+        ):
+            with self.subTest(kind=kind, job=recorded_job, call=call), PlacementFixture() as fixture:
+                request = placement_request(fixture)
+                destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu",
+                    request.constraints.candidates[0].destination.scope, 1)
+                route = PinnedTarget(destination.target)
+                request = replace(request, route=route,
+                    constraints=replace(request.constraints, candidates=(placement.PlacementCandidate(destination),),
+                                        command_kind=kind),
+                    identity=replace(request.identity, job=recorded_job, verify=call))
+                _ = publish_candidate(fixture, request)
+                assignment = assignment_for(fixture, request)
+                self.assertEqual(assignment.destination.target, "hana-gpu")
+                reply, = fixture.server.handle_request(wire.ViewRequest())
+                assert isinstance(reply, wire.ViewReply)
+                remote, = (step for step in reply.reading.view.running if step.assignment_target == "hana-gpu")
+                self.assertEqual((remote.step, remote.job, remote.route), ("nextest", expected, route))
+
     def test_a_step_whose_gpu_claim_closed_waits_in_the_line(self) -> None:
         with AdmissionFixture() as fixture:
             head = self.head_waiting_for_room(fixture)
@@ -8648,6 +8785,7 @@ class QueueLifecycleTests(unittest.TestCase):
             fixture.free(60 * GIB)
             _ = fixture.server.run_pass()
             granted = only_admitted([fixture.server.ledger[request.episode].reply])
+            self.assertEqual(fixture.server.reservations[request.episode].shape, gate.GATE_TESTS)
             rows = self.events(fixture, "admitted")
             self.assertEqual(len(rows), 1)
             row = rows[0]

@@ -2475,6 +2475,177 @@ print(scratch.target('gate:proof', 'tree'))
         self.assertEqual(scratch.borrow_lifetime(other, scratch_settings=settings),
                          scratch.Live(f"borrowed: {borrower} still uses its git objects"))
 
+    def test_removal_ignores_a_missing_alternate_outside_the_source(self) -> None:
+        source = self.copy("source")
+        borrower = self.copy("borrower", task="gate:borrower")
+        missing = self.base / "gone/.git/objects"
+        _ = (borrower / ".git/objects/info/alternates").write_text(f"{missing}\n")
+
+        settings = conf.read("scratch")
+        self.assertIsInstance(scratch.borrow_lifetime(source, scratch_settings=settings), scratch.Ended)
+        self.assertIsInstance(scratch.remove_task_copy(source, "gate:copy", time.time()), scratch.RemovedCopy)
+        self.assertFalse(source.exists())
+        self.assertTrue(borrower.is_dir())
+
+    def test_a_missing_alternate_inside_the_source_still_counts_as_a_borrow(self) -> None:
+        source = self.copy("source")
+        borrower = self.copy("borrower", task="gate:borrower")
+        objects = borrower / ".git/objects"
+        missing = source / ".git/objects/gone"
+        _ = (objects / "info/alternates").write_text(f"{os.path.relpath(missing, objects)}\n")
+
+        settings = conf.read("scratch")
+        live = scratch.Live(f"borrowed: {borrower} still uses its git objects")
+        self.assertEqual(scratch.borrow_lifetime(source, scratch_settings=settings), live)
+        self.assertEqual(scratch.borrow_lifetime(source, scratch_settings=settings, object_roots=(source,)), live)
+        self.assertEqual(scratch.remove_task_copy(source, "gate:copy", time.time()),
+                         scratch.KeptFolder(source, live.why))
+        stores, _, unreadable = git_files.object_stores(objects, {}, time.monotonic() + 10)
+        self.assertIn(missing, stores)
+        self.assertEqual(unreadable, "")
+
+    def test_removal_keeps_a_source_with_a_present_nested_alternate(self) -> None:
+        source = self.copy("source")
+        borrower = self.copy("borrower", task="gate:borrower")
+        nested = source / ".git/objects/extra"
+        nested.mkdir()
+        missing = self.base / "gone/.git/objects"
+        _ = (borrower / ".git/objects/info/alternates").write_text(f"{nested}\n{missing}\n")
+
+        result = scratch.remove_task_copy(source, "gate:copy", time.time())
+
+        self.assertEqual(result, scratch.KeptFolder(source, f"borrowed: {borrower} still uses its git objects"))
+        self.assertTrue(nested.is_dir())
+
+    def test_removal_keeps_a_source_when_a_missing_alternate_returns(self) -> None:
+        source = self.copy("source")
+        borrower = self.copy("borrower", task="gate:borrower")
+        missing = self.base / "gone/.git/objects"
+        _ = (borrower / ".git/objects/info/alternates").write_text(f"{missing}\n")
+        self.assertIsInstance(scratch.borrow_lifetime(source, scratch_settings=conf.read("scratch")), scratch.Ended)
+
+        def restore_alternate() -> None:
+            (missing / "info").mkdir(parents=True)
+            _ = (missing / "info/alternates").write_text(f"{source / '.git/objects'}\n")
+
+        result = scratch.remove_folder(
+            source, scratch.TaskRemoval("gate:copy", time.time()), prepare_staged=restore_alternate)
+
+        self.assertIsInstance(result, scratch.KeptFolder)
+        assert isinstance(result, scratch.KeptFolder)
+        self.assertIn(str(missing), result.reason)
+        self.assertTrue((source / ".git/objects").is_dir())
+
+        retry = scratch.remove_task_copy(source, "gate:copy", time.time())
+        self.assertEqual(retry, scratch.KeptFolder(source, f"borrowed: {borrower} still uses its git objects"))
+        (missing / "info/alternates").unlink()
+        self.assertIsInstance(scratch.remove_task_copy(source, "gate:copy", time.time()), scratch.RemovedCopy)
+
+    def test_removal_restores_a_source_when_an_alternate_alias_moves_after_staging(self) -> None:
+        source = self.copy("source")
+        borrower = self.copy("borrower", task="gate:borrower")
+        outside = self.base / "outside"
+        outside.mkdir()
+        alias = self.base / "alias"
+        alias.symlink_to(outside, target_is_directory=True)
+        alternate = alias / source.name / ".git/objects"
+        _ = (borrower / ".git/objects/info/alternates").write_text(f"{alternate}\n")
+
+        def move_alias() -> None:
+            self.assertFalse(source.exists())
+            alias.unlink()
+            alias.symlink_to(source.parent, target_is_directory=True)
+            self.assertFalse(alternate.exists())
+
+        result = scratch.remove_folder(source, scratch.TaskRemoval("gate:copy", time.time()), prepare_staged=move_alias)
+
+        self.assertIsInstance(result, scratch.KeptFolder)
+        assert isinstance(result, scratch.KeptFolder)
+        self.assertIn(str(alias), result.reason)
+        self.assertTrue(alternate.is_dir())
+
+    def stage_interrupted_removal(self, source: Path) -> Path:
+        program = """import os
+from pathlib import Path
+import signal
+import sys
+import time
+from scripts.lib import scratch
+
+def stop_after_staging():
+    os.kill(os.getpid(), signal.SIGKILL)
+
+scratch.remove_folder(Path(sys.argv[1]), scratch.TaskRemoval("gate:copy", time.time()),
+                      prepare_staged=stop_after_staging)
+"""
+        run = subprocess.run([sys.executable, "-c", program, str(source)],
+                             capture_output=True, text=True, timeout=20)
+        self.assertEqual(run.returncode, -signal.SIGKILL, run.stderr)
+        self.assertFalse(source.exists())
+        [staged] = [entry for entry in source.parent.glob(".removing-*") if entry.is_dir()]
+        return staged
+
+    def test_staged_recovery_keeps_a_source_when_a_missing_alternate_returns(self) -> None:
+        source = self.copy("source")
+        borrower = self.copy("borrower", task="gate:borrower")
+        missing = self.base / "gone/.git/objects"
+        _ = (borrower / ".git/objects/info/alternates").write_text(f"{missing}\n")
+        staged = self.stage_interrupted_removal(source)
+        (missing / "info").mkdir(parents=True)
+        restored = missing / "info/alternates"
+        _ = restored.write_text(f"{source / '.git/objects'}\n")
+
+        with self.assertRaisesRegex(scratch.ScratchError, f"borrowed: {borrower}"):
+            _ = scratch.remove_folder(source)
+
+        self.assertTrue((staged / ".git/objects").is_dir())
+        self.assertTrue(scratch.removal_mark(source).is_file())
+        restored.unlink()
+        self.assertEqual(scratch.remove_folder(source), scratch.RemovedCopy())
+        self.assertFalse(staged.exists())
+
+    def test_staged_recovery_checks_borrowers_after_taking_child_leases(self) -> None:
+        source = self.copy("source")
+        borrower = self.copy("borrower", task="gate:borrower")
+        missing = self.base / "gone/.git/objects"
+        _ = (borrower / ".git/objects/info/alternates").write_text(f"{missing}\n")
+        staged = self.stage_interrupted_removal(source)
+        hold = build_folders.hold_child_leases_at
+
+        def restore_during_lock(
+            path: Path, parent: int, stack: ExitStack, layout: build_folders.FixedFolderRemovalLayout, *,
+            wait: bool, repair_access: bool = False, legacy_stage: bool = True, probe_fds: list[int] | None = None,
+        ) -> build_folders.RefusedRemovalLease | None:
+            if path == staged:
+                (missing / "info").mkdir(parents=True)
+                _ = (missing / "info/alternates").write_text(f"{source / '.git/objects'}\n")
+            return hold(path, parent, stack, layout, wait=wait, repair_access=repair_access,
+                        legacy_stage=legacy_stage, probe_fds=probe_fds)
+
+        with (mock.patch.object(build_folders, "hold_child_leases_at", restore_during_lock),
+              self.assertRaisesRegex(scratch.ScratchError, f"borrowed: {borrower}")):
+            _ = scratch.remove_folder(source)
+        self.assertTrue((staged / ".git/objects").is_dir())
+
+    def test_a_regular_file_or_broken_link_alternate_is_still_unreadable(self) -> None:
+        source = self.copy("source")
+        borrower = self.copy("borrower", task="gate:borrower")
+        regular_file = self.base / "regular-file"
+        regular_file.touch()
+        missing = self.base / "gone/.git/objects"
+        broken_link = self.base / "broken-link"
+        broken_link.symlink_to(self.base / "missing-link-target", target_is_directory=True)
+        alternates = borrower / ".git/objects/info/alternates"
+        settings = conf.read("scratch")
+        for path, reason in ((regular_file, f"{regular_file} is not an object directory"),
+                             (broken_link, "missing-link-target"), (broken_link / "objects", str(broken_link))):
+            with self.subTest(path=path):
+                _ = alternates.write_text(f"{path}\n{missing}\n")
+                state = scratch.borrow_lifetime(source, scratch_settings=settings)
+                self.assertIsInstance(state, scratch.Unknown)
+                assert isinstance(state, scratch.Unknown)
+                self.assertIn(reason, state.reason)
+
     def test_missing_alternates_link_target_is_unreadable_borrow_evidence(self) -> None:
         source = self.copy("source")
         borrower = source.parent / "borrower"

@@ -13,9 +13,11 @@ Reviewed rows retain the production name recorded at the verdict.
 Unknown owner names remain unresolved.
 
 Run backfill-production [--list PATH] [--write] to resolve empty cells from recorded merge history.
-Run backfill-items [--list PATH] [--repo PATH] [--dry-run] to report proposed List links.
-Run backfill-items --write [--owner LIST=NAME] [--matches TSV] to link each row to its List item, mark a closed row with no item "before the List", and give an open row a new item.
-Run backfill-items --trial DIR --slices N to map each row to a List item or a new item without a write.
+Run backfill-items --dry-run [--list PATH] [--repo PATH] [--owner LIST=NAME] [--matches TSV] [--unsure TSV] for the open change plan.
+Run backfill-items --plan TSV --backup DIR with the same planning options to save the approved rows.
+Add --write to apply the approved rows. Use --restore DIR to undo their links.
+Run backfill-items --trial DIR --slices N for a historical match report.
+Run producer-move --from ID --to SHOWRUNNER to preview Producer changes. Add --write to save them.
 List writes hold the directory lock. Normal writes update metadata and commit only the list.
 """
 from __future__ import annotations
@@ -25,6 +27,7 @@ except FileNotFoundError:
     pass
 
 import argparse
+import base64
 import csv
 import fcntl
 import json
@@ -36,15 +39,16 @@ import subprocess
 import sys
 from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from enum import Enum
 from functools import cached_property
+from hashlib import sha256
 from importlib import import_module
 from pathlib import Path
-from typing import Literal, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, TypeVar, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -65,6 +69,9 @@ from scripts.production.production_doc import (
 )
 from scripts.review_links import image_store, review_events, review_later
 from scripts.agents import remote
+
+if TYPE_CHECKING:
+    from scripts.production import the_list
 
 TRAILER = "Change-Review"
 COVERS = f"{TRAILER}-Covers"
@@ -463,6 +470,18 @@ def _cells(line: str) -> list[str]:
     return [cell.strip() for cell in _BOUNDARY.split(line.strip())[1:-1]]
 
 
+def _missing_item_cell(columns: Sequence[str], count: int) -> bool:
+    return bool(columns and columns[-1] == ITEM and count == len(columns) - 1)
+
+
+def _table_cells(line: str, columns: Sequence[str]) -> list[str]:
+    """Read a row. A trailing Item cell can be empty and omitted."""
+    cells = _cells(line)
+    if _missing_item_cell(columns, len(cells)):
+        cells.append("")
+    return cells
+
+
 def row_id(row: str) -> str:
     """A written row's id, such as C24."""
     return _cells(row)[0]
@@ -619,6 +638,10 @@ class _ReadinessCommits:
                            + " The next successful write commits the list.")
 
 
+def _write_review_table(path: Path, text: str) -> None:
+    write_text_atomic(path, text)
+
+
 def _edit(path: Path, production: Path, day: date, write: Callable[[list[str]], Result],
           what: Callable[[Result], str], *, report_warning: Callable[[str], None] = _print_warning,
           publish: Callable[[Path, str], None] | None = None,
@@ -639,7 +662,7 @@ def _edit(path: Path, production: Path, day: date, write: Callable[[list[str]], 
             if lines != text.splitlines(keepends=True):
                 _sort(path, lines)
                 _stamp(path, lines, production, day)
-                (publish or write_text_atomic)(path, "".join(lines))
+                (publish or _write_review_table)(path, "".join(lines))
         subject = f"{_owner(path)} {what(result)}"
         if defer_commit is None:
             _commit([path], subject, report_warning=report_warning)
@@ -822,7 +845,7 @@ def _join_rows(path: Path, lines: list[str]) -> dict[str, list[dict[str, str]]]:
             raise ChangeReviewError(f"{path}: invalid {section} columns")
         rows: list[dict[str, str]] = []
         for line in lines[first:end]:
-            cells = _cells(line)
+            cells = _table_cells(line, columns)
             if len(cells) != len(columns) or not cells or not _number(cells[0]) or cells[0] in seen:
                 raise ChangeReviewError(f"{path}: invalid or repeated row {line.strip()}")
             seen.add(cells[0])
@@ -1059,7 +1082,7 @@ def _joined_row_files(names: change_routing.ListRowRemap, report: list[str]) -> 
             if URGENCY not in columns:
                 continue
             for index in range(first, end):
-                row = dict(zip(columns, _cells(lines[index])))
+                row = dict(zip(columns, _table_cells(lines[index], columns)))
                 if not any(prefix in row.get(URGENCY, "") for prefix in prefixes):
                     continue
                 before_rank = row[URGENCY]
@@ -1242,6 +1265,8 @@ def _add_column(path: Path, lines: list[str], section: str, name: str) -> None:
     header = first - 2
     for index in range(header, end):
         cell = f" {name} |" if index == header else " --- |" if index == header + 1 else " |"
+        if index >= first and columns[-1] == ITEM and _missing_item_cell(columns, len(_cells(lines[index]))):
+            cell = " |" + cell
         lines[index] = lines[index].rstrip("\r\n") + cell + "\n"
 
 
@@ -1298,13 +1323,26 @@ def _sort(path: Path, lines: list[str]) -> None:
     """Write the To review rows in the order `show` takes them."""
     columns, first, end = _table(path, lines, SECTION)
     rows = {_cells(line)[0]: line for line in lines[first:end]}
-    named = [dict(zip(columns, (_plain(cell) for cell in _cells(line)))) for line in lines[first:end]]
+    named = [dict(zip(columns, (_plain(cell) for cell in _table_cells(line, columns)))) for line in lines[first:end]]
     lines[first:end] = [rows[row["#"]] for row in ordered(named, path)]
 
 
 def _refuse_image_problem(change: PublicationChange, reason: str) -> None:
     """Refuse an image failure when the caller has no scan diagnostic handler."""
     raise ChangeReviewError(f"{change.checkpoint[:SHORT]}: {reason}")
+
+
+def _retired_unit_parent(producer: staff.StaffId, record: staff.StaffSnapshot) -> str | None:
+    """Return None without retirement evidence. Return an empty string if the evidence has no parent."""
+    member = record.rows_by_id.get(producer)
+    if member is not None and member.kind == "unit" and isinstance(member.worktree, staff.RemovedWorktree):
+        return str(member.parent.id) if isinstance(member.parent, staff.ReportsTo) else ""
+    receipt = record.retirement_cleanup.get(producer)
+    if isinstance(receipt, staff.RetiredUnitCopyCleanup):
+        return str(receipt.parent)
+    if isinstance(receipt, staff.RetirementCheckoutClaim):
+        return ""
+    return None
 
 
 def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day: date, merged: str, production: Path,
@@ -1331,10 +1369,18 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
     row_producers = [change.producer if isinstance(change, PublicationChange)
                      else producers[index] if producers else UnknownProducer() for index, change in enumerate(changes)]
 
-    identities = [str(unit_lookup.doc_owner(owner, record).id)
-                  if isinstance(change, PublicationChange)
-                  else str(producer) if isinstance(producer, str) else row_production(owner, record)
-                  for change, owner, producer in zip(changes, row_owners, row_producers)]
+    identities: list[str] = []
+    producer_cells: list[str] = []
+    for change, owner, producer in zip(changes, row_owners, row_producers):
+        retired_parent = _retired_unit_parent(producer, record) if isinstance(producer, str) else None
+        if isinstance(change, PublicationChange):
+            identity = str(unit_lookup.doc_owner(owner, record).id)
+        elif isinstance(producer, str) and retired_parent is None:
+            identity = str(producer)
+        else:
+            identity = retired_parent or row_production(owner, record)
+        identities.append(identity)
+        producer_cells.append(identity if retired_parent is not None else str(producer) if isinstance(producer, str) else "")
     unregistered: set[str] = set()
     pending_rows: list[str] = []
 
@@ -1400,7 +1446,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         rows = [_row(path, columns, {**dict.fromkeys(columns, ""),
                                      "#": f"C{number + offset}", "Change": _cell(items[index].change), "Merged": when,
                                      "On the Mac build": NOT_YET, CHECK: _cell(items[index].how()), URGENCY: _cell(rank),
-                                     KIND: "", PRODUCER: str(row_producers[index]) if isinstance(row_producers[index], str) else "",
+                                     KIND: "", PRODUCER: producer_cells[index],
                                      PRODUCTION: _cell(identities[index]),
                                      IMAGE: row_images[index], ADD_REQUEST: request_id})
                 for offset, index in enumerate(selected)]
@@ -1454,7 +1500,7 @@ def _bind_written_items(path: Path, text: str, rows: list[str], production: Path
             router = change_routing.StaffRouting(record, {}, sources=[])
             columns, first, end = _table(path, lines, SECTION)
             for index in range(first, end):
-                cells = dict(zip(columns, _cells(lines[index])))
+                cells = dict(zip(columns, _table_cells(lines[index], columns)))
                 if (number := cells.get("#", "")) not in numbers:
                     continue
                 key = f"{_owner(path)}/{number}"
@@ -1594,7 +1640,7 @@ def _held(columns: list[str], rows: list[str], changes: list[Visible], merged: s
     repeated rows written with 7 (C94-C99 of C74-C79)."""
     wanted = {item.change for item in changes}
     for line in rows:
-        row = dict(zip(columns, (_plain(cell) for cell in _cells(line))))
+        row = dict(zip(columns, (_plain(cell) for cell in _table_cells(line, columns))))
         found = _HASH.search(row.get("Merged", ""))
         if (found is not None and row.get("Change") in wanted
                 and (found[0].startswith(merged) or merged.startswith(found[0]))):
@@ -2191,7 +2237,7 @@ def _fill_column(path: Path, lines: list[str], section: str, column: str,
     at = columns.index(column)
     changed: set[str] = set()
     for index in range(first, end):
-        cells = _cells(lines[index])
+        cells = _table_cells(lines[index], columns)
         if cells[0] in values and at < len(cells) and not cells[at]:
             cells[at] = _cell(values[cells[0]])
             lines[index] = _join_cells(cells) + "\n"
@@ -2249,7 +2295,7 @@ class _ListItemsAPI(Protocol):
     def add_change_item(self, title: str, *, owner: staff.StaffId, review_key: str, source: str,
                         kind: str = ...) -> str: ...
 
-    def likely_type(self, title: str, commit_subjects: Iterable[str] = ()) -> str: ...
+    def likely_type(self, title: str, commit_subjects: Iterable[str] = ()) -> the_list.ItemType: ...
 
     def file_change_verdict_report(self, saved_identity: str, key: str, words: str, *, title: str
                                    ) -> investigation.ListDestination | investigation.NoListDestination: ...
@@ -2260,22 +2306,62 @@ class _ListItemsAPI(Protocol):
                                original_keys: Mapping[str, str],
                                locks: ExitStack | None) -> dict[Path, bytes]: ...
 
+    @property
+    def ItemType(self) -> type[the_list.ItemType]: ...
+
+    def change_item_records(self) -> dict[str, the_list.ScannedListRow]: ...
+
+    def lock_change_backfill(self) -> AbstractContextManager[None]: ...
+
+    def change_backfill_keeper(self) -> staff.StaffId: ...
+
+    def folder(self, keeper: staff.StaffId) -> Path: ...
+
+    def list_folder_identity(self, keeper: staff.StaffId) -> Path: ...
+
+    def reserve_change_backfill_numbers(self, keeper: staff.StaffId, count: int, occupied: Collection[str]) -> list[int]: ...
+
+    def change_backfill_routes(self, owners: Iterable[staff.StaffId], keeper: staff.StaffId,
+                               members: staff.StaffSnapshot) -> dict[staff.StaffId, the_list.ReportRoute]: ...
+
+    def prepare_change_backfill_item(self, number: int, title: str, owner: staff.StaffId, key: str,
+                                     kind: the_list.ItemType, source: str, route: the_list.ReportRoute
+                                     ) -> the_list.ListItem: ...
+
+    def change_backfill_item_text(self, item: the_list.ListItem) -> str: ...
+
+    def change_backfill_item_path(self, keeper: staff.StaffId, identity: str) -> Path: ...
+
+    def change_backfill_item_created(self, item: the_list.ListItem) -> str: ...
+
+    def change_backfill_link_stamp(self, item: the_list.ListItem, key: str) -> the_list.ChangeBackfillLinkStamp: ...
+
+    def change_backfill_reverse_text(self, row: the_list.ScannedListRow, keys: Sequence[str], source: str,
+                                     *, restore: bool) -> bytes: ...
+
+    def change_backfill_referenced_numbers(self, records: Iterable[the_list.ScannedListRow]) -> set[int]: ...
+
+    def mark_change_backfill_publication(self, keeper: staff.StaffId) -> None: ...
+
 
 def _list_items_api() -> _ListItemsAPI:
+    """Load the List module after the Review modules initialize."""
     return cast(_ListItemsAPI, cast(object, import_module("scripts.production.the_list")))
 
 
 class _ChangeItems:
     """Resolve List destinations for new rows and the backfill."""
 
-    def __init__(self, texts: dict[Path, str], *, include_aliases: bool = True) -> None:
+    def __init__(self, texts: dict[Path, str], *, include_aliases: bool = True,
+                 item_links: Callable[[], dict[str, tuple[str, ...]]] | None = None) -> None:
         self.texts: dict[Path, str] = texts
         self.include_aliases: bool = include_aliases
+        self.item_links: Callable[[], dict[str, tuple[str, ...]]] = _list_items_api().change_item_links if item_links is None else item_links
         self.messages: dict[tuple[tuple[Path, ...], str], tuple[Commit, ...]] = {}
 
     @cached_property
     def items(self) -> dict[str, tuple[str, ...]]:
-        return _list_items_api().change_item_links()
+        return self.item_links()
 
     @cached_property
     def links(self) -> dict[str, set[str]]:
@@ -2480,28 +2566,33 @@ def _write_tsv(path: Path, columns: Sequence[str], rows: Sequence[Mapping[str, s
         writer.writerows(rows)
 
 
-_FINAL_WORDS = re.compile(r"(superseded|obsolete|closed|agent check|retired|removed|this is obsolete|it works|duplicate)")
 BACKFILL_SOURCE = "change review backfill"
+_BACKFILL_OPEN_VERDICT = re.compile(
+    r"(?:(?:showrunner vet: )?return(?:ed|s)?"
+    + r"|not works?|not working|does not work|fails?|fault|defects?"
+    + r"|feedback|same feedback|i (?:just gave|gave|provided) feedback)\b"
+)
 
 
-def closed_verdict(verdict: str) -> bool:
-    """Check if a verdict ends the change, by the rule morty approved for List 753."""
-    plain = " ".join(verdict.split()).casefold()
-    if not plain or plain.startswith(("not works", "returned")):
+def _backfill_verdict_closes(row: dict[str, str]) -> bool:
+    verdict = " ".join(row.get("Verdict", "").casefold().split())
+    if _BACKFILL_OPEN_VERDICT.match(verdict):
         return False
-    return (verdict == WITHDRAWN or plain.startswith(("withdrawn", "works", "fine")) or lands(verdict)
-            or _FINAL_WORDS.match(plain) is not None)
+    slots = delivery_state.DeliverySlots(delivery_state.NoDelivery(), delivery_state.NoDelivery())
+    review_items = import_module("scripts.review_links.review_items")
+    change_state = cast(Callable[[dict[str, str], delivery_state.DeliverySlots], str], review_items.change_state)
+    return change_state(row, slots) == "Done"
 
 
 def _backfill_owner(path: Path, row: dict[str, str], router: change_routing.StaffRouting,
                     owners: Mapping[str, staff.StaffId]) -> staff.StaffId:
-    if (named := owners.get(_owner(path))) is not None:
-        return named
     routed = router.owner(row, path)
     if isinstance(routed, change_routing.StaffRoutedChange):
         return routed.unit_id
     if isinstance(routed, change_routing.ShowrunnerOwnChange) and isinstance(routed.showrunner_id, str):
         return routed.showrunner_id
+    if (named := owners.get(_owner(path))) is not None:
+        return named
     raise ChangeReviewError(f"{_owner(path)}/{row['#']}: no owner; give --owner {_owner(path)}=<name>")
 
 
@@ -2519,7 +2610,7 @@ def backfill_owners(values: Sequence[str], record: staff.StaffSnapshot) -> dict[
 
 def _before_list(row: dict[str, str], choice: _ItemChoice) -> bool:
     """A row with no List item and a closed verdict stays out of the List (nate, List 753)."""
-    return choice.source == BEFORE_LIST or not choice.identity and closed_verdict(row.get("Verdict", ""))
+    return choice.source == BEFORE_LIST or not choice.identity and _backfill_verdict_closes(row)
 
 
 def read_matches(path: Path) -> dict[str, str]:
@@ -2532,93 +2623,615 @@ def read_matches(path: Path) -> dict[str, str]:
                 continue
             if item != "new" and not _LIST_ITEM.fullmatch(item):
                 raise ChangeReviewError(f"{path}: {key}: write a List item such as L698, or new, not {item!r}")
-            matches[key] = item
+            if matches.setdefault(key, item) != item:
+                raise ChangeReviewError(f"{path}: {key}: two hand decisions name different items")
     return matches
 
 
 _LIST_ITEM = re.compile(r"L[1-9][0-9]*")
 
 
-def save_item_cells(path: Path, cells: Mapping[str, str], production: Path) -> None:
-    """Write the Item cell of many rows in both tables in one list write."""
-    def write(lines: list[str]) -> None:
-        for section in (SECTION, REVIEWED):
-            _add_column(path, lines, section, ITEM)
-            columns, first, end = _table(path, lines, section)
-            for index in range(first, end):
-                values = dict(zip(columns, _cells(lines[index])))
-                if (value := cells.get(values.get("#", ""))) is not None:
-                    lines[index] = _row(path, columns, {**values, ITEM: _cell(value)}) + "\n"
+def _unsure_changes(path: Path) -> frozenset[str]:
+    """Read the keys tagged unsure in the historical trial."""
+    with path.open(encoding="utf-8", newline="") as file:
+        return frozenset(row["key"].strip() for row in csv.DictReader(file, delimiter="\t")
+                         if (row.get("item") or "").strip().startswith("unsure "))
 
-    _ = _edit(path, production, today(), write, lambda _: f"save the Item of {len(cells)} rows")
+
+def _backfill_review_text(path: Path, original: str, cells: Mapping[str, str]) -> str:
+    """Set the Item cells for the selected rows."""
+    lines = original.splitlines(keepends=True)
+    for section in (SECTION, REVIEWED):
+        if not any(line.strip() == section for line in lines):
+            continue
+        columns, first, end = _table(path, lines, section)
+        selected = [(index, value) for index in range(first, end)
+                    if (value := cells.get(row_id(lines[index]))) is not None]
+        if not selected:
+            continue
+        if ITEM not in columns:
+            columns.append(ITEM)
+            for index, cell in ((first - 2, ITEM), (first - 1, "---")):
+                line = lines[index].rstrip("\r\n")
+                lines[index] = f"{line} {cell} |" + lines[index][len(line):]
+        column = columns.index(ITEM) + 1
+        for index, value in selected:
+            fragments = _BOUNDARY.split(lines[index])
+            if _missing_item_cell(columns, len(fragments) - 2):
+                fragments.insert(-1, "")
+            fragments[column] = f" {_cell(value)} "
+            lines[index] = "|".join(fragments)
+    return "".join(lines)
+
+
+class _BackfillRow(TypedDict):
+    key: str
+    action: Literal["link", "new item", "new item from unsure"]
+    item: str
+    type: str
+    title: str
+    row_identity: str
+
+
+_BACKFILL_COLUMNS = ("key", "action", "item", "type", "new item title", "row identity")
+
+
+class _ExistingBackfillItem(TypedDict):
+    kind: Literal["existing"]
+    keeper: str
+    created: str
+    reverse_present: bool
+    reverse_stamp: str
+
+
+class _NewBackfillItem(TypedDict):
+    kind: Literal["new"]
+    owner: str
+
+
+class _ApprovedBackfillRow(TypedDict):
+    preview: _BackfillRow
+    path: str
+    source_identity: str
+    previous_item: str
+    target: _ExistingBackfillItem | _NewBackfillItem
 
 
 @dataclass(frozen=True)
-class _NewChangeItem:
-    """A change row that gets a new open List item."""
+class _CurrentBackfillRow:
+    path: Path
+    fields: dict[str, str]
 
-    title: str
-    key: str
-    owner: staff.StaffId
-    kind: str
+    @property
+    def item(self) -> str:
+        return self.fields.get(ITEM, "")
+
+    @property
+    def closed(self) -> bool:
+        return self.item == BEFORE_LIST or _backfill_verdict_closes(self.fields)
+
+    @property
+    def identity(self) -> str:
+        return _backfill_identity({name: value for name, value in self.fields.items() if value and name != ITEM})
+
+    @property
+    def source_identity(self) -> str:
+        return _backfill_identity({name: self.fields.get(name, "") for name in ("Change", "Merged", ADD_REQUEST)})
 
 
-def write_items(paths: Sequence[Path], repo: Path, production: Path, owners: Mapping[str, staff.StaffId],
-                matches: Mapping[str, str]) -> list[str]:
-    """Link each change row to its List item, by the rules nate gave for List 753.
+def _backfill_identity(fields: Mapping[str, str]) -> str:
+    return sha256(json.dumps(dict(fields), sort_keys=True).encode()).hexdigest()
 
-    1. A row that a match names gets that item in its Item cell.
-    2. A row with no item and a closed verdict stays out of the List: its Item cell says "before the List".
-    3. A row with no item and no closed verdict gets a new open item, with the most likely type of its change.
-    A rerun changes nothing, because each row then names its item or "before the List".
-    Every row is planned, and every owner found, before the first write.
-    """
-    record = staff.snapshot()
-    snapshots = {path: review_snapshot(path) for path in paths}
-    links = _ChangeItems({path: snapshot.text for path, snapshot in snapshots.items()})
-    repos = _item_repositories(repo, snapshots, record)
+
+@dataclass(frozen=True)
+class _BackfillTables:
+    snapshots: dict[Path, ReviewListSnapshot]
+    rows: dict[str, _CurrentBackfillRow]
+    duplicates: frozenset[str]
+
+    def require_unique(self) -> None:
+        if self.duplicates:
+            key = min(self.duplicates)
+            raise ChangeReviewError(f"{key}: repeated review row ID")
+
+    def referenced_items(self, cells: Mapping[str, str]) -> set[str]:
+        return {cells.get(key, row.item) for key, row in self.rows.items()
+                if cells.get(key, row.item)} | {
+            row.get(ITEM, "") for path, snapshot in self.snapshots.items()
+            for row in (*snapshot.pending, *snapshot.reviewed) if f"{_owner(path)}/{row['#']}" in self.duplicates
+        }
+
+
+def _backfill_tables(paths: Collection[Path]) -> _BackfillTables:
+    snapshots: dict[Path, ReviewListSnapshot] = {}
+    rows: dict[str, _CurrentBackfillRow] = {}
+    duplicates: set[str] = set()
+    for path in paths:
+        if path.is_symlink():
+            raise ChangeReviewError(f"{path}: expected a regular review table")
+        snapshot = snapshots[path] = review_snapshot(path)
+        for fields in (*snapshot.pending, *snapshot.reviewed):
+            key = f"{_owner(path)}/{fields['#']}"
+            if key in rows:
+                duplicates.add(key)
+            rows[key] = _CurrentBackfillRow(path, fields)
+    return _BackfillTables(snapshots, rows, frozenset(duplicates))
+
+
+@dataclass(frozen=True)
+class _BackfillListRecords:
+    items: dict[str, the_list.ScannedListRow]
+    reverse: dict[str, set[str]]
+
+    @classmethod
+    def read(cls) -> _BackfillListRecords:
+        items = _list_items_api().change_item_records()
+        reverse: dict[str, set[str]] = {}
+        for identity, row in items.items():
+            for key in row.item.reviews:
+                reverse.setdefault(key, set()).add(identity)
+        return cls(items, reverse)
+
+
+def _plan_backfill(paths: Sequence[Path], repo: Path, owners: Mapping[str, staff.StaffId],
+                   matches: Mapping[str, str], unsure: Collection[str], record: staff.StaffSnapshot,
+                   *, selected: Collection[str] | None = None) -> list[_ApprovedBackfillRow]:
+    list_items = _list_items_api()
+    tables = _backfill_tables(paths)
+    tables.require_unique()
+    records = _BackfillListRecords.read()
+    links = _ChangeItems({path: snapshot.text for path, snapshot in tables.snapshots.items()},
+                         item_links=lambda: {identity: row.item.reviews for identity, row in records.items.items()})
+    repos = _item_repositories(repo, tables.snapshots, record)
     router = change_routing.StaffRouting(record, {}, sources=[])
-    counts: Counter[str] = Counter()
-    plans: list[tuple[Path, list[tuple[str, str | _NewChangeItem]]]] = []
-    for path, snapshot in snapshots.items():
-        plan: list[tuple[str, str | _NewChangeItem]] = []
-        for row in (*snapshot.pending, *snapshot.reviewed):
-            key = f"{_owner(path)}/{row['#']}"
-            choice = links.propose(path, row, repos)
-            if choice.source in ("saved Item", BEFORE_LIST):
-                counts["saved before"] += 1
-                continue
-            identity = choice.identity or (matched if (matched := matches.get(key, "new")) != "new" else "")
-            if identity and identity not in links.items:
+    rows: list[_ApprovedBackfillRow] = []
+    for key, current in tables.rows.items():
+        if (selected is not None and key not in selected or current.closed
+                or not re.fullmatch(r"C[1-9][0-9]*", current.fields["#"])):
+            continue
+        saved = current.item
+        named = matches.get(key, "")
+        held = key in unsure and not named
+        holders = records.reverse.get(key, set())
+        if saved and saved in holders:
+            continue
+        if saved or named or held:
+            identity = saved or (named if named != "new" else "")
+        else:
+            identity = links.propose(current.path, current.fields, repos).identity
+        if holders - {identity}:
+            raise ChangeReviewError(f"{key}: a different List item already holds this change")
+        target: _ExistingBackfillItem | _NewBackfillItem
+        preview: _BackfillRow
+        if identity:
+            item = records.items.get(identity)
+            if item is None:
                 raise ChangeReviewError(f"{key}: List item {identity} does not exist")
-            if identity:
-                counts["link"] += 1
-                plan.append((row["#"], identity))
-            elif closed_verdict(row.get("Verdict", "")):
-                counts[BEFORE_LIST] += 1
-                plan.append((row["#"], BEFORE_LIST))
+            target = {"kind": "existing", "keeper": item.keeper, "created": list_items.change_backfill_item_created(item.item),
+                      "reverse_present": key in item.item.reviews,
+                      "reverse_stamp": list_items.change_backfill_link_stamp(item.item, key).history}
+            preview = {"key": key, "action": "link", "item": identity, "type": "", "title": "",
+                       "row_identity": current.identity}
+        else:
+            title = _change_item_title(current.fields)
+            subjects = (commit.subject for commit in links.matching_commits(current.fields, repos))
+            kind = list_items.likely_type(title, subjects)
+            target = {"kind": "new", "owner": _backfill_owner(current.path, current.fields, router, owners)}
+            preview = {"key": key, "action": "new item from unsure" if held else "new item", "item": "",
+                       "type": kind.value, "title": title, "row_identity": current.identity}
+        rows.append({"preview": preview, "path": str(current.path), "source_identity": current.source_identity,
+                     "previous_item": saved, "target": target})
+    return rows
+
+
+def _backfill_tsv_row(row: _BackfillRow) -> tuple[str, ...]:
+    return row["key"], row["action"], row["item"], row["type"], row["title"], row["row_identity"]
+
+
+def _print_backfill(rows: Iterable[_BackfillRow]) -> None:
+    writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
+    writer.writerow(_BACKFILL_COLUMNS)
+    writer.writerows(map(_backfill_tsv_row, rows))
+
+
+def _read_backfill_plan(path: Path) -> dict[str, tuple[str, ...]]:
+    approved: dict[str, tuple[str, ...]] = {}
+    with path.open(encoding="utf-8", newline="") as stream:
+        reader = csv.reader(stream, delimiter="\t", strict=True)
+        if tuple(next(reader, ())) != _BACKFILL_COLUMNS:
+            raise ChangeReviewError(f"{path}: expected a backfill preview from --dry-run")
+        for cells in reader:
+            if len(cells) != len(_BACKFILL_COLUMNS) or not cells[0] or cells[0] in approved:
+                raise ChangeReviewError(f"{path}:{reader.line_num}: invalid or repeated backfill row")
+            approved[cells[0]] = tuple(cells)
+    return approved
+
+
+def _verify_backfill_plan(rows: Sequence[_ApprovedBackfillRow], approved: Mapping[str, tuple[str, ...]]) -> None:
+    current = {row["preview"]["key"]: _backfill_tsv_row(row["preview"]) for row in rows}
+    for key in approved.keys() | current.keys():
+        if approved.get(key) != current.get(key):
+            raise ChangeReviewError(f"{key}: the approved backfill row changed")
+
+
+class _BackfillSavedFile(TypedDict):
+    mode: int
+    contents: str
+
+
+class _BackfillBackup(TypedDict):
+    version: Literal[2]
+    state: str
+    reviews: str
+    keeper: str
+    source: str
+    rows: list[_ApprovedBackfillRow]
+    files: dict[str, _BackfillSavedFile]
+    git: dict[str, dict[str, str]]
+
+
+def _backfill_file_bytes(path: Path) -> bytes | None:
+    if path.is_symlink():
+        raise ChangeReviewError(f"{path}: expected a regular file")
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _review_git_state(paths: Sequence[Path]) -> dict[str, dict[str, str]]:
+    """Record the branch, HEAD and index entries for the review tables."""
+    state: dict[str, dict[str, str]] = {}
+    for folder in sorted({path.parent for path in paths}):
+        probe = subprocess.run(["git", "-C", str(folder), "rev-parse", "--show-toplevel"],
+                               capture_output=True, text=True, check=False)
+        if probe.returncode:
+            continue
+        root = Path(probe.stdout.strip())
+        names = [str(path.relative_to(root)) for path in paths if path.parent == folder]
+        head = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "-q", "HEAD"],
+                              capture_output=True, text=True, check=False).stdout.strip()
+        state[str(folder)] = {
+            "head": head,
+            "ref": _git(root, "symbolic-ref", "-q", "HEAD").strip() if not head else
+                   _git(root, "rev-parse", "--symbolic-full-name", "HEAD").strip(),
+            "index": _git(root, "ls-files", "--stage", "-z", "--", *names),
+            "head_files": _git(root, "ls-tree", "-z", head, "--", *names) if head else "",
+        }
+    return state
+
+
+def _save_backfill_backup(folder: Path, rows: list[_ApprovedBackfillRow]) -> None:
+    list_items = _list_items_api()
+    keeper = list_items.change_backfill_keeper()
+    table_paths = sorted({Path(row["path"]) for row in rows})
+    list_paths = {list_items.change_backfill_item_path(staff.StaffId(target["keeper"]), row["preview"]["item"])
+                  for row in rows if (target := row["target"])["kind"] == "existing"}
+    list_paths.update(list_items.folder(keeper) / name for name in (".next-number", ".list-allocation-only"))
+    files: dict[str, _BackfillSavedFile] = {}
+    for path in [*table_paths, *sorted(list_paths)]:
+        if (content := _backfill_file_bytes(path)) is not None:
+            files[str(path)] = {"mode": stat.S_IMODE(path.stat().st_mode), "contents": base64.b64encode(content).decode("ascii")}
+    backup: _BackfillBackup = {
+        "version": 2, "state": str(record_store.state_root().resolve()), "reviews": str(lists_directory().resolve()),
+        "keeper": keeper, "source": f"{BACKFILL_SOURCE} {uuid4().hex}", "rows": rows, "files": files,
+        "git": _review_git_state(table_paths),
+    }
+    folder.mkdir(mode=0o700)
+    write_text_atomic(folder / "backfill.json", json.dumps(backup, ensure_ascii=False), new_file_mode=0o600)
+
+
+def _read_backfill_backup(folder: Path) -> _BackfillBackup:
+    backup = cast(_BackfillBackup, json.loads((folder / "backfill.json").read_text(encoding="utf-8")))
+    if backup.get("version") != 2:
+        raise ChangeReviewError(f"{folder}: create a new backup from an approved preview")
+    if (backup["state"], backup["reviews"]) != (str(record_store.state_root().resolve()), str(lists_directory().resolve())):
+        raise ChangeReviewError("The backup belongs to another Review or List store.")
+    return backup
+
+
+class _ReservedBackfillItem(TypedDict):
+    identity: str
+    created: str
+    text: str
+
+
+class _BackfillJournal(TypedDict):
+    phase: Literal["list", "review", "applied", "restoring", "restored"]
+    new_items: dict[str, _ReservedBackfillItem]
+    restore_keys: list[str]
+    conflicts: dict[str, str]
+    removed: list[str]
+    retained: list[str]
+
+
+@dataclass(frozen=True)
+class _BackfillPair:
+    row: _ApprovedBackfillRow
+    identity: str
+    keeper: staff.StaffId
+    created: str
+
+    @property
+    def key(self) -> str:
+        return self.row["preview"]["key"]
+
+    @property
+    def path(self) -> Path:
+        return _list_items_api().change_backfill_item_path(self.keeper, self.identity)
+
+
+def _backfill_pairs(backup: _BackfillBackup, journal: _BackfillJournal) -> Iterator[_BackfillPair]:
+    for row in backup["rows"]:
+        target = row["target"]
+        if target["kind"] == "new":
+            item = journal["new_items"][row["preview"]["key"]]
+            yield _BackfillPair(row, item["identity"], staff.StaffId(backup["keeper"]), item["created"])
+        else:
+            yield _BackfillPair(row, row["preview"]["item"], staff.StaffId(target["keeper"]), target["created"])
+
+
+class _BackfillLinkState(Enum):
+    BEFORE = "before backfill"
+    APPLIED = "written by backfill"
+    CHANGED = "changed after backup"
+
+
+def _backfill_reverse_state(pair: _BackfillPair, records: _BackfillListRecords, source: str) -> _BackfillLinkState:
+    target = pair.row["target"]
+    item = records.items.get(pair.identity)
+    holders = records.reverse.get(pair.key, set())
+    if holders - {pair.identity}:
+        return _BackfillLinkState.CHANGED
+    if item is None:
+        return _BackfillLinkState.BEFORE if target["kind"] == "new" else _BackfillLinkState.CHANGED
+    list_items = _list_items_api()
+    if (list_items.change_backfill_item_created(item.item) != pair.created
+            or item.keeper != pair.keeper and
+            list_items.list_folder_identity(item.keeper) != list_items.list_folder_identity(pair.keeper)):
+        return _BackfillLinkState.CHANGED
+    stamp = list_items.change_backfill_link_stamp(item.item, pair.key)
+    linked = pair.key in item.item.reviews
+    if target["kind"] == "existing" and target["reverse_present"]:
+        return _BackfillLinkState.APPLIED if linked and stamp.history == target["reverse_stamp"] else _BackfillLinkState.CHANGED
+    if linked and stamp.linked_by == source:
+        return _BackfillLinkState.APPLIED
+    before_stamp = target["reverse_stamp"] if target["kind"] == "existing" else ""
+    return _BackfillLinkState.BEFORE if not linked and stamp.history == before_stamp else _BackfillLinkState.CHANGED
+
+
+def _backfill_current_row(row: _ApprovedBackfillRow, tables: _BackfillTables, *, restore: bool) -> _CurrentBackfillRow:
+    key = row["preview"]["key"]
+    current = tables.rows.get(key)
+    if current is None or current.path != Path(row["path"]):
+        raise ChangeReviewError(f"{key}: the review row is missing or moved")
+    if key in tables.duplicates:
+        raise ChangeReviewError(f"{key}: repeated review row ID")
+    if current.closed:
+        raise ChangeReviewError(f"{key}: the review row is closed")
+    same = (current.source_identity == row["source_identity"] if restore
+            else current.identity == row["preview"]["row_identity"])
+    if not same:
+        raise ChangeReviewError(f"{key}: the review row changed since preview")
+    return current
+
+
+def _new_backfill_journal(backup: _BackfillBackup, tables: _BackfillTables,
+                          records: _BackfillListRecords, keeper: staff.StaffId) -> _BackfillJournal:
+    new: list[_ApprovedBackfillRow] = []
+    for row in backup["rows"]:
+        current = _backfill_current_row(row, tables, restore=False)
+        preview = row["preview"]
+        key = preview["key"]
+        if current.item != row["previous_item"]:
+            raise ChangeReviewError(f"{key}: the Item cell changed after backup")
+        target = row["target"]
+        if target["kind"] == "new":
+            if records.reverse.get(key):
+                raise ChangeReviewError(f"{key}: a List item now holds this change")
+            new.append(row)
+        else:
+            pair = _BackfillPair(row, preview["item"], staff.StaffId(target["keeper"]), target["created"])
+            if _backfill_reverse_state(pair, records, backup["source"]) is _BackfillLinkState.CHANGED:
+                raise ChangeReviewError(f"{key}: the reverse link changed after backup")
+    members = staff.snapshot()
+    owners = {staff.StaffId(target["owner"]) for row in new if (target := row["target"])["kind"] == "new"}
+    list_items = _list_items_api()
+    routes = list_items.change_backfill_routes(owners, keeper, members)
+    numbers = list_items.reserve_change_backfill_numbers(keeper, len(new), records.items) if new else []
+    new_items: dict[str, _ReservedBackfillItem] = {}
+    for row, number in zip(new, numbers, strict=True):
+        preview = row["preview"]
+        target = row["target"]
+        assert target["kind"] == "new"
+        owner = staff.StaffId(target["owner"])
+        item = list_items.prepare_change_backfill_item(number, preview["title"], owner, preview["key"],
+                                                      list_items.ItemType(preview["type"]), backup["source"], routes[owner])
+        new_items[preview["key"]] = {"identity": item.id, "created": list_items.change_backfill_item_created(item),
+                                      "text": list_items.change_backfill_item_text(item)}
+    return {"phase": "list", "new_items": new_items, "restore_keys": [], "conflicts": {}, "removed": [], "retained": []}
+
+
+def _save_backfill_journal(path: Path, journal: _BackfillJournal) -> None:
+    write_text_atomic(path, json.dumps(journal, ensure_ascii=False), new_file_mode=0o600)
+
+
+def _publish_backfill_tables(tables: _BackfillTables, cells: Mapping[str, str]) -> None:
+    by_path: dict[Path, dict[str, str]] = {}
+    for key, item in cells.items():
+        row = tables.rows[key]
+        by_path.setdefault(row.path, {})[row.fields["#"]] = item
+    for path, changes in by_path.items():
+        current = path.read_bytes().decode()
+        updated = _backfill_review_text(path, current, changes)
+        if updated != current:
+            _write_review_table(path, updated)
+
+
+def _publish_backfill_list(updates: Mapping[Path, bytes | None]) -> None:
+    if updates:
+        with _publish_review_files(updates, next(iter(updates))):
+            pass
+
+
+def _write_backfill(backup: _BackfillBackup, journal_path: Path, tables: _BackfillTables) -> list[_BackfillRow]:
+    keeper = _list_items_api().change_backfill_keeper()
+    if keeper != backup["keeper"]:
+        raise ChangeReviewError("The List keeper changed after backup. Create a new backup.")
+    tables.require_unique()
+    records = _BackfillListRecords.read()
+    if journal_path.exists():
+        journal = cast(_BackfillJournal, json.loads(journal_path.read_text(encoding="utf-8")))
+    else:
+        journal = _new_backfill_journal(backup, tables, records, keeper)
+        _save_backfill_journal(journal_path, journal)
+    if journal["phase"] in ("restoring", "restored"):
+        raise ChangeReviewError("This backfill has a restore record. Create a new backup to write again.")
+    pairs = list(_backfill_pairs(backup, journal))
+    if journal["phase"] != "applied":
+        _finish_backfill(backup, journal_path, journal, tables, records, pairs)
+    return [{**pair.row["preview"], "item": pair.identity} for pair in pairs]
+
+
+def _finish_backfill(backup: _BackfillBackup, journal_path: Path, journal: _BackfillJournal,
+                     tables: _BackfillTables, records: _BackfillListRecords, pairs: Sequence[_BackfillPair]) -> None:
+    cells: dict[str, str] = {}
+    updates: dict[Path, bytes | None] = {}
+    links: dict[str, list[str]] = {}
+    list_items = _list_items_api()
+    source = backup["source"]
+    for pair in pairs:
+        current = _backfill_current_row(pair.row, tables, restore=False)
+        if current.item not in (pair.row["previous_item"], pair.identity):
+            raise ChangeReviewError(f"{pair.key}: the Item cell changed during backfill")
+        state = _backfill_reverse_state(pair, records, source)
+        if state is not _BackfillLinkState.APPLIED:
+            if state is _BackfillLinkState.CHANGED or journal["phase"] != "list":
+                raise ChangeReviewError(f"{pair.key}: the reverse link changed during backfill")
+            if pair.key in journal["new_items"]:
+                if _backfill_file_bytes(pair.path) is not None:
+                    raise ChangeReviewError(f"{pair.key}: {pair.identity} now holds a different List record")
+                updates[pair.path] = journal["new_items"][pair.key]["text"].encode()
             else:
-                counts["new open item"] += 1
-                title = _change_item_title(row)
-                subjects = [commit.subject for commit in links.matching_commits(row, repos)]
-                kind = _list_items_api().likely_type(title, subjects)
-                counts[f"new open {kind}"] += 1
-                plan.append((row["#"], _NewChangeItem(title, key, _backfill_owner(path, row, router, owners), kind)))
-        plans.append((path, plan))
-    report: list[str] = []
-    for path, plan in plans:
-        cells: dict[str, str] = {}
-        for number, target in plan:
-            if isinstance(target, _NewChangeItem):
-                cells[number] = _list_items_api().add_change_item(target.title, owner=target.owner,
-                                                                  review_key=target.key, source=BACKFILL_SOURCE,
-                                                                  kind=target.kind)
-                report.append(f"{target.key} | new open item | {cells[number]} | {target.kind}")
-            else:
-                cells[number] = target
-        if cells:
-            save_item_cells(path, cells, production)
-    return report + [f"{count} {name}" for name, count in sorted(counts.items())]
+                links.setdefault(pair.identity, []).append(pair.key)
+        if current.item != pair.identity:
+            cells[pair.key] = pair.identity
+    if journal["phase"] == "list":
+        for identity, keys in links.items():
+            row = records.items[identity]
+            updates[list_items.change_backfill_item_path(row.keeper, identity)] = list_items.change_backfill_reverse_text(
+                row, keys, source, restore=False)
+        if journal["new_items"]:
+            list_items.mark_change_backfill_publication(staff.StaffId(backup["keeper"]))
+        _publish_backfill_list(updates)
+        journal["phase"] = "review"
+        _save_backfill_journal(journal_path, journal)
+    _publish_backfill_tables(tables, cells)
+    journal["phase"] = "applied"
+    _save_backfill_journal(journal_path, journal)
+
+
+def _select_backfill_restore(pairs: Iterable[_BackfillPair], tables: _BackfillTables, records: _BackfillListRecords,
+                             backup: _BackfillBackup, journal: _BackfillJournal) -> dict[str, str]:
+    cells: dict[str, str] = {}
+    for pair in pairs:
+        saved = pair.row["previous_item"]
+        reverse = _backfill_reverse_state(pair, records, backup["source"])
+        try:
+            item = _backfill_current_row(pair.row, tables, restore=True).item
+        except ChangeReviewError as error:
+            current = tables.rows.get(pair.key)
+            forward_unwritten = (saved != pair.identity and journal["phase"] != "applied" and pair.key not in tables.duplicates
+                                and (current is None or current.item == saved))
+            if not forward_unwritten or reverse is _BackfillLinkState.CHANGED:
+                journal["conflicts"][pair.key] = str(error)
+                continue
+            item = saved
+        if reverse is _BackfillLinkState.CHANGED or (journal["phase"] in ("review", "applied")
+                                                     and reverse is not _BackfillLinkState.APPLIED):
+            journal["conflicts"][pair.key] = f"{pair.key}: the reverse link changed. Kept the pair."
+        elif item != pair.identity and (item != saved or journal["phase"] == "applied"):
+            journal["conflicts"][pair.key] = f"{pair.key}: the Item cell changed. Kept the pair."
+        else:
+            cells[pair.key] = saved
+    return cells
+
+
+def _restore_backfill_list(backup: _BackfillBackup, journal_path: Path, journal: _BackfillJournal,
+                           records: _BackfillListRecords, pairs: Sequence[_BackfillPair],
+                           cells: Mapping[str, str], referenced: Collection[str]) -> None:
+    list_items = _list_items_api()
+    edits: dict[str, list[str]] = {}
+    updates: dict[Path, bytes | None] = {}
+    journal["removed"] = [identity for identity in journal["removed"] if identity not in records.items]
+    journal["retained"] = []
+    for pair in pairs:
+        if pair.key not in cells or pair.identity not in records.items:
+            continue
+        new = journal["new_items"].get(pair.key)
+        if new is not None:
+            if pair.identity not in referenced and _backfill_file_bytes(pair.path) == new["text"].encode():
+                updates[pair.path] = None
+                journal["removed"].append(pair.identity)
+                continue
+            journal["retained"].append(pair.identity)
+        target = pair.row["target"]
+        if target["kind"] == "existing" and target["reverse_present"]:
+            continue
+        if _backfill_reverse_state(pair, records, backup["source"]) is _BackfillLinkState.APPLIED:
+            edits.setdefault(pair.identity, []).append(pair.key)
+    for identity, keys in edits.items():
+        row = records.items[identity]
+        path = list_items.change_backfill_item_path(row.keeper, identity)
+        updated = list_items.change_backfill_reverse_text(row, keys, backup["source"], restore=True)
+        if saved := backup["files"].get(str(path)):
+            original = base64.b64decode(saved["contents"])
+            if not original.endswith(b"\n") and updated == original + b"\n":
+                updated = original
+        updates[path] = updated
+    _save_backfill_journal(journal_path, journal)
+    _publish_backfill_list(updates)
+
+
+def _restore_backfill(backup: _BackfillBackup, journal_path: Path, tables: _BackfillTables) -> None:
+    if not journal_path.exists():
+        print("The backfill has no published links to restore.")
+        return
+    journal = cast(_BackfillJournal, json.loads(journal_path.read_text(encoding="utf-8")))
+    if journal["phase"] != "restored":
+        records = _BackfillListRecords.read()
+        pairs = list(_backfill_pairs(backup, journal))
+        if journal["phase"] == "restoring":
+            selected = set(journal["restore_keys"])
+            pairs = [pair for pair in pairs if pair.key in selected]
+        cells = _select_backfill_restore(pairs, tables, records, backup, journal)
+        referenced = tables.referenced_items(cells)
+        numbers = _list_items_api().change_backfill_referenced_numbers(records.items.values())
+        referenced.update(f"L{number}" for number in numbers)
+        journal["phase"] = "restoring"
+        journal["restore_keys"] = list(cells)
+        _save_backfill_journal(journal_path, journal)
+        _publish_backfill_tables(tables, {key: value for key, value in cells.items()
+                                         if key in tables.rows and tables.rows[key].item != value})
+        _restore_backfill_list(backup, journal_path, journal, records, pairs, cells, referenced)
+        journal["phase"] = "restored"
+        _save_backfill_journal(journal_path, journal)
+    for message in journal["conflicts"].values():
+        print(message, file=sys.stderr)
+    print(f"Restored {len(journal['restore_keys'])} pairs. Kept {len(journal['conflicts'])} conflicting pairs.")
+    print(f"Removed {len(journal['removed'])} new items. Kept {len(journal['retained'])} edited or referenced new items.")
+
+
+@contextmanager
+def _backfill_locks(paths: Sequence[Path], review_folder: Path) -> Generator[None]:
+    with ExitStack() as locks:
+        folders = {path.parent.resolve() for path in paths}
+        if review_folder.is_dir():
+            folders.add(review_folder.resolve())
+        for folder in sorted(folders):
+            _ = locks.enter_context(_list_directory_lock(folder))
+        _ = locks.enter_context(_list_items_api().lock_change_backfill())
+        yield
 
 
 def split_row_key(key: str) -> tuple[str, str] | None:
@@ -2791,13 +3404,13 @@ def _edit_write(path: Path, row: str, item: Visible | KeepRowText, image: str) -
     def write(lines: list[str]) -> str:
         nonlocal removed_image
         columns, index = _to_review(path, lines, row)
-        cells = dict(zip(columns, _cells(lines[index])))
+        cells = dict(zip(columns, _table_cells(lines[index], columns)))
         current_image = _plain(cells.get(IMAGE, ""))
         _require_row_image(image or current_image, row)
         resolved_image = _row_image(image or current_image, row)
         _add_column(path, lines, SECTION, IMAGE)
         columns, index = _to_review(path, lines, row)
-        cells = dict(zip(columns, _cells(lines[index])))
+        cells = dict(zip(columns, _table_cells(lines[index], columns)))
         if isinstance(item, Visible):
             cells.update({"Change": _cell(item.change), CHECK: _cell(item.how())})
         removed_image = current_image if current_image != resolved_image else ""
@@ -2828,7 +3441,7 @@ def mark_row(path: Path, row: str, now: datetime, production: Path) -> str:
     def write(lines: list[str]) -> str:
         _add_column(path, lines, SECTION, URGENCY)
         columns, index = _to_review(path, lines, row)
-        cells = dict(zip(columns, _cells(lines[index])))
+        cells = dict(zip(columns, _table_cells(lines[index], columns)))
         _, after = _rank({"#": row, URGENCY: _plain(cells.get(URGENCY, ""))})
         written = _row(path, columns, {**cells, URGENCY: _cell(urgency.cell(urgency.mark(now), after))})
         lines[index] = written + "\n"
@@ -2921,7 +3534,7 @@ def _write_linked_verdict(path: Path, lines: list[str], row: str, verdict: str,
         columns, first, end = _table(path, lines, section)
         index = next((index for index in range(first, end) if lines[index].startswith(f'| {row} |')), None)
         if index is not None:
-            cells = dict(zip(columns, _cells(lines.pop(index))))
+            cells = dict(zip(columns, _table_cells(lines.pop(index), columns)))
             break
     else:
         raise ChangeReviewError(f'{row} is no longer on the review list')
@@ -3004,11 +3617,11 @@ def _verdict_write(
             index = next((index for index in range(first, end) if lines[index].startswith(f"| {row} |")), None)
             if index is None:
                 raise ChangeReviewError(f"{row} is not on the list to review")
-            cells = dict(zip(reviewed, _cells(lines[index])))
+            cells = dict(zip(reviewed, _table_cells(lines[index], reviewed)))
             if cells.get("Verdict", "") == _cell(verdict):
                 return VerdictAlreadyRecorded(verdict, _plain(cells.get("Date", "")), row_merge(cells))
             return VerdictConflict(_plain(cells.get("Verdict", "")), _plain(cells.get("Date", "")))
-        cells = dict(zip(columns, _cells(lines.pop(index))))
+        cells = dict(zip(columns, _table_cells(lines.pop(index), columns)))
         image = _plain(cells.get(IMAGE, ""))
         if image and not cells.get(ITEM):
             removed_image = image
@@ -3079,7 +3692,7 @@ def withdraw_row(path: Path, row: str, words: str, stamp: datetime, production: 
             index = next((index for index in range(first, end) if lines[index].startswith(f"| {row} |")), None)
             if index is None:
                 continue
-            cells = dict(zip(columns, _cells(lines[index])))
+            cells = dict(zip(columns, _table_cells(lines[index], columns)))
             events = review_events.decode(_plain(cells.get("Review log", "")))
             previous = _plain(cells.get("Verdict", ""))
             if previous == WITHDRAWN:
@@ -3132,7 +3745,7 @@ def _row_locations(path: Path, lines: list[str], row: str,
         columns, first, end = _table(path, lines, section)
         for index in range(first, end):
             if lines[index].startswith(f"| {row} |"):
-                yield columns, index, dict(zip(columns, _cells(lines[index])))
+                yield columns, index, dict(zip(columns, _table_cells(lines[index], columns)))
 
 
 def _closed_withdrawal(path: Path, lines: list[str], row: str) -> tuple[int, dict[str, str]]:
@@ -3202,13 +3815,58 @@ def review_rows(path: Path) -> list[dict[str, str]]:
     return [*snapshot.pending, *snapshot.reviewed]
 
 
+def move_producer(previous: staff.StaffId, owner: staff.StaffId, *, write: bool) -> list[str]:
+    """Move matching Producer cells in every change-review list."""
+    folder = lists_directory().resolve()
+    if not folder.exists():
+        return []
+    report: list[str] = []
+    updates: dict[Path, list[str]] = {}
+    with _list_directory_lock(folder) if write else nullcontext():
+        paths = {review_list_source(path) for path in folder.iterdir() if path.match(PREFIX + "*.md")}
+        for path in sorted(paths):
+            if path.parent != folder:
+                raise ChangeReviewError(f"{path}: the review list is outside {folder}")
+            lines = path.read_bytes().decode("utf-8").splitlines(keepends=True)
+            for section in (SECTION, REVIEWED):
+                if not any(line.strip() == section for line in lines):
+                    continue
+                columns, first, end = _table(path, lines, section)
+                if PRODUCER not in columns:
+                    continue
+                producer = columns.index(PRODUCER) + 1
+                title = columns.index("Change") + 1
+                for index in range(first, end):
+                    cells = _BOUNDARY.split(lines[index])
+                    count = len(cells) - 2
+                    if count != len(columns) and not _missing_item_cell(columns, count):
+                        raise ChangeReviewError(f"{path}: {cells[1].strip()} has the wrong number of cells")
+                    if cells[producer].strip() != previous:
+                        continue
+                    words = " ".join(_plain(cells[title]).split())[:80]
+                    report.append(f"{path.name}  {cells[1].strip()}  {words}  {previous} -> {owner}")
+                    cells[producer] = cells[producer].replace(previous, owner, 1)
+                    lines[index] = "|".join(cells)
+                    updates[path] = lines
+        if write:
+            published: list[Path] = []
+            try:
+                for path, lines in updates.items():
+                    write_bytes_atomic(path, "".join(lines).encode("utf-8"))
+                    published.append(path)
+            finally:
+                if published:
+                    _commit(published, f"move Producer {previous} to {owner}")
+    return report
+
+
 def _review_table(path: Path, lines: list[str], section: str, *,
                   skipped_row: Callable[[str, ChangeReviewError], None] | None = None) -> list[dict[str, str]]:
     """Decode one review table and refuse rows with missing or extra cells."""
     columns, first, end = _table(path, lines, section)
     result: list[dict[str, str]] = []
     for line in lines[first:end]:
-        cells = _cells(line)
+        cells = _table_cells(line, columns)
         if len(cells) != len(columns):
             identity = cells[0] if cells else line.rstrip()
             error = ChangeReviewError(f"{path}: {identity} has the wrong number of cells")
@@ -3254,7 +3912,7 @@ def review_snapshot(path: Path, *, include_reviewed: bool = True, collect_owners
                 elif line.startswith("| ---"):
                     lines.append(line)
                 elif columns and line.startswith("| "):
-                    cells = _cells(line)
+                    cells = _table_cells(line, columns)
                     if len(cells) != len(columns):
                         lines.append(line)
                         continue
@@ -3305,7 +3963,7 @@ def _append_review_log(path: Path, lines: list[str], row: str, event: review_eve
         _add_column(path, lines, section, "Review log")
         columns, first, end = _table(path, lines, section)
         index = next(index for index in range(first, end) if lines[index].startswith(f"| {row} |"))
-        cells = dict(zip(columns, _cells(lines[index])))
+        cells = dict(zip(columns, _table_cells(lines[index], columns)))
         if legacy is None and before is None:
             append_row_review_log(cells, event)
         else:
@@ -3341,7 +3999,7 @@ def save_item_link(path: Path, row: str, identity: str, production: Path) -> Non
     def write(lines: list[str]) -> None:
         _add_column(path, lines, SECTION, ITEM)
         columns, index = _to_review(path, lines, row)
-        cells = dict(zip(columns, _cells(lines[index])))
+        cells = dict(zip(columns, _table_cells(lines[index], columns)))
         cells[ITEM] = _cell(identity)
         lines[index] = _row(path, columns, cells) + "\n"
 
@@ -3356,7 +4014,7 @@ def set_row_kind(path: Path, row: str, kind: str, production: Path) -> str:
     def write(lines: list[str]) -> str:
         _add_column(path, lines, SECTION, KIND)
         columns, index = _to_review(path, lines, row)
-        cells = dict(zip(columns, _cells(lines[index])))
+        cells = dict(zip(columns, _table_cells(lines[index], columns)))
         written = _row(path, columns, {**cells, KIND: kind})
         lines[index] = written + "\n"
         return written
@@ -4090,7 +4748,7 @@ def _changes(text: str) -> list[dict[str, str]]:
         if line.startswith("| # |"):
             columns = _cells(line)
         elif _NUMBER.match(line):
-            found.append(dict(zip(columns, map(_plain, _cells(line)))))
+            found.append(dict(zip(columns, map(_plain, _table_cells(line, columns)))))
     return found
 
 
@@ -4132,6 +4790,10 @@ class CommandLine(argparse.Namespace):
     dry_run: bool = False
     owner: list[str] | None = None
     matches: str = ""
+    unsure: str = ""
+    plan: str = ""
+    backup: str = ""
+    restore: str = ""
     trial: str = ""
     slices: int | None = None
 
@@ -4251,6 +4913,61 @@ def _rank_option(options: CommandLine, destination: Path) -> str:
                              review_list=Path(options.list) if options.list else None, selected_list_only=True)
         after = target.row if target.path.resolve() == destination.resolve() else f"{_owner(target.path)}/{target.row}"
     return urgency.cell(level, after)
+
+
+def _run_backfill_items(options: CommandLine) -> None:
+    selected = [Path(options.list).expanduser().absolute()] if options.list else []
+    folder = selected[0].parent if selected and not (options.backup or options.restore) else lists_directory()
+    paths = selected or sorted(folder.glob(f"{PREFIX}*.md"))
+    repo = Path(options.repo).expanduser().resolve()
+    if sum((options.dry_run, bool(options.trial), bool(options.restore), bool(options.backup))) > 1:
+        raise ChangeReviewError("backfill-items takes one of --dry-run, --trial, --backup or --restore")
+    if bool(options.trial) != (options.slices is not None):
+        raise ChangeReviewError("backfill-items takes --trial and --slices together")
+    if options.write and not options.backup:
+        raise ChangeReviewError("backfill-items --write needs --backup DIR")
+    if bool(options.plan) != bool(options.backup):
+        raise ChangeReviewError("backfill-items takes --plan TSV and --backup DIR together")
+    if options.write or options.restore:
+        if options.owner or options.matches or options.unsure:
+            raise ChangeReviewError("Set --owner, --matches and --unsure when you create the backup.")
+        saved = Path(options.restore or options.backup).expanduser()
+        backup = _read_backfill_backup(saved)
+        journal = saved / "publication.json"
+        with _backfill_locks(paths, folder):
+            paths = selected or sorted(folder.glob(f"{PREFIX}*.md"))
+            if options.restore:
+                references = set(paths) | set(folder.glob(f"{PREFIX}*.md"))
+                _restore_backfill(backup, journal, _backfill_tables(sorted(references)))
+            else:
+                approved = _read_backfill_plan(Path(options.plan).expanduser())
+                _verify_backfill_plan(backup["rows"], approved)
+                _print_backfill(_write_backfill(backup, journal, _backfill_tables(paths)))
+        return
+    if options.dry_run or options.backup:
+        record = staff.snapshot()
+        owners = backfill_owners(options.owner or (), record)
+        matches = read_matches(Path(options.matches).expanduser()) if options.matches else {}
+        unsure = _unsure_changes(Path(options.unsure).expanduser()) if options.unsure else frozenset[str]()
+        approved = _read_backfill_plan(Path(options.plan).expanduser()) if options.plan else None
+        with _backfill_locks(paths, folder) if options.backup else nullcontext():
+            if options.backup and not selected:
+                paths = sorted(folder.glob(f"{PREFIX}*.md"))
+            rows = _plan_backfill(paths, repo, owners, matches, unsure, record, selected=approved)
+            if approved is not None:
+                _verify_backfill_plan(rows, approved)
+                _save_backfill_backup(Path(options.backup).expanduser(), rows)
+        _print_backfill(row["preview"] for row in rows)
+        return
+    if options.owner or options.matches or options.unsure:
+        raise ChangeReviewError("Use --dry-run or --backup to plan with --owner, --matches or --unsure.")
+    if options.trial:
+        assert options.slices is not None
+        report = trial_items(paths, repo, Path(options.trial).expanduser(), options.slices)
+    else:
+        report = backfill_items(paths, repo)
+    for line in report:
+        print(line)
 
 
 def _backfill_targets(options: CommandLine) -> tuple[list[Path], list[Path]]:
@@ -4450,6 +5167,7 @@ ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
             "request_id"),
     "batch": ("file",),
     "join-lists": ("from_name", "to_name", "dry_run"),
+    "producer-move": ("from_name", "to_name", "write"),
     "edit": ("list", "production", "row", "change", "check", "see", "image", "output"),
     "show": ("list", "production", "row"),
     "mark-important": ("list", "production", "row"),
@@ -4461,7 +5179,7 @@ ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
     "list-path": ("production",),
     "showrunner": ("production",),
     "backfill-production": ("list", "write"),
-    "backfill-items": ("list", "repo", "dry_run", "write", "owner", "matches", "production", "trial", "slices"),
+    "backfill-items": ("list", "repo", "dry_run", "write", "owner", "matches", "production", "unsure", "plan", "backup", "restore", "trial", "slices"),
     "list-ready": ("repo", "production", "merge_branch", "list"),
     "live": ("repo", "production", "merge_branch", "list", "merged", "step"),
     "check": ("repo", "checkpoint", "previous", "merge_branch"),
@@ -4506,6 +5224,21 @@ def _run(options: CommandLine) -> int:
                 print(line)
         case "join-lists":
             for line in join_lists(options.from_name, options.to_name, dry_run=options.dry_run):
+                print(line)
+        case "producer-move":
+            try:
+                previous = staff.native_id(_words("from", options.from_name))
+            except staff.StaffRefused as error:
+                raise ChangeReviewError(str(error)) from error
+            target = _words("to", options.to_name)
+            record = staff.authority_snapshot()
+            if previous in record.rows_by_id:
+                raise ChangeReviewError(f"{previous}: --from needs a removed staff id.")
+            owners = [row for row in staff.active(record, "showrunner") if target in (row.id, row.name)
+                      and not isinstance(row.exited, staff.Exited) and row.id not in record.pending_retire]
+            if len(owners) != 1:
+                raise ChangeReviewError(f"{target}: --to needs a live showrunner.")
+            for line in move_producer(previous, owners[0].id, write=options.write):
                 print(line)
         case "edit":
             target = _row_option(options)
@@ -4580,24 +5313,8 @@ def _run(options: CommandLine) -> int:
                 for row, why in untraced.items():
                     print(f"  {row}: untraced, {why}")
         case "backfill-items":
-            paths = [Path(options.list).expanduser()] if options.list else sorted(lists_directory().glob(f"{PREFIX}*.md"))
-            repo = Path(options.repo).expanduser().resolve()
-            if not options.write and (options.owner or options.matches):
-                raise ChangeReviewError("backfill-items takes --owner and --matches only with --write")
-            if sum((options.write, options.dry_run, bool(options.trial))) > 1:
-                raise ChangeReviewError("backfill-items takes one of --write, --dry-run or --trial")
-            if bool(options.trial) != (options.slices is not None):
-                raise ChangeReviewError("backfill-items takes --trial and --slices together")
-            if options.trial:
-                lines = trial_items(paths, repo, Path(options.trial).expanduser(), cast(int, options.slices))
-            elif options.write:
-                matches = read_matches(Path(options.matches).expanduser()) if options.matches else {}
-                lines = write_items(paths, repo, production_doc(options.production),
-                                    backfill_owners(options.owner or (), staff.snapshot()), matches)
-            else:
-                lines = backfill_items(paths, repo)
-            for line in lines:
-                print(line)
+            _run_backfill_items(options)
+
         case "list-ready" | "live":
             selection = (CompletedStep(_words("merged", options.merged), _words("step", options.step))
                          if options.action == "live" else ReadinessScan())
@@ -4624,7 +5341,8 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     _ = parser.add_argument("action", choices=("check", "list-ready", "live", "add", "edit", "show", "verdict", "withdraw", "reopen", "correct-withdraw-who",
                                                    "mark-important", "set-kind", "list-path", "showrunner",
-                                                   "backfill-production", "backfill-items", "image", "batch", "join-lists"))
+                                                   "backfill-production", "backfill-items", "image", "batch", "join-lists",
+                                                   "producer-move"))
     _ = parser.add_argument("--repo", default=".")
     for name in ("checkpoint", "previous", "merge-branch", "list", "merged", "step", "change", "check", "see",
                  "row", "verdict", "reason", "at", "who", "validation", "production", "urgency", "due", "after", "kind", "image", "output", "file"):
@@ -4636,12 +5354,13 @@ def main(argv: list[str]) -> int:
     _ = parser.add_argument("--dry-run", action="store_true")
     _ = parser.add_argument("--hold", action="append")
     _ = parser.add_argument("--owner", action="append")
-    _ = parser.add_argument("--matches", default="")
+    for name in ("matches", "unsure", "plan", "backup", "restore"):
+        _ = parser.add_argument(f"--{name}", default="")
     _ = parser.add_argument("--trial", default="")
     _ = parser.add_argument("--slices", type=int)
     try:
         return _run(cast(CommandLine, parser.parse_args(argv)))
-    except (ChangeReviewError, OSError, Refusal, ValueError) as error:
+    except (ChangeReviewError, OSError, Refusal, ValueError, csv.Error) as error:
         print(error, file=sys.stderr)
         return 1
 

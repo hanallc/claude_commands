@@ -278,8 +278,8 @@ It releases the lock when no live claim remains.
 - The watcher reads the claims under `state.lock` and releases the lock before SSH.
   It checks activity once per host, using the recorded `remote_host` or the configured host for a process-bound claim.
   It updates or releases only the exact claim it read.
-- The startup probe saves the mirror root and the Mac's `IOPlatformUUID` with the exact claim.
-  The offload uses the same mirror root for the lease and run.
+- The startup probe saves the historical mirror root and the Mac's `IOPlatformUUID` with the exact claim.
+  The holder records the fixed checkout separately.
 - For early release, the watcher confirms that the owner ended and takes the lease for the saved mirror root.
   The remote check reads the Mac identity before it opens the fence.
   The watcher requires that identity to match the saved identity.
@@ -392,6 +392,7 @@ The local target also reads the `/build:hold` holds in force. An unreadable hold
 An SSH target also reads its block and one switch in its settings file: `offload` for a macOS target, `enabled` for another target.
 Only an explicit `off` counts. A missing `enabled.<machine>` key, an unusable value or an unreadable record counts as in use.
 A missing live settings file or a missing switch key reads the committed file, as the router does, so the committed `offload` value counts.
+If both the live and committed settings lack the switch, the settings check counts the target as in use without a warning.
 A block is a lease that a showrunner gives to one session. It does not count when its holder asks.
 `mac.locked` in `send.py` asks with its `sender=` value, so the block holder still reaches the user.
 For a Mac that is off on purpose, `send.py` prints `SKIPPED: the Mac is off on purpose (<reason>)` and exits 0.
@@ -533,9 +534,10 @@ The remote claim stays available for recovery until the runner confirms cleanup.
 
 - Declines print `mac_test: not running on the Mac (<reason>)`: `off`, `repo`, `linux_only`, `backoff`; claim `blocked`, `busy`, `state`; probe `unreachable` (with backoff), `disk`; then `copy`. The claim gates work; the probe has no process-count, load or power check: a Mac on battery runs tests. An app open on the Mac does not exclude a test.
 - The probe reads the hostname and free GiB against `free_floor_gib`, with no power or process check. Coordination records decide whether the Mac is held or busy.
-- `copies.remote_rsync` builds the refresh command for the configured mirror root.
+- The Mac holder leases `~/build/<repo>/mac` before source transfer.
+  `copies.remote_rsync` refreshes that checkout.
   It excludes `/.git`, `/target/`, ignored paths, and the metadata that copies.py owns.
-  The mirror's build output survives the refresh.
+  The checkout retains its build output.
 - The run uses one ssh call through `lint <verb>`.
   `mac_skip.<repo>` applies only to nextest's `-E` filter.
   `LINT_SWEEP_BUDGET_GIB` comes from `mac_budget_gib[.<repo>]`.
@@ -654,6 +656,8 @@ The remote claim stays available for recovery until the runner confirms cleanup.
 
 `test [<package>] --run-ignored only` runs only ignored tests on the selected target.
 It accepts repeated `--filter <name>` flags and `--features <list>`, but refuses `--test <name>`.
+Use `--gpu-tests only` for ignored tests in the Hana GPU groups.
+Use `--gpu-tests none` for ignored tests outside those groups.
 Omit the package to select named tests across two packages in one call.
 The call must match a test. Its filtered result never supplies a full package pass.
 Its saved-result key includes `--run-ignored only`.
@@ -811,7 +815,9 @@ The CI settings are `ci_repo=hanallc/hana`, `ci_variable=MACOS_CI`, `ci_workflow
 - Before CI either machine answers a test. A Mac pass writes a pass record marked `host=mac`, which every call but `--local` reuses.
 - A confirmed verdict survives an SSH failure. Reach and control checks require their own `rc=<n>` answer.
 - Tests run nothing on the Mac: stand-in `ssh`, `rsync`, `gh` on `PATH`, state under `MAC_TEST_STATE_DIR`, config under `MAC_TEST_CONFIG`. Tests set these variables for a checkout's scripts; installed scripts refuse to run with either set. A test reaching the footer sets `MAC_TEST_STATE_DIR` too.
-- The Mac stores its mirrors under `mirror_root`. The floor sweep can also remove Cargo output under `~/build`. It keeps the source checkouts and their target links. The Mac writes step records. Natedev writes call records.
+- The Mac stores offload source in the fixed checkout under `~/build`.
+  The floor sweep can remove Cargo output from the checkout.
+  The Mac writes step records. Natedev writes call records.
 - Each Mac floor removal that frees space writes one `sweep_trim` row with the `floor take` cause. A whole output removal has the `whole` extent, or `partial` when an entry failed; a trim of a recent repository has `partial`.
 - The claim files live on natedev. Process-bound claims expire when their owner ends. Remote claims require release.
   The watcher releases a kept claim when its saved mirror is empty and its exact fence settles, or when the Mac idle rule permits release.
@@ -842,8 +848,8 @@ A remote result ends the step without a local confirmation run.
 CI checks platform differences.
 `--local` selects tests that require Linux.
 
-A repository claim protects its mirror and build output from concurrent runs of that repository.
-Different repositories can share the Mac because their mirrors and build output differ.
+A repository claim protects the checkout and build output from concurrent runs of that repository.
+Different repositories can share the Mac because they use separate checkouts and output.
 The leftover check uses the same repository scope because it stops matching processes.
 
 The CI block prevents local offload from competing with CI on the Mac.
@@ -858,7 +864,7 @@ A new non-copy job can preempt that copy to preserve normal routing priority.
 All block writers hold their coordination lock.
 The footer reads the block file directly, without a lock, GitHub request, or message.
 
-## Registered remote mirrors
+## Fixed Mac checkouts and historical mirrors
 
 `OffloadRequest` requires the copy owner and holder session.
 It also carries the repository scope.
@@ -866,7 +872,23 @@ It also carries the repository scope.
 `request_mirror` uses this supplied session without another lookup.
 Busy refusals can name the unit director's session.
 
-`offload.py` requests Mac mirrors through `copies.py`.
+Offload, probe recovery, and hand-made runs use the `hold-offload-folder` action before they copy source.
+The coordinator keeps the preclaim lease that excludes historical claim cleanup.
+
+Remove the four historical Mac mirrors once from natedev.
+Start removal after this change is live on natedev and the Mac.
+Wait until all coordinators that started before this change have ended.
+A Part 2 coordinator can still copy hand-made and probe recovery source to the old root.
+
+1. Select the exact `RemoteMirror` registrations from `copies.remote_mirrors()`.
+   Match the Mac host and the paths for `bevy_brp`, `cargo-liner`, `hana`, and `.claude` below `mirror_root`.
+2. Enter `copies.remote_lease(mirror)` for each selected registration.
+3. Read `copies.read_remote_registration(copies.remote_record_path(mirror))` again while you hold the lease.
+4. Skip the mirror if the registration is missing or changed.
+5. Call `copies.remove_remote_mirror(mirror)` while you hold the lease.
+
+A busy or unreachable mirror keeps its registration for a second run.
+
 Each SSH target permits one claim per repository.
 Native Mac and mac-linux work share this limit.
 The reader keeps the saved file and fence for each old numbered claim.
@@ -975,8 +997,7 @@ Floor rows require manual review. The removal command refuses those rows.
 If another process holds the floor lock, the service skips the sweep.
 Each key stays excluded until a new probe reads enough space for its disk floor.
 The evidence worker reads disk space and saved mirror processes in one SSH command per Mac probe cycle.
-The same command reports setup for each required mirror.
-Each step requires a successful setup result for its mirror.
+The worker validates `mirror_root` once per cycle when an eligible step needs it for claim cleanup.
 The worker reads local claims before and after SSH.
 If another process holds the claim lock, the worker skips the reading and retries on the next cycle.
 It attaches process evidence only to claims that match the records from before SSH.
@@ -1035,12 +1056,8 @@ Both forms use the same repository budget.
 The trim keeps the output if another process holds the shared lease.
 The trim restores the shared lease before the caller measures the remaining output.
 Mirror removal and recovery of an interrupted removal also require the exclusive lease.
-Hand-made Mac commands take the same lease before copying and again before running.
+Hand-made Mac commands keep the fixed checkout holder through execution and confirm the stop before clearance.
 The Mac queue uses the resolved working directory on the Mac to select the lease.
-The queued probe uses one deadline for all mirror waits.
-The probe reads an existing mirror marker before it starts the setup helper.
-The probe caps setup waits at half the admission waiting pass interval.
-The SSH limit adds that wait to the configured probe timeout.
 The numbered copy takes the lease before allocation and holds it through release.
 Copy readers also pass the lease descriptor to child processes.
 A shared holder waits only for an exclusive sweep and reports the bounded wait.
@@ -1080,6 +1097,9 @@ Every claim and command still checks AWS spending rules.
 ### Queue claim handoff
 
 Converted callers request placement before they claim a provider scope.
+`admission_client.py place-step` takes the checkout move lock in shared mode.
+It restarts Python with the lock held before it imports the placement code.
+It releases the lock before it requests placement from the service.
 `place-step --once` writes an `Assignment` or `LocalPlacementGranted` file.
 A wait retains the episode, original queue time, run place, and priority.
 Token readiness reports remain separate from fixed placement constraints.

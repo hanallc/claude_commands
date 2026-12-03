@@ -16,10 +16,9 @@ from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import BinaryIO, ClassVar, Literal, cast, final, override
+from typing import BinaryIO, ClassVar, Concatenate, Literal, NotRequired, TypedDict, cast, final, override
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
@@ -67,6 +66,51 @@ LAYOUT_PROOF_FONT = '<style>html:root,body .page-owner{font-family:"Noto Sans",s
 
 def without_scripts(markup: str) -> str:
     return re.sub(r'<script\b[^>]*>.*?</script>', '', markup, flags=re.DOTALL)
+
+
+class FixtureCardFields(TypedDict):
+    parked: bool
+    visibility: the_list.WaitingForAnswer | the_list.QuestionAttention
+    unread_answers: frozenset[the_list.UnreadAnswerId]
+    schedule: list_page.DisplayedSchedule
+    mark: list_page.TopPriorityMark
+    linked_records: Mapping[tuple[Path, int], list_page.ListRecord]
+    links: list_page.ListLinks
+    change_keys: NotRequired[frozenset[str]]
+    change_read: NotRequired[str]
+
+
+def rows_with_fixture_cards[**P](
+    render: Callable[Concatenate[list_page.ListRecord, staff_names.StaffNames, datetime, int, str,
+                                 list_page.ReviewDisplay, P], str],
+) -> Callable[Concatenate[list_page.ListRecord, staff_names.StaffNames, datetime, int, str,
+                          list_page.ReviewDisplay, P], str]:
+    """Put card details in rows for tests that supply their own HTTP responses."""
+    def render_row(entry: list_page.ListRecord, names: staff_names.StaffNames, today: datetime, index: int,
+                   secret: str, reviews: list_page.ReviewDisplay, /, *args: P.args, **kwargs: P.kwargs) -> str:
+        row = render(entry, names, today, index, secret, reviews, *args, **kwargs)
+        # Use the same row data for the card, including deferred review links.
+        fields = cast(FixtureCardFields, cast(object, kwargs))
+        item = entry.item
+        links = fields["links"]
+        schedule = fields["schedule"]
+        parking_label = list_page.field_html("parked_until", item.parked_until, today, names) if fields["parked"] else ""
+        body = list_page.details(
+            entry, today, secret, reviews, names, fields["visibility"], fields["unread_answers"],
+            parking_label=parking_label, schedule=schedule, mark=fields["mark"],
+            progress=list_page.item_progress(item, names, schedule),
+            routing=list_page.list_routing(names.members, conf.read("review_links")),
+            linked_items=list_page.linked_items_html(entry, fields["linked_records"], secret, links,
+                                                   list_page.ItemSequence.of(item, links)),
+            change_keys=fields.get("change_keys", frozenset()), change_read=fields.get("change_read", ""), links=links,
+        )
+        revision = list_page.detail_revision(item, body, secret)
+        start, end, _ = row.rpartition("</td></tr></tbody>")
+        assert end
+        start = re.sub(r'data-detail-revision="[^"]+"', f'data-detail-revision="{revision}"', start, count=1)
+        return start + body + end
+
+    return render_row
 
 
 # List 1088: the linked items table shows only the date of each fixture ETA.
@@ -271,7 +315,7 @@ class ListPageFixture(unittest.TestCase):
                             query: str = "") -> bytes:
         """Build row and card fixtures for the tests that supply their own responses."""
         with (self._card_fixture_lock,
-              patch.object(list_page, "item_rows", new=partial(list_page.item_rows, embedded_detail=True))):
+              patch.object(list_page, "item_rows", new=rows_with_fixture_cards(list_page.item_rows))):
             return list_page.render(root, include_counts=include_counts, defer_counts=defer_counts,
                                     status=status, review_records=review_records, query=query)
 
@@ -298,6 +342,13 @@ class ListPageFixture(unittest.TestCase):
         results: list[object] = []
         complete = threading.Event()
         clock_due = threading.Event()
+        refresh_trace: list[str] = []
+        warm_once = studio_cache.StudioPageCache._warm_once  # pyright: ignore[reportPrivateUsage]
+
+        def warm_clock(cache: studio_cache.StudioPageCache) -> None:
+            if clock_due.is_set():
+                warm_once(cache)
+
         case = self
         probe = r'''<script>
 (async()=>{
@@ -418,6 +469,15 @@ class ListPageFixture(unittest.TestCase):
 
         class Handler(serve.ReviewLinksHandler):
             @override
+            def studio_response(self, page: studio_cache.StudioPage, delivery: bool, *, conditional: bool) -> None:
+                previous = page.previous.etag if isinstance(page.previous, studio_cache.PreviousStudioRender) else ""
+                refresh_trace.append(
+                    f"{self.path} requested {self.headers.get('If-None-Match')} "
+                    + f"delta {self.headers.get(studio_page.DELTA_HEADER)}. Current {page.etag}. Previous {previous}."
+                )
+                super().studio_response(page, delivery, conditional=conditional)
+
+            @override
             def send_encoded_response(self, status: int, content: bytes, content_type: str,
                                       headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
                 if (self.path == studio_page.PAGE_PATH and content_type.startswith("text/html")
@@ -464,7 +524,10 @@ class ListPageFixture(unittest.TestCase):
         with (patch.object(serve, "ReviewLinksHandler", Handler),
               patch.object(serve, "loaded_module_stamps", return_value={}),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(serve.ReviewLinksServer, "list_review_version", return_value=""),
               patch.object(list_page, "recover_pending"),
+              # The fixture controls when the background worker publishes a clock refresh.
+              patch.object(studio_cache.StudioPageCache, "_warm_once", warm_clock),
               patch.object(studio_cache, "clock_seconds", side_effect=lambda: 0.0 if clock_due.is_set() else 3600.0),
               started_review_server(("127.0.0.1", 0), self.root / "reviews") as server):
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
@@ -484,7 +547,7 @@ class ListPageFixture(unittest.TestCase):
             finally:
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
-        self.assertEqual(results, [[]])
+        self.assertEqual(results, [[]], "\n".join(refresh_trace))
         self.assertEqual(the_list.load(MORTY.id, "L12").title, "Edit the kept Studio row")
 
     @classmethod
@@ -1591,10 +1654,17 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
   control.form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   control.click();
  };
- const linkedItem=()=>dialog.querySelector('[data-list-item]');
- const openLinked=async number=>{
+ const readyLinkedItem=async()=>{
+  let item;
+  await ready(()=>{
+   item=dialog.querySelector('[data-list-linked-overlay] [data-list-item]');
+   return dialog.open && recordDetails(item)?.querySelector('.list-panel');
+  },'the loaded detail of the linked item');
+  return item;
+ };
+ const openLinked=number=>{
   recordDetails(row(number)).querySelector('[data-list-linked-card]').click();
-  await ready(()=>recordDetails(linkedItem())?.querySelector('.list-panel'),'the loaded detail of the linked item');
+  return readyLinkedItem();
  };
  const openChange=async number=>{
   await ready(()=>change(number),'the loaded detail of C'+number);
@@ -2089,6 +2159,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
         environment.update({"CONF_DIR": str(config), "CHANGE_REVIEW_DIR": str(changes),
             "SHOWRUNNER_STATE_DIR": str(self.root / "state"), "STAFF_FILE": str(self.root / "staff.json"),
+            "XDG_STATE_HOME": str(self.root / "xdg-state"),
             "USER_ZONE": "America/New_York", "REVIEW_LINKS_ROOT": str(self.root / "reviews")})
         _ = cast(object, self.enterContext(patch.dict(os.environ, environment, clear=True)))
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [

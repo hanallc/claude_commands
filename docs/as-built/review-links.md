@@ -238,6 +238,7 @@ If the dialog cannot confirm the save, **Retry** sends the original submitted fi
 A retry of a filed Scheduled draft returns the same List number.
 
 The List colors Owner, Producer, supporting unit names, staff names in log sources, and showrunner names in the count strip.
+If a stored unit value is a staff ID, the List shows the staff name when the snapshot has that row.
 The Producer filter, table headers, and narrow card label use the producer color.
 The log colors Producer and Unit labels. The Go box colors the role phrase.
 The status colors Producer in Producer answering. The waiting note and Go box color staff names.
@@ -934,6 +935,10 @@ Only a Question filed through the dialog appears as a Response after an answer.
 The Response uses the Question's existing key, owner, exchanges and log.
 The Question stays in its native store during the complete exchange.
 Proposals show `<owner>/P<n>` and efficiencies show `<owner>/E<n>`, where the owner is the production's showrunner.
+Proposal filing stores the proposer's staff ID.
+Review resolves a legacy proposer name to a staff ID when exactly one live staff row has that name.
+Review keeps the stored reference when there is no match or more than one match.
+The recorded production still controls routing.
 The table columns are Id, Type, Owner, Item, State and Age.
 One row can open its card in place.
 `record_table.py` supplies the table styles, filters, sorting and open-row controls for Review and The List.
@@ -1012,6 +1017,14 @@ The refresh keeps the open form when its body has the same version as the new in
 If the body request or index reports a missing item, the browser closes the card and shows the missing item notice.
 The Show chips replace the right count text.
 All includes active Review records and open For you actions.
+The Review build also retains the records that open List items need for their details.
+The build uses the saved Review keys to read those records from their existing stores.
+The build records the same notice as the full reader when a linked record has a read error.
+The build uses the full reader's order to select a record when more than one file has the same key.
+List detail uses the retained records from the current snapshot.
+Changes to these records alone keep the browser index version.
+A List handoff refresh reads the current List links and updates the retained records.
+The Review build watches the source files and updates the records when a source changes.
 Old completed Change and Investigation links open the saved result or history.
 The filters-hide notice clears when the current filters include the item.
 Older Changes and Questions pages clear save notices when the item leaves the pending set.
@@ -1141,6 +1154,8 @@ A Bug includes structured page sections and visible text from when the dialog op
 Other types include the same page data when Send requests a pending screenshot or the screenshot is unavailable.
 The Review card shows this evidence under **Page data**.
 A Bug also includes the page title, address, filters, and render time.
+The **Address** row shows one line with an ellipsis when the address is too long.
+The cell tooltip and the Send request contain the full address.
 The dialog shows Error lines and Script errors when the page has errors.
 
 The `new_item.*` keys and `page_capture.max_active` in `config/review_links.conf` set the New item limits.
@@ -1155,7 +1170,8 @@ The console unavailable view omits the owner controls and the dialog.
 Review and Accounts reuse gzip bytes for an unchanged page with its current owner control.
 A Bug with a screenshot also includes the viewport.
 A new draft selects the page's default assignee when one is available.
-Under **Where it goes**, **Change** opens the assignee menu at the end of the route.
+**Where it goes** shows one arrow from **You** to the assignment.
+**Change** opens the assignee menu at the end of the route.
 **None** is first, followed by the page role when there is one.
 Press **Enter** to apply the focused choice and close the assignee menu.
 **Other studio personnel** opens a chip list of the available studio personnel in alphabetical order.
@@ -1172,12 +1188,15 @@ The choices open above **Change** if there is more room above and they cannot fi
 Scroll the menu or chip list to reach any choices that do not fit.
 Select **None** to send the item to the producer without an assignee.
 The route ends with **bob assigns it** when bob is the producer.
-**Where it goes** shows only the route, with no sentence below it.
+The route has no sentence below it.
 A Bug or Enhancement shows **Mockup** below the route, with **Mockup first** selected and **No mockup**.
 With **Mockup first**, the hint says **You get a picture on the Mockups page before any build.**
 The filed words end with the mockup choice, so the List record and the producer and owner notices carry it.
 `/new_item` files **Mockup first** for a Bug or Enhancement unless nate's words say "no mockup".
-The text box always shows at least three lines.
+The text box has room for at least three lines.
+When the window shows **Mockup**, the text box stays below it.
+In a short window, the body scrolls as one area.
+**Cancel** and **Send** stay at the bottom of the window.
 The screenshot thumbnail is 104 pixels high, so the whole window fits a 1440 by 900 browser window without a scroll.
 Before you choose a producer, the route ends with **The producer assigns it**.
 The producer notice says **You assign it.**
@@ -1611,7 +1630,10 @@ A progress record stores the initiator, cause, target, start time, and member or
 Each member result keeps the requested account. An unknown account shows as moving in the Now line.
 A move stops all its members before it starts any of them.
 The writer marks each member **stopped** when its stop ends, and **moved** when it is live on the target (List 1078).
-The bar shows moved, stopped and stopping members; the count line adds "N stopped" while members wait to start.
+A member stays **moved** if the move proved it live and a later check reports unknown liveness.
+Proof of an early exit still records a failure.
+The bar shows moved, stopped and stopping members.
+The count line shows "1 starts" or "N start" while stopped members wait to start.
 One Now line names the members that stop; a second names the stopped members that start on the target.
 While a move runs, the page reads every `accounts_move_refresh_seconds`, 2 at the start, in `config/review_links.conf`.
 The Next line names the next unit and gives the number of other units that wait.
@@ -1630,27 +1652,30 @@ The note uses `move.stuck_seconds` in `config/shutdown.conf`.
 The note uses "task" when the command does not identify the type of task.
 Each refresh adds or removes the card and replaces the dialog history, also while the dialog is open.
 The page preserves open move details that still exist.
-The writer saves the current batch with each result and saves the full batch at the end.
+The writer saves the current batch with each result and marks the full batch ended in its final write.
 The page offers retry when the member is off the target account and no operation holds it.
 The page uses the board's local session read to check the account, including sessions outside counted roles.
 The Accounts POST accepts one failed member from one saved batch.
 The server starts the standard hand move command in a detached process.
 The command handles the row lock, queue and wait limit.
-The failure line and retry response use the same rule for these messages.
+The failure line gives one of these details when it applies.
 
-- `Another move is in progress. Try again when it ends.`
+- `Another move is in progress.`
 - `<unit> has no saved session.`
-- `Another task held its row. Try again when it ends.`
-- `The move ended before it reached this row. Try again.`
-- `The retry did not start. Try again.`
+- `Another task held its row.`
+- `The move ended before it reached this row.`
 
 A move whose process ended without a result shows each unfinished member as failed with the move-ended text.
 A held or move-ended staff member shows `moved` with `at a later start` when its row later starts on the target.
+The page can recover a failed Claude result after the writer marks the batch ended.
+It can also recover the result when it proves the writer process is gone.
+The page checks that the same process generation runs the session in the full destination folder.
+For other failures it saves a plain `moved` result with the recorded duration.
 
 The progress record keeps the diagnostic for the move.
 The server logs one diagnostic line to stderr when it refuses a retry or fails to start it.
 The browser accepts a retry only when the HTTP response succeeds and its state is `saved`.
-A malformed retry or any other response uses the third message.
+A malformed retry or any other response shows `The retry did not start. Try again.`
 A second retry starts another hand move.
 A hand move to the account the member already uses reports "already on" and stops no process.
 The server keeps the last good page, its completion time, its render times, and its data revision under one lock.
@@ -1691,10 +1716,15 @@ The account swatch column is between **account** and **left**.
 Hover over an account name to see the email from its login record.
 When the record has no usable email, the title says **No email in the login record**.
 **left** shows the weekly percent left with one decimal place (List 605).
-The readings are whole numbers. Between two readings, the cell subtracts the **used / hour** rate for the time since the value last changed.
+The readings are whole numbers. Between two readings, **left** estimates usage from the calculated rate and the time since the last change.
+**left** uses the calculated rate even when **used / hour** shows a dash.
 It subtracts at most 0.9, so it never shows the next whole reading early, and the next reading corrects it by less than one point.
 With no rate or no current reading, the cell shows the whole reading, such as `60.0%`. The **left** sort uses the shown value.
-**Fable left** follows **left** and shows the cached weekly Fable percent for Claude accounts, as a whole number.
+**Fable left** follows **left** and shows the weekly Fable percent for Claude accounts.
+It uses the same estimate as **left**, with a rate from saved Fable readings that share the current reading's reset time.
+It shows one decimal place when the reset time is known and the current window gives a rate.
+Otherwise, it shows the cached whole percent, such as `42%`.
+The sort and move dialog use the shown percent.
 It is empty for Codex accounts. It shows a dash for a Claude account when the cache has no current Fable window.
 The cell is dim, at 40% opacity, when the account's weekly **left** is `accounts_fable_dim_left_percent` or less (List 1055).
 The key is in `config/review_links.conf` and starts at 1. The dim cell's title names the limit.
@@ -1703,6 +1733,12 @@ At desktop widths, the Accounts card can extend to the right of the main column.
 The **role** and **credits** cells can wrap to keep **enabled** visible.
 On a phone, the table scrolls inside the card.
 The **empty at** forecast uses the **left** percentage color from the same row.
+**used / hour** and **empty at** show dashes on an idle account.
+The values return when a reading is in or after the start second of the earliest session still running on the account.
+Standalone Codex processes count when the page can verify their process and account.
+Loaded Codex daemon threads count as running. If the daemon gives no load time, the page uses the first live observation.
+An unreadable daemon response preserves the recorded start. A successful response removes the start when the thread is absent.
+The page counts sessions in all Codex homes for the same login.
 After **next**, **weekly reset** shows the weekly reset time.
 A running account uses green. This includes a Claude account with an unassigned session.
 Claude accounts with weekly quota left use green. Codex accounts use green when current quota or enabled credits permit work.
@@ -1926,7 +1962,12 @@ If the current state is unavailable, the row shows the last confirmed state.
 If a refresh removes an open item, its row closes.
 
 `/console/studio.html` reads the numbered List records when it renders.
-The live console keeps the rendered page and its gzip copy for each query (`studio_cache.py`).
+The live console keeps rendered pages and their gzip copies for up to 8 queries (`studio_cache.py`).
+This limit includes the start query, which stays in the cache.
+When the cache is full, a new query drops the query with the oldest read among the other queries without an active render.
+The cache can exceed the limit while renders run.
+When a render ends, the cache drops eligible queries until it reaches the limit or only protected queries remain.
+A later read of the dropped query renders a new page.
 Each render has an ETag in the HTML and the response headers.
 The first refresh reads a full page and retains its rows and ETag for later refreshes.
 An unchanged refresh sends that ETag and receives `304 Not Modified` with an empty body.
@@ -1940,14 +1981,15 @@ It also includes the list markup outside the rows, including the status, filters
 The comparison ignores the random title request and its signature.
 Studio builds the new list from the delta and the retained rows, then applies it through the full refresh path.
 The server sends the full page if the delta is unavailable or the request has no eligible ETag.
-Requests for a delivery or version card still read the full response.
+Requests for a delivery still read the full response.
+Studio reads individual item details with the `detail=1` query.
 A read gets the kept page while each of these stays the same:
 - every file and folder that the render opened for reading or listed, by its file stamp before the read;
 - the staff snapshot, the user zone, the saved theme and the version of the published Review records.
   A Review rebuild with no change keeps its version, so the kept page stays current.
 A Python audit hook records the file stamps on the render thread.
 Otherwise the read renders again, so a read after a write shows the write.
-Two reads of one query share one render.
+Reads of a retained query share one render.
 The page has no age limit for a read.
 A background worker keeps the start query (no filters) and each query read in the last `studio_cache_warm_minutes` warm:
 - At live console start, it renders the start query before the first read. A fixture server renders only the queries it reads.
@@ -3562,6 +3604,7 @@ One staff id receives one message if it serves both roles.
 The server resolves each recipient to its current session at each try.
 The send uses `delivery_tries` and `delivery_pause_seconds` from `config/review_links.conf`.
 An answer message gives the verdict and any feedback.
+**Send Feedback** asks the recipients to show the user a new picture unless the feedback asks them to skip it.
 For a current picture it also gives the image links, the title, the look-for points, the subject, and the delete command.
 The question message also includes the title and the look-for points.
 For a removed picture it gives the picture id.
@@ -3682,11 +3725,12 @@ Tabs show each showrunner and its waiting count.
 `scripts/production/change_routing.py` owns the routing rule for the page, the status line, and `/next`.
 Each row stores one fixed staff id in the `Producer` cell.
 The cell stores no name.
+If the staff snapshot identifies a new row's producer as a retired unit, the row uses the Production showrunner's ID.
 The router reads the name and parent ids from the staff record at use.
 A unit producer belongs to its current staff showrunner.
 A showrunner producer belongs to that showrunner.
 An empty Producer cell belongs to the list's showrunner.
-A rename or a removed worktree does not change the producer id.
+A rename leaves the Producer cell as saved.
 An unknown id or a broken parent chain belongs to `unrouted`.
 The page shows its note under the change.
 The router prints the note and change id to stderr.
@@ -3694,7 +3738,8 @@ A verdict on an unrouted row saves without sending a message or recording a deli
 An unrouted row offers no question control.
 The server refuses its question submissions without saving.
 The Production cell supplies no tab or message recipient.
-The router alerts the configured showrunner about each new unrouted row and reason only within the real change-review folder.
+The console server logs each unrouted row and sends no alert: `serve.main` sets `change_routing.UnroutedAlertPolicy.LOG_ONLY` before it starts.
+A command outside the server alerts the configured showrunner about each new unrouted row and reason only within the real change-review folder.
 The list's resolved parent must equal `change_routing.configured_lists_directory().resolve()`.
 The `lists_directory` setting names this folder.
 `CHANGE_REVIEW_DIR` is a test override for the reader folder.
@@ -3730,7 +3775,7 @@ A missing document reference in the source list does not block a row with an ava
 An unrouted row retains verdict controls when its list's staff showrunner has an available document.
 In that case, its owner remains unrouted and receives no message.
 
-`merge_checkpoint` and `gate` call `change_review.list_ready` to store each checkpoint unit's Producer ID.
+`merge_checkpoint` and `gate` call `change_review.list_ready` to add checkpoint changes with their Producer IDs.
 A row covers a text-matched change when its merge contains that checkpoint or its merge is unknown.
 A row of another merge covers a checkpoint that its merge brought, with any words.
 An approved Mockups page answer for the line's picture covers the line, and no row is added.
@@ -4182,6 +4227,8 @@ List 707. nate can paste an image into a words box. The image goes with the word
 - Title, filter and search fields take no image. The New item window keeps its own image upload.
 - `pasted_image.py` holds the one shared script. `serve.owned_document` adds it to each owned console page.
 - A paste posts the image to `/console/pasted-image`. The server requires the same origin, checks the type and size against the New item limits, and checks the data with ImageMagick.
+- ImageMagick sets a limit of 8192 pixels for width and height and 32 MP for area.
+  It allows 28 bytes per pixel at the area limit for each of the memory and map limits. It disables the disk cache.
 - The server saves the image once as `<first 20 digest characters>.<type>` in `pasted/` under the Review attachment root.
 - The box gets one `Image: <path>` line at the cursor, and a preview row shows under the box. Each send path carries the line with the words, so the assignee reads the path.
 - A GET of `/console/pasted-image?name=<file>` serves the image for the preview.
@@ -4251,20 +4298,33 @@ The page adds bottom scroll space and scroll padding from the top of the stack t
 A linked Review card reduces its height by the same amount.
 The card body scrolls when it has enough space between the header and footer.
 The full card scrolls when the body cannot fit between them.
-A link in the New version loaded notice opens its List item inside the notice, under its row.
-The item shows whole, down to its buttons, with no scroll bar of its own.
-While an item is open, the notice has no height limit, and the console page moves down below it.
-The page scrolls to show the item down to its buttons, and it keeps the row of the item in view.
-A click on another row opens that item under its row.
-Escape, Close or the Clear button of the row closes the item. The item also closes when its row goes away.
-The item frame does not move in the page, because a move loads its page again. The flex order puts it under its row.
-A held action on a List item from the New version loaded notice hides the item and its notice row when the Undo toast appears.
-Unpark, Unschedule and the priority buttons do not hide them.
-The notice hides when no row stays visible.
-Undo or a failed save shows the item and its row again.
-A confirmed save closes the item and clears its row, as the row's Clear button does.
-Closing the List item from the notice hides its frame while a save finishes.
-Close and Escape both return focus to the notice link.
+Delivered appears between Builds and Disks. Morty owns the page.
+It reads the List rows named by uncleared changes in the version record.
+It sorts the rows by the last transition into Delivered.
+The rows show the Studio type icon, item number, title and delivery time.
+Each time shows the day and time in the user zone, including today.
+The time column has one width and aligns the text to the right.
+The header shows the total and new counts.
+It shows a count with the Studio icon and color for each type with rows.
+The counts follow the Studio type order.
+The console news record supplies the sparkle marks for the page and its new rows.
+The navigation hides its mark while Delivered is open.
+Delivered records the displayed keys after the focused page shows the rows.
+The navigation reads the current version record for the Delivered mark.
+Click the Studio chevron, item number or row to open or hide the List item.
+The chevron points down when the item is open and right when it is closed.
+Works, Close item, Not fixed, Mark read and Park hide the open item during Undo.
+The chevron shows the held item as collapsed and blocks clicks on its row.
+Undo restores the same open item and its draft.
+After the save, the row can open the item again.
+Delivered keeps a closed Not fixed frame until delivery ends and shows a notice if delivery fails.
+The console frame keeps List and linked Review drafts if Clear lets Delivered reload.
+An open related item reads its own row and answers on refresh.
+Clear and Clear all use the shared card hold and the version record's clear endpoint.
+They hide the selected rows during Undo. Undo restores the rows and the open item.
+The server checks the clear form before it accepts a hold.
+After a restart, the server releases that hold if the revision still matches.
+When the server confirms a Clear, Delivered removes the rows and updates the counts before refresh.
 The server releases an accepted hold when its timer expires, even after a reload.
 The page removes the scroll space from frames that close or when no toast is visible.
 The toast uses the console colors.

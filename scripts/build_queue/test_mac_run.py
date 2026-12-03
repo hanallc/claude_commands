@@ -402,7 +402,7 @@ sys.exit(71)
         assert isinstance(saved, claim_state.MacRepositoryIdentity)
         self.assertEqual(saved.mirror_name, "checkout")
         mac_test.write_json(held.path, {**held.record, "proc_start": "ended"})
-        ran = self.root / offload.remote_mirror(eligibility.KnownRepository(saved.mirror_name, saved.key))
+        ran = self.root / mirror_root / saved.mirror_name
         other = self.root / mirror_root / ".claude"
         ran.mkdir(parents=True)
         other.mkdir()
@@ -467,7 +467,8 @@ sys.exit(71)
                 mock.patch.object(offload, "check_leftovers", return_value=offload.LeftoversEnded()) as check, \
                 redirect_stderr(diagnostic):
             build_targets.cleanup_refused_claims(target, args, session=NoOwningSession())
-        check.assert_called_once_with(config, "second", offload.ALL_MIRRORS, "mac", 1)
+        folder = offload.fixed_folder_record(claim_state.ClaimIdentity("second", "wait", "attempt"), "mac", "second")
+        check.assert_called_once_with(config, "second", offload.ALL_MIRRORS, "mac", 1, saved_folder=folder)
         self.assertIn(str(lease), diagnostic.getvalue())
         self.assertEqual(first.read_bytes(), before)
         self.assertFalse(second.exists())
@@ -707,7 +708,9 @@ sys.exit(71)
             check.assert_not_called()
             self.assertEqual(path.read_bytes(), before)
             build_targets.cleanup_refused_claims(target, args, session=NoOwningSession())
-        check.assert_called_once_with(connection, "fixture-mac", offload.ALL_MIRRORS, "mac", 1)
+        folder = offload.fixed_folder_record(claim_state.ClaimIdentity("old", "old-episode", "old-attempt"),
+                                            "mac", path.stem)
+        check.assert_called_once_with(connection, "fixture-mac", offload.ALL_MIRRORS, "mac", 1, saved_folder=folder)
         self.assertEqual(claim_state.read_claims(self.paths), ())
 
     def test_legacy_wait_claim_retires_under_the_new_execution_lease(self) -> None:
@@ -1742,7 +1745,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                                           conf.settings("offload=on\nlinux_only..claude=\nlinux_only.metadata=\n"), False)
         with mock.patch.object(eligibility, "read_target_settings", return_value=target_settings):
             for checkout in (self.checkout, self.repo, separate):
-                with self.subTest(checkout=checkout.name):
+                with self.subTest(checkout=checkout.name), self.private_claims(f"history-{checkout.name}"):
                     local_origin = checkout == self.checkout
                     git = ["git", "-C", str(checkout), "remote"]
                     _ = subprocess.run([*git, "set-url", "origin", str(self.repo)] if local_origin
@@ -1773,8 +1776,9 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                                               offload.PassedOnMac)
                         key = controller.attempt_evidence.repository_key
                         assert isinstance(key, str)
-                        command = offload.remote_test_command(config, request,
-                            eligibility.KnownRepository(saved.mirror_name, saved.key), history_key=key)
+                        remote_repository = eligibility.KnownRepository(saved.mirror_name, saved.key)
+                        with self.hold_fixed_folder(controller, config, request, remote_repository):
+                            command = offload.remote_test_command(config, request, remote_repository, history_key=key)
                     remote_key, = (word.removeprefix("BUILDLOG_REPO_IDENTITY=") for word in shlex.split(command)
                                    if word.startswith("BUILDLOG_REPO_IDENTITY="))
                     self.assertTrue(step_estimator.history_matches_repository({"repo_identity": remote_key}, queue_repository))

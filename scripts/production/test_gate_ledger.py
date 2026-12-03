@@ -549,7 +549,7 @@ class MergeGateLedgerTests(MergeGateFixture):
         self.assertEqual(record["tree"], tree)
         self.assertEqual(record["failed_modules"], ["hooks/test_first.py"])
         notice.assert_called_once()
-        self.assertEqual(notice.call_args.args[:2], ("quiet", f"merge-gate-nightly:{tree}"))
+        self.assertEqual(notice.call_args.args[:2], ("quiet", f"gate-nightly:{tree}"))
         message = cast(str, notice.call_args.args[2])
         self.assertIn("hooks/test_first.py", message)
         self.assertNotIn(str(checkout), message)
@@ -655,7 +655,7 @@ class MergeGateLedgerTests(MergeGateFixture):
         send.assert_called_once()
         arguments = send.call_args
         assert arguments is not None
-        self.assertEqual(arguments.args[:2], ("quiet", "merge-gate-nightly:fixture-tree"))
+        self.assertEqual(arguments.args[:2], ("quiet", "gate-nightly:fixture-tree"))
         self.assertIn("hooks/test_first.py", cast(str, arguments.args[2]))
         self.assertIn("could not tell quiet: offline", output.getvalue())
 

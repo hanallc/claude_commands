@@ -1216,10 +1216,10 @@ class ProcessUseTests(SweepCase):
 
 
 class ReclamationTests(SweepCase):
-    def guard(self, root: Path) -> removal_guard.RemovalGuard:
+    def guard(self, root: Path, *, repo: str = "repo") -> removal_guard.RemovalGuard:
         self.declare_output_root(root)
         return removal_guard.read(build_top=root, mount_reader=lambda: (Path("/"), root),
-                                  names=removal_guard.KnownNames(frozenset({"repo"}), frozenset({"unit"})))
+                                  names=removal_guard.KnownNames(frozenset({repo}), frozenset({"unit"})))
 
     def candidate(self, name: str, mtime: float) -> Path:
         folder = self.output_root / "repo" / "unit" / name
@@ -1230,6 +1230,21 @@ class ReclamationTests(SweepCase):
     def approve(self, plan: removal_guard.RemovalList, guard: removal_guard.RemovalGuard) -> str:
         with mock.patch.object(sweep, "form_folder_use", return_value=""):
             return self.apply_review(plan, guard)
+
+    def test_sweep_lists_claude_output_under_the_build_layout(self) -> None:
+        legacy = self.output_root / "cargo"
+        legacy.mkdir()
+        repo = self.output_root / "claude"
+        candidate = repo / "unit" / "gone"
+        _ = write(candidate / "output")
+        guard = self.guard(self.output_root, repo="claude")
+        plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
+        printed = io.StringIO()
+        with mock.patch.object(sweep, "form_folder_use", return_value=""), redirect_stdout(printed):
+            sweep.assess_form_folders(guard, plan)
+        self.assertIn(f"review {legacy}: legacy build folder", printed.getvalue())
+        self.assertNotIn(f"review {repo}: legacy build folder", printed.getvalue())
+        self.assertEqual(list(plan.rows), [legacy, candidate])
 
     def test_review_orders_whole_folders_by_last_use(self) -> None:
         now = time.time()
@@ -7701,6 +7716,7 @@ def git(*args: str, cwd: Path) -> None:
 NO_MAC_CLAIMS: frozenset[str] = frozenset()
 NO_BUSY_MAC_MIRRORS: frozenset[Path] = frozenset()
 NO_MAC_OPEN_FILES: tuple[tuple[str, int, str], ...] = ()
+IDLE_MAC_OUTPUTS = sweep.MacOutputProcessUses(frozenset(), frozenset(), frozenset())
 
 
 class MacCullTests(SweepCase):
@@ -7781,6 +7797,8 @@ class MacCullTests(SweepCase):
         outcome = self.cull(lambda _: int(not older.exists()))
         self.assertFalse(older.exists())
         self.assertEqual(self.removal_rows(), [(str(tree.parent), "floor take", "partial", outcome.removed)])
+        roots = frozenset({str(tree.parent)})
+        self.assertEqual(self.process_reads, [roots, roots])
 
     def test_floor_removes_kept_remote_claim_output_only_after_idle_release(self) -> None:
         from scripts.copies.remote_test_support import warm_claim_servers
@@ -8016,17 +8034,21 @@ class MacCullTests(SweepCase):
         remaining = unit(tree, "deps", "newer", DEMO, now)
         _ = write_config_fixture(conf.path("mac_test"), "# range: 5e-324..\nmac_budget_gib.sample=0.00001\n")
         lease = floor_claims.mirror_lock_path(tree.parents[1])
+        mirror_leases = sweep.mac_floor_mirror_leases
         with lease.open("a+") as running:
             started = False
 
-            def free(_: str) -> int:
+            @contextmanager
+            def start_run(mirrors: set[Path]) -> Generator[bool]:
                 nonlocal started
                 if not older.exists() and not started:
                     fcntl.flock(running, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     started = True
-                return 0
+                with mirror_leases(mirrors) as acquired:
+                    yield acquired
 
-            outcome = self.cull(free)
+            with mock.patch.object(sweep, "mac_floor_mirror_leases", side_effect=start_run):
+                outcome = self.cull(lambda _: 0)
         self.assertEqual(outcome.status, 0)
         self.assertTrue(started)
         self.assertFalse(older.exists())
@@ -8045,18 +8067,15 @@ class MacCullTests(SweepCase):
         args.pid, args.worktree, args.what = os.getpid(), str(tree.parents[1]), "unit tests"
         record_path = state.claims / repository.claim_file
 
-        def free(_: str) -> int:
+        def read_claims() -> floor_claims.ClaimSnapshot:
             if not older.exists() and not record_path.exists():
                 with redirect_stdout(io.StringIO()):
                     self.assertEqual(mac_test.command_claim(args, state, watch_claim=False, mac_repository=repository), 0)
-            return 0
-
-        def read_claims() -> floor_claims.ClaimSnapshot:
             repositories = frozenset(claim.scope.name for claim in claim_state.read_claims(state)
                                      if isinstance(claim.scope, claim_state.RepositoryScope))
             return floor_claims.ClaimSnapshot(repositories)
 
-        outcome = self.cull(free, claims=read_claims)
+        outcome = self.cull(lambda _: 0, claims=read_claims)
         self.assertEqual(outcome.status, 0)
         self.assertFalse(older.exists())
         self.assertTrue(record_path.is_file())
@@ -8066,13 +8085,55 @@ class MacCullTests(SweepCase):
     def test_reaching_the_floor_succeeds_with_a_repository_over_budget(self) -> None:
         now = time.time()
         tree, older = self.output("sample", now - 4 * DAY)
-        remaining = unit(tree, "deps", "newer", DEMO, now)
-        _ = write_config_fixture(conf.path("mac_test"), "# range: 5e-324..\nmac_budget_gib.sample=0.00001\n")
-        outcome = self.cull(lambda _: int(not older.exists()))
+        changed = write(tree / "deps" / "changed.rmeta")
+        os.utime(changed, (now - DAY, now - DAY))
+        remaining = write(tree / "deps" / "remaining.rmeta", 4096)
+        budget = SIZE // 2
+        _ = write_config_fixture(conf.path("mac_test"), f"# range: 5e-324..\nmac_budget_gib.sample={budget / GIB}\n")
+        group_unchanged = sweep.group_unchanged
+
+        def unchanged(group: sweep.Group) -> bool:
+            return str(changed) not in group.entries and group_unchanged(group)
+
+        with mock.patch.object(sweep, "group_unchanged", side_effect=unchanged) as checked:
+            outcome = self.cull(lambda _: int(not older.exists()))
+        self.assertEqual(checked.call_count, 2)
         self.assertEqual(outcome.after, 1)
         self.assertEqual(outcome.status, 0)
         self.assertFalse(older.exists())
+        self.assertTrue(changed.is_file())
         self.assertTrue(remaining.is_file())
+
+    def test_last_floor_batch_reaches_the_floor_and_keeps_protected_output(self) -> None:
+        tree, payload = self.output("sample", time.time() - DAY)
+        protected = write(tree.parent / "notes")
+        _ = write_config_fixture(conf.path("mac_test"), "# range: 5e-324..\nmac_budget_gib.sample=0.00001\n")
+        mirror = self.mirror()
+        claims = floor_claims.ClaimSnapshot(NO_MAC_CLAIMS)
+        settings = sweep.MacCullSettings(conf.read("mac_test"), 48 * 3600)
+        policy = sweep.MacFloor((str(mirror),), claims, mirror, cull=settings)
+        output = io.StringIO()
+
+        def free_space(_home: str) -> int:
+            return int(not payload.exists())
+
+        with (mock.patch.object(sweep, "free_bytes", side_effect=free_space) as free,
+              mock.patch.object(floor_claims, "read_claims", return_value=claims),
+              mock.patch.object(sweep, "read_mac_output_uses", return_value=IDLE_MAC_OUTPUTS),
+              mock.patch.object(sweep, "notify_floor_problem"),
+              mock.patch.object(sweep, "print", create=True, wraps=print) as printed,
+              redirect_stdout(output)):
+            self.assertEqual(sweep.hold_floor(1, False, policy=policy), 0)
+
+        self.assertFalse(payload.exists())
+        self.assertTrue(protected.is_file())
+        self.assertEqual(free.call_count, 5)
+        (row,) = self.trim_rows()
+        summary = (f"lint sweep: removed_bytes={row['bytes_freed']} free_before_bytes=0 "
+                   "free_after_bytes=1 busy_targets_skipped=0 dry_run=false")
+        self.assertEqual(output.getvalue().splitlines(), [summary])
+        # Check the print calls that hold_floor captures as well as the summary.
+        printed.assert_called_once_with(summary)
 
     def test_removing_a_group_does_not_renew_the_repository_age(self) -> None:
         now = time.time()
@@ -8081,7 +8142,7 @@ class MacCullTests(SweepCase):
         self.date_output(tree.parent, now - 3 * DAY)
         os.utime(older, (now - 4 * DAY, now - 4 * DAY))
         self.date_output(tree / ".fingerprint" / f"sample-{APP}", now - 4 * DAY)
-        with mock.patch.object(sweep, "mac_outputs_in_use", return_value=False):
+        with mock.patch.object(sweep, "read_mac_output_uses", return_value=IDLE_MAC_OUTPUTS):
             self.assertEqual(self.trim(tree, 84 * 1024), 0)
         self.assertFalse(older.exists())
         self.assertTrue(remaining.is_file())
@@ -8111,6 +8172,142 @@ class MacCullTests(SweepCase):
         with lease.open("r") as probe:
             fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+    def test_post_run_trim_reads_processes_once_for_fifty_groups(self) -> None:
+        now = time.time()
+        tree, grouped = self.output("sample", now - DAY)
+        loose = [write(tree / "deps" / f"loose-{index}.rmeta", 4096) for index in range(49)]
+        marker = tree.parent / sweep.RUSTC_INFO
+        platform = mock.Mock(wraps=sys, platform="darwin")
+        clock = mock.Mock(wraps=time, monotonic=mock.Mock(return_value=1.0))
+        with (mock.patch.object(sweep, "sys", platform), mock.patch.object(sweep, "time", clock),
+              mock.patch.object(sweep, "raise_mac_open_file_limit"),
+              mock.patch.object(sweep, "read_mac_process_table", return_value={}) as ps,
+              mock.patch.object(tmp_sweep, "lsof_paths", return_value=tmp_sweep.ProcessUsesKnown([])) as lsof):
+            self.assertEqual(self.trim(tree, marker.stat().st_blocks * 512), 0)
+        self.assertFalse(any(path.exists() for path in [grouped, *loose]))
+        self.assertEqual(lsof.call_count, 1)
+        ps.assert_called_once_with()
+
+    def test_post_run_trim_rechecks_a_slow_lsof_read_under_the_output_lock(self) -> None:
+        tree, payload = self.output("sample", time.time() - DAY)
+        cargo_lock = tree / ".cargo-lock"
+        cargo_lock.touch()
+        elapsed = 1.0
+
+        def uses(_roots: tuple[str, ...], *, require_complete: bool) -> tmp_sweep.ProcessUsesKnown:
+            nonlocal elapsed
+            self.assertTrue(require_complete)
+            if elapsed == 1.0:
+                elapsed = 11.0
+                return tmp_sweep.ProcessUsesKnown([])
+            with cargo_lock.open("r") as probe, self.assertRaises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return tmp_sweep.ProcessUsesKnown([(str(payload), 1, tmp_sweep.HOLDS_FILE)])
+
+        clock = mock.Mock(wraps=time, monotonic=lambda: elapsed)
+        with (mock.patch.object(sweep, "time", clock),
+              mock.patch.object(sweep, "read_mac_process_table", return_value={}),
+              mock.patch.object(tmp_sweep, "lsof_paths", side_effect=uses) as lsof,
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(self.trim(tree, 0), 1)
+        self.assertTrue(payload.is_file())
+        self.assertEqual(lsof.call_count, 2)
+        self.assertEqual(self.trim_rows(), [])
+
+    def test_post_run_trim_keeps_the_group_after_a_slow_fallback_read(self) -> None:
+        tree, payload = self.output("sample", time.time() - DAY)
+        elapsed = 1.0
+
+        def uses(_roots: tuple[str, ...], *, require_complete: bool) -> tmp_sweep.ProcessUsesKnown:
+            nonlocal elapsed
+            self.assertTrue(require_complete)
+            elapsed += 10.0
+            return tmp_sweep.ProcessUsesKnown([])
+
+        with (mock.patch.object(sweep, "time", mock.Mock(wraps=time, monotonic=lambda: elapsed)),
+              mock.patch.object(sweep, "read_mac_process_table", return_value={}),
+              mock.patch.object(tmp_sweep, "lsof_paths", side_effect=uses) as lsof,
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(self.trim(tree, 0), 1)
+        self.assertTrue(payload.is_file())
+        self.assertEqual(lsof.call_count, 2)
+        self.assertEqual(self.trim_rows(), [])
+
+    def test_floor_trims_fifty_groups_with_one_free_space_read(self) -> None:
+        tree, oldest = self.output("sample", time.time() - DAY)
+        payloads = [oldest, *(write(tree / "deps" / f"loose-{index}.rmeta", 4096) for index in range(49))]
+        budget = (tree.parent / sweep.RUSTC_INFO).stat().st_blocks * 512
+        _ = write_config_fixture(conf.path("mac_test"), f"# range: 5e-324..\nmac_budget_gib.sample={budget / GIB}\n")
+        trim_reads = 0
+
+        with (mock.patch.object(sweep, "scan_mac_trim", wraps=sweep.scan_mac_trim) as scan,
+              mock.patch.object(sweep, "record_sweep_removal", wraps=finished_output.record_sweep_removal) as recorded,
+              mock.patch.object(sweep, "read_mac_process_table", return_value={})):
+            def free(_home: str) -> int:
+                nonlocal trim_reads
+                if scan.called and not recorded.called:
+                    trim_reads += 1
+                return int(not any(path.exists() for path in payloads))
+
+            outcome = self.cull(free)
+        self.assertEqual(trim_reads, 1)
+        self.assertEqual(outcome.after, 1)
+        self.assertFalse(any(path.exists() for path in payloads))
+
+    def test_floor_trim_rechecks_after_a_slow_claim_read(self) -> None:
+        tree, payload = self.output("sample", time.time())
+        cargo_lock = tree / ".cargo-lock"
+        cargo_lock.touch()
+        _ = write_config_fixture(conf.path("mac_test"), "# range: 5e-324..\nmac_budget_gib.sample=0.00001\n")
+        elapsed = 1.0
+        open_files: list[tuple[str, int, str]] = []
+        process_use = sweep.mac_outputs_in_use
+
+        def claims() -> floor_claims.ClaimSnapshot:
+            nonlocal elapsed
+            if len(self.process_reads) == 2:
+                elapsed = 11.0
+                open_files.append((str(payload), 1, tmp_sweep.HOLDS_FILE))
+            return floor_claims.ClaimSnapshot(NO_MAC_CLAIMS)
+
+        def uses(roots: Sequence[Path]) -> bool:
+            if elapsed == 11.0:
+                with cargo_lock.open("r") as probe, self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return process_use(roots)
+
+        with (mock.patch.object(sweep, "time", mock.Mock(wraps=time, monotonic=lambda: elapsed)),
+              mock.patch.object(sweep, "mac_outputs_in_use", side_effect=uses),
+              mock.patch.object(sweep, "read_mac_process_table", return_value={})):
+            outcome = self.cull(lambda _: 0, claims=claims, open_files=open_files)
+        self.assertTrue(payload.is_file())
+        self.assertEqual(outcome.held_targets, (str(tree.parent),))
+        self.assertEqual(self.process_reads, [frozenset({str(tree.parent)})] * 3)
+        self.assertEqual(self.trim_rows(), [])
+
+    def test_post_run_trim_keeps_a_used_group_and_reads_for_the_next_batch(self) -> None:
+        now = time.time()
+        tree, older = self.output("sample", now - 4 * DAY)
+        opened = unit(tree, "deps", "opened", DEMO, now - 3 * DAY)
+        later = unit(tree, "deps", "later", TOOL, now - 2 * DAY)
+        os.utime(opened, (now - 3 * DAY, now - 3 * DAY))
+        os.utime(later, (now - 2 * DAY, now - 2 * DAY))
+        fingerprint = tree / ".fingerprint" / f"opened-{DEMO}"
+        marker = tree.parent / sweep.RUSTC_INFO
+        budget = sum(path.stat().st_blocks * 512 for path in (marker, opened, *fingerprint.iterdir()))
+        uses = tmp_sweep.ProcessUsesKnown([
+            (str(fingerprint), os.getpid(), tmp_sweep.WORKS_IN),
+            (str(later), os.getpid(), tmp_sweep.HOLDS_FILE),
+            (str(older) + "-other", 1, tmp_sweep.HOLDS_FILE),
+        ])
+        with (mock.patch.object(tmp_sweep, "lsof_paths", return_value=uses) as lsof,
+              mock.patch.object(sweep, "read_mac_process_table", return_value={})):
+            self.assertEqual(self.trim(tree, budget), 0)
+        self.assertFalse(older.exists())
+        self.assertTrue(opened.is_file())
+        self.assertFalse(later.exists())
+        self.assertEqual(lsof.call_args_list, [mock.call((str(tree.parent),), require_complete=True)] * 2)
+
     def test_post_run_trim_skips_a_group_opened_after_the_first_removal(self) -> None:
         now = time.time()
         tree, older = self.output("sample", now - 4 * DAY)
@@ -8125,11 +8322,39 @@ class MacCullTests(SweepCase):
             paths = [] if older.exists() else [(str(opened), 1, "open for reading")]
             return tmp_sweep.ProcessUsesKnown(paths)
 
-        with mock.patch.object(tmp_sweep, "lsof_paths", side_effect=uses):
+        clock = mock.Mock(wraps=time, monotonic=lambda: 1.0 if older.exists() else 11.0)
+        with (mock.patch.object(tmp_sweep, "lsof_paths", side_effect=uses) as lsof,
+              mock.patch.object(sweep, "read_mac_process_table", return_value={}),
+              mock.patch.object(sweep, "time", clock)):
             self.assertEqual(self.trim(tree, 84 * 1024), 0)
         self.assertFalse(older.exists())
         self.assertTrue(opened.is_file())
         self.assertFalse(later.exists())
+        self.assertEqual(lsof.call_count, 3)
+
+    def test_post_run_trim_keeps_the_batch_when_the_process_read_fails(self) -> None:
+        now = time.time()
+        tree, older = self.output("sample", now - 4 * DAY)
+        later = unit(tree, "deps", "later", TOOL, now - 2 * DAY)
+        platform = mock.Mock(wraps=sys, platform="darwin")
+        incomplete_ps = finished_output.BuildProcessScanUnavailable("incomplete process table")
+        empty_ps: finished_output.MacProcessTable = {}
+        for uses, processes in (
+            (tmp_sweep.ProcessUsesUnavailable(), empty_ps),
+            (tmp_sweep.ProcessUsesIncomplete(), empty_ps),
+            (tmp_sweep.ProcessUsesKnown([], unreadable_process_pids=(1,)), empty_ps),
+            (tmp_sweep.ProcessUsesKnown([]), incomplete_ps),
+        ):
+            with (self.subTest(uses=uses, processes=processes), mock.patch.object(sweep, "sys", platform),
+                  mock.patch.object(sweep, "raise_mac_open_file_limit"),
+                  mock.patch.object(sweep, "read_mac_process_table", return_value=processes),
+                  mock.patch.object(tmp_sweep, "lsof_paths", return_value=uses) as lsof,
+                  redirect_stdout(io.StringIO())):
+                self.assertEqual(self.trim(tree, 0), 1)
+            self.assertTrue(older.is_file())
+            self.assertTrue(later.is_file())
+            lsof.assert_called_once_with((str(tree.parent),), require_complete=True)
+        self.assertEqual(self.trim_rows(), [])
 
     def test_post_run_trim_orders_loose_cargo_files_and_reports_remaining_bytes(self) -> None:
         now = time.time()
@@ -8143,7 +8368,7 @@ class MacCullTests(SweepCase):
             os.utime(payload, (used, used))
         outside = write(tree.parent / "notes")
         budget = sum(path.stat().st_blocks * 512 for path in (newer, outside, grouped, fingerprint)) + 8 * 1024
-        with mock.patch.object(sweep, "mac_outputs_in_use", return_value=False):
+        with mock.patch.object(sweep, "read_mac_output_uses", return_value=IDLE_MAC_OUTPUTS):
             self.assertEqual(self.trim(tree, budget), 0)
             self.assertFalse(older.exists())
             self.assertFalse(incremental.exists())
@@ -8177,7 +8402,7 @@ class MacCullTests(SweepCase):
         folder, _, _ = self.new_layout_unit(tree, now - 5 * DAY)
         kept = [path for path in tree.parent.rglob("*") if path.is_file() and not path.is_relative_to(folder)]
         budget = sum(path.stat().st_blocks * 512 for path in kept) + 8 * 1024
-        with mock.patch.object(sweep, "mac_outputs_in_use", return_value=False):
+        with mock.patch.object(sweep, "read_mac_output_uses", return_value=IDLE_MAC_OUTPUTS):
             self.assertEqual(self.trim(tree, budget), 0)
         self.assertFalse(folder.exists())
         self.assertTrue(grouped.is_file())
@@ -8187,7 +8412,7 @@ class MacCullTests(SweepCase):
         tree, _ = self.output("sample", now - DAY)
         folder, _, _ = self.new_layout_unit(tree, now - 5 * DAY)
         size = sum(path.lstat().st_blocks * 512 for path in tree.parent.rglob("*"))
-        with mock.patch.object(sweep, "mac_outputs_in_use", return_value=False):
+        with mock.patch.object(sweep, "read_mac_output_uses", return_value=IDLE_MAC_OUTPUTS):
             self.assertEqual(self.trim(tree, size + GIB), 0)
             self.assertEqual(self.trim_rows(), [])
             kept = [path for path in tree.parent.rglob("*") if path.is_file() and not path.is_relative_to(folder)]
@@ -8211,7 +8436,7 @@ class MacCullTests(SweepCase):
             removed.append(entry.path)
             return remove(entry, held)
 
-        with (mock.patch.object(sweep, "mac_outputs_in_use", return_value=False),
+        with (mock.patch.object(sweep, "read_mac_output_uses", return_value=IDLE_MAC_OUTPUTS),
               mock.patch.object(sweep, "remove_checked_entry", side_effect=stop_after_one),
               redirect_stdout(io.StringIO())):
             _ = self.trim(tree, 0)
@@ -8228,7 +8453,7 @@ class MacCullTests(SweepCase):
         resource.setrlimit(resource.RLIMIT_NOFILE, (len(os.listdir("/dev/fd")) + 40, hard))
         try:
             output = io.StringIO()
-            with mock.patch.object(sweep, "mac_outputs_in_use", return_value=False), redirect_stdout(output):
+            with mock.patch.object(sweep, "read_mac_output_uses", return_value=IDLE_MAC_OUTPUTS), redirect_stdout(output):
                 status = self.trim(tree, 0)
         finally:
             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
@@ -8242,7 +8467,7 @@ class MacCullTests(SweepCase):
         checkout = write(tree.parent / sweep.MAC_TARGET_TMP_DIR / "templates" / "edges" / ".git" / "HEAD")
         manifest = write(checkout.parents[1] / "Cargo.toml")
         output = io.StringIO()
-        with mock.patch.object(sweep, "mac_outputs_in_use", return_value=False), redirect_stdout(output):
+        with mock.patch.object(sweep, "read_mac_output_uses", return_value=IDLE_MAC_OUTPUTS), redirect_stdout(output):
             status = self.trim(tree, 0)
         self.assertEqual(status, 1, output.getvalue())
         self.assertNotIn("source checkout", output.getvalue())
@@ -8298,7 +8523,7 @@ class MacCullTests(SweepCase):
                + "run_in_mac_cwd(sys.argv[1], sys.argv[2:])")
         with (subprocess.Popen([sys.executable, "-c", run, str(checkout), sys.executable, "-c", program],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=os.environ) as queued,
-              mock.patch.object(sweep, "mac_outputs_in_use", return_value=False)):
+              mock.patch.object(sweep, "read_mac_output_uses", return_value=IDLE_MAC_OUTPUTS)):
             stdout = cast(BinaryIO, queued.stdout)
             try:
                 self.assertTrue(select.select([stdout], [], [], TEST_HANG_GUARD_SECS)[0])
@@ -8322,11 +8547,37 @@ class MacCullTests(SweepCase):
         monotonic = mock.Mock(side_effect=itertools.chain([0.0], itertools.repeat(1e9)))
         clock.monotonic = monotonic
         output = io.StringIO()
-        with (mock.patch.object(sweep, "time", clock), mock.patch.object(sweep, "mac_outputs_in_use", return_value=False),
+        with (mock.patch.object(sweep, "time", clock),
+              mock.patch.object(sweep, "next_mac_trim_batch", wraps=sweep.next_mac_trim_batch) as plan,
+              mock.patch.object(sweep, "read_mac_output_uses", return_value=IDLE_MAC_OUTPUTS) as read,
               redirect_stdout(output)):
             self.assertEqual(self.trim(tree, 0), 1)
+        plan.assert_not_called()
+        read.assert_not_called()
         self.assertEqual(output.getvalue(), f"trim time limit reached (kept {tree.parent})\n")
         self.assertTrue(older.is_file())
+
+    def test_post_run_trim_stops_planning_when_the_deadline_expires(self) -> None:
+        tree, oldest = self.output("sample", time.time() - DAY)
+        later = {str(write(tree / "deps" / f"loose-{index}.rmeta", 4096)) for index in range(49)}
+        elapsed = 0.0
+        sort_key = sweep.fingerprint_first
+
+        def plan_path(path: str) -> tuple[bool, str]:
+            nonlocal elapsed
+            elapsed = 1e9
+            return sort_key(path)
+
+        with (mock.patch.object(sweep, "time", mock.Mock(wraps=time, monotonic=lambda: elapsed)),
+              mock.patch.object(sweep, "fingerprint_first", side_effect=plan_path) as planned,
+              mock.patch.object(sweep, "read_mac_output_uses", return_value=IDLE_MAC_OUTPUTS) as read,
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(self.trim(tree, 0), 1)
+        read.assert_not_called()
+        planned_paths = {cast(str, call.args[0]) for call in planned.call_args_list}
+        self.assertIn(str(oldest), planned_paths)
+        self.assertFalse(planned_paths & later)
+        self.assertTrue(oldest.is_file())
 
     def test_post_run_trim_reports_a_missing_mirror_mark(self) -> None:
         tree, payload = self.output("sample", time.time() - DAY)
@@ -8355,7 +8606,7 @@ class MacCullTests(SweepCase):
         marker = tree.parent / "unrelated"
         _ = marker.write_text("keep")
         with (build_folders.mac_mirror_hold(tree.parents[1], build_folders.MacMirrorHold.SHARED) as descriptor,
-              mock.patch.object(sweep, "mac_outputs_in_use", return_value=False),
+              mock.patch.object(sweep, "read_mac_output_uses", return_value=IDLE_MAC_OUTPUTS),
               mock.patch.dict(os.environ, {sweep.BUDGET_ENV: str(84 * 1024 / GIB),
                                            floor_claims.MIRROR_LEASE_FDS: ""})):
             arguments = (str(tree.parent), conf.read("lint"), False, 60)

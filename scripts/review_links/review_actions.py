@@ -1352,7 +1352,7 @@ def decision_action(item: review_items.ReviewItem, action: str, words: str,
         issue = source.record.path
         origin = proposal_issue.review_submission(source.record) if action == 'question' else new_item_dialog.NoReviewSubmission()
         scoped = (ScopedWait(review_submissions.submission_key(new_item_dialog.SubmissionKind.PROPOSAL,
-                             staff.StaffId(source.record.value('proposed_by')), source.record.value('proposal_id'), origin.request_id))
+                             item.source_unit, source.record.value('proposal_id'), origin.request_id))
                   if isinstance(origin, new_item_dialog.ReviewSubmission) else NO_SCOPED_WAIT)
         if approve_proposal_for_unit:
             message += '\nThe user approved the proposal and assigned it to you. The approval is recorded.'

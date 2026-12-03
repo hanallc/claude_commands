@@ -3,6 +3,9 @@
 The List tracks work that needs more than one action.
 Each item has a number, owner, producer, and state.
 The owner is a showrunner, a unit or a producer (List 1114).
+The List commands save the unit name when `add` or `update` receives a known unit staff ID.
+The List keeps any other unit text as written.
+Studio and List show the staff name for a stored unit ID when the staff snapshot has that row.
 An After link sets the Blocked mark and keeps the state.
 When only completed After links hold the item, the List clears Blocked and starts the item.
 The List then sends its owner one message with the done items (List 1114). A failed send keeps the item Working.
@@ -165,6 +168,10 @@ The record and its log save the `marks` field. Answered is a state of Question i
 The reader and the move restore the work state from before the wait. Both use Working if the log has no prior work state.
 An old Answered work item gets New answer if the answer is unread.
 A second write prints `unchanged`.
+
+`the_list.py owner-move` lists each item whose owner has no staff row. It writes nothing.
+Add `--to REMOVED_ID=SHOWRUNNER` for each removed owner and `--write` to move those items to a live showrunner.
+The move changes only the owner and keeps the state, also Closed. Each moved item gets one `owner-move` log entry.
 
 ### Owner move
 

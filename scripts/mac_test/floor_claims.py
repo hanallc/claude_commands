@@ -9,7 +9,7 @@ except FileNotFoundError:
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 from importlib import import_module
 import json
@@ -50,6 +50,21 @@ MIRROR_SESSION = ".copy-session"
 MIRROR_METADATA = (MIRROR_SESSION, MIRROR_MARK, MIRROR_RECORD)
 MIRROR_REMOVAL_SUFFIX = ".copy-removing.json"
 MIRROR_LEASE_FDS = "COPIES_MIRROR_LEASE_FDS"
+DIAGNOSTIC_FIELD_CHARS = 240
+MIRROR_REFUSAL_KEY = "COPIES_MIRROR_REFUSAL_KEY"
+MIRROR_REFUSAL_RESULT = "copies_mirror_refusal="
+
+
+def mirror_refusal_command(command: str, key: str) -> str:
+    """Request a separate refusal result from the mirror launcher."""
+    return f"env {MIRROR_REFUSAL_KEY}={shlex.quote(key)} {command}"
+
+
+def claim_display_field(value: str) -> str:
+    """Clean and limit one claim field for display."""
+    from scripts.lib.display_text import display_field
+
+    return display_field(value)[:DIAGNOSTIC_FIELD_CHARS].rstrip()
 
 
 def inherited_mirror_descriptors() -> tuple[int, ...]:
@@ -104,6 +119,24 @@ class HeldMirror:
 
 
 @dataclass(frozen=True)
+class RepositoryClaimHolder:
+    """The session and work label of a repository claim."""
+
+    session: str
+    what: str
+
+
+@dataclass(frozen=True)
+class UnknownClaimHolder:
+    """Removal is blocked without a known holder."""
+
+
+@dataclass(frozen=True)
+class NoMatchingClaim:
+    """No claim or mirror lease blocks this path."""
+
+
+@dataclass(frozen=True)
 class NoMirrorExemption:
     """Every active mirror lease protects its target."""
 
@@ -117,11 +150,17 @@ class ClaimSnapshot:
 
     repositories: frozenset[str]
     mirrors: tuple[HeldMirror, ...] = ()
+    repository_holders: Mapping[str, RepositoryClaimHolder] = field(default_factory=dict[str, RepositoryClaimHolder])
 
     def holds(self, target: str, mirror: Path, *,
               exemption: MirrorIdentity | NoMirrorExemption = NO_MIRROR_EXEMPTION) -> bool:
+        return not isinstance(self.matching_claim(target, mirror, exemption=exemption), NoMatchingClaim)
+
+    def matching_claim(self, target: str, mirror: Path, *,
+                       exemption: MirrorIdentity | NoMirrorExemption = NO_MIRROR_EXEMPTION
+                       ) -> RepositoryClaimHolder | HeldMirror | UnknownClaimHolder | NoMatchingClaim:
         if "*" in self.repositories:
-            return True
+            return UnknownClaimHolder()
         try:
             path = Path(target).resolve(strict=True)
             for held in self.mirrors:
@@ -131,25 +170,28 @@ class ClaimSnapshot:
                     continue
                 remote = mirror_local_path(held.identity.path)
                 if path.is_relative_to(remote.resolve()):
-                    return True
+                    return held if held.session.strip() else UnknownClaimHolder()
             for parent in (path, *path.parents):
                 record = parent / MIRROR_RECORD
                 if record.exists():
                     try:
                         fields = read_mirror_record(record)
-                        return fields.get("repo") in self.repositories
+                        name = fields.get("repo")
+                        if name in self.repositories:
+                            return self.repository_holders.get(str(name), UnknownClaimHolder())
+                        return NoMatchingClaim()
                     except (OSError, ValueError):
-                        return True
+                        return UnknownClaimHolder()
             for name in self.repositories:
                 try:
                     claimed = (mirror / name).resolve(strict=True)
                 except FileNotFoundError:
                     continue
                 if path.is_relative_to(claimed):
-                    return True
-            return False
+                    return self.repository_holders.get(name, UnknownClaimHolder())
+            return NoMatchingClaim()
         except (OSError, RuntimeError):
-            return True
+            return UnknownClaimHolder()
 
 
 def read_claims(timeout: float) -> ClaimSnapshot:
@@ -159,6 +201,7 @@ def read_claims(timeout: float) -> ClaimSnapshot:
     deadline = worker_lifecycle.effective_deadline(time.monotonic() + timeout)
     names: set[str] = set()
     mirrors: list[HeldMirror] = []
+    holders: dict[str, RepositoryClaimHolder] = {}
     remote_source = Path(__file__).read_text().replace(
         "from __future__ import annotations",
         "from __future__ import annotations\n"
@@ -179,6 +222,8 @@ def read_claims(timeout: float) -> ClaimSnapshot:
             reply = cast(dict[str, object], value)
             repositories = reply.get("repositories")
             leases = reply.get("mirrors")
+            raw_holders = reply.get("holders")
+            reply_holders = cast(dict[str, object], raw_holders) if isinstance(raw_holders, dict) else {}
             if not isinstance(repositories, list) or not isinstance(leases, list):
                 raise ValueError("claim reply invalid")
             for lease in cast(list[object], leases):
@@ -193,9 +238,15 @@ def read_claims(timeout: float) -> ClaimSnapshot:
                 if not isinstance(name, str) or (name != "*" and (Path(name).name != name or name in (".", ".."))):
                     raise ValueError("claim scope invalid")
                 names.add(name)
+                holder = reply_holders.get(name)
+                if isinstance(holder, dict):
+                    fields = cast(dict[str, object], holder)
+                    session, what = fields.get("session"), fields.get("what")
+                    if name != "*" and isinstance(session, str) and session.strip() and isinstance(what, str):
+                        _ = holders.setdefault(name, RepositoryClaimHolder(session, what))
     except (OSError, ValueError, subprocess.TimeoutExpired):
         names = {"*"}
-    return ClaimSnapshot(frozenset(names), tuple(mirrors))
+    return ClaimSnapshot(frozenset(names), tuple(mirrors), holders if "*" not in names else {})
 
 
 def claim_reader_reply(command: list[str], deadline: float) -> object:
@@ -247,9 +298,11 @@ def serve() -> int:
             with os.scandir(paths.claims) as entries:
                 _ = list(entries)
         names: set[str] = set()
+        holders: dict[str, dict[str, str]] = {}
         held_remote_mirrors = cast(Callable[[], tuple[HeldMirror, ...]],
             import_module("scripts.copies.copies").held_remote_mirrors)
-        mirrors = [{"host": held.identity.host, "path": held.identity.path, "session": held.session}
+        mirrors = [{"host": held.identity.host, "path": held.identity.path,
+                    "session": claim_display_field(held.session)}
                    for held in held_remote_mirrors()]
         for claim in (*mac_test.read_claims(paths), *mac_test.read_lost_mac_fences(paths)):
             record = claim.record
@@ -266,7 +319,15 @@ def serve() -> int:
             if live:
                 name: object = getattr(claim.scope, "name", "*")
                 names.add(name if isinstance(name, str) else "*")
-        reply = {"repositories": sorted(names), "mirrors": mirrors}
+                session = record.get("holder_session") or record.get("submitting_session")
+                what = record.get("what")
+                if isinstance(name, str) and isinstance(session, str) and isinstance(what, str):
+                    clean_session = claim_display_field(session)
+                    if clean_session:
+                        _ = holders.setdefault(name, {"session": clean_session, "what": claim_display_field(what)})
+        reply: dict[str, object] = {"repositories": sorted(names), "mirrors": mirrors}
+        if holders and "*" not in names:
+            reply["holders"] = holders
     print(json.dumps(reply), flush=True)
     return 0
 

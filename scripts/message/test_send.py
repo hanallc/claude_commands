@@ -87,6 +87,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message.repeat_guard_test_support import install_guard_test_budget, run_guard_in_process
 from scripts.accounts.home_test_support import scratch_accounts_config
 from scripts.production.staff_test_support import fixture_member, fixture_worker, fixture_runtime_id, fixture_session
+from scripts.whoami import usage_store
 
 
 RELAY = send.relay
@@ -842,12 +843,30 @@ send._bound_relay(message, 2, [], {}, attempt)
             "text_difference": {"first_difference": 0, "approved_window": STAND_IN, "sent_window": original[:32]},
         }
         other_target = "session:other"
+
+        def transport(message: send.Message, timeout: float, command: list[str], env: dict[str, str],
+                      attempt: send.ClaudeDeliveryAttempt) -> send.RelayTransportResponse:
+            observed = run_bound_fixture(message, timeout, command, env, attempt)
+            if message.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT:
+                return replace(observed, forward=send.RelayRequestNotForwarded())
+            return observed
+
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             (home / ".claude").mkdir()
             _ = write_registry(home / ".claude/config/models.conf")
             _ = (home / ".claude.json").write_text(json.dumps({
                 "oauthAccount": {"emailAddress": "fixture@example.invalid"}}))
+            gpg = home / "bin/gpg"
+            gpg.parent.mkdir()
+            _ = gpg.write_text("#!/bin/sh\nprintf '%s\\n' fixture-token\n")
+            gpg.chmod(0o700)
+            token_file = home / ".config/claude/oauth-token.gpg"
+            token_file.parent.mkdir(parents=True)
+            private_result: dict[str, object] = {"type": "result", "is_error": False, "result": "private relay output"}
+            error_result: dict[str, object] = {"type": "result", "is_error": True,
+                                               "result": "API error: 503\n  Service unavailable"}
+            stderr = "relay stderr\n"
             for label, code, events, outcome, detail, mismatches in (
                 ("approved", 0, stream(INIT, call(STAND_IN), answer(OK)), "sent", "; verbatim;", []),
                 ("changed message", 0, stream(INIT, call(original), answer(OK)), "sent",
@@ -865,25 +884,50 @@ send._bound_relay(message, 2, [], {}, attempt)
                  stream(INIT, call(original), answer(OK), call(STAND_IN, "refused"),
                         answer("already approved", "refused", error=True)),
                  "sent", "guard set the approved input; forwarded 1 of 2 SendMessage calls", [changed_message]),
+                ("Mac announcement without a call", 1, stream(INIT, private_result), "queued",
+                 "relay exit 1: the relay made no SendMessage call", []),
+                ("Mac announcement with an error result", 1, stream(INIT, error_result), "queued",
+                 "relay exit 1: the relay made no SendMessage call: API error: 503 Service unavailable", []),
+                ("Mac announcement login failure", 1,
+                 stream(INIT, {"type": "assistant", "error": "authentication_failed"}, private_result),
+                 "queued", "Mac relay login failed", []),
+                ("Mac announcement login failure with an error result", 1,
+                 stream(INIT, {"type": "assistant", "error": "authentication_failed"},
+                        {"type": "result", "is_error": True, "result": "Not logged in · Please run /login"}),
+                 "queued", "Mac relay login failed", []),
             ):
                 state = home / label
+                announcement = label.startswith("Mac announcement")
+                if announcement:
+                    _ = token_file.write_text("fixture ciphertext")
                 with (
                     self.subTest(label=label),
-                    mock.patch.dict(os.environ, {"HOME": str(home), "PATH": os.environ["PATH"], "USER_ZONE": "America/New_York"}, clear=True),
+                    mock.patch.dict(os.environ, {"HOME": str(home), "PATH": f"{gpg.parent}{os.pathsep}{os.environ['PATH']}",
+                                                 "USER_ZONE": "America/New_York"}, clear=True),
                     mock.patch.object(send, "now", return_value=at),
                     scratch_accounts_config() as config,
-                    mock.patch.object(send, "_bound_relay", side_effect=run_bound_fixture),
+                    mock.patch.object(send, "_bound_relay", side_effect=transport),
                     mock.patch.object(send, "claude_binary", return_value="claude"),
                     mock.patch.object(send, "STATE", state),
-                    mock.patch.object(send, "run", return_value=(code, events, "")) as launch,
+                    mock.patch.object(send, "run", return_value=(code, events, stderr)) as launch,
                 ):
                     _ = write_send_config(config / "send.conf", "")
                     message = fixture_bound_message("uds:/recipient", "sender-address", "Preview", original,
                                                     "sdlc · roles · worker test")
+                    if announcement:
+                        message = replace(message, message_kind=review_hold.SessionMessageKind.USER_ANNOUNCEMENT)
                     self.assertEqual(send.agent_text(message, via_relay=True), displayed)
                     result = send.relay(message, 10)
                     self.assertEqual(result.outcome, outcome, result.detail)
-                    self.assertIn(detail, result.detail)
+                    if announcement:
+                        self.assertEqual(result.detail, detail)
+                    else:
+                        self.assertIn(detail, result.detail)
+                    raw = state / "relay" / f"{send.file_name(message.to)}.jsonl"
+                    if announcement:
+                        self.assertFalse(raw.exists())
+                    else:
+                        self.assertEqual(raw.read_text(), events + stderr)
                     self.assertEqual(relay_mismatches(state), mismatches)
                     if code is None:
                         self.assertIsInstance(result, send.UncertainRelayDelivery)
@@ -946,10 +990,11 @@ send._bound_relay(message, 2, [], {}, attempt)
             session_root = home / "session"
             session_root.mkdir()
             with mock.patch.dict(os.environ, {"HOME": str(home), "AGENT_NOTES_DIR": str(notes),
-                                             "SESSION_TEMP_ROOT": str(session_root),
+                                             "SESSION_TEMP_ROOT": str(session_root), "USER_ZONE": "UTC",
                                              "PATH": str(binaries) + os.pathsep + os.environ["PATH"]}, clear=True):
+                _ = write_config_fixture(home / ".claude/config/accounts.conf", "claude_credit_accounts=none")
                 _ = (home / ".claude.json").write_text("{}")
-                for label in ("claude1", "claude3"):
+                for label in ("claude1", "claude2", "claude3"):
                     _ = (notes / f"{label}.md").write_text(f"---\nlogin: {label}@example.invalid\n---\n")
                     self.assertEqual(accounts.setup(label), [])
                     _ = (accounts.account_dir(label) / ".claude.json").write_text(json.dumps({
@@ -962,19 +1007,67 @@ send._bound_relay(message, 2, [], {}, attempt)
                     }}}))
                 groups = accounts.groups_file()
                 groups.parent.mkdir(parents=True, exist_ok=True)
-                _ = groups.write_text(json.dumps({"showrunners": "claude3"}))
-                for caller, expected in (("claude1", "claude1"), ("", "claude3")):
-                    with self.subTest(caller=caller):
+                selections = {"showrunners": "claude3", "units": "claude2", "producers": "claude2"}
+                worker_routes = accounts.accounts_config_file()
+                worker_routes.parent.mkdir(parents=True, exist_ok=True)
+                now = datetime.now(timezone.utc)
+                reset = now + timedelta(days=1)
+                worker_route = {"label": "claude2", "until": reset.isoformat()}
+                exhausted_home = send.RefusedRelayRequest(
+                    "refused", "accounts: claude1 has credit use off and no weekly usage left. "
+                    + f"Weekly usage resets at {reset:%Y-%m-%d %H:%M %z}.")
+                cases: tuple[tuple[str, staff.Kind, str | send.RefusedRelayRequest,
+                                   tuple[role_map.ClaudeGroup, ...], bool], ...] = (
+                    ("claude1", "session", "claude1", (), True),
+                    ("", "session", "claude3", (), True),
+                    ("claude1", "unit", "claude2", (), True),
+                    ("claude1", "showrunner", "claude3", (), True),
+                    ("claude1", "producer", "claude2", (), True),
+                    ("claude1", "worker", "claude2", (), True),
+                    ("claude1", "unit", "claude1", ("units",), True),
+                    ("claude1", "showrunner", "claude1", ("showrunners",), True),
+                    ("claude1", "producer", "claude3", ("producers",), True),
+                    ("claude1", "producer", "claude1", ("producers", "showrunners"), True),
+                    ("claude1", "worker", "claude1", (), False),
+                    ("", "worker", "claude3", (), False),
+                    ("claude1", "worker", "claude1", ("showrunners",), False),
+                    ("", "unit", exhausted_home, ("units",), True),
+                )
+                for caller, kind, expected, omitted_groups, claude_worker_route_active in cases:
+                    with self.subTest(caller=caller, kind=kind, omitted_groups=omitted_groups,
+                                      claude_worker_route_active=claude_worker_route_active):
+                        _ = groups.write_text(json.dumps({group: label for group, label in selections.items()
+                                                          if group not in omitted_groups}))
+                        routes: dict[str, object] = {"workers": "codex1"}
+                        if claude_worker_route_active:
+                            routes["workers_claude"] = worker_route
+                        _ = worker_routes.write_text(json.dumps(routes))
                         if caller:
                             os.environ["CLAUDE_CONFIG_DIR"] = str(accounts.account_dir(caller))
                         else:
                             _ = os.environ.pop("CLAUDE_CONFIG_DIR", None)
+                        if isinstance(expected, send.RefusedRelayRequest):
+                            login = "claude1@example.invalid"
+                            write_text_atomic(home / ".claude.json", json.dumps({"oauthAccount": {"emailAddress": login}}))
+                            with usage_store.read_lock():
+                                usage_store.write({login: usage_store.StoredUsage(weekly=usage_store.StoredWindow(
+                                    left=0, at=now.isoformat(), resets=reset.isoformat()))})
                         os.environ["CLAUDE_CODE_SESSION_ID"] = "caller-session"
+                        identity = staff.StaffId("caller-session")
+                        member = staff.StaffRow(identity, kind, "fixture", staff.StaffRoot(), current_session=identity)
+                        membership = staff.StaffSnapshot(()) if kind == "session" else staff.StaffSnapshot((member,))
                         with (mock.patch.object(send, "_bound_relay", side_effect=run_bound_fixture),
-                    mock.patch.object(send, "claude_binary", return_value="claude"),
+                              staff.supplied_snapshot(membership),
+                              mock.patch.object(send, "claude_binary", return_value="claude"),
                               mock.patch.object(send, "STATE", home / "message-state"),
                               mock.patch.object(send, "run", return_value=(0, "", "")) as launch):
-                            _ = send.relay(fixture_bound_message("uds:/unused", "test", "hello", "body"), 10)
+                            message = fixture_bound_message("uds:/unused", "test", "hello", "body")
+                            result = send.relay(replace(message, stamp=send.ClaudeSender(identity)), 10)
+                        if isinstance(expected, send.RefusedRelayRequest):
+                            self.assertIsInstance(result, send.RefusedRelayRequest)
+                            self.assertEqual(result, expected)
+                            launch.assert_not_called()
+                            continue
                         environment = cast(dict[str, str], launch.call_args.args[3])
                         self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(accounts.account_dir(expected)))
                         self.assertEqual(environment["CLAUDE_CODE_REMOTE_MEMORY_DIR"], str(home / ".claude"))
@@ -1380,8 +1473,17 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
     def test_normal_messages_wait_in_both_pause_modes(self) -> None:
         for keep_workers in (False, True):
             with self.subTest(keep_workers=keep_workers):
-                _ = self.pause_recipient(keep_workers=keep_workers)
-                _ = self.paused_message("linus", f"The next review is ready for pause mode {keep_workers}.")
+                paused = self.pause_recipient(keep_workers=keep_workers)
+                path = self.paused_message("linus", f"The next review is ready for pause mode {keep_workers}.")
+                self.assertEqual(self.relayed, [])
+                held = path.read_bytes()
+                body = f"Announcement for pause mode {keep_workers}."
+                result = self.send_producer(body, "--announcement")
+                self.assertEqual(result.outcome, "sent", result.detail)
+                self.assertEqual([message.text for message in self.relayed], [body])
+                self.assertEqual(path.read_bytes(), held)
+                self.assertEqual(self.staff_rows["recipient"], paused)
+                self.relayed.clear()
         self.assertEqual(self.relayed, [])
 
     def test_pause_notice_and_continuation_pass_a_producer_batch(self) -> None:
@@ -1878,14 +1980,53 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         message = send.Message(address, "reply-name", "Reply", "Saved reply", None, stamp=send.CodexSender(native))
         path = send.queue_path(address)
         path.parent.mkdir(parents=True, exist_ok=True)
-        _ = path.write_text(json.dumps({"time": send.now().isoformat(), "from": message.sender,
-            "to": address, "summary": message.summary, "text": message.text, "key": None,
-            "reason": "offline", "sender_native_id": "codex:" + native, "stable_recipient": "session:recipient"}) + "\n")
-        with mock.patch.object(roster, "sender_identity", side_effect=AssertionError("Recovery must retain the origin")):
-            code, lines = send.recover_socket_queues(sessions.read_registry(), send.now())
-        self.assertEqual(code, 0, lines)
-        self.assertEqual(self.relayed[-1].stamp, message.stamp)
-        self.assertIn("Sender native id: codex:" + native, send.agent_text(self.relayed[-1]))
+        current_home = accounts.account_dir("claude3")
+
+        def launch(recovered: send.Message, timeout: float, command: list[str], env: dict[str, str],
+                   attempt: send.ClaudeDeliveryAttempt) -> send.Result:
+            del command, attempt
+            self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(current_home))
+            return self.relay(recovered, timeout)
+
+        for moved in (False, True):
+            with self.subTest(moved=moved), ExitStack() as fixture:
+                at = send.now()
+                if moved:
+                    identity = staff.StaffId("fixed-sender")
+                    sender = staff.StaffRow(identity, "unit", "sender", staff.StaffRoot(),
+                                            current_session=staff.StaffId(native), unit_type=staff.UnitDetails("direct"))
+                    self.staff_rows[identity] = sender
+                    mailbox = send.ConversationRecipient(send.machine(), "recipient")
+                    send.enqueue(message, "offline", at, mailbox=mailbox)
+                    _ = send.queue_for("session:recipient").replace(path)
+                    entry, = send.read_queue(path)
+                    self.assertEqual(entry.get("sender_staff_id"), identity)
+                    self.staff_rows[identity] = replace(sender, current_session=staff.StaffId("restarted-sender"))
+                    notes = self.root / "notes"
+                    _ = fixture.enter_context(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
+                        "AGENT_NOTES_DIR": str(notes), "CLAUDE_CONFIG_DIR": str(accounts.account_dir("claude1")),
+                        "SESSION_TEMP_ROOT": str(self.root / "relay-sessions")})))
+                    _ = write_config_fixture(self.root / "config/accounts.conf")
+                    write_text_atomic(notes / "claude3.md", "---\nlogin: fixture@example.invalid\n---\n")
+                    write_text_atomic(self.root / ".claude.json", "{}")
+                    self.assertEqual(accounts.setup("claude3"), [])
+                    write_text_atomic(current_home / ".claude.json", '{"oauthAccount":{"emailAddress":"fixture@example.invalid"}}')
+                    write_text_atomic(accounts.groups_file(), json.dumps({"units": "claude3"}))
+                    _ = fixture.enter_context(mock.patch.object(send, "relay", REAL_RELAY))
+                    _ = fixture.enter_context(mock.patch.object(send, "claude_binary", return_value="/fixture/claude"))
+                    _ = fixture.enter_context(mock.patch.object(models_registry, "claude_model", return_value="sonnet"))
+                    _ = fixture.enter_context(mock.patch.object(send, "_bound_relay", new=launch))
+                else:
+                    _ = path.write_text(json.dumps({"time": at.isoformat(), "from": message.sender,
+                        "to": address, "summary": message.summary, "text": message.text, "key": None,
+                        "reason": "offline", "sender_native_id": "codex:" + native, "stable_recipient": "session:recipient"}) + "\n")
+                self.relayed.clear()
+                with mock.patch.object(roster, "sender_identity", side_effect=AssertionError("Recovery must retain the origin")):
+                    code, lines = send.recover_socket_queues(sessions.read_registry(), send.now())
+                self.assertEqual(code, 0, lines)
+                self.assertEqual(len(self.relayed), 1)
+                self.assertEqual(self.relayed[-1].stamp, message.stamp)
+                self.assertIn("Sender native id: codex:" + native, send.agent_text(self.relayed[-1]))
 
 
     def test_ssh_receiver_keeps_the_origin_stamp_and_reply_name(self) -> None:
@@ -2632,13 +2773,23 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         result = self.send_producer("New update.")
         self.assertEqual(result.outcome, "sent", result.detail)
         self.assertEqual([message.text for message in self.relayed], ["New update."])
-        for trigger in ("send", "typed-prompt", "session-start"):
+        for trigger in ("send", "typed-prompt", "session-start", "announcement"):
             with self.subTest(trigger=trigger):
                 session = f"legacy-{trigger}"
                 self.session(session, session)
                 reports = write_legacy_hold(self.root, session, send.now().timestamp() - 60)
                 initial = len(self.relayed)
-                if trigger != "send":
+                if trigger == "announcement":
+                    path = self.root / ".local/state/adhoc_review/.holds" / f"{session}.json"
+                    held = path.read_bytes()
+                    announcement = "Announcement during the review hold."
+                    result = send.send(local_options(["--to", f"session:{session}", "--text", announcement,
+                                                     "--announcement"]))
+                    self.assertEqual(result.outcome, "sent", result.detail)
+                    self.assertEqual([message.text for message in self.relayed[initial:]], [announcement])
+                    self.assertEqual(path.read_bytes(), held)
+                    initial += 1
+                elif trigger != "send":
                     self.release_legacy_hold_from_hook(session, trigger)
                     self.assertEqual(len(self.relayed), initial + 1)
                 for body in ("Update after upgrade.", "Next update."):
@@ -2748,6 +2899,13 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         review_hold.record_user_prompt(key, at.timestamp())
         with mock.patch.object(send, "now", return_value=at + timedelta(seconds=10)):
             self.assertEqual(self.send_producer("Report while nate types.").outcome, "kept")
+            held = key.state_path.read_bytes()
+            announcement = "Announcement while the showrunner types."
+            result = self.send_producer(announcement, "--announcement")
+            self.assertEqual(result.outcome, "sent", result.detail)
+            self.assertEqual([message.text for message in self.relayed[1:]], [announcement])
+            self.assertEqual(key.state_path.read_bytes(), held)
+            _ = self.relayed.pop()
         self.release_producer_batch(at + timedelta(seconds=60))
         self.assertEqual(len(self.relayed), 2)
         self.assertIn("Report while nate types.", self.batch_text(self.relayed[1]))
@@ -3052,11 +3210,28 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
     def test_urgent_send_delivers_the_active_producer_batch_once(self) -> None:
         for flag in ("argument", "prefix", "interrupted release", "lost Codex reply",
-                     "Codex prepared", "Codex prepared before thread change"):
+                     "Codex prepared", "Codex prepared before thread change", "announcement"):
             with self.subTest(flag=flag):
                 at = self.producer_batch()
                 if "Codex" in flag:
                     self.check_codex_batch_recovery(at, flag)
+                    continue
+                if flag == "announcement":
+                    report = "Report held before the announcement."
+                    self.assertEqual(self.send_producer(report).outcome, "kept")
+                    key = review_hold.BatchRecipientKey(str(self.staff_rows["recipient"].id))
+                    held = key.state_path.read_bytes()
+                    body = "Announcement during the producer batch."
+                    args = ("--announcement", "--key", "batch-announcement", "--repeat-minutes", "30")
+                    result = self.send_producer(body, *args)
+                    self.assertEqual(result.outcome, "sent", result.detail)
+                    self.assertEqual(self.log()[-1]["outcome"], "sent")
+                    self.assertEqual(self.send_producer(body, *args).outcome, "skipped")
+                    self.assertEqual([message.text for message in self.relayed], [body])
+                    self.assertEqual(key.state_path.read_bytes(), held)
+                    self.release_producer_batch(at + timedelta(seconds=60))
+                    self.assertEqual(len(self.relayed), 2)
+                    self.assertEqual(self.batch_text(self.relayed[1]).count(report), 1)
                     continue
                 self.assertEqual(self.send_producer("Report to include.").outcome, "kept")
                 self.assertEqual(self.relayed, [])
@@ -4583,18 +4758,37 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
     def test_unwritten_relay_mismatch_refuses_and_releases_the_send_key(self) -> None:
         self.session("recipient", "Recipient")
-        options = local_options(["--to", "session:recipient", "--from", "Sender", "--key", "notice",
-                                 "--repeat-minutes", "30", "--text", "body"])
         events = stream(INIT, call("changed body"), answer(OK))
         result = send.read_relay(
             send.RelayTransportResponse(0, events, "", RELAY_FIXTURE_TARGET, send.RelayRequestNotForwarded()), "body")
-        with mock.patch.object(send, "relay", side_effect=(result, self.outcome)) as relay:
-            first = send.send(options)
-            self.assertIsInstance(first, send.RefusedRelayRequest)
-            self.assertEqual(first, send.RefusedRelayRequest("refused", "SendMessage used a different target or payload"))
-            self.assertEqual(self.claims("notice"), {})
-            self.assertEqual(send.send(options).outcome, "sent")
-            self.assertEqual(relay.call_count, 2)
+        assert isinstance(result, send.RefusedRelayRequest)
+        for reason in ("mismatch", "account"):
+            with self.subTest(reason=reason), ExitStack() as fixture:
+                key = f"notice-{reason}"
+                options = local_options(["--to", "session:recipient", "--from", "Sender", "--key", key,
+                                         "--repeat-minutes", "30", "--text", key])
+                expected = send.RefusedRelayRequest("refused", "SendMessage used a different target or payload")
+                if reason == "account":
+                    identity = staff.StaffId("fixture-sender")
+                    self.staff_rows[identity] = staff.StaffRow(
+                        identity, "unit", "sender", staff.StaffRoot(),
+                        current_session=identity, unit_type=staff.UnitDetails("direct"))
+                    _ = fixture.enter_context(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
+                        "CODEX_THREAD_ID": identity, "CLAUDE_CONFIG_DIR": str(self.root / "unscoped")})))
+                    _ = fixture.enter_context(mock.patch.object(send, "claude_binary", return_value="/fixture/claude"))
+                    _ = fixture.enter_context(mock.patch.object(send, "_bound_relay",
+                        side_effect=AssertionError("A refused account must not start a relay")))
+                    expected = send.RefusedRelayRequest("refused", "accounts: caller has no numbered Claude account")
+                with mock.patch.object(send, "relay", side_effect=REAL_RELAY if reason == "account" else (result, self.outcome)) as relay:
+                    first = send.send(options)
+                    self.assertIsInstance(first, send.RefusedRelayRequest)
+                    self.assertEqual(first, expected)
+                    self.assertEqual(self.claims(key), {})
+                    self.assertFalse((self.root / "queue").exists())
+                    if reason == "account":
+                        relay.side_effect = [self.outcome]
+                    self.assertEqual(send.send(options).outcome, "sent")
+                    self.assertEqual(relay.call_count, 2)
 
     def test_queued_relay_reports_recipient_that_exits_during_delivery(self) -> None:
         self.session("recipient", "Recipient")
@@ -4916,10 +5110,13 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
     def test_absent_session_address_queues_and_logs_queue_without_a_relay(self) -> None:
         with mock.patch.object(postmaster, "attempt", side_effect=AssertionError("no live recipient")):
-            result = send.send(local_options(["--to", "session:gone", "--from", "Sender", "--text", "body"]))
-        self.assertEqual(result.outcome, "queued")
+            for flags in ((), ("--announcement",)):
+                with self.subTest(flags=flags):
+                    result = send.send(local_options(["--to", "session:gone", "--from", "Sender",
+                                                     "--text", "body", *flags]))
+                    self.assertEqual(result.outcome, "queued")
+                    self.assertTrue({"via", "postmaster", "seconds"}.isdisjoint(self.log()[-1]))
         self.assertEqual(self.relayed, [])
-        self.assertTrue({"via", "postmaster", "seconds"}.isdisjoint(self.log()[-1]))
 
     def test_skipped_message_has_no_claude_route_fields(self) -> None:
         _ = send.acknowledge("route-key")
@@ -8841,15 +9038,19 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         binaries = self.root / "bin"
         binaries.mkdir()
         (self.root / "sessions").mkdir()
+        (self.root / "peer-sessions").mkdir()
         self.ssh_log = self.root / "ssh.jsonl"
         ssh = binaries / "ssh"
         _ = ssh.write_text(
             f"#!{sys.executable}\n"
-            + "import base64, gzip, json, os, sys\n"
+            + "import base64, gzip, json, os, shlex, sys\n"
             + "with open(os.environ['SSH_RECORD'], 'a') as log: log.write(json.dumps({'args': sys.argv[1:], 'stdin': sys.stdin.read()}) + '\\n')\n"
             + "if 'roster.py' in sys.argv[-1]:\n"
             + "    print(base64.b64encode(gzip.compress(os.environ['SSH_SNAPSHOT'].encode())).decode() if '--gzip' in sys.argv[-1] else os.environ['SSH_SNAPSHOT'])\n"
             + "    raise SystemExit(int(os.environ.get('SSH_ROSTER_STATUS', '0')))\n"
+            + "if 'sessions.py' in sys.argv[-1]:\n"
+            + "    os.environ['NOTIFIER_SESSIONS_DIR'] = os.path.join(os.environ['HOME'], 'peer-sessions')\n"
+            + f"    os.execv(sys.executable, [sys.executable, {sessions.__file__!r}, *shlex.split(sys.argv[-1])[2:]])\n"
             + "print(os.environ.get('SSH_SEND_RESULT', 'SENT: fixture recipient'))\n"
             + "raise SystemExit(int(os.environ.get('SSH_SEND_STATUS', '0')))\n",
             encoding="utf-8",
@@ -9098,24 +9299,39 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(forwarded[forwarded.index("--to") + 1], "mac")
 
     def test_remote_only_addresses_are_looked_up_before_local_transport_fallback(self) -> None:
-        for address in ("session:peer", "worker:peer-run/impl", "codex:peer-thread"):
-            with self.subTest(address=address):
-                self.peer([self.row("peer", address)])
-                listed = roster.peer_roster(os.environ)
-                listing = io.StringIO()
-                with mock.patch.object(roster, "roster", return_value=listed), redirect_stdout(listing):
-                    self.assertEqual(roster.main(["--json"]), 0)
-                document = cast(dict[str, object], json.loads(listing.getvalue()))
-                printed = cast(list[roster.SerializedRosterEntry], document["entries"])[0]
-                self.assertEqual(printed["machine"], "mac")
-                status, output, errors = self.run_main(printed["address"])
+        directory = self.enterContext(short_socket_directory())
+        listener = self.enterContext(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+        path = str(Path(directory) / "peer.sock")
+        listener.bind(path)
+        write_text_atomic(self.root / "peer-sessions" / f"{os.getpid()}.json", json.dumps({
+            "pid": os.getpid(), "sessionId": "peer", "name": "peer", "updatedAt": 1, "messagingSocketPath": path,
+        }))
+        for address, problems in (
+            ("session:peer", ()), ("worker:peer-run/impl", ()), ("codex:peer-thread", ()),
+            ("session:peer", ("peer session source unreadable",)),
+        ):
+            with self.subTest(address=address, problems=problems):
+                if problems:
+                    self.peer([], problems=problems)
+                    target, host = address, "mac"
+                else:
+                    self.peer([self.row("peer", address)])
+                    listed = roster.peer_roster(os.environ)
+                    listing = io.StringIO()
+                    with mock.patch.object(roster, "roster", return_value=listed), redirect_stdout(listing):
+                        self.assertEqual(roster.main(["--json"]), 0)
+                    document = cast(dict[str, object], json.loads(listing.getvalue()))
+                    printed = cast(list[roster.SerializedRosterEntry], document["entries"])[0]
+                    self.assertEqual(printed["machine"], "mac")
+                    target, host = printed["address"], printed["machine"]
+                status, output, errors = self.run_main(target)
                 self.assertEqual((status, errors), (0, ""), output)
                 forwarded = self.forwarded()[-1]
                 self.assertEqual(forwarded[forwarded.index("--to") + 1], address)
                 self.assertIn("--here", forwarded)
-                self.assertTrue(all(cast(list[str], call["args"])[2] == printed["machine"]
+                self.assertTrue(all(cast(list[str], call["args"])[2] == host
                                     for call in self.ssh_calls()))
-        self.assertEqual(len(self.forwarded()), 3)
+        self.assertEqual(len(self.forwarded()), 4)
         self.assertEqual(self.relayed, [])
         self.assertEqual(self.daemon_calls, [])
 
@@ -9270,7 +9486,9 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         director = self.row("queue", "codex:director-thread", machine="natedev")
         self.local = self.recipient_roster([director], [])
         os.environ["SSH_SNAPSHOT"], os.environ["SSH_ROSTER_STATUS"] = "ssh: connection refused", "255"
-        for target, expected_status in (("only peer", 3), ("queue-unit", 0), ("missing-peer", 3), ("missing-name", 2)):
+        for target, expected_status in (
+            ("only peer", 3), ("queue-unit", 0), ("missing-peer", 3), ("session:missing-peer", 3), ("missing-name", 2),
+        ):
             if expected_status == 2:
                 self.local = roster.Roster([], [])
                 self.staff_rows.clear()
@@ -9639,11 +9857,20 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         _ = write_registry(self.root / ".claude/config/models.conf")
         _ = (self.root / ".claude.json").write_text(json.dumps({
             "oauthAccount": {"emailAddress": "sender@example.invalid"}}))
+        _ = write_config_fixture(self.root / "config/accounts.conf")
+        label = "claude2"
+        login = f"{label}@example.invalid"
+        write_text_atomic(self.root / "agents" / f"{label}.md", f"---\nlogin: {login}\n---\n")
+        self.assertEqual(accounts.setup(label), [])
+        claude_home = accounts.account_dir(label)
+        write_text_atomic(claude_home / ".claude.json", json.dumps({"oauthAccount": {"emailAddress": login}}))
+        write_text_atomic(accounts.groups_file(), json.dumps({"units": label}))
         executable = self.root / ".local/bin/claude"
         executable.parent.mkdir(parents=True)
         _ = executable.write_text(python_tool_source(
-            "import json, socket, sys\n"
+            "import json, os, socket, sys\n"
             + "from scripts.message.test_send import INIT, OK, STAND_IN, answer, call, guarded_payload, relay_wire, stream\n"
+            + f"assert os.environ.get('CLAUDE_CONFIG_DIR') == {str(claude_home)!r}\n"
             + "prompt = sys.stdin.read()\n"
             + "target = json.loads(next(line[6:] for line in prompt.splitlines() if line.startswith('- to: ')))\n"
             + "summary = json.loads(next(line[11:] for line in prompt.splitlines() if line.startswith('- summary: ')))\n"

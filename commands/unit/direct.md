@@ -369,7 +369,7 @@ only to complete a report.
 
 - For a `detached_runs.py` run, run
   `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py stop --reason "<why>" <record>` with its record in
-  `${SESSION_DIR}/detached_runs/` (the `.json` beside its log). It checks the
+  `${SESSION_DIR}/detached_runs/` (the `.json` beside its log) or its bare run id. It checks the
   supervisor and the command identity, so a reused pid is never hit, and stops
   the command's process group. The supervisor delivers the stopped result.
 - A detached `verify.sh` run uses the same record and command: `verify.sh`
@@ -525,6 +525,8 @@ finishes, report its result and current progress header.
 
 A `conversation-pause:` message asks you to put its question to the user word for
 word. Never answer it for them.
+
+A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 </ProgressContract>
 
 <AuthorizationContract>

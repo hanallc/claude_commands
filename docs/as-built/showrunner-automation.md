@@ -180,6 +180,9 @@ A conflict or a merge commit names the commit and preserves main.
 `scripts/lib/waiting_rows.py` moves the checkout and keeps each waiting row live.
 A waiting row is a `config/*.conf` value that differs from HEAD; other edits in those files refuse the move.
 Main synchronization, local promotion, the Mac pull and the registry fast-forward use the same move.
+The move takes `checkout-move.lock` beside the journal before it writes the checkout or HEAD.
+It keeps the journal lock first and checks the move before it takes the write lock.
+Recovery also takes the write lock.
 After publication, the Mac pulls or receives a queued pull.
 `scripts/lib/mac_wake.py` sends a queued pull as soon as the Mac answers.
 Each queue writer and each quota pass call `mac_wake.start()`.
@@ -256,8 +259,15 @@ Each local Promote checkout must exist before the command pushes.
 
 For an enrolled production, use the exact staff document for live policy.
 The showrunner starts in the Git checkout that contains its staff document.
-The serving merge unit publishes from the integration worktree at `Merge checkout`.
-Run the enrolled production's merge tests in item 143 test copies.
+The serving merge unit uses the committed tip at `Merge checkout` to start a private gate checkout.
+Run merges and merge tests in the gate checkout.
+Run the enrolled production's gate test commands in numbered test copies of the exact gate commit.
+The gate publishes from its private checkout.
+After the push, the gate fast-forwards the clean showrunner checkout if its tip is an ancestor of the pushed commit.
+Git compares the old tip and updates the named merge branch only while HEAD still names it.
+If the checkout cannot fast-forward, the report gives the reason.
+A run that stops before publication leaves the showrunner checkout unchanged.
+Lifecycle reports and CI points count checkpoints reachable from the local merge branch or its origin tracking ref.
 Resolve the staff log path relative to the main checkout.
 Removal tools protect both checkouts and their branches.
 Sync refuses incoming paths that overlap the live document, LOG, or notes.
@@ -322,7 +332,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   1. *ancestry*: the checkpoint exists on an origin branch. Git ancestry identifies a checkpoint that already reached the merge branch. An already merged hash skips steps 2–7.
      For a shrink or as-built checkpoint, the test merge uses the pending commit's first parent as its base.
      Ancestry skips the commit if a clean test merge leaves the fetched `origin/main` tree unchanged.
-  2. *scope*: nothing staged in the merge checkout. Code paths have no responsibility filter.
+  2. *scope*: nothing staged in the private gate checkout. Code paths have no responsibility filter.
      `_unit_paths` excludes unchanged paths that an origin merge base contains.
      A path absent from that base remains in scope, including a deleted plan.
      The report gives both path counts.
@@ -346,11 +356,14 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      The copy uses the local commit before the push.
      AWS receives the commit in a Git bundle.
      Admission uses `BUILDLOG_UNIT` or the calling session's unit from the staff record.
-     Before publication, check that the merge checkout and branch still point to the tested tip.
-     A moved tip cancels publication with status 77 and keeps the local changes.
+     Before publication, check that the detached gate still points to the tested tip.
+     A moved gate tip cancels publication with status 77 and keeps the local changes.
+     No publication step uses the showrunner checkout HEAD to select a push commit (List 1122).
      The direct Git push uses the checked commit ID as the source.
-     A failed validation can roll back formatter commits from this run.
-     The branch reflog must show only updates from this validation since the checked commit.
+     `ValidateAndPush` validates the checked commit in a private copy with `--validate-only`.
+     A tested formatter commit from that copy enters the private gate only by fast-forward from the checked commit.
+     Then `push_direct.sh --publish-only <tip>` publishes that exact commit, and `--follow-published` follows its CI run.
+     A commit added to the gate checkout during tests or validation cancels publication with status 77.
      `parse_merge_tests` reads backticked entries before the first unquoted parenthesis and splits them with `shlex`.
      Each word expands home and environment variables.
      A remaining `$VAR` or an unavailable executable refuses the command by name.
@@ -362,15 +375,14 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      If every nextest `FAIL` row names a Known flaky test, run only those tests again.
      Use `verify.sh test [<package>] --filter <name>` per test, or `-E test(=<name>)` for other nextest commands.
      A pass alone continues with a LOG note in this case, or when Known flakes lists the package.
-     Otherwise, restore the tip before the checkpoint merge while origin still has its old tip.
-     This removes the checkpoint merge and the main merges from this run, while preserving earlier unpublished work.
+     Otherwise, stop publication. Restore the private gate to the tip before the checkpoint merge for the base check.
      A failure names the failed nextest tests or the failed gate modules (`--- <suite>/<module> exit=<rc> ---`).
      A module green on its rerun alone is not a red name. The rerun's names replace the first run's names when it names any.
   8. *base check*: merge the same `origin/main` into the restored tip, and run each red command there once.
      A gate base check uses `copies.py run` with the prepared base commit.
      Limit the run to failed names with `--filter`, `-E test(=<name>)`, or the gate's `--module <suite>/<module>`.
       The log gets `<name>_BASE_EXIT=<rc>` lines.
-      The check resets the checkout to the restored tip only if the checkout still points to the expected base commit.
+      The base check restores the private gate only if it still points to the expected commit.
       A green checkpoint runs no base check.
      A name red on the base too goes to the merge director. The run prints `merge director: <commands and names> red on base <commit> without the checkpoint; repair the base, then run the checkpoint again; test log: <log>`.
      The unit gets a repair line only for its own red names.
@@ -380,18 +392,22 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      A command that cannot start on the base, and a main conflict, also leave the red with the unit.
      A resumed merge whose restored tip already holds the checkpoint runs no base check.
      A batch stops at its first red test step and returns every row with the failed step and the row's test selection.
+     A batch rerun publishes the merge tip only when the batch record names a green test run on that exact tip.
+     Otherwise, the gate starts from the current showrunner tip and merges and tests the pending rows again.
   9. *push and promote*: `tested_main_push` acquires `main_push_lock` and fetches main after tests.
-     It publishes only when the tested tip contains main.
-     Otherwise, it keeps the lock, merges main, retests the new paths, and tries again.
+     It publishes only when the candidate contains main.
+     If main moved, it keeps the lock, merges main, retests the new paths, and tries again.
+     A settings-only main move can publish without a retest under the approved settings exception.
      The first test run is outside this lock. Retests run inside it, so main cannot move under a tested tip.
      `push_git` pushes without another merge.
      A main conflict aborts the merge and reports `push: held` with the conflicting paths.
      A conflict with main ends a batch and sends the conflicting paths to every requester.
      The next queued item can proceed.
-     Preparation failure restores the tip before this run when origin still has its old tip.
-     An interrupted promotion and a child handoff use the same test loop.
-     Each caller retains its own rollback rule for a failed push.
-     `ValidateAndPush` uses `validate_and_push.sh --quick --to <merge branch>` with the configured fix subject and optional `--cancel-prior`.
+     A preparation failure leaves the showrunner checkout unchanged.
+     An interrupted promotion and a child handoff use the same gate and test loop.
+     `ValidateAndPush` uses `validate_and_push.sh --quick --to <merge branch> --validate-only` with the configured fix subject and optional `--cancel-prior`.
+     Once the validation push confirms publication, the gate completes the checkout update and receipts if SIGTERM arrives.
+     An enrolled production uses its integration checkout for promotion approval.
      Local promotion fast-forwards each main checkout to the pushed tip and keeps its waiting setting rows live.
      Before it moves the checkout that the running code imports from, `code_pin.pin_before_move` pins later `scripts` imports to that checkout's start commit.
      So a step after the promotion never imports a new module beside old modules in memory. A checkout with local changes under `scripts` is not pinned.
@@ -408,7 +424,11 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      The LOG line identifies the checkpoint, merge, tests, push, and promotion.
      An existing matching log line skips the write.
 - **Merge report.** Step 9 prints `into: <path> (<branch>) — <why>; unblocks: <what>` as it reaches each place: the merge-branch checkout (`the merge branch collects every unit's checkpoints`; unblocks `<gate id>: <Waiting cell>` for each Gates row whose **Waits on** is `<unit> phase <N>`, else `no gate`), then each Promote checkout and the Mac (`sessions on <machine> run the installed commands from it`; unblocks `the live gate of <unit> phase <N>`). Only a code checkpoint's first merge names a gate.
-- **Re-run.** A hash already merged reads `PushedTip | NotYetPushed` from origin, skips the push when pushed, and re-runs every promotion, each a no-op at the tip. A merge not yet pushed is one a killed run left untested, so the re-run runs its merge tests first, and red undoes the merge as on a first run. A failed promote is re-run with the same command.
+- **Rerun.** A published checkpoint resumes its completion steps.
+  A published handoff retries the showrunner fast-forward even when the production has no promotion target.
+  The gate can resume an unpublished push only when its exact tip has a matching green record.
+  If main moves, the gate applies the same retest rule as the first run.
+  Otherwise, a run without a matching green record starts again at the showrunner tip.
 - **Change review** (`scripts/production/change_review.py`).
   A visible checkpoint line has three fields: `<what changed> | <how to try> | <what you see>`.
   An optional fourth field, `after <step>`, names a required rebuild, restart or deploy.

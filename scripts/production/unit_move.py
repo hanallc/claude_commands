@@ -515,6 +515,21 @@ def _finish_rename_push(record: staff.StaffSnapshot, row: staff.StaffRow,
         raise RenameRefused(f"branch {pending.branch}: push is unfinished: {detail}") from error
 
 
+def _report_stopped_members(members: Iterable[staff.StaffRow], live: set[staff.StaffId]) -> None:
+    """Report members that were not running before the move; the move starts and stops none."""
+    idle = 0
+    for member in members:
+        if member.id in live:
+            continue
+        if member.kind == "worker":
+            idle += 1
+        else:
+            print(f"info: {member.name}: was already stopped; agents restart --only {member.id}")
+    if idle:
+        noun = "worker" if idle == 1 else "workers"
+        print(f"info: {idle} idle {noun} not running; a dispatch resumes them")
+
+
 def _check_move_deadline() -> None:
     """Start no operation after the shared deadline."""
     if time.monotonic() >= worker_lifecycle.effective_deadline():
@@ -1035,9 +1050,7 @@ def move_idle_folder(
         live_members = cast(Callable[[Iterable[staff.StaffRow], staff.StaffSnapshot], list[staff.StaffRow]], restart.live_members)
         members = [row, *record.find(kind="worker", parent=row.id)]
         live = {member.id for member in live_members(members, record)}
-        for member in members:
-            if member.id not in live:
-                print(f"info: {member.name}: stopped; agents restart --only {member.id}")
+        _report_stopped_members(members, live)
         changed = rename_unit
         push_finished = False
         apply_move = (prepare_checkout_move(source, folder, destination, managed)
@@ -1428,9 +1441,7 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
         if workers := [member.name for member in members if member.kind == "worker" and member.id in live]:
             print(f"{row.name}: folder move deferred while {', '.join(workers)} runs; rerun when idle")
             return False
-        for member in members:
-            if member.id not in live:
-                print(f"info: {member.name}: stopped; agents restart --only {member.id}")
+        _report_stopped_members(members, live)
         if move_complete:
             if isinstance(branch, str):
                 _sync_and_push_moved_branch(folder, branch)

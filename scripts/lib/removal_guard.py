@@ -27,7 +27,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Protocol, cast, final
 
-from scripts.buildlog.repository import repo_name
+from scripts.buildlog.repository import git_common_dir, word_from_git_directory
 from scripts.lib import conf
 from scripts.lib.atomic_file import (
     AtomicDurabilityUnconfirmed, TEMPORARY_NAME, remove_abandoned_temporary_file, write_text_atomic,
@@ -40,9 +40,9 @@ OWNER_MARKER = ".build-folder-owner.json"
 PATH_TEMPLATES_KEY = "removal.path_templates"
 CARGO_TAG = "CACHEDIR.TAG"
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-LEGACY_TOP = frozenset(("cargo", "paths", "claude", "hana-ci", "session"))
+LEGACY_TOP = frozenset(("cargo", "paths", "hana-ci", "session"))
 PROTECTED_TOP = LEGACY_TOP | USER_REMOVAL_ROOTS
-RESERVED_UNIT_NAMES = frozenset(("main", "ci"))
+RESERVED_UNIT_NAMES = frozenset(("main", "ci", "scratch"))
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 
 
@@ -126,14 +126,22 @@ def known_names() -> KnownNames:
     except (OSError, staff.StaffRefused) as error:
         raise Refused(RefusalReason.UNAVAILABLE_STAFF, str(error)) from error
     repositories: set[str] = set()
+    checked_common_dirs: set[str] = set()
     for row in rows:
-        if not isinstance(row.worktree, (staff.PresentWorktree, staff.RemovedWorktree)):
+        if (row.kind not in ("producer", "unit")
+                or not isinstance(row.worktree, (staff.PresentWorktree, staff.RemovedWorktree))):
             continue
-        if row.kind == "producer":
-            repositories.add(row.worktree.path.name.removesuffix("-trunk"))
-        if row.kind in ("producer", "unit") and (name := repo_name(str(row.worktree.path))):
-            repositories.add(name)
-    return KnownNames(frozenset(repositories), frozenset(row.name for row in rows if row.kind == "unit"))
+        try:
+            common_dir = git_common_dir(str(row.worktree.path))
+            if common_dir is None or common_dir in checked_common_dirs:
+                continue
+            checked_common_dirs.add(common_dir)
+            name = word_from_git_directory(Path(common_dir))
+        except (OSError, ValueError):
+            continue
+        repositories.add(name)
+    return KnownNames(frozenset(repositories), frozenset(
+        name for row in rows if row.kind == "unit" for name in row.current_and_former_names))
 
 
 @dataclass(frozen=True)

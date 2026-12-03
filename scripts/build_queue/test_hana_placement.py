@@ -895,19 +895,22 @@ class HanaGpuQueueTests(unittest.TestCase):
         from pathlib import Path
         import subprocess
 
-        from scripts.aws_target import gpu_size_trial
+        from scripts.aws_target import cloud_gate, gpu_size_trial
         from scripts.build_targets import build_targets
         from scripts.buildlog import treekey
         from scripts.copies import copies
         from scripts.direct.runner_result import UsableRunnerResult, read_result
         from scripts.direct.step_selection import Pinned
+        from scripts.lib.shell_test_support import shell_functions
 
-        with PlacementFixture() as fixture:
+        with (mock.patch.object(cloud_gate, 'start_reconcile_service',
+                    side_effect=AssertionError('A settled claim does not need reconciliation')),
+                PlacementFixture() as fixture):
             settings = fixture.root / 'cloud_gate.conf'
             repository = 'https://github.com/fixture/hana'
             _ = settings.write_text('enabled=on\nexecution_transport=hana-gpu\nhana_gpu_route_enabled=on\n'
                 + f'hana_gpu_repository={repository}\nhana_gpu_instance_types=g6.2xlarge\n'
-                + 'hana_gpu_selections=hana_mimesis_tools:shader_variants\n# range: 1..60\napi_timeout_s=30\n')
+                + '# range: 1..60\napi_timeout_s=30\n')
             _ = (fixture.root / 'build_targets.conf').write_text(
                 'targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n'
                 + 'pinned_targets=hana-gpu\nkind.hana-gpu=ssh\nplatform.hana-gpu=linux\n'
@@ -1016,10 +1019,7 @@ class HanaGpuQueueTests(unittest.TestCase):
                 self.assertEqual(reply.state, placement.ClosedAssignment(reason))
 
             shell = Path(__file__).resolve().parents[1] / 'direct/verify.sh'
-            script = shell.read_text()
-            start_at = script.index('pinned_target_refuse()')
-            stop_at = script.index('\nmac_only_refuse()', start_at)
-            pinned_refusal = script[start_at:stop_at] + (
+            pinned_refusal = shell_functions(shell, 'finish_hana_gpu_cost', 'pinned_target_refuse') + (
                 'note_event() { :; }\nPINNED_TARGET=hana-gpu\npinned_target_refuse "$1"')
             refused = subprocess.run(['bash', '-c', pinned_refusal, 'verify.sh', result.reason],
                                      capture_output=True, text=True, timeout=5)

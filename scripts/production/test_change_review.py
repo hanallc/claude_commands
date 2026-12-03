@@ -31,7 +31,7 @@ from unittest import mock
 from uuid import UUID
 
 
-from scripts.production import change_review, record_store, the_list
+from scripts.production import change_review, investigation, record_store, the_list
 from scripts.lib import conf, copy_record, file_lock, main_push_lock, session_folder
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.checkout_test_support import write_python_tool
@@ -49,7 +49,7 @@ from scripts.production.change_review import Invisible, Malformed, Visible
 from scripts.production.change_review_test_support import (
     fixture_image, fixture_row_image, pictured_changes, pictured_publication, pictured_review_lines,
 )
-from scripts.review_links import change_page, console, image_store, review_events, review_later
+from scripts.review_links import change_page, console, image_store, images, review_events, review_later
 
 # Importable once change_review has put scripts/lib on the path.
 from scripts.lib import scratch
@@ -1088,6 +1088,46 @@ class ProducerWriterTests(ProducerFixture):
                 self.assertEqual(row["Producer"], self.unit.id)
                 self.assertNotIn(self.unit.name, row["Producer"])
                 self.assertEqual(row["Production"], production.owner.id)
+
+    def test_append_rows_uses_the_production_showrunner_for_a_removed_producer(self) -> None:
+        record = staff.snapshot()
+        showrunner = unit_lookup.doc_owner(self.doc, record)
+        remaining = replace(record, rows=tuple(row for row in record.rows if row.id != self.unit.id))
+        machine = remote.local_machine()
+        removed = replace(self.unit, worktree=staff.RemovedWorktree(machine, self.root / "unit"))
+        receipt = staff.RetiredUnitCopyCleanup("a" * 32, machine, (self.unit.id,),
+                                               (self.unit.current_session,), showrunner.id)
+        claim = staff.RetirementCheckoutClaim("b" * 32, machine, self.root / "unit", self.root / "unit")
+        for evidence, snapshot in (
+            ("staff row", replace(remaining, rows=(*remaining.rows, removed))),
+            ("copy receipt", replace(remaining, retirement_cleanup={self.unit.id: receipt})),
+            ("checkout receipt", replace(remaining, retirement_cleanup={self.unit.id: claim})),
+        ):
+            with self.subTest(evidence=evidence):
+                self.listing.unlink(missing_ok=True)
+                source = change_review.UnitSource(self.doc, change_review.MissingUnitWorktree(), self.unit.name, self.unit.id)
+                change = change_review.PublicationChange(Visible("Publication", "Read", "Proof"), source,
+                                                         self.unit.id, "a" * 40, self.unit.name)
+                changes = pictured_changes([change, Visible("Manual", "Read", "Proof")])
+                _ = change_review.append_rows(self.listing, changes, date(2026, 11, 2), "", self.doc,
+                                              producers=[self.unit.id, self.unit.id], record=snapshot)
+                rows = change_review.pending(self.listing)
+                self.assertEqual([(row["Producer"], row["Production"]) for row in rows],
+                                 [(showrunner.id, showrunner.id)] * 2)
+
+    def test_append_rows_keeps_an_unknown_producer_unrouted(self) -> None:
+        record = staff.snapshot()
+        unknown = staff.StaffId(fixture_runtime_id("unknown-producer"))
+        change = change_review.PublicationChange(Visible("Publication", "Read", "Proof"),
+                                                 change_review.UnresolvedSource(), unknown, "a" * 40, "")
+        changes = pictured_changes([change, Visible("Manual", "Read", "Proof")])
+        _ = change_review.append_rows(self.listing, changes, date(2026, 11, 2), "", self.doc,
+                                      producers=[unknown, unknown], record=record)
+        routing = change_routing.StaffRouting(record, {})
+        rows = change_review.pending(self.listing)
+        self.assertEqual([row["Producer"] for row in rows], [unknown, unknown])
+        for row in rows:
+            self.assertIsInstance(routing.owner(row, self.listing), change_routing.UnroutedChange)
 
     def test_unit_merge_with_an_unmatched_slug_writes_the_units_staff_id(self) -> None:
         merged = self.merge("unmatched-checkpoint-slug")
@@ -4095,59 +4135,478 @@ class ActionTest(unittest.TestCase):
         self.assertIn("change-review/C76 | Font redraw | no verdict | new item: Font redraw", output)
         self.assertIn(f"change-review/C77 | Font redraw | no verdict | {item.id} (commit text)", output)
 
-    def test_backfill_write_links_matches_keeps_closed_rows_out_and_opens_open_rows_once(self) -> None:
-        linked = the_list.add(KEEPER_ID, "Existing review", owner=staff.StaffId(DEMO_ID), source="test", changes={})
-        _ = the_list.link(KEEPER_ID, linked.id, ("change-review/C72",), source="test")
-        matched = the_list.add(KEEPER_ID, "Fonts", owner=staff.StaffId(DEMO_ID), source="test", changes={})
-        _ = self.path.write_text(LIST + "| C71 | Failed check | not works | 2026-10-13 |\n"
-                                 + "| C72 | Linked check | fine | 2026-10-13 |\n")
-        matches = self.path.parent / "matches.tsv"
-        _ = matches.write_text(f"key\titem\nchange-review/C77\t{matched.id}\nchange-review/C70\tnew\n")
-        args = ("backfill-items", "--write", "--list", str(self.path), "--owner", "change-review=demo",
-                "--production", DOC)
-        self.assertEqual(run(*args, "--matches", str(matches)),
-                         (0, "change-review/C76 | new open item | L3 | Bug\nchange-review/C71 | new open item | L4 | Bug\n"
-                          + "1 before the List\n2 link\n2 new open Bug\n2 new open item\n", ""))
-        opened = the_list.load(KEEPER_ID, "L3")
-        self.assertEqual((opened.title, opened.reviews, opened.state is the_list.ItemState.CLOSED, opened.item_type),
-                         ("Panels keep shields", ("change-review/C76",), False, the_list.ItemType.BUG))
-        rows = {row["#"]: row.get("Item") for row in (*change_review.review_snapshot(self.path).pending,
-                                                      *change_review.review_snapshot(self.path).reviewed)}
-        self.assertEqual(rows, {"C76": "L3", "C77": matched.id, "C70": change_review.BEFORE_LIST, "C71": "L4",
-                                "C72": linked.id})
-        self.assertEqual(run(*args), (0, "5 saved before\n", ""), "a rerun changes nothing")
-        self.assertEqual(len(the_list.records(KEEPER_ID, include_closed=True)), 4)
+    def _backfill_preview(self, *inputs: str) -> tuple[Path, str]:
+        status, output, error = run("backfill-items", "--list", str(self.path), "--dry-run", *inputs)
+        self.assertEqual((status, error), (0, ""))
+        plan = self.path.parent / "approved.tsv"
+        _ = plan.write_text(output)
+        return plan, output
 
-    def test_backfill_write_finds_every_owner_before_it_writes_a_list(self) -> None:
+    def _backfill_backup(self, plan: Path, *inputs: str) -> tuple[str, ...]:
+        backup = plan.with_name("backup")
+        status, output, error = run("backfill-items", "--list", str(self.path),
+                                    "--plan", str(plan), "--backup", str(backup), *inputs)
+        self.assertEqual((status, error), (0, ""))
+        self.assertEqual(output, plan.read_text())
+        return ("--plan", str(plan), "--backup", str(backup))
+
+    def _backfill_setup(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        args = ("backfill-items", "--list", str(self.path))
+        inputs = ("--owner", "change-review=demo")
+        plan, _ = self._backfill_preview(*inputs)
+        return args, self._backfill_backup(plan, *inputs)
+
+    def test_backfill_skips_the_internal_review_verdict(self) -> None:
+        closed = "| C43 | Test timing | showrunner vet: closed as internal | 2026-10-29 |\n"
+        _ = self.path.write_text(LIST + closed)
+        _, preview = self._backfill_preview("--owner", "change-review=demo")
+        self.assertNotIn("change-review/C43\t", preview)
+        args, backup = self._backfill_setup()
+        self.assertEqual(run(*args, "--write", *backup)[::2], (0, ""))
+        self.assertIn(closed, self.path.read_text())
+
+    def test_backfill_reopens_failed_returned_and_feedback_verdicts(self) -> None:
+        _ = self.path.write_text(
+            LIST + "| C71 | Failed check | Does not work | 2026-10-13 |\n"
+            + "| C72 | Returned check | Showrunner vet: returned | 2026-10-13 |\n"
+            + "| C73 | Feedback | I just gave feedback | 2026-10-13 |\n"
+            + "| C74 | Old change | stale: other work took its place | 2026-10-13 |\n"
+            + "| C75 | Held change | not ready for review | 2026-10-13 |\n"
+        )
+        _, preview = self._backfill_preview("--owner", "change-review=demo")
+        keys = {line.split("\t", 1)[0] for line in preview.splitlines()[1:]}
+        self.assertEqual(keys, {f"change-review/C{number}" for number in (71, 72, 73, 76, 77)})
+
+    def test_backfill_restore_keeps_a_new_item_used_as_a_main_goal(self) -> None:
+        args, backup = self._backfill_setup()
+        self.assertEqual(run(*args, "--write", *backup)[::2], (0, ""))
+        item = the_list.load(KEEPER_ID, "L1")
+        _ = the_list._set_goal(item.producer, item.id, keeper=KEEPER_ID)  # pyright: ignore[reportPrivateUsage]
+        status, output, error = run(*args, "--restore", backup[-1])
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("Removed 1 new items. Kept 1 edited or referenced new items.", output)
+        self.assertEqual(the_list.load(KEEPER_ID, item.id).reviews, ())
+
+    def test_backfill_restore_keeps_an_investigation_destination(self) -> None:
+        args, backup = self._backfill_setup()
+        self.assertEqual(run(*args, "--write", *backup)[::2], (0, ""))
+        owner = staff.StaffId(DEMO_ID)
+        record = investigation.file(owner, "Inspect the List item", "Check the item.", waiting_why="Check the item.")
+        path = investigation.review_record_path(owner, record.id)
+        destination = investigation.ListDestination(KEEPER_ID, 1)
+        _ = investigation.file_on_list(path, lambda _: destination)
+        status, output, error = run(*args, "--restore", backup[-1])
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("Removed 1 new items. Kept 1 edited or referenced new items.", output)
+        self.assertEqual(the_list.load(KEEPER_ID, "L1").reviews, ())
+
+    def test_backfill_restore_keeps_picture_destinations(self) -> None:
+        args, backup = self._backfill_setup()
+        self.assertEqual(run(*args, "--write", *backup)[::2], (0, ""))
+        root = self.path.parent / "review-links"
+        shot = self.path.parent / "fixture.png"
+        _ = shot.write_bytes(b"private picture")
+        owner = staff.StaffId(DEMO_ID)
+        with mock.patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}):
+            picture = images.register(shot, "Check the panel", owner, "List 1", list_item="L1")
+            removed = images.register(shot, "Check the font", owner, "List 2", list_item="L2")
+            images.delete(root, removed["id"])
+            status, output, error = run(*args, "--restore", backup[-1])
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("Removed 0 new items. Kept 2 edited or referenced new items.", output)
+        self.assertEqual(the_list.load(KEEPER_ID, "L1").reviews, ())
+        self.assertEqual(the_list.load(KEEPER_ID, "L2").reviews, ())
+        self.assertTrue(all(not row.get("Item") for row in change_review.review_rows(self.path)))
+        directory = images.images_root(root)
+        self.assertEqual(image_store.read_record(directory / picture["id"]).get("list_item"), "L1")
+        self.assertEqual(image_store.read_answers(directory, removed["id"]).get("list_item"), "L2")
+
+    def test_backfill_restore_uses_saved_answers_after_interrupted_picture_deletion(self) -> None:
+        args, backup = self._backfill_setup()
+        self.assertEqual(run(*args, "--write", *backup)[::2], (0, ""))
+        root = self.path.parent / "review-links"
+        shot = self.path.parent / "fixture.png"
+        _ = shot.write_bytes(b"private picture")
+        directory = images.images_root(root)
+        with mock.patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}):
+            picture = images.register(shot, "Check the panel", staff.StaffId(DEMO_ID), "List 1", list_item="L1")
+            picture_folder = directory / picture["id"]
+            (picture_folder / image_store.RECORD).unlink()
+            saved = (self.path, Path(backup[-1]) / "publication.json",
+                     *(the_list.folder(KEEPER_ID) / f"L{number}.md" for number in (1, 2)))
+            before = {path: path.read_bytes() for path in saved}
+
+            status, output, error = run(*args, "--restore", backup[-1])
+            self.assertEqual((status, output), (1, ""))
+            self.assertIn(image_store.RECORD, error)
+            self.assertEqual({path: path.read_bytes() for path in saved}, before)
+
+            image_store.write_answers(directory, image_store.new_answers(picture))
+            self.assertTrue(picture_folder.is_dir())
+            status, output, error = run(*args, "--restore", backup[-1])
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("Removed 1 new items. Kept 1 edited or referenced new items.", output)
+        self.assertEqual(the_list.load(KEEPER_ID, "L1").reviews, ())
+        self.assertTrue(all(not row.get("Item") for row in change_review.review_rows(self.path)))
+
+    def test_backfill_restore_checks_references_before_changing_either_side(self) -> None:
+        args, backup = self._backfill_setup()
+        self.assertEqual(run(*args, "--write", *backup)[::2], (0, ""))
+        owner = staff.StaffId(DEMO_ID)
+        record = investigation.file(owner, "Inspect the List item", "Check the item.", waiting_why="Check the item.")
+        path = investigation.review_record_path(owner, record.id)
+        _ = investigation.file_on_list(path, lambda _: investigation.ListDestination(KEEPER_ID, 1))
+        original = path.read_bytes()
+        _ = path.write_bytes(original + b"\xff")
+        saved = (self.path, Path(backup[-1]) / "publication.json",
+                 *(the_list.folder(KEEPER_ID) / f"L{number}.md" for number in (1, 2)))
+        before = {file: file.read_bytes() for file in saved}
+        status, output, error = run(*args, "--restore", backup[-1])
+        self.assertEqual((status, output), (1, ""))
+        self.assertIn("utf-8", error)
+        self.assertEqual({file: file.read_bytes() for file in saved}, before)
+
+        _ = path.write_bytes(original)
+        status, output, error = run(*args, "--restore", backup[-1])
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("Removed 1 new items. Kept 1 edited or referenced new items.", output)
+        self.assertEqual(the_list.load(KEEPER_ID, "L1").reviews, ())
+        self.assertTrue(all(not row.get("Item") for row in change_review.review_rows(self.path)))
+
+    def test_backfill_restore_keeps_a_closed_pair_with_a_saved_item_cell(self) -> None:
+        item = the_list.add(KEEPER_ID, "Existing", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = self.path.write_text(LIST.replace("| How to check |", "| How to check | Item |")
+                                 .replace("| --- | --- | --- | --- | --- |", "| --- | --- | --- | --- | --- | --- |")
+                                 .replace("| Launch Hana |", f"| Launch Hana | {item.id} |")
+                                 .replace("| Change a font |", "| Change a font | |"))
+        args, backup = self._backfill_setup()
+        with mock.patch.object(change_review, "_publish_backfill_tables", side_effect=OSError("stop")):
+            self.assertEqual(run(*args, "--write", *backup), (1, "", "stop\n"))
+        _ = change_review.record_verdict(self.path, "C76", "works", date(2026, 12, 2), PRODUCTION)
+        status, output, error = run(*args, "--restore", backup[-1])
+        self.assertEqual(status, 0)
+        self.assertIn("Kept 1 conflicting pairs", output)
+        self.assertIn("change-review/C76: the review row is closed", error)
+        row = next(row for row in change_review.review_rows(self.path) if row["#"] == "C76")
+        self.assertEqual((row["Item"], row["Verdict"]), (item.id, "works"))
+        self.assertEqual(the_list.load(KEEPER_ID, item.id).reviews, ("change-review/C76",))
+
+    def test_backfill_creates_read_items(self) -> None:
+        args, backup = self._backfill_setup()
+        self.assertEqual(run(*args, "--write", *backup)[::2], (0, ""))
+        items = the_list.records(KEEPER_ID)
+        self.assertEqual(len(items), 2)
+        for item in items:
+            self.assertIs(item.state, the_list.ItemState.NEW)
+            self.assertIs(item.unread_at, the_list.NoTimestamp.UNSET)
+
+    def test_backfill_plan_and_write_link_both_sides_and_keep_closed_rows(self) -> None:
+        target = the_list.add(KEEPER_ID, "Fonts", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.close(KEEPER_ID, target.id, "Fixed", source="test")
+        target_path = the_list.change_backfill_item_path(KEEPER_ID, target.id)
+        original = target_path.read_bytes().removesuffix(b"\n")
+        _ = target_path.write_bytes(original)
+        closed = "| C71 | Held change | not ready for review | 2026-10-13 |\n"
+        _ = self.path.write_text(LIST + closed)
+        matches = self.path.parent / "matches.tsv"
+        _ = matches.write_text(f"key\titem\nchange-review/C77\t{target.id}\nchange-review/C70\t{target.id}\n")
+        args = ("backfill-items", "--list", str(self.path))
+        inputs = ("--owner", "change-review=demo", "--matches", str(matches))
+        plan, preview = self._backfill_preview(*inputs)
+        self.assertIn("change-review/C76\tnew item\t\tBug\tPanels keep shields\t", preview)
+        self.assertIn("change-review/C77\tlink\tL1\t\t\t", preview)
+        self.assertNotIn("C70\t", preview)
+        self.assertNotIn("C71\t", preview)
+        backup = self._backfill_backup(plan, *inputs)
+        self.assertEqual(len(the_list.records(KEEPER_ID, include_closed=True)), 1)
+        status, written, error = run(*args, "--write", *backup)
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn(closed, self.path.read_text())
+        rows = {row["#"]: row.get("Item") for row in change_review.review_rows(self.path)}
+        self.assertEqual(rows, {"C76": "L2", "C77": "L1", "C70": None, "C71": None})
+        target = the_list.load(KEEPER_ID, "L1")
+        self.assertEqual((target.state, target.reviews), (the_list.ItemState.CLOSED, ("change-review/C77",)))
+        opened = the_list.load(KEEPER_ID, "L2")
+        self.assertEqual((opened.title, opened.reviews, opened.state, opened.item_type),
+                         ("Panels keep shields", ("change-review/C76",), the_list.ItemState.NEW,
+                          the_list.ItemType.BUG))
+        self.assertEqual(run(*args, "--dry-run", *inputs), (0, preview.splitlines()[0] + "\n", ""))
+        self.assertEqual(run(*args, "--write", *backup), (0, written, ""))
+        self.assertEqual(len(the_list.records(KEEPER_ID, include_closed=True)), 2)
+        self.assertEqual(run(*args, "--restore", backup[-1])[::2], (0, ""))
+        self.assertEqual(target_path.read_bytes(), original)
+
+    def test_backfill_plan_holds_an_unsure_match_and_uses_a_hand_match(self) -> None:
+        target = the_list.add(KEEPER_ID, "Existing", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        shown = LIST.replace("Launch Hana |", f"Launch Hana for List {target.number} |")
+        _ = self.path.write_text(shown)
+        unsure = self.path.parent / "unsure.tsv"
+        _ = unsure.write_text(f"key\titem\nchange-review/C76\tunsure {target.id}\n"
+                              + f"change-review/C77\tunsure {target.id}\n")
+        matches = self.path.parent / "matches.tsv"
+        _ = matches.write_text(f"key\titem\nchange-review/C77\t{target.id}\n")
+        _, plan = self._backfill_preview("--owner", "change-review=demo", "--unsure", str(unsure), "--matches", str(matches))
+        self.assertIn("change-review/C76\tnew item from unsure\t\tBug\t", plan)
+        self.assertIn("change-review/C77\tlink\tL1\t", plan)
+        self.assertEqual(self.path.read_text(), shown)
+
+    def test_backfill_restore_keeps_later_edits(self) -> None:
+        target = the_list.add(KEEPER_ID, "Original", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        matches = self.path.parent / "matches.tsv"
+        _ = matches.write_text(f"key\titem\nchange-review/C77\t{target.id}\n")
+        inputs = ("--owner", "change-review=demo", "--matches", str(matches))
+        plan, _ = self._backfill_preview(*inputs)
+        args = ("backfill-items", "--list", str(self.path))
+        backup = self._backfill_backup(plan, *inputs)
+        self.assertEqual(run(*args, "--write", *backup)[::2], (0, ""))
+        _ = change_review.record_verdict(self.path, "C76", "not works: test again", date(2026, 12, 2), PRODUCTION)
+        later = the_list.add(KEEPER_ID, "Filed later", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        updated = the_list.update(KEEPER_ID, target.id, {"title": "Later title"}, source="test")
+        _ = the_list.link(KEEPER_ID, target.id, ("another/C1",), source="test")
+        counter = the_list.folder(KEEPER_ID) / ".next-number"
+        value = counter.read_text()
+        status, output, error = run(*args, "--restore", backup[-1])
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("Restored 2 pairs. Kept 0 conflicting pairs.", output)
+        self.assertIn("Removed 1 new items", output)
+        rows = {row["#"]: row for row in change_review.review_rows(self.path)}
+        self.assertEqual(rows["C76"]["Verdict"], "not works: test again")
+        self.assertFalse(rows["C76"].get("Item"))
+        self.assertFalse(rows["C77"].get("Item"))
+        self.assertEqual(the_list.load(KEEPER_ID, target.id).title, updated.title)
+        self.assertEqual(the_list.load(KEEPER_ID, target.id).reviews, ("another/C1",))
+        self.assertEqual(the_list.load(KEEPER_ID, later.id), later)
+        self.assertEqual(counter.read_text(), value)
+
+    def test_backfill_restore_keeps_a_closed_pair_and_referenced_or_edited_items(self) -> None:
+        additional = "| C79 | Another change | 2026-10-14 | not yet | See it |\n"
+        _ = self.path.write_text(LIST.replace("## Questions", additional + "\n## Questions").replace(
+            "Change a font |\n\n", "Change a font |\n"))
+        args, backup = self._backfill_setup()
+        self.assertEqual(run(*args, "--write", *backup)[::2], (0, ""))
+        _ = change_review.record_verdict(self.path, "C76", "works", date(2026, 12, 2), PRODUCTION)
+        _ = the_list.update(KEEPER_ID, "L2", {"title": "Edited new item"}, source="test")
+        later = the_list.add(KEEPER_ID, "Depends on L3", owner=staff.StaffId(DEMO_ID), source="test",
+                             changes={"related_to": (3,)})
+        status, output, error = run(*args, "--restore", backup[-1])
+        self.assertEqual(status, 0)
+        self.assertIn("change-review/C76: the review row is closed", error)
+        self.assertIn("Kept 1 conflicting pairs", output)
+        self.assertIn("Kept 2 edited or referenced new items", output)
+        rows = {row["#"]: row for row in change_review.review_rows(self.path)}
+        self.assertEqual((rows["C76"]["Item"], rows["C76"]["Verdict"]), ("L1", "works"))
+        self.assertEqual(the_list.load(KEEPER_ID, "L1").reviews, ("change-review/C76",))
+        self.assertEqual(the_list.load(KEEPER_ID, "L2").title, "Edited new item")
+        self.assertEqual(the_list.load(KEEPER_ID, "L2").reviews, ())
+        self.assertEqual(the_list.load(KEEPER_ID, "L3").reviews, ())
+        self.assertEqual(the_list.load(KEEPER_ID, later.id), later)
+
+    def test_backfill_restore_keeps_a_pair_whose_reverse_link_moved(self) -> None:
+        args, backup = self._backfill_setup()
+        self.assertEqual(run(*args, "--write", *backup)[::2], (0, ""))
+        other = the_list.add(KEEPER_ID, "New target", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.unlink(KEEPER_ID, "L1", ("change-review/C76",), source="test")
+        _ = the_list.link(KEEPER_ID, other.id, ("change-review/C76",), source="test")
+        status, _, error = run(*args, "--restore", backup[-1])
+        self.assertEqual(status, 0)
+        self.assertIn("change-review/C76: the reverse link changed. Kept the pair.", error)
+        rows = {row["#"]: row.get("Item") for row in change_review.review_rows(self.path)}
+        self.assertEqual(rows["C76"], "L1")
+        self.assertFalse(rows["C77"])
+        self.assertEqual(the_list.load(KEEPER_ID, other.id).reviews, ("change-review/C76",))
+
+    def test_backfill_restore_keeps_a_reverse_key_from_before_the_pass(self) -> None:
+        target = the_list.add(KEEPER_ID, "Original", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        original = the_list.link(KEEPER_ID, target.id, ("change-review/C77",), source="test")
+        matches = self.path.parent / "matches.tsv"
+        _ = matches.write_text(f"key\titem\nchange-review/C77\t{target.id}\n")
+        inputs = ("--owner", "change-review=demo", "--matches", str(matches))
+        plan, _ = self._backfill_preview(*inputs)
+        backup = self._backfill_backup(plan, *inputs)
+        args = ("backfill-items", "--list", str(self.path))
+        self.assertEqual(run(*args, "--write", *backup)[::2], (0, ""))
+        self.assertEqual(run(*args, "--restore", backup[-1])[::2], (0, ""))
+        self.assertEqual(the_list.load(KEEPER_ID, target.id), original)
+        self.assertTrue(all(not row.get("Item") for row in change_review.review_rows(self.path)))
+
+    def test_backfill_allocates_after_a_new_item_between_backup_and_write(self) -> None:
+        args, backup = self._backfill_setup()
+        added = the_list.add(KEEPER_ID, "Filed after backup", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        self.assertEqual(added.id, "L1")
+        status, written, error = run(*args, "--write", *backup)
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("change-review/C76\tnew item\tL2\t", written)
+        self.assertIn("change-review/C77\tnew item\tL3\t", written)
+        self.assertEqual(the_list.load(KEEPER_ID, added.id), added)
+
+    def test_backfill_refuses_to_write_after_the_keeper_changes(self) -> None:
+        args, backup = self._backfill_setup()
+        other = fixture_member("producer", name="new-backfill-keeper")
+        _ = self.enterContext(mock.patch.object(record_store, "list_keeper", return_value=other))
+        allocated = the_list.add(other.id, "New keeper's item", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        self.assertEqual(allocated.id, "L1")
+        self.assertEqual(run(*args, "--write", *backup),
+                         (1, "", "The List keeper changed after backup. Create a new backup.\n"))
+        self.assertEqual(self.path.read_text(), LIST)
+        self.assertEqual(the_list.change_item_records(), {"L1": the_list.ScannedListRow(other.id, allocated)})
+
+    def test_backfill_refuses_a_pending_exchange_before_allocating(self) -> None:
+        args, backup = self._backfill_setup()
+        pending = record_store.state_root() / ".list-exchange-allocation"
+        _ = pending.write_text(f"{'a' * 64} {KEEPER_ID}/L1\n")
+        self.assertEqual(run(*args, "--write", *backup),
+                         (1, "", f"{pending}: finish the pending List allocation before backfill\n"))
+        self.assertFalse((the_list.folder(KEEPER_ID) / ".next-number").exists())
+        self.assertEqual(self.path.read_text(), LIST)
+
+    def test_backfill_finishes_after_a_stop_between_list_and_review(self) -> None:
+        for retry in ("--write", "--restore"):
+            with self.subTest(retry=retry), tempfile.TemporaryDirectory(dir=self.path.parent) as root:
+                before = self.path
+                self.path = Path(root) / before.name
+                self.addCleanup(setattr, self, "path", before)
+                _ = self.path.write_text(LIST)
+                with mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(Path(root) / "state")}):
+                    args, backup = self._backfill_setup()
+                    with mock.patch.object(change_review, "_publish_backfill_tables", side_effect=OSError("stop")):
+                        self.assertEqual(run(*args, "--write", *backup), (1, "", "stop\n"))
+                    self.assertEqual(self.path.read_text(), LIST)
+                    self.assertEqual(len(the_list.records(KEEPER_ID)), 2)
+                    later = the_list.add(KEEPER_ID, "Filed after stop", owner=staff.StaffId(DEMO_ID),
+                                         source="test", changes={})
+                    _ = self.path.write_text(LIST + "\nLater review note.\n")
+                    args = (*args, retry, *(backup if retry == "--write" else (backup[-1],)))
+                    self.assertEqual(run(*args)[::2], (0, ""))
+                    self.assertIn("Later review note.", self.path.read_text())
+                    items = the_list.records(KEEPER_ID)
+                    self.assertEqual(len(items), 3 if retry == "--write" else 1)
+                    self.assertEqual(items[-1], later)
+                    self.assertEqual({row.get("Item", "") for row in change_review.pending(self.path)},
+                                     {"L1", "L2"} if retry == "--write" else {""})
+                self.path = before
+
+    def test_backfill_restores_an_unwritten_item_cell_after_a_later_verdict(self) -> None:
+        args, backup = self._backfill_setup()
+        with mock.patch.object(change_review, "_publish_backfill_tables", side_effect=OSError("stop")):
+            self.assertEqual(run(*args, "--write", *backup), (1, "", "stop\n"))
+        _ = change_review.record_verdict(self.path, "C76", "works", date(2026, 12, 2), PRODUCTION)
+        self.assertEqual(run(*args, "--restore", backup[-1])[::2], (0, ""))
+        self.assertEqual(the_list.records(KEEPER_ID), [])
+        row = next(row for row in change_review.review_rows(self.path) if row["#"] == "C76")
+        self.assertEqual(row["Verdict"], "works")
+        self.assertFalse(row.get("Item"))
+
+    def test_backfill_restore_retries_after_clearing_item_cells(self) -> None:
+        args, backup = self._backfill_setup()
+        self.assertEqual(run(*args, "--write", *backup)[::2], (0, ""))
+        with mock.patch.object(change_review, "_publish_backfill_list", side_effect=OSError("stop")):
+            self.assertEqual(run(*args, "--restore", backup[-1]), (1, "", "stop\n"))
+        self.assertTrue(all(not row.get("Item") for row in change_review.review_rows(self.path)))
+        self.assertEqual(len(the_list.records(KEEPER_ID)), 2)
+        later = the_list.add(KEEPER_ID, "Filed during restore", owner=staff.StaffId(DEMO_ID), source="test",
+                             changes={"related_to": (1,)})
+        status, output, error = run(*args, "--restore", backup[-1])
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("Removed 1 new items. Kept 1 edited or referenced new items.", output)
+        self.assertEqual([item.id for item in the_list.records(KEEPER_ID)], ["L1", later.id])
+        self.assertEqual(the_list.load(KEEPER_ID, "L1").reviews, ())
+
+    def test_backfill_write_uses_only_the_approved_scope(self) -> None:
+        inputs = ("--owner", "change-review=demo")
+        plan, _ = self._backfill_preview(*inputs)
+        late_row = "| C78 | Filed after preview | 2026-10-15 | not yet | Later |"
+        _ = self.path.write_text(LIST.replace("\n\n## Questions", f"\n{late_row}\n\n## Questions"))
+        backup = self._backfill_backup(plan, *inputs)
+        status, output, error = run("backfill-items", "--list", str(self.path), "--write", *backup)
+        self.assertEqual((status, error), (0, ""))
+        self.assertNotIn("C78", output)
+        self.assertIn(late_row + "\n", self.path.read_text())
+        self.assertEqual(len(the_list.records(KEEPER_ID)), 2)
+
+    def test_backfill_refuses_to_write_a_changed_preview(self) -> None:
+        args, backup = self._backfill_setup()
+        plan = Path(backup[1])
+        _ = plan.write_text(plan.read_text().replace("Panels keep shields", "Other title"))
+        self.assertEqual(run(*args, "--write", *backup),
+                         (1, "", "change-review/C76: the approved backfill row changed\n"))
+        self.assertEqual(self.path.read_text(), LIST)
+        self.assertEqual(the_list.records(KEEPER_ID), [])
+
+    def test_backfill_checks_approved_row_identity_again_at_write(self) -> None:
+        args, backup = self._backfill_setup()
+        revised = LIST.replace("Launch Hana", "Launch it another way")
+        _ = self.path.write_text(revised)
+        self.assertEqual(run(*args, "--write", *backup),
+                         (1, "", "change-review/C76: the review row changed since preview\n"))
+        self.assertEqual(self.path.read_text(), revised)
+        self.assertFalse((the_list.folder(KEEPER_ID) / ".next-number").exists())
+
+    def test_backfill_refuses_a_row_id_repeated_in_both_sections(self) -> None:
+        args, backup = self._backfill_setup()
+        ambiguous = LIST + "| C76 | Different closed change | works | 2026-10-13 |\n"
+        _ = self.path.write_text(ambiguous)
+        self.assertEqual(run(*args, "--write", *backup), (1, "", "change-review/C76: repeated review row ID\n"))
+        self.assertEqual(self.path.read_text(), ambiguous)
+        self.assertFalse((the_list.folder(KEEPER_ID) / ".next-number").exists())
+
+    def test_backfill_write_and_restore_preserve_an_intervening_git_commit(self) -> None:
+        def git(*argv: str) -> str:
+            return subprocess.run(["git", "-C", str(self.path.parent), *argv], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+
+        _ = git("init", "-q", "-b", "main")
+        _ = git("add", self.path.name)
+        _ = git("commit", "-qm", "Original review table")
+        args, backup = self._backfill_setup()
+        _ = git("commit", "--allow-empty", "-qm", "Commit after backup")
+        self.assertEqual(run(*args, "--write", *backup)[::2], (0, ""))
+        committed = self.path.read_text() + "\nA later note.\n"
+        _ = self.path.write_text(committed)
+        _ = git("commit", "-qam", "Commit after write")
+        head = git("rev-parse", "HEAD")
+        index = git("ls-files", "--stage")
+        self.assertEqual(run(*args, "--restore", backup[-1])[::2], (0, ""))
+        self.assertEqual((git("rev-parse", "HEAD"), git("ls-files", "--stage")), (head, index))
+        self.assertEqual(git("show", f"HEAD:{self.path.name}"), committed.strip())
+        self.assertIn("A later note.", self.path.read_text())
+        self.assertTrue(all(not row.get("Item") for row in change_review.review_rows(self.path)))
+        _ = change_review.record_verdict(self.path, "C76", "works", date(2026, 12, 2), PRODUCTION)
+        self.assertNotEqual(git("rev-parse", "HEAD"), head)
+        self.assertEqual(git("show", f"HEAD:{self.path.name}"), self.path.read_text().strip())
+        self.assertEqual(git("status", "--porcelain", "--", self.path.name), "")
+
+    def test_backfill_backup_finds_every_owner_before_it_writes_a_list(self) -> None:
         first = self.path.parent / "change-review - first.md"
         second = self.path.parent / "change-review - second.md"
         _ = first.write_text(LIST)
         _ = second.write_text(LIST)
-        self.assertEqual(run("backfill-items", "--write", "--production", DOC, "--owner", "first=demo"),
+        backup = self.path.parent / "backup"
+        plan = self.path.parent / "approved.tsv"
+        status, output, error = run("backfill-items", "--dry-run", "--owner", "first=demo", "--owner", "second=demo")
+        self.assertEqual((status, error), (0, ""))
+        _ = plan.write_text(output)
+        self.assertEqual(run("backfill-items", "--plan", str(plan), "--backup", str(backup), "--owner", "first=demo"),
                          (1, "", "second/C76: no owner; give --owner second=<name>\n"))
+        self.assertFalse(backup.exists())
         self.assertEqual((first.read_text(), second.read_text()), (LIST, LIST))
         self.assertEqual(the_list.records(KEEPER_ID, include_closed=True), [])
 
     def test_backfill_write_refuses_an_unsure_match_before_any_write(self) -> None:
-        _ = self.path.write_text(LIST)
         matches = self.path.parent / "matches.tsv"
         _ = matches.write_text("key\titem\nchange-review/C77\tunsure L28\n")
-        self.assertEqual(run("backfill-items", "--write", "--list", str(self.path), "--owner", "change-review=demo",
-                             "--production", DOC, "--matches", str(matches)),
+        self.assertEqual(run("backfill-items", "--dry-run", "--list", str(self.path), "--matches", str(matches)),
                          (1, "", f"{matches}: change-review/C77: write a List item such as L698, or new, not 'unsure L28'\n"))
         self.assertEqual(the_list.records(KEEPER_ID, include_closed=True), [])
 
     def test_backfill_write_refuses_an_unknown_owner_and_options_without_write(self) -> None:
-        _ = self.path.write_text(LIST)
-        self.assertEqual(run("backfill-items", "--write", "--production", DOC, "--list", str(self.path)),
+        self.assertEqual(run("backfill-items", "--dry-run", "--list", str(self.path)),
                          (1, "", "change-review/C76: no owner; give --owner change-review=<name>\n"))
-        self.assertEqual(run("backfill-items", "--write", "--production", DOC, "--list", str(self.path),
-                             "--owner", "change-review=nobody"),
+        self.assertEqual(run("backfill-items", "--dry-run", "--list", str(self.path), "--owner", "change-review=nobody"),
                          (1, "", "--owner change-review=nobody: give LIST=NAME with one showrunner or producer NAME\n"))
         self.assertEqual(run("backfill-items", "--list", str(self.path), "--matches", "matches.tsv"),
-                         (1, "", "backfill-items takes --owner and --matches only with --write\n"))
-        self.assertEqual(run("backfill-items", "--write", "--dry-run", "--list", str(self.path)),
-                         (1, "", "backfill-items takes one of --write, --dry-run or --trial\n"))
+                         (1, "", "Use --dry-run or --backup to plan with --owner, --matches or --unsure.\n"))
+        self.assertEqual(run("backfill-items", "--write", "--list", str(self.path)),
+                         (1, "", "backfill-items --write needs --backup DIR\n"))
         self.assertEqual(the_list.records(KEEPER_ID, include_closed=True), [])
 
     def test_backfill_trial_maps_rows_and_writes_slices_without_a_list_write(self) -> None:
@@ -4196,8 +4655,19 @@ class ActionTest(unittest.TestCase):
                     "change-review/C70 | Older | works | new item: Older\n"
                     "change-review/C71 | Failed check | Does not work | new item: Failed check\n"
                     "change-review/C72 | Other verdict | fine | new item: Other verdict\n")
-        self.assertEqual(run(*args), (0, expected, ""))
-        self.assertEqual(run(*args, "--dry-run"), (0, expected, ""))
+        with mock.patch.object(change_review, "lists_directory", side_effect=ValueError("no configured directory")):
+            self.assertEqual(run(*args), (0, expected, ""))
+            status, preview, error = run(*args, "--dry-run", "--owner", "change-review=demo")
+        self.assertEqual((status, error), (0, ""))
+        header, *lines = preview.splitlines()
+        self.assertEqual(header, "key\taction\titem\ttype\tnew item title\trow identity")
+        self.assertEqual([line.rsplit("\t", 1)[0] for line in lines],
+                         ["change-review/C76\tlink\tL1\t\t",
+                          "change-review/C77\tlink\tL2\t\t",
+                          "change-review/C78\tnew item\t\tEnhancement\tNew change",
+                          "change-review/C71\tnew item\t\tBug\tFailed check"])
+        for line in lines:
+            self.assertRegex(line.rsplit("\t", 1)[1], r"^[a-f0-9]{64}$")
         self.assertEqual(self.path.read_text(), original)
         self.assertEqual(the_list.records(KEEPER_ID, include_closed=True), [first, second])
 
@@ -5031,6 +5501,78 @@ class CommitTest(unittest.TestCase):
     def last(self) -> tuple[str, list[str]]:
         """The newest commit's subject and the files it changes."""
         return self.git("log", "-1", "--format=%s"), self.git("show", "--name-only", "--format=", "HEAD").splitlines()
+
+    def test_producer_move_previews_saves_and_retries_across_lists(self) -> None:
+        old = fixture_runtime_id("removed review unit")
+        owner = fixture_member("showrunner", name="review-target")
+        other = fixture_member("unit", name="review-peer", parent=owner.id)
+        second = self.path.with_name("change-review - peer.md")
+        title = "A long title " + "a" * 80
+        source = ("---\r\ndate_modified: unchanged\r\n---\r\n"
+                  "## To review\r\n"
+                  "| # | Change | Producer | How to check |\r\n"
+                  "| --- | --- | --- | --- |\r\n"
+                  f"| C1 | {title} |  {old}\t | Keep {old} \\| here |\r\n"
+                  f"| C2 | Keep {old} | {other.id} | Check it |\r\n"
+                  "## Reviewed\r\n"
+                  "| # | Producer | Change | Verdict |\r\n"
+                  "| --- | --- | --- | --- |\r\n"
+                  f"| C3 | {old} | Reviewed<br>title | works |")
+        peer_source = ("## To review\n"
+                       "| # | Change | Producer |\n"
+                       "| --- | --- | --- |\n"
+                       f"| C1 | Peer list | {old} |\n"
+                       "## Questions: later\n"
+                       f"| C2 | Keep this row | {old} |\n")
+        self.path.parent.mkdir()
+        _ = self.path.write_bytes(source.encode())
+        _ = second.write_bytes(peer_source.encode())
+        paths = (self.path, second)
+        before = [(path.read_bytes(), path.stat().st_mtime_ns) for path in paths]
+        head = self.git("rev-parse", "HEAD")
+        expected = (f"{self.path.name}  C1  {title[:80]}  {old} -> {owner.id}\n"
+                    f"{self.path.name}  C3  Reviewed title  {old} -> {owner.id}\n"
+                    f"{second.name}  C1  Peer list  {old} -> {owner.id}\n")
+        with mock.patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(self.path.parent)}):
+            self.assertEqual(run("producer-move", "--from", old, "--to", owner.name), (0, expected, ""))
+            self.assertEqual([(path.read_bytes(), path.stat().st_mtime_ns) for path in paths], before)
+            self.assertEqual(self.git("rev-parse", "HEAD"), head)
+            self.assertEqual(run("producer-move", "--from", old, "--to", owner.id, "--write"), (0, expected, ""))
+            changed = source.replace(f"|  {old}\t |", f"|  {owner.id}\t |").replace(
+                f"| C3 | {old} |", f"| C3 | {owner.id} |")
+            self.assertEqual(self.path.read_bytes(), changed.encode())
+            self.assertEqual(second.read_bytes(), peer_source.replace(
+                f"| C1 | Peer list | {old} |", f"| C1 | Peer list | {owner.id} |").encode())
+            self.assertEqual(self.last(), (f"change-review: move Producer {old} to {owner.id}",
+                                           [str(path.relative_to(self.repo)) for path in paths]))
+            saved = [(path.read_bytes(), path.stat().st_mtime_ns) for path in paths]
+            head = self.git("rev-parse", "HEAD")
+            self.assertEqual(run("producer-move", "--from", old, "--to", owner.name, "--write"), (0, "", ""))
+            self.assertEqual([(path.read_bytes(), path.stat().st_mtime_ns) for path in paths], saved)
+            self.assertEqual(self.git("rev-parse", "HEAD"), head)
+
+    def test_producer_move_refuses_live_sources_and_inactive_targets(self) -> None:
+        old = fixture_runtime_id("removed review unit")
+        owner = fixture_member("showrunner", name="review-target")
+        wrapped = fixture_member("showrunner", name="review-wrapped",
+                                 doc=staff.WrappedDoc(remote.local_machine(), self.repo / "wrapped.md"))
+        unit = fixture_member("unit", name="review-peer", parent=owner.id)
+        self.path.parent.mkdir()
+        source = ("## To review\n| # | Change | Producer |\n| --- | --- | --- |\n"
+                  f"| C1 | Removed owner | {old} |\n| C2 | Live owner | {unit.id} |\n")
+        _ = self.path.write_text(source)
+        before = self.path.read_bytes(), self.path.stat().st_mtime_ns
+        with mock.patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(self.path.parent)}):
+            for source, target, reason in ((unit.id, owner.name, "--from needs a removed staff id"),
+                                           (old, unit.id, "--to needs a live showrunner"),
+                                           (old, wrapped.name, "--to needs a live showrunner"),
+                                           (old, "absent", "--to needs a live showrunner"),
+                                           ("", owner.name, "--from needs one line of words")):
+                with self.subTest(source=source, target=target):
+                    status, output, error = run("producer-move", "--from", source, "--to", target, "--write")
+                    self.assertEqual((status, output), (1, ""))
+                    self.assertIn(reason, error)
+                    self.assertEqual((self.path.read_bytes(), self.path.stat().st_mtime_ns), before)
 
     def test_add_commits_a_new_list_and_then_the_existing_one(self) -> None:
         tools = self.repo.parent / "lease-git"

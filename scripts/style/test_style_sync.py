@@ -1037,6 +1037,51 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
             self.assertNotIn(f"worktree {snapshot}", self.git("worktree", "list", "--porcelain"))
         self.assertTrue(style_sync.remove_lint_dir(self.repo, directory))
 
+    def test_lint_removal_refusal_restores_a_working_checkout(self) -> None:
+        directory = self.stale_dir("restore", 0, registered=True)
+        snapshot = directory / "checkout"
+        with (mock.patch("scripts.lib.git_files.missing_alternate_removal_problem", return_value="an alternate returned"),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertFalse(style_sync.remove_lint_dir(self.repo, directory))
+        self.assertIn("an alternate returned", output.getvalue())
+        self.assertEqual(lint_dir.git(snapshot, "status", "--porcelain"), "")
+        self.assertIn(f"worktree {snapshot}", self.git("worktree", "list", "--porcelain"))
+        self.assertTrue(style_sync.remove_lint_dir(self.repo, directory))
+        self.assertNotIn(f"worktree {snapshot}", self.git("worktree", "list", "--porcelain"))
+
+    def test_lint_removal_retires_registration_only_after_deleting_checkout(self) -> None:
+        directory = self.stale_dir("remove-first", 0, registered=True)
+        snapshot = directory / "checkout"
+        delete = scratch.remove
+
+        def check_then_delete(path: Path) -> None:
+            self.assertIn(f"worktree {snapshot}", self.git("worktree", "list", "--porcelain"))
+            delete(path)
+
+        with mock.patch.object(scratch, "remove", check_then_delete):
+            self.assertTrue(style_sync.remove_lint_dir(self.repo, directory))
+        self.assertFalse(directory.exists())
+        self.assertNotIn(f"worktree {snapshot}", self.git("worktree", "list", "--porcelain"))
+
+    def test_lint_removal_recovers_registration_after_interrupted_delete(self) -> None:
+        directory = self.stale_dir("interrupted", 0, registered=True)
+        snapshot = directory / "checkout"
+        delete = scratch.remove
+
+        def stop_after_delete(path: Path) -> None:
+            delete(path)
+            raise OSError("stop after checkout delete")
+
+        with (mock.patch.object(scratch, "remove", stop_after_delete), redirect_stdout(io.StringIO()) as output):
+            self.assertFalse(style_sync.remove_lint_dir(self.repo, directory))
+        self.assertIn("stop after checkout delete", output.getvalue())
+        self.assertFalse(snapshot.exists())
+        self.assertTrue(scratch.removal_mark(snapshot).is_file())
+        self.assertIn(f"worktree {snapshot}", self.git("worktree", "list", "--porcelain"))
+        self.assertTrue(style_sync.remove_lint_dir(self.repo, directory))
+        self.assertFalse(directory.exists())
+        self.assertNotIn(f"worktree {snapshot}", self.git("worktree", "list", "--porcelain"))
+
     def test_absent_checkout_keeps_recovery_marks_when_cargo_refuses_cleanup(self) -> None:
         directory = self.stale_dir("cargo-recovery", 0, registered=True)
         snapshot = directory / "checkout"
@@ -1082,6 +1127,53 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
         self.assertEqual(lock_states, ["held"])
         self.assertEqual(lint_dir.OwnerRecord.read(directory), owner)
         self.assertIn(f"worktree {snapshot}", self.git("worktree", "list", "--porcelain"))
+        self.assertTrue(style_sync.remove_lint_dir(self.repo, directory))
+        self.assertFalse(directory.exists())
+        self.assertNotIn(f"worktree {snapshot}", self.git("worktree", "list", "--porcelain"))
+
+    def test_git_cleanup_failure_keeps_an_interrupted_incomplete_checkout(self) -> None:
+        directory = self.stale_dir("git-cleanup-interrupted", ended_pid(), registered=True)
+        snapshot = directory / "checkout"
+        (snapshot / ".git").unlink()
+        _ = (snapshot / "incomplete-checkout").write_text("keep")
+        command = """
+import os
+from pathlib import Path
+import signal
+import sys
+from unittest.mock import patch
+
+from scripts.lib import build_folders
+from scripts.style import style_sync
+
+rename = build_folders._rename_without_replacing
+
+def stop_after_staging(directory, source, destination):
+    rename(directory, source, destination)
+    if source == "checkout" and destination.startswith(".removing-"):
+        os.kill(os.getpid(), signal.SIGKILL)
+
+with patch.object(build_folders, "_rename_without_replacing", stop_after_staging):
+    style_sync.remove_lint_dir(Path(sys.argv[1]), Path(sys.argv[2]))
+"""
+        checkout = Path(__file__).resolve().parents[2]
+        stopped = REAL_RUN([sys.executable, "-c", command, str(self.repo), str(directory)], cwd=checkout,
+                           capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stderr)
+        stage, = (folder for folder in directory.glob(".removing-*") if folder.is_dir())
+        git = lint_dir.git
+
+        def refuse_remove(repo: Path, *arguments: str) -> str:
+            if arguments[:2] == ("worktree", "remove"):
+                raise Refusal("Git cleanup failed")
+            return git(repo, *arguments)
+
+        with (mock.patch.object(style_sync, "git", side_effect=refuse_remove),
+              redirect_stdout(io.StringIO()) as report):
+            self.assertFalse(style_sync.remove_lint_dir(self.repo, directory))
+        self.assertIn("Git cleanup failed", report.getvalue())
+        self.assertEqual((stage / "incomplete-checkout").read_text(), "keep")
+        self.assertTrue(scratch.removal_mark(snapshot).is_file())
         self.assertTrue(style_sync.remove_lint_dir(self.repo, directory))
         self.assertFalse(directory.exists())
         self.assertNotIn(f"worktree {snapshot}", self.git("worktree", "list", "--porcelain"))

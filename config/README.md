@@ -495,7 +495,7 @@ The installed account file supplies these settings:
 - AWS access and tags: `credentials_profile`, `region`, `cost_explorer_tag_key`, and `cost_explorer_tag_value`.
 
 The checkout retains its source, module selection, build settings, and settings from `cloud_gate.conf`.
-These include `instance_types`, `clone_url`, `lifetime_minutes`, `module_time_limit_s`, `spot_max_usd_per_hour`, and `attempt_allowance_usd`.
+These include `instance_types.default`, `instance_types.allowed_for_testing`, `clone_url`, `lifetime_minutes`, `module_time_limit_s`, `spot_max_usd_per_hour`, and `attempt_allowance_usd`.
 They also include `log_push_s`, `result_poll_s`, `result_margin_s`, `launch_reply_tries`, `api_timeout_s`, `termination_timeout_s`, and `credential_file`.
 `spot_quota_request_vcpus=136` requests capacity through `deploy.py quota-request`.
 This covers four 32-vCPU gates and one 8-vCPU Hana box.
@@ -711,6 +711,11 @@ The configured platform selects the mirror layout.
 `targets` lists active targets in routing order. The AWS target remains inactive before the user gate.
 Each SSH target names its platform and settings file.
 Natedev reads the SSH host from each active target's settings file before each record exchange.
+
+`gpu_test_filter` selects the Hana nextest groups `gpu` and names that start with `gpu-`.
+The Hana gpu-gate wrapper uses the same rule.
+`gpu_test_targets` lists the targets that Verify can use with `--gpu-tests only`.
+Verify keeps the routing order from `targets`. Separate entries with spaces.
 
 `notices.<machine>` controls the phone push when that machine does not answer.
 Set `notices.mac=off` to disable the Mac push.
@@ -1008,6 +1013,8 @@ The command edits no tracked file.
 `cloud_gate.conf` uses `enabled=on` for cloud gates.
 With `enabled=off`, gate jobs and targeted tests without a placement assignment run on natedev.
 `enabled=off` also refuses the pinned `hana-gpu` route and stops the hourly placement-score reads.
+`hana_gpu_repository` sets the repository that can use `--target hana-gpu`.
+The route accepts workspace tests and tests selected by package, target, or name.
 `cloud_gate.conf` sets `regions` to all 19 regions of `spot_candidate_regions`.
 The first region must match the home region in `aws_target.conf`.
 The list must contain at least one region and must not repeat a region.
@@ -1019,13 +1026,21 @@ Capacity refusals and unsupported types select the next variant.
 After all regions refuse, a normal gate can use natedev.
 All regions use the same daily and monthly spend caps.
 
-`deploy.py up --workload merge-gates --approve-resources` updates the home stack and the regional gate stack.
+`hana_gpu_runs_per_region` limits concurrent Hana GPU runs in each region. The default is one.
+`gpu_test_slots` in `build_admission.conf` limits the total Hana GPU claims.
+The queue applies the regional limit to Hana GPU runs with `--region`.
+`hana_gpu_spot_max_usd_per_hour` caps the Spot price at 0.25 USD per hour for each Hana GPU type.
+
+`deploy.py up --workload gates --approve-resources` updates the home stack and the regional gate stack.
 The home stack keeps the bucket and the global instance profile.
 The regional stack uses the default VPC and contains only gate network, launch, policy, and expiry resources.
 The deployment resolves the pinned image by its Name and owner in each region.
 It copies the image when the region has no matching image.
 No per-region image setting is required.
 All boxes use signed links to the home bucket.
+`gpu_size_trial.transfer_usd_per_gb` estimates GPU bundle download costs outside the `aws_target.conf` region.
+The run record uses the uploaded closure and payload sizes to estimate one bundle download per run.
+One GB equals 1,000,000,000 bytes.
 
 `deploy.py prices` prints region, type, zone, and Spot price without resource identities.
 The command includes configured types and the r7a.8xlarge, m8a.8xlarge, and c8a.8xlarge candidates.

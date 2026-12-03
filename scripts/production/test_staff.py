@@ -158,19 +158,32 @@ class NativeRuntimeIdentityTests(StaffCommandTestCase):
                 self.assertNotIn("unit_type", decoded.unknown_fields)
                 self.assertEqual(staff.unit_command(decoded), f"/unit:{unit_type}")
 
-    def test_set_code_mode_marks_only_a_unit_and_round_trips(self) -> None:
+    def test_code_mode_mark_sets_clears_and_round_trips(self) -> None:
         runner, unit, worker = self.tree()
-        self.assertNotIn("code_mode", unit.to_json())
-        marked = staff.set_code_mode(unit.id)
-        self.assertEqual(marked.code_mode, staff.CodeMode())
-        self.assertIs(marked.to_json()["code_mode"], True)
-        self.assertEqual(staff.StaffRow.from_json(marked.to_json()), marked)
-        self.assertEqual(staff.by_id(unit.id), marked)
-        self.assertEqual(staff.set_code_mode(unit.id), marked)
-        for row in (runner, worker):
-            with self.subTest(kind=row.kind), self.assertRaisesRegex(staff.StaffRefused, "requires a unit"):
-                _ = staff.set_code_mode(row.id)
-        for row, value in ((unit, False), (unit, "yes"), (runner, True)):
+        producer = fixture_member("producer", name="code-mode-producer")
+        for row in (unit, runner):
+            with self.subTest(kind=row.kind):
+                self.assertNotIn("code_mode", row.to_json())
+                marked = staff.set_code_mode(row.id)
+                self.assertEqual(marked.code_mode, staff.CodeMode())
+                self.assertIs(marked.to_json()["code_mode"], True)
+                self.assertEqual(staff.StaffRow.from_json(marked.to_json()), marked)
+                self.assertEqual(staff.authority_snapshot().by_id(row.id), marked)
+                self.assertEqual(staff.set_code_mode(row.id), marked)
+                cleared = staff.clear_code_mode(row.id)
+                self.assertEqual(cleared.code_mode, staff.NoCodeMode())
+                self.assertNotIn("code_mode", cleared.to_json())
+                self.assertEqual(staff.authority_snapshot().by_id(row.id), cleared)
+                self.assertEqual(staff.clear_code_mode(row.id), cleared)
+        for row in (producer, worker):
+            with self.subTest(kind=row.kind):
+                with self.assertRaises(staff.StaffRefused):
+                    _ = staff.set_code_mode(row.id)
+                with self.assertRaisesRegex(staff.StaffRefused, "clear-code-mode requires a unit or showrunner"):
+                    _ = staff.clear_code_mode(row.id)
+                with self.assertRaisesRegex(staff.StaffRefused, "cannot hold code_mode"):
+                    _ = replace(row, code_mode=staff.CodeMode()).to_json()
+        for row, value in ((unit, False), (unit, "yes"), (runner, False), (producer, True), (worker, True)):
             with (self.subTest(kind=row.kind, value=value),
                   self.assertRaisesRegex(staff.StaffUnreadable, "invalid code_mode")):
                 _ = staff.StaffRow.from_json({**row.to_json(), "code_mode": value})
@@ -857,6 +870,27 @@ class StaffTests(StaffCommandTestCase):
         path = production_lifecycle.wrap_branch_path(unit)
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({**production_lifecycle.wrap_branch_facts(unit), "branch": branch}))
+
+    def test_record_start_clears_only_the_exit_for_the_matching_session_and_generation(self) -> None:
+        runner = fixture_member("showrunner", name="runner")
+        unit = fixture_member("unit", name="started", parent=runner.id)
+        older_exit = staff.Exited("2000-01-01T00:00:00+00:00", "operator", "fixture")
+        later_exit = staff.Exited("2099-01-01T00:00:00+00:00", "operator", "fixture")
+        pid = os.getpid()
+        started = session_records.process_start(pid)
+        assert started
+        generation = staff.SessionProcessGeneration(pid, started)
+        proof = staff.ProvedSessionStart(unit.id, unit.current_session, generation)
+        held = staff.set_hold(unit.id, older_exit)
+        for stale in (replace(proof, native_id=staff.native_id(fixture_runtime_id("other session"))),
+                      replace(proof, process_generation=replace(generation, start="another generation"))):
+            staff.record_start(stale)
+            self.assertEqual(staff.by_id(unit.id), held)
+        staff.record_start(proof)
+        self.assertEqual(staff.by_id(unit.id), replace(held, exited=staff.Active()))
+        newer_hold = staff.set_hold(unit.id, later_exit)
+        staff.record_start(proof)
+        self.assertEqual(staff.by_id(unit.id), newer_hold)
 
     def test_local_producer_pause_writes_under_the_receiving_pause_lock(self) -> None:
         producer = fixture_member("producer", name="planner", worktree=staff.PresentWorktree("natedev", self.root))
@@ -1981,6 +2015,8 @@ class StaffTests(StaffCommandTestCase):
                 self.assertEqual(next(item for item in stored if item["id"] == row.id), value)
                 changed = staff.rename(row.id, "changed-" + state)
                 expected = {**value, "name": changed.name}
+                if row.kind == "unit":
+                    expected["former_names"] = [row.name]
                 stored = cast(list[dict[str, object]], json.loads(self.staff_file.read_text())["rows"])
                 self.assertEqual(next(item for item in stored if item["id"] == row.id), expected)
                 self.assertEqual(errors.getvalue(), "")
@@ -2548,6 +2584,8 @@ class StaffTests(StaffCommandTestCase):
                               "--runtime-id", fixture_runtime_id("cli-sdlc"))
         showrunner = staff.by_path("sdlc")
         assert showrunner is not None
+        _ = staff.set_code_mode(showrunner.id)
+        self.assertEqual(self.assert_rerun("clear-code-mode", showrunner.id), showrunner.to_json())
         _ = self.assert_rerun("ensure", "unit", "--name", "models", "--parent", showrunner.id,
                               "--runtime-id", fixture_runtime_id("cli-models"))
         unit = staff.by_path("sdlc/models")
@@ -2583,6 +2621,87 @@ class StaffTests(StaffCommandTestCase):
             self.assertIn("unchanged", errors.getvalue())
             self.assertEqual(self.staff_file.read_bytes(), before)
 
+    def test_unit_rename_records_former_names_in_order(self) -> None:
+        _, unit, _ = self.tree()
+        self.assertNotIn("former_names", unit.to_json())
+        changed = staff.rename(unit.id, "registry")
+        self.assertEqual(changed.to_json().get("former_names"), [unit.name])
+        changed_again = staff.rename(unit.id, "catalog")
+        self.assertEqual(changed_again.former_names, (unit.name, "registry"))
+        self.assertEqual(staff.by_id(unit.id), changed_again)
+        self.assertEqual(staff.rename(unit.id, "catalog"), changed_again)
+
+    def test_new_unit_and_rename_refuse_reserved_unit_names(self) -> None:
+        _, unit, _ = self.tree()
+        _ = staff.rename(unit.id, "registry")
+        runner = fixture_member("showrunner", name="natedev")
+        other = fixture_member("unit", name="other", parent=runner.id)
+        self.assert_refused(lambda: fixture_member("unit", name=unit.name.upper(), parent=runner.id))
+        self.assert_refused(lambda: staff.rename(other.id, unit.name.upper()))
+        same_name = fixture_member("unit", name="registry", parent=runner.id)
+        self.assertEqual(same_name.name, "registry")
+        self.assertEqual(staff.rename(other.id, "catalog").name, "catalog")
+        self.assertEqual(staff.rename(unit.id, "catalog").name, "catalog")
+
+    def test_promote_unit_refuses_a_reserved_former_name(self) -> None:
+        runner, unit, _ = self.tree()
+        _ = staff.rename(unit.id, "registry")
+        candidate = fixture_member("unit", name="tools", parent=runner.id)
+        name = unit.name.upper()
+        before = self.staff_state()
+        result = self.cli("promote-unit", candidate.id, "--parent", runner.id, "--machine", "natedev",
+                          "--path", str(self.root / "tools-production.md"), "--name", name, code=2)
+        self.assertEqual(result.stderr, f"StaffRefused: {name}: another staff row has this name\n")
+        self.assertEqual(self.staff_state(), before)
+
+    def test_same_name_producer_rename_refuses_a_reserved_former_name(self) -> None:
+        _, unit, _ = self.tree()
+        producer = fixture_member("producer", name=unit.name)
+        _ = staff.rename(unit.id, "registry")
+        before = self.staff_state()
+        with self.assertRaisesRegex(staff.StaffRefused, f"{producer.name}: another staff row has this name"):
+            _ = staff.rename(producer.id, producer.name)
+        self.assertEqual(self.staff_state(), before)
+
+    def test_backfill_former_name_records_once_and_refuses_conflicts(self) -> None:
+        showrunner, unit, _ = self.tree()
+        other = fixture_member("unit", name="other", parent=showrunner.id)
+        renamed = staff.rename(unit.id, "registry")
+        arguments = ("add-former-name", unit.id, "--name=aws-unit")
+        _ = self.assert_rerun(*arguments)
+        changed = staff.by_id(unit.id)
+        assert changed is not None
+        self.assertEqual(changed, replace(renamed, former_names=("aws-unit", unit.name)))
+        with self.machine("mac"):
+            saved = self.cli("add-former-name", unit.id, "--name=aws-older", "--json")
+            self.assertFalse(self.mac_file.parent.exists())
+        older = replace(changed, former_names=("aws-older", *changed.former_names))
+        self.assertEqual(staff.StaffRow.from_json(cast(object, json.loads(saved.stdout))), older)
+        self.assertEqual(staff.by_id(unit.id), older)
+        before = self.staff_file.read_bytes()
+        for target, name in ((unit.id, other.name.upper()), (other.id, "AWS-UNIT")):
+            with self.subTest(target=target, name=name):
+                refused = self.cli("add-former-name", target, f"--name={name}", code=2)
+                self.assertIn("another staff row", refused.stderr)
+                self.assertEqual(self.staff_file.read_bytes(), before)
+
+    def test_rename_records_a_name_still_used_by_a_legacy_row(self) -> None:
+        _, unit, _ = self.tree()
+        runner = fixture_member("showrunner", name="natedev")
+        other = fixture_member("unit", name="legacy", parent=runner.id)
+        document = cast(dict[str, object], json.loads(self.staff_file.read_text()))
+        fields = next(row for row in cast(list[dict[str, object]], document["rows"]) if row["id"] == other.id)
+        fields["name"] = unit.name
+        self.write_json(self.staff_file, document)
+
+        changed = staff.rename(unit.id, "registry")
+        self.assertEqual(changed.former_names, (unit.name,))
+        self.assertEqual(staff.by_id(unit.id), changed)
+        self.assertEqual(staff.by_id(other.id), replace(other, name=unit.name))
+        changed_other = staff.rename(other.id, "catalog")
+        self.assertEqual(changed_other.former_names, (unit.name,))
+        self.assertEqual(staff.by_id(other.id), changed_other)
+
     def test_names_are_unique_within_kind_and_parent(self) -> None:
         showrunner, unit, first = self.tree()
         other = fixture_member("unit", name="other", parent=showrunner.id)
@@ -2590,7 +2709,7 @@ class StaffTests(StaffCommandTestCase):
         self.assertNotEqual(first.id, second.id)
         self.assert_refused(lambda: staff.rename(other.id, unit.name))
         another_showrunner = fixture_member("showrunner", name="natedev")
-        conflict = fixture_member("unit", name="models", parent=another_showrunner.id)
+        conflict = fixture_member("unit", name=unit.name, parent=another_showrunner.id)
         self.assert_refused(lambda: staff.move(conflict.id, staff.ReportsTo(showrunner.id)))
         self.assert_refused(lambda: staff.rename(another_showrunner.id, showrunner.name))
         # Promotion needs both kinds to coexist briefly under the same short name.
@@ -2729,7 +2848,7 @@ class StaffTests(StaffCommandTestCase):
     def test_rename_and_move_keep_identity_and_descendant_paths(self) -> None:
         showrunner, unit, worker = self.tree()
         renamed = staff.rename(unit.id, "registry")
-        self.assertEqual(renamed, replace(unit, name="registry"))
+        self.assertEqual(renamed, replace(unit, name="registry", former_names=(unit.name,)))
         showrunner_renamed = staff.rename(showrunner.id, "tools")
         self.assertEqual(showrunner_renamed, replace(showrunner, name="tools"))
         self.assertIsNone(staff.by_path("sdlc/models/impl1"))
@@ -3020,7 +3139,7 @@ class StaffTests(StaffCommandTestCase):
             created = staff.ensure_worker(staff.native_id(fixture_runtime_id("mac-native-worker")),
                                           "test1", unit.id)
             moved_name = staff.rename(unit.id, "registry")
-            self.assertEqual(moved_name, replace(unit, name="registry"))
+            self.assertEqual(moved_name, replace(unit, name="registry", former_names=(unit.name,)))
             self.assertEqual(staff.move(showrunner.id, staff.StaffRoot()), showrunner)
             self.assertEqual(staff.retire(created.id), created)
             self.assertIsNone(staff.by_id(created.id))

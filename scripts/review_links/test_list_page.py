@@ -687,8 +687,8 @@ if(example.filterOn){
 
     def test_script_version_includes_the_schedule_templates(self) -> None:
         self.assertEqual(list_page.SCRIPT_VERSION, page_version.script_version(
-            change_page.DOCUMENT_ASSETS, list_page.STYLE, studio_page.STYLE, list_page.DIALOGS,
-            list_page.SCHEDULE_TEMPLATES, list_page.SCRIPT))
+            change_page.DOCUMENT_ASSETS, list_page.STYLE, studio_page.STYLE, list_page.INLINE_ITEM_STYLE,
+            list_page.DIALOGS, list_page.SCHEDULE_TEMPLATES, list_page.SCRIPT))
 
     def test_studio_shows_list_rows_and_one_set_of_producer_tabs(self) -> None:
         items = self.fixture_items()
@@ -858,7 +858,7 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
  check(field.textContent==='a' && document.activeElement===field,'The refresh keeps the editable text and focus.');
 ''', reduced_motion=True)
 
-    def test_version_notice_item_lists_its_linked_items_with_titles(self) -> None:
+    def test_studio_detail_lists_its_linked_items_with_titles(self) -> None:
         missing = self.add("Remove this fixture record", number=406)
         closed = self.add("Close this check", number=512)
         _ = self.add("Check the notice", number=713)
@@ -866,8 +866,9 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
         shown = the_list.update(MORTY.id, shown.id, {"related_to": (512, 713, 406)}, source="morty")
         _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="morty")
         (the_list.folder(MORTY.id) / f"{missing.id}.md").unlink()
-        markup = list_page.render(self.root / "reviews", include_counts=False,
-                                  version_item=list_page.ListRecord(MORTY.id, shown)).decode()
+        root = self.root / "reviews"
+        markup = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, shown),
+                                              status=change_page.DeliveryStatus(root), review_records={}).decode()
         section = markup.split('data-linked-items>', 1)[1].split('</section>', 1)[0]
         parsed = ElementTree.fromstring('<section>' + section.replace(' data-list-linked-card ', ' data-list-linked-card="" ')
                                         + '</section>')
@@ -3339,18 +3340,22 @@ window.fetch=()=>new Promise(resolve=>{
         with self.studio_linked_changes_fixture(target) as (_, page, status, _deliveries):
             self.seed_linked_change_question(page, status)
             self.check_studio_linked_changes(r"""
+ const rowsReady=()=>row(1) && row(2);
+ if(!rowsReady()) turn();
+ await ready(rowsReady,'both List rows');
  await openRow(row(2));
- await openLinked(2);
- const overlay=dialog.querySelector('[data-list-item]');
- check(overlay.querySelector('.list-row .list-state').textContent==='New','The header starts at New.');
+ const overlay=await openLinked(2);
+ check(overlay.isConnected && overlay.querySelector('.list-row .list-state').textContent==='New',
+       'The open dialog header starts at New.');
 """)
             _ = the_list.update(MORTY.id, target.id, {'state': the_list.ItemState.WORKING}, source='morty')
             self.answer_linked_change(page, status, 'C1', 'The window stays open.')
             self.check_studio_linked_changes(r"""
- const overlay=dialog.querySelector('[data-list-item]');
+ const overlay=await readyLinkedItem();
  turn();
  await ready(()=>overlay.querySelector('[data-studio-change="sdlc/C1"] [data-new-answer]'),'the change answer');
- check(overlay.querySelector('.list-row .list-state').textContent==='Working' && overlay.dataset.state==='Working',
+ check(overlay.isConnected && overlay.querySelector('.list-row .list-state').textContent==='Working' &&
+       overlay.dataset.state==='Working',
        'The header shows Working.');
 """)
 
@@ -4603,6 +4608,21 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertRegex(body, r'data-color-text="role.producer"[^>]*>morty</span>')
         self.assertIn('<td data-label="Owner"><span class="list-owner-name"><span>nate</span></span></td>', body)
 
+    def test_legacy_unit_id_shows_the_staff_name_in_the_list_row(self) -> None:
+        item = self.add("Legacy unit")
+        _ = the_list.update(MORTY.id, item.id, {"unit": "old-unit"}, source="test")
+        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        stored = path.read_text().replace('unit: "old-unit"\n', f'unit: "{OWNER.id}"\n', 1)
+        _ = path.write_text(stored)
+        self.assertEqual(the_list.load(MORTY.id, item.id).unit, OWNER.id)
+        body = self.render_card_fixture(self.root / "reviews").decode()
+        self.assertIsNotNone(re.search(r'<small><span[^>]*data-color-text="role.showrunner"[^>]*>sdlc</span></small>', body))
+        self.assertEqual(path.read_text(), stored)
+
+        names = staff_names.StaffNames(staff.StaffSnapshot((), retired_producers=(DWIGHT,)))
+        self.assertEqual(list_page.field_html("unit", DWIGHT.id, NOW, names), DWIGHT.name)
+        self.assertEqual(list_page.field_html("unit", "old-unit", NOW, names), "old-unit")
+
     def test_added_log_shows_staff_colors_local_eta_and_field_labels(self) -> None:
         item = self.add("Log labels")
         _ = the_list.update(MORTY.id, item.id, {"unit": "fixture-unit"}, source="morty")
@@ -5613,6 +5633,27 @@ document.body.append(result);
             self.assertEqual((timed_key[0], dated_key[0]), (0, 0))
             self.assertLess(timed_key, dated_key)
 
+    def test_list_detail_uses_a_published_done_review(self) -> None:
+        root = self.root / 'reviews'
+        report = investigation.file(OWNER.id, 'Find the cause', 'Why did it stop?',
+                                    waiting_why='The owner must complete the investigation.')
+        _ = investigation.answer(OWNER.id, report.id, 'The cause is known.')
+        _ = investigation.mark_read(OWNER.id, report.id)
+        key = f'investigation/{OWNER.id}/{report.id}'
+        item = self.add('Follow up on the investigation')
+        item = the_list.link(MORTY.id, item.id, (key,), source='morty')
+        entry = list_page.ListRecord(MORTY.id, item)
+        status = change_page.DeliveryStatus(root)
+        snapshot = review_page.build_snapshot(root)
+        with patch('secrets.token_hex', return_value='a' * 32):
+            expected = list_page.render_item_detail(root, entry, status=status,
+                                                    review_records=list_page.LinkedReviewRead.FROM_DISK)
+            with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as read:
+                actual = list_page.render_item_detail(root, entry, status=status, review_records=snapshot.records.copy())
+        self.assertIn(b'Reviews done', expected)
+        self.assertEqual(actual, expected)
+        read.assert_not_called()
+
     def test_linked_reviews_share_one_current_read_and_link_to_the_review_cards(self) -> None:
         reviews: list[review_items.ReviewItem] = []
 
@@ -5802,6 +5843,23 @@ document.body.append(result);
         self.assertIn("words.addEventListener('input',edit)", list_page.SCRIPT)
         self.assertIn("(controls.querySelector('[data-feedback-form]') ?? form).syncRepair?.();", list_page.SCRIPT)
         self.assertIn('rows="4"', words)
+
+    def test_suggested_action_prefers_works_then_mark_read(self) -> None:
+        state = the_list.ItemState
+        action = list_page.SuggestedAction
+        for item_state, works_shown, unread, expected in (
+            (state.DELIVERED, True, False, action.WORKS),
+            (state.DELIVERED, True, True, action.WORKS),
+            (state.DELIVERED, False, False, action.NONE),
+            (state.DELIVERED, False, True, action.MARK_READ),
+            (state.WORKING, False, True, action.MARK_READ),
+            (state.ANSWERED, False, True, action.MARK_READ),
+            (state.WORKING, False, False, action.NONE),
+            (state.ANSWERED, False, False, action.NONE),
+            (state.NEW, False, False, action.NONE),
+        ):
+            with self.subTest(state=item_state, works_shown=works_shown, unread=unread):
+                self.assertIs(list_page.suggested_action(item_state, works_shown=works_shown, unread=unread), expected)
 
     def test_record_fields_share_the_markdown_formatter(self) -> None:
         item = self.add("Formatted record")
@@ -6907,15 +6965,70 @@ window.fetch=async(_path,options={})=>{
   await choose('all','58');row('58').querySelector('.list-toggle').click();
   const form=recordDetails(row('58')).querySelector('[data-feedback-form]');
   check(row('58').dataset.unread==='false' && !form.querySelector('[value="read"]'),'the unread sync case starts read');
+  check(!form.querySelector('[data-suggested]'),'The read form has no suggested action.');
   form.elements.words.value='Keep this result.';form.elements.words.dispatchEvent(new Event('input'));
+  const sample=document.createElement('span');document.body.append(sample);
+  const color=value=>{sample.style.color=value;return getComputedStyle(sample).color;};
+  const filledAccent=theme=>color(theme==='light' ? 'var(--filled-accent)' : 'var(--accent)');
+  const pixel=document.createElement('canvas').getContext('2d');
+  const luminance=color=>{
+   pixel.clearRect(0,0,1,1);
+   pixel.fillStyle=color;
+   pixel.fillRect(0,0,1,1);
+   const channels=[...pixel.getImageData(0,0,1,1).data].slice(0,3).map(value=>value/255);
+   const [red,green,blue]=channels.map(value=>value<=0.04045 ? value/12.92 : ((value+0.055)/1.055)**2.4);
+   return 0.2126*red+0.7152*green+0.0722*blue;
+  };
+  const checkContrast=(style,label)=>{
+   const ink=luminance(style.color),fill=luminance(style.backgroundColor);
+   const ratio=(Math.max(ink,fill)+0.05)/(Math.min(ink,fill)+0.05);
+   check(ratio>=4.5,label+' has '+ratio.toFixed(3)+':1 contrast in light mode. Expected at least 4.5:1.');
+  };
+  const root=document.documentElement,originalTheme=root.getAttribute('data-theme');
+  const inThemes=measure=>{
+   for(const theme of ['dark','light','contrast']){
+    root.dataset.theme=theme;measure(theme);
+   }
+   if(originalTheme===null) root.removeAttribute('data-theme');
+   else root.dataset.theme=originalTheme;
+  };
+  inThemes(theme=>{
+   for(const selector of ['[value="remove"]','[value="top"]','[data-later-toggle]']){
+    const style=getComputedStyle(form.querySelector(selector));
+    check(style.color===color('var(--ink)') && style.fontWeight==='600' &&
+     style.borderTopColor===color('var(--ink-3)') &&
+     style.backgroundColor===color('color-mix(in srgb,var(--ink) 14%,transparent)'),
+     theme+' uses the action style for '+selector+'.');
+   }
+   const ask=getComputedStyle(form.querySelector('[value="question"]:enabled'));
+   check(ask.color===color('var(--ink)') && ask.backgroundColor===color('var(--hover)') &&
+    ask.borderTopColor===color('#55534d') && ask.fontWeight==='500',theme+' keeps the Ask question style.');
+   const tell=getComputedStyle(form.querySelector('[value="tell"]:enabled'));
+   check(tell.color===color(theme==='contrast' ? 'var(--bg)' : '#fff') &&
+    tell.backgroundColor===filledAccent(theme) && tell.borderTopColor===filledAccent(theme) &&
+    tell.fontWeight==='600',theme+' uses the filled accent style for Tell.');
+   if(theme==='light') checkContrast(tell,'Tell');
+  });
   submit('58','tell');finishPost({item_state:'Working',parked:'false',unread:'true'});await flush();await flush();
   check(row('58').dataset.unread==='true' && row('58').dataset.unread==='true','an unread response restores the dot');
-  check(Boolean(form.querySelector('[value="read"]')),'an unread response restores Mark read');
-  if(form.querySelector('[value="read"]')){
+  const read=form.querySelector('[value="read"]');
+  check(Boolean(read),'an unread response restores Mark read');
+  if(read){
+   const suggested=[...form.querySelectorAll('[data-suggested]')];
+   check(suggested.length===1 && suggested[0]===read,'The rebuilt form suggests Mark read.');
+   inThemes(theme=>{
+    const style=getComputedStyle(read);
+    check(style.backgroundColor===filledAccent(theme) && style.borderTopColor===filledAccent(theme) &&
+     style.color===color(theme==='contrast' ? 'var(--bg)' : '#fff') && style.fontWeight==='600',
+     theme+' uses the accent style for Mark read.');
+    if(theme==='light') checkContrast(style,'Mark read');
+   });
    submit('58','read');finishPost({item_state:'Working',parked:'false',unread:'false'});await flush();await flush();
    check(row('58').dataset.unread!=='true' && !form.querySelector('[value="read"]'),'the restored Mark read button works');
+   check(!form.querySelector('[data-suggested]'),'The form clears the suggestion after Mark read.');
    check(!row('58').hidden,'Mark read keeps the row in All');
   }
+  sample.remove();
  }catch(error){failures.push(String(error));}
  const result=document.createElement('p');result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
 })();
@@ -9160,7 +9273,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertIn('data-waiting-for-answer="false"', answered)
         self.assertIn('name="action" value="question"', answered)
         self.assertIn('data-unread="true"', answered)
-        self.assertIn('value="read">Mark read</button>', answered)
+        self.assertRegex(answered, r'<button\b[^>]*\bdata-suggested\b[^>]*\bvalue="read">Mark read</button>')
         panel, log = answered.split('<ol class="list-log">', 1)
         self.assertIn("Marked read <small>", log)
         self.assertNotIn("<strong>Answer</strong> to question Q1 <small>", log)

@@ -2226,6 +2226,41 @@ class AgentNotesTests(unittest.TestCase):
         self.assertEqual(history.weekly, {})
         self.assertEqual(history.credits, {})
 
+    def test_claude_fable_history_keeps_shared_and_fable_only_readings(self) -> None:
+        from scripts.whoami import run_out
+
+        login = "fable@example.invalid"
+        note = self.note("claude1.md", login)
+        weekly = Quota("Weekly", 40, self.future)
+        legacy = Report("Claude", email=login, quotas=[weekly])
+        _ = apply_quota_and_write([note], legacy, self.now)
+        for minute, used, quotas in ((5, 57, [weekly]), (10, 58, [])):
+            fable = agent_accounts.claude_fable_weekly({"limits": [{
+                "kind": "weekly_scoped", "scope": {"model": {"display_name": agent_accounts.FABLE_SCOPE_MODEL}},
+                "percent": used, "resets_at": self.future.isoformat(), "is_active": True,
+            }]})
+            report = Report("Claude", email=login, quotas=quotas, weekly_fable=fable)
+            _ = apply_quota_and_write([note], report, self.now + timedelta(minutes=minute))
+        _ = apply_quota_and_write([note], legacy, self.now + timedelta(minutes=15))
+
+        path = self.root / "readings.jsonl"
+        records = [cast(object, json.loads(line)) for line in path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(records, [
+            {"account": "claude1", "at": self.now.isoformat(), "remaining": 60},
+            {"account": "claude1", "at": (self.now + timedelta(minutes=5)).isoformat(),
+             "remaining": 60, "fable_remaining": 43, "fable_reset": self.future.isoformat()},
+            {"account": "claude1", "at": (self.now + timedelta(minutes=10)).isoformat(),
+             "fable_remaining": 42, "fable_reset": self.future.isoformat()},
+            {"account": "claude1", "at": (self.now + timedelta(minutes=15)).isoformat(), "remaining": 60},
+        ])
+        history = run_out.read_account_history(path)
+        self.assertEqual(history.weekly["claude1"], [
+            run_out.Reading(self.now + timedelta(minutes=minute), 40) for minute in (0, 5, 15)])
+        self.assertEqual(history.fable["claude1"], [
+            run_out.FableReading(run_out.Reading(self.now + timedelta(minutes=5), 57), self.future),
+            run_out.FableReading(run_out.Reading(self.now + timedelta(minutes=10), 58), self.future),
+        ])
+
     def test_codex_reading_omits_absent_or_non_numeric_credit_balance(self):
         absent = self.note("codex1.md", "a@example.com")
         unlimited = self.note("codex2.md", "a@example.com", "credit_balance: unlimited\n")

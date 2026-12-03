@@ -22,14 +22,9 @@ from scripts.lib import conf
 from scripts.lib.build_steps import read_step_names
 
 KINDS = ('gate', 'test-affected')
-_MODE_ALIASES = {'merge-gate': 'gate', 'targeted-test': 'test-affected'}
 # The mode of a launch request written before launch rows recorded a mode.
 NO_MODE = ''
 _NO_RESERVED_HOURS = Decimal(0)
-
-
-def _run_kind(mode: str) -> str:
-    return _MODE_ALIASES.get(mode, mode)
 
 
 @dataclass(frozen=True)
@@ -392,7 +387,7 @@ class RunEvidence:
 
     def box_seconds(self, size: str, region: str, modes: tuple[str, ...]) -> tuple[list[Decimal], BoxTimeSource]:
         """Own region box times, else the type's times in all regions, else times of types with its vCPU count."""
-        kinds = dict.fromkeys(map(_run_kind, modes))
+        kinds = dict.fromkeys(modes)
         own = [time for kind in kinds for time in self.by_region.get((size, region, kind), [])]
         if own:
             return own, BoxTimeSource.OWN
@@ -413,7 +408,7 @@ class RunEvidence:
 
         Requests without a mode count only when the modes cover every kind.
         """
-        kinds = tuple(dict.fromkeys(map(_run_kind, modes)))
+        kinds = tuple(dict.fromkeys(modes))
         counted = (*kinds, NO_MODE) if set(KINDS) <= set(kinds) else kinds
         refused = sum(self.refused.get((size, region, mode), 0) for mode in counted)
         launched = sum(self.launched.get((size, region, mode), 0) for mode in counted)
@@ -427,7 +422,7 @@ class RunEvidence:
 
         A region without its own runs borrows the other regions' box time and adds unmeasured_extra_s for its transfers."""
         seconds, source = self.box_seconds(size, region, modes)
-        seconds = seconds or [time for kind in dict.fromkeys(map(_run_kind, modes)) for time in self.by_mode.get(kind, [])]
+        seconds = seconds or [time for kind in dict.fromkeys(modes) for time in self.by_mode.get(kind, [])]
         box = ((Decimal(median(seconds)) if seconds else default_seconds)
                + (Decimal(0) if source is BoxTimeSource.OWN else unmeasured_extra_s))
         # Capacity refusals do not depend on the run kind, so every request counts.
@@ -506,7 +501,7 @@ class GateRunPricing:
                     modes: tuple[str, ...]) -> GateRunPricing:
         return cls(evidence, home, modes,
                    Decimal(values.whole('lifetime_minutes') * 60),
-                   min((vcpus for name in values.words('instance_types') if (vcpus := gate_vcpus(name))), default=0),
+                   min((vcpus for name in config.default_gate_types(values) if (vcpus := gate_vcpus(name))), default=0),
                    conf.decimal(values.text('remote_region_transfer_usd')),
                    region_numbers(values, 'region_transfer_usd'),
                    conf.decimal(values.text('gate_wait_usd_per_minute')),
@@ -573,8 +568,7 @@ _run_history_cache = _RunHistoryCache()
 
 def finished_runs_by_type(history: GateRunHistory, mode: str) -> Counter[str]:
     """Count the finished runs of each instance type for the run kind of mode."""
-    kind = _run_kind(mode)
-    return Counter(run.instance_type for run in history.report.runs if run.mode == kind)
+    return Counter(run.instance_type for run in history.report.runs if run.mode == mode)
 
 
 def read_placement_run_history(source: Path | ledger.GateLaunchHistory, now: float, values: conf.ConfigRead,
@@ -620,7 +614,7 @@ class GatePricingInputs:
 def read_gate_pricing_inputs(directory: Path, now: int, values: conf.ConfigRead,
                              policy: conf.ConfigRead) -> GatePricingInputs:
     home = policy.text('region')
-    deployed = read_deployed_gate_variants(directory, values.words('instance_types'), home)
+    deployed = read_deployed_gate_variants(directory, config.default_gate_types(values), home)
     zone_prices = current_zone_prices(directory, now, policy.whole('price_max_age_seconds')) if deployed else {}
     journal = ledger.GateSpendingReader(directory).read_launch_history()
     placement = read_placement_run_history(journal, now, values, policy, home)
@@ -648,11 +642,10 @@ def gate_variant_eligibility(
     deployed: Sequence[GateLaunchVariant], evidence: RunEvidence, mode: str, *, max_gate_minutes: int,
 ) -> GateVariantEligibility:
     """Exclude recent expiries and median box times above the limit."""
-    kind = _run_kind(mode)
     expired = frozenset((variant.instance_type, variant.region) for variant in deployed
-                        if (variant.instance_type, variant.region, kind) in evidence.latest_expiries)
+                        if (variant.instance_type, variant.region, mode) in evidence.latest_expiries)
     candidates = tuple(variant for variant in deployed if (variant.instance_type, variant.region) not in expired)
-    slow = slow_gate_types(candidates, evidence, (kind,), max_gate_minutes)
+    slow = slow_gate_types(candidates, evidence, (mode,), max_gate_minutes)
     variants = tuple(variant for variant in candidates if (variant.instance_type, variant.region) not in slow)
     return GateVariantEligibility(variants, slow, expired)
 
@@ -740,17 +733,14 @@ def _gate_history(rows: Iterable[tuple[float, Mapping[str, object]]],
         attempts[attempt].append((at, str(result)))
         size = row.get('instance_type', '')
         recorded_mode = row.get('mode', NO_MODE)
-        mode = _run_kind(str(recorded_mode))
+        mode = str(recorded_mode)
         key = str(size), str(row.get('region') or home), mode
         if 'mode' not in row:
             omitted += 1
         if result == 'launched':
             launched[key] += 1
         elif result == 'fallback':
-            fallback = deepcopy(dict(row))
-            if 'mode' in row and isinstance(recorded_mode, str):
-                fallback['mode'] = mode
-            fallbacks.append((datetime.fromtimestamp(seconds, UTC), fallback))
+            fallbacks.append((datetime.fromtimestamp(seconds, UTC), deepcopy(dict(row))))
         elif result in ('finished', EXPIRED_RESULT):
             launch = launch_rows.get(attempt)
             launch_region = launch.get('region') if launch is not None else ''

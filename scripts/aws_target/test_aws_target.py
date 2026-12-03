@@ -128,7 +128,7 @@ class HoursGapPolicyTests(CostFixture):
     def setUp(self) -> None:
         super().setUp()
         self.configure('region=us-east-2\ncost_explorer_interval_seconds=1\n')
-        self.configure_gate('instance_types=m7a.8xlarge\n')
+        self.configure_gate('instance_types.default=m7a.8xlarge\n')
         end = instant('2026-01-15T00:00:00Z')
         book = ledger.CostLedger(self.state)
         with book.transaction():
@@ -268,7 +268,7 @@ class SpotPlacementTests(CostFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
-        self.configure_gate('regions=' + ' '.join(self.regions) + '\ninstance_types='
+        self.configure_gate('regions=' + ' '.join(self.regions) + '\ninstance_types.default='
                                  + ' '.join(self.types))
         self.credential_file = self.root / '.config/aws-build/credentials'
         self.credential_file.parent.mkdir(parents=True)

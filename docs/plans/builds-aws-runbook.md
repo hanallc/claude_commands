@@ -13,7 +13,7 @@ Local fake tests do not prove live quota, capacity, or deployment state.
 The persistent `aws-build` instance, Tailscale device, and data volumes were removed.
 `routing.json` records `enabled: false`.
 The ledger and teardown retain historical records for the former builder.
-Use `up --workload merge-gates` for gate deployment.
+Use `up --workload gates` for gate deployment.
 The default `up` command now selects gate deployment.
 
 ## Configuration and state
@@ -204,7 +204,7 @@ The plan identity policy grants `quota-status` the first two actions in `ReadSet
 Update the existing gate foundation at your terminal:
 
 ```sh
-python3 scripts/aws_target/deploy.py up --workload merge-gates --approve-resources
+python3 scripts/aws_target/deploy.py up --workload gates --approve-resources
 python3 scripts/aws_target/deploy.py probe-status
 ```
 
@@ -409,7 +409,7 @@ Preparation checks Cargo with an empty `HOME`.
 The user runs these commands at their terminal after review:
 
 ```sh
-python3 scripts/aws_target/deploy.py up --workload merge-gates --approve-resources
+python3 scripts/aws_target/deploy.py up --workload gates --approve-resources
 python3 scripts/aws_target/deploy.py gpu-size-trial run --trial-folder DIR --approve-resources
 ```
 
@@ -447,15 +447,16 @@ An unconfirmed termination blocks the next box.
 The service's `ExecStopPost` command repeats cleanup after a failure.
 It saves an error and removes large inputs when an interrupted worker leaves no final result.
 
-The ledger reserves the type maximum multiplied by the lifetime hours, plus the configured box extra.
+The ledger reserves compute at the type's maximum Spot price for the booked lifetime.
+The booking includes the estimated S3 LIST, root disk, and IPv4 costs in the selected region.
 It counts completed costs and open reservations against the same trial ID.
 It stops before the next reservation would exceed USD6.
 A restart cannot increase the trial's saved budget.
-The ledger uses the configured extra estimate until bill data establishes the completed cost.
+The ledger uses the estimate until bill data establishes the completed cost.
 
 `gpu_size_trial_root_gib=100` estimates space for the driver, runtime, archive extraction, and two runs.
 This size is an estimate, rather than a measured closure requirement.
-The box extra remains `gpu_size_trial_box_extra_usd=0.05`.
+Regions that meet the offer rules remain eligible regardless of their estimated extra cost.
 
 Each machine runs every selected test twice with zero retries.
 The report retains both statuses, wall times, and largest-process peak RSS values.

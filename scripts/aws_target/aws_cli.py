@@ -109,8 +109,8 @@ class AwsCli:
             raise
         raise AwsUnavailable(f'{operation}: expected a dry-run response')
 
-    def observe(self, instance_id: str, now: int) -> InstanceEvidence:
-        row = self.call('describe-instances', '--instance-ids', instance_id)
+    def observe(self, instance_id: str, now: int, *, timeout_s: float | None = None) -> InstanceEvidence:
+        row = self.call('describe-instances', '--instance-ids', instance_id, timeout_s=timeout_s)
         try:
             reservations = cast(list[dict[str, object]], row['Reservations'])
             instances = [instance for reservation in reservations

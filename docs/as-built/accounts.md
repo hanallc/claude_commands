@@ -294,6 +294,7 @@ Explicit account or directory arguments must agree with that selection.
 A checked unit recovery can use its source account when the selected destination cannot launch.
 The recovery records that fallback reason.
 Unscoped Claude launches retain a valid caller account; otherwise, they use the configured showrunner account.
+Claude print requests with neither a matching staff session nor `STAFF_ID` keep their launch settings and skip the worktree lookup.
 An active timed Claude worker route takes precedence for a worker launch.
 
 `GroupNotConfigured`, `UnitsResetSoonest`, `ShowrunnersMostLeft`, and `GroupNoRoom` preserve the selection result's meaning.
@@ -525,8 +526,15 @@ Another `seven_day_` type gives an all-model weekly refusal.
 The text "reached your <Name> limit" names that family.
 Without a family in the text, the newest real assistant entry before the refusal names it: `message.model`, then `requestedModel`.
 Without either, the refusal applies to all models.
-The refused session's own family is used when the watcher places that session without a group.
-When a refused group member's own family differs from the group's family, the watcher places the group with an unknown family.
+The watcher uses an ungrouped session's own family for placement.
+A member refusal can move its group when it blocks all models or the group's configured launch family.
+An unknown launch family accepts every refusal as a reason to move.
+If a refusal blocks only a different family, the member stays on the group account.
+The watcher sends the staff parent one notice per refusal entry and records delivery in its state.
+The notice names the refused family, the reset, the group's launch family, and the account.
+The group selection and `roles.jsonl` keep the refusal's window.
+A Fable weekly refusal records `weekly_fable`.
+Readers still accept older `weekly` records.
 
 `refusals.json` keeps one all-model record and one record for each model family for each account.
 A family record has the key `tool:login:family` and a `family` field.
@@ -692,12 +700,12 @@ Normal recovery takes about two to three minutes plus reading, restoration, and 
 This interval is not a fixed reset-to-notice deadline; stale readings, failed moves, or interrupted jobs can delay OFF.
 Pane workers move under their dispatch lock with fresh pane evidence.
 A worker whose source account is the target returns `already on <target>` with exit 0; the move closes and starts nothing.
-The move reads the role settings for the worker's current family through `worker_panes.launch_policy(role, family)`.
-After the stop, `pane_moves._own_policy` reads the latest real Claude assistant turn for the model and effort.
-The launch record or role supplies missing settings. A turn without effort keeps the fallback effort.
-An explicit unit resume `--model` overrides the model.
-For Codex, `worker_panes.kept_settings` keeps the saved model, effort, and service tier.
-The destination and rollback use the same policy.
+The launch gate reads the model and effort for the worker's role and current family.
+The move retains the worker's launch policy, including the Codex service tier.
+The destination and rollback use the same launch gate.
+A rollback pins the former account before the gate starts the worker.
+A new workers role selection ends a Codex rollback pin.
+A retry to the current workers account also clears that worker's Codex pin.
 An idle worker closes its pane through the shared `worker_panes.can_close` check.
 `worker_panes.close` repeats that check under its worker lock before it closes the pane.
 Held dispatch locks, live launchers, and unfinished submitted passes keep the pane open.
@@ -1095,13 +1103,25 @@ This preserves visible off-target members during a move.
 
 Local role counts read the registry, staff, pane launches, and worker records without writing state.
 `session_state.classify` supplies the shared unit status for the accounts board and the units table.
-An exit record takes precedence over a pause record.
-A busy or starting pane gives `busy`. Live detached work also gives `busy`.
+A pause record gives `paused`, even if the session runs.
+Live activity takes precedence over a saved exit.
+A busy or starting pane gives `busy`. A background shell or live detached work also gives `busy`.
 On Linux, live detached work comes from one /proc scan for `detached_runs.py supervise` processes.
 The read opens only the records that those supervisors name. Without /proc, it reads each record.
-Exit and pause records take priority over all activity states.
-Without a live detached run, a missing live session gives `exited`.
+Without a live session, a saved exit gives `exited`.
+A missing session with no live detached work also gives `exited`.
 Other live activity gives `idle`.
+The native Claude and Codex SessionStart hooks use `staff_start.py` to check the staff row for an exit.
+The Claude Stop dispatcher repeats the check if startup ran before staff bound the session.
+`staff.record_start()` checks the process generation and clears an older exit for the current session under the row lock.
+A resume in the current pane clears the exit before exec and restores it if exec fails.
+A confirmed producer resume or bulk restart also clears the producer's exit.
+
+A single-member Claude account move stores a pin in `groups.json`.
+The pin uses the staff ID and the current selection of the member's group.
+A group move ends the pin when it changes that selection.
+The launch reads the pin before it reads the group account.
+
 Role counts are `busy`, `idle`, `paused`, `exited` and `total`.
 The accounts board has no activity column, the same as the cargo-handler accounts table.
 The activity of each session shows only in the cargo-handler tiles, from `cargo-handler census --json`.
@@ -1131,6 +1151,24 @@ It reports the peer as unavailable when no usable copy exists.
 It does not wait for the detached counts fetch.
 Local session counts still use current local registry evidence.
 The [console Accounts page](review-links.md#accounts-page) defines the display and refresh behavior.
+
+Accounts distinguishes four pane launch warnings in status diagnostics.
+
+- A row pane is starting.
+- A Codex pane is starting.
+- The row pane evidence is unknown.
+- The worker pane evidence is incomplete.
+
+These warnings do not appear in Accounts Problems.
+`~/.local/state/accounts/launch_warnings.json` records the first example, first and last capture times, and read count for each warning kind.
+An example includes the fixed warning text and a validated pane or process identifier when one is available.
+Each read counts each kind at most once.
+The first read of a new PST calendar day starts a new count and keeps pending reports.
+The stream saves each warning under an fcntl lock as it captures it.
+A detached sender reports the first example of each kind to brain once per PST calendar day.
+Delivery or durable acceptance clears a pending report.
+The sender writes failures to `launch_warnings.log` next to the record.
+A read moves a corrupt record to a file with a timestamp and a `.corrupt` suffix.
 
 Account notes use numbered filenames.
 Each note shows its roles and live session count.

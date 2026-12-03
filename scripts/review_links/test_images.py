@@ -1089,7 +1089,7 @@ class ImagesTests(ImagesFixture):
         token = images.request_token(images.console_token(self.root), record["id"])
         return urlencode({"image": record["id"], "token": token, "feedback": feedback, "action": action})
 
-    def test_approved_and_feedback_send_the_answer_with_feedback_only_when_written(self) -> None:
+    def test_only_feedback_requests_a_new_picture(self) -> None:
         for action, first, feedback, lines in (
                 ("approved", "your image is approved.", "", ()),
                 ("approved", "your image is approved.", "  The counts are right. ", ("Feedback: The counts are right.",)),
@@ -1097,12 +1097,13 @@ class ImagesTests(ImagesFixture):
                  ("Feedback: The counts are wrong.",))):
             with self.subTest(action=action, feedback=feedback):
                 self.sent.clear()
+                request = ("Show the user a new picture unless the feedback asks you to skip it.",) if action == "feedback" else ()
                 record = self.register("After: the panel.")
                 self.submit(self.feedback_body(record, feedback, action))
                 self.assertEqual([message for _, _, message in self.sent], ["\n".join((
                     f"From the user (via the Mockups page): {first}", *lines,
                     f"Image: http://127.0.0.1:8765/images/{record['id']}/image.png",
-                    "Title: After: the panel.", "For: Phase console-images",
+                    "Title: After: the panel.", "For: Phase console-images", *request,
                     "After you act on it, delete the image: "
                     + f"~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py delete --id {record['id']}"))])
                 self.assertIn("feedback_at", image_store.read_record(self.root / image_store.IMAGES_FOLDER / record["id"]))
@@ -1521,6 +1522,7 @@ sessionStorage.setItem('images.answer-drafts:' + location.pathname, JSON.stringi
             f"Image: http://127.0.0.1:8765/images/{record['id']}/image.png",
             "Title: Panel counts", "Look for:", "- Check the counts.", "- Check their order.",
             "For: Phase console-images",
+            "Show the user a new picture unless the feedback asks you to skip it.",
             "After you act on it, delete the image: "
             + f"~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py delete --id {record['id']}")))
         folder = self.root / image_store.IMAGES_FOLDER / record["id"]
@@ -3661,7 +3663,9 @@ function refreshImages() {
         self.assertEqual([recipient for recipient, _, _ in self.sent],
                          [f"session:{self.owner.current_session}" if self.owner is not None else "",
                           f"session:{producer.current_session}"])
-        self.assertTrue(all(words in message for _, _, message in self.sent))
+        for _, _, message in self.sent:
+            self.assertIn(words, message)
+            self.assertIn("Show the user a new picture unless the feedback asks you to skip it.", message.splitlines())
 
     def test_held_linked_picture_answer_can_be_undone_or_released_once(self) -> None:
         keeper, producer, item = self.list_item()

@@ -1,7 +1,7 @@
 """Move a private unit worktree with native session evidence and row lifecycle calls."""
 from __future__ import annotations
 
-from scripts.agents import remote
+from scripts.agents import member_launch, remote
 from scripts.herdr import pane_launch, herdr_types
 
 import io
@@ -23,6 +23,7 @@ from unittest import mock
 
 from scripts.accounts import accounts
 from scripts.message import review_hold, send, sessions
+from scripts.message.codex_test_support import write_codex_account
 from scripts.production import fake_unit_host, production_admission, production_doc, session_staff, staff, the_list, unit_move, unit_queue
 from scripts.production.add_unit_test_support import AddUnitTestCase
 from scripts.production.cli_fixture import invoke_cli
@@ -30,7 +31,10 @@ from scripts.production.rename_unit_test_support import FolderRenameFixture, Fol
 from scripts.production.rename_rerun_test_support import file_versions, saved_fixture
 # RenameDisplays keeps the real Herdr.panes. Import it before setUpModule patches that method.
 from scripts.production.rename_test_support import RenameDisplays
-from scripts.production.staff_test_support import fixture_member, fixture_unit_saved_name, fixture_worker
+from scripts.production.staff_test_support import (
+    create_staff_launch_claude_account, fixture_member, fixture_unit_saved_name, fixture_worker,
+)
+from scripts.whoami import note_file
 from scripts.agents import pane_record, restart, shutdown_record
 from scripts.lib import build_folders, limit_stops
 from scripts.lint.memory_test_support import write_config_fixture
@@ -109,6 +113,19 @@ class AddUnitResumeFolderTests(AddUnitTestCase):
 
 
 class UnitFolderMoveTests(FolderRenameFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        create_staff_launch_claude_account("claude2", "claude2@example.invalid")
+        write_codex_account(self.home / ".codex1", note_file.notes_dir(), "codex1")
+
+    def configured_backend(self, family: Literal["claude", "codex"]) -> member_launch.ConfiguredLaunch:
+        # Supply a launch policy to test a Codex folder move.
+        if family == "codex":
+            return member_launch.ConfiguredLaunch(note_file.NumberedAccountLabel("codex", 1),
+                                                  member_launch.ModelId("gpt-test"), member_launch.Effort("high"))
+        return member_launch.configured_launch(self.owner.id)
+
     def move_folder(self, destination: Path | None = None) -> subprocess.CompletedProcess[str]:
         arguments = ["move-folder", "--unit", str(self.owner.id), "--to", str(destination or self.destination)]
         return invoke_cli(unit_move, lambda: unit_move.main(arguments), arguments, dict(os.environ), self.checkout)
@@ -657,7 +674,14 @@ class UnitFolderMoveTests(FolderRenameFixture):
                 resumed: list[tuple[str, list[str]]] = []
                 def liveness(identity: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
                     self.assertEqual(identity, self.owner.current_session)
-                    return sessions.LiveSessionProcess(998041) if backend.live else sessions.SessionNotLive()
+                    return sessions.LiveSessionProcess(998041) if backend.live and kind == "claude" else sessions.SessionNotLive()
+                def conversation(identity: str, _family: str = "", *,
+                                 codex: herdr.CodexConversations | None = None,
+                                 kind: Literal["claude", "codex"] = kind,
+                                 ) -> herdr.LiveConversation | herdr.StoppedConversation:
+                    del codex
+                    self.assertEqual(identity, self.owner.current_session)
+                    return herdr.LiveConversation(kind, (998041,)) if backend.live else herdr.StoppedConversation()
                 def stop(row: staff.StaffRow, client: object, *, kind: Literal["claude", "codex"] = kind) -> bool:
                     stopped = backend.stop(row, client)
                     self.publish_session_process(kind, live=False)
@@ -671,8 +695,11 @@ class UnitFolderMoveTests(FolderRenameFixture):
                            opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout: int, *, agent: str,
                            reported_unknown: str = "", codex: herdr.CodexConversations | herdr.CodexLaunchRead = herdr.CodexLaunchRead.CURRENT,
                            client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW,
+                           configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff =
+                           member_launch.LAUNCH_WITHOUT_STAFF,
                            kind: Literal["claude", "codex"] = kind) -> herdr.AgentLaunched:
                     _ = (session, opening, timeout, agent, codex, client)
+                    self.assertIsInstance(configured, member_launch.ConfiguredLaunch)
                     self.assertEqual(reported_unknown, "")
                     self.assertFalse(backend.live)
                     self.assertEqual(target, herdr.ExistingPane("w1:p1", "kept-terminal"))
@@ -691,7 +718,10 @@ class UnitFolderMoveTests(FolderRenameFixture):
                     argv = [kind, "--resume" if kind == "claude" else "resume", self.owner.current_session] if backend.live else ["zsh"]
                     return {"process_info": {"shell_pid": 998040, "foreground_process_group_id": pid,
                         "foreground_processes": [{"pid": pid, "name": kind if backend.live else "zsh", "argv": argv}]}}
+                configured = self.configured_backend(kind)
                 with (backend.installed(), mock.patch.object(restart, "start_row", side_effect=real_start),
+                      mock.patch.object(member_launch, "configured_launch", return_value=configured),
+                      mock.patch.object(herdr, "read_conversation", side_effect=conversation),
                       mock.patch.object(restart, "stop_row", side_effect=stop),
                       mock.patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude1", self.home / ".claude")),
                       mock.patch.object(accounts, "account_dir", return_value=self.home / ".claude"),
@@ -708,7 +738,7 @@ class UnitFolderMoveTests(FolderRenameFixture):
                     result = self.move_folder()
                     self.assertEqual((result.returncode, result.stderr), (0, ""))
                     self.assert_moved(backend)
-                    self.assertEqual(len(resumed), 1)
+                    self.assertEqual(len(resumed), 1, result.stdout + result.stderr)
                     arguments = resumed[0][1]
                     flag = "--resume" if kind == "claude" else "resume"
                     self.assertEqual(arguments[arguments.index(flag) + 1], self.owner.current_session)
@@ -836,6 +866,7 @@ class UnitFolderMoveTests(FolderRenameFixture):
                     self.assertEqual(retry.returncode, 0, retry.stderr)
                     expected_name = self.new_name if operation == "rename" else self.old_name
                     self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name=expected_name,
+                        former_names=(self.owner.name,) if operation == "rename" else (),
                         worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
                     self.assertEqual(self.git("branch", "--show-current", cwd=self.destination),
                                      f"cargo-liner-{expected_name}")
@@ -1003,8 +1034,8 @@ class UnitFolderMoveTests(FolderRenameFixture):
         unknown = herdr.UnknownConversation("source (conversation unreadable)")
         target = herdr.NewTab("w1", self.owner.name)
         prepared = herdr.PreparedAgentEnvironment(self.source, {})
-        with (mock.patch.object(accounts, "role_account", return_value=accounts.CodexWorkersAccount(
-                  "codex1", self.home / ".codex1")),
+        configured = self.configured_backend("codex")
+        with (mock.patch.object(member_launch, "configured_launch", return_value=configured),
               mock.patch.object(herdr, "read_conversation", return_value=unknown),
               mock.patch.object(restart, "session_launch", return_value=("codex", {}, ["resume", self.owner.current_session])),
               mock.patch.object(client, "saved_row_tab", return_value=target),
@@ -1026,8 +1057,8 @@ class UnitFolderMoveTests(FolderRenameFixture):
                                           "workspace_id": "w1", "label": self.owner.name}]
         unknown = herdr.UnknownConversation("source (conversation unreadable)")
         before = file_versions(self.records)
-        with (mock.patch.object(accounts, "role_account", return_value=accounts.CodexWorkersAccount(
-                  "codex1", self.home / ".codex1")),
+        configured = self.configured_backend("codex")
+        with (mock.patch.object(member_launch, "configured_launch", return_value=configured),
               mock.patch.object(herdr, "read_conversation", return_value=unknown),
               mock.patch.object(restart, "session_launch", return_value=("codex", {}, ["resume", self.owner.current_session])),
               mock.patch.object(client, "saved_row_tab", return_value=herdr.ExistingPane("w1:p1", "")),
@@ -1596,7 +1627,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
             result = invoke_cli(shutdown, lambda: shutdown.main(arguments), arguments, dict(os.environ), self.checkout)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(path.exists())
-        self.assertEqual(staff.by_id(row.id), replace(row, name="startup"))
+        self.assertEqual(staff.by_id(row.id), replace(row, name="startup", former_names=(*row.former_names, row.name)))
         self.assertTrue(source.is_dir())
         self.assertFalse(destination.exists())
         self.assertEqual(self.git("branch", "--show-current", cwd=source), "tool-based-ui-startup")
@@ -1652,6 +1683,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                 self.assertFalse(self.destination.exists())
                 self.assertEqual(self.git("branch", "--show-current", cwd=destination), f"cargo-liner-{name}")
                 self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name=name,
+                    former_names=(self.owner.name,) if name != self.owner.name else (),
                     worktree=staff.PresentWorktree(remote.local_machine(), destination)))
 
     def test_unstarted_pending_name_finishes_its_recorded_move(self) -> None:
@@ -1725,7 +1757,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
             # Nate: "i don't want links at the old path".
             self.assertFalse(os.path.lexists(self.source))
             self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "cargo-liner-destination")
-            self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination",
+            self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination", former_names=(self.owner.name,),
                 worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
             self.assertEqual((backend.starts, backend.stops), ([], []))
             self.assertTrue(backend.live)
@@ -1765,7 +1797,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                                         dict(os.environ), self.checkout)
                     self.assertEqual((result.returncode, result.stderr),
                                      (0, f"anomaly: branch feature does not end with -{self.old_name}\n"))
-                    self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name=self.new_name))
+                    self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name=self.new_name, former_names=(self.owner.name,)))
                     self.assertEqual(unit_move.pending_rename(self.owner.id), unit_move.PendingRename(
                         self.source, self.destination, "feature", "feature", self.new_name))
                     movement = unit_move.json_object(unit_move.read_json(unit_move.rename_move_path(self.owner.id)))
@@ -1791,7 +1823,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                     result = invoke_cli(shutdown, lambda: shutdown.main(other), other, dict(os.environ), self.checkout)
                     self.assertEqual((result.returncode, result.stderr),
                                      (0, f"anomaly: branch feature does not end with -{self.new_name}\n"))
-                    self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="omega",
+                    self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="omega", former_names=(self.owner.name, self.new_name),
                         worktree=staff.PresentWorktree(remote.local_machine(), destination)))
                     self.assertEqual(self.git("branch", "--show-current", cwd=destination), "feature")
                     self.assertFalse(shutdown.rename_notice_path(self.owner.id).exists())
@@ -2102,7 +2134,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual((backend.resumes, backend.stops, backend.starts), ([], [], []))
                 self.assertTrue(backend.live)
-                self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination",
+                self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination", former_names=(self.owner.name,),
                     worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
                 self.assertEqual(list(self.records.iterdir()), [])
                 restore()
@@ -2151,7 +2183,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                             self.assertEqual(self.command().returncode, 0)
                         if state in {"snapshot copy", "shell"}:
                             self.assertIn("rerun rename when idle", result.stdout)
-                            self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name=self.new_name))
+                            self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name=self.new_name, former_names=(self.owner.name,)))
                             self.assertEqual(self.git("branch", "--show-current", cwd=self.source), "cargo-liner-source")
                             self.assertFalse(self.destination.exists())
                             self.assertEqual((backend.starts, backend.stops), ([], []))
@@ -2278,7 +2310,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(backend.starts, [])
             self.assertFalse(backend.live)
-            self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination",
+            self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination", former_names=(self.owner.name,),
                 worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
             self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "cargo-liner-destination")
             self.assertEqual(self.git("ls-remote", "--heads", "origin", old_branch, "cargo-liner-destination").splitlines(),
@@ -2489,16 +2521,19 @@ class FolderMoveReviewTests(FolderRenameFixture):
                     # Nate: "i don't want links at the old path".
                     self.assertFalse(os.path.lexists(self.source))
                     self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), explicit_branch or "cargo-liner-destination")
-                    self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination",
+                    self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination", former_names=(self.owner.name,),
                         worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
                     self.assertEqual(staff.by_id(worker.id), worker)
                     self.assertEqual((backend.starts, backend.stops), ([], []))
                     self.assertFalse(backend.live)
-                    for row in (self.owner, worker):
-                        command = f"agents restart --only {row.id}"
-                        lines = [line for line in (result.stdout + result.stderr).splitlines() if command in line]
-                        self.assertEqual(len(lines), 1, result.stdout + result.stderr)
-                        self.assertIn("info", lines[0].lower())
+                    # sdlc 2026-12-02: the rename stops nothing; an idle worker needs a dispatch, not a restart.
+                    output = (result.stdout + result.stderr).splitlines()
+                    director = [line for line in output if f"agents restart --only {self.owner.id}" in line]
+                    self.assertEqual(len(director), 1, result.stdout + result.stderr)
+                    self.assertRegex(director[0], f"^info: .+: was already stopped; agents restart --only {self.owner.id}$")
+                    self.assertEqual([line for line in output if worker.id in line], [])
+                    self.assertEqual([line for line in output if "idle worker" in line],
+                                     ["info: 1 idle worker not running; a dispatch resumes them"])
                     before = file_versions(self.root)
                     rerun = rename_command()
                     self.assertEqual(rerun.returncode, 0, rerun.stderr)
@@ -2555,7 +2590,7 @@ class FolderMoveReviewTests(FolderRenameFixture):
                     self.assertTrue(self.source.is_dir())
                     self.assertFalse(self.destination.exists())
                     self.assertEqual(self.git("branch", "--show-current", cwd=self.source), "cargo-liner-source")
-                    self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination"))
+                    self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination", former_names=(self.owner.name,)))
                     self.assertEqual(staff.by_id(workers[0].id), workers[0])
                     self.assertIn("folder and branch kept", result.stdout)
                 else:
@@ -2563,7 +2598,7 @@ class FolderMoveReviewTests(FolderRenameFixture):
                     self.assertFalse(os.path.lexists(self.source))
                     self.assertTrue(self.destination.is_dir())
                     self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "cargo-liner-destination")
-                    self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination",
+                    self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination", former_names=(self.owner.name,),
                         worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
 
     def test_f007_no_lifecycle_call_starts_after_the_shared_deadline(self) -> None:
@@ -2679,6 +2714,7 @@ class FolderMoveReviewTests(FolderRenameFixture):
                 self.assertEqual(result.stdout.splitlines()[-1], "done")
                 name = "source" if operation == "folder" else "destination"
                 self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name=name,
+                    former_names=(self.owner.name,) if operation == "rename" else (),
                     worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
                 self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), f"cargo-liner-{name}")
                 self.assertEqual((displays.pane, displays.tab), (name, name))

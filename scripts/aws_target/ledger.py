@@ -33,7 +33,8 @@ from scripts.alerts import active, switch
 from scripts.aws_target import hana_result, remote
 from scripts.message import send_result, session_send
 from scripts.aws_target.config import (
-    LimitSettingEvidence, MeasurementUnavailable, SpendingConfigurationUnavailable, SpendingSettings, money, read_settings,
+    LimitSettingEvidence, MeasurementUnavailable, SpendingConfigurationUnavailable, SpendingSettings, default_gate_types, money,
+    read_settings,
 )
 
 InstanceState = Literal["pending", "running", "stopping", "stopped", "shutting-down", "terminated", "unknown"]
@@ -41,6 +42,7 @@ SpendingPurpose = Literal["deployment", "start", "admission"]
 ChargeKind = Literal["instance", "fixed", "explorer", "reconciliation"]
 
 LEDGER_VERSION = 2
+LAUNCH_JOURNAL_LOCK = "cloud-gate-launches.lock"
 
 
 @dataclass(frozen=True)
@@ -209,6 +211,18 @@ class GateTrialBudget:
 
 
 @dataclass(frozen=True)
+class NoGpuBundleTransfer:
+    """The booking has no recorded cross-region bundle transfer."""
+
+
+@dataclass(frozen=True)
+class GpuBundleTransfer:
+    """The bytes and estimated cost of one GPU bundle download."""
+    size_bytes: int
+    usd: Decimal
+
+
+@dataclass(frozen=True)
 class GateReservation:
     attempt: str
     at: int
@@ -228,12 +242,13 @@ class GateReservation:
     placement_claim: str = ''
     cleanup: GateCleanupNotStarted | GateCleanupPending = GATE_CLEANUP_NOT_STARTED
     daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT
+    gpu_bundle_transfer: GpuBundleTransfer | NoGpuBundleTransfer = NoGpuBundleTransfer()
 
 
 def gate_booking(values: conf.ConfigRead, attempt: str, now: int, expires: int) -> GateReservation:
     """Use the same booking terms for placement and the worker."""
     return GateReservation(attempt, now, expires, money(str(values.number('spot_max_usd_per_hour'))),
-        money(str(values.number('attempt_allowance_usd'))), instance_type=values.words('instance_types')[0])
+        money(str(values.number('attempt_allowance_usd'))), instance_type=default_gate_types(values)[0])
 
 
 def gate_charge_source(attempt: str) -> str:
@@ -1120,11 +1135,15 @@ def text(row: dict[str, object], key: str) -> str:
     return value
 
 
-def instant(row: dict[str, object], key: str) -> int:
+def nonnegative_integer(row: dict[str, object], key: str, *, unit: str = '') -> int:
     value = row.get(key)
     if type(value) is not int or value < 0:
-        raise LedgerUnavailable(f"{key}: expected nonnegative integer seconds")
+        raise LedgerUnavailable(f"{key}: expected nonnegative integer{unit}")
     return value
+
+
+def instant(row: dict[str, object], key: str) -> int:
+    return nonnegative_integer(row, key, unit=' seconds')
 
 
 def rows(row: dict[str, object], key: str) -> tuple[dict[str, object], ...]:
@@ -1259,6 +1278,10 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
                 raise LedgerUnavailable('Invalid gate cleanup state')
             result_seen_at = instant(saved, 'result_seen_at') if 'result_seen_at' in saved else GATE_RESULT_NOT_RECEIVED
             cleanup = GateCleanupPending(GateCleanupTargets(text(saved, 'region'), instances), result_seen_at)
+        transfer: GpuBundleTransfer | NoGpuBundleTransfer = NoGpuBundleTransfer()
+        if 'gpu_bundle_transfer' in item:
+            saved = mapping(item['gpu_bundle_transfer'])
+            transfer = GpuBundleTransfer(nonnegative_integer(saved, 'size_bytes'), money(text(saved, 'usd')))
         reservation = GateReservation(
             attempt, instant(item, 'at'), instant(item, 'expires'),
             money(text(item, 'usd_per_hour')), money(text(item, 'allowance_usd')), gate_state,
@@ -1276,7 +1299,8 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
             GateTrialBudget(text(mapping(item['trial']), 'trial_id'), money(text(mapping(item['trial']), 'limit_usd')))
             if item.get('trial') else NoGateTrial(), int(str(item.get('root_gib', 0))),
             text(item, 'placement_claim') if 'placement_claim' in item else '', cleanup,
-            daily_limit_scope(text(item, OUTSIDE_DAILY_LIMIT)) if OUTSIDE_DAILY_LIMIT in item else COUNTED_IN_DAILY_LIMIT)
+            daily_limit_scope(text(item, OUTSIDE_DAILY_LIMIT)) if OUTSIDE_DAILY_LIMIT in item else COUNTED_IN_DAILY_LIMIT,
+            transfer)
         evidence.gate_reservations.append(reservation)
         if reuse is not None:
             reservations[attempt] = (signature, reservation)
@@ -1379,6 +1403,8 @@ def _encode(state: LedgerEvidence) -> dict[str, object]:
             {'attempt': r.attempt, 'at': r.at, 'expires': r.expires, 'usd_per_hour': str(r.usd_per_hour),
              'allowance_usd': str(r.allowance_usd), 'instance_type': r.instance_type, 'region': r.region,
              'mode': r.mode, 'root_gib': r.root_gib,
+             **({'gpu_bundle_transfer': {'size_bytes': r.gpu_bundle_transfer.size_bytes, 'usd': str(r.gpu_bundle_transfer.usd)}}
+                if isinstance(r.gpu_bundle_transfer, GpuBundleTransfer) else {}),
              **({'placement_claim': r.placement_claim} if r.placement_claim else {}),
              **({OUTSIDE_DAILY_LIMIT: r.daily_limit.words} if isinstance(r.daily_limit, OutsideDailyLimit) else {}),
              **({'cleanup': {
@@ -1948,6 +1974,25 @@ class OutsideDailyLimitSpend:
 
 
 @dataclass(frozen=True)
+class SpendParts:
+    """The parts of one day that the AWS page spend cards show (nate, List 1023)."""
+    # Spot and On-Demand machine time, the runs outside the daily limit included.
+    machine: Decimal = Decimal(0)
+    # The ledger's Hana storage rows: a part of the other costs.
+    hana_storage: Decimal = Decimal(0)
+    # The booked rest of the running machines, inside and outside the daily limit.
+    booked: Decimal = Decimal(0)
+    booked_outside: Decimal = Decimal(0)
+
+
+@dataclass(frozen=True)
+class BillSoFar:
+    """The AWS bill read of a day that shows the estimate because its bill has not settled."""
+    usd: Decimal
+    machine: Decimal
+
+
+@dataclass(frozen=True)
 class DailySpend:
     day: str
     source: str
@@ -1957,15 +2002,21 @@ class DailySpend:
     intervals: tuple[ChargedInterval, ...] = ()
     provisional_bill: bool = False
     outside_daily_limit: OutsideDailyLimitSpend = OutsideDailyLimitSpend()
+    parts: SpendParts = SpendParts()
+    bill_so_far: BillSoFar | None = None
 
     @property
     def usd(self) -> Decimal:
         return sum((row.usd for row in self.groups), Decimal(0))
 
 
+def _machine_usage(usage_type: str) -> bool:
+    return 'SpotUsage:' in usage_type or 'BoxUsage:' in usage_type
+
+
 def spend_group(usage_type: str) -> str:
     """Assign each AWS usage type to one spend group."""
-    if 'SpotUsage:' in usage_type or 'BoxUsage:' in usage_type:
+    if _machine_usage(usage_type):
         size = usage_type.partition(':')[2]
         if size.endswith('.8xlarge'):
             return SPEND_GROUPS[0]
@@ -2299,6 +2350,48 @@ NO_ESTIMATE_DAYS: frozenset[str] = frozenset()
 """No bill day shows as an estimate."""
 
 
+def _shown_bills(readings: Sequence[ChargeRead], now: int) -> dict[str, ChargeRead]:
+    """The account bills of whole UTC days, by day."""
+    return {r.day: r for r in readings if is_billed_day(r) and r.period_end <= now}
+
+
+def _spend_parts(state: LedgerEvidence, settings: SpendingSettings, readings: Sequence[ChargeRead], now: int,
+                 days: Sequence[DailySpend], estimate_days: frozenset[str]) -> tuple[DailySpend, ...]:
+    """Add the card parts to each spend day: machine time, Hana storage and the booked rest of the running machines."""
+    utc = ZoneInfo('UTC')
+    minimum = settings.box_minimum_seconds
+    outside = outside_daily_limit_sources(state.gate_reservations)
+
+    def machine_days(reserve: bool) -> tuple[dict[str, Decimal], dict[str, Decimal]]:
+        charges = (*gate_compute_intervals(state, now, minimum, reserve=reserve),
+                   *(row for row in hana_intervals(state, now, minimum, reserve=reserve) if row.kind == 'instance'))
+        inside_days, _months = spending_periods([row for row in charges if row.source not in outside], utc)
+        outside_days, _months = spending_periods([row for row in charges if row.source in outside], utc)
+        return inside_days, outside_days
+
+    (inside, outside_used), (inside_booked, outside_booked) = machine_days(False), machine_days(True)
+    hana_storage, _months = spending_periods(
+        [row for row in hana_intervals(state, now, minimum) if row.source == 'Hana storage'], utc)
+    bills = _shown_bills(readings, now)
+    zero = Decimal(0)
+    shown: list[DailySpend] = []
+    for day in days:
+        bill = bills.get(day.day)
+        machine = (_bill_machine(bill) if bill is not None and day.day not in estimate_days
+                   else sum((row.usd for row in day.intervals if row.kind == 'instance'), zero))
+        parts = SpendParts(machine, hana_storage.get(day.day, zero),
+                           max(zero, inside_booked.get(day.day, zero) - inside.get(day.day, zero)),
+                           max(zero, outside_booked.get(day.day, zero) - outside_used.get(day.day, zero)))
+        so_far = (BillSoFar(bill.actual_usd, _bill_machine(bill)) if bill is not None and day.day in estimate_days
+                  else None)
+        shown.append(replace(day, parts=parts, bill_so_far=so_far))
+    return tuple(shown)
+
+
+def _bill_machine(bill: ChargeRead) -> Decimal:
+    return sum((row.usd for row in bill.usage_types if _machine_usage(row.usage_type)), Decimal(0))
+
+
 def gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings: Sequence[ChargeRead], now: int, *,
                     reserve: bool = False, estimate_days: frozenset[str] = NO_ESTIMATE_DAYS) -> tuple[DailySpend, ...]:
     """Use account bills for completed days and bill rates for unbilled days.
@@ -2319,7 +2412,7 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
     last_at = max((r.expires for r in state.gate_reservations
                    if gate_is_open(r)), default=now) if reserve else now
     last = datetime.fromtimestamp(max(now, last_at - 1), zone).date()
-    bills = {r.day: r for r in readings if is_billed_day(r) and r.period_end <= now}
+    bills = _shown_bills(readings, now)
     if bills:
         first = min(first, date.fromisoformat(min(bills)))
     latest = max(bills.values(), key=lambda row: row.day, default=None)
@@ -2956,7 +3049,9 @@ class CostLedger:
         readings = self.read_bills()
         journal = GateSpendingReader(self.directory).read_launch_history()
         self.price_gates(state, readings, now, launch_index=journal.index)
-        days = gate_spend_days(state, settings, readings, now, estimate_days=self.unsettled_bill_days(settings, now))
+        estimate_days = self.unsettled_bill_days(settings, now)
+        days = _spend_parts(state, settings, readings, now,
+                            gate_spend_days(state, settings, readings, now, estimate_days=estimate_days), estimate_days)
         launches = journal.records
         logged_attempts = journal.launches
         return tuple(replace(day, runs=sum(row.get('result') == 'launched'

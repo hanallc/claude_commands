@@ -655,14 +655,14 @@ class AddShowrunnerTests(AddShowrunnerFixture):
 
     def test_showrunner_shared_tab_retries_enter_with_the_selected_session_transcript(self) -> None:
         child = read_new_production(self.doc("kid"), "kid")
-        selected = accounts.NamedAccount("claude3", self.root / "selected")
+        selected = accounts.NamedAccount("claude2", Path(self.env["HOME"]) / ".claude2")
         native = fixture_runtime_id("shared-tab-resumed-showrunner")
         row = fixture_member("showrunner", name="kid", doc=staff.LiveDoc("natedev", self.doc("kid")))
         _ = staff.update_current_session(row.current_session, staff.native_id(native))
         path, record = self.record(native, "kid")
         pid = cast(dict[str, object], json.loads(record))["pid"]
         transcript = selected.dir / "projects/fixture" / f"{native}.jsonl"
-        transcript.parent.mkdir(parents=True)
+        transcript.parent.mkdir(parents=True, exist_ok=True)
         text = f"/showrunner:produce {child.doc} resume"
         elapsed = 0.0
         screen = "────────\n❯ \n────────"

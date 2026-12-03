@@ -15,6 +15,7 @@ import io
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -33,7 +34,7 @@ from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import override_guard
 from scripts.mac_test import claim_state
 from scripts.build_targets.execution_transport import HanaControlTransport, HanaGpuNextestTransport, SshCommandTransport
-from scripts.lib import conf
+from scripts.lib import cancellation, conf
 from scripts.lib.display_text import display_field
 from scripts.build_queue.placement import (
     MAC_RUN_KINDS, CommandKind, ConfiguredProviderSettings, ExplicitProviderSettings, ProviderSettings,
@@ -72,6 +73,7 @@ class CliArguments(argparse.Namespace):
         self.caller: str = ""
         self.reservation_file: str = ""
         self.target: str = ""
+        self.gpu_test_targets: str = ""
         self.new_step: bool = False
         self.recovery_fd: int = -1
         self.probe_marks_file: str = ""
@@ -91,6 +93,8 @@ class CliArguments(argparse.Namespace):
         self.box_type: str = ""
         self.region: str = ""
         self.daily_limit_words: str = ""
+        self.gpu_assignments: list[list[str]] = []
+        self.gpu_completed: bool = False
         self.argv: list[str] = []
 
 
@@ -129,6 +133,9 @@ def parser() -> argparse.ArgumentParser:
     _ = gpu.add_argument("argv", nargs=argparse.REMAINDER)
     stop_gpu = commands.add_parser("stop-hana-gpu")
     _ = stop_gpu.add_argument("--assignment-file", required=True)
+    gpu_cost = commands.add_parser("hana-gpu-cost")
+    _ = gpu_cost.add_argument("--assignment", dest="gpu_assignments", action="append", nargs=2)
+    _ = gpu_cost.add_argument("--completed", dest="gpu_completed", action="store_true")
     info = commands.add_parser("assigned-info")
     _ = info.add_argument("--assignment-file", required=True)
     recovery = commands.add_parser("recover-probe", help=argparse.SUPPRESS)
@@ -166,6 +173,7 @@ def parser() -> argparse.ArgumentParser:
     _ = eligible.add_argument("--kind", choices=("check", "lint", "doc", "test", "build", "example", "final"), default="")
     _ = eligible.add_argument("--local", dest="local_reason", default="")
     _ = eligible.add_argument("--target", default="")
+    _ = eligible.add_argument("--gpu-test-targets", default="")
     _ = eligible.add_argument("--mac", dest="mac_only", action="store_true")
     _ = eligible.add_argument("--remote-kinds-file", default="")
     _ = eligible.add_argument("--natedev-followup-file", default="")
@@ -430,6 +438,7 @@ def fixed_placement_constraints(
     session: SubmittingSession, source_key: str | execution_identity.SourceIdentity, routing: Routing = ANY_ELIGIBLE_TARGET,
     selection: TargetSelection = ROUTED, *, writes_tree: bool = False,
     provider_settings: ProviderSettings = CONFIGURED_PROVIDER_SETTINGS,
+    gpu_test_targets: tuple[str, ...] = (),
 ) -> placement.PlacementConstraints:
     """Keep dynamic host conditions out of the submitted candidate set."""
     from scripts.build_queue import placement
@@ -444,6 +453,8 @@ def fixed_placement_constraints(
     selected = selection.target if isinstance(selection, Pinned) and isinstance(rule, AnyTarget) else ""
     with conf.report_key_changes():
         for target in read_targets(selected=selected, purpose=RegistryRead.PLACEMENT):
+            if gpu_test_targets and target.name not in gpu_test_targets:
+                continue
             if isinstance(target, LocalTarget):
                 destination = placement.PlacementDestination("local", target.name, store.host_name(), claim_state.WHOLE_MAC)
                 candidates.append(placement.PlacementCandidate(destination))
@@ -658,7 +669,8 @@ def command_constraints(args: CliArguments) -> int:
         followup: list[str] = []
         inspect_followup = (args.natedev_followup_file and kind in ("check", "lint")
                             and selection == ROUTED and routing == ANY_ELIGIBLE_TARGET)
-        constraints = fixed_placement_constraints(repo_root, args.package, kind, (), session, source, routing, selection)
+        constraints = fixed_placement_constraints(repo_root, args.package, kind, (), session, source, routing, selection,
+            gpu_test_targets=tuple(args.gpu_test_targets.split()))
         if inspect_followup:
             try:
                 followup = natedev_followup_targets(constraints, targets, repo_root, args.package)
@@ -793,6 +805,8 @@ def command_recover_probe(args: CliArguments) -> int:
             with offload.interrupt_handlers(controller):
                 with ExitStack() as leases:
                     try:
+                        root_token = offload.offload_mirror_root.set(offload.mac_mirror_root())
+                        _ = leases.callback(offload.offload_mirror_root.reset, root_token)
                         leases.enter_context(copies.remote_lease(offload.request_mirror(config, request, repository)))
                     except copies.BusyRemoteMirror:
                         return 0
@@ -807,17 +821,24 @@ def command_recover_probe(args: CliArguments) -> int:
                         if saved.mirror_name != repository.name:
                             return 0
                         repository = eligibility.KnownRepository(saved.mirror_name, saved.key)
-                        if not offload.copy_tracked_scripts(controller, config):
-                            return 0
                         selected = replace(request, slot=claim.slot)
-                        copied = offload.copy_tree_with_key(controller, config, selected, repository)
-                        if isinstance(copied, offload.TreeCopyFailed):
-                            return 0
-                        _ = offload.probe_mac(controller, config, repository, target.name, claim.slot)
+                        with offload.remote_fixed_folder(controller, config, selected, repository):
+                            try:
+                                if not offload.copy_tracked_scripts(controller, config):
+                                    return 0
+                                copied = offload.copy_tree_with_key(controller, config, selected, repository)
+                                if isinstance(copied, offload.TreeCopyFailed):
+                                    return 0
+                                _ = offload.probe_mac(controller, config, repository, target.name, claim.slot)
+                            finally:
+                                controller.fixed_clearance = offload.FixedOffloadClearance.PERMITTED
                     finally:
-                        _ = offload.release_claim(controller, target.name)
+                        _ = offload.finish_offload_claim(controller, target.name,
+                            deadline=offload.CommandTimeLimit(config.leftover_timeout_s))
         except offload.OffloadInterrupted as interrupted:
             return 128 + interrupted.signal_number
+        except (copies.CopyError, OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"build targets: {target.name}: probe recovery refused: {error}", file=sys.stderr)
 
     return 0
 
@@ -1194,11 +1215,14 @@ def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: Su
         record = claim.record
         if "remote_host" not in record:
             continue
+        saved_folder: offload.SavedOffloadFolder | offload.NoFixedOffloadFolder = offload.NO_FIXED_OFFLOAD_FOLDER
         if paths.platform == "macos":
             mirror_number = 1
             saved = claim_state.saved_mac_repository(record)
             lease = offload.mac_cleanup_lease(saved, record["remote_host"], target.name)
             mirror = offload.mac_cleanup_scope(saved)
+            saved_folder = offload.fixed_folder_record(claim_state.claim_identity(record), target.name,
+                claim_state.claim_fence_scope_key(claim.path, record))
         else:
             cleanup_scope = claim.scope if isinstance(claim.scope, claim_state.RepositoryScope) else scope
             if not isinstance(cleanup_scope, claim_state.RepositoryScope):
@@ -1222,8 +1246,8 @@ def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: Su
                     attempt = mac_test.take_over_kept_claim(owner, claim, record, session=session)
                     if not isinstance(attempt, mac_test.ClaimFinished) or attempt.status != 13:
                         continue
-                checked = offload.check_leftovers(config, record["remote_host"], mirror, target.name,
-                                                  mirror_number)
+                checked = offload.check_leftovers(config, record["remote_host"], mirror, target.name, mirror_number,
+                    saved_folder=saved_folder)
                 if isinstance(checked, offload.LeftoversEnded):
                     release = mac_test.CliArguments()
                     release.pid = args.pid
@@ -1771,7 +1795,7 @@ def command_wait_local(call_id: str, *, pid: int = 0, leave_hook: str = "", call
     notifications = ExitStack()
 
     def interrupted(signum: int, _frame: object) -> None:
-        raise SystemExit(128 + signum)
+        cancellation.stop(SystemExit(128 + signum))
 
     try:
         for signum in (signal.SIGINT, signal.SIGTERM):
@@ -1874,8 +1898,10 @@ def command_interrupt_local(call_id: str, signal_name: str) -> int:
             return 0
         os.kill(pid, signal.SIGINT if signal_name == "INT" else signal.SIGTERM)
         deadline = time.monotonic() + 2
-        while path.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
+        with cancellation.deferred_stops():
+            while path.exists() and time.monotonic() < deadline:
+                cancellation.check()
+                time.sleep(0.01)
         return 0
     except (FileNotFoundError, ProcessLookupError):
         return 0
@@ -1978,6 +2004,13 @@ def main() -> int:
             return command_natedev_coverage(args)
         if args.command == "submitting-session":
             print(claim_state.session_id(claim_state.submitting_session(args.session)))
+            return 0
+        if args.command == "hana-gpu-cost":
+            from scripts.aws_target.hana_placement_adapter import assigned_gpu_cost
+
+            trials = tuple(execution_identity.assigned_claim_id(episode, attempt)
+                           for episode, attempt in args.gpu_assignments)
+            print(assigned_gpu_cost(trials, completed=args.gpu_completed))
             return 0
         if args.command == "stop-hana-gpu":
             from importlib import import_module

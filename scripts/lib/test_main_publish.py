@@ -177,6 +177,36 @@ class MainPublishTests(PublicationTestCase):
                 )
                 self.assertEqual(child.returncode, 23, child.stdout + child.stderr)
 
+    def test_push_direct_uses_the_supplied_commit_without_reading_head(self) -> None:
+        repo = self.repository
+        real_git = shutil.which("git")
+        if real_git is None:
+            self.fail("Git is required for the publication fixture")
+        _ = repo.change()
+        _ = repo.git(repo.checkout, "commit", "-qam", "tune(example): amount 2 -> 3")
+        selected = repo.head()
+        _ = repo.git(repo.checkout, "commit", "--allow-empty", "-qm", "Unrelated work")
+        git = repo.programs / "git"
+        _ = git.write_text(
+            '#!/bin/sh\nif [ "$#" -eq 2 ] && [ "$1" = rev-parse ] && [ "$2" = HEAD ]; then exit 94; fi\n'
+            + f'exec {shlex.quote(real_git)} "$@"\n',
+        )
+        git.chmod(0o755)
+        gh = repo.programs / "gh"
+        _ = gh.write_text("#!/bin/sh\nprintf '%s\\n' '123 2026-01-01T00:00:00Z'\n")
+        gh.chmod(0o755)
+        script = Path(__file__).resolve().parents[1] / "validate_and_push/push_direct.sh"
+        environment = {**repo.env, "PUSH_TARGET_BRANCH": "main", "CI_PUSH_REPO": "github.com/fixture/example"}
+        command = ["bash", str(script)]
+        for arguments in (("--publish-only", selected), ("--follow-published", selected, "pushed")):
+            with self.subTest(mode=arguments[0]):
+                result = subprocess.run([*command, *arguments], cwd=repo.checkout, env=environment,
+                                        capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(repo.remote_tip(), selected)
+                if arguments[0] == "--follow-published":
+                    self.assertIn(f"sha:     {selected}", result.stdout.splitlines())
+
     def test_push_refuses_to_publish_unrelated_local_commits(self) -> None:
         repo = self.repository
         remote = repo.remote_tip()
@@ -671,12 +701,14 @@ class MainPublishTests(PublicationTestCase):
 
     def test_remote_git_failure_returns_a_named_failure_after_a_successful_ssh_connection(self) -> None:
         repo = self.repository
-        _ = repo.ssh.write_text('#!/bin/sh\necho "pull refused" >&2\nprintf "rc=1\\n"\n')
-        outcome = main_publish.pull_mac(repo.checkout, ssh_program=str(repo.ssh))
-        self.assertIsInstance(outcome, main_publish.MacPullFailed)
-        if not isinstance(outcome, main_publish.MacPullFailed):
-            self.fail("a failed remote Git pull was treated as a completed pull")
-        self.assertIn("pull refused", outcome.reason)
+        for answer in ("rc=1\\n", "diagnostic\\rrc=0\\n", "rc=0\\nunexpected output\\n"):
+            with self.subTest(answer=answer):
+                _ = repo.ssh.write_text(f'#!/bin/sh\necho "pull refused" >&2\nprintf "{answer}"\n')
+                outcome = main_publish.pull_mac(repo.checkout, ssh_program=str(repo.ssh))
+                self.assertIsInstance(outcome, main_publish.MacPullFailed)
+                if not isinstance(outcome, main_publish.MacPullFailed):
+                    self.fail("a failed remote Git pull was treated as a completed pull")
+                self.assertIn("pull refused", outcome.reason)
 
     def test_stalled_mac_pull_returns_a_failure_with_both_output_streams(self) -> None:
         repo = self.repository

@@ -22,7 +22,7 @@ from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
-from scripts.production import change_review, change_routing, delivery_state, investigation, staff, the_list
+from scripts.production import change_review, change_routing, delivery_state, investigation, repeat_rule, staff, the_list
 from scripts.review_links import console, list_page, page_frame, serve, studio_page
 from scripts.review_links import change_page, new_item_dialog
 from scripts.review_links import review_items, review_page, search_fold
@@ -528,6 +528,92 @@ class ListPageFirefoxTests(ListPageFixture):
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_studio_closed_readback_clears_priority_without_a_scoped_receipt(self) -> None:
         self.check_studio_remove_state("no-scoped-receipt")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_remove_readback_keeps_retyped_words(self) -> None:
+        self.check_last_run_remove_readback(lost_reply=True)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_remove_without_detail_clears_priority_on_closed_readback(self) -> None:
+        self.check_last_run_remove_readback(lost_reply=False)
+
+    def check_last_run_remove_readback(self, *, lost_reply: bool) -> None:
+        start = the_list.ScheduledRun(NOW + timedelta(days=1), "Check the figures.")
+        series = the_list.ScheduledSeries(start, repeat_rule.parse("FREQ=DAILY;COUNT=1"), the_list.series_run_limit())
+        item = the_list.add(MORTY.id, "Check the figures", owner=OWNER.id, source="nate",
+                            changes={"state": the_list.ItemState.SCHEDULED, "schedule": series})
+        _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        probe = r'''<script>
+(async()=>{
+ const failures=[],serverFetch=window.fetch.bind(window),lostReply=LOST_REPLY;
+ const row=document.querySelector('[data-list-item]'),toggle=row.querySelector('.list-toggle');
+ const form=()=>recordDetails(row).querySelector('[data-feedback-form]');
+ let post,finishPost,failSnapshot,reads=0,posts=0;
+ window.fetch=(url,options)=>{
+  if(url==='/results') return serverFetch(url,options);
+  if(options?.method==='POST'){
+   posts++;
+   post=options.body;
+   return new Promise((resolve,reject)=>{
+    finishPost=()=>lostReply ? reject(new Error('The Remove reply was lost.')) :
+     resolve(Response.json({state:'saved',delivery_pending:false,detail_unavailable:true}));
+   });
+  }
+  const query=new URL(url,location.href).searchParams;
+  if(query.has('item-state')){
+   reads++;
+   if(query.get('park-request')!==post.get('request') || query.get('item-state')!==post.get('id') ||
+      query.get('keeper')!==post.get('keeper')) failures.push('Readback uses the original Remove identity.');
+   return Promise.resolve(Response.json({item_state:'Closed',remove_request_saved:true}));
+  }
+  return new Promise(resolve=>{failSnapshot=()=>resolve(new Response(null,{status:503}));});
+ };
+ try{
+  document.querySelector('[data-filter-row="producer"] [data-filter-value="staff:'+row.dataset.producer+'"]').click();
+  toggle.click();
+  await new Promise(requestAnimationFrame);
+  const band=document.querySelector('.list-top-link').closest('[data-top-band]');
+  const flag=row.querySelector('.list-top-mark');
+  const draft='Keep these words.';
+  const typeWords=value=>{
+   const words=form().elements.words;
+   words.value=value;
+   words.dispatchEvent(new Event('input',{bubbles:true}));
+  };
+  if(lostReply) typeWords(draft);
+  form().querySelector('[value="remove"]').click();
+  const scope=document.querySelector('.list-schedule-dialog[open]');
+  scope.querySelector('[value="this"]').click();
+  scope.querySelector('[data-done]').click();
+  await studioUntil(()=>finishPost,'Remove starts for the last run.');
+  if(lostReply){
+   toggle.click();
+   toggle.click();
+   if(!recordIsOpen(row)) failures.push('The panel reopens before the Remove reply.');
+   typeWords('');
+   typeWords(draft);
+  }
+  finishPost();
+  await studioUntil(()=>failSnapshot,'Remove requests a snapshot.');
+  if(reads!==1 || posts!==1) failures.push('Remove reads the item once without sending again.');
+  const checkSaved=()=>{
+   if(row.dataset.state!=='Closed') failures.push('Readback shows the last run as Closed.');
+   if(lostReply){
+    if(form().elements.words.value!==draft) failures.push('Readback keeps the retyped words.');
+   }else if(band.isConnected || flag.isConnected || !document.querySelector('[data-top-band="none"]').getClientRects().length){
+    failures.push('Readback clears the top line and flag.');
+   }
+  };
+  checkSaved();
+  failSnapshot();
+  await studioUntil(()=>document.querySelector('[data-page-status]').dataset.state==='Failed','Studio reports the failed refresh.');
+  checkSaved();
+ }catch(error){failures.push(String(error));}
+ await serverFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>'''
+        self.check_studio_probe(markup, probe.replace("LOST_REPLY", json.dumps(lost_reply)))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_studio_clear_priority_empties_the_top_band_after_refresh(self) -> None:

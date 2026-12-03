@@ -13,6 +13,7 @@ import time
 import unittest
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, redirect_stdout
+from functools import partial
 from pathlib import Path
 from typing import cast, override
 from unittest import mock
@@ -81,6 +82,28 @@ class FinishedFolderTests(unittest.TestCase):
         (self.build / "proof" / "unit" / "link").symlink_to(gone)
         _ = self.sweep()
         self.assertEqual(self.assessed, [(gone, finished_output.FINISHED_REASON)])
+
+    def test_finished_claude_output_is_listed_while_live_output_stays(self) -> None:
+        (self.worktrees / "claude" / "unit" / "present").mkdir(parents=True)
+        gone = output(self.build, "gone", repo="claude")
+        present = output(self.build, "present", repo="claude")
+        host = conf.local_host_key_name()
+        _ = write_config_fixture(conf.path("build_folders"),
+                                 f"removal.path_templates.{host}={self.build}/<repo>/<unit>/<short>\n")
+        names = removal_guard.KnownNames(frozenset({"claude"}), frozenset({"unit"}))
+        guard = removal_guard.read(build_top=self.build, names=names, mount_reader=lambda: (Path("/"), self.build))
+        plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
+        assess = partial(finished_output.assess_whole_folder, check_use=lambda _path, _guard, _uses: "")
+        with (mock.patch.object(removal_guard, "read", return_value=guard),
+              mock.patch.object(finished_output, "process_uses", return_value={}),
+              mock.patch.object(finished_output, "assess_whole_folder", assess),
+              redirect_stdout(io.StringIO())):
+            result = finished_output.finished_build_folders(self.build, plan, time.time() - 86400)
+        self.assertEqual(result.worktree_outputs, (gone,))
+        self.assertEqual(list(plan.rows), [gone])
+        self.assertEqual(plan.rows[gone].reason, finished_output.FINISHED_REASON)
+        for folder in (gone, present):
+            self.assertEqual((folder / "debug" / "output").read_text(), CANARY)
 
     def test_a_repository_without_a_worktree_folder_assesses_nothing(self) -> None:
         _ = output(self.build, "gone")
@@ -286,7 +309,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         free = self.idle_copy(2)
         claim = build_copies.claim_unused_build_folder
 
-        def claim_copy(path: Path) -> AbstractContextManager[None]:
+        def claim_copy(path: Path) -> AbstractContextManager[build_copies.ClaimedBuildFolder]:
             if path == busy:
                 raise build_copies.BuildFolderInUse("copy started after listing")
             return claim(path)
@@ -307,7 +330,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         path = self.idle_copy(1)
         claim = build_copies.claim_unused_build_folder
 
-        def claim_after_use(candidate: Path) -> AbstractContextManager[None]:
+        def claim_after_use(candidate: Path) -> AbstractContextManager[build_copies.ClaimedBuildFolder]:
             os.utime(candidate / build_folders.COPY_USE_STAMP, (self.now, self.now))
             return claim(candidate)
 
@@ -320,26 +343,29 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertTrue(path.is_dir())
         self.assertNotIn('"copy release"', self.records())
 
-    def test_remove_mode_records_a_copy_when_git_prune_fails(self) -> None:
-        failures = (build_copies.CopyGitFailure("git worktree prune timed out"), FileNotFoundError("git is missing"))
-        for number, failure in enumerate(failures, 1):
-            with self.subTest(failure=type(failure).__name__):
-                path = self.idle_copy(number)
-                record = build_folders.numbered_copy_record(path)
-                assert isinstance(record, build_folders.NumberedCopySource)
+    def assert_registration_cleanup_failure_records_copy(self, failure: Exception) -> None:
+        path = self.idle_copy(1)
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopySource)
 
-                with mock.patch.object(build_copies, "_git", side_effect=failure) as git:
-                    status, printed = self.run_sweep("remove")
-                git.assert_called_once_with(self.source, "worktree", "prune")
-                self.assertEqual(status, 1, printed)
-                self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
-                kept, = (line for line in printed.splitlines() if line.startswith(f"kept Git entry for {str(path)!r}: "))
-                self.assertIn(str(failure), kept)
-                self.assertFalse(path.exists())
-                self.assertTrue(record.git_directory.is_dir())
-                records = self.records()
-                self.assertIn('"copy release"', records)
-                self.assertIn(str(path), records)
+        with mock.patch.object(build_copies, "_remove_worktree_entry", side_effect=failure) as cleanup:
+            status, printed = self.run_sweep("remove")
+        cleanup.assert_called_once_with(record, frozenset())
+        self.assertEqual(status, 1, printed)
+        self.assertFalse(path.exists())
+        self.assertTrue(record.git_directory.is_dir())
+        self.assertIsInstance(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending)
+        records = self.records()
+        self.assertIn('"copy release"', records)
+        self.assertIn(str(path), records)
+        self.assertNotIn(f"removed numbered copy {str(path)!r}\n", printed)
+        self.assertIn(f"kept Git entry for {str(path)!r}: {failure}\n", printed)
+
+    def test_remove_mode_records_a_copy_when_git_registration_cleanup_fails(self) -> None:
+        self.assert_registration_cleanup_failure_records_copy(build_copies.CopyGitFailure("Git cleanup failed"))
+
+    def test_remove_mode_records_a_copy_when_git_registration_file_is_missing(self) -> None:
+        self.assert_registration_cleanup_failure_records_copy(FileNotFoundError("Git entry file is missing"))
 
     def test_remove_mode_keeps_a_copy_when_folder_removal_fails(self) -> None:
         path = self.idle_copy(1)
@@ -515,7 +541,7 @@ def git(path, *arguments):
 
 source = home / "rust/proof"
 git(home, "init", "-q", "--bare", "--initial-branch=main", str(home / "proof.git"))
-git(home, "clone", "-q", str(home / "proof.git"), str(source))
+git(source, "remote", "set-url", "origin", str(home / "proof.git"))
 (source / "escape").symlink_to(home / "keep.txt")
 git(source, "add", "escape")
 git(source, "commit", "-q", "-m", "Link outside the worktree")

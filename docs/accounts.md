@@ -232,6 +232,10 @@ An unavailable local staff record supplies no group membership.
 
 
 Each problem below the table uses this form: `<home or account>: <what is wrong>; <cause>; <step to fix it>`.
+Accounts Problems hides pane launch warnings.
+The record at `~/.local/state/accounts/launch_warnings.json` shows the first time, last time, and number of reads for each warning kind that day.
+A detached sender files one bug report per warning kind per PST calendar day with brain.
+Each status read retries pending reports, including reports from earlier days.
 An MCP server difference uses one line for each account, server, and direction.
 It counts only projects that differ from the same project in `~/.claude`.
 For example:
@@ -458,6 +462,7 @@ In this terminal:
 ```sh
 agents move <session-id-or-exact-name> <claudeN> [--dry-run] [--why "<text>"]
 agents move units|showrunners|producers <claudeN> [--dry-run] [--why "<text>"]
+agents stop-move <units|showrunners|producers>
 ```
 
 A move stops the selected session and resumes its conversation in its herdr pane on the target account.
@@ -467,7 +472,6 @@ Only local tabs are in scope; run the command on the other machine for its sessi
 
 Each member prints one result line with its resumed account and pane, or its failure.
 `agents move` delegates to `accounts.py move` and returns its result unchanged.
-The command has no ready, follow, or cancel step.
 
 A single session is found by id, then exact name.
 A move outside the group account prints that the member returns to the group account at its next resume or restart.
@@ -478,6 +482,23 @@ A group move selects its account for future launches, then moves each live membe
 The `producers` move also resumes eligible stopped Claude producers.
 An empty group still selects its account.
 Missing showrunner registrations are named with their repair command.
+
+Use `agents stop-move GROUP` or the **Stop move** button in the Accounts page Moves view.
+Both stop the running moves for the group.
+Only moves for a group selection can stop this way.
+Members admitted before the stop finish their move and resume.
+The command waits up to `group_stop_drain_seconds` in `config/accounts.conf` for batch results.
+The command reports members that have yet to resume as still resuming.
+If the Mac batch is still running, its result appears on the Moves page when it ends.
+The Mac renews its host registration until it reports the result.
+The host expires an inactive registration after `remote_group_registration_expiry_seconds`.
+If the Mac process ends before it reports the result, the next Mac pass or Stop can report it.
+The command restores the prior group selection if the move still owns the current selection.
+Stop pauses automatic completion until a new selection.
+Stop removes a canceled scheduled move from the queue.
+The Moves view lists the members that moved and the account of each member that stayed.
+Use **Move the N back to ACCOUNT** to move the members that completed the stopped move.
+**Move again** starts the retry on the machine that ran the batch.
 
 A fresh exhausted weekly or 5-hour window refuses the move when credit use is off or the target has no usable credit balance.
 A missing or stale usage reading permits the move with a notice.

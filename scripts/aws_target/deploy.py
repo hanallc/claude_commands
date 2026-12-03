@@ -7,7 +7,6 @@ except FileNotFoundError:
     pass
 
 import argparse
-import base64
 from collections import Counter
 from configparser import ConfigParser
 import csv
@@ -41,7 +40,9 @@ from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe
 from scripts.aws_target.aws_cli import aws_error_code, command_arguments
 from scripts.aws_target.aws_target import AwsCli, AwsExecutor, AwsUnavailable, execute_command, fetch_account_charges, fetch_spot_prices, spot_quota, largest_gate_vcpus as largest_gate_vcpus, snapshot as read_price_snapshot
 from scripts.aws_target.hana_provider import AwsHanaProvider
-from scripts.aws_target.config import AwsOn, BudgetNotificationAddress, DeploymentSettings, aws_switch, money, positive_seconds, read_budget_notification_address, deployment_record, gate_deployment, gate_regions, read_deployment_settings, read_settings
+from scripts.aws_target.config import (AwsOn, BudgetNotificationAddress, DeploymentSettings, allowed_gate_types,
+    aws_switch, deployment_record, gate_deployment, gate_regions, money, positive_seconds,
+    read_budget_notification_address, read_deployment_settings, read_settings)
 from scripts.lib import conf, process_stop
 from scripts.build_targets import target_config
 from scripts.lib.atomic_file import write_bytes_atomic, write_text_atomic
@@ -2754,7 +2755,7 @@ class Deployment:
         api = self._api(settings)
         from scripts.aws_target import cloud_gate
         values = cloud_gate.settings()
-        configured_types = values.words('instance_types')
+        configured_types = allowed_gate_types(values)
         largest = largest_gate_vcpus(configured_types)
         sizes = tuple(dict.fromkeys([*configured_types,
                                     'r7a.8xlarge', 'm8a.8xlarge', 'c8a.8xlarge', *values.words('gpu_instance_types')]))
@@ -2896,7 +2897,7 @@ class Deployment:
         """Preview the approved gate update in configured region order."""
         if not isinstance(self.mode, plan_run.PlanRun):
             raise DeploymentRefused('The gate plan requires the plan identity.')
-        with self._require_account_stack('up --workload merge-gates --plan'):
+        with self._require_account_stack('up --workload gates --plan'):
             self._gate_plan_locked(self.mode)
 
     def _gate_plan_locked(self, plan: plan_run.PlanRun) -> None:
@@ -3076,7 +3077,7 @@ class Deployment:
         """Add the gate resources and preserve every Rust parameter."""
         from scripts.aws_target import aws_trial, cloud_gate, gpu_size_trial
         self._authorize(approve_resources)
-        with self._require_account_stack('up --workload merge-gates'):
+        with self._require_account_stack('up --workload gates'):
             gate_probe.invalidate_record(self.directory)
             settings = read_deployment_settings(self.settings_path)
             regions = gate_regions(settings.region)
@@ -3125,7 +3126,7 @@ class Deployment:
                 'security_group': outputs['GateSecurityGroup']}
             manifest: dict[str, object] = {
                 'deployment_id': deployment_id, 'revision': revision, 'source_tool_paths': list(tools),
-                'instance_types': values.words('instance_types'),
+                'instance_types': allowed_gate_types(values),
                 'gpu_instance_types': gpu_types,
                 'bucket': outputs['GateBucket'], 'artifact_prefix': 'artifacts/' + outputs['GateRoleId'] + ':',
                 'regions': [home],
@@ -3217,7 +3218,7 @@ class Deployment:
                 return ScalerProbeUnverified(gate_probe.ProbeReason.NO_OFFERED_SUBNET)
             launch = gpu_size_trial.GpuSpotLaunch(deployment_id, nonce, f'{nonce}-{size}', size, caps[size],
                 now + 60 * values.whole('hana_gpu_lifetime_minutes'), values.whole('gpu_size_trial_root_gib'),
-                base64.b64encode(b'#!/bin/sh\nexit 0\n').decode())
+                '#!/bin/sh\nexit 0\n')
             arguments = json.dumps(launch.arguments(home, subnet, settings.root_device_name, spending))
             remaining = deadline - time.monotonic()
             timeout = min(api.timeout_s, remaining) if remaining > 0 else api.timeout_s
@@ -3374,7 +3375,7 @@ def gate_parameters(settings: DeploymentSettings, values: conf.ConfigRead, parti
         'GateVpcs': ','.join([f'arn:{partition}:ec2:{settings.region}:{account}:vpc/{settings.vpc_id}',
                               *(f'arn:{partition}:ec2:{network.region}:{account}:vpc/{network.vpc}' for network in networks)]),
         'GateRegionImages': ','.join(f'arn:{partition}:ec2:{network.region}::image/{network.image}' for network in networks),
-        'GateInstanceTypes': ','.join(values.words('instance_types')),
+        'GateInstanceTypes': ','.join(allowed_gate_types(values)),
         'GateGpuInstanceTypes': ','.join(gpu_types),
         'GateRootGiB': str(values.whole('root_gib')),
         'GateSpotMaxPrice': str(values.number('spot_max_usd_per_hour')),
@@ -3520,12 +3521,12 @@ class DeploymentArguments(argparse.Namespace):
 
 def run_setup_plan(args: DeploymentArguments) -> int:
     try:
-        workloads = ('rust', 'merge-gates', 'hana') if args.command == 'hana-setup' else ('rust', 'merge-gates')
+        workloads = ('rust', 'gates', 'hana') if args.command == 'hana-setup' else ('rust', 'gates')
         if (args.command not in ('up', 'hana-setup')
                 or args.workload not in workloads
-                or args.command == 'up' and args.workload != 'merge-gates'
+                or args.command == 'up' and args.workload != 'gates'
                 or args.trial_action or args.approve_resources or args.approve_destroy):
-            raise DeploymentRefused('Use --plan with hana-setup or up --workload merge-gates without approval flags.')
+            raise DeploymentRefused('Use --plan with hana-setup or up --workload gates without approval flags.')
         plan = plan_run.PlanRun(plan_identity.plan_credentials, execute_command, time.sleep)
         subject = Deployment(args.settings, args.directory, args.output, execute=execute_command, mode=plan)
         if args.command == 'up':
@@ -3555,7 +3556,7 @@ def main() -> int:
     _ = parser.add_argument('trial_action', nargs='?', choices=('run',))
     _ = parser.add_argument('--trial-folder', type=Path)
     _ = parser.add_argument('--image', type=Path)
-    _ = parser.add_argument('--workload', choices=('merge-gates', 'hana', 'plan-identity'), default='merge-gates')
+    _ = parser.add_argument('--workload', choices=('gates', 'hana', 'plan-identity'), default='gates')
     _ = parser.add_argument('--settings', type=Path)
     _ = parser.add_argument('--directory', type=Path)
     _ = parser.add_argument('--output', type=Path)

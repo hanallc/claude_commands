@@ -62,7 +62,7 @@ from typing import Literal, TypedDict, NamedTuple, NotRequired, cast
 from uuid import uuid4
 from urllib.parse import unquote, urlsplit
 
-from scripts.accounts import accounts, session_state
+from scripts.accounts import accounts, role_map, session_state
 from scripts.build_hold import override_guard
 from scripts.buildlog import repository as build_repository
 from scripts.herdr import herdr_types
@@ -124,6 +124,7 @@ class CommandLine(argparse.Namespace):
     role: str = ""
     command: str = ""
     session: str = ""
+    batch: str = ""
     account: str | None = None
     to: str | None = None
     why: str = "resumed by name"
@@ -868,6 +869,10 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("target", metavar="ACCOUNT")
     _ = command.add_argument("--dry-run", action="store_true")
     _ = command.add_argument("--why", default="")
+    command = commands.add_parser("stop-move", description="Stop a running group move.")
+    _ = command.add_argument("session", metavar="GROUP", choices=accounts.CLAUDE_GROUPS)
+    command = commands.add_parser("_stop-move", help=argparse.SUPPRESS)
+    _ = command.add_argument("session", choices=accounts.CLAUDE_GROUPS)
     command = commands.add_parser("reboot")
     _ = command.add_argument("--dry-run", action="store_true")
     command = commands.add_parser("restart")
@@ -1008,6 +1013,19 @@ def main(argv: list[str] | None = None) -> int:
     if arguments[:1] == ["_retire-production"] and (
             len(arguments) == 2 or len(arguments) == 3 and arguments[2] == "--legacy"):
         return retirement_production_command(staff.StaffId(arguments[1]), legacy=len(arguments) == 3)
+    if len(arguments) == 3 and arguments[0] == "_retire-list-owner":
+        try:
+            identity, owner = map(staff.native_id, arguments[1:])
+            record = staff.authority_snapshot()
+            row = record.by_id(identity)
+            parent = record.parent_of(row) if row is not None else None
+            if row is None or row.kind != "unit" or parent is None or parent.kind != "showrunner" or parent.id != owner:
+                raise RetirementBeforeRemoval("The unit or its showrunner changed before the item and review row moves.")
+            retirement_move_list_items(identity, owner)
+            return 0
+        except (RetirementBeforeRemoval, *RETIREMENT_IO_ERRORS) as error:
+            print(error)
+            return 1
 
     if len(arguments) == 3 and arguments[0] == "_retired-origin-tip":
         try:
@@ -1081,6 +1099,14 @@ def main(argv: list[str] | None = None) -> int:
             if options.why:
                 move_arguments.extend(("--why", options.why))
             return accounts.main(move_arguments)
+        if options.command == "stop-move":
+            return accounts.main(["stop-move", options.session])
+        if options.command == "_stop-move":
+            if not role_map.is_role_map_host():
+                print("The role map host must accept the stop.")
+                return 1
+            with redirect_stderr(sys.stdout):
+                return accounts.main(["stop-move", options.session])
         if options.command == "restart":
             selection = restart.BulkCommand(account=options.account, all_rows=options.all,
                 only=tuple(item for item in options.only.split(",") if item), why=options.why,
@@ -2918,6 +2944,24 @@ def retired_record_retry(row: staff.StaffRow, record: staff.StaffSnapshot) -> Re
     return journal
 
 
+def retirement_move_list_items(previous: staff.StaffId, owner: staff.StaffId) -> None:
+    """Move the retiring unit's List items and change-review rows on natedev."""
+    if sys.platform == "darwin":
+        status, output = run_remote(["_retire-list-owner", previous, owner])
+        if status:
+            raise RetirementBeforeRemoval(output.strip() or "Cannot move the unit's List items and review rows on natedev.")
+        return
+    from scripts.production import change_review, the_list
+
+    for entry in the_list.scan_list_records():
+        if entry.item.owner == previous:
+            _ = the_list.move_owner(entry.keeper, entry.item.id, previous, owner, source=producer_lifecycle.RETIRE_SOURCE)
+    try:
+        _ = change_review.move_producer(previous, owner, write=True)
+    except (change_review.ChangeReviewError, OSError, ValueError) as error:
+        raise RetirementBeforeRemoval(str(error)) from error
+
+
 def retire_local_unit(unit: RetiringUnit, *, settings: conf.ConfigRead,
                       record: staff.StaffSnapshot, saved: dict[str, object],
                       kept_work: str = "") -> RetirementResult:
@@ -2961,6 +3005,7 @@ def retire_local_unit(unit: RetiringUnit, *, settings: conf.ConfigRead,
     saved.update(cleanup_token=token, merge_branch=unit.production.merge_branch,
                  parent=parent.to_json(), workers=[worker.to_json() for worker in workers])
     save_retirement_completion(unit, saved)
+    retirement_move_list_items(row.id, parent.id)
     try:
         staff.remove_unit_for_retirement(row, parent, workers, token)
     except staff.StaffNotFound as error:

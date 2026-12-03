@@ -52,7 +52,7 @@ from scripts.accounts import next_moves, refusals, role_map
 from scripts.accounts.role_map import role_map_command
 from scripts.whoami.agent_accounts import KnownCodexAccount, UnknownCodexAccount, codex_account
 from scripts.whoami.agent_accounts import (ClaudeAccountsInUse, ClaudeCreditUsage, ClaudeProviderCreditUse,
-                            CodexHomeSource, EASTERN, Report, UsageReadOutcome,
+                            CodexHomeSource, EASTERN, Quota, Report, UsageReadOutcome,
                             ScheduledUsageReads, UnscheduledUsageReads, UNSCHEDULED_USAGE_READS,
                             claude_on_disk, codex_email_on_disk, codex_home_display, codex_homes,
                             codex_report_in_use, live_reports, observe_workers_home as resolve_workers_home, NoWorkersHome)
@@ -116,6 +116,8 @@ class StoredReading(TypedDict):
     account: str
     at: str
     remaining: NotRequired[float]
+    fable_remaining: NotRequired[float]
+    fable_reset: NotRequired[str]
     credits: NotRequired[float]
     claude_spend: NotRequired[ClaudeCreditSpend]
 
@@ -254,13 +256,19 @@ def append_readings(readings: list[StoredReading], checked_at: datetime) -> None
                         remaining = values.get("remaining")
                         if not isinstance(remaining, bool) and isinstance(remaining, (int, float)):
                             record["remaining"] = float(remaining)
+                        fable_remaining = values.get("fable_remaining")
+                        if (not isinstance(fable_remaining, bool) and isinstance(fable_remaining, (int, float))
+                                and 0 <= fable_remaining <= 100):
+                            record["fable_remaining"] = float(fable_remaining)
+                            if isinstance(fable_reset := values.get("fable_reset"), str):
+                                record["fable_reset"] = fable_reset
                         credits = values.get("credits")
                         if not isinstance(credits, bool) and isinstance(credits, (int, float)):
                             record["credits"] = float(credits)
                         spend = decode_claude_spend(values.get("claude_spend"))
                         if not isinstance(spend, NoClaudeCreditSpend):
                             record["claude_spend"] = spend
-                        if "remaining" in record or "claude_spend" in record:
+                        if "remaining" in record or "fable_remaining" in record or "claude_spend" in record:
                             kept.append(record)
                 except (ValueError, TypeError, KeyError):
                     continue
@@ -291,6 +299,7 @@ def apply(
     reset = account.weekly_reset
     fresh = reset if reset is not None and reset > checked_at else None
     remaining = account.weekly_remaining if fresh is not None else None
+    fable = account.weekly_fable
     matched = False
     readings: list[StoredReading] = []
     for note in notes:
@@ -324,14 +333,13 @@ def apply(
             updates["weekly_usage_checked_at"] = "null"
         by_label[note.label] = updates
         preview = note.lines()
-        if _rewrite(preview, dict(updates)):
+        changed = _rewrite(preview, dict(updates))
+        if changed:
             messages.append(f"{note.path.name}: " + ", ".join(f"{k}={v}" for k, v in updates.items()))
-            if matching and remaining is not None:
-                reading: StoredReading = {
-                    "account": note.label,
-                    "at": checked_at.astimezone(timezone.utc).isoformat(timespec="seconds"),
-                    "remaining": remaining,
-                }
+        if matching:
+            reading = StoredReading(account=note.label, at=checked_at.astimezone(timezone.utc).isoformat(timespec="seconds"))
+            if changed and remaining is not None:
+                reading["remaining"] = remaining
                 if note.tool == "codex" and (balance := account.credit_balance) is not None:
                     try:
                         credits = float(balance)
@@ -340,6 +348,13 @@ def apply(
                     else:
                         if math.isfinite(credits) and credits >= 0:
                             reading["credits"] = credits
+            if (note.tool == "claude" and isinstance(fable, Quota)
+                    and (fable.resets_at is None or fable.resets_at > checked_at)
+                    and (fable_remaining := fable.remaining_percent) is not None):
+                reading["fable_remaining"] = fable_remaining
+                if fable.resets_at is not None:
+                    reading["fable_reset"] = fable.resets_at.isoformat()
+            if "remaining" in reading or "fable_remaining" in reading:
                 readings.append(reading)
         claude_credits = account.claude_credits
         if (matching and note.tool == "claude" and isinstance(claude_credits, ClaudeCreditUsage)
@@ -647,7 +662,7 @@ def usage_only(*, poll_seconds: float = 0) -> None:
 
 
 def complete_local_groups(*, poll_seconds: float = 0, report_seconds: float) -> None:
-    """Complete this machine's off-target group members at the cadence of natedev's refusal pass."""
+    """Complete local moves from the host's plan at the refusal pass interval."""
     try:
         with locked_history(schedule_directory("group-completion")) as history:
             if isinstance(history, ScheduleBusy):
@@ -663,8 +678,10 @@ def complete_local_groups(*, poll_seconds: float = 0, report_seconds: float) -> 
                     print(f"group completion: {cadence.reason}", file=sys.stderr)
                     return
                 from scripts.accounts import refusal_watch
+                from scripts.accounts import accounts
                 from scripts.agents import stop_resume
 
+                accounts.recover_local_group_batches()
                 max_age = timedelta(seconds=COMPLETION_PLAN_INTERVALS * cadence.interval_seconds)
                 # Moves continue in their own process, as they do from the notes timer.
                 with stop_resume.detached_moves():

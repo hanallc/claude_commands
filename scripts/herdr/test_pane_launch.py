@@ -19,7 +19,7 @@ from scripts.production.staff_test_support import isolated_staff_file
 from scripts.lib import atomic_file, legacy_identity
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import sessions
-from scripts.agents import pane_record
+from scripts.agents import code_mode, pane_record
 from scripts.herdr import herdr
 from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.worktree import worktree_records
@@ -144,6 +144,15 @@ class LaunchEnvironmentTests(unittest.TestCase):
                         self.assertEqual(retained.get("codex_policy"), expected)
                     else:
                         self.assertNotIn("codex_policy", retained)
+
+    def test_launch_record_keeps_the_code_mode_key(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "panes.json"
+        environment = {code_mode.CODE_MODE_ENV: "1"}
+        entry = pane_launch.launch("pane", "native", str(root),
+                                   {**environment, "CLAUDE_CONFIG_DIR": str(root / "claude")}, ["claude"])
+        pane_launch.save(path, {"pane": entry}, record=staff.StaffSnapshot(()))
+        self.assertEqual(pane_launch.read_strict(path)["pane"]["environment"], environment)
 
     def test_shutdown_launch_removes_retired_identity_before_the_locked_launch(self) -> None:
         entry = pane_record.launch("pane", "native", "/work", {"SHOWRUNNER_UNIT": "demo"}, ["claude"])

@@ -30,6 +30,12 @@ class Reading:
     used_percent: float
 
 
+@dataclass(frozen=True)
+class FableReading:
+    reading: Reading
+    reset: datetime | NoResetKnown
+
+
 @dataclass(frozen=True, order=True)
 class CreditReading:
     at: datetime
@@ -96,13 +102,26 @@ class AccountReadingHistory:
     weekly: dict[str, list[Reading]]
     credits: dict[str, list[CreditReading]]
     claude_spend: dict[str, list[ClaudeSpendReading]] = field(default_factory=dict)
+    fable: dict[str, list[FableReading]] = field(default_factory=dict)
+
+
+def _fable_reset(value: object) -> datetime | NoResetKnown:
+    if isinstance(value, str):
+        try:
+            reset = datetime.fromisoformat(value)
+        except ValueError:
+            return NoResetKnown()
+        if reset.tzinfo is not None:
+            return reset
+    return NoResetKnown()
 
 
 def read_account_history(path: Path) -> AccountReadingHistory:
-    """Read weekly usage and credit balances from one copy of the history."""
+    """Read weekly usage, Fable usage and credit balances from the same log."""
     weekly: dict[str, list[Reading]] = {}
     credits: dict[str, list[CreditReading]] = {}
     claude_spend: dict[str, list[ClaudeSpendReading]] = {}
+    fable: dict[str, list[FableReading]] = {}
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError):
@@ -120,9 +139,13 @@ def read_account_history(path: Path) -> AccountReadingHistory:
                 continue
             account = canonical_label(cast(str, value["account"]))
             remaining = value.get("remaining")
+            fable_remaining = value.get("fable_remaining")
             balance = value.get("credits")
             if _numeric(remaining):
                 weekly.setdefault(account, []).append(Reading(at, 100 - remaining))
+            if _numeric(fable_remaining) and 0 <= fable_remaining <= 100:
+                fable.setdefault(account, []).append(FableReading(Reading(at, 100 - fable_remaining),
+                                                                 _fable_reset(value.get("fable_reset"))))
             if _numeric(balance) and balance >= 0:
                 credits.setdefault(account, []).append(CreditReading(at, balance))
             if "claude_spend" in value:
@@ -132,7 +155,9 @@ def read_account_history(path: Path) -> AccountReadingHistory:
         except (ValueError, TypeError):
             continue
     return AccountReadingHistory({account: sorted(found) for account, found in weekly.items()},
-                                 {account: sorted(found) for account, found in credits.items()}, claude_spend)
+                                 {account: sorted(found) for account, found in credits.items()}, claude_spend,
+                                 fable={account: sorted(found, key=lambda entry: entry.reading.at)
+                                        for account, found in fable.items()})
 
 
 def decode_claude_spend(value: object) -> ClaudeCreditSpend | NoClaudeCreditSpend:
@@ -396,7 +421,8 @@ def _last_step_usage(readings: list[Reading], now: datetime, lookback: timedelta
     Weekly readings rise in whole points, so a slow account can hold no rise for a full hour.
     The search stops at a reading gap, a weekly reset or the reach, so an idle account keeps no rate.
     """
-    ordered = sorted((reading for reading in readings if reading.at <= now), key=lambda reading: reading.at)
+    by_time = {reading.at: reading for reading in readings if reading.at <= now}
+    ordered = sorted(by_time.values())
     if not ordered or now - ordered[-1].at > MAX_GAP:
         return NoUsageRate()
     for index in range(len(ordered) - 1, 0, -1):
@@ -414,6 +440,17 @@ def _last_step_usage(readings: list[Reading], now: datetime, lookback: timedelta
     return NoUsageRate()
 
 
+def observed_quota_rate(stored: Sequence[Reading], current: Reading, now: datetime, *,
+                        lookback: timedelta, last_rise_reach: timedelta) -> WholeWindowRate | LastStepRate | NoUsageRate:
+    """Measure usage during the lookback or since the last rise."""
+    readings = [reading for reading in stored if reading.at < current.at] + [current]
+    usage = _whole_window_usage(readings, now, lookback, _weekly_spend)
+    if isinstance(usage, ObservedUsage):
+        return WholeWindowRate(usage)
+    step = _last_step_usage(readings, now, lookback, last_rise_reach)
+    return LastStepRate(step) if isinstance(step, ObservedUsage) else usage
+
+
 def page_usage_rate(label: str, current: Reading | WeeklyReadingUnavailable, now: datetime, *, lookback: timedelta,
                     last_rise_reach: timedelta, histories: Mapping[str, list[Reading]], current_reset: datetime | NoResetKnown,
                     arrivals: Sequence[RoleArrival]) -> PageUsageRate:
@@ -427,12 +464,7 @@ def page_usage_rate(label: str, current: Reading | WeeklyReadingUnavailable, now
     if not recent:
         if not is_current_weekly_reading(current, now, current_reset):
             return prior
-        readings = [reading for reading in stored if reading.at < current.at] + [current]
-        usage = _whole_window_usage(readings, now, lookback, _weekly_spend)
-        if isinstance(usage, ObservedUsage):
-            return WholeWindowRate(usage)
-        step = _last_step_usage(readings, now, lookback, last_rise_reach)
-        return LastStepRate(step) if isinstance(step, ObservedUsage) else usage
+        return observed_quota_rate(stored, current, now, lookback=lookback, last_rise_reach=last_rise_reach)
 
     since = max(arrival.at for arrival in recent)
     readings = [*stored, current] if isinstance(current, Reading) else stored
@@ -446,10 +478,10 @@ ESTIMATE_STEP_LIMIT = 0.9
 
 def estimated_weekly_left(readings: Sequence[Reading], current: Reading, points_per_hour: float,
                           now: datetime) -> float:
-    """Estimate the weekly percent left between two whole readings.
+    """Estimate the percent left in a weekly quota between two whole readings.
 
-    The estimate starts at the time the reading last changed and uses the page rate. It stays
-    above the next whole value, so the next reading corrects it by less than one point.
+    The estimate uses the quota's rate and starts at the last change.
+    It stays above the next whole value.
     """
     changed = current.at
     for reading in reversed(readings):

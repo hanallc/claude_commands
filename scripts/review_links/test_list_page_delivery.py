@@ -612,6 +612,9 @@ if(row.hidden || row.dataset.unread!=='true') failures.push('Delivered shows the
 row.querySelector('.list-toggle').click();
 if(!recordDetails(row).querySelector('[value="read"]') || !recordDetails(row).querySelector('[data-list-review-card]'))
  failures.push('The waiting row shows Mark read and its change link');
+const suggested=[...recordDetails(row).querySelectorAll('[data-feedback-form] [data-suggested]')];
+if(suggested.length!==1 || suggested[0].value!=='read')
+ failures.push('The ordinary unread Delivered item suggests Mark read.');
 document.getElementById('filter-show-working').click();
 if(!row.hidden) failures.push('Working excludes the unread delivery');
 const result=document.createElement('p');result.id='probe-results';
@@ -676,7 +679,12 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.assertIn(f'<strong>{native.title}</strong>', page)
                 self.assertIn('<h3>How to try</h3>', page[:page.index('</main>')])
                 self.assertIn(instructions, page[:page.index('</main>')])
-                self.assertIn('value="works">Works</button>', page)
+                rendered_row = page.split(f'data-number="{item.number}"', 1)[1].split('</tbody>', 1)[0]
+                form = rendered_row.split('data-feedback-form', 1)[1].split('</form>', 1)[0]
+                suggested = [button.group() for button in re.finditer(
+                    r'<button\b[^>]*\bdata-suggested\b[^>]*>[^<]*</button>', form)]
+                self.assertEqual(len(suggested), 1)
+                self.assertRegex(suggested[0], r'\bvalue="works"[^>]*>Works</button>$')
                 self.assertIn('value="not works">Not fixed</button>', page)
                 self.assertEqual(repaired.state_entered, NOW + timedelta(minutes=2))
                 stale = self.fields(repaired, "works")
@@ -1525,15 +1533,14 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
         owner_receipt: Future[None] = Future()
         producer_receipt: Future[None] = Future()
+        finish_owner = threading.Event()
 
         def send(recipient: staff.StaffId, _sender: str, message: str, **_options: object) -> None:
             if "Not fixed for item" not in message:
                 return
             if recipient == OWNER.id:
-                timer = threading.Timer(30, owner_receipt.set_result, args=(None,))
-                timer.daemon = True
-                timer.start()
-                owner_receipt.result(timeout=35)
+                self.assertTrue(finish_owner.wait(TEST_HANG_GUARD_SECS))
+                owner_receipt.set_result(None)
             elif recipient == DWIGHT.id:
                 producer_receipt.set_result(None)
 
@@ -1541,27 +1548,33 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         row = f"document.querySelector({json.dumps(selector)})"
         with (patch.object(change_page, "send_to_staff", side_effect=send),
               self.studio_review_server() as origin):
-            self.open_studio_review_fixture(origin, "?show=all")
-            self.studio_click(f'{row}.querySelector(".list-toggle")')
-            # An opened row reads its details from the server, so the test waits for the loaded form.
-            self.studio_wait(f'recordDetails({row}).querySelector(\'[value="not works"]\')')
-            result = self.studio_evaluate(f'''(async()=>{{
+            try:
+                self.open_studio_review_fixture(origin, "?show=all")
+                self.studio_click(f'{row}.querySelector(".list-toggle")')
+                # An opened row reads its details from the server, so the test waits for the loaded form.
+                self.studio_wait(f'recordDetails({row}).querySelector(\'[value="not works"]\')')
+                result = self.studio_evaluate(f'''(async()=>{{
  const item=()=>{row};
  const button=recordDetails(item()).querySelector('[value="not works"]');
  const undo=()=>Boolean(document.querySelector("[data-send-undo] button"));
  const held=()=>item().hasAttribute("data-send-held");
  let duringUndo,afterUndo;
- const observer=new MutationObserver(()=>{{
-  if(undo()) duringUndo=held();
-  else if(duringUndo!==undefined && afterUndo===undefined) afterUndo=held();
+ await new Promise((resolve,reject)=>{{
+  const timer=setTimeout(()=>{{observer.disconnect();reject(new Error('Studio did not show the pending delivery.'));}},25000);
+  const observer=new MutationObserver(()=>{{
+   if(undo()) duringUndo=held();
+   else if(duringUndo!==undefined && afterUndo===undefined) afterUndo=held();
+   const status=recordDetails(item())?.querySelector('[data-send-status]')?.textContent;
+   if(!undo() && status==='Saved. Delivery is pending.'){{
+    observer.disconnect();clearTimeout(timer);resolve();
+   }}
+  }});
+  observer.observe(document.body,{{subtree:true,childList:true,attributes:true,characterData:true}});
+  button.click();
  }});
- observer.observe(document.body,{{subtree:true,childList:true,attributes:true,attributeFilter:["data-send-held"]}});
- button.click();
- await new Promise(resolve=>setTimeout(resolve,12000));
- observer.disconnect();
  const working=document.querySelector("#filter-show-working");
  const all=[item().dataset.state,Boolean(item().getClientRects().length),undo(),
-            held(),working.dataset.filterCount];
+                held(),working.dataset.filterCount];
  working.click();
  const inWorking=Boolean(item().getClientRects().length);
  document.querySelector("#filter-show-needs-me").click();
@@ -1570,18 +1583,17 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  if(!recordIsOpen(item()) && item().getClientRects().length) item().querySelector(".list-toggle").click();
  return [all,inWorking,inNeedsMe,duringUndo,afterUndo];
 }})()''')
-            at_twelve = not owner_receipt.done()
-            pending = self.studio_evaluate(f'''(async()=>{{
- await new Promise(resolve=>setTimeout(resolve,16000));
- return recordDetails({row}).querySelector("[data-send-status]")?.textContent;
-}})()''')
-            at_twenty_eight = not owner_receipt.done()
-            owner_receipt.result(timeout=36)
-            producer_receipt.result(timeout=5)
-            self.assertEqual(result, [["Working", True, False, False, "1"], True, False, True, False])
-            self.assertTrue(at_twelve and at_twenty_eight)
-            self.assertEqual(pending, "Saved. Delivery is pending.")
-            self.studio_wait(f'recordDetails({row}).querySelector("[data-send-status]")?.textContent===""')
+                self.assertTrue(not owner_receipt.done())
+                status = f'recordDetails({row})?.querySelector("[data-send-status]")?.textContent'
+                self.studio_wait(f"{status}==='Saved. Delivery is pending.'")
+                self.assertEqual(result, [["Working", True, False, False, "1"], True, False, True, False])
+                self.assertFalse(owner_receipt.done())
+                self.assertEqual(self.studio_evaluate(status), "Saved. Delivery is pending.")
+            finally:
+                finish_owner.set()
+            owner_receipt.result(timeout=TEST_HANG_GUARD_SECS)
+            producer_receipt.result(timeout=TEST_HANG_GUARD_SECS)
+            self.studio_wait(f"{status}===''")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_not_fixed_late_undo_reports_pending_until_confirmation(self) -> None:

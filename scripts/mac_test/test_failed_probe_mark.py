@@ -12,6 +12,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import threading
 from typing import cast, override
@@ -25,8 +26,10 @@ from scripts.build_queue import admission_protocol as wire, admission_service as
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.build_targets import build_targets, target_config, targets
 from scripts.direct.verify_lint_scope_test_support import VerifyLintScopeFixture
+from scripts.direct.verify_mac_offload_test_support import FIXED_FOLDER_HOLDER
+from scripts.lib import build_folders
 from scripts.lib.process_group import open_descendant_pidfd
-from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture, write_private_build_roots
 from scripts.mac_test import eligibility, mac_test, offload, claim_state
 from scripts.mac_test.offload_test_support import OffloadCommandFixture
 
@@ -267,6 +270,8 @@ class FailedProbeTests(OffloadCommandFixture):
         self.assertEqual(output.getvalue(), "free\n")
 
     def install_script_copy_tools(self) -> None:
+        holder = self.stub_directory / "fixed-folder-holder"
+        _ = holder.write_text(holder.read_text().replace('return_value=machine', 'return_value="mac"'))
         stub = self.bin_directory / "command-stub"
         source = stub.read_text().replace('command=${0##*/}',
             'command=${0##*/}\n'
@@ -282,15 +287,13 @@ class FailedProbeTests(OffloadCommandFixture):
         receiver = self.stub_directory / "receive-tree.py"
         self.write_executable(receiver,
             'import shlex, subprocess, sys\nfrom pathlib import Path\n'
-            + 'from scripts.copies import copies\n'
             + 'source = Path(sys.argv[1])\n'
             + 'destination = Path.home() / shlex.split(sys.argv[2].split(":", 1)[1])[0]\n'
             + 'destination.mkdir(parents=True, exist_ok=True)\n'
             # The real copy excludes /.git, and the fixture's Git objects are read-only.
             + 'for entry in source.iterdir():\n'
             + '    if entry.name != ".git":\n'
-            + '        subprocess.run(["cp", "-a", str(entry), str(destination)], check=True)\n'
-            + 'copies.mark_mirror(destination, "verify", "hana", "fixture")\n')
+            + '        subprocess.run(["cp", "-a", str(entry), str(destination)], check=True)\n')
         source = source.replace('    exit "$rsync_status"',
             '    if [[ " $* " != *" --files-from="* ]]; then\n'
             + f'        {shlex.quote(sys.executable)} {shlex.quote(str(receiver))} "${{@: -2:1}}" "${{!#}}" || exit $?\n'
@@ -320,9 +323,9 @@ class FailedProbeTests(OffloadCommandFixture):
         self.sync_fixture()
         self.install_script_copy_tools()
         _ = (self.stub_directory / "remote-stamp").write_text("old")
-        mirror = Path(self.environment["HOME"]) / offload.remote_mirror(self.identity, "box")
-        mirror.mkdir(parents=True)
-        stale_source = mirror / "stale-source"
+        checkout = build_folders.check_fixed_repository_placement(self.identity.policy_name, machine="mac")
+        checkout.mkdir(parents=True)
+        stale_source = checkout / "stale-source"
         _ = stale_source.write_text("old repository tree")
         _ = (self.repository / "stale-source").write_text("current repository tree")
         target = target_config.configured_ssh_target("box")
@@ -572,7 +575,7 @@ fi
             fcntl.flock(lock, fcntl.LOCK_EX)
         self.assertEqual(self.free("mac"), "free")
 
-    def test_recovery_copies_an_absent_mirror_before_the_real_mac_probe(self) -> None:
+    def test_recovery_copies_an_absent_checkout_before_the_real_mac_probe(self) -> None:
         self.fixture["probe_status"] = 255
         with redirect_stderr(io.StringIO()):
             self.assertIsInstance(self.probe(), offload.UnavailableProbe)
@@ -593,6 +596,9 @@ from pathlib import Path
 import subprocess
 import sys
 command = sys.argv[-1]
+if "mac_queue_run.py hold-offload-folder " in command:
+    holder = os.environ["MAC_TEST_STUB_DIR"] + "/fixed-folder-holder"
+    os.execv(holder, [holder, command])
 if command == "true":
     raise SystemExit(0)
 if command.startswith("printf"):
@@ -609,9 +615,9 @@ raise SystemExit("Unexpected remote command: " + command)
         with (eligibility.state_directory("box") / "recovery-probe.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
         self.assertEqual(self.free(), "free")
-        mirror = home / offload.remote_mirror(self.identity, "box")
-        self.assertEqual((mirror / "flake.nix").read_text(), (self.repository / "flake.nix").read_text())
-        self.assertEqual((mirror / "flake.lock").read_text(), (self.repository / "flake.lock").read_text())
+        checkout = Path((self.stub_directory / "fixed-checkout").read_text().strip())
+        self.assertEqual((checkout / "flake.nix").read_text(), (self.repository / "flake.nix").read_text())
+        self.assertEqual((checkout / "flake.lock").read_text(), (self.repository / "flake.lock").read_text())
         self.assertEqual(mac_test.read_claims(mac_test.state_paths("box")), ())
 
 
@@ -693,6 +699,12 @@ class StepRecoveryTests(VerifyLintScopeFixture):
             'import json, os, sys\nfrom pathlib import Path\n'
             + 'with Path(os.environ["PACKAGE_ROOT"], "script-copies").open("a") as output:\n'
             + '    output.write(json.dumps(sys.argv[1:]) + "\\n")\n')
+        # The gate can set TMPDIR inside a scratch root that rejects fixed build folders.
+        build_root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mac-build-", dir="/tmp"))).resolve()
+        build_config = self.root / "build_folders.conf"
+        _ = write_config_fixture(build_config, "forms.build.mac=per-repository\n")
+        write_private_build_roots(build_config, build_root)
+        self.write_executable(self.root / "bin/fixed-folder-holder", FIXED_FOLDER_HOLDER)
         self.write_executable(self.root / "bin/ssh", r'''
 import json
 import os
@@ -701,10 +713,14 @@ import subprocess
 import sys
 root = Path(os.environ["PACKAGE_ROOT"])
 command = sys.argv[-1]
+if "mac_queue_run.py hold-offload-folder " in command:
+    holder = str(root / "bin/fixed-folder-holder")
+    os.execv(holder, [holder, command])
 if command == "true":
     raise SystemExit(0)
 if command.startswith("printf") and ".build-target-script-commit" in command:
     (root / "remote-stamp").write_text("fixture")
+    print("rc=0")
     raise SystemExit(0)
 if "dispatch_start_settled=" in command and "leftovers=0" in command:
     raise SystemExit(subprocess.run(["bash", "-c", command], cwd=Path.home(), check=False).returncode)

@@ -667,9 +667,11 @@ def scaler_settings(target: str) -> Path | NotScaler:
 
 
 def settings_switch_off(settings: Path, switch: str) -> OffOnPurpose | MachineInUse:
-    """A missing key reads the committed file, as the router does. A bad value counts as in use."""
+    """Read the live or committed switch without warnings and count only `off` as off on purpose."""
     try:
-        if not conf.read(settings).value(switch, conf.on_off, recover_invalid=False):
+        with conf.diagnostics(report=False):
+            enabled = conf.read(settings).value(switch, conf.on_off, recover_invalid=False)
+        if not enabled:
             return OffOnPurpose(f"{switch}=off")
     except ConfigError:
         pass
@@ -1651,29 +1653,36 @@ printf 'active=%s\nwork=%s\nrc=0\n' "$active_count" "$work_count"
 
 def check_mac_activity(config: MacTestConfig, host: str) -> MacActivity:
     from scripts.buildlog import transfer_bytes
+    from scripts.mac_test import mac_transport
 
-    arguments = ["ssh", "-o", "BatchMode=yes", "-o",
-                 f"ConnectTimeout={config.connect_timeout_s:g}", host, mac_activity_script()]
-    try:
+    def capture(arguments: list[str]) -> subprocess.CompletedProcess[str]:
         result = subprocess.run(
             arguments,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, check=False, timeout=10,
+            check=False, timeout=10,
         )
+        stdout, stderr = result.stdout.decode(), result.stderr.decode()
+        ledger = transfer_bytes.active_transfers.get()
+        if isinstance(ledger, transfer_bytes.TransferLedger):
+            ledger.observe_bytes("ssh_activity", arguments, result.stdout, result.stderr)
+        return subprocess.CompletedProcess(arguments, result.returncode, stdout, stderr)
+
+    prefix = ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={config.connect_timeout_s:g}", host]
+    try:
+        result = mac_transport.run_mac_command(prefix, mac_activity_script(), capture,
+                                                 marker=mac_transport.MacStatusMarker.RC)
     except subprocess.TimeoutExpired:
         return ActivityCheckFailed("SSH activity check timed out after 10 s")
     except OSError as error:
         return ActivityCheckFailed(f"SSH activity check could not start: {error}")
     except UnicodeError:
         return ActivityCheckFailed("the activity check answer could not be read")
-    ledger = transfer_bytes.active_transfers.get()
-    if isinstance(ledger, transfer_bytes.TransferLedger):
-        ledger.observe("ssh_activity", arguments, result.stdout, result.stderr)
-    if result.returncode != 0:
-        reason = " ".join(result.stderr.split()) or f"SSH exited {result.returncode}"
-        return ActivityCheckFailed(reason)
-    lines = result.stdout.splitlines()
-    if (len(lines) != 3 or lines[2] != "rc=0" or not lines[0].startswith("active=")
+    if isinstance(result, mac_transport.MacCommandUnconfirmed):
+        if result.ssh_status:
+            return ActivityCheckFailed(" ".join(result.stderr.split()) or f"SSH exited {result.ssh_status}")
+        return ActivityCheckFailed("the activity check answer could not be read")
+    lines = result.output.splitlines()
+    if (result.status != 0 or len(lines) != 2 or not lines[0].startswith("active=")
             or not lines[1].startswith("work=")):
         return ActivityCheckFailed("the activity check answer could not be read")
     counts = [lines[0].removeprefix("active="), lines[1].removeprefix("work=")]
@@ -2904,9 +2913,15 @@ def release_exact_claims(
                     command = offload.start_fence_command(identity, paths.target, settle=True, scope_key=scope_key,
                         report_holders=True, leftover_observation=(observation, connection.leftover_timeout_s, machine_id))
                 elif fence_pending:
+                    if isinstance(remote_work, EndStoppedWork):
+                        # The suffix preserves the final newline in command substitution.
+                        command = "leftover_reply=$(\n(\n" + command + ") && printf .\n) || exit $?\n"
                     command += offload.start_fence_command(identity, paths.target, settle=True, scope_key=scope_key,
                                                          report_holders=paths.platform == "macos") + "\n"
+                    if isinstance(remote_work, EndStoppedWork):
+                        command += 'printf \'%s\' "${leftover_reply%.}"\n'
                 if watched_claim is None and isinstance(remote_work, KeepRemoteWork):
+                    # This status confirms fence settlement. It does not count processes.
                     command += "printf 'leftovers=0\\nrc=0\\n'\n"
                 observed = offload.read_leftovers(connection, record["remote_host"], command, paths.target,
                                                   release_deadline=release_deadline)
@@ -2922,13 +2937,14 @@ def release_exact_claims(
                         actual = claim_state.mac_machine_id(reported_id)
                         if actual is not None and actual != machine_id:
                             return ClaimReleaseRefused("the Mac identity changed", idle_only=True)
-                    prefix = [identity_reply + machine_id, "leftovers=0", "rc=0"]
+                    receipt = ["leftovers=0", "rc=0"]
                     fence_missing = (isinstance(observed.result, offload.LeftoversEnded)
-                                     and lines == [*prefix, f"dispatch_start_missing={key}"])
+                                     and lines == [identity_reply + machine_id, f"dispatch_start_missing={key}", *receipt])
                     if fence_missing:
                         if not watched_idle:
                             return ClaimReleaseRefused("the exact start fence is missing", fence_missing=True)
-                    elif not isinstance(observed.result, offload.LeftoversEnded) or lines != [*prefix, f"dispatch_start_settled={key}"]:
+                    elif not isinstance(observed.result, offload.LeftoversEnded) or lines != [
+                            identity_reply + machine_id, f"dispatch_start_settled={key}", *receipt]:
                         return ClaimReleaseRefused(watched_mirror_refusal(record, identity, observed),
                                                    fence_holders=held_fence_holders(identity, observed.output))
                 elif fence_pending:

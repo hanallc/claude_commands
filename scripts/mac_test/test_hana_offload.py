@@ -10,10 +10,12 @@ from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import cast, final, override
 import unittest
@@ -34,7 +36,7 @@ from scripts.copies import copies
 from scripts.direct import runner_result
 from scripts.lib import conf, process_start
 from scripts.lib.helper_tree_test_support import verify_test_environment
-from scripts.lib.shell_test_support import refusing_bash_startup
+from scripts.lib.shell_test_support import refusing_bash_startup, shell_functions
 from scripts.lint.memory_test_support import config_environment
 from scripts.mac_test import eligibility, offload
 
@@ -320,12 +322,8 @@ source_forbidden_paths=*.key
 
     def pinned_verify(self) -> subprocess.CompletedProcess[str]:
         scripts = Path(__file__).resolve().parents[1]
-        verify = (scripts / 'direct' / 'verify.sh').read_text()
-        functions: list[str] = []
-        for name in ('pinned_target_refuse', 'route_test'):
-            header = f'{name}() {{'
-            body = verify.split(f'\n{header}', 1)[1].split('\n}\n', 1)[0]
-            functions.append(header + body + '\n}\n')
+        functions = shell_functions(scripts / 'direct' / 'verify.sh',
+                                    'finish_hana_gpu_cost', 'pinned_target_refuse', 'route_test')
         result = self.root / 'runner.result'
         target = target_config.SshTarget('hana-aws', 'linux', self.transport.settings)
         with (self.context(),
@@ -361,7 +359,7 @@ try_reserved_target() {
 route_test
 """
         # The shell uses the real runner decoder and the pinned refusal branch.
-        command = 'VERIFY_FIXTURE=("$@")\n' + ''.join(functions) + stubs
+        command = 'VERIFY_FIXTURE=("$@")\n' + functions + stubs
         return subprocess.run(['bash', '-c', command, 'verify.sh', sys.executable,
             str(scripts / 'direct' / 'runner_result.py'), str(result), str(status)],
             cwd=self.root, env=verify_test_environment(), check=False, capture_output=True, text=True, timeout=5)
@@ -845,6 +843,36 @@ route_test
             self.assert_result_transfer_loss(outcome, reason)
         publish.assert_not_called()
         loss.assert_called_once()
+
+    def test_sigterm_interrupts_the_result_download_and_records_cancellation(self) -> None:
+        result = hana_result.encode_result(self.fixture.command_result())
+        download_finished = False
+
+        def download(key: hana_result.HanaAttemptKey) -> bytes:
+            nonlocal download_finished
+            self.assertEqual(key, self.fixture.key)
+            stop = threading.Timer(0.01, signal.pthread_kill, (threading.get_ident(), signal.SIGTERM))
+            stop.start()
+            try:
+                _ = select.select([], [], [], 1.0)
+                download_finished = True
+                return result
+            finally:
+                stop.cancel()
+                stop.join(timeout=1.0)
+
+        with (self.context(), offload.interrupt_handlers(self.controller),
+              mock.patch.object(self.fixture.objects, 'execution_result', side_effect=download),
+              self.assertRaises(offload.OffloadInterrupted) as stopped):
+            _ = self.run_claimed()
+
+        self.assertEqual(stopped.exception.signal_number, signal.SIGTERM)
+        self.assertFalse(download_finished, 'The Hana download reached its deadline after SIGTERM.')
+        self.assertEqual(execution.replay_accepted_result(self.root, self.fixture.request),
+                         hana_result.RejectedHanaResult('The Hana dispatch has no accepted terminal result'))
+        settlement = self.controller.hana_settlement
+        assert isinstance(settlement, execution.HanaSettled), settlement
+        self.assertEqual(settlement.outcome, placement.AttemptCancelled('The user cancelled the Hana command'))
 
     def test_result_download_reserves_time_for_fence_settlement(self) -> None:
         reason = ('HanaResultDownloadWindowExpired: The control window cannot fit a result download of 83 s '

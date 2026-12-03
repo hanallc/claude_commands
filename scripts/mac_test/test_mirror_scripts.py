@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from contextlib import nullcontext, redirect_stdout
 from functools import cached_property
-from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -19,7 +17,7 @@ import unittest
 from unittest import mock
 
 from scripts.copies import copies
-from scripts.lib import build_folders, conf
+from scripts.lib import conf
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
 from scripts.mac_test.mirror_root import MacMirrorRoot
 
@@ -86,13 +84,21 @@ class MirrorScriptTests(unittest.TestCase):
             _ = offload.probe_mac_host(
                 controller, eligibility.probe_settings(self.settings), "mac",
                 tuple(repository.name for repository in self.repositories),
-                setup_mirrors=tuple(repository.legacy_mirror_name for repository in self.repositories),
             )
         arguments = cast(Sequence[str], capture.call_args.args[0])
         return arguments[-1]
 
     def test_mac_control_scripts_do_not_match_mirror_selectors(self) -> None:
-        self.assert_control_scripts_skip_selectors(self.repositories)
+        shared_scripts = (self.host_probe_script(), mac_test.mac_activity_script())
+        all_mirrors = command_pattern(offload.ALL_MIRRORS)
+        for repository in self.repositories:
+            path = f"{self.root.relative}/{repository.name}"
+            observe = offload.leftover_check_script(repository, observe=True, mirror_root=self.root)
+            for script in (*shared_scripts, observe):
+                with self.subTest(repository=repository.name, script=script):
+                    self.assertNotIn(path, script)
+                    self.assertNotRegex(script, command_pattern(repository))
+                    self.assertNotRegex(script, all_mirrors)
 
     def test_fixed_mac_control_scripts_do_not_match_mirror_selectors(self) -> None:
         folder = offload.HeldOffloadFolder(Path("/private/verify builds + output/hana/mac"))
@@ -122,7 +128,7 @@ class MirrorScriptTests(unittest.TestCase):
             ), offload.MacDiskReady(config.free_floor_gib))
         floor_sweep, = captured
         scripts: dict[str, str] = {
-            "host probe setup and scan": self.host_probe_script(),
+            "host probe and scan": self.host_probe_script(),
             "floor sweep": floor_sweep,
             "activity": mac_test.mac_activity_script(),
             "fence setup": offload.prepare_start_fence_command(identity, "mac", machine_id_timeout=1),
@@ -183,9 +189,9 @@ class MirrorScriptTests(unittest.TestCase):
             tool.chmod(0o755)
         run = subprocess.run
 
-        def on_fake_mac(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+        def on_fake_mac(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[bytes]:
             # The ssh call runs its script here; the process tools answer from the table.
-            return run(["/bin/sh", "-c", arguments[-1]], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            return run(["/bin/sh", "-c", arguments[-1]], stdin=subprocess.DEVNULL, capture_output=True,
                        check=False, timeout=10, env={**os.environ, "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}"})
 
         with mock.patch.object(subprocess, "run", side_effect=on_fake_mac):
@@ -193,6 +199,8 @@ class MirrorScriptTests(unittest.TestCase):
 
     def test_activity_check_counts_only_the_runs_own_test_command(self) -> None:
         repository = self.repositories[0]
+        folder = offload.HeldOffloadFolder(Path("/Users/fixture/build") / repository.name / "mac")
+        self.addCleanup(offload.offload_fixed_folder.reset, offload.offload_fixed_folder.set(folder))
         config = eligibility.read_config(self.settings.source)
         request = offload.OffloadRequest(CONFIG, repository.name, "script-test", offload.NO_RESULT_FILE, (),
                                          owner="verify", holder_session="fixture-session")
@@ -208,21 +216,3 @@ class MirrorScriptTests(unittest.TestCase):
         for processes, expected in ((other_runs, mac_test.MacIdle()), ([*other_runs, test_run], mac_test.MacActive(1, 1))):
             with self.subTest(test_run=len(processes) > len(other_runs)):
                 self.assertEqual(self.activity(processes), expected)
-
-    def test_mac_probe_child_decodes_the_original_path(self) -> None:
-        lines = self.host_probe_script().splitlines()
-        setup = next(line for line in lines if "prepare_mac_probe_mirrors" in line)
-        program, encoded, seconds, *_ = shlex.split(setup.partition(" -c ")[2])
-        requests = [shlex.split(line)[-1] for line in lines if line.startswith("test -f ")]
-        paths = [offload.remote_mirror(repository) for repository in self.repositories]
-        self.assertNotIn(self.root.relative, encoded)
-        for path in paths:
-            self.assertNotIn(path, encoded)
-        with (tempfile.TemporaryDirectory() as home,
-              mock.patch.object(Path, "home", return_value=Path(home)),
-              mock.patch.object(build_folders, "mac_mirror_hold", return_value=nullcontext()),
-              mock.patch.object(copies, "probe_remote_folder") as probe,
-              mock.patch.object(sys, "argv", ["-c", encoded, seconds, *requests]),
-              redirect_stdout(StringIO())):
-            exec(program, {})
-        self.assertEqual(probe.call_args_list, [mock.call(str(Path(home) / path)) for path in paths])

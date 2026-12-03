@@ -31,12 +31,12 @@ from unittest.mock import Mock, call, patch
 
 from scripts.aws_target import cloud_gate
 from scripts.build_hold.owning_session import OwningSession
-from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, admission_wire, execution_identity, first_step, mac_run, placement, progress_profile, queue_place
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, admission_wire, execution_identity, first_step, mac_run, placement, progress_profile, queue_place, remote_use
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.build_queue.snapshot_codec import UNKNOWN_CALLER
 from scripts.build_targets import build_targets, mac_linux, target_config
 from scripts.build_targets.mac_linux import send_guest_execution
-from scripts.buildlog import machine_facts, store, treekey
+from scripts.buildlog import machine_facts, sample as machine_sample, store, treekey
 from scripts.copies import copies
 from scripts.lib import atomic_file, build_folders, conf, process_group, process_start, scratch
 from scripts.lib import build_copies_test_support
@@ -824,6 +824,36 @@ class GuestEntryTests(unittest.TestCase):
         record = cast(dict[str, object], json.loads(line.removeprefix(prefix)))
         self.assertNotIn('read_at', record)
         self.assertIsNone(read_memory(99, proc))
+
+    def test_guest_cpu_reports_the_latest_sample_and_the_attempt_mean(self) -> None:
+        proc = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cases = (
+            ("cpu 10 0 0 80 10 0 0 0 9 0\n", None),
+            ("cpu 30 0 0 150 20 0 0 0 99 0\n", {'now': 20.0, 'average': 20.0}),
+            ("cpu 110 0 0 170 20 0 0 0 999 0\n", {'now': 80.0, 'average': 50.0}),
+            ("cpu 100 0 10 270 20 0 0 0 999 0\n", None),
+            ("cpu 150 0 10 320 20 0 0 0 999 0\n", {'now': 50.0, 'average': 50.0}),
+        )
+        stats = iter(text for text, _ in cases)
+        read_ticks = machine_sample.read_cpu_ticks
+
+        def fixture_ticks(path: Path) -> machine_sample.CpuTicks | machine_sample.Unmeasured:
+            _ = path.write_text(next(stats, cases[-1][0]))
+            return read_ticks(path)
+
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, write_fd)
+        with (os.fdopen(read_fd, 'rb', buffering=0) as pipe,
+              patch.object(mac_linux, 'PROC_ROOT', proc),
+              patch.object(machine_sample, 'read_cpu_ticks', fixture_ticks),
+              patch.object(mac_linux, 'guest_resident_bytes', return_value=1),
+              patch.object(admission_records, 'GUEST_MEMORY_INTERVAL_SECONDS', 0.05),
+              mac_linux.report_guest_memory('fixture-attempt', write_fd, Lock())):
+            for _, expected in cases:
+                self.assertTrue(select.select([pipe], [], [], 3)[0])
+                line = pipe.readline().removeprefix(mac_linux.GUEST_MEMORY.encode())
+                report = admission_records.parse_guest_memory_report(line)
+                self.assertEqual(report.get('cpu'), expected)
 
     def test_guest_memory_drops_a_sample_when_the_reply_pipe_is_full(self) -> None:
         read_fd, write_fd = os.pipe()
@@ -2843,7 +2873,8 @@ fi
     def test_guest_memory_stream_stamps_only_the_armed_attempt_with_natedev_time(self) -> None:
         sidecar = self.root / 'placement.cgroup'
         now = 200_000.0
-        sample = {'attempt': 'stream-attempt', 'resident_bytes': 2 << 30, 'read_at': now + 120}
+        sample = {'attempt': 'stream-attempt', 'resident_bytes': 2 << 30, 'read_at': now + 120,
+                  'cpu': {'now': 80.0, 'average': 50.0}}
         records = (sample, {**sample, 'attempt': 'old'}, {**sample, 'resident_bytes': -1})
         reply = '\n'.join(mac_linux.GUEST_MEMORY + json.dumps(record) for record in records)
         start = mac_linux.run_start_line('stream-attempt')
@@ -2856,6 +2887,9 @@ fi
         self.assertEqual((result.returncode, result.stdout), (0, b'reply\n'))
         saved = cast(object, json.loads(admission_records.guest_memory_path(sidecar).read_bytes()))
         self.assertEqual(saved, {**sample, 'attempt': self.placed.attempt, 'read_at': now})
+        self.assertEqual(admission_records.read_guest_memory(sidecar, self.placed.attempt, now),
+                         admission_records.ConfirmedGuestMemory(self.placed.attempt, 2 << 30, now,
+                                                                remote_use.BoxCpu(80.0, 50.0)))
 
     def test_guest_ignores_progress_lines_in_module_stderr(self) -> None:
         sidecar = self.root / 'placement.cgroup'
@@ -3719,7 +3753,8 @@ with (patch.object(conf, 'read', read_config),
               patch.object(mac_linux, 'GUEST_KILL_GRACE_SECONDS', 1),
               patch.object(mac_linux.GuestSettings, 'transfer_timeout_seconds', 6),
               self.assertRaisesRegex(GateResultUnknown, 'SSH or guest run exceeded 6 seconds') as result):
-            _ = self.route('hang')
+            returned = self.route('hang')
+            self.fail(f'Expected GateResultUnknown. route() returned {returned!r}.')
         group = (self.root / 'run.group').read_text()
         self.assertIn('Guest cleanup: ended', str(result.exception))
         self.assertEqual(self.run_lock().read_text().split()[0], group)
@@ -5231,9 +5266,7 @@ with (patch.object(conf, 'read', read_config),
         root = self.guest_home / 'configured-output'
         settings = self.repo / 'config/build_folders.conf'
         checkout_settings = settings.read_text(encoding='utf-8')
-        host = conf.local_host_key_name()
-        _ = write_config_fixture(settings, f'roots.build={root}\nroots.build.{host}={root}\n'
-                                 + f'roots.gate.mac-linux={self.gate_root}\n')
+        write_private_build_roots(settings, root)
         _ = self.git('commit', '-qam', 'Set the guest account build root')
         _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
         _ = settings.write_text(checkout_settings, encoding='utf-8')
@@ -5510,7 +5543,7 @@ with (patch.object(conf, 'read', read_config),
     def test_run_guest_uses_the_configured_fixed_folder_and_recovers_its_saved_path(self) -> None:
         name = 'fixture-build'
         config = self.repo / 'config/build_folders.conf'
-        _ = write_config_fixture(config, f'roots.build=~/{name}\nroots.gate.mac-linux={self.root / "guest-gate-root"}\n')
+        write_private_build_roots(config, Path('~') / name)
         _ = self.git('commit', '-qam', 'configure the guest build root')
         _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
         checkout = self.guest_home / name / 'claude/mac-linux'
@@ -5523,7 +5556,7 @@ with (patch.object(conf, 'read', read_config),
             try:
                 self.assertEqual(record.read_text(encoding='utf-8').strip(), str(checkout))
                 self.assertEqual(marker.read_text(encoding='utf-8').strip(), str(record))
-                _ = write_config_fixture(guest_config, 'roots.build=~/other-build\n')
+                write_private_build_roots(guest_config, Path('~/other-build'))
             finally:
                 finish(wait)
             self.assertFalse(record.exists())
@@ -5593,7 +5626,7 @@ with (patch.object(conf, 'read', read_config),
 
     def test_run_guest_refuses_a_build_root_inside_its_checkout(self) -> None:
         config = self.repo / 'config/build_folders.conf'
-        _ = write_config_fixture(config, 'roots.build=~/.claude/build\n')
+        write_private_build_roots(config, Path('~/.claude/build'))
         _ = self.git('commit', '-qam', 'configure an invalid guest build root')
         _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
 
@@ -5718,7 +5751,7 @@ with (patch.object(conf, 'read', read_config),
         _ = old_bootstrap.write_text('Keep the earlier bootstrap.')
         config = self.repo / 'config/build_folders.conf'
         original_config = config.read_bytes()
-        _ = write_config_fixture(config, 'roots.build=~/.claude/build\n')
+        write_private_build_roots(config, Path('~/.claude/build'))
         _ = (self.repo / 'history.txt').write_text('The incoming source.\n')
         _ = self.git('commit', '-qam', 'configure an invalid guest build root')
         rejected_revision = self.git('rev-parse', 'HEAD')
@@ -6101,7 +6134,7 @@ with (patch.object(conf, 'read', read_config),
                     environment['CARGO_HOME'] = cargo_home.name
                 else:
                     config = self.repo / 'config/build_folders.conf'
-                    _ = write_config_fixture(config, 'roots.build=~/.claude/output\n')
+                    write_private_build_roots(config, Path('~/.claude/output'))
                     (self.repo / 'output').mkdir()
                     _ = (self.repo / 'output/proof').write_text('The incoming directory.')
                     _ = self.git('add', 'config/build_folders.conf', 'output/proof')

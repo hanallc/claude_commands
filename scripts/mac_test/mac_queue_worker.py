@@ -6,7 +6,6 @@ command line. This module loads only what the workers need, not the queue client
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass
 import fcntl
 import json
 import os
@@ -70,157 +69,67 @@ def run_smoke_copy(command: list[str]) -> int:
     return 0
 
 
-@dataclass(frozen=True)
-class NoLegacyMacTargetMove:
-    """The holder has no populated mirror target to move."""
-
-
-@dataclass(frozen=True)
-class PopulatedLegacyMacTarget:
-    """The mirror and its nonempty target are open."""
-
-    mirror_fd: int
-    target_fd: int
-
-
-@dataclass(frozen=True)
-class PinnedLegacyMacTargetMove:
-    """The holder has checked the source and destination under their leases."""
-
-    source: PopulatedLegacyMacTarget
-    checkout_fd: int
-
-    def rename(self) -> None:
-        """Move the checked target and return any replacement to the mirror."""
-        from scripts.lib import build_folders
-
-        try:
-            os.rename("target", "target", src_dir_fd=self.source.mirror_fd, dst_dir_fd=self.checkout_fd)
-        except OSError as error:
-            raise build_folders.LegacyTargetMoveRefused from error
-        moved = os.stat("target", dir_fd=self.checkout_fd, follow_symlinks=False)
-        if not os.path.samestat(moved, os.fstat(self.source.target_fd)):
-            os.rename("target", "target", src_dir_fd=self.checkout_fd, dst_dir_fd=self.source.mirror_fd)
-            raise build_folders.LegacyTargetMoveRefused
-
-
-def _open_populated_legacy_target(
-    mirror: Path, opened: contextlib.ExitStack,
-) -> PopulatedLegacyMacTarget | NoLegacyMacTargetMove:
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    try:
-        mirror_fd = os.open(mirror, flags)
-        _ = opened.callback(os.close, mirror_fd)
-        target_fd = os.open("target", flags, dir_fd=mirror_fd)
-    except FileNotFoundError:
-        return NoLegacyMacTargetMove()
-    _ = opened.callback(os.close, target_fd)
-    with os.scandir(target_fd) as entries:
-        if next(entries, None) is None:
-            return NoLegacyMacTargetMove()
-    return PopulatedLegacyMacTarget(mirror_fd, target_fd)
-
-
-def _prepare_legacy_mac_target_move(
-    legacy_mirror: str, checkout: Path, opened: contextlib.ExitStack,
-) -> PinnedLegacyMacTargetMove | NoLegacyMacTargetMove:
-    """Keep the mirror lease and checked directories open for the rename."""
-    from scripts.lib import build_folders
-    from scripts.mac_test import claim_state
-    from scripts.mac_test.mirror_root import MacMirrorRoot
-
-    relative_root, _, mirror_name = legacy_mirror.rpartition("/")
-    if not claim_state.valid_mac_path_component(mirror_name):
-        raise build_folders.LegacyTargetMoveRefused
-    root = MacMirrorRoot(relative_root).local_path()
-    mirror = root / mirror_name
-    if mirror.resolve() != mirror:
-        raise build_folders.LegacyTargetMoveRefused
-    with contextlib.ExitStack() as probe:
-        candidate = _open_populated_legacy_target(mirror, probe)
-        if isinstance(candidate, NoLegacyMacTargetMove):
-            return candidate
-    lease = opened.enter_context(build_folders.mac_mirror_hold(mirror, build_folders.MacMirrorHold.EXCLUSIVE, root=root))
-    if isinstance(lease, build_folders.NotInMacMirror) or mirror.resolve() != mirror:
-        raise build_folders.LegacyTargetMoveRefused
-
-    source = _open_populated_legacy_target(mirror, opened)
-    if isinstance(source, NoLegacyMacTargetMove):
-        return source
-    if not build_folders.has_mac_mirror_mark(source.mirror_fd):
-        raise build_folders.LegacyTargetMoveRefused
-
-    checkout_fd = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    _ = opened.callback(os.close, checkout_fd)
-    checkout_device = os.fstat(checkout_fd).st_dev
-    if (os.fstat(source.target_fd).st_dev != checkout_device
-            or os.fstat(source.mirror_fd).st_dev != checkout_device):
-        raise build_folders.LegacyTargetMoveRefused
-    try:
-        _ = os.stat("target", dir_fd=checkout_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return PinnedLegacyMacTargetMove(source, checkout_fd)
-    raise build_folders.LegacyTargetMoveRefused
-
-
 def hold_offload_folder(machine: str, repository_request: str, unit: str, state: Path) -> int:
     """Hold the folder until the offload coordinator confirms clearance."""
     from scripts.agents import remote
     from scripts.lib import build_folders
-    from scripts.mac_test.offload import retire_fixed_offload_fence
+    from scripts.mac_test.offload import check_fixed_folder_clearance, recover_idle_fixed_offload_folder, retire_fixed_offload_fence
 
-    if machine != "mac-linux":
-        machine = remote.this_machine()
+    if "/" in repository_request:
+        raise ValueError("the offload request must name only a repository")
     if state.is_absolute() or ".." in state.parts or state.suffix != ".folder":
         raise ValueError("the offload record must name a relative folder record")
+    target = machine
+    if machine != "mac-linux":
+        machine = remote.this_machine()
     record = Path.home() / state
-    if record.exists() or record.is_symlink():
+    if os.path.lexists(record):
         raise BlockingIOError(f"{record}: the attempt already has a saved build folder")
-    # The first component names the fixed repository. The rest names its native mirror.
-    repository, separator, legacy_mirror = repository_request.partition("/")
-    name = build_folders.build_repository_name(repository)
-    with build_folders.fixed_repository_build_folder(name, machine=machine, unit=unit) as checkout:
-        if not separator:
-            _ = build_folders.fixed_cargo_folder(checkout)
+    name = build_folders.build_repository_name(repository_request)
+    with contextlib.ExitStack() as lease:
+        try:
+            checkout = lease.enter_context(build_folders.fixed_repository_build_folder(name, machine=machine, unit=unit))
+        except BlockingIOError:
+            path = build_folders.check_fixed_repository_placement(name, machine=machine)
+            try:
+                recovered = recover_idle_fixed_offload_folder(path, target)
+            except (OSError, ValueError) as error:
+                raise BlockingIOError(str(error)) from error
+            if not recovered:
+                raise
+            checkout = lease.enter_context(build_folders.fixed_repository_build_folder(name, machine=machine, unit=unit))
+        if os.path.lexists(record):
+            raise BlockingIOError(f"{record}: the attempt already has a saved build folder")
+        _ = build_folders.fixed_cargo_folder(checkout)
         fence = record.with_suffix(".lock")
         fence.parent.mkdir(parents=True, exist_ok=True)
         marker = build_folders.copy_keep_file(checkout)
-        move_refused = False
         with fence.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if not os.path.samestat(fence.stat(), os.fstat(lock.fileno())):
-                return os.EX_TEMPFAIL
+                raise BlockingIOError(f"{fence}: the dispatch fence changed")
             print("build_folder=" + json.dumps(str(checkout)), flush=True)
             if sys.stdin.read(1) != "+":
                 fence.unlink()
                 return 1
-            with contextlib.ExitStack() as opened:
-                try:
-                    move = (_prepare_legacy_mac_target_move(legacy_mirror, checkout, opened)
-                            if separator else NoLegacyMacTargetMove())
-                except (conf.Unusable, build_folders.LegacyTargetMoveRefused, OSError):
-                    fence.unlink()
-                    return build_folders.LEGACY_TARGET_MOVE_REFUSED_STATUS
-                write_text_atomic(record, str(checkout.resolve()) + "\n", new_file_mode=0o600)
-                write_text_atomic(marker, str(record) + "\n", new_file_mode=0o600)
-                if isinstance(move, PinnedLegacyMacTargetMove):
-                    try:
-                        move.rename()
-                    except build_folders.LegacyTargetMoveRefused:
-                        move_refused = True
-            if separator and not move_refused:
-                _ = build_folders.fixed_cargo_folder(checkout)
+            write_text_atomic(record, str(checkout.resolve()) + "\n", new_file_mode=0o600)
+            write_text_atomic(marker, str(record) + "\n", new_file_mode=0o600)
         # Release the dispatch fence before the receiver or test can start.
-        if not move_refused:
-            print("build_folder_confirmed", flush=True)
-            if sys.stdin.read(1) != "\n":
-                return 1
+        print("build_folder_confirmed", flush=True)
+        if sys.stdin.read(1) != "\n":
+            return 1
         with retire_fixed_offload_fence(fence):
+            try:
+                check_fixed_folder_clearance(checkout)
+            except BlockingIOError as error:
+                print(f"mac queue: {error}", file=sys.stderr, flush=True)
+                raise
             marker.unlink()
             sync_folder(marker.parent)
             record.unlink()
             sync_folder(record.parent)
-        return build_folders.LEGACY_TARGET_MOVE_REFUSED_STATUS if move_refused else 0
+        print("build_folder_cleared", flush=True)
+        return 0
 
 
 class SavedSmokeFolder(TypedDict):
@@ -465,9 +374,12 @@ def main(words: list[str]) -> int:
         machine, repository, unit, state = arguments
         try:
             return hold_offload_folder(machine, repository, unit, Path(state))
+        except BlockingIOError as error:
+            print("build_folder_held=" + json.dumps(str(error)), flush=True)
+            return os.EX_TEMPFAIL
         except (OSError, ValueError) as error:
             print(f"mac queue: {error}", file=sys.stderr)
-            return os.EX_TEMPFAIL if isinstance(error, BlockingIOError) else 2
+            return 2
     if action == "smoke-recover":
         try:
             return recover_smoke_folder(arguments[0])

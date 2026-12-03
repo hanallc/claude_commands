@@ -87,17 +87,15 @@ def record_path() -> Path:
 
 
 def _this_machine() -> str:
-    """This workstation's alias from machines.conf; the platform when the file cannot name it.
+    """Return this workstation's alias, or the platform if the lookup fails.
 
-    The read prints no warning, so a caller's output never changes because of a record.
+    Suppress configuration warnings to keep the caller's output unchanged.
     """
-    from scripts.lib import conf
+    from scripts.lib import conf, machines
 
-    platform = "darwin" if sys.platform == "darwin" else "linux"
     try:
         with conf.diagnostics(report=False):
-            settings = conf.read("machines")
-            return next(alias for alias in settings.words("aliases") if settings.text(f"{alias}.platform") == platform)
+            return machines.this_machine()
     except (OSError, ValueError, StopIteration):
         return sys.platform
 
@@ -208,10 +206,11 @@ def main(arguments: list[str]) -> int:
     lines = read_local(since)
     failed = False
     if not cast(bool, parsed.here):
-        from scripts.lib import conf
+        from scripts.lib import machines
 
         here = _this_machine()
-        for alias in conf.read("machines").words("aliases"):
+        for workstation in machines.workstations():
+            alias = workstation.alias
             if alias == here:
                 continue
             other = read_remote(alias, since)

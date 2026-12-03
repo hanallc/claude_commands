@@ -31,18 +31,20 @@ import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 
 if TYPE_CHECKING:
     from scripts.herdr import herdr
-    from scripts.production import staff
 
 
+from scripts.agents import code_mode
 from scripts.herdr import herdr_types, pane_launch  # noqa: E402
 from scripts.lib import legacy_identity, models_registry
 from scripts.lib.transcripts import open_transcript, transcript_paths, transcript_source
 from scripts.message import sessions
+from scripts.production import staff
 from scripts.herdr.pane_launch import PaneLaunch as PaneLaunch
 from scripts.herdr.pane_launch import (
     KEPT_NAMES as KEPT_NAMES,
@@ -227,10 +229,6 @@ def claude_turn_settings(session_id: str, *config_dirs: Path) -> ClaudeTurnSetti
     return turns[max(turns)] if turns else NoClaudeTurn()
 
 
-def _no_claude_role_fallback() -> ClaudeResumeSettings:
-    return NO_CLAUDE_RESUME_SETTINGS
-
-
 def member_compact_window(session_id: str, record: staff.StaffSnapshot | None = None, *,
                           configuration: models_registry.LaunchModelConfiguration | None = None) -> list[str]:
     """Give the `--autocompact` option for a Claude launch of the staff member that owns `session_id`."""
@@ -242,50 +240,62 @@ def member_compact_window(session_id: str, record: staff.StaffSnapshot | None = 
     return models_registry.compact_window_arguments(owner.kind, session_id=session_id, configuration=configuration)
 
 
+class ResumeModeSource(Enum):
+    SAVED = "read the saved Claude mode"
+
+
+NORMAL_CLAUDE_RESUME = staff.NoCodeMode()
+
+
+def claude_resume_mode(entry: pane_launch.NativePaneLaunch, record: staff.StaffSnapshot
+                       ) -> staff.CodeMode | staff.NoCodeMode:
+    """Find the mode for this saved Claude launch."""
+    homes = tuple(Path(directory) for directory in (entry.get("config_dir", ""),
+        entry["environment"].get("CLAUDE_CONFIG_DIR", "")) if directory)
+    owner = record.by_member_reference(pane_launch.reference_id(entry))
+    return code_mode.resume_mode(owner, entry["session_id"], entry["environment"], *homes)
+
+
 def resume_arguments(entry: PaneLaunch, *,
-                     claude_role_fallback: Callable[[], ClaudeResumeSettings] = _no_claude_role_fallback,
                      record: staff.StaffSnapshot | None = None,
-                     configuration: models_registry.LaunchModelConfiguration | None = None) -> list[str]:
-    """Build resume arguments with the latest Claude settings and the owner's compact window when available."""
+                     configuration: models_registry.LaunchModelConfiguration | None = None,
+                     mode: staff.CodeMode | staff.NoCodeMode | ResumeModeSource = ResumeModeSource.SAVED) -> list[str]:
+    """Build conversation arguments and retain the owner's compact window."""
     current = resume_launch(entry) if "session_id" not in entry else entry
     if pane_launch.saved_kind(current) == "codex":
         return _resume_arguments(current)
-    homes = tuple(Path(directory) for directory in (current.get("config_dir", ""),
-        current["environment"].get("CLAUDE_CONFIG_DIR", "")) if directory)
-    turn = claude_turn_settings(current["session_id"], *homes)
-    settings = claude_resume_settings(turn, fallback=ClaudeResumeSettings(model=current["model"]))
-    if not settings.model or not settings.effort:
-        settings = claude_resume_settings(settings, fallback=claude_role_fallback())
-    return _resume_arguments(current, claude_settings=settings,
+    record = staff.initial_snapshot() if record is None else record
+    if isinstance(mode, ResumeModeSource):
+        mode = claude_resume_mode(current, record)
+    return _resume_arguments(current, mode=mode,
                              compact_window=member_compact_window(current["session_id"], record, configuration=configuration))
 
 
 def _resume_arguments(entry: pane_launch.NativePaneLaunch, *,
                       claude_settings: ClaudeResumeSettings = NO_CLAUDE_RESUME_SETTINGS,
+                      mode: staff.CodeMode | staff.NoCodeMode = NORMAL_CLAUDE_RESUME,
                       compact_window: Sequence[str] = ()) -> list[str]:
     if pane_launch.saved_kind(entry) == "codex":
         arguments = ["resume", entry["session_id"]]
-        if entry["model"]:
-            arguments.extend(("--model", entry["model"]))
         arguments.extend(entry.get("codex_policy", []))
         return arguments
     return claude_conversation_arguments(entry["session_id"], entry["name"], claude_settings,
-        entry.get("plugin_directories", []), remote_control=entry["remote_control"], compact_window=compact_window)
+        entry.get("plugin_directories", []), remote_control=entry["remote_control"], compact_window=compact_window,
+        mode=mode)
 
 
 def claude_conversation_arguments(session: str, name: str, settings: ClaudeResumeSettings,
                                   plugins: Sequence[str], *, remote_control: bool, fork: bool = False,
-                                  compact_window: Sequence[str] = ()) -> list[str]:
+                                  compact_window: Sequence[str] = (),
+                                  mode: staff.CodeMode | staff.NoCodeMode = NORMAL_CLAUDE_RESUME
+                                  ) -> list[str]:
     """Build the common Claude arguments for resume and fork."""
     from scripts.worktree.worktree_records import resolve_saved_path
 
     arguments = ["--resume", session]
     if fork:
         arguments.append("--fork-session")
-    if name:
-        arguments.extend(("-n", name))
-    if remote_control:
-        arguments.extend(("--remote-control", name) if name else ("--remote-control",))
+    arguments.extend(code_mode.launch_form(mode, name, remote_control=remote_control))
     arguments.extend(settings.arguments())
     arguments.extend(compact_window)
     for directory in plugins:
@@ -296,7 +306,9 @@ def claude_conversation_arguments(session: str, name: str, settings: ClaudeResum
 
 def configured_resume_arguments(entry: PaneLaunch, identity: str, name: str,
                                 settings: models_registry.LaunchSettings, *,
-                                configuration: models_registry.LaunchModelConfiguration) -> list[str]:
+                                configuration: models_registry.LaunchModelConfiguration,
+                                mode: staff.CodeMode | staff.NoCodeMode = NORMAL_CLAUDE_RESUME
+                                ) -> list[str]:
     """Apply a producer's current model settings and compact window; retain the saved resume options."""
     current = resume_launch(entry) if "session_id" not in entry else cast(pane_launch.CurrentLaunch, entry.copy())
     if settings.kind == "codex":
@@ -309,7 +321,7 @@ def configured_resume_arguments(entry: PaneLaunch, identity: str, name: str,
             arguments.extend((option, value))
         return arguments
     current.update(kind=settings.kind, session_id=identity, name=name, model=settings.model)
-    arguments = _resume_arguments(current, claude_settings=ClaudeResumeSettings(model=settings.model))
+    arguments = _resume_arguments(current, claude_settings=ClaudeResumeSettings(model=settings.model), mode=mode)
     arguments.extend(("--effort", settings.effort, *models_registry.compact_window_arguments("producer", configuration=configuration)))
     return arguments
 
@@ -344,7 +356,7 @@ def retained_environment(launch: PaneLaunch, history: Sequence[PaneLaunch]) -> d
             same_conversation = previous["session_id"] == launch["session_id"]
         if same_conversation:
             environment.update({key: value for key, value in previous["environment"].items()
-                                if key != pane_launch.BERTH_SESSION_ENV
+                                if key not in {pane_launch.BERTH_SESSION_ENV, code_mode.CODE_MODE_ENV}
                                 and (key in herdr_types.NATIVE_ID_MARKS or _needed(key))})
     environment.update(launch["environment"])
     current = launch.copy()

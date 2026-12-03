@@ -158,7 +158,8 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         row = accounts.StatusRow(
             label="claude2", tool="claude", folder="~/.claude2", login="", roles=(),
             weekly_left_percent=98, resets_at=reset, credits=0, on_credits="no", use_credits=False,
-            read_at=self.now, read_outcome=agent_accounts.UsageReadOutcome.OK, attempted_at=self.now)
+            read_at=self.now, read_outcome=agent_accounts.UsageReadOutcome.OK, attempted_at=self.now,
+            has_running_claude_session=True, running_since=self.now - timedelta(days=2))
         status = accounts.StatusReading((row,), (), (), timezone.utc, self.now)
 
         page = accounts_page.board(status)
@@ -168,7 +169,8 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.assertIn(f'<time datetime="{empty_at.isoformat()}"', line)
         _ = self.alert([note])
         self.assertEqual(self.expiry_accounts(), ["claude2"])
-        self.assertEqual(self.noted[0].values["empty_at"], "Sun 11-22 01:10 EST")
+        self.assertEqual(self.noted[0].values["empty_at"], "Sun 01:10")
+        self.assertEqual(self.noted[0].title, "claude2 (units) runs out Sun 01:10")
 
     def test_weekly_forecast_requires_a_current_weekly_window(self) -> None:
         self.save_rates(self.now - timedelta(minutes=1), {"claude2": 6}, left=25)

@@ -131,7 +131,8 @@ class FolderFormTests(unittest.TestCase):
               self.assertRaisesRegex(folders.InvalidFolderForm,
                                      "Git timed out after 10 s while reading the origin URL: waiting for Git config")):
             _ = folders.repo_word(self.root)
-        with (mock.patch.object(folders, "repository_git_timeout", side_effect=ValueError("invalid git_timeout_seconds")),
+        with (mock.patch("scripts.buildlog.repository.repository_git_timeout",
+                         side_effect=ValueError("invalid git_timeout_seconds")),
               mock.patch.object(subprocess, "run") as git,
               self.assertRaisesRegex(folders.InvalidFolderForm, "Git timeout setting.*invalid git_timeout_seconds")):
             _ = folders.repo_word(self.root)
@@ -170,7 +171,23 @@ class FolderFormTests(unittest.TestCase):
                 _ = sidecar.write_text(saved)
         self.assertEqual(list(folders.held_folder_leases()), [])
 
-    def test_free_copy_with_a_damaged_lease_is_unknown(self) -> None:
+    def test_free_build_copy_without_a_prepared_source_has_no_held_lease(self) -> None:
+        self.init_repository()
+        self.set_origin("git@example.invalid:team/widget.git")
+        revision = commit_repository(self.root, "source", allow_empty=True)
+        spec = folders.BuildFolderSpec(kind="copy", parent=folders.build_root(), suffix_length=0,
+                                       repository="widget", unit="proof", number=1,
+                                       copy_checkout=folders.CopyCheckout(self.root, revision))
+        with folders.copy_build_folder(spec) as copy:
+            self.assertIs(folders.folder_lease_fields(copy)["ready"], False)
+        fields = folders.folder_lease_fields(copy)
+        self.assertIs(fields["released"], True)
+        self.assertIs(fields["ready"], False)
+        self.assertEqual(list(folders.held_folder_leases()), [])
+        with folders.numbered_copy_use_lease(copy) as use:
+            self.assertIsInstance(use, folders.NumberedCopyUseRefused)
+
+    def test_a_damaged_lease_is_unknown_only_while_its_copy_is_held(self) -> None:
         from scripts.lib import build_copies
 
         self.init_repository()
@@ -181,16 +198,19 @@ class FolderFormTests(unittest.TestCase):
                                    work="test", purpose="test hold") as copy:
             lease = folders.lease_path(copy.path)
         self.assertEqual(list(folders.held_folder_leases()), [])
-        lease.unlink()
-        for fields in ("", "{invalid", '{"pid": 1}'):
-            with self.subTest(fields=fields):
-                if fields:
-                    _ = lease.write_text(fields)
-                with mock.patch.object(folders, "_settings", wraps=cast(Callable[[], conf.ConfigRead], getattr(folders, "_settings"))) as settings:
-                    state, = folders.held_folder_leases()
-                self.assertIsInstance(state, folders.UnknownFolderLease)
-                self.assertEqual(state.path, copy.path)
-                settings.assert_called_once()
+        with copy.path.with_suffix(".lock").open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            lease.unlink()
+            for fields in ("", "{invalid", '{"pid": 1}'):
+                with self.subTest(fields=fields):
+                    if fields:
+                        _ = lease.write_text(fields)
+                    with mock.patch.object(folders, "_settings", wraps=cast(Callable[[], conf.ConfigRead], getattr(folders, "_settings"))) as settings:
+                        state, = folders.held_folder_leases()
+                    self.assertIsInstance(state, folders.UnknownFolderLease)
+                    self.assertEqual(state.path, copy.path)
+                    settings.assert_called_once()
+        self.assertEqual(list(folders.held_folder_leases()), [])
 
     def test_lease_inventory_checks_the_lock_when_the_copy_folder_is_absent(self) -> None:
         path = folders.copy_path("claude", "proof", 1)
@@ -1185,6 +1205,20 @@ class BuildFolderTests(unittest.TestCase):
                     self.assertEqual(subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip(), tip)
                     self.assertEqual((path / "source.txt").read_text(), "committed source\n")
                     self.assertEqual(folders.build_folder_state(path), "free")
+
+    def test_detached_editable_worktree_registers_the_requested_commit_and_lock(self) -> None:
+        source, tip, _ = self.editable_source()
+        _ = (source / "source.txt").write_text("later source\n")
+        _ = commit_repository(source, "later")
+        path = self.root / "detached gate"
+        reason = "checkpoint-gate:fixture"
+        request = folders.LinkedEditableRepository(path, source, folders.DetachedWorktreeCommit(tip, reason))
+
+        self.assertEqual(folders.create_build_folder(request), path)
+
+        registered = subprocess.check_output(["git", "-C", str(source), "worktree", "list", "--porcelain"], text=True)
+        self.assertIn(f"worktree {path}\nHEAD {tip}\ndetached\nlocked {reason}\n", registered)
+        self.assertEqual((path / "source.txt").read_text(), "committed source\n")
 
     def test_remote_editable_clones_keep_the_ref_and_depth(self) -> None:
         source, tip, bare = self.editable_source()

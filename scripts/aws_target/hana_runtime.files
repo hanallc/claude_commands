@@ -2,6 +2,7 @@ scripts/agents/worker_lifecycle.py
 scripts/alerts/__init__.py
 scripts/alerts/switch.py
 scripts/aws_target/__init__.py
+scripts/aws_target/gate_pin.py
 scripts/aws_target/hana_generation.py
 scripts/aws_target/hana_guest.py
 scripts/aws_target/hana_protocol.py
@@ -58,6 +59,7 @@ scripts/lib/build_steps.py
 scripts/lib/cancellation.py
 scripts/lib/cargo_output.py
 scripts/lib/cargo_target_config.py
+scripts/lib/code_version.py
 scripts/lib/command_locks.py
 scripts/lib/conf.py
 scripts/lib/conf_fixture.py
@@ -65,13 +67,16 @@ scripts/lib/conf_reads.py
 scripts/lib/copy_record.py
 scripts/lib/descendants.py
 scripts/lib/dev_shell.py
+scripts/lib/display_text.py
 scripts/lib/file_lock.py
 scripts/lib/gate_state_paths.py
 scripts/lib/git_files.py
 scripts/lib/git_index.py
 scripts/lib/git_rescue.py
 scripts/lib/inotify.py
+scripts/lib/limit_stops.py
 scripts/lib/lock_holder.py
+scripts/lib/machines.py
 scripts/lib/package_root.py
 scripts/lib/path_within.py
 scripts/lib/proc_text.py

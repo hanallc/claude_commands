@@ -40,6 +40,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, redirect_stdout, suppress
@@ -63,6 +64,7 @@ from scripts.lib.display_text import display_field
 from scripts.lib.free_space import free_bytes as free_bytes
 from scripts.lib.cancellation import CANCELLATION_SIGNALS
 from scripts.lib.finished_output import (
+    BuildProcessScanUnavailable,
     BuildHoldTarget as BuildHoldTarget, ConfirmedDeletion as ConfirmedDeletion,
     DELETED_SUFFIX as DELETED_SUFFIX, DOC_DIR as DOC_DIR, DOC_LOCK_NAME as DOC_LOCK_NAME,
     FINGERPRINT_DIR as FINGERPRINT_DIR,
@@ -3729,6 +3731,7 @@ class WorkspaceReview(Enum):
 
 class MacOutputRemoval(Enum):
     IN_USE = "a process uses an entry selected for removal"
+    PROCESS_READ_EXPIRED = "the process read expired before removal"
     CHANGED = "the Cargo group changed after the scan"
     REPOSITORY_BUSY = "a run or claim prevents further removal in this repository"
 
@@ -3736,6 +3739,7 @@ class MacOutputRemoval(Enum):
 # Tests keep scratch checkouts in CARGO_TARGET_TMPDIR. The trim keeps that folder: the guard never removes Git work.
 MAC_TARGET_TMP_DIR = "tmp"
 MAC_LOOSE_CARGO_DIRS = (FINGERPRINT_DIR, "build", "deps", INCREMENTAL_DIR)
+MAC_TRIM_PROCESS_REFRESH_SECONDS = 10
 
 
 @dataclass(frozen=True)
@@ -3954,28 +3958,86 @@ def mac_output_in_use(path: Path, *, entries: Sequence[Path] = ()) -> bool:
 
 
 def mac_outputs_in_use(paths: Sequence[Path], *, entries: Sequence[Path] = ()) -> bool:
-    """Keep the folders when another process uses one of them; one lsof and one ps read serve all of them."""
-    from scripts.lint import tmp_sweep
-
+    """Check the selected folders with one process read."""
     if not paths:
         return False
+    uses = read_mac_output_uses(paths)
+    return not isinstance(uses, MacOutputProcessUses) or any(uses.covers(path, entries) for path in paths)
+
+
+@dataclass(frozen=True)
+class MacOutputProcessUses:
+    """Index the entries and their ancestors from one process read."""
+
+    entries_in_use: frozenset[Path]
+    working_directories: frozenset[Path]
+    named_outputs: frozenset[Path]
+
+    def covers(self, output: Path, entries: Sequence[Path]) -> bool:
+        if output in self.named_outputs:
+            return True
+        if output not in self.entries_in_use:
+            return False
+        return not entries or any(
+            output.is_relative_to(entry) or entry.is_relative_to(output) and (
+                entry in self.entries_in_use or any(
+                    parent in self.working_directories and parent.is_relative_to(output)
+                    for parent in entry.parents))
+            for entry in entries)
+
+
+def read_mac_output_uses(paths: Sequence[Path]) -> MacOutputProcessUses | tmp_sweep.ProcessUsesUnavailable:
+    """Read the selected outputs with one lsof and one Mac ps call."""
+    from scripts.lint import tmp_sweep
+
     uses = tmp_sweep.lsof_paths(tuple(str(path) for path in paths), require_complete=True)
     if isinstance(uses, tmp_sweep.ProcessUsesUnavailable):
-        return True
-    if any(Path(name).is_relative_to(path)
-           and (not entries or any(Path(name).is_relative_to(entry) for entry in entries)
-                or how == tmp_sweep.WORKS_IN and any(entry.is_relative_to(name) for entry in entries))
-           and (pid != os.getpid() or how == tmp_sweep.WORKS_IN)
-           for path in paths for name, pid, how in uses.paths):
-        return True
-    if sys.platform != "darwin":
-        return False
-    processes = read_mac_process_table()
-    return any(not isinstance(mac_process_table_use(processes, path), NoBuildProcessUse) for path in paths)
+        return uses
+    if tmp_sweep.process_scan_failure(uses):
+        return tmp_sweep.ProcessUsesIncomplete()
+    entries_in_use: set[Path] = set()
+    working_directories: set[Path] = set()
+    own_pid = os.getpid()
+    for name, pid, how in uses.paths:
+        path = Path(name)
+        if how == tmp_sweep.WORKS_IN:
+            working_directories.add(path)
+        elif pid == own_pid:
+            continue
+        entries_in_use.add(path)
+        entries_in_use.update(path.parents)
+    named_outputs: set[Path] = set()
+    if sys.platform == "darwin":
+        processes = read_mac_process_table()
+        for path in paths:
+            process_use = mac_process_table_use(processes, path)
+            if isinstance(process_use, BuildProcessScanUnavailable):
+                return tmp_sweep.ProcessUsesUnavailable()
+            if isinstance(process_use, TargetUse):
+                named_outputs.add(path)
+    return MacOutputProcessUses(frozenset(entries_in_use), frozenset(working_directories), frozenset(named_outputs))
+
+
+class MacOutputProcessCheck(Enum):
+    REQUIRED = "read processes before removal"
+    CLAIMS_ONLY = "check claims before the group checks processes"
+
+
+@dataclass(frozen=True)
+class MacTrimProcessClearance:
+    """Record when the process read started and which repository outputs it covered."""
+
+    read_started_at: float
+    repository_outputs: tuple[Path, ...] = ()
+
+    def expired(self) -> bool:
+        return time.monotonic() - self.read_started_at >= MAC_TRIM_PROCESS_REFRESH_SECONDS
 
 
 def remove_mac_output_entries(output: MacBuildOutput, observed: MacOutputObservation,
                               paths: Sequence[Path], lease: build_folders.FreeFolderRemovalLease | LeasedCargoGroup,
+                              *, clearance: MacTrimProcessClearance | Literal[MacOutputProcessCheck.REQUIRED]
+                              = MacOutputProcessCheck.REQUIRED,
                               ) -> ConfirmedDeletion | MacOutputRemoval:
     """Verify every entry in the group before the shared guard removes any entry."""
     removed = freed = failures = 0
@@ -3988,8 +4050,15 @@ def remove_mac_output_entries(output: MacBuildOutput, observed: MacOutputObserva
         for entry in checked:
             _ = removal_guard.fingerprint(entry.path, entry)
         target.recheck()
-        if mac_output_in_use(output.path, entries=paths):
-            return MacOutputRemoval.IN_USE
+        if isinstance(clearance, MacOutputProcessCheck) or clearance.expired():
+            fallback = MacTrimProcessClearance(time.monotonic())
+            if isinstance(clearance, MacTrimProcessClearance) and clearance.repository_outputs:
+                if mac_outputs_in_use(clearance.repository_outputs):
+                    return MacOutputRemoval.REPOSITORY_BUSY
+            elif mac_output_in_use(output.path, entries=paths):
+                return MacOutputRemoval.IN_USE
+            if isinstance(clearance, MacTrimProcessClearance) and fallback.expired():
+                return MacOutputRemoval.PROCESS_READ_EXPIRED
         for entry in checked:
             check_mac_floor_reader()
             result = remove_checked_entry(entry, lease)
@@ -4031,25 +4100,100 @@ class MacTrimOutcome:
     remaining_bytes: int
 
 
+@dataclass(frozen=True)
+class MacTrimBudgetExceeded(MacTrimOutcome):
+    """The trim exhausted its candidates with bytes over budget."""
+
+    budget_bytes: int
+
+    def report(self) -> None:
+        print(f"lint sweep: over budget: {self.remaining_bytes} bytes, budget {self.budget_bytes} bytes")
+
+
 MacGroupRemoval = Callable[
-    [MacBuildOutput, MacOutputObservation, Group, Sequence[Path]], ConfirmedDeletion | MacOutputRemoval]
+    [MacBuildOutput, MacOutputObservation, Group, Sequence[Path], MacTrimProcessClearance],
+    ConfirmedDeletion | MacOutputRemoval]
+
+
+@dataclass(frozen=True)
+class MacTrimGroup:
+    """A Cargo group and its observed removal entries."""
+
+    output: MacBuildOutput
+    group: Group
+    paths: tuple[Path, ...]
+
+
+@dataclass(frozen=True)
+class ClearedMacTrimBatch:
+    """Keep the cleared groups with the start time of their process read."""
+
+    groups: deque[MacTrimGroup]
+    clearance: MacTrimProcessClearance
+
+
+MacTrimBatchCheck = Callable[[Collection[MacTrimGroup]], ClearedMacTrimBatch | Literal[MacOutputRemoval.REPOSITORY_BUSY]]
+
+
+def idle_mac_trim_groups(batch: Collection[MacTrimGroup]) -> ClearedMacTrimBatch:
+    """Keep only the groups that one complete process read clears."""
+    roots = tuple(dict.fromkeys(candidate.output.path for candidate in batch))
+    clearance = MacTrimProcessClearance(time.monotonic())
+    uses = read_mac_output_uses(roots)
+    if not isinstance(uses, MacOutputProcessUses):
+        return ClearedMacTrimBatch(deque(), clearance)
+    groups = deque(candidate for candidate in batch if not uses.covers(candidate.output.path, candidate.paths))
+    return ClearedMacTrimBatch(groups, clearance)
+
+
+def next_mac_trim_batch(groups: Iterator[tuple[MacBuildOutput, Group]], shortfall: int,
+                        scans: Mapping[MacBuildOutput, Scan],
+                        remaining: Mapping[MacBuildOutput, dict[InodeKey, int]], *,
+                        deadline_expired: Callable[[], bool]) -> deque[MacTrimGroup]:
+    """Select the next groups that cover the shortfall with their estimated bytes."""
+    batch: deque[MacTrimGroup] = deque()
+    planned_links: dict[MacBuildOutput, dict[InodeKey, int]] = {}
+    for output, group in groups:
+        if deadline_expired():
+            return deque()
+        paths = tuple(Path(path) for path in sorted(set(group.entries), key=fingerprint_first)
+                      if path in group.observed)
+        if not paths:
+            continue
+        batch.append(MacTrimGroup(output, group, paths))
+        links = planned_links.setdefault(output, {})
+        for key in group.inodes:
+            if key not in links:
+                links[key] = remaining[output][key]
+        shortfall -= freed_by(group, scans[output], links).bytes
+        if shortfall <= 0:
+            break
+    return batch
 
 
 def remove_mac_trim_group(output: MacBuildOutput, observed: MacOutputObservation,
-                          group: Group, paths: Sequence[Path]) -> ConfirmedDeletion | MacOutputRemoval:
+                          group: Group, paths: Sequence[Path],
+                          clearance: MacTrimProcessClearance) -> ConfirmedDeletion | MacOutputRemoval:
     if not group_unchanged(group):
         return MacOutputRemoval.CHANGED
-    return remove_mac_output_entries(output, observed, paths, LeasedCargoGroup.MAC_OUTPUT)
+    return remove_mac_output_entries(output, observed, paths, LeasedCargoGroup.MAC_OUTPUT, clearance=clearance)
 
 
 def trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], budget: int, recent_minutes: float,
                      *, cause: Literal["budget take", "floor take"], lint_settings: conf.ConfigRead,
-                     stop: Callable[[], bool], remove_group: MacGroupRemoval = remove_mac_trim_group) -> MacTrimOutcome:
-    """Remove one Cargo group at a time until the outputs meet their budget; each output that freed space gets a row."""
+                     floor_reached: Callable[[], bool] = lambda: False,
+                     deadline_expired: Callable[[], bool] = lambda: False,
+                     remove_group: MacGroupRemoval = remove_mac_trim_group,
+                     check_batch: MacTrimBatchCheck = idle_mac_trim_groups) -> MacTrimOutcome:
+    """Remove Cargo groups to meet the budget. Check the floor before each batch.
+
+    Record one row for each output that freed space.
+    """
     freed_by_output: dict[MacBuildOutput, int] = {}
     try:
         return _trim_mac_outputs(outputs, budget, recent_minutes, freed_by_output, lint_settings=lint_settings,
-                                 stop=stop, remove_group=remove_group)
+                                 floor_reached=floor_reached, deadline_expired=deadline_expired,
+                                 remove_group=remove_group, check_batch=check_batch)
     finally:
         for output, bytes_freed in freed_by_output.items():
             if bytes_freed:
@@ -4058,7 +4202,8 @@ def trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], bud
 
 def _trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], budget: int, recent_minutes: float,
                       freed_by_output: dict[MacBuildOutput, int], *, lint_settings: conf.ConfigRead,
-                      stop: Callable[[], bool], remove_group: MacGroupRemoval) -> MacTrimOutcome:
+                      floor_reached: Callable[[], bool], deadline_expired: Callable[[], bool],
+                      remove_group: MacGroupRemoval, check_batch: MacTrimBatchCheck) -> MacTrimOutcome:
     left = 0
     recent = time.time() - recent_minutes * 60
     groups: list[tuple[MacBuildOutput, Group]] = []
@@ -4075,18 +4220,42 @@ def _trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], bu
             groups.append((output, group))
     groups.sort(key=lambda item: (item[1].last_used > recent, item[1].last_used, item[1].compiled))
     freed = removed = failures = 0
-    reached_floor = False
-    for output, group in groups:
-        if left <= budget:
+    stopped = False
+
+    def stopped_for_deadline() -> bool:
+        nonlocal stopped
+        check_mac_floor_reader()
+        stopped = deadline_expired()
+        return stopped
+
+    pending = iter(groups)
+    cleared: ClearedMacTrimBatch | Literal[MacOutputProcessCheck.REQUIRED] = MacOutputProcessCheck.REQUIRED
+    while left > budget:
+        if stopped_for_deadline():
             break
-        reached_floor = stop()
-        if reached_floor:
-            break
-        paths = tuple(Path(path) for path in sorted(set(group.entries), key=fingerprint_first)
-                      if path in group.observed)
-        if not paths:
-            continue
-        result = remove_group(output, outputs[output], group, paths)
+        if isinstance(cleared, ClearedMacTrimBatch) and cleared.groups:
+            batch = cleared.groups
+        else:
+            batch = next_mac_trim_batch(pending, left - budget, scans, remaining, deadline_expired=stopped_for_deadline)
+            if not batch or stopped_for_deadline():
+                break
+            stopped = floor_reached()
+            if stopped or stopped_for_deadline():
+                break
+            cleared = MacOutputProcessCheck.REQUIRED
+        if isinstance(cleared, MacOutputProcessCheck) or cleared.clearance.expired():
+            checked = check_batch(batch)
+            if checked is MacOutputRemoval.REPOSITORY_BUSY:
+                print(display_field(f"{checked.value} (kept {batch[0].output.path})"))
+                return MacTrimOutcome(ConfirmedDeletion(freed, failures, removed), left)
+            cleared = checked
+            if stopped_for_deadline():
+                break
+            if not cleared.groups:
+                continue
+        candidate = cleared.groups.popleft()
+        output = candidate.output
+        result = remove_group(output, outputs[output], candidate.group, candidate.paths, cleared.clearance)
         if result is MacOutputRemoval.REPOSITORY_BUSY:
             print(display_field(f"{result.value} (kept {output.path})"))
             return MacTrimOutcome(ConfirmedDeletion(freed, failures, removed), left)
@@ -4098,10 +4267,11 @@ def _trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], bu
         failures += result.failures
         if result.failures:
             break
-        left -= freed_by(group, scans[output], remaining[output]).bytes
-    if left > budget and not reached_floor and not failures:
-        print(f"lint sweep: over budget: {left} bytes, budget {budget} bytes")
-    return MacTrimOutcome(ConfirmedDeletion(freed, failures, removed), left)
+        left -= freed_by(candidate.group, scans[output], remaining[output]).bytes
+    deletion = ConfirmedDeletion(freed, failures, removed)
+    if left > budget and not stopped and not failures:
+        return MacTrimBudgetExceeded(deletion, left, budget)
+    return MacTrimOutcome(deletion, left)
 
 
 def raise_mac_open_file_limit() -> None:
@@ -4167,7 +4337,9 @@ def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_setti
                     print(display_field(f"output locks are busy (kept {target})"))
                     return 1
                 result = trim_mac_outputs(outputs, budget, recent_minutes, cause="budget take",
-                                          lint_settings=lint_settings, stop=lambda: time.monotonic() >= deadline)
+                                          lint_settings=lint_settings, deadline_expired=lambda: time.monotonic() >= deadline)
+                if isinstance(result, MacTrimBudgetExceeded):
+                    result.report()
         if result.remaining_bytes > budget and time.monotonic() >= deadline:
             print(display_field(f"trim time limit reached (kept {target})"))
         return int(bool(result.deletion.failures) or result.remaining_bytes > budget)
@@ -4298,14 +4470,15 @@ class FloorOutcome:
 
 
 def mac_repository_is_held(outputs: Sequence[MacBuildOutput], names: frozenset[str],
-                           claims: floor_claims.ClaimSnapshot, policy: MacFloor) -> bool:
+                           claims: floor_claims.ClaimSnapshot, policy: MacFloor, *,
+                           process_check: MacOutputProcessCheck = MacOutputProcessCheck.REQUIRED) -> bool:
     """Protect all outputs of a repository with a claim or a busy mirror."""
     if "*" in claims.repositories or names & claims.repositories:
         return True
     if any(mirror.name in names for mirror in policy.busy_mirrors):
         return True
     return (any(claims.holds(str(output.path), policy.mirror) for output in outputs)
-            or mac_outputs_in_use([output.path for output in outputs]))
+            or process_check is MacOutputProcessCheck.REQUIRED and mac_outputs_in_use([output.path for output in outputs]))
 
 
 @contextmanager
@@ -4377,6 +4550,7 @@ def cull_mac_floor(policy: MacFloor, settings: MacCullSettings, floor: int, free
     recent_minutes = lint_settings.number(RECENT_KEY)
     before = free
     busy: set[str] = set()
+    over_budget: list[MacTrimBudgetExceeded] = []
     failures = removed = 0
 
     def ordered_repositories(repositories: Mapping[str, list[MacBuildOutput]]) -> list[tuple[float, str]]:
@@ -4419,7 +4593,9 @@ def cull_mac_floor(policy: MacFloor, settings: MacCullSettings, floor: int, free
             if isinstance(result, RefreshedMacRepositoryAge):
                 heappush(idle, (result.last_use, repository))
                 continue
-            deletion = result.deletion if isinstance(result, MacWholeFolderRemoved) else result
+            if isinstance(result, MacTrimBudgetExceeded):
+                over_budget.append(result)
+            deletion = result if isinstance(result, ConfirmedDeletion) else result.deletion
             removed += deletion.bytes
             failures += deletion.failures
             if isinstance(result, MacWholeFolderRemoved):
@@ -4433,6 +4609,9 @@ def cull_mac_floor(policy: MacFloor, settings: MacCullSettings, floor: int, free
             print(f"kept {repository}: {removal_guard.single_line(error)}")
             failures += 1
     free = free_bytes(home)
+    if free < floor:
+        for trim in over_budget:
+            trim.report()
     return FloorOutcome(tmp_sweep.CompletedSweepAssessment(int(bool(failures) and free < floor)),
                         removed, before, free, len(busy), held_targets=tuple(sorted(busy)),
                         targets=SearchedFloorTargets(str(output.path) for output in targets
@@ -4443,19 +4622,27 @@ def cull_mac_repository(
     repository: str, outputs: Sequence[MacBuildOutput], names: frozenset[str], policy: MacFloor, settings: MacCullSettings,
     last_use: float, cutoff: float, recent_minutes: float, lint_settings: conf.ConfigRead, floor_reached: Callable[[], bool],
     busy: set[str],
-) -> ConfirmedDeletion | RefreshedMacRepositoryAge | MacWholeFolderRemoved:
+) -> ConfirmedDeletion | RefreshedMacRepositoryAge | MacWholeFolderRemoved | MacTrimOutcome:
     """Release the repository's lease after each removal."""
     mirrors = {policy.mirror / name for name in names if Path(name).name == name}
     removable = [output for output in outputs if output.location is not MacOutputLocation.NUMBERED_COPY]
     available = list(outputs)
     timeout = settings.configuration.number("probe_timeout_s")
 
-    def repository_is_held() -> bool:
+    def repository_is_held(process_check: MacOutputProcessCheck = MacOutputProcessCheck.REQUIRED) -> bool:
         claims = floor_claims.read_claims(timeout)
-        held = mac_repository_is_held(available, names, claims, policy)
+        held = mac_repository_is_held(available, names, claims, policy, process_check=process_check)
         if held:
             busy.update(str(output.path) for output in available)
         return held
+
+    def check_batch(batch: Collection[MacTrimGroup]) -> ClearedMacTrimBatch | Literal[MacOutputRemoval.REPOSITORY_BUSY]:
+        roots = tuple(output.path for output in available)
+        clearance = MacTrimProcessClearance(time.monotonic(), roots)
+        if mac_outputs_in_use(roots):
+            busy.update(str(output.path) for output in available)
+            return MacOutputRemoval.REPOSITORY_BUSY
+        return ClearedMacTrimBatch(deque(batch), clearance)
 
     @contextmanager
     def group_lease() -> Generator[bool]:
@@ -4465,7 +4652,7 @@ def cull_mac_repository(
             yield acquired
 
     def remove_group(output: MacBuildOutput, observed: MacOutputObservation, group: Group,
-                     paths: Sequence[Path]) -> ConfirmedDeletion | MacOutputRemoval:
+                     paths: Sequence[Path], clearance: MacTrimProcessClearance) -> ConfirmedDeletion | MacOutputRemoval:
         with group_lease() as acquired:
             if not acquired:
                 return MacOutputRemoval.REPOSITORY_BUSY
@@ -4473,18 +4660,21 @@ def cull_mac_repository(
                 if isinstance(locked, MacOutputRemoval) or observe_mac_output(output).locks != observed.locks:
                     busy.add(str(output.path))
                     return MacOutputRemoval.REPOSITORY_BUSY
-                if repository_is_held():
+                if repository_is_held(MacOutputProcessCheck.CLAIMS_ONLY):
                     return MacOutputRemoval.REPOSITORY_BUSY
-                return remove_mac_trim_group(output, observed, group, paths)
+                result = remove_mac_trim_group(output, observed, group, paths, clearance)
+                if result is MacOutputRemoval.REPOSITORY_BUSY:
+                    busy.update(str(output.path) for output in available)
+                return result
 
-    def trim_recent(observations: Mapping[MacBuildOutput, MacOutputObservation]) -> ConfirmedDeletion:
+    def trim_recent(observations: Mapping[MacBuildOutput, MacOutputObservation]) -> MacTrimOutcome:
         configuration = settings.configuration
         values = configuration.values()
         keys = (f"mac_budget_gib.{name}" for name in (repository, *sorted(names)))
         key = next((key for key in keys if key in values), "mac_budget_gib")
         budget = int(configuration.number(key) * GIB)
         return trim_mac_outputs(observations, budget, recent_minutes, cause="floor take", lint_settings=lint_settings,
-                                stop=floor_reached, remove_group=remove_group).deletion
+                                floor_reached=floor_reached, remove_group=remove_group, check_batch=check_batch)
 
     build = Path.home().resolve() / "build"
 

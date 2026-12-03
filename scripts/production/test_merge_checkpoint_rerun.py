@@ -109,10 +109,16 @@ class CheckpointRerunTests(MergeCheckpointFixture):
         merge = self.git("rev-parse", "HEAD")
         expected_tests = self.events("checkpoint-test")
         self.restore_case(snapshot)
+        showrunner = self.showrunner_state()
         with patch.object(merge_checkpoint, stop, side_effect=Killed), self.assertRaises(Killed):
             _ = self.run_checkpoint(checkpoint)
         self.assertFalse(review.exists())
-        self.assertEqual(self.git("rev-parse", "HEAD"), merge)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.gate_checkout), merge)
+        if stop == "tests":
+            self.assertEqual(self.showrunner_state(), showrunner)
+            self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), showrunner.head)
+        else:
+            self.assertEqual(self.git("rev-parse", "HEAD"), merge)
         resumed = self.run_checkpoint(checkpoint).process
         self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
         self.assertTrue(review.exists(), "rerun must restore the missing Change-Review rows")
@@ -134,7 +140,7 @@ class CheckpointRerunTests(MergeCheckpointFixture):
     @process_boundary
     def test_interrupted_batch_push_recovers_validation_evidence(self) -> None:
         for interruption in ("unpublished shared file", "published before validator exit", "before beta merge",
-                             "beta already published", "rollback fails"):
+                             "beta already published", "showrunner has a local edit"):
             with self.subTest(interruption=interruption):
                 shutil.rmtree(self.root)
                 _ = shutil.copytree(self.fixture_snapshot, self.root)
@@ -142,7 +148,7 @@ class CheckpointRerunTests(MergeCheckpointFixture):
                 beta_already_published = interruption == "beta already published"
                 partial = interruption == "before beta merge" or beta_already_published
                 published = interruption == "published before validator exit"
-                rollback_fails = interruption == "rollback fails"
+                showrunner_is_edited = interruption == "showrunner has a local edit"
                 self.env["GATE_STATE_DIR"] = str(self.root / "merge-gate")
                 path = "src/shared.toml"
                 middle = "".join(f"key{index} = {index}\n" for index in range(12))
@@ -185,7 +191,7 @@ class CheckpointRerunTests(MergeCheckpointFixture):
                     assert real_git is not None
                     # A shell wrapper: each git call of the checkpoint passes through it, and sh starts fast.
                     # After the alpha merge, the first run is killed; the rerun only writes the marker.
-                    git, checkout, merged = (shlex.quote(word) for word in (real_git, str(self.checkout), alpha))
+                    git, checkout, merged = (shlex.quote(word) for word in (real_git, str(self.gate_checkout), alpha))
                     merge_wrapper = f"""#!/bin/sh
 eval "last=\\${{$#}}"
 if [ "$#" -ge 5 ] && [ "$1" = -C ] && [ "$2" = {checkout} ] && [ "$3" = merge ] && [ "$last" = {merged} ]; then
@@ -204,7 +210,7 @@ exec {git} "$@"
 """
                     self.executable(self.bin / "git", merge_wrapper.replace("__ON_MERGE__", 'kill -KILL "$PPID"'))
                 cause = "fatal: CI discovery failed after publication"
-                formatter_edit = "partial formatter edit\n"
+                formatter_edit = "operator edit\n"
                 self.executable(self.bin / "validate_and_push.sh", STUB + f"""
 import signal
 import subprocess
@@ -219,8 +225,8 @@ if not {partial!r} and not first_attempt.is_file():
         print({cause!r}, file=sys.stderr, flush=True)
     os.kill(os.getppid(), signal.SIGKILL)
 else:
-    if {rollback_fails!r}:
-        Path({path!r}).write_text({formatter_edit!r})
+    if {showrunner_is_edited!r}:
+        Path({str(self.checkout / path)!r}).write_text({formatter_edit!r})
     print("=== STEP: taplo ===", flush=True)
     print("error: invalid TOML", file=sys.stderr, flush=True)
     print("  ┌─ {path}:2:5", file=sys.stderr, flush=True)
@@ -230,14 +236,16 @@ raise SystemExit(1)
                 args = ["--production", "example", "--batch", str(batch)]
                 interrupted = self.invoke(args)
                 self.assertEqual(interrupted.returncode, -signal.SIGKILL, interrupted.stdout + interrupted.stderr)
-                combined = self.git("rev-parse", "HEAD")
-                self.assertEqual(self.git("rev-parse", "HEAD^2"), alpha if partial else beta)
+                combined = self.git("rev-parse", "HEAD", cwd=self.gate_checkout)
+                self.assertEqual(self.git("rev-parse", "HEAD^2", cwd=self.gate_checkout), alpha if partial else beta)
+                self.assertEqual(self.git("rev-parse", "HEAD"), start)
                 self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), combined if published else start)
                 batch_record = Path(self.git("rev-parse", "--path-format=absolute", "--git-path",
                                              "checkpoint-batches/production"))
-                saved_record = batch_record.read_bytes() if rollback_fails else b""
                 if partial:
                     self.assertIn(beta, batch_record.read_text())
+                elif showrunner_is_edited:
+                    self.assertIn(f"green\t{combined}\n", batch_record.read_text())
                 with patch.dict("os.environ", self.env):
                     results_before = land_runs.last_results()
                 if partial:
@@ -245,7 +253,9 @@ raise SystemExit(1)
                     self.executable(self.bin / "git", merge_wrapper.replace("__ON_MERGE__", ": > " + shlex.quote(str(merged_marker))))
                 result = invoke_checkpoint(args, self.env, self.checkout, self.root)
                 if partial:
-                    self.assertFalse(merged_marker.exists())
+                    # No test run ended green on the interrupted tip, so the rerun merges alpha again.
+                    self.assertTrue(merged_marker.exists())
+                    self.assertIn("batch: restart — no test run ended green on", result.stdout)
                 push_log = self.state / f"merge_{alpha[:7]}_push.log"
                 if published:
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -257,13 +267,15 @@ raise SystemExit(1)
                     self.assertIn(f"error: invalid TOML — log {push_log}", result.stdout)
                     notices = [line for line in result.stdout.splitlines() if line.startswith("send ")]
                     if beta_already_published:
+                        # The restart leaves the published beta merge; it resumes before alpha merges again.
                         self.assertEqual(notices, [
+                            f"send beta: phase 2 merged and pushed as {start}; continue with the next step",
                             f"send alpha: repair the push failure in {path} and send a new checkpoint",
                         ])
                         with patch.dict("os.environ", self.env):
                             beta_land = land_runs.last_results()[beta]
                         self.assertTrue(results_before[beta]["landed"])
-                        self.assertEqual(beta_land, results_before[beta])
+                        self.assertEqual({**beta_land, "time": ""}, {**results_before[beta], "time": ""})
                         self.assertFalse(batch_record.exists())
                         self.assertEqual(self.git("rev-parse", "HEAD"), start)
                     elif partial:
@@ -281,12 +293,11 @@ raise SystemExit(1)
                     else:
                         self.assertEqual(notices, [f"send {unit}: the showrunner will inspect the failed command"
                                                    for unit in ("alpha", "beta")])
-                    if rollback_fails:
-                        self.assertIn("rollback failed", result.stdout)
+                    if showrunner_is_edited:
                         self.assertEqual((self.checkout / path).read_text(), formatter_edit)
-                        self.assertEqual(self.git("rev-parse", "HEAD"), combined)
-                        self.assertTrue(batch_record.exists())
-                        self.assertEqual(batch_record.read_bytes(), saved_record)
+                        self.assertEqual(self.git("rev-parse", "HEAD"), start)
+                        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.gate_checkout), combined)
+                        self.assertFalse(batch_record.exists())
                     self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start)
 
     def test_review_rows_written_before_receipt_are_not_duplicated(self) -> None:
@@ -343,7 +354,8 @@ raise SystemExit(1)
         origin = self.git("rev-parse", "production", cwd=self.origin)
         with patch.object(merge_checkpoint, "checkpoint_tests", side_effect=Killed), self.assertRaises(Killed):
             _ = self.run_checkpoint(checkpoint)
-        self.assertNotEqual(self.git("rev-parse", "HEAD"), baseline)
+        self.assertNotEqual(self.git("rev-parse", "HEAD", cwd=self.gate_checkout), baseline)
+        self.assertEqual(self.git("rev-parse", "HEAD"), baseline)
         self.assertEqual(self.events("checkpoint-test"), [])
         with patch.object(change_review, "publication_changes", side_effect=staff.StaffUnreadable("invalid staff JSON")):
             refused = self.run_checkpoint(checkpoint).process
@@ -401,9 +413,11 @@ raise SystemExit(1)
         expected_tests = self.events("checkpoint-test")
         self.assertTrue(expected_tests)
         self.restore_case(snapshot)
+        showrunner = self.showrunner_state()
         with patch.object(merge_checkpoint, "checkpoint_tests", side_effect=Killed), self.assertRaises(Killed):
             _ = self.run_handoff(checkpoint)
-        self.assertEqual(self.git("rev-parse", "HEAD"), merge)
+        self.assertEqual(self.showrunner_state(), showrunner)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.gate_checkout), merge)
         self.assertNotEqual(self.git("rev-parse", "production", cwd=self.origin), merge)
         self.assertEqual(self.events("checkpoint-test"), [])
         result = self.run_handoff(checkpoint)

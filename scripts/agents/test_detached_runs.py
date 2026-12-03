@@ -38,6 +38,8 @@ from typing import IO, Literal, cast, final, override
 from unittest.mock import ANY, MagicMock, call, patch
 
 from scripts.build_hold.owning_session import NoOwningSession
+from scripts.accounts import accounts
+from scripts.accounts.accounts import role_account
 from scripts.production.staff_test_support import isolated_staff_file
 from scripts.lib.signal_test_support import install_signal_pid_guard
 from scripts.agents import detached_run_process, detached_run_record, detached_runs, pane_record, worker_lifecycle
@@ -51,6 +53,7 @@ from scripts.lib import (atomic_file, conf, process_group, process_start, proces
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf_fixture import write_session_retries_fixture
+from scripts.lib.test_models_registry import write_registry
 from scripts.lib.script_envelope import script_prompt
 from scripts.herdr import herdr, herdr_types, pane_launch, pass_notices, turn_end, worker_panes
 from scripts.herdr.worker_panes import worker_run
@@ -65,6 +68,7 @@ from scripts.lib.socket_test_support import short_socket_directory
 from scripts.message.repeat_guard_test_support import install_guard_test_budget
 from scripts.production import staff, session_staff, test_worker, unit_lookup, worker, worker_admission
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_session
+from scripts.whoami import usage_store
 
 WORKER = "unit-impl"
 # A finished fixture run ended before the keep age of a director run.
@@ -187,6 +191,7 @@ class DetachedRunsTests(unittest.TestCase):
         self.unit = staff.set_worktree(self.unit.id, staff.PresentWorktree("natedev", self.root), expected=self.unit.worktree)
         self.stack.enter_context(patch.dict(os.environ, {
             "DESIGN_ROLES_STATE": str(self.root / "astra/design-roles"),
+            "AGENT_NOTES_DIR": str(self.root / "notes"),
         }))
         write_text_atomic(self.session / unit_runs.STATE_FILE, json.dumps({"owner_staff_id": self.unit.id}))
         _ = self.stack.enter_context(patch("scripts.herdr.worker_panes.worker_run", return_value=self.session))
@@ -2284,8 +2289,34 @@ sys.exit(1)
         for outcome in ("TERM", "KILL", "scan error", "resume", "EPERM", "still populated",
                         "natural", "cleanup interrupted", "unreadable", "missing", "replaced",
                         "Builds KILL", "gate at Builds freeze", "gate before Builds KILL",
-                        "gate joins after the KILL check", "gate during Builds recovery", "hold already owns stop"):
-            with self.subTest(outcome=outcome), contextlib.ExitStack() as descriptors:
+                        "gate joins after the KILL check", "gate during Builds recovery", "hold already owns stop",
+                        "gone controller folders"):
+            with (self.subTest(outcome=outcome), tempfile.TemporaryDirectory(dir=self.root) as runtime,
+                  patch.dict(os.environ, {"XDG_RUNTIME_DIR": runtime}), contextlib.ExitStack() as descriptors):
+                if outcome == "gone controller folders":
+                    path, cgroups, events = self.record_populated_slice()
+                    _ = events.write_text("populated 0\n")
+                    self.update_record(path, pid=DEAD_PID, exit_code=0, slice_cleanup_pending=True,
+                                       slice_leftovers=True, completion_after_slice_cleanup=True)
+                    registry = Path(runtime) / "claude-gate-controllers" / events.parent.name
+                    registry.mkdir(parents=True)
+                    with tempfile.TemporaryDirectory(dir=self.root) as target_folder:
+                        for name in ("first.controller", "second.controller"):
+                            (registry / name).symlink_to(Path(target_folder) / name)
+                    with (patch.object(process_stop, "CGROUP_ROOT", cgroups),
+                          (path.parent / ".start.lock").open("a") as admission,
+                          contextlib.redirect_stderr(io.StringIO())):
+                        fcntl.flock(admission, fcntl.LOCK_EX)
+                        reaped = detached_runs._reap_orphans_locked(path.parent)  # pyright: ignore[reportPrivateUsage]
+                    self.assertEqual(reaped.run_ids, [path.stem])
+                    self.assertEqual(reaped.pending_completions, [path])
+                    saved = worker_lifecycle.read_json_object(path)
+                    self.assertEqual(saved["status"], "finished")
+                    self.assertEqual(saved["exit_code"], 0)
+                    self.assertNotIn("slice_cleanup_pending", saved)
+                    self.assertIs(saved["completion_pending"], True)
+                    self.assertEqual(list(registry.glob("*.controller")), [])
+                    continue
                 path = self.record(["fixture command"])
                 proc = self.root / f"proc-{outcome}"
                 cgroups = self.root / f"cgroups-{outcome}"
@@ -3441,6 +3472,39 @@ sys.exit(status)
         ps.assert_called_once()
         sleep.assert_not_called()
         reap.assert_called_once_with(str(self.session.resolve()))
+
+    def test_stop_finds_the_record_of_a_bare_run_id_supervised_from_a_scripts_copy(self) -> None:
+        # List 1194: widget passed the bare run id of a run that verify.sh supervised from a session copy.
+        run_id = "20261202T033446-1415667-f9b8"
+        path = self.record([sys.executable, "-c", "pass"], run_id=run_id)
+        _ = staff.set_run(self.unit.id, staff.OpenRun(self.session))
+        copy = self.root / "tmp" / "verify-scripts.Lc8kjzG0" / "scripts" / "agents" / "detached_runs.py"
+        supervisor = [sys.executable, str(copy), "supervise", str(path.resolve())]
+        with patch.object(detached_run_process, "process_args", return_value=supervisor):
+            self.assertIs(detached_run_process.supervisor_match(os.getpid(), path), True)
+
+        for argument in (run_id, f"{run_id}.json"):
+            with (self.subTest(argument=argument), patch.object(detached_runs, "stop_command", return_value=True) as stop,
+                  contextlib.chdir(self.root), contextlib.redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(detached_runs.main(["stop", "--reason", "fixture stop", argument]), 0)
+                stop.assert_called_once_with(path.resolve(), "fixture stop")
+                self.assertIn(f"stopped {run_id}", output.getvalue())
+
+    def test_stop_names_each_folder_it_searched_for_an_unknown_run_id(self) -> None:
+        _ = staff.set_run(self.unit.id, staff.OpenRun(self.session))
+        searched = self.session / detached_runs.DETACHED_RUNS_DIR
+        cases = (
+            ("unknown id", "20261202T000000-0-none",
+             f"no record for run 20261202T000000-0-none in the open runs of the staff file; searched:\n  {searched}\n"),
+            ("missing path", str(self.session / "missing.json"),
+             f"no run record at {(self.session / 'missing.json').resolve()}\n"),
+        )
+        for name, argument, expected in cases:
+            with (self.subTest(case=name), patch.object(detached_runs, "stop_command") as stop,
+                  contextlib.chdir(self.root), contextlib.redirect_stderr(io.StringIO()) as error):
+                self.assertEqual(detached_runs.main(["stop", "--reason", "fixture stop", argument]), 1)
+                self.assertEqual(error.getvalue(), f"detached_runs: {expected}")
+                stop.assert_not_called()
 
     def test_stop_refuses_a_record_without_a_current_command_group(self) -> None:
         path = self.record([sys.executable, "-c", "pass"])
@@ -7696,14 +7760,98 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertIn("FAIL (exit 9)", text)
         self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], f"sent: worker {row.name} at w1:p1")
 
+    def test_result_retries_a_credit_refusal_on_the_account_selected_after_a_move(self) -> None:
+        director = self.fixture.parent
+        old_session = staff.native_id(fixture_runtime_id("director-before-move"))
+        new_session = staff.native_id(fixture_runtime_id("director-after-move"))
+        _ = staff.update_current_session(director.current_session, old_session)
+        record = self.record(director)
+        path = Path(record["log"]).with_suffix(".json")
+        notes = self.fixture.root / "notes"
+        notes.mkdir()
+        _ = write_registry(Path.home() / ".claude/config/models.conf")
+        write_text_atomic(Path.home() / ".claude.json", "{}")
+        _ = write_config_fixture(self.fixture.root / "conf/accounts.conf", "claude_credit_accounts=none")
+        groups = accounts.groups_file()
+        groups.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(groups, json.dumps({"units": "claude1"}))
+        previous_home = accounts.account_dir("claude1")
+        current_home = accounts.account_dir("claude3")
+        current_login = "claude3@example.invalid"
+        launches: list[tuple[Path, str]] = []
+        outcomes: list[str] = []
+
+        def finish_command(command: list[str], environment: dict[str, str], log: Path) -> int:
+            del command, environment, log
+            _ = staff.update_current_session(old_session, new_session)
+            write_text_atomic(groups, json.dumps({"units": "claude3"}))
+            return 0
+
+        def relay_result(options: send.Options, *, membership: staff.StaffSnapshot) -> send.Result:
+            member = membership.by_id(staff.StaffId(options.to))
+            assert member is not None
+            attempt = send.ClaudeDeliveryAttempt(
+                send.ConversationRecipient(send.machine(), str(member.current_session)),
+                os.getpid(), "fixture-start", "/fixture.sock")
+            message = send.Message(f"session:{member.current_session}", "detached-runs", record["label"],
+                                   options.text or "", None, stamp=send.sender_stamp(), claude_attempt=attempt)
+            result = send.relay(message, options.timeout)
+            outcomes.append(result.outcome)
+            return result
+
+        def launch(message: send.Message, timeout: float, command: list[str], env: dict[str, str],
+                   attempt: send.ClaudeDeliveryAttempt) -> send.Result:
+            del timeout, command, attempt
+            launches.append((Path(env["CLAUDE_CONFIG_DIR"]), message.to))
+            self.assertIn(f"Detached run: {record['run_id']}", message.text)
+            return send.Result("sent", "the director received the result")
+
+        def before_retry(seconds: float) -> None:
+            self.assertEqual(seconds, 5)
+            saved = worker_lifecycle.read_json_object(path)
+            self.assertNotIn("delivered_at", saved)
+            self.assertIn("result push failed: refused: accounts: claude3 has credit use off", str(saved["delivery"]))
+            self.assertEqual(launches, [])
+            with usage_store.read_lock():
+                usage_store.write({})
+
+        with (patch.dict(os.environ, {"AGENT_NOTES_DIR": str(notes), "CLAUDE_CONFIG_DIR": str(previous_home),
+                                     "CLAUDE_CODE_SESSION_ID": old_session, "CODEX_THREAD_ID": "",
+                                     "SESSION_TEMP_ROOT": str(self.fixture.root / "relay-sessions")}),
+              patch.object(detached_runs, "_run", new=finish_command),
+              patch.object(accounts, "role_account", new=role_account),
+              patch.object(send, "_send", new=relay_result),
+              patch.object(send, "claude_binary", return_value="/fixture/claude"),
+              patch.object(send, "_bound_relay", new=launch),
+              patch.object(time, "sleep", side_effect=before_retry)):
+            for label, home in (("claude1", previous_home), ("claude3", current_home)):
+                login = f"{label}@example.invalid"
+                write_text_atomic(notes / f"{label}.md", f"---\nlogin: {login}\n---\n")
+                self.assertEqual(accounts.setup(label), [])
+                write_text_atomic(home / ".claude.json", json.dumps({"oauthAccount": {"emailAddress": login}}))
+            now = datetime.now(timezone.utc)
+            with usage_store.read_lock():
+                usage_store.write({current_login: usage_store.StoredUsage(weekly=usage_store.StoredWindow(
+                    left=0, at=now.isoformat(), resets=(now + timedelta(days=1)).isoformat()))})
+            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+            self.assertEqual(os.environ["CLAUDE_CONFIG_DIR"], str(previous_home))
+        self.assertEqual(outcomes, ["refused", "sent"])
+        self.assertEqual(launches, [(current_home, f"session:{new_session}")])
+        saved = worker_lifecycle.read_json_object(path)
+        self.assertIn("delivered_at", saved)
+        self.assertEqual(saved["delivery"], "sent: the director received the result")
+
     def test_exhausted_result_push_retries_the_alert_until_the_director_accepts(self) -> None:
         row = self.fixture.worker()
         for outcome, response, retries, seconds in (
             ("sent", send.Result("sent", "fixture alert result"), 3, 5),
             ("failed", send.Result("failed", "fixture alert result"), 3, 5),
             ("sender-exit", SystemExit(2), 1, 0.25),
+            ("refused", send.Result("refused", "fixture account refusal"), 2, 0.25),
+            ("transport-held", send.Result("failed", "fixture alert result"), 3, 5),
+            ("failure-during-pause", send.Result("failed", "fixture alert result"), 3, 5),
         ):
-            with self.subTest(outcome=outcome):
+            with self.subTest(outcome=outcome), ForkChildren() as children:
                 _ = write_config_fixture(
                     self.fixture.root / "conf/detached_runs.conf",
                     f"result_push_retries={retries}\nresult_push_retry_seconds={seconds}\n",
@@ -7713,17 +7861,69 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 refusal = send.RefusedRelayRequest("failed", "fixture push error")
                 alerts = [response]
                 failed = outcome != "sent"
-                if failed:
+                if outcome == "refused":
+                    alerts = [response] * (1 + retries)
+                elif failed:
                     alerts.append(send.Result("sent", "director received the retry"))
                 with (patch.object(send, "deliver_worker_text", return_value=refusal) as deliver,
                       patch.object(send, "send", side_effect=alerts) as alert,
                       patch.object(time, "sleep") as delay,
                       patch.object(detached_runs, "_run", return_value=7),
-                      contextlib.redirect_stderr(io.StringIO()) as errors):
+                      contextlib.redirect_stderr(io.StringIO()) as errors,
+                      contextlib.ExitStack() as scopes):
+                    if outcome == "transport-held":
+                        transport = path.with_name(f".{path.stem}.transport.lock")
+                        ready, notify = children.pipe()
+                        release, finish = children.pipe()
+                        guard = LauncherHangGuard("contended alert retry")
+                        holder: ForkChild | None = None
+
+                        def hold_transport() -> int:
+                            with transport.open("a") as lock:
+                                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                _ = os.write(notify, b"1")
+                                return int(os.read(release, 1) != b"1")
+
+                        @contextlib.contextmanager
+                        def compete_for_transport(run_path: Path, lock_path: Path, *,
+                                                  blocking: bool = True, create: bool = True) -> Generator[bool]:
+                            nonlocal holder
+                            with process_stop.run_file_lock(run_path, lock_path, blocking=blocking,
+                                                            create=create) as claimed:
+                                yield claimed
+                            if lock_path != transport or alert.call_count != 1:
+                                return
+                            if holder is None and claimed:
+                                holder = children.start(hold_transport, pass_fds=(notify, release))
+                                self.assertTrue(select.select([ready], [], [], guard.remaining())[0])
+                                self.assertEqual(os.read(ready, 1), b"1")
+                            elif holder is not None and not claimed:
+                                _ = os.write(finish, b"1")
+                                completed = holder.result(timeout=guard.remaining())
+                                self.assertEqual(completed.returncode, 0, completed.stderr)
+
+                        _ = scopes.enter_context(patch.object(detached_runs, "run_file_lock", new=compete_for_transport))
+                    elif outcome == "failure-during-pause":
+                        def save_concurrent_failure(pause_seconds: float) -> None:
+                            if delay.call_count != retries + 1:
+                                return
+                            self.assertEqual(pause_seconds, seconds)
+                            transport = path.with_name(f".{path.stem}.transport.lock")
+                            with process_stop.run_file_lock(path, transport, blocking=False) as claimed:
+                                self.assertTrue(claimed)
+                                with detached_runs.record_lock(path):
+                                    saved = worker_lifecycle.read_json_object(path)
+                                    self.assertEqual(saved["push_alert_failed_sends"], 1)
+                                    saved["push_alert_failed_sends"] = 2
+                                    write_text_atomic(path, json.dumps(saved))
+
+                        delay.side_effect = save_concurrent_failure
                     self.assertEqual(detached_runs.main(["supervise", str(path)]), 1)
                     self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
                 self.assertEqual(deliver.call_count, 1 + retries)
-                self.assertEqual(delay.call_args_list, [call(seconds)] * (retries + int(failed)))
+                extra_pause = outcome in ("transport-held", "failure-during-pause")
+                self.assertEqual(delay.call_args_list,
+                                 [call(seconds)] * (retries + len(alerts) - 1 + int(extra_pause)))
                 self.assertEqual(alert.call_count, len(alerts))
                 options = cast(send.Options, alert.call_args.args[0])
                 self.assertEqual(options.to, self.fixture.parent.id)
@@ -7733,7 +7933,13 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 for detail in (path.stem, record["label"], row.name, "exit 7", refusal.detail):
                     self.assertIn(detail, options.text or "")
                 saved = worker_lifecycle.read_json_object(path)
-                self.assertIs(saved["push_alert_attempted"], True)
+                if outcome == "refused":
+                    self.assertNotIn("push_alert_attempted", saved)
+                    self.assertNotIn("delivered_at", saved)
+                    self.assertEqual(saved["push_alert_failed_sends"], "exhausted")
+                    self.assertIn("director alert retry limit reached", errors.getvalue())
+                else:
+                    self.assertIs(saved["push_alert_attempted"], True)
                 self.assertNotIn("push_alert_delivery", saved)
                 self.assertEqual(saved["push_retries"], retries)
                 self.assertEqual(saved["delivery"], detached_runs.FAILED_RESULT_PUSH + "failed: " + refusal.detail)
@@ -10360,7 +10566,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
     def test_unreadable_transcript_keeps_the_result_pending_without_input(self) -> None:
         row = self.fixture.worker(family="codex")
         self.fixture.world.add(row, "w1:p1", family="codex")
-        source = worker_admission.transcript_source(row, staff.CodexBackend(self.fixture.root / "codex"))
+        source = worker_admission.transcript_source(row, staff.CodexBackend(Path(os.environ["CODEX_HOME"])))
         transcript = source.read_text()
         source.unlink()
         record = self.record(row)
@@ -10377,7 +10583,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         row = self.fixture.worker(family="codex")
         pane = "w1:p1"
         self.fixture.world.add(row, pane, family="codex")
-        source = worker_admission.transcript_source(row, staff.CodexBackend(self.fixture.root / "codex"))
+        source = worker_admission.transcript_source(row, staff.CodexBackend(Path(os.environ["CODEX_HOME"])))
         transcript = source.read_text()
         source.unlink()
         record = self.record(row)

@@ -92,28 +92,62 @@ The timing round runs one box at a time, so it fits.
 
 **Status:** done
 
-builds assigned this at 10:12 EST Dec 1, bob's yes. It runs before the timing phases, which wait for nate.
+#### As-built
 
-#### Work Order
-
-**Goal:** A state read closes the ledger Hana storage row when AWS reports the saved data disk absent.
-
-**Spec:**
-- Cause (aws, 10:13 EST): AWS removed the 300 GiB Hana data disk about Nov 25. The storage row stays open and adds USD 0.91 a day to the reserve form of the daily limit count.
-- Only a down run or a setup clear closed the row (`HanaSpending.confirm_storage_deleted`).
-- The 5 s controller tick makes no AWS call for a box at rest while Hana is off. So the hourly AWS read (`aws_target.py hourly`) makes the check.
-- The check runs only while a storage row is open and no compute row is open, and only when `hana/setup.json` names a data disk and a region.
-- `describe-volumes` with `InvalidVolume.NotFound`, an empty reply, or state `deleted` closes the row at the read time. Any other reply keeps it open.
+- The hourly AWS read (`aws_target.py hourly`) runs the step `Hana disk check`: `hana_disk_check(settings_path, directory, *, execute, clock)`.
+- The check reads AWS only while a ledger Hana storage row is open, no Hana compute row is open, and `hana/setup.json` names `data_volume` and `region`.
+- `describe-volumes` with `InvalidVolume.NotFound`, an empty reply or state `deleted` closes the row at the read time through `HanaSpending.confirm_storage_deleted`. Any other reply keeps the row open.
 - A failed read keeps the row open and counts as a failed hourly step.
-- Make no live AWS call and no down run.
 
-**Files:** `scripts/aws_target/aws_target.py`, `scripts/aws_target/test_aws_target.py`, `docs/as-built/builds-aws-target.md`
+**Files:**
+- `scripts/aws_target/aws_target.py` — `hana_disk_check` and its hourly step.
+- `scripts/aws_target/test_aws_target.py` — `HanaDiskCheckTests`.
+- `docs/as-built/builds-aws-target.md` — the storage row close rule.
 
-**Workers:** none: no worker capacity, the director writes it.
+**Gotchas:** the 5 s controller tick makes no AWS call for a box at rest while Hana is off, so only the hourly read sees a disk that AWS removed.
 
-**State:** the cost ledger Hana storage row (closed by the existing `confirm_storage_deleted`).
+### Phase l1051: default and testing gate types (List 1051)
 
-**Acceptance gate:** `HanaDiskCheckTests` in `test_aws_target.py` pass, basedpyright reports zero, and the checkpoint `--affected` run is green.
+**Status:** done
+
+#### As-built
+
+- nate: "we should be able to set defaults but they should never limit testing".
+- `cloud_gate` has two type keys, working names until nate's word: `instance_types.default` and `instance_types.allowed_for_testing` (an empty value is allowed).
+- `config.py` reads them with `default_gate_types`, `testing_gate_types` and `allowed_gate_types` (default types first, then testing types).
+- `GatePin.gate_types(values)` gives a run with no `--box-type` only the default types. A `--box-type` run takes a type on either list.
+- A `--box-type` type on neither list is refused before the run waits. The reason names both lists.
+- Price reads, the AWS page price table and the stack's allowed types cover both lists. The list order breaks an exact price tie.
+
+**Files:**
+- `config/cloud_gate.conf`, `config/README.md`, `config/settings-orders.json` — the two keys.
+- `scripts/aws_target/config.py` — the type readers.
+- `scripts/aws_target/gate_pin.py`, `cloud_gate.py`, `deploy.py`, `aws_target.py`, `ledger.py`, `run_cost.py`, `spot_table.py`, `aws_trial.py` — the readers of the keys.
+- `scripts/lib/conf_fixture.py`, `scripts/aws_target/fixtures/cloud_gate.conf` — test settings.
+- `docs/as-built/builds-aws-target.md` — the two lists.
+
+**Gotchas:** `gate-deployment.json` keeps its `instance_types` field. It records the stack's allowed types, not the setting key.
+
+### Phase l1023: AWS spend card breakdown (Lists 1023, 1042)
+
+**Status:** done
+
+#### As-built
+
+- nate 09:15 EST: "the aws page must break these costs down - showing the used + the fixed and the total - the approved extra spend should not have the fixed cost represented". nate approved picture 58b35fc5f5fd at 11:42 EST.
+- The Today, Yesterday and Month to date cards each show the amount inside the daily limit and the amount outside it, also at zero.
+- Each card lists Used, Fixed, Hana storage (a part of Fixed), Booked rest of running machines and Total. Used is machine time inside the daily limit. Outside is machine time only.
+- `DailySpend` carries `parts: SpendParts` and `bill_so_far: BillSoFar | None`. Machine usage is a `SpotUsage:` or `BoxUsage:` bill line.
+- `spend.day_card` and `spend.month_card` give a `CardSpend`. Month to date is the sum of the day cards of the month, with the ledger estimate for a day whose bill has not settled.
+- Yesterday shows the AWS bill so far when the bill has not settled. It names the highest daily limit of that day (List 1042), from `spend.daily_limit_changes`.
+
+**Files:**
+- `scripts/aws_target/ledger.py` — `SpendParts`, `BillSoFar`, the day parts.
+- `scripts/aws_target/spend.py` — `CardSpend`, the card sums, the daily limit history.
+- `scripts/aws_target/aws_page.py`, `scripts/aws_target/aws_prices.html` — the card rows.
+- `docs/as-built/builds-aws-target.md` — the card rules.
+
+**Gotchas:** the daily limit history reads `git log` of `aws_target.conf` (about 50 ms each page write). A limit change that is not committed does not show.
 
 ### Phase 1: first number with existing code
 

@@ -469,7 +469,7 @@ The user first deploys the existing Rust foundation stack with its configured in
 The user then runs:
 
 ```sh
-python3 scripts/aws_target/deploy.py up --workload merge-gates --approve-resources
+python3 scripts/aws_target/deploy.py up --workload gates --approve-resources
 ```
 
 This command uses the existing administrator credential path.
