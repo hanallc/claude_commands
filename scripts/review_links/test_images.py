@@ -21,7 +21,7 @@ from io import StringIO
 from pathlib import Path
 from typing import ClassVar, Literal, cast, override
 from unittest.mock import call, patch
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from scripts.console_text.test_support import accepting_console_text
 from scripts.review_links.browser_test_support import Chrome, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results
@@ -68,6 +68,7 @@ class ImagesFixture(unittest.TestCase):
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(configuration), "REVIEW_LINKS_ROOT": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1",
             "SHOWRUNNER_STATE_DIR": str(self.temporary / "showrunner-state"),
+            "XDG_STATE_HOME": str(self.temporary / "xdg-state"),
             "STAFF_FILE": str(self.temporary / "staff.json"), "USER_ZONE": "America/New_York"})))
         runner = fixture_member("showrunner", name="shot-runner")
         self.owner = fixture_member("unit", name="shot-owner", parent=runner.id)
@@ -284,9 +285,18 @@ class ImagesTests(ImagesFixture):
         self.assertEqual(record["subject"], "Phase console-images")
         self.shot.unlink()
         self.assertEqual(images.records(self.root), [record])
+        record_bytes = (folder / image_store.RECORD).read_bytes()
         images.delete(self.root, record["id"])
-        self.assertFalse(folder.exists())
-        self.assertEqual(images.records(self.root), [])
+        self.assertEqual((folder / "image.png").read_bytes(), PNG)
+        self.assertEqual((folder / image_store.REMOVED).read_bytes(), b"")
+        self.assertEqual((folder / image_store.RECORD).read_bytes(), record_bytes)
+        with patch.object(image_store, "read_record", wraps=image_store.read_record) as read:
+            self.assertEqual(images.records(self.root), [])
+            self.assertEqual(images.waiting_images(console.NewsRequest(self.root)), frozenset())
+            self.assertNotIn(record["id"].encode(), images.render(self.status))
+            read.assert_not_called()
+            self.assertEqual(images.records(self.root, include_removed=True), [record])
+            read.assert_called_once_with(folder)
 
     def test_register_refuses_bad_input_and_leaves_no_folder(self) -> None:
         text = self.temporary / "notes.txt"
@@ -377,6 +387,9 @@ class ImagesTests(ImagesFixture):
         with redirect_stdout(StringIO()):
             self.assertEqual(images.main(["delete", "--id", record["id"]]), 0)
         self.assertEqual(images.records(self.root), [])
+        with redirect_stderr(StringIO()) as errors:
+            self.assertEqual(images.main(["delete", "--id", record["id"]]), 1)
+        self.assertEqual(errors.getvalue(), f"images: no image {record['id']}\n")
 
     def test_page_lists_oldest_first_with_owner_subject_group_links_and_signed_forms(self) -> None:
         older, newer = self.register("Older shot"), self.register("Newer shot")
@@ -400,7 +413,7 @@ class ImagesTests(ImagesFixture):
         self.assertIn('<nav data-image-groups data-page-top-offset aria-label="Image groups"></nav>', source)
         self.assertIn("last.owner === card.dataset.owner", source)
         self.assertIn("link.href = '#' + row.card.id;", source)
-        self.assertIn("document.getElementById('image-' + start.get('image'))", source)
+        self.assertIn("document.getElementById('image-' + linkedImage())", source)
         self.assertIn(f'<article id="image-{older["id"]}"', source)
         self.assertIn("Newer shot", source)
         self.assertIn("shot-owner (unit)", without_role_colors(source))
@@ -980,7 +993,7 @@ class ImagesTests(ImagesFixture):
         with patch.dict(os.environ, {"USER_ZONE": "Europe/Berlin"}):
             self.assertIn(">Nov 15, 2026, 04:09<", images.card(record, "token", staff.snapshot(), 3))
 
-    def test_delete_removes_the_image_at_once_and_sends_no_message(self) -> None:
+    def test_delete_hides_the_picture_at_once_and_sends_no_message(self) -> None:
         keeper, _, item = self.list_item()
         record = self.register()
         kept = self.register("Kept shot")
@@ -991,8 +1004,9 @@ class ImagesTests(ImagesFixture):
                           "token": images.request_token(images.console_token(self.root), record["id"])})
         self.submit(body)
         self.assertEqual(the_list.load(keeper.id, item.id), before)
-        self.assertFalse((self.root / image_store.IMAGES_FOLDER / record["id"]).exists())
+        self.assertTrue((images.images_root(self.root) / record["id"] / record["file"]).is_file())
         self.assertEqual(images.records(self.root), [kept])
+        self.assertEqual(images.waiting_images(console.NewsRequest(self.root)), frozenset((kept["id"],)))
         self.assertEqual(self.sent, [])
         with self.assertRaisesRegex(question_record.AnswerRefused, f"no image {record['id']}"):
             self.submit(body)
@@ -1001,7 +1015,8 @@ class ImagesTests(ImagesFixture):
         keeper, producer, item = self.list_item()
         record = self.register()
         kept = self.register("Kept shot")
-        images.delete(self.root, record["id"])
+        shutil.rmtree(images.images_root(self.root) / record["id"])
+        images.delete(self.root, kept["id"])
         deleted_link = ("http://other.example:8123/console/?page=images&at.images="
                         + f"%2Fconsole%2Fimages.html%23image%3D{record['id']}")
         kept_link = f"/console/images.html#image={kept['id']}"
@@ -1162,6 +1177,8 @@ class ImagesTests(ImagesFixture):
         saved = image_store.new_answers(answering)
         saved["attempts"]["review:held"] = {"message": "Held.", "answered": [], "recipients": [], "confirmed": []}
         image_store.write_answers(directory, saved)
+        removed = self.register("Cards")
+        images.delete(self.root, removed["id"])
         other = self.register("Other cards")
         newer = self.register("Cards")
         keeper, _, item = self.list_item()
@@ -1169,6 +1186,7 @@ class ImagesTests(ImagesFixture):
                                  source="nate")
         self.sent.clear()
         self.assertEqual(images.replace_older_copies(self.root, newer), (older["id"],))
+        self.assertTrue((directory / removed["id"] / removed["file"]).is_file())
         self.assertEqual(the_list.load(keeper.id, item.id), before)
         self.assertEqual({record["id"] for record in images.records(self.root)},
                          {asked["id"], answering["id"], other["id"], newer["id"]})
@@ -2013,6 +2031,32 @@ class ImageQuestionTests(ImagesFixture):
         self.assertEqual(restored.state, delivery_state.QuestionSendState.SENT)
         self.assertEqual(restored.attempt_id, sending.attempt_id)
 
+    def test_startup_closes_an_unsent_question_for_a_removed_picture(self) -> None:
+        for keep_files in (False, True):
+            with self.subTest(keep_files=keep_files):
+                identity = self.register()["id"]
+                delivery = images.ask_question(self.root, identity, "Which check passed?", self.status)
+                path = self.status.path(delivery.page, delivery.row)
+                assert isinstance(delivery, change_page.PageQuestionSend)
+                assert isinstance(delivery.job, change_page.QuestionJob)
+                _ = delivery.job.release()
+                folder = images.images_root(self.root) / identity
+                if keep_files:
+                    images.delete(self.root, identity)
+                    self.assertTrue((folder / image_store.RECORD).is_file())
+                    with self.assertRaisesRegex(question_record.AnswerRefused, f"no image {identity}"):
+                        _ = images.ask_question(self.root, identity, "Which check passed?", self.status)
+                    with self.assertRaisesRegex(question_record.AnswerRefused, f"no image {identity}"):
+                        images.answer_question(self.root, identity, "Q1", "The gate passed.")
+                else:
+                    shutil.rmtree(folder)
+                change_page.recover_review_messages(change_page.DeliveryStatus(self.root))
+                saved = change_page.read_question_attempt(path)
+                self.assertEqual(saved.state, delivery_state.QuestionSendState.UNKNOWN)
+                self.assertIsInstance(saved.owner, delivery_state.NoQuestionSendOwner)
+                self.assertEqual((saved.earlier_unconfirmed, saved.error), (False, ""))
+                self.assertEqual(self.sent, [])
+
     def test_feedback_started_after_an_answer_still_hides_the_image(self) -> None:
         record = self.register()
         self.ask(record)
@@ -2690,7 +2734,8 @@ async (find, whenPageShows, check) => {
                     self.send_response(204)
                     self.end_headers()
                     return
-                if (self.path == images.PAGE_PATH and fail_first_refresh and requests
+                route = urlsplit(self.path)
+                if (route.path == images.PAGE_PATH and fail_first_refresh and requests
                         and not first_refresh_failed.is_set()):
                     first_refresh_failed.set()
                     self.send_error(503, 'The fixture cannot read the page.')
@@ -2700,8 +2745,9 @@ async (find, whenPageShows, check) => {
                 self.end_headers()
                 if self.path.endswith('.png'):
                     _ = self.wfile.write(PNG)
-                elif self.path == images.PAGE_PATH:
-                    page = images.render(delivery_status).decode()
+                elif route.path == images.PAGE_PATH:
+                    linked = parse_qs(route.query).get('image', [''])[0]
+                    page = images.render(delivery_status, linked_image=linked).decode()
                     page = page.replace('<head>', f'<head><script>{QUESTION_TIMERS}</script>', 1)
                     _ = self.wfile.write(page.replace('</body>', f'<script>{probe}</script></body>').encode())
                 else:
@@ -2782,7 +2828,7 @@ class ImagePairTests(ImagesFixture):
         _ = after.write_bytes(PNG[::-1])
         return images.register(after, title, self.owner_id(), "Phase image-pairs", before=self.shot)
 
-    def test_a_pair_is_one_record_in_one_folder_and_one_delete_removes_both(self) -> None:
+    def test_a_pair_uses_one_record_and_keeps_both_files_after_delete(self) -> None:
         record = self.register_pair()
         folder = self.root / image_store.IMAGES_FOLDER / record["id"]
         self.assertEqual(sorted(path.name for path in folder.iterdir()), [image_store.RECORD, "after.webp", "before.png"])
@@ -2790,7 +2836,8 @@ class ImagePairTests(ImagesFixture):
         self.assertEqual((record["file"], record.get("before")), ("after.webp", "before.png"))
         self.assertEqual(images.records(self.root), [record])
         images.delete(self.root, record["id"])
-        self.assertFalse(folder.exists())
+        self.assertEqual(((folder / "before.png").read_bytes(), (folder / "after.webp").read_bytes()), (PNG, PNG[::-1]))
+        self.assertEqual(images.records(self.root), [])
 
     def test_a_failed_pair_copy_removes_the_draft_and_publishes_no_record(self) -> None:
         after = self.temporary / "after.png"
@@ -3087,7 +3134,9 @@ class ImageSequenceTests(ImagesFixture):
                                                   {"file": "image-3.png", "name": "Builds"}])
         self.assertEqual(images.records(self.root), [record])
         images.delete(self.root, record["id"])
-        self.assertFalse(folder.exists())
+        self.assertEqual([(folder / name).read_bytes() for name in ("image-1.png", "image-2.webp", "image-3.png")],
+                         [PNG, PNG[::-1], PNG + b"3"])
+        self.assertEqual(images.records(self.root), [])
 
     def test_a_record_with_a_bad_sequence_stays_off_the_page(self) -> None:
         record = self.register_sequence()
@@ -3931,7 +3980,7 @@ function refreshImages() {
             with self.subTest(file=file):
                 self.assertEqual(self.http("GET", images.image_path(record, file)), (200, "image/png", PNG))
 
-    def test_server_deletes_the_image_and_refuses_a_bad_token(self) -> None:
+    def test_server_hides_the_image_and_refuses_a_bad_token(self) -> None:
         record = self.register()
         status, _, body = self.http("POST", images.PAGE_PATH, urlencode({"image": record["id"], "token": "wrong"}))
         self.assertEqual(status, 400)
@@ -3940,9 +3989,208 @@ function refreshImages() {
         status, _, body = self.http("POST", images.PAGE_PATH, urlencode({"image": record["id"], "token": token}))
         self.assertEqual((status, cast(dict[str, str], json.loads(body))), (200, {"state": "done"}))
         self.assertEqual(images.records(self.root), [])
+        self.assertNotIn(record["id"].encode(), self.http("GET", images.PAGE_PATH)[2])
         self.assertEqual(self.sent, [])
-        status, _, _ = self.http("GET", images.image_path(record))
-        self.assertEqual(status, 404)
+        self.assertEqual(self.http("GET", images.image_path(record)), (200, "image/png", PNG))
+        status, _, body = self.http("GET", images.PAGE_PATH + "?" + urlencode({"image": record["id"]}))
+        self.assertEqual(status, 200)
+        self.assertIn(f'id="image-{record["id"]}"'.encode(), body)
+        self.assertIn(b'data-linked-picture>', body)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_removed_and_replaced_picture_links_open_in_the_browser(self) -> None:
+        removed = self.register("Kept picture")
+        token = images.request_token(images.console_token(self.root), removed["id"])
+        self.submit(urlencode({"image": removed["id"], "token": token, "action": "approved"}))
+        images.delete(self.root, removed["id"])
+        first = self.register("Current picture")
+        second = self.register("Current picture")
+        self.assertEqual(images.replace_older_copies(self.root, second), (first["id"],))
+        current = self.register("Current picture")
+        self.assertEqual(images.replace_older_copies(self.root, current), (second["id"],))
+        browser = Chrome(self.temporary)
+        self.addCleanup(browser.close)
+        for link, target, read_only in ((removed, removed, True), (first, current, False)):
+            with self.subTest(link=link["id"]):
+                browser.navigate("about:blank")
+                browser.navigate(f"http://127.0.0.1:{self.port}{images.PAGE_PATH}#image={link['id']}")
+                selector = json.dumps(f"#image-{target['id']}")
+                expression = r"""(async () => {
+ const selector = SELECTOR;
+ const card = await new Promise((resolve, reject) => {
+   const timeout = setTimeout(() => { observer.disconnect(); reject(Error('Picture missing')); }, 4000);
+   const observer = new MutationObserver(find);
+   observer.observe(document.body, {childList: true, subtree: true, attributes: true});
+   function find() {
+     const node = document.querySelector(selector);
+     if (!node || node.hidden) return;
+     clearTimeout(timeout);
+     observer.disconnect();
+     resolve(node);
+   }
+   find();
+ });
+ const picture = card.querySelector('img');
+ await picture.decode();
+ return {
+   path: picture.getAttribute('src'),
+   readOnly: !card.querySelector('form'),
+   groupCount: document.querySelector('[data-image-groups] .group-count').textContent,
+ };
+})()""".replace("SELECTOR", selector)
+                response = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
+                                           "returnByValue": True}, browser.session)
+                self.assertNotIn("exceptionDetails", response, response)
+                self.assertEqual(cast(dict[str, object], response["result"]).get("value"),
+                                 {"path": images.image_path(target), "readOnly": read_only, "groupCount": "1"})
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_hidden_picture_links_open_with_saved_retry_drafts(self) -> None:
+        removed = self.register("Removed picture")
+        images.delete(self.root, removed["id"])
+        answered = self.register("Answered picture")
+        token = images.request_token(images.console_token(self.root), answered["id"])
+        self.submit(urlencode({"image": answered["id"], "token": token, "action": "approved"}))
+        drafts: list[tuple[str, dict[str, str]]] = []
+        for record in (removed, answered):
+            identity = record["id"]
+            token = images.request_token(images.console_token(self.root), identity)
+            round_id = images.feedback_round(set())
+            drafts.append((identity, {"words": "Keep the title.", "token": token, "round": round_id,
+                                      "retryAction": "feedback", "retryRound": round_id}))
+        browser = Chrome(self.temporary)
+        self.addCleanup(browser.close)
+        seed = """if (location.pathname === PAGE) {
+  sessionStorage.setItem('images.answer-drafts:' + location.pathname, JSON.stringify(DRAFTS));
+}""".replace("PAGE", json.dumps(images.PAGE_PATH)).replace("DRAFTS", json.dumps(drafts))
+        _ = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": seed}, browser.session)
+        for record in (removed, answered):
+            with self.subTest(picture=record["title"]):
+                identity = record["id"]
+                browser.navigate("about:blank")
+                browser.navigate(f"http://127.0.0.1:{self.port}{images.PAGE_PATH}#image={identity}")
+                expression = r"""(async () => {
+ const identity = IDENTITY;
+ const picture = await new Promise((resolve, reject) => {
+   const timeout = setTimeout(() => { observer.disconnect(); reject(Error('Picture missing')); }, 4000);
+   const observer = new MutationObserver(find);
+   observer.observe(document.body, {childList: true, subtree: true});
+   function find() {
+     const image = document.querySelector('#image-' + identity + '[data-linked-picture] img');
+     if (!image) return;
+     clearTimeout(timeout);
+     observer.disconnect();
+     resolve(image);
+   }
+   find();
+ });
+ await picture.decode();
+ return [picture.getAttribute('src'), document.getElementById('feedback-' + identity).value];
+})()""".replace("IDENTITY", json.dumps(identity))
+                result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
+                                         "returnByValue": True}, browser.session)
+                self.assertNotIn("exceptionDetails", result, result)
+                self.assertEqual(cast(dict[str, object], result["result"]).get("value"),
+                                 [images.image_path(record), "Keep the title."])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_missing_picture_link_scrolls_to_the_saved_retry_draft(self) -> None:
+        identity = self.register()["id"]
+        shutil.rmtree(images.images_root(self.root) / identity)
+        token = images.request_token(images.console_token(self.root), identity)
+        round_id = images.feedback_round(set())
+        draft = {"words": "Keep the title.", "token": token, "round": round_id,
+                 "retryAction": "feedback", "retryRound": round_id}
+        browser = Chrome(self.temporary)
+        self.addCleanup(browser.close)
+        seed = """if (location.pathname === PAGE) {
+  sessionStorage.setItem('images.answer-drafts:' + location.pathname, JSON.stringify(DRAFTS));
+  window.draftScrolls = [];
+  const scroll = Element.prototype.scrollIntoView;
+  Element.prototype.scrollIntoView = function(...options) {
+    if (this.id.startsWith('image-draft-')) {
+      draftScrolls.push([this.id, this.closest('[data-images]').dataset.linkedImageRequest]);
+    }
+    return scroll.apply(this, options);
+  };
+}""".replace("PAGE", json.dumps(images.PAGE_PATH)).replace("DRAFTS", json.dumps([[identity, draft]]))
+        _ = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": seed}, browser.session)
+        browser.navigate(f"http://127.0.0.1:{self.port}{images.PAGE_PATH}#image={identity}")
+        expression = r"""(async () => {
+ const identity = IDENTITY;
+ await new Promise((resolve, reject) => {
+   const timeout = setTimeout(() => { observer.disconnect(); reject(Error('No answer for the link')); }, 4000);
+   const observer = new MutationObserver(find);
+   observer.observe(document.body, {childList: true, subtree: true});
+   function find() {
+     const list = document.querySelector('[data-images]');
+     if (list.dataset.linkedImageRequest !== identity) return;
+     clearTimeout(timeout);
+     observer.disconnect();
+     resolve();
+   }
+   find();
+ });
+ const draft = document.getElementById('image-draft-' + identity);
+ return [draft.querySelector('textarea').value, draftScrolls];
+})()""".replace("IDENTITY", json.dumps(identity))
+        result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
+                                     "returnByValue": True}, browser.session)
+        self.assertNotIn("exceptionDetails", result, result)
+        self.assertEqual(cast(dict[str, object], result["result"]).get("value"),
+                         ["Keep the title.", [[f"image-draft-{identity}", identity]]])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_sequence_keeps_one_set_of_controls_when_it_restores_a_retry_draft(self) -> None:
+        second = self.temporary / "second.png"
+        third = self.temporary / "third.png"
+        for path in (second, third):
+            _ = path.write_bytes(PNG)
+        record = images.register(self.shot, "Walk the pages", self.owner_id(), "Phase image-sequence",
+                                 sequence=((self.shot, "First"), (second, "Second"), (third, "Third")))
+        identity = record["id"]
+        token = images.request_token(images.console_token(self.root), identity)
+        round_id = images.feedback_round(set())
+        draft = {"words": "Keep the sequence.", "token": token, "round": round_id,
+                 "retryAction": "feedback", "retryRound": round_id}
+        browser = Chrome(self.temporary)
+        self.addCleanup(browser.close)
+        seed = """if (location.pathname === PAGE) {
+  sessionStorage.setItem('images.answer-drafts:' + location.pathname, JSON.stringify(DRAFTS));
+}""".replace("PAGE", json.dumps(images.PAGE_PATH)).replace("DRAFTS", json.dumps([[identity, draft]]))
+        _ = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": seed}, browser.session)
+        browser.navigate(f"http://127.0.0.1:{self.port}{images.PAGE_PATH}#image={identity}")
+        images.delete(self.root, identity)
+        expression = r"""(async () => {
+ const identity = IDENTITY;
+ const linked = await new Promise((resolve, reject) => {
+   const timeout = setTimeout(() => { observer.disconnect(); reject(Error('Linked sequence missing')); }, 4000);
+   const observer = new MutationObserver(find);
+   observer.observe(document.body, {childList: true, subtree: true});
+   function find() {
+     const card = document.getElementById('image-' + identity);
+     if (!card?.hasAttribute('data-linked-picture')) return;
+     clearTimeout(timeout);
+     observer.disconnect();
+     resolve(card);
+   }
+   find();
+   document.dispatchEvent(new Event('visibilitychange'));
+ });
+ const next = linked.querySelector('[data-sequence-move="1"]');
+ next.click();
+ const second = linked.querySelector('[data-sequence-image]:not([hidden])').dataset.sequenceLabel;
+ next.click();
+ const third = linked.querySelector('[data-sequence-image]:not([hidden])').dataset.sequenceLabel;
+ const draft = document.getElementById('image-draft-' + identity);
+ return [document.querySelectorAll('[data-image-sequence]').length, second, third,
+         draft.querySelector('textarea').value];
+})()""".replace("IDENTITY", json.dumps(identity))
+        result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
+                                     "returnByValue": True}, browser.session)
+        self.assertNotIn("exceptionDetails", result, result)
+        self.assertEqual(cast(dict[str, object], result["result"]).get("value"),
+                         [1, "Second", "Third", "Keep the sequence."])
 
     def test_server_sends_feedback_and_answers_503_when_it_reaches_no_one(self) -> None:
         record = self.register()
@@ -4258,7 +4506,7 @@ if (!sessionStorage.getItem('probe-phase')) {
         self.assertEqual(results, [[]])
         self.assertEqual(len(self.sent), 2)
 
-    def test_retry_recovers_an_answer_after_an_interrupted_delete(self) -> None:
+    def test_retry_recovers_an_answer_after_an_interrupted_legacy_delete(self) -> None:
         record = self.register()
         identity = record["id"]
         token = images.request_token(images.console_token(self.root), identity)
@@ -4266,14 +4514,8 @@ if (!sessionStorage.getItem('probe-phase')) {
         with patch.object(change_page, "send_message", side_effect=RuntimeError("owner offline")):
             self.assertEqual(self.http("POST", images.PAGE_PATH, body)[0], 503)
 
-        def stop_delete(folder: Path) -> None:
-            (folder / image_store.RECORD).unlink()
-            raise OSError("Delete stopped.")
-
-        with patch.object(shutil, "rmtree", side_effect=stop_delete):
-            with self.assertRaisesRegex(OSError, "Delete stopped"):
-                images.delete(self.root, identity)
         directory = images.images_root(self.root)
+        (directory / identity / image_store.RECORD).unlink()
         self.assertTrue((directory / identity).is_dir())
         key, = image_store.read_answers(directory, identity)["attempts"]
         page = self.http("GET", images.PAGE_PATH)[2].decode()

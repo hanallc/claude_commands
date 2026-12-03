@@ -1203,6 +1203,8 @@ def _read_image_question_source(status: DeliveryStatus, record: QuestionAttempt)
     folder = status.root / image_store.IMAGES_FOLDER / source.item_id
     if (folder / image_store.RECORD).resolve() != Path(source.path):
         raise ValueError("The Images question source has moved.")
+    if image_store.is_removed(folder):
+        raise ClosedQuestionSource("The image was removed.")
     try:
         image = image_store.read_record(folder)
     except FileNotFoundError as error:

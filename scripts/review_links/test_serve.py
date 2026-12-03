@@ -10480,10 +10480,12 @@ addEventListener('DOMContentLoaded', async () => {
                 shot = case.fixture.temporary / 'picture.png'
                 _ = shot.write_bytes(base64.b64decode(PNG))
                 directory = images.images_root(case.root)
-                identity = image_store.register_file(shot, directory, 'Picture to delete')['id']
+                picture = image_store.register_file(shot, directory, 'Picture to delete')
+                identity = picture['id']
                 words = f'Check {images.PAGE_PATH}#image={identity}.'
                 _ = the_list.file_change_verdict_report(item.id, key, words, title=item.title)
-                images.delete(case.root, identity)
+                image_store.write_answers(directory, image_store.new_answers(picture))
+                shutil.rmtree(directory / identity)
                 with redirect_stdout(io.StringIO()):
                     self.assertEqual(images.main(['clean-links', '--write']), 0)
                 answers, = directory.glob(f'*{identity}.json')
@@ -18910,6 +18912,26 @@ addEventListener('DOMContentLoaded', async () => {
                 reply = self.request(f"/{folder}/draft.html")
                 self.assertEqual(reply.status, 200)
                 self.assertEqual(reply.body, b"<title>Review snapshot</title>")
+
+    def test_mockups_static_requests_serve_only_picture_files(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        picture = base64.b64decode(PNG)
+        shot = self.outside.with_suffix('.png')
+        _ = shot.write_bytes(picture)
+        directory = images.images_root(self.root)
+        record = image_store.register_file(shot, directory, 'Kept picture')
+        images.delete(self.root, record['id'])
+        folder = directory / record['id']
+        _ = (folder / 'notes.txt').write_text('Picture notes')
+        (self.root / 'marker.png').symlink_to(folder / image_store.REMOVED)
+        for path in (images.image_path(record, image_store.REMOVED),
+                     images.image_path(record, 'notes.txt'), '/marker.png'):
+            for method in ('GET', 'HEAD'):
+                with self.subTest(path=path, method=method):
+                    self.assertEqual(self.request(path, method=method).status, 404)
+        reply = self.request(images.image_path(record))
+        self.assertEqual((reply.status, reply.body), (200, picture))
 
     def test_an_atomic_index_temporary_is_not_served_before_publication(self) -> None:
         private = b"private index source paths and page tokens"

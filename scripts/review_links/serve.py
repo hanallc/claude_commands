@@ -1595,7 +1595,7 @@ def sweep_snapshots(root: Path, now: float) -> int:
         return removed
     for entry in entries:
         try:
-            # The console folder holds the browser token; the images folder holds registered images until a delete.
+            # Keep the console token and the registered pictures at any age.
             if (entry.name in (change_page.CONSOLE_FOLDER, image_store.IMAGES_FOLDER, image_store.CHANGE_FOLDER,
                                REVIEW_SAVE_ATTEMPTS_FOLDER) or entry.is_symlink() or not entry.is_dir()):
                 continue
@@ -1969,11 +1969,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return self.studio_avatar(route.path.removeprefix(f"{studio_page.AVATAR_PATH}/"))
         if route.path == images.PAGE_PATH:
             try:
-                requested = parse_qs(route.query).get('after-answer', [])
+                query = parse_qs(route.query)
+                requested = query.get('after-answer', [])
                 with server.staff_read_scope():
                     content = images.render(
                         server.delivery_status, held_bodies=lambda: server.send_holds.active_bodies(images.PAGE_PATH),
-                        handled_answers=lambda sequence: server.handled_image_requests(requested, sequence))
+                        handled_answers=lambda sequence: server.handled_image_requests(requested, sequence),
+                        linked_image=query.get('image', [''])[0])
             except (OSError, ValueError) as error:
                 print(f"review-links images: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>The Mockups page is not available.</p>"))
@@ -2075,11 +2077,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 raise FileNotFoundError("parent traversal")
             if any(part == reply_tokens.KEY_NAME or private_name(part) for part in decoded.split("/")):
                 raise FileNotFoundError("private publisher file")
-            file = (root / decoded.lstrip("/")).resolve()
+            requested = Path(decoded.lstrip("/"))
+            file = (root / requested).resolve()
             if not file.is_relative_to(root) or not file.is_file():
                 raise FileNotFoundError("outside root or not a file")
-            if any(part == reply_tokens.KEY_NAME or private_name(part) for part in file.relative_to(root).parts):
+            resolved = file.relative_to(root)
+            if any(part == reply_tokens.KEY_NAME or private_name(part) for part in resolved.parts):
                 raise FileNotFoundError("private publisher file")
+            image_root = (image_store.IMAGES_FOLDER,)
+            if (requested.parts[:1] == image_root or resolved.parts[:1] == image_root) and (
+                requested.suffix.lower() not in image_store.SUFFIXES or file.suffix.lower() not in image_store.SUFFIXES
+            ):
+                raise FileNotFoundError("not a Mockups picture file")
             stream: BinaryIO = file.open("rb")
         except (OSError, ValueError, RuntimeError):
             self.html_response(404, change_page.document("<p>This review page is not available.</p>"))

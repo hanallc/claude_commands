@@ -3581,12 +3581,12 @@ the_list.fire_scheduled(timedelta(minutes=2))
             stale = f"{images.PAGE_PATH}#image={first['id']}"
             second = self.register_list_picture("Second picture")
             words = f"Check {stale} and {images.PAGE_PATH}#image={second['id']}."
-            reviews = self.root / "reviews"
+            directory = images.images_root(self.root / "reviews")
             _ = the_list.file_change_verdict_report(other.id, key, words, title=other.title)
-            images.delete(reviews, second["id"])
+            shutil.rmtree(directory / second["id"])
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(images.main(["clean-links", "--write"]), 0)
-            images.delete(reviews, first["id"])
+            shutil.rmtree(directory / first["id"])
             _ = the_list.file_change_verdict_report(other.id, key, words, title=other.title)
             retried = the_list.load(MORTY.id, other.id)
             self.assertEqual([entry.what.words for entry in retried.log if isinstance(entry.what, the_list.ChangeVerdict)],
@@ -3596,14 +3596,15 @@ the_list.fire_scheduled(timedelta(minutes=2))
             other = self.add("Keep the cleaned verdict")
             picture = self.register_list_picture("Picture to delete")
             words = f"Check {images.PAGE_PATH}#image={picture['id']}."
-            reviews = self.root / "reviews"
+            directory = images.images_root(self.root / "reviews")
             _ = the_list.file_change_verdict_report(other.id, key, words, title=other.title)
-            images.delete(reviews, picture["id"])
+            image_store.write_answers(directory, image_store.new_answers(picture))
+            shutil.rmtree(directory / picture["id"])
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(images.main(["clean-links", "--write"]), 0)
             path = the_list.folder(MORTY.id) / f"{other.id}.md"
             before = path.read_bytes()
-            answer_file, = images.images_root(reviews).glob(f"*{picture['id']}.json")
+            answer_file, = directory.glob(f"*{picture['id']}.json")
             answer_file.unlink()
             answer_file.mkdir()
             with self.assertRaisesRegex(ValueError, "Cannot check the picture links"):
@@ -4400,6 +4401,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
         stale = "/console/images.html#image=abcdef123456"
         reviews = self.root / "reviews"
+        directory = images.images_root(reviews)
         first = self.register_list_picture("First picture")
         second = self.register_list_picture("Second picture")
         first_link = f"{images.PAGE_PATH}#image={first['id']}"
@@ -4414,11 +4416,11 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
                 def send(_item: the_list.ListItem, sent_notice: the_list.PageFeedback) -> the_list.PageFeedback:
                     if notice_id == "partial-cleanup-feedback":
-                        images.delete(reviews, second["id"])
+                        shutil.rmtree(directory / second["id"])
                     with redirect_stdout(io.StringIO()):
                         self.assertEqual(images.main(["clean-links", "--write"]), 0)
                     if notice_id == "partial-cleanup-feedback":
-                        images.delete(reviews, first["id"])
+                        shutil.rmtree(directory / first["id"])
                     pending = the_list.load(MORTY.id, item.id)
                     with self.subTest(check="pending notice time"):
                         self.assertEqual(the_list.feedback_notice_time(pending), START)
@@ -4437,10 +4439,11 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
             def send_and_delete(_item: the_list.ListItem, notice: the_list.PageFeedback) -> the_list.PageFeedback:
                 sends.append(notice.words)
-                images.delete(reviews, picture["id"])
+                image_store.write_answers(directory, image_store.new_answers(picture))
+                shutil.rmtree(directory / picture["id"])
                 with redirect_stdout(io.StringIO()):
                     self.assertEqual(images.main(["clean-links", "--write"]), 0)
-                answer_file, = images.images_root(reviews).glob(f"*{picture['id']}.json")
+                answer_file, = directory.glob(f"*{picture['id']}.json")
                 answer_file.unlink()
                 answer_file.mkdir()
                 return replace(notice, state="sent")

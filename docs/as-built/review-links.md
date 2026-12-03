@@ -3508,6 +3508,7 @@ A showrunner or unit uses one command to register an image, a pair or a sequence
 - A new registration replaces each older copy with the same owner, List item and title.
   The command removes an older copy only while it has no answer and no question, and prints `replaced <id>`.
   The removed copy keeps its answers file with `replaced_by`, so an answer to it names the newer copy.
+  A link to that copy opens the picture at the end of the replacement chain.
 - It prints the image file links (before, then after, for a pair; each image in order for a sequence) and the image's own console link:
   `http://<host>:<server_port>/console/?page=images&at.images=%2Fconsole%2Fimages.html%23image%3D<id>`.
   `console.place_query` builds the query from the console's place key.
@@ -3622,8 +3623,10 @@ A private answer record outside the picture folder saves the words, delivery key
 A retry uses the saved delivery key and sends only to recipients that have no confirmation.
 The live picture gets `feedback_at` after all recipients confirm the send.
 The page then hides the card unless a new question answer needs review.
-Delete saves the picture reference, title, and look-for points before it removes the picture folder.
-The server deletes the folder under `images/.review-link-images.lock`.
+Delete creates the empty `removed_from_mockups` file in the picture folder while it holds `images/.review-link-images.lock`.
+The Mockups page and the waiting count skip records whose folders have this file.
+The server keeps the picture's record and files. Links in items still open the picture, even if the tab has a retry draft.
+Recovery closes unsent questions for removed pictures.
 An open card can still send an answer after deletion.
 The page shows only the fading Undo message, which names the recipients.
 If a save or delivery fails, the server answers 503 and names the step or recipient.
@@ -3667,7 +3670,8 @@ An agent deletes an image with this command:
 ```
 
 Delete and replacement leave List items as they are.
-`images.py clean-links` counts links to deleted pictures. Add `--write` to update the List fields and existing Log entries.
+`images.py clean-links` counts links to missing pictures. Add `--write` to update the List fields and existing Log entries.
+A picture with a saved removal mark retains its links while its folder exists.
 A link update keeps the item's unread state and Log entry count.
 A link uses the live replacement when one exists. Otherwise it becomes `(picture deleted)`.
 A retry matches the saved words when each submitted link stays the same or names a recorded replacement.
@@ -4495,7 +4499,7 @@ That interval starts at one hour.
   Each publish resets the folder modification time.
   The sweep deletes expired folders at its next run.
   A stopped server sweeps at its next start.
-- The sweep never deletes the fixed `console/` folder or the `images/` folder, at any age. Only a delete removes an image.
+- The sweep keeps the fixed `console/` folder and the `images/` folder at any age.
 - At the root, the sweep checks `is_symlink()` before `is_dir()`, so it never follows a symlink. It skips symlinks and entries that are not folders, for example `.index.json`, `.index.lock` and temporary files.
 - A root folder is a flat snapshot when its name is six lowercase letters or digits and it holds no subfolder and no symlink. The sweep deletes a flat snapshot as one folder.
 - Any other root folder is a session folder of the older `<session>/<UTC stamp>-<label>-<unique suffix>/` layout. The sweep checks each child folder on its own, skips child symlinks and never deletes the session folder.

@@ -24,6 +24,7 @@ from scripts.review_links import question_record
 CHANGE_FOLDER = "change-images"
 IMAGES_FOLDER = "images"
 RECORD = ".review-link-image.json"
+REMOVED = "removed_from_mockups"
 DRAFT_PREFIX = ".review-link-draft-"
 SUFFIXES = frozenset((".png", ".jpg", ".jpeg", ".gif", ".webp"))
 IDENTITY = re.compile(r"[0-9a-f]{12}")
@@ -118,14 +119,26 @@ def _answers_path(directory: Path, identity: str) -> Path:
     return directory / f"{_ANSWERS_PREFIX}{identity}.json"
 
 
-def deleted_answer_ids(directory: Path) -> Iterator[str]:
-    """Find saved answers for pictures with no picture record."""
+def is_removed(folder: Path) -> bool:
+    """Check the removal marker for a picture."""
+    try:
+        _ = (folder / REMOVED).lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def deleted_answer_ids(directory: Path, *, include_removed: bool = False) -> Iterator[str]:
+    """Find saved answers for missing records and, if requested, removed pictures."""
     for path in sorted(directory.glob(f"{_ANSWERS_PREFIX}*.json")):
         identity = path.stem.removeprefix(_ANSWERS_PREFIX)
         folder = directory / identity
         if not IDENTITY.fullmatch(identity) or path.is_symlink() or folder.is_symlink():
             continue
         try:
+            if include_removed and is_removed(folder):
+                yield identity
+                continue
             _ = (folder / RECORD).lstat()
         except FileNotFoundError:
             yield identity
@@ -301,7 +314,7 @@ class ImageQuestionStore:
         if not IDENTITY.fullmatch(item):
             raise question_record.AnswerRefused('not an image id')
         folder = self.root / item
-        if folder.is_symlink() or not folder.is_dir():
+        if folder.is_symlink() or not folder.is_dir() or is_removed(folder):
             raise question_record.AnswerRefused(f'no image {item}')
         return folder
 

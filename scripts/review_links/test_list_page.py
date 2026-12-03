@@ -6938,6 +6938,7 @@ window.fetch=(url,options)=>{
 
     def test_remove_retry_uses_the_saved_list_page_notice(self) -> None:
         root = self.root / "reviews"
+        directory = images.images_root(root)
 
         def sweep() -> None:
             with patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}), redirect_stdout(io.StringIO()):
@@ -6993,10 +6994,10 @@ window.fetch=(url,options)=>{
                 notice = the_list.PageItemNotice(fields["request"], words, "remove", words)
                 _ = the_list.close(MORTY.id, item.id, "Removed by nate on the List page.",
                                    source=the_list.PAGE_SOURCE, notice=notice)
-                images.delete(root, second_id)
+                shutil.rmtree(directory / second_id)
                 sweep()
                 if separator:
-                    images.delete(root, first_id)
+                    shutil.rmtree(directory / first_id)
                 saved = the_list.load(MORTY.id, item.id)
                 receipt = the_list.remove_receipt(saved, fields["request"])
                 assert isinstance(receipt, the_list.PageFeedback)
@@ -7007,7 +7008,6 @@ window.fetch=(url,options)=>{
         with self.subTest(retry="the saved link names an intermediate replacement"):
             original, intermediate = self.register_picture_links("Picture", "Picture")
             intermediate_id = intermediate.split("=")[-1]
-            directory = images.images_root(root)
             item = self.add("Remove the replaced picture report")
             words = f"Check {original}"
             fields = self.fields(item, "remove", words=f"  {words}  ")
@@ -7041,7 +7041,7 @@ window.fetch=(url,options)=>{
                 _ = the_list.close(MORTY.id, item.id, "Removed by nate on the List page.",
                                    source=the_list.PAGE_SOURCE, notice=notice)
                 for link in (first, second):
-                    images.delete(root, link.split("=")[-1])
+                    shutil.rmtree(directory / link.split("=")[-1])
                 sweep()
                 saved = the_list.load(MORTY.id, item.id)
                 receipt = the_list.remove_receipt(saved, fields["request"])
@@ -7059,7 +7059,6 @@ window.fetch=(url,options)=>{
             with self.subTest(retry=chain):
                 original, replacement = self.register_picture_links(chain, chain)
                 old_id, new_id = (link.split("=")[-1] for link in (original, replacement))
-                directory = images.images_root(root)
                 item = self.add("Remove the picture report")
                 words = f"Check {original}"
                 fields = self.fields(item, "remove", words=words)
@@ -7099,10 +7098,13 @@ window.fetch=(url,options)=>{
                 notice = the_list.PageItemNotice(fields['request'], words, 'remove', 'Keep the first report.')
                 closing_words = 'Removed by nate on the List page.'
                 _ = the_list.close(MORTY.id, item.id, closing_words, source=the_list.PAGE_SOURCE, notice=notice)
-                images.delete(root, identity)
+                picture_folder = directory / identity
+                record = image_store.read_record(picture_folder)
+                image_store.write_answers(directory, image_store.new_answers(record))
+                shutil.rmtree(picture_folder)
                 sweep()
                 saved = the_list.load(MORTY.id, item.id)
-                answers, = images.images_root(root).glob(f'*{identity}.json')
+                answers, = directory.glob(f'*{identity}.json')
                 answers.unlink()
                 answers.mkdir()
                 changed = (replace(notice, form_words='Keep a different report.') if mismatch == 'form words'
