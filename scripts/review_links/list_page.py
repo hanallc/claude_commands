@@ -242,6 +242,13 @@ def show_aliases() -> dict[str, dict[str, ListChip]]:
 SHOW_ALIASES = show_aliases()
 
 
+def reply_chip(*, open_question: bool, unread_answer: bool, parked: bool) -> ListChip | None:
+    """Find the Show chip for a question from nate or its unread reply."""
+    if open_question and not parked:
+        return ListChip.ANSWERING
+    return ListChip.ANSWERED if unread_answer else None
+
+
 def list_chip(state: the_list.ItemState, *, parked: bool, unread_answer: bool = False, open_ask: bool = False,
               question: bool = False, open_followup: bool = False,
               marks: frozenset[the_list.ItemMark] = the_list.NO_ITEM_MARKS) -> ListChip:
