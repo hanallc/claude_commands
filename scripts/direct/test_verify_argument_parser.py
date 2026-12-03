@@ -52,6 +52,7 @@ class VerifyArgumentParserTests(unittest.TestCase):
     def test_gpu_test_selection_passes_precheck_in_both_list_forms(self) -> None:
         script = Path(__file__).with_name("verify.sh")
         cases = (("test,lint", "sample", "--gpu-tests", "only"),
+                 ("test,lint", "--gpu-tests", "none"),
                  ("check", "+", "test", "--gpu-tests", "none"))
         with tempfile.TemporaryDirectory() as directory:
             _ = (Path(directory) / "build_targets.conf").write_text(
@@ -157,11 +158,13 @@ printf '%s\n' "${ARGS[@]}"
             _ = (root / "build_targets.conf").write_text(
                 "gpu_test_filter=group(=gpu) | group(/^gpu-/)\ngpu_test_targets=mac natedev hana-gpu\n")
             script = test_verify_mac_arguments.NextestArgumentTests.compose_script(root,
-                "verify_option_takes_value", "read_gpu_test_options", "parse_command_arguments") + r'''
+                "verify_option_takes_value", "read_gpu_test_options", "read_gpu_test_config",
+                "parse_command_arguments") + r'''
 VERIFY_START_DIR=$1
 CMD=$2
 shift 2
 read_gpu_test_options "$CMD" "$@"
+if [[ -n "$GPU_TEST_MODE" ]]; then read_gpu_test_config "$GPU_TEST_MODE" "$GPU_TEST_PIN"; fi
 parse_command_arguments "$@"
 if [[ "$CMD" == test ]]; then
     compose_nextest_args
@@ -200,6 +203,7 @@ fi
             (("test", "--gpu-tests", "both"), value_error),
             (("check", "--gpu-tests", "only"), verb_error),
             (("check", "+", "lint", "--gpu-tests", "none"), verb_error),
+            (("test", "--gpu-tests", "only", "+", "lint", "--gpu-tests", "none"), verb_error),
             (("lint,doc", "sample", "--gpu-tests", "only"), verb_error),
             (("test,lint", "--gpu-tests", "both"), value_error),
         )

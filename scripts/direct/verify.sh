@@ -174,7 +174,7 @@
 # End help.
 #
 # Help final:
-# Usage: verify final [<package>] [--gpu-tests only|none] [--saved] [--tree <tree>]
+# Usage: verify final [<package>] [--saved] [--tree <tree>]
 #
 # Check all workspace targets, then run selected tests with nextest on natedev.
 # Add workspace.metadata.dev.features to both steps.
@@ -511,12 +511,12 @@ parse_verify_step_list() {
     done
 }
 
-# Validate GPU options before setup or the first step of a list.
+# Validate GPU arguments before reading the configuration.
 read_gpu_test_options() {
-    local verb=${1:-} pin="" saved=0 options selection
+    local verb=${1:-} saved=0
+    GPU_TEST_MODE="" GPU_TEST_PIN=""
     (( $# )) || return 0
     shift
-    GPU_TEST_MODE="" GPU_TEST_SELECTION="" GPU_TEST_TARGETS="" GPU_TEST_KEY=""
     while (( $# )); do
         case "$1" in
             --gpu-tests|--gpu-tests=*)
@@ -530,14 +530,18 @@ read_gpu_test_options() {
                 fi
                 GPU_TEST_MODE=$2
                 ;;
-            --target) pin=${2:-} ;;
-            --mac) pin=mac ;;
-            --local) pin=natedev ;;
+            --target) GPU_TEST_PIN=${2:-} ;;
+            --mac) GPU_TEST_PIN=mac ;;
+            --local) GPU_TEST_PIN=natedev ;;
             --saved) saved=1 ;;
         esac
         if (( $# >= 2 )) && verify_option_takes_value "$1"; then shift 2; else shift; fi
     done
-    [[ -n "$GPU_TEST_MODE" ]] || return 0
+    if [[ "$verb" == final && "$saved" == 0 && -z "$GPU_TEST_PIN" ]]; then GPU_TEST_PIN=natedev; fi
+}
+
+read_gpu_test_config() {
+    local mode=$1 pin=$2 options selection
     options=$(CLAUDE_PYTHON="${CLAUDE_PYTHON:-python3}" CLAUDE_DISABLE_DATACLASS_CODE_CACHE=1 \
         PYTHONDONTWRITEBYTECODE=1 "$VERIFY_START_DIR/../lib/py" -c '
 import hashlib
@@ -562,15 +566,14 @@ except (OSError, ValueError) as error:
 print(expression)
 print(hashlib.sha256(expression.encode()).hexdigest())
 print(" ".join(targets))
-' "$VERIFY_START_DIR/../lib/package_root.py" "$GPU_TEST_MODE") || exit 2
+' "$VERIFY_START_DIR/../lib/package_root.py" "$mode") || exit 2
     {
         IFS= read -r selection
         IFS= read -r GPU_TEST_KEY
         IFS= read -r GPU_TEST_TARGETS || true
     } <<< "$options"
     GPU_TEST_SELECTION="($selection)"
-    if [[ "$verb" == final && "$saved" == 0 && -z "$pin" ]]; then pin=natedev; fi
-    if [[ "$GPU_TEST_MODE" == none ]]; then
+    if [[ "$mode" == none ]]; then
         GPU_TEST_SELECTION="not $GPU_TEST_SELECTION"
     elif [[ -n "$pin" && " $GPU_TEST_TARGETS " != *" $pin "* ]]; then
         printf 'verify.sh: --gpu-tests only requires a GPU target. %q is outside gpu_test_targets.\n' "$pin" >&2
@@ -584,7 +587,7 @@ if [[ "${1:-}" == --session-dir ]]; then
 fi
 VERIFY_STEP_LENGTHS=()
 VERIFY_STEP_WORDS=()
-if [[ "${VERIFY_QUERY_ARGS[0]:-}" != *,* ]]; then
+if [[ "${VERIFY_QUERY_ARGS[0]:-}" != *,* || ${#VERIFY_QUERY_ARGS[@]} -gt 2 ]]; then
     parse_verify_step_list "${VERIFY_QUERY_ARGS[@]}"
 fi
 
@@ -609,6 +612,9 @@ VERIFY_START_DIR="$(cd -- "$VERIFY_START_DIR" && pwd -P)"
 VERIFY_VERBS=()
 VERIFY_COMMA_PACKAGE=()
 VERIFY_COMMA_GPU_ARGS=()
+GPU_TEST_MODE="" GPU_TEST_PIN=""
+GPU_TEST_SELECTION="" GPU_TEST_TARGETS="" GPU_TEST_KEY=""
+gpu_step_options=()
 if [[ "${VERIFY_QUERY_ARGS[0]:-}" == *,* ]]; then
     verify_list_verbs='test|lint|doc'
     comma_args=("${VERIFY_QUERY_ARGS[@]:1}")
@@ -646,6 +652,7 @@ elif (( ${#VERIFY_STEP_LENGTHS[@]} )); then
     offset=0
     for length in "${VERIFY_STEP_LENGTHS[@]}"; do
         read_gpu_test_options "${VERIFY_STEP_WORDS[@]:offset:length}"
+        if [[ -n "$GPU_TEST_MODE" ]]; then gpu_step_options+=("$GPU_TEST_MODE" "$GPU_TEST_PIN"); fi
         offset=$((offset + length))
     done
 else
@@ -655,6 +662,16 @@ fi
 if [[ "${VERIFY_QUERY_ARGS[0]:-}" == example-test ]]; then
     echo 'verify.sh: example-test is removed: examples carry no tests (user, 2026-10-04).' >&2
     exit 2
+fi
+
+source "$VERIFY_START_DIR/../build_hold/override_guard.sh" || exit 2
+build_override_refusal "${BASH_SOURCE[0]}" direct/verify.sh || exit 2
+if (( ${#VERIFY_STEP_LENGTHS[@]} )); then
+    for (( offset=0; offset<${#gpu_step_options[@]}; offset+=2 )); do
+        read_gpu_test_config "${gpu_step_options[offset]}" "${gpu_step_options[offset+1]}"
+    done
+elif [[ -n "$GPU_TEST_MODE" ]]; then
+    read_gpu_test_config "$GPU_TEST_MODE" "$GPU_TEST_PIN"
 fi
 VERIFY_OWNED_PIN=""
 
@@ -747,7 +764,6 @@ if [[ -n "${VERIFY_SCRIPT_PIN:-}" && "${VERIFY_SCRIPT_PIN##*/}" == verify-script
         "$VERIFY_START_DIR" == "$VERIFY_SCRIPT_PIN/scripts/direct" &&
         ( -f "$VERIFY_SCRIPT_PIN/.verify-owner" || ( "${UNIT_DETACHED_RUN:-}" == 1 && -f "$VERIFY_SCRIPT_PIN/.detached" ) ) &&
         -n "${VERIFY_SCRIPT_REPO:-}" && -n "${VERIFY_SCRIPT_COMMIT:-}" ]]; then
-    source "$VERIFY_START_DIR/../build_hold/override_guard.sh" || exit 2
     if ! build_pinned_source_matches; then
         echo 'verify.sh: the script copy source does not match its stamp' >&2
         exit 2
@@ -1094,10 +1110,6 @@ elif [[ -z "${IN_NIX_SHELL:-}" ]]; then
 fi
 unset VERIFY_NIX_ENV_REEXEC
 
-BUILD_OVERRIDE_GUARD_DIR="${BASH_SOURCE[0]%/*}"
-[[ "$BUILD_OVERRIDE_GUARD_DIR" != "${BASH_SOURCE[0]}" ]] || BUILD_OVERRIDE_GUARD_DIR=.
-source "$BUILD_OVERRIDE_GUARD_DIR/../build_hold/override_guard.sh" || exit 2
-build_override_refusal "${BASH_SOURCE[0]}" direct/verify.sh || exit 2
 BUILD_HELPER_ROOT="$(build_helper_root "${BASH_SOURCE[0]}")" || exit 2
 UNIT_ENV_SHIM="${BASH_SOURCE[0]%/*}/../lib/unit_env.sh"
 [[ ! -r "$UNIT_ENV_SHIM" ]] || source "$UNIT_ENV_SHIM"
