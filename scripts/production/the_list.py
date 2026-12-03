@@ -637,6 +637,7 @@ class Ask:
         return isinstance(self.status, AskOpen)
 
 
+LIST_POST_MAX_BYTES = 100_000
 PAGE_SOURCE = "nate via Studio"
 # Log lines saved before List 503 name the Studio by its old name. They keep that name.
 PAGE_SOURCES = (PAGE_SOURCE, "nate via List")
@@ -6273,7 +6274,7 @@ def item_description(item: ListItem) -> str:
 
 
 def _description_text(description: str) -> str:
-    text = description.strip()
+    text = description.replace("\r\n", "\n").replace("\r", "\n").strip()
     if not text:
         raise ListError("Write a description before you save it.")
     return text
@@ -8976,29 +8977,15 @@ OWNER_KINDS: tuple[staff.Kind, ...] = ("showrunner", "unit", "producer")
 OWNER_REFUSAL = "owner must name a showrunner, unit or producer staff id"
 
 
-@cache
-def _list_post_limit() -> int:
-    """Read the request size limit from the List POST guard."""
-    server = Path(__file__).resolve().parents[1] / "review_links" / "serve.py"
-    source = server.read_text(encoding="utf-8")
-    _, _, methods = source.partition("\n    def list_post(")
-    method, _, _ = methods.partition("\n    def ")
-    guard = re.search(r'if not 0 < length <= ([0-9_]+):\s+raise ValueError\("invalid List request size"\)', method)
-    if guard is None:
-        raise ListError("The List page form size limit is unavailable.")
-    return int(guard[1])
-
-
 def _check_cli_description_size(keeper: staff.StaffId, identity: str, description: str) -> None:
-    limit = _list_post_limit()
-    # Reserve space for a replacement of the same encoded size.
-    words = json.dumps([description, description], ensure_ascii=False, separators=(",", ":"))
+    words = json.dumps([description, "x"], ensure_ascii=False, separators=(",", ":"))
     body = urlencode({"keeper": keeper, "id": identity, "request": "0" * 32 + "." + "0" * 32,
                       "token": "0" * 64, "action": "edit-description", "words": words, "until": ""})
     # Count the bytes that URLSearchParams sends for a tilde or an asterisk.
     size = len(body) + 2 * (body.count("~") - body.count("%2A"))
-    if size > limit:
-        raise ListError(f"The description must leave room for an edit in the List page's {limit:,}-byte form limit.")
+    if size > LIST_POST_MAX_BYTES:
+        limit = f"{LIST_POST_MAX_BYTES:,}"
+        raise ListError(f"The description must leave room for an edit in the List page's {limit}-byte form limit.")
 
 
 def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evidence: str | None) -> ItemChanges:
@@ -9462,6 +9449,7 @@ def _cli_owner_update(args: argparse.Namespace, record: staff.StaffSnapshot, cal
     if not record_store.saved_path_exists(_store(keeper).path(identity)):
         keepers = {list_folder_identity(candidate): candidate for candidate in _list_folder_keepers(identity)}
         keeper = _single_list_folder_keeper(identity, keepers.values())
+    keeper = _index_keeper(keeper)
     _ = _update(keeper, identity, _cli_changes(args, record, None), source=caller.member.name, assigned_to=caller,
                 schedule_edits={}, delivery=DeliveryRule.FIXED, state_rules=StateRules.MODEL, members=record)
 

@@ -447,11 +447,11 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(the_list.load(destination.keeper, item.id), item)
         path = the_list.folder(destination.keeper) / f"{item.id}.md"
         before = path.read_bytes(), path.stat().st_mtime_ns
-        too_large = r"\Athe_list: The description must leave room for an edit in the List page's [\d,]+-byte form limit\.\n\Z"
+        too_large = (r"\Athe_list: The description must leave room for an edit in the List page's "
+                     rf"{the_list.LIST_POST_MAX_BYTES:,}-byte form limit\.\n\Z")
         cases = (
             ("empty", "  \n ", r"\Athe_list: Write a description before you save it\.\n\Z"),
             ("encoded text", "界" * 12_000, too_large),
-            ("encoded replacement", "é" * 9_000, too_large),
         )
         for label, description, refusal in cases:
             with self.subTest(description=label):
@@ -464,6 +464,29 @@ class TheListTests(unittest.TestCase):
         self.assertEqual((saved.description, the_list.item_description(saved)), ("A longer ask.\n\nTwo parts.",) * 2)
         self.assertEqual(the_list.load(destination.keeper, item.id), saved)
         self.assertEqual(the_list.item_description(self.add()), "")
+
+        encoded = "é" * 9_000
+        long_text = "a" * 60_000
+        editable = (
+            ("line endings", " First.\r\nSecond.\rThird. ", "First.\nSecond.\nThird."),
+            ("encoded text", encoded, encoded),
+            ("long text", long_text, long_text),
+        )
+        for label, description, expected in editable:
+            with self.subTest(editable=label):
+                item = self.add()
+                self.assertEqual(self.command("update", "--id", item.id, "--description", description, "--source", "morty"),
+                                 (0, "", ""))
+                self.assertEqual(the_list.load(MORTY.id, item.id).description, expected)
+                request = "c" * 32
+                token = list_page.signed_token(list_page.form_secret(self.root), MORTY.id, item.id, request)
+                body = urlencode({"keeper": MORTY.id, "id": item.id, "request": request + "." + "d" * 32,
+                                  "token": token, "action": "edit-description",
+                                  "words": json.dumps([expected, "x"], ensure_ascii=False, separators=(",", ":")),
+                                  "until": ""})
+                self.assertLessEqual(len(body), the_list.LIST_POST_MAX_BYTES)
+                _ = list_page.save_action(self.root, body)
+                self.assertEqual(the_list.load(MORTY.id, item.id).description, "x")
 
     def test_image_answer_retry_keeps_the_original_producer_and_a_later_state(self) -> None:
         item = self.add(changes={"producer": BOB.id, "state": the_list.ItemState.WORKING, "marks": frozenset({the_list.ItemMark.NEEDS_ME}),
@@ -2859,12 +2882,14 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(self.notices, [])
 
     def test_unit_and_showrunner_update_their_own_items_without_a_message(self) -> None:
-        cases = ((RUNNER, "unread", MORTY.id, False), (OWNER, "unread", MORTY.id, False),
-                 (RUNNER, "read", MORTY.id, False), (RUNNER, "unread", BOB.id, False),
-                 (RUNNER, "unread", BOB.id, True))
-        for owner, unread_state, keeper, folder_alias in cases:
-            with self.subTest(owner=owner.name, unread_state=unread_state, keeper=keeper, folder_alias=folder_alias):
+        cases = ((RUNNER, "unread", MORTY.id, False, False), (OWNER, "unread", MORTY.id, False, False),
+                 (RUNNER, "read", MORTY.id, False, False), (RUNNER, "unread", BOB.id, False, False),
+                 (RUNNER, "unread", BOB.id, True, False), (RUNNER, "unread", BOB.id, True, True))
+        for owner, unread_state, keeper, folder_alias, missing_producer in cases:
+            with self.subTest(owner=owner.name, unread_state=unread_state, keeper=keeper, folder_alias=folder_alias,
+                              missing_producer=missing_producer):
                 item = self.add(changes={"owner": owner.id, "producer": OTHER.id})
+                path = the_list.folder(keeper) / f"{item.id}.md"
                 if keeper != MORTY.id:
                     copy_list_item(item.id, source_keeper=MORTY.id, destination_keeper=keeper)
                     (the_list.folder(MORTY.id) / f"{item.id}.md").unlink()
@@ -2872,18 +2897,31 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 if folder_alias:
                     alias = the_list.folder(OTHER.id)
                     alias.parent.mkdir(parents=True, exist_ok=True)
-                    alias.symlink_to(the_list.folder(keeper), target_is_directory=True)
+                    if not alias.is_symlink():
+                        alias.symlink_to(the_list.folder(keeper), target_is_directory=True)
+                if missing_producer:
+                    text, removed = re.subn(r"^producer: .*\n", "", path.read_text(encoding="utf-8"),
+                                            count=1, flags=re.MULTILINE)
+                    self.assertEqual(removed, 1)
+                    _ = path.write_text(text, encoding="utf-8")
+                    item = the_list.load(keeper, item.id)
+                    self.assertEqual(item.producer, keeper)
                 if unread_state == "read":
                     item = the_list.mark_read(keeper, item.id, source="nate")
                 target = the_list.unread_update(item)
                 updated = START + timedelta(minutes=1)
-                with (patch.dict(os.environ, {"CODEX_THREAD_ID": owner.current_session}),
+                # Return the alias last so the lookup must select the physical keeper.
+                order = (patch.object(the_list, "_list_folder_keepers", return_value=iter((keeper, OTHER.id)))
+                         if missing_producer else nullcontext())
+                with (order, patch.dict(os.environ, {"CODEX_THREAD_ID": owner.current_session}),
                       patch.object(the_list, "now", return_value=updated),
                       patch.object(session_send, "send_argv") as send):
                     self.assertEqual(self.command("update", "--id", item.id, "--latest-status", "The plan is ready.",
                                                   "--next-step", "Review the plan.", "--eta", "Paused"), (0, "", ""))
                 send.assert_not_called()
                 saved = the_list.load(keeper, item.id)
+                if missing_producer:
+                    self.assertIn(f'producer: "{keeper}"\n', path.read_text(encoding="utf-8"))
                 self.assertEqual(the_list.unread_update(saved), target)
                 entry = the_list.ItemChange(updated, the_list.OwnerUpdateChange("Updated", {
                     "latest_status": "The plan is ready.", "next_step": "Review the plan.",
