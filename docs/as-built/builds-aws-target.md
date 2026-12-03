@@ -1916,13 +1916,15 @@ The ledger stores the mode, trial budget, and root size with each reservation.
 The USD6 check includes completed costs and full open reservations under the accounting lock.
 The daily and monthly limits still apply.
 A restart retains the trial ID, limit, region, and type order.
-A restart can complete a comparison from saved outcomes after the uploaded payload expires.
+A restart can complete a comparison from saved outcomes after the uploaded payload expires or cleanup removes the local inputs.
 A saved budget stop ends the trial.
 After an online run ends, the worker saves its result or error before removing the archive, closure export, source tar, and Cargo cache.
 It removes the temporary upload payload after upload, including an upload failure.
 Metadata, results, and logs remain for comparison.
 A restart uses the saved input bucket, hashes, and uploaded inputs when upload completed.
-A failure before upload requires a new preparation.
+The worker and stop cleanup retain local comparison inputs if a saved trial fails before its first upload attempt.
+They also retain the inputs while an earlier GPU booking prevents the comparison from starting.
+A failed upload requires a new preparation.
 
 Cleanup reports the last known states for each region with unconfirmed terminations.
 Cleanup stops querying AWS when less than `result_poll_s` remains before its deadline.

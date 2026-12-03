@@ -1697,6 +1697,7 @@ class FakeGpuAws:
         self.quota_reads: list[tuple[str, str]] = []
         self.missing: set[str] = set()
         self.expensive: set[str] = set()
+        self.fail_price_read = False
         self.live_prices: dict[tuple[str, str], Decimal] = {}
         self.zone_prices: dict[tuple[str, str], dict[str, Decimal]] = {}
         self.subnet_zones: dict[str, str] = {}
@@ -1806,6 +1807,9 @@ class FakeGpuAws:
             reply = {'InstanceTypeOfferings': [] if size in self.missing else [
                 {'InstanceType': size, 'Location': zone} for zone in zones]}
         elif operation == 'describe-spot-price-history':
+            if self.fail_price_read:
+                return subprocess.CompletedProcess(arguments, 1, '',
+                    'An error occurred (InternalError) when calling the DescribeSpotPriceHistory operation: fixture')
             size = arguments[arguments.index('--instance-types') + 1]
             prices = self.zone_prices.get((region, size))
             if prices is None:
@@ -4509,19 +4513,57 @@ sys.exit(status)
         self.assertEqual(trial.read_json(self.folder / 'boxes' / first / 'outcome.json')['status'], 'not offered')
 
     def test_price_above_max_is_reported_without_launch(self) -> None:
-        for expensive in (self.fake.types[:1], self.fake.types):
-            with self.subTest(expensive=expensive):
-                folder = self.folder.with_name('expensive-' + str(len(expensive)))
+        cases = (('one eligible size', self.fake.types[:1], False),
+                 ('no eligible size', self.fake.types, False),
+                 ('completion receipt write fails', self.fake.types, True))
+        for name, expensive, fail_receipt in cases:
+            with self.subTest(case=name):
+                folder = self.folder.with_name(name.replace(' ', '-'))
                 _ = shutil.copytree(self.folder, folder)
                 manifest_path = folder / 'manifest.json'
                 manifest = trial.read_json(manifest_path)
                 manifest['trial'] = folder.name
                 trial.write_json(manifest_path, manifest)
-                self.fake.expensive.update(expensive)
+                self.fake.expensive = set(expensive)
                 launch_start = len(self.fake.launches)
                 upload_start = len(self.fake.put_keys)
-                with redirect_stdout(StringIO()):
-                    self.worker.execute(folder, self.deployment)
+                receipt = folder / 'online-result.json'
+                args = [str(folder), '--directory', str(self.state), '--settings', str(self.settings)]
+                save = cloud_gate.save
+
+                def save_trial(path: Path, row: dict[str, object]) -> None:
+                    if fail_receipt and path == receipt:
+                        raise OSError('fixture completion receipt write failed')
+                    save(path, row)
+
+                def start_worker(command: Sequence[str]) -> int:
+                    self.assertIn('--worker', command)
+                    self.assertIn(str(folder), command)
+                    return 0
+
+                with (mock.patch.object(cloud_gate, 'GateWorker', return_value=self.worker.gates),
+                      mock.patch.object(trial, 'gate_deployment', return_value=self.deployment),
+                      redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors):
+                    with mock.patch.object(cloud_gate, 'save', new=save_trial):
+                        self.assertEqual(trial.online_main(['--worker', *args]), int(fail_receipt), errors.getvalue())
+                    events_before_resume = len(self.fake.events)
+                    if fail_receipt:
+                        self.assertIn('fixture completion receipt write failed', errors.getvalue())
+                        # Model the authorized removal that an older worker made after this failure.
+                        identity = trial.validate_prepared(folder).identity
+                        trial.remove_run_inputs(folder, self.fake.clock(), identity)
+                        self.assertEqual(trial.online_main(['--cleanup', *args]), 0, errors.getvalue())
+                        outcome = folder / 'boxes' / self.fake.types[-1] / 'outcome.json'
+                        saved_outcome = outcome.with_suffix('.saved')
+                        _ = outcome.rename(saved_outcome)
+                        with self.assertRaisesRegex(ValueError, 'inputs were removed before upload'):
+                            _ = trial.start_service(folder, self.state, self.settings, start_worker)
+                        _ = saved_outcome.rename(outcome)
+                        self.assertEqual(trial.start_service(folder, self.state, self.settings, start_worker), 0)
+                    if expensive == self.fake.types:
+                        self.assertEqual(trial.online_main(['--worker', *args]), 0, errors.getvalue())
+                        self.assertEqual(self.fake.events[events_before_resume:], [])
+                        self.assertEqual(trial.read_json(receipt), {'trial': folder.name, 'status': 'complete'})
                 self.assertEqual([row['InstanceType'] for row in self.fake.launches[launch_start:]],
                                  list(self.fake.types[len(expensive):]))
                 for size in expensive:
@@ -4529,9 +4571,6 @@ sys.exit(status)
                                      'price above max')
                 if expensive == self.fake.types:
                     self.assertEqual(self.fake.put_keys[upload_start:], [])
-                    events_before_resume = len(self.fake.events)
-                    self.worker.execute(folder, self.deployment)
-                    self.assertEqual(self.fake.events[events_before_resume:], [])
 
     def test_results_and_resolution_precede_next_launch(self) -> None:
         override_fixture_settings(conf.path('cloud_gate'), 'gpu_size_trial_gp3_usd_per_gib_month_by_region='
@@ -4843,31 +4882,51 @@ sys.exit(status)
         self.assertEqual([row['InstanceType'] for row in self.fake.launches], list(self.fake.types))
 
     def test_comparison_can_retry_after_a_pre_upload_booking_refusal(self) -> None:
-        now = int(self.fake.clock())
-        earlier = ledger.GateReservation('earlier-attempt', now, now + 600, Decimal('.2'), Decimal(0),
-            region=self.fake.region, instance_type=self.fake.types[0], mode='gpu-size-trial',
-            trial=ledger.GateTrialBudget('earlier-trial', Decimal('6')))
-        self.assertIsInstance(self.book.reserve_gate(self.settings, earlier), ledger.GateReserved)
-        args = [str(self.folder), '--directory', str(self.state), '--settings', str(self.settings)]
+        cases = (('earlier-booking', trial.EARLIER_GPU_BOOKING_OPEN),
+                 ('price-read', 'describe-spot-price-history: InternalError'))
+        for name, reason in cases:
+            with self.subTest(case=name):
+                folder = self.folder.with_name(name)
+                _ = shutil.copytree(self.folder, folder)
+                manifest_path = folder / 'manifest.json'
+                trial.write_json(manifest_path, {**trial.read_json(manifest_path), 'trial': folder.name})
+                now = int(self.fake.clock())
+                earlier = ledger.GateReservation('earlier-attempt', now, now + 600, Decimal('.2'), Decimal(0),
+                    region=self.fake.region, instance_type=self.fake.types[0], mode='gpu-size-trial',
+                    trial=ledger.GateTrialBudget('earlier-trial', Decimal('6')))
+                if name == 'earlier-booking':
+                    self.assertIsInstance(self.book.reserve_gate(self.settings, earlier), ledger.GateReserved)
+                else:
+                    self.fake.fail_price_read = True
+                args = [str(folder), '--directory', str(self.state), '--settings', str(self.settings)]
+                inputs = [folder / path for path in trial.RUN_INPUT_NAMES if path != 'payload.tar']
+                event_start = len(self.fake.events)
+                launch_start = len(self.fake.launches)
 
-        with (mock.patch.object(cloud_gate, 'GateWorker', return_value=self.worker.gates),
-              mock.patch.object(trial, 'gate_deployment', return_value=self.deployment),
-              redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors):
-            self.assertEqual(trial.online_main(['--worker', *args]), 1)
-            self.assertIn(trial.EARLIER_GPU_BOOKING_OPEN, errors.getvalue())
-            self.assertFalse((self.folder / 'online.json').exists())
-            self.assertFalse((self.folder / 'inputs-removed.json').exists())
-            _ = trial.validate_prepared(self.folder)
-            self.assertEqual(trial.online_main(['--cleanup', *args]), 0, errors.getvalue())
-            self.assertFalse((self.folder / 'inputs-removed.json').exists())
-            _ = trial.validate_prepared(self.folder)
-            self.assertEqual(self.fake.events, [])
+                with (mock.patch.object(cloud_gate, 'GateWorker', return_value=self.worker.gates),
+                      mock.patch.object(trial, 'gate_deployment', return_value=self.deployment),
+                      redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors):
+                    self.assertEqual(trial.online_main(['--worker', *args]), 1)
+                    self.assertIn(reason, errors.getvalue())
+                    self.assertEqual((folder / 'online.json').exists(), name == 'price-read')
+                    self.assertFalse((folder / 'inputs-removed.json').exists())
+                    self.assertTrue(all(path.exists() for path in inputs))
+                    _ = trial.validate_prepared(folder)
+                    self.assertEqual(trial.online_main(['--cleanup', *args]), 0, errors.getvalue())
+                    self.assertFalse((folder / 'inputs-removed.json').exists())
+                    self.assertTrue(all(path.exists() for path in inputs))
+                    _ = trial.validate_prepared(folder)
+                    if name == 'earlier-booking':
+                        self.assertEqual(self.fake.events[event_start:], [])
+                        self.book.resolve_gate(earlier.attempt, ledger.GateAbsent(int(self.fake.clock())))
+                    else:
+                        self.assertNotIn('put-object', self.fake.events[event_start:])
+                        self.fake.fail_price_read = False
+                    self.assertEqual(trial.online_main(['--worker', *args]), 0, errors.getvalue())
 
-            self.book.resolve_gate(earlier.attempt, ledger.GateAbsent(int(self.fake.clock())))
-            self.assertEqual(trial.online_main(['--worker', *args]), 0, errors.getvalue())
-
-        self.assertEqual([row['InstanceType'] for row in self.fake.launches], list(self.fake.types))
-        self.assertTrue((self.folder / 'inputs-removed.json').is_file())
+                self.assertEqual([row['InstanceType'] for row in self.fake.launches[launch_start:]],
+                                 list(self.fake.types))
+                self.assertTrue((folder / 'inputs-removed.json').is_file())
 
     def test_comparison_recovers_its_box_before_waiting_for_another_trial(self) -> None:
         self.fake.fail_result = True

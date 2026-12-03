@@ -671,14 +671,26 @@ def cleanup_trial_id(folder: Path) -> str:
     return trial_id
 
 
-def keep_comparison_inputs(folder: Path, mode: HanaGpuRequest | GpuSizeComparison) -> bool:
-    if not isinstance(mode, GpuSizeComparison):
+def has_terminal_trial_receipt(folder: Path, mode: HanaGpuRequest | GpuSizeComparison) -> bool:
+    receipt = folder / 'online-result.json'
+    if not receipt.exists():
         return False
-    error = folder / 'run-error.json'
-    if not error.is_file() or read_json(error).get('reason') != EARLIER_GPU_BOOKING_OPEN:
+    status = read_json(receipt).get('status')
+    if isinstance(mode, GpuSizeComparison):
+        return status in ('complete', 'budget stop')
+    return status != 'cleanup pending'
+
+
+def keep_comparison_inputs(folder: Path, mode: HanaGpuRequest | GpuSizeComparison) -> bool:
+    if not isinstance(mode, GpuSizeComparison) or has_terminal_trial_receipt(folder, mode):
         return False
     online = folder / 'online.json'
-    return not online.exists() or read_json(online).get('uploaded') is not True
+    if online.exists():
+        record = read_json(online)
+        # Older workers saved the bucket when they began the upload step.
+        return record.get('uploaded') is not True and record.get('upload_started', 'bucket' in record) is False
+    error = folder / 'run-error.json'
+    return error.is_file() and read_json(error).get('reason') == EARLIER_GPU_BOOKING_OPEN
 
 
 def manifest_file_version(status: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -1450,12 +1462,13 @@ def validate_prepared(folder: Path, *, allow_removed_before_upload: bool = False
     encoded = json.dumps(manifest, sort_keys=True).encode()
     identity = ValidatedManifestIdentity(ledger.text(manifest, 'trial'), hashlib.sha256(encoded).hexdigest(), version)
     cleanup_started = has_cleanup_authorization(folder, identity) or completed
-    uploaded = (cleanup_started and (folder / 'online.json').exists()
-                and read_json(folder / 'online.json').get('uploaded') is True)
-    online_result = folder / 'online-result.json'
-    comparison_complete = (isinstance(mode, GpuSizeComparison) and cleanup_started and not uploaded
-                           and online_result.is_file()
-                           and read_json(online_result) == {'trial': identity.trial_id, 'status': 'complete'})
+    online_path = folder / 'online.json'
+    allow_missing_run_inputs = allow_removed_before_upload
+    if cleanup_started and not allow_missing_run_inputs and online_path.exists():
+        online = read_json(online_path)
+        allow_missing_run_inputs = (online.get('uploaded') is True or (
+            isinstance(mode, GpuSizeComparison) and online.get('trial') == identity.trial_id
+            and comparison_has_all_outcomes(folder, online)))
     for name, checksum in mapping(manifest['sha256']).items():
         if Path(name).name != name:
             raise ValueError('The manifest contains an invalid artifact name')
@@ -1463,7 +1476,7 @@ def validate_prepared(folder: Path, *, allow_removed_before_upload: bool = False
             actual = digest(folder / name)
         except FileNotFoundError as error:
             if cleanup_started and name in RUN_INPUT_NAMES:
-                if not (uploaded or comparison_complete or allow_removed_before_upload):
+                if not allow_missing_run_inputs:
                     raise ValueError('The trial inputs were removed before upload; prepare another trial') from error
                 continue
             report_kept_run_inputs(folder, str(error))
@@ -2325,6 +2338,18 @@ def gpu_box(folder: Path, trial_id: str, size: str, attempt: str) -> Path:
     return box / attempt
 
 
+def comparison_has_all_outcomes(folder: Path, online: dict[str, object]) -> bool:
+    trial_id = ledger.text(online, 'trial')
+    sizes = string_list(online.get('types', []))
+    for size in sizes:
+        box = gpu_box(folder, trial_id, size, online_gpu_attempt_id(online, size))
+        try:
+            _ = ledger.text(read_json(box / 'outcome.json'), 'status')
+        except FileNotFoundError:
+            return False
+    return bool(sizes)
+
+
 def save_online_trial(path: Path, online: dict[str, object]) -> None:
     cloud_gate.save(path, online)
 
@@ -3151,8 +3176,7 @@ class GpuTrialWorker:
             regional = assigned and uses_regional_gpu_claim(trial_id)
             require_cleanup_trial(folder, trial_id)
             try:
-                receipt = folder / 'online-result.json'
-                if not regional and (not receipt.exists() or read_json(receipt).get('status') == 'cleanup pending'):
+                if not regional and not has_terminal_trial_receipt(folder, mode):
                     if (isinstance(mode, GpuSizeComparison) and (folder / 'online.json').is_file()
                             and self.open_trial_bookings(trial_id)):
                         with control_lock(lock_directory):
@@ -3228,8 +3252,7 @@ class GpuTrialWorker:
                       'prices': {key: str(value) for key, value in limits.spot_max_usd_per_hour.items()}}
             if isinstance(mode, GpuSizeComparison):
                 cloud_gate.save(path, online)
-        receipt = folder / 'online-result.json'
-        if receipt.exists() and read_json(receipt).get('status') != 'cleanup pending':
+        if has_terminal_trial_receipt(folder, mode):
             return
 
         trial_id = ledger.text(online, 'trial')
@@ -3391,8 +3414,10 @@ class GpuTrialWorker:
                         online.update(bucket=bucket.name, bucket_region=bucket.region,
                                       result_bucket=home.name, result_bucket_region=home.region)
                 _ = online.setdefault('bucket_region', home.region)
-                save_online_trial(path, online)
                 self.gates.charges()
+                if isinstance(mode, GpuSizeComparison):
+                    online['upload_started'] = True
+                save_online_trial(path, online)
                 self.artifacts(folder, online)
                 inputs_ready = True
             self.gates.charges()
