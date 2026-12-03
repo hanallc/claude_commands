@@ -3134,6 +3134,14 @@ class ImagesServerTests(ImagesFixture):
         identity = self.register()["id"]
         marker = f'data-image="{identity}"'.encode()
         token = images.request_token(images.console_token(self.root), identity)
+        replay_finished = threading.Event()
+        do_post = serve.ReviewLinksHandler.do_POST
+
+        def finish_replay(handler: serve.ReviewLinksHandler) -> None:
+            do_post(handler)
+            if handler.path == images.PAGE_PATH and handler.headers.get(send_hold.REPLAY_HEADER) == "1":
+                replay_finished.set()
+
         for action in ("undo", "send"):
             with self.subTest(action=action):
                 body = urlencode({"image": identity, "token": token, "action": "approved"})
@@ -3141,10 +3149,15 @@ class ImagesServerTests(ImagesFixture):
                 self.assertEqual(status, 202)
                 hold = cast(send_hold.HeldFields, json.loads(reply))["hold"]
                 self.assertNotIn(marker, self.http("GET", images.PAGE_PATH)[2])
-                with patch.object(change_page, "send_message", side_effect=RuntimeError("owner offline")):
+                with (patch.object(change_page, "send_message", side_effect=RuntimeError("owner offline")),
+                      patch.object(serve.ReviewLinksHandler, "do_POST", finish_replay)):
                     self.assertEqual(self.http("POST", f"{send_hold.HOLD_PATH}/{hold}/{action}")[0], 200)
                     if action == "send":
-                        self.assertEqual(self.http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 503)
+                        status, _, reply = self.http("GET", f"{send_hold.HOLD_PATH}/{hold}")
+                        self.assertEqual(status, 503, reply)
+                        self.assertIn(b"owner offline", reply)
+                        # The result can arrive before the handler releases the card.
+                        self.assertTrue(replay_finished.wait(TEST_HANG_GUARD_SECS), "The replay handler did not finish.")
                 self.assertIn(marker, self.http("GET", images.PAGE_PATH)[2])
 
     def test_replay_timeout_keeps_the_image_hidden_until_the_handler_finishes(self) -> None:
