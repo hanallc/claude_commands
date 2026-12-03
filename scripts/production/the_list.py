@@ -5204,9 +5204,12 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             keep_reply_update = (not reads_question and question_move is not QuestionMove.MAKE_WORK_ITEM
                                  and isinstance(item.question_kind, QuestionItemKind)
                                  and bool(unread_answer_ids(item)))
-            keep_unread = (tags_only or type_only or isinstance(event, OwnerUpdateChange)
-                           or keep_reply_update and not stays_unread)
-            unread_since = item.unread_since if keep_unread else moment if stays_unread else NoTimestamp.UNSET
+            closed_unlink = (item.state is ItemState.CLOSED and isinstance(event, ReviewLinksChanged)
+                             and event.action == "Unlinked reviews")
+            preserve_unread = (tags_only or type_only or closed_unlink or isinstance(event, OwnerUpdateChange)
+                               or keep_reply_update and not stays_unread)
+            unread_since = (item.unread_since if preserve_unread
+                            else moment if stays_unread else NoTimestamp.UNSET)
             changed = replace(changed, updated=moment, unread_since=unread_since)
             if (isinstance(event, FieldChange) and event.action == "Updated"
                     and event.fields.get("state") == ItemState.DELIVERED
@@ -7356,10 +7359,22 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
 
 def unlink(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source: str) -> ListItem:
     """Remove review keys while retaining the order of the other keys."""
+    return _unlink_reviews(keeper, identity, reviews, source=source, open_only=False)
+
+
+def _require_open_for_shown_unlink(item: ListItem) -> None:
+    if item.state is ItemState.CLOSED:
+        raise ListError(f"{item.id}: reopen the Closed item before changing it. "
+                        + "Use --review-key to remove a review link.")
+
+
+def _unlink_reviews(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source: str,
+                    open_only: bool) -> ListItem:
     chosen = tuple(dict.fromkeys(reviews))
     _validate_review_keys(chosen)
     def edit(item: ListItem, _: datetime) -> ListItem:
-        _open(item)
+        if open_only:
+            _require_open_for_shown_unlink(item)
         return replace(item, reviews=tuple(review for review in item.reviews if review not in chosen))
     with record_store.list_destination_lock():
         return _change(keeper, identity, edit, ReviewLinksChanged("Unlinked reviews", chosen), source).item
@@ -9545,7 +9560,8 @@ def _parser(prog: str) -> argparse.ArgumentParser:
         if name in ("link", "unlink"):
             _ = command.add_argument("id")
             _ = command.add_argument("--review", dest="reviews", action="append", type=ReviewByShownId, default=[])
-            _ = command.add_argument("--review-key", dest="reviews", action="append", type=ReviewByKey, default=[])
+            _ = command.add_argument("--review-key", dest="reviews", action="append", type=ReviewByKey, default=[],
+                                     help="use exact keys to remove links from a Closed item" if name == "unlink" else None)
         elif name not in ("add", "list", "clean-evidence"):
             _ = command.add_argument("--id", required=True)
         if name in ("update", "deliver", "not-fixed"):
@@ -9883,11 +9899,15 @@ def main(argv: list[str] | None = None) -> int:
             identity = cast(str, args.id)
             selections = cast(list[ReviewByShownId | ReviewByKey], args.reviews)
             current = load(keeper, identity)
-            _open(current)
+            uses_shown_id = any(isinstance(selection, ReviewByShownId) for selection in selections)
+            if name == "link":
+                _open(current)
+            elif uses_shown_id:
+                _require_open_for_shown_unlink(current)
             from scripts.review_links import review_items, review_link
 
-            needs_read = any(isinstance(selection, ReviewByShownId)
-                             or (name == "link" and selection.value not in current.reviews) for selection in selections)
+            needs_read = uses_shown_id or (name == "link" and any(selection.value not in current.reviews
+                                                                 for selection in selections))
             known = ({item.key: item for item in review_items.read(review_link.review_root(), members=record)}
                      if needs_read else {})
             resolved: list[str] = []
@@ -9901,11 +9921,18 @@ def main(argv: list[str] | None = None) -> int:
                 if len(matches) > 1:
                     choices = ", ".join(f"{item.key} ({item.type.value})" for item in matches)
                     raise ListError(f"ambiguous review id: {selection.value}; {choices}")
-                if not matches and name == "link":
-                    raise ListError("unknown review id: " + selection.value)
-                resolved.extend(item.key for item in matches)
-            edit_reviews = link if name == "link" else unlink
-            _ = edit_reviews(keeper, identity, resolved, source=source)
+                if not matches:
+                    hint = (f"; use --review-key {selection.value}"
+                            if name == "unlink" and selection.value in current.reviews else "")
+                    raise ListError(f"unknown review id: {selection.value}{hint}")
+                match, = matches
+                if name == "unlink" and match.key not in current.reviews:
+                    raise ListError(f"review id is not linked to this item: {selection.value}")
+                resolved.append(match.key)
+            if name == "link":
+                _ = link(keeper, identity, resolved, source=source)
+            else:
+                _ = _unlink_reviews(keeper, identity, resolved, source=source, open_only=uses_shown_id)
         elif name == "add":
             changes = _resolve_unit_change(_cli_changes(args, record, add_evidence), record)
             if changes.get("state") is ItemState.DELIVERED:
