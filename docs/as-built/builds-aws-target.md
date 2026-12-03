@@ -1898,8 +1898,9 @@ The service uses no new signal handler.
 
 `gpu_size_trial_root_gib=100` is an estimated disk requirement.
 It includes the GPU driver, runtime, archive extraction, and two test runs.
-The service reserves the configured maximum compute cost plus `gpu_size_trial_box_extra_usd` for each box.
-The default extra is USD0.05.
+The service reserves compute at the type's maximum Spot price for the booked lifetime.
+The booking includes the estimated S3 LIST, root disk, and IPv4 costs in the selected region.
+Regions that meet the offer rules remain eligible regardless of these estimated costs.
 
 
 ### Hana setup configuration

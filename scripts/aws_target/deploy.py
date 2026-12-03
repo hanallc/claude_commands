@@ -7,7 +7,6 @@ except FileNotFoundError:
     pass
 
 import argparse
-import base64
 from collections import Counter
 from configparser import ConfigParser
 import csv
@@ -3219,7 +3218,7 @@ class Deployment:
                 return ScalerProbeUnverified(gate_probe.ProbeReason.NO_OFFERED_SUBNET)
             launch = gpu_size_trial.GpuSpotLaunch(deployment_id, nonce, f'{nonce}-{size}', size, caps[size],
                 now + 60 * values.whole('hana_gpu_lifetime_minutes'), values.whole('gpu_size_trial_root_gib'),
-                base64.b64encode(b'#!/bin/sh\nexit 0\n').decode())
+                '#!/bin/sh\nexit 0\n')
             arguments = json.dumps(launch.arguments(home, subnet, settings.root_device_name, spending))
             remaining = deadline - time.monotonic()
             timeout = min(api.timeout_s, remaining) if remaining > 0 else api.timeout_s
