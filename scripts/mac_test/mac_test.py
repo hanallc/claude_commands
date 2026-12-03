@@ -2867,24 +2867,22 @@ def release_exact_claims(
         saved = claim_state.saved_mac_repository(record)
         origin = record.get("mac_watch_origin")
         stop_mac_groups = paths.platform == "macos" and isinstance(remote_work, EndStoppedWork)
-        root = MacMirrorRoot(origin["mirror_root"]) if origin is not None else None
         with ExitStack() as cleanup:
             if stop_mac_groups and "remote_host" in record:
                 from scripts.copies import copies
                 from scripts.mac_test import offload
 
                 try:
-                    cleanup.enter_context(offload.mac_cleanup_lease(saved, record["remote_host"], paths.target,
-                                                                   mirror_root=root))
+                    cleanup.enter_context(offload.mac_cleanup_lease(
+                        saved, record["remote_host"], paths.target,
+                        mirror_root=MacMirrorRoot(origin["mirror_root"]) if origin is not None else None))
                 except copies.BusyRemoteMirror:
                     return ClaimReleaseRefused("the cleanup lease is busy")
                 except copies.CopyError as error:
                     return ClaimReleaseRefused(f"the cleanup lease is unavailable: {error}")
             pending = claim_state.claim_pending_start(paths, path, record)
             fence_pending = pending.exists()
-            count_legacy = (paths.platform == "macos" and isinstance(saved, claim_state.NoSavedMacRepository)
-                            and isinstance(remote_work, EndStoppedWork))
-            if "remote_host" in record and (fence_pending or count_legacy or watched_claim is not None):
+            if "remote_host" in record and (fence_pending or stop_mac_groups or watched_claim is not None):
                 # Only remote work loads offload, so a local release starts light.
                 from scripts.mac_test import eligibility, offload
 
@@ -2901,8 +2899,10 @@ def release_exact_claims(
                     if stop_mac_groups:
                         fence = (offload.start_fence_relative(identity, paths.target, scope_key=scope_key)
                                  .with_suffix(".lock") if fence_pending else None)
-                        command = offload.leftover_check_script(offload.mac_cleanup_scope(saved), paths.target, 1,
-                                                                fence=fence, stop_fence_groups=True, mirror_root=root)
+                        command = offload.leftover_check_script(
+                            offload.mac_cleanup_scope(saved), paths.target, 1, fence=fence,
+                            observe=offload.LeftoverCheckMode.STOP_FENCE_GROUPS,
+                            mirror_root=MacMirrorRoot(origin["mirror_root"]) if origin is not None else None)
                     else:
                         _, slot = claim_state.legacy_linux_claim_name(path)
                         command = offload.leftover_check_script(remote_work.repository, paths.target, slot)
@@ -2923,10 +2923,23 @@ def release_exact_claims(
                     if isinstance(remote_work, EndStoppedWork):
                         # The suffix preserves the final newline in command substitution.
                         command = "leftover_reply=$(\n(\n" + command + ") && printf .\n) || exit $?\n"
+                    if stop_mac_groups:
+                        command += 'if [ "$leftover_reply" = "$(printf \'leftovers=0\\nrc=0\\n.\')" ]; then\n'
                     command += offload.start_fence_command(identity, paths.target, settle=True, scope_key=scope_key,
                                                          report_holders=paths.platform == "macos") + "\n"
+                    if stop_mac_groups:
+                        command += "fi\n"
                     if isinstance(remote_work, EndStoppedWork):
                         command += 'printf \'%s\' "${leftover_reply%.}"\n'
+                if stop_mac_groups and origin is not None:
+                    check_mac = offload.MAC_MACHINE_ID_PROGRAM + '''import sys
+actual = mac_machine_id(float(sys.argv[2]))
+if actual != sys.argv[1]:
+    sys.exit("the Mac identity changed" if actual else "the Mac identity is unavailable")
+'''
+                    guard = shlex.join(["python3", "-c", check_mac, origin["machine_id"],
+                                        str(connection.leftover_timeout_s)])
+                    command = guard + " || exit $?\n" + command
                 if watched_claim is None and isinstance(remote_work, KeepRemoteWork):
                     # This status confirms fence settlement. It does not count processes.
                     command += "printf 'leftovers=0\\nrc=0\\n'\n"
@@ -2954,7 +2967,9 @@ def release_exact_claims(
                             identity_reply + machine_id, f"dispatch_start_settled={key}", *receipt]:
                         return ClaimReleaseRefused(watched_mirror_refusal(record, identity, observed),
                                                    fence_holders=held_fence_holders(identity, observed.output))
-                elif fence_pending:
+                elif stop_mac_groups and isinstance(observed.result, offload.LeftoverCheckFailed):
+                    return ClaimReleaseRefused(observed.result.reason)
+                elif fence_pending and (not stop_mac_groups or isinstance(observed.result, offload.LeftoversEnded)):
                     reason = offload.start_fence_reason(identity, observed.output)
                     if reason is not None:
                         return ClaimReleaseRefused(reason)

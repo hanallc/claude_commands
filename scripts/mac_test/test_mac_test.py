@@ -4184,12 +4184,30 @@ printf 'p%s\0csettler\0\np2345\0ccargo helper\0\np3456\0crustc\0\n' "$PPID"
                     self.assertEqual(stderr.getvalue(), f"cannot release: the remote start fence {reason}\n")
 
     def test_stopped_copy_signals_only_the_start_fence_process_groups(self) -> None:
+        self.check_stopped_copy_groups(expected=["2344 SIGTERM", "2344 SIGKILL"])
+
+    def test_stopped_copy_kills_the_group_after_term_ends_the_fence_holders(self) -> None:
+        self.check_stopped_copy_groups(expected=["2344 SIGTERM", "2344 SIGKILL"], holders_end_on_term=True)
+
+    def test_stopped_copy_does_not_signal_a_pid_that_lost_the_fence(self) -> None:
+        self.check_stopped_copy_groups(expected=["2344 SIGTERM", "2344 SIGKILL"], pid_loses_fence=True)
+
+    def test_stopped_copy_refuses_a_different_mac_before_signalling(self) -> None:
+        self.check_stopped_copy_groups(expected=[], replacement_mac=True)
+
+    def check_stopped_copy_groups(self, *, expected: list[str], holders_end_on_term: bool = False,
+                                  pid_loses_fence: bool = False, replacement_mac: bool = False) -> None:
         from scripts.copies import copies
         from scripts.mac_test import eligibility, offload
         from scripts.mac_test.offload_test_commands import write_shell
 
         saved = claim_state.CleanupOnlyMacRepository("repo-key", "alpha", "alpha.json", "alpha").for_remote_claim()
         record = self.write_claim(mac_repository=saved.record(), repo_name=saved.mirror_name, repo_key=saved.key)
+        if replacement_mac:
+            record["mac_watch_origin"] = {"mirror_root": self.original_root, "machine_id": self.machine_id}
+            _ = self.paths.run.write_text(json.dumps(record))
+            _ = write_shell(self.root / "ioreg", """printf '%s\n' '"IOPlatformUUID" = "11111111-2222-3333-4444-666666666666"'
+""")
         self.paths.claims.mkdir()
         claim_path = self.paths.run.rename(self.paths.claims / saved.claim_file)
         identity = claim_state.ClaimIdentity(cast(str, record["claim_id"]), cast(str, record["episode"]),
@@ -4201,6 +4219,9 @@ printf 'p%s\0csettler\0\np2345\0ccargo helper\0\np3456\0crustc\0\n' "$PPID"
         lock = self.root / offload.start_fence_relative(identity, self.paths.target, scope_key=scope_key).with_suffix(".lock")
         lock.parent.mkdir(parents=True)
         lock.touch()
+        member = self.root / "group-member"
+        if holders_end_on_term:
+            member.touch()
         write_shell(self.root / "lsof", r'''
 if [[ ${!#} == "$FENCE_FILE" ]]; then
     case " $* " in
@@ -4209,24 +4230,32 @@ if [[ ${!#} == "$FENCE_FILE" ]]; then
     esac
     printf 'p%s\0cselector\0\np%s\0clsof\0\n' "$PPID" "$$"
     [[ ! -e ended ]] || exit 0
-    printf 'p2345\0cworker\0\np2346\0cchild\0\n'
+    if [[ ! -e gone ]]; then
+        printf 'p2345\0cworker\0\n'
+    fi
+    printf 'p2346\0cchild\0\n'
 else
     [[ ${!#} == -Fpn ]] || exit 2
     printf 'p3456\nn/elsewhere\n'
 fi
 ''')
-        write_shell(self.root / "pgrep", 'printf "4567\\n"\n')
-        python = '''import os, pathlib, signal, sys, time
+        write_shell(self.root / "pgrep", 'exit 1\n' if replacement_mac else 'printf "4567\\n"\n')
+        python = f'''import os, pathlib, signal, sys, time
 
 def group_of(pid):
     assert pid in (2345, 2346), pid
+    if {pid_loses_fence!r} and pid == 2345:
+        pathlib.Path("gone").touch()
+        return 2348
     return 2344
 
 def signal_group(group, number):
     with open("groups", "a") as log:
         print(group, signal.Signals(number).name, file=log)
-    if number == signal.SIGKILL:
+    if number == signal.SIGKILL or {holders_end_on_term!r}:
         pathlib.Path("ended").touch()
+    if number == signal.SIGKILL and {holders_end_on_term!r}:
+        pathlib.Path("group-member").unlink()
 
 os.getpgid = group_of
 os.killpg = signal_group
@@ -4254,12 +4283,17 @@ exec(program)
             answer = mac_test.release_exact_claims(self.paths, cast(int, record["pid"]), identity, "",
                                                    remote_work=stopped)
         groups = self.root / "groups"
-        self.assertTrue(groups.exists(), "the stopped copy did not signal its fence process groups")
-        self.assertEqual(groups.read_text().splitlines(), ["2344 SIGTERM", "2344 SIGKILL"])
+        self.assertEqual(groups.read_text().splitlines() if groups.exists() else [], expected)
+        self.assertFalse(member.exists())
         self.assertFalse((self.root / "signals").exists())
-        self.assertIn("leftovers=1\n", results[0].stdout)
-        self.assertEqual(answer, mac_test.ClaimReleaseRefused("the remote work of the claim has not ended"))
+        if replacement_mac:
+            self.assertEqual(answer, mac_test.ClaimReleaseRefused("the Mac identity changed"))
+            self.assertTrue(lock.exists())
+        else:
+            self.assertIn("leftovers=1\n", results[0].stdout)
+            self.assertEqual(answer, mac_test.ClaimReleaseRefused("the remote work of the claim has not ended"))
         self.assertEqual(json.loads(claim_path.read_text()), record)
+        self.assertTrue(lock.exists(), "the refused release removed the start fence")
         self.assertTrue(pending.exists())
 
     def test_stopped_holder_release_ends_remote_work_before_the_fence_settles(self) -> None:
@@ -4269,8 +4303,8 @@ exec(program)
 
         _ = self.enterContext(mock.patch.object(copies, "remote_registry", return_value=self.root / "mirror-registry"))
         # A copy stopped before its final status leaves remote work and a held start fence.
-        for leftovers, released in ((0, True), (1, False)):
-            with self.subTest(leftovers=leftovers):
+        for leftovers, held in ((0, False), (1, False), (0, True)):
+            with self.subTest(leftovers=leftovers, held=held):
                 record = self.write_claim()
                 identity = claim_state.ClaimIdentity(cast(str, record["claim_id"]), cast(str, record["episode"]),
                                                      cast(str, record["attempt"]))
@@ -4292,12 +4326,12 @@ exec(program)
                 self.assertTrue(pending.exists())
 
                 def end_work(repository: offload.MirrorScope, target: str, slot: int, *,
-                             fence: Path, stop_fence_groups: bool, mirror_root: MacMirrorRoot | None) -> str:
+                             fence: Path, observe: offload.LeftoverCheckMode, mirror_root: MacMirrorRoot | None) -> str:
                     self.assertEqual((repository, target, slot), (offload.ALL_MIRRORS, self.paths.target, 1))
                     self.assertEqual(self.root / fence, fence_directory / (pending.name + ".lock"))
-                    self.assertTrue(stop_fence_groups)
+                    self.assertIs(observe, offload.LeftoverCheckMode.STOP_FENCE_GROUPS)
                     self.assertIsNone(mirror_root)
-                    return f"echo ended-work; printf 'leftovers={leftovers}\\nrc=0\\n'"
+                    return f"# ended-work\nprintf 'leftovers={leftovers}\\nrc=0\\n'"
 
                 def remote(arguments: list[str], **options: object) -> subprocess.CompletedProcess[str]:
                     del options
@@ -4305,23 +4339,34 @@ exec(program)
                     scripts.append(arguments[-1])
                     return self.run_private_shell(arguments[-1], self.root)
 
-                with mock.patch.object(offload, "leftover_check_script", side_effect=end_work), \
+                fence = fence_directory / (pending.name + ".lock")
+                with fence.open("r") as lock, \
+                     mock.patch.object(offload, "leftover_check_script", side_effect=end_work), \
                      mock.patch.object(process_identity, "process_start", return_value=process_identity.Gone()), \
                      mock.patch.object(subprocess, "run", side_effect=remote), \
                      mock.patch.object(mac_test, "start_watcher"):
+                    if held:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     answer = mac_test.release_exact_claims(self.paths, cast(int, record["pid"]), identity, "",
                                                           remote_work=stopped)
                 self.assertEqual(len(scripts), 1)
                 self.assertLess(scripts[0].index("ended-work"), scripts[0].index("dispatch_start_settled"))
-                if released:
+                if not leftovers and not held:
                     self.assertEqual(answer, mac_test.ClaimsReleased(1, ()))
                     self.assertFalse(self.paths.run.exists())
                     self.assertFalse(pending.exists())
                     self.assertEqual(list(fence_directory.iterdir()), [])
                 else:
-                    self.assertEqual(answer, mac_test.ClaimReleaseRefused("the remote work of the claim has not ended"))
+                    if held:
+                        self.assertIsInstance(answer, mac_test.ClaimReleaseRefused)
+                        assert isinstance(answer, mac_test.ClaimReleaseRefused)
+                        self.assertIn("the remote start fence is held", answer.reason)
+                    else:
+                        self.assertEqual(answer, mac_test.ClaimReleaseRefused("the remote work of the claim has not ended"))
                     self.assertEqual(self.read_claim(), record)
                     self.assertTrue(pending.exists())
+                    self.assertTrue(fence.exists())
+                    fence.unlink()
                     pending.unlink()
                     self.paths.run.unlink()
 
@@ -4340,7 +4385,7 @@ exec(program)
                 mock.patch.object(offload, "leftover_check_script", return_value="count all mirrors") as check:
             result = mac_test.release_exact_claims(self.paths, cast(int, record["pid"]), identity, "", remote_work=stopped)
         check.assert_called_once_with(offload.ALL_MIRRORS, self.paths.target, 1,
-                                      fence=None, stop_fence_groups=True, mirror_root=None)
+                                      fence=None, observe=offload.LeftoverCheckMode.STOP_FENCE_GROUPS, mirror_root=None)
         self.assertEqual(result, mac_test.ClaimReleaseRefused("the remote work of the claim has not ended"))
         self.assertEqual(self.read_claim(), record)
 

@@ -650,28 +650,34 @@ STOP_FENCE_GROUPS_PROGRAM = FENCE_HOLDER_PROGRAM + '''import pathlib, signal, sy
 
 path = pathlib.Path.home() / bytes.fromhex(sys.argv[1]).decode()
 
-def signal_groups(number):
-    groups = set()
+def confirmed_groups():
+    candidates = {}
     for pid in fence_holders(path):
         try:
-            group = os.getpgid(int(pid))
+            candidates[pid] = os.getpgid(int(pid))
         except ProcessLookupError:
             continue
-        if group <= 1 or group == os.getpgrp():
-            raise OSError("the start fence holder has no separate process group")
-        groups.add(group)
+    if not candidates:
+        return set()
+    groups = {candidates[pid] for pid in fence_holders(path) if pid in candidates}
+    if any(group <= 1 or group == os.getpgrp() for group in groups):
+        raise OSError("the start fence holder has no separate process group")
+    return groups
+
+def signal_groups(groups, number):
     for group in groups:
         try:
             os.killpg(group, number)
         except ProcessLookupError:
             continue
-    return bool(groups)
 
 try:
-    if signal_groups(signal.SIGTERM):
+    groups = confirmed_groups()
+    if groups:
+        signal_groups(groups, signal.SIGTERM)
         time.sleep(1)
-        if signal_groups(signal.SIGKILL):
-            time.sleep(1)
+        signal_groups(groups, signal.SIGKILL)
+        time.sleep(1)
 except OSError as error:
     sys.exit(str(error))
 '''
@@ -3805,14 +3811,24 @@ def recover_idle_fixed_offload_folder(checkout: Path, target: str) -> bool:
                                         recovery=ReclaimIdleFixedFolder(checkout)) == 0
 
 
+class LeftoverCheckMode(Enum):
+    OBSERVE = "observe"
+    SIGNAL_MIRROR_PROCESSES = "signal-mirror-processes"
+    STOP_FENCE_GROUPS = "stop-fence-groups"
+
+
 def leftover_check_script(repository: MirrorScope, target: str = "mac", slot: int = 1, *,
-                           fence: Path | None = None, observe: bool = False,
-                           stop_fence_groups: bool = False,
+                           fence: Path | None = None,
+                           observe: bool | LeftoverCheckMode = LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES,
                           mirror_root: MacMirrorRoot | None = None, saved_folder: SavedOffloadFolder | NoFixedOffloadFolder = NO_FIXED_OFFLOAD_FOLDER) -> str:
+    # Accept the existing observation option at the call boundary.
+    mode = observe
+    if isinstance(observe, bool):
+        mode = LeftoverCheckMode.OBSERVE if observe else LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES
     checks = ""
     if isinstance(saved_folder, NoFixedOffloadFolder) and fence is not None:
         saved_folder = SavedOffloadFolder(fence.with_suffix(".folder"))
-    may_signal = not observe and not stop_fence_groups
+    may_signal = mode is LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES
     if may_signal and isinstance(saved_folder, SavedOffloadFolder):
         pending = claim_state.state_paths(target).directory / "pending-starts" / saved_folder.path.stem
         may_signal = not mirror_observation_required(pending)
@@ -3856,12 +3872,12 @@ except (OSError, ValueError) as error:
 sys.exit(status)
 """
         path = remote_home_path(str(saved_folder.path))
-        recovery = SavedFolderRecovery.OBSERVE if observe else SavedFolderRecovery.CLEAR
+        recovery = SavedFolderRecovery.OBSERVE if mode is LeftoverCheckMode.OBSERVE else SavedFolderRecovery.CLEAR
         arguments = shlex.join([checks, recovery.value])
         script = (f"if [ -e {path} ] || [ -L {path} ]; then\n"
                   + f'    "$HOME/.claude/scripts/lib/py" -c {shlex.quote(program)} {path} {arguments} || exit $?\n'
                   + "else\n" + script + "fi\n")
-    if stop_fence_groups and fence is not None:
+    if mode is LeftoverCheckMode.STOP_FENCE_GROUPS and fence is not None:
         stop = shlex.join(["python3", "-c", STOP_FENCE_GROUPS_PROGRAM, str(fence).encode().hex()])
         script = stop + " || exit 1\n" + script
     return script

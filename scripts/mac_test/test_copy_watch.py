@@ -367,6 +367,37 @@ class StoppedCopyReleaseTests(unittest.TestCase):
             release.assert_called_once_with(copy, request, repository)
             self.assertEqual(watch.outcome, "gave_way")
 
+    def test_yielded_copy_releases_when_result_removal_fails(self) -> None:
+        self.check_release_after_unlink_error(watcher_stops_copy=False)
+
+    def test_watcher_stop_releases_once_when_result_removal_fails(self) -> None:
+        self.check_release_after_unlink_error(watcher_stops_copy=True)
+
+    def check_release_after_unlink_error(self, *, watcher_stops_copy: bool) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            request = copy_watch.WatchRequest(
+                info=root / "info", result=root / "result", runner=root / "runner.py",
+                settings=root / "mac.conf", repo_root=root, package="sample", call_id="v-call",
+                call_started=1.0, filter_run=False, nextest_words=(),
+            )
+            repository = eligibility.KnownRepository("repo")
+            watch = copy_watch.Watch(request, repository, root)
+            process = mock.Mock(spec=subprocess.Popen)
+            statuses = [None, None, 143] if watcher_stops_copy else [143]
+            copy = copy_watch.RunningCopy(cast(subprocess.Popen[bytes], process), root / "copy.result",
+                                          time.monotonic(), root / "assignment.json")
+            watch.copy = copy
+            with mock.patch.object(process, "poll", side_effect=statuses), \
+                 mock.patch.object(copy_watch, "release_stopped_copy") as release, \
+                 mock.patch.object(Path, "unlink", side_effect=PermissionError("result fixture")):
+                with self.assertRaisesRegex(PermissionError, "result fixture"):
+                    try:
+                        _ = watch.stop() if watcher_stops_copy else watch.finish_copy(copy)
+                    finally:
+                        watch.close()
+            release.assert_called_once_with(copy, request, repository)
+
     @staticmethod
     def reap_copy_process(process: subprocess.Popen[bytes]) -> None:
         try:

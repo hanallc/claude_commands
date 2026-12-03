@@ -501,6 +501,8 @@ class Watch:
             return None
         self.copy_seconds += time.monotonic() - copy.started
         self.copy = NO_COPY
+        if status == STOPPED_BY_TERM:
+            release_stopped_copy(copy, self.request, self.repository)
         words = read_mac_words(copy.result)
         result = copy_result(words, status)
         if words is not None and words.reason == "source_changed" and isinstance(self.placement, QueuedCopyPlacement):
@@ -513,8 +515,6 @@ class Watch:
         copy.result.unlink(missing_ok=True)
         if isinstance(result, CopyWin):
             return result
-        if result.outcome == "gave_way":
-            release_stopped_copy(copy, self.request, self.repository)
         self.outcome = result.outcome
         self.final = result.final
         self.next_check = time.monotonic() + self.poll_s
@@ -639,10 +639,10 @@ class Watch:
         if isinstance(self.copy, RunningCopy) and self.finish_copy(self.copy) is not None:
             self.outcome = "natedev_won"
         if isinstance(self.copy, RunningCopy):
-            stop_copy(self.copy, self.request, self.repository)
-            self.copy_seconds += time.monotonic() - self.copy.started
-            self.copy.result.unlink(missing_ok=True)
-            self.copy = NO_COPY
+            copy, self.copy = self.copy, NO_COPY
+            stop_copy(copy, self.request, self.repository)
+            self.copy_seconds += time.monotonic() - copy.started
+            copy.result.unlink(missing_ok=True)
             self.outcome = "natedev_won"
         return WatchReport(self.outcome, self.copy_seconds, self.copy_count, natedev_seconds)
 
