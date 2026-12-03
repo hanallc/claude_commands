@@ -37,6 +37,13 @@ def list_row_toggle(number: str, label: str, **attributes: str) -> str:
             + f'<span class="list-toggle-number">{html.escape(number)}</span></button>')
 
 
+LIST_ROW_TOGGLE_SCRIPT = """function setListRowToggle(button, expanded, label){
+ button.setAttribute('aria-expanded',String(expanded));
+ button.setAttribute('aria-label',label);
+}
+"""
+
+
 def list_item_fragment(keeper: str, number: int, *, only_item: bool = False) -> str:
     key = f"{keeper}/L{number}"
     fields = {"item": key}
