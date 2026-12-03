@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG, OutsideDailyLimit, command_daily_limit
 from scripts.buildlog import record as build_record
 from scripts.production import checkpoint_gate, land_runs, merge_checkpoint, staff
+from scripts.production.production_doc import ProductionDocument
 from scripts.production.staff_test_support import recorded_showrunner, unit_membership
 from scripts.lib import atomic_file, code_pin, git_files
 from scripts.lib.checkout_test_support import write_stdlib_tool
@@ -1230,6 +1231,73 @@ raise SystemExit(1)
         self.assertIn("batch: stopped — the batch run was stopped", result.stdout)
         self.assert_rolled_back(start)
         self.assertEqual(self.showrunner_state(), showrunner)
+
+    def test_a_stop_signal_at_batch_record_publication_respects_the_saved_state(self) -> None:
+        for green in self.batch_cases((False, True)):
+            with self.subTest(green=green):
+                start = self.git("rev-parse", "HEAD")
+                alpha = self.checkpoint()
+                beta = self.beta_checkpoint("src/beta.txt", "independent beta change\n")
+                rows = [self.batch_line("alpha", "2", alpha)]
+                record = self.batch_record().resolve()
+                previous = signal.getsignal(signal.SIGTERM)
+
+                def stop_after_write(path: Path, content: str) -> None:
+                    atomic_file.write_text_atomic(path, content)
+                    if path.resolve() == record and ("\ngreen\t" in content) == green:
+                        handler = signal.getsignal(signal.SIGTERM)
+                        if handler is previous or not callable(handler):
+                            self.fail("the batch run has no stop handler")
+                        signal.raise_signal(signal.SIGTERM)
+
+                with patch.object(merge_checkpoint, "write_text_atomic", side_effect=stop_after_write):
+                    stopped = self.land_batch(rows)
+
+                self.assertEqual(stopped.returncode, 1, stopped.stdout + stopped.stderr)
+                self.assertIn("batch: stopped — the batch run was stopped", stopped.stdout)
+                self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start)
+                if green:
+                    tip = self.git("rev-parse", "HEAD", cwd=self.gate_checkout)
+                    self.assertIn(f"green\t{tip}", record.read_text().splitlines())
+                    resumed = self.land_batch(rows)
+                    self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+                    self.assertIn(f"a test run ended green on {tip}", resumed.stdout)
+                else:
+                    self.assertFalse(record.exists())
+                    fresh = self.land_batch([self.batch_line("beta", "2", beta)])
+                    self.assertEqual(fresh.returncode, 0, fresh.stdout + fresh.stderr)
+                    self.assertEqual(self.git("rev-parse", "production^2", cwd=self.origin), beta)
+
+    def test_a_stop_signal_during_fetch_retires_only_the_matching_pending_batch(self) -> None:
+        for matching in self.batch_cases((False, True)):
+            with self.subTest(matching=matching):
+                alpha = self.checkpoint()
+                beta = self.beta_checkpoint("src/beta.txt", "independent beta change\n")
+                alpha_row = self.batch_line("alpha", "2", alpha)
+                beta_row = self.batch_line("beta", "2", beta)
+                _ = self.interrupt_batch(alpha_row)
+                record = self.batch_record()
+                saved = record.read_text()
+                previous = signal.getsignal(signal.SIGTERM)
+
+                def stop_during_fetch(_production: ProductionDocument, _step: str) -> str:
+                    handler = signal.getsignal(signal.SIGTERM)
+                    if handler is previous or not callable(handler):
+                        self.fail("the batch run has no stop handler")
+                    signal.raise_signal(signal.SIGTERM)
+                    self.fail("SIGTERM did not stop the batch")
+
+                with patch.object(merge_checkpoint, "fetch_gate_base", side_effect=stop_during_fetch):
+                    stopped = self.land_batch([alpha_row if matching else beta_row])
+
+                self.assertEqual(stopped.returncode, 1, stopped.stdout + stopped.stderr)
+                self.assertIn("batch: stopped — the batch run was stopped", stopped.stdout)
+                if matching:
+                    self.assertFalse(record.exists())
+                    fresh = self.land_batch([beta_row])
+                    self.assertEqual(fresh.returncode, 0, fresh.stdout + fresh.stderr)
+                else:
+                    self.assertEqual(record.read_text(), saved)
 
     def test_a_stop_signal_in_a_resumed_batch_leaves_the_showrunner_checkout_unchanged(self) -> None:
         self.promotions = str(self.promote)
