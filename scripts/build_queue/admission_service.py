@@ -4924,10 +4924,15 @@ class AdmissionServer:
         self.last_cloud_waiters = tuple(waiting for _, waiting in cloud_waiters
                                         if self.waiters.get(waiting.request.episode) is waiting)
         by_owner = {records.waiter_owner(waiting.row): episode for episode, waiting in self.waiters.items()}
+        decisions = {decision.owner: decision for decision in result.rows}
         head = result.policy.queued_head
-        head_label = (wait_line_name(self.waiters[by_owner[records.waiter_owner(head.waiter)]])
-                      if isinstance(head, gate.QueuedHead) else "")
-        head_need = head.waiter["need"] if isinstance(head, gate.QueuedHead) else 0
+        head_label, head_need = "", 0
+        if isinstance(head, gate.QueuedHead):
+            head_owner = records.waiter_owner(head.waiter)
+            head_label = wait_line_name(self.waiters[by_owner[head_owner]])
+            head_reason = decisions[head_owner].reason
+            if isinstance(head_reason, records.HeadAdmissionStatus) and isinstance(head_reason.cause, records.NeedsMemory):
+                head_need = head.waiter["need"]
         starts = [row for row in result.rows if isinstance(row.admission, gate.ProposedAdmission)]
         # Each decision records room before its start. The loan comes from runs active before the pass.
         loan = None
@@ -4965,7 +4970,6 @@ class AdmissionServer:
         assert isinstance(published, PublishedReplies)
         waiting_steps = published.view.reading.view.waiting
         positions = published.wait_positions
-        decisions = {decision.owner: decision for decision in result.rows}
         for owner, position in positions.items():
             episode = by_owner.get(owner, "")
             waiting = self.waiters.get(episode)
@@ -4985,8 +4989,9 @@ class AdmissionServer:
             blocker = (positions.get(records.waiter_owner(order.waiter), 0)
                        if isinstance(cause, records.BehindHead) and isinstance(order, records.HeldBehindHead) else 0)
             text = f"behind #{blocker}" if blocker else reason_phrase(reason, waiting_steps)
+            blocker_phrase = records.blocking_wait_phrase(waiting_steps[blocker - 1].reason, waiting_steps) if blocker else ""
             reply = wire.Wait(reason, position, label, text,
-                self._wait_snapshot(waiting, decision, inputs, config, reason, holder, head_label, head_need))
+                self._wait_snapshot(waiting, decision, inputs, config, reason, holder, head_label, head_need, blocker_phrase))
             if waiting.last_reply != reply or inputs.now - waiting.last_sent >= config.wait_reply_seconds:
                 self._deliver(waiting, reply)
                 waiting.last_reply, waiting.last_sent = reply, inputs.now
@@ -5621,11 +5626,12 @@ class AdmissionServer:
     def _wait_snapshot(self, waiting: WaitingAdmission, decision: records.AdmissionDecision,
                        inputs: records.QueueInputs, config: records.MemoryConfig,
                        reason: records.WaitReason, holder: WaitHolder, head_label: str,
-                       head_need: int) -> AdmissionWaitSnapshot:
+                       head_need: int, blocker_phrase: str) -> AdmissionWaitSnapshot:
         return AdmissionWaitSnapshot(decision, waiting.request.profile.peak, inputs.running,
             inputs.host.available if isinstance(inputs.host, records.HostMemory) else 0,
             waiting.request.profile.repo, waiting.request.profile.step, config.policy, config.diagnostics,
-            head_need if not isinstance(decision.order_hold, records.NoOrderHold) else 0, head_label, reason, holder)
+            head_need if not isinstance(decision.order_hold, records.NoOrderHold) else 0, head_label, reason, holder,
+            blocker_phrase=blocker_phrase)
 
     def _drain_lifecycle(self) -> None:
         """Publish saved lifecycle facts after each durable state transition."""

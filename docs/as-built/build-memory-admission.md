@@ -3173,6 +3173,9 @@ The admission service admits each running step on its own machine. No per-row pr
 `admission_pass` records one `HeadCause` on `HeadAdmissionStatus`.
 `HeadExplanation` retains that cause for the view and release advice.
 The formatters read the captured cause and room without a second room calculation.
+The caller and Builds page show the blocking step's recorded wait phrase.
+When the head waits for memory, they show the head's memory need.
+Wait replies from older services still use the earlier display when the blocker has no recorded phrase.
 No adaptive controller, fixed admission limit, order window, CI growth promise, or test-phase estimate worker remains.
 
 ### Progress memory profiles
