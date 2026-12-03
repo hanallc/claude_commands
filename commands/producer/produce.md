@@ -5,6 +5,7 @@ description: Run a producer role and coordinate its work.
 # Produce
 
 Load this command at startup and after compaction.
+Run `/top_priority` at startup and after compaction.
 Find `producer_folder_root` in `~/.claude/config/staff.conf`.
 Read `<producer_folder_root>/<name>/README.md` for your job and current work.
 After a restart or compaction, run `send.py pending`. Read the work record in the README folder and re-create its timers.
@@ -121,7 +122,7 @@ Set Scheduled with `--state Scheduled --start <zoned ISO time> --do <words>`. Ad
 Say the repeat rule in plain words before saving it. Use `--scope this|following|all` to change or remove a repeat.
 Write no time in `--source`.
 
-Name your top priority item with `the_list.py top-priority --id L<n>`.
+Set your top priority item with `/top_priority <n>`.
 Nate can change the top priority item on the Studio page.
 
 Add your own item with `the_list.py add --item-type <type> --owner <staff ID> --title <text> --source <source> --done-when <result>`.
