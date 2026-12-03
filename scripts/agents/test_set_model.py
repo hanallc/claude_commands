@@ -475,10 +475,10 @@ class SetModelTests(unittest.TestCase):
         requested = "claude:fable:medium"
         peer = "claude:opus:high"
 
-        def import_peer_profile(path: Path, before: str, after: str, description: str, *,
-                                assigned_rows: tuple[registry_rows.RowChange, ...] = ()) -> models_registry.SavedRegistry:
-            saved = save(path, before, after, description, assigned_rows=assigned_rows)
-            if any((row.section, row.key) == ("producers", "morty") for row in assigned_rows):
+        def import_peer_profile(path: Path, edit: models_registry.RegistryTextEdit | registry_rows.RowChange,
+                                description: str) -> models_registry.SavedRegistry:
+            saved = save(path, edit, description)
+            if isinstance(edit, registry_rows.RowChange) and (edit.section, edit.key) == ("producers", "morty"):
                 self.assertEqual(models_registry.parse_registry(saved.text)["producers"]["brain"], requested)
                 imported = registry_rows.replay(saved.text, [registry_rows.RowChange("producers", "brain", f"brain={peer}")],
                                                 False)
@@ -698,9 +698,9 @@ class SetModelTests(unittest.TestCase):
                       for name, refuses in (("new", False), ("morty", True)))
         save = models_registry.save_registry
 
-        def fail_publication(path: Path, before: str, after: str, description: str, *,
-                             assigned_rows: tuple[registry_rows.RowChange, ...] = ()) -> models_registry.SavedRegistry:
-            saved = save(path, before, after, description, assigned_rows=assigned_rows)
+        def fail_publication(path: Path, edit: models_registry.RegistryTextEdit | registry_rows.RowChange,
+                             description: str) -> models_registry.SavedRegistry:
+            saved = save(path, edit, description)
             return saved._replace(publication=models_registry.RegistryPublication.UNCONFIRMED, detail="fixture SSH failure")
 
         with patch.object(models_registry, "save_registry", side_effect=fail_publication):

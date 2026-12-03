@@ -519,23 +519,28 @@ def _update_sessions(rows: list[staff.StaffRow], target: models_registry.LaunchS
                                         SessionState.NO_PANE), limit={"kind": "while link alive"})}
 
 
-def _save(path: Path, before: str, after: str, description: str, *,
-          assigned_rows: tuple[registry_rows.RowChange, ...] = ()) -> bool:
-    if not assigned_rows and registry_rows.values(before) == registry_rows.values(after):
+def _save(path: Path, edit: models_registry.RegistryTextEdit | registry_rows.RowChange, description: str) -> bool:
+    if isinstance(edit, models_registry.RegistryTextEdit) and registry_rows.values(edit.before) == registry_rows.values(edit.after):
         return True
     try:
-        saved = models_registry.save_registry(path, before, after, description, assigned_rows=assigned_rows)
+        saved = models_registry.save_registry(path, edit, description)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"role default: local save failed: {error}", file=sys.stderr)
         print("role default: publication skipped", file=sys.stderr)
+        print("Run the command again.", file=sys.stderr)
         return False
-    if assigned_rows and saved.publication == models_registry.RegistryPublication.LOCAL_ONLY and not saved.changed:
+    failed = saved.publication in (models_registry.RegistryPublication.UNCONFIRMED,
+                                  models_registry.RegistryPublication.RETRY_REQUIRED)
+    if failed and isinstance(edit, registry_rows.RowChange):
+        print(f"role default: {models_registry.assignment_state(saved.text, edit)}", file=sys.stderr)
+    elif isinstance(edit, registry_rows.RowChange) and saved.publication == models_registry.RegistryPublication.LOCAL_ONLY and not saved.changed:
         return True
-    local = "saved locally" if saved.changed else "local rows are current"
-    print(f"role default: {local}", file=sys.stderr)
+    else:
+        local = "saved locally" if saved.changed else "local rows are current"
+        print(f"role default: {local}", file=sys.stderr)
     detail = f": {saved.detail}" if saved.detail else ""
     print(f"role default: publication {saved.publication}{detail}", file=sys.stderr)
-    return saved.publication != models_registry.RegistryPublication.UNCONFIRMED
+    return not failed
 
 
 def _store_producer(name: str, profile: models_registry.ProducerProfile,
@@ -588,17 +593,15 @@ def _run_producers(path: Path, selection: Role | NamedProducer, rows: list[staff
                  if (name in profiles and name not in refused) or name in confirmed]
     value = profile.value()
     if isinstance(selection, Role):
-        before = models_registry.registry_text(path)
         change = _change("producer_defaults", "model", value)
-        after = registry_rows.replay(before, [change], False)
-        registry_ok = _save(path, before, after, description, assigned_rows=(change,)) and registry_ok
+        registry_ok = _save(path, change, description) and registry_ok
         requested.append(((change.section, change.key), "role default"))
 
     local = registry_rows.values(models_registry.registry_text(path))
     for address, label in requested:
         current = local.get(address, "no value")
         if current != value:
-            print(f"{label}: local registry holds {current}. Expected {value}.", file=sys.stderr)
+            print(f"{label}: local registry holds {current}. Expected {value}. Run the command again.", file=sys.stderr)
             registry_ok = False
     return _report_results(rows, results, registry_ok and not refused)
 
@@ -618,7 +621,7 @@ def run(role_name: str, model: str, effort: str) -> int:
     if isinstance(role, NamedProducer) or role.kind == "producer":
         return _run_producers(path, role, rows, model, target, checks, description)
     after = registry_rows.replay(before, default_changes(role, model, target), False)
-    registry_ok = _save(path, before, after, description)
+    registry_ok = _save(path, models_registry.RegistryTextEdit(before, after), description)
     return _report_results(rows, _update_sessions(rows, target, checks), registry_ok)
 
 

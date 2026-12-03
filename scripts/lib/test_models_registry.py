@@ -345,6 +345,7 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
         land = land_main.land
         peer_tip = ""
         advance_during_retry = False
+        fail_recovery_write = False
         peer_morty = "claude:fable:low"
 
         def advance_after_selection(path: Path) -> str:
@@ -359,7 +360,7 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
             landed = land(repo, commit, branch)
             if advance_during_retry:
                 advance_during_retry = False
-                peer = self.root / "peer"
+                peer = self.root / ("peer-write-failure" if fail_recovery_write else "peer")
                 _ = self.git("worktree", "add", "--detach", str(peer), commit)
                 _ = write_registry(peer / "config/models.conf", {"producers": {"brain": upstream, "morty": peer_morty}},
                                    update=True)
@@ -368,10 +369,17 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
                 raise OSError("The connection closed after the push")
             return landed
 
-        for scenario in ("deferred", "publication fetch", "retry fetch"):
+        def write_recovery(file: Path, text: str, *, new_file_mode: int | None = None) -> None:
+            if (fail_recovery_write and not advance_during_retry and file == registry
+                    and models_registry.parse_registry(text)["producers"]["brain"] == wanted):
+                raise OSError("fixture recovery write failed")
+            write_text_atomic(file, text, new_file_mode=new_file_mode)
+
+        for scenario in ("deferred", "publication fetch", "retry fetch", "retry write failure"):
             with self.subTest(scenario=scenario):
                 peer_tip = ""
-                advance_during_retry = scenario == "retry fetch"
+                fail_recovery_write = scenario == "retry write failure"
+                advance_during_retry = scenario in ("retry fetch", "retry write failure")
                 _ = self.git("reset", "--hard", stale if scenario == "deferred" else "origin/main")
                 if scenario == "publication fetch":
                     _ = write_registry(registry, {"producers": {"brain": upstream}}, update=True)
@@ -390,14 +398,25 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
                     redirect_stdout(io.StringIO()) as output,
                     redirect_stderr(io.StringIO()) as errors,
                 ):
-                    self.assertEqual(set_model.run("brain", "fable", "medium"), 0)
+                    with (patch.object(waiting_rows, "write_text_atomic", write_recovery),
+                          patch.object(models_registry, "write_text_atomic", write_recovery)):
+                        self.assertEqual(set_model.run("brain", "fable", "medium"), int(fail_recovery_write))
+                    if fail_recovery_write:
+                        actual = models_registry.parse_registry(registry.read_text())["producers"]["brain"]
+                        self.assertEqual(output.getvalue(), "")
+                        self.assertIn("fixture recovery write failed", errors.getvalue())
+                        self.assertIn(f"local registry holds {actual}.", errors.getvalue())
+                        self.assertIn("Run the command again.", errors.getvalue())
+                        self.assertTrue(waiting_rows.move_marker(self.repo).exists())
+                        self.assertTrue(models_registry.publish_pending(registry))
                 self.assertEqual(models_registry.parse_registry(registry.read_text())["producers"]["brain"], wanted)
                 published = self.git("--git-dir", str(self.remote), "show", "main:config/models.conf").stdout
                 self.assertEqual(models_registry.parse_registry(published)["producers"]["brain"], wanted)
-                self.assertEqual(output.getvalue(), "100 percent\n")
+                if not fail_recovery_write:
+                    self.assertEqual(output.getvalue(), "100 percent\n")
                 if publish == "later":
                     self.assertIn("brain: publication is deferred", errors.getvalue())
-                if scenario == "retry fetch":
+                if scenario in ("retry fetch", "retry write failure"):
                     self.assertFalse(advance_during_retry)
                     self.assertEqual(models_registry.parse_registry(published)["producers"]["morty"], peer_morty)
                     self.assertEqual(models_registry.parse_registry(registry.read_text())["producers"]["morty"], peer_morty)
@@ -420,13 +439,24 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
         environment = {**self.environment, "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "1",
                        "MODELS_CONFIG_TIER_ONLY": "1", "XDG_STATE_HOME": str(self.root / "state"),
                        "CONF_DIR": str(registry.parent), "TMPDIR": str(self.root)}
-        with (patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", registry),
-              staff.supplied_snapshot(staff.StaffSnapshot(())), redirect_stdout(io.StringIO()) as output):
-            self.assertEqual(set_model.run("producers", "fable", "medium"), 0)
-        self.assertEqual(output.getvalue(), "100 percent\n")
-        published = self.git("--git-dir", str(self.remote), "show", "main:config/models.conf").stdout
-        for text in (published, registry.read_text()):
-            self.assertEqual(models_registry.parse_registry(text)["producer_defaults"]["model"], wanted)
+        for publish, code, expected_output, expected_shared in (
+            ("later", 1, "", "claude:fable:high"),
+            ("1", 0, "100 percent\n", wanted),
+        ):
+            with self.subTest(publish=publish):
+                with (patch.dict(os.environ, {**environment, "MODELS_CONFIG_PUBLISH": publish}, clear=True),
+                      patch.object(models_registry, "DEFAULT_PATH", registry),
+                      staff.supplied_snapshot(staff.StaffSnapshot(())), redirect_stdout(io.StringIO()) as output,
+                      redirect_stderr(io.StringIO()) as errors):
+                    self.assertEqual(set_model.run("producers", "fable", "medium"), code)
+                self.assertEqual(output.getvalue(), expected_output)
+                if publish == "later":
+                    self.assertIn("publication is deferred and the shared row differs", errors.getvalue())
+                    self.assertIn("Run the command again.", errors.getvalue())
+                    self.assertEqual(self.git("diff", "HEAD", "--", "config/models.conf").stdout, "")
+                published = self.git("--git-dir", str(self.remote), "show", "main:config/models.conf").stdout
+                self.assertEqual(models_registry.parse_registry(published)["producer_defaults"]["model"], expected_shared)
+                self.assertEqual(models_registry.parse_registry(registry.read_text())["producer_defaults"]["model"], wanted)
 
     def test_registry_publication_finishes_a_failed_write_at_the_same_tip(self) -> None:
         before = "[fixture]\nmodel=old\nsecond=old\n"

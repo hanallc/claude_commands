@@ -380,9 +380,10 @@ Give a role to change its default, or give a producer name to change one profile
 The producer commands select profiles from a fresh registry read and use `models_registry.store_producer` for each save.
 Each save assigns the requested model and effort to the local producer row.
 Publication applies the same assignment after each fetch.
-After a lost push reply, publication reconciles the accepted commit before it reapplies the assignment.
-The command reports deferred publication.
-If the shared row differs and there is no local change to publish later, the command asks for a retry.
+After a lost push reply, the recovery record saves the requested row with the accepted commit.
+If a write fails, the command reports the value in the local file and asks for a retry.
+When publication is deferred, the command checks for the requested row in the shared registry or in the pending local edits.
+If neither holds the requested row, the command reports a failure and asks for a retry.
 The `producers` command assigns `producer_defaults.model` after the profile saves, even when the local value matches.
 The command checks all requested rows after the last save and reports each mismatch.
 The command reports each refusal and continues with the next producer.

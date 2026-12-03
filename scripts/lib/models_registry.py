@@ -471,7 +471,8 @@ def fresh_registry_text(registry: Path) -> str:
 
 
 def _fast_forward(repo: Path, path: Path, target: str, *, registry_already_shared: bool = False,
-                  expected_head: str = "", replay_registry: waiting_rows.RegistryReplay = registry_rows.replay_pending) -> None:
+                  expected_head: str = "", replay_registry: waiting_rows.RegistryReplay = registry_rows.replay_pending,
+                  assign_reconciled: Callable[[str], str] | Literal["keep shared rows"] = "keep shared rows") -> None:
     from scripts.lib import waiting_rows
     with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
         try:
@@ -481,6 +482,11 @@ def _fast_forward(repo: Path, path: Path, target: str, *, registry_already_share
                 return
             rows = waiting_rows.check_move(repo, move, pending, replace_registry=registry_already_shared,
                                            registry_move=True, replay_registry=replay_registry)
+            if callable(assign_reconciled):
+                incoming = rows.plan["after"].get(REGISTRY_PATH)
+                if incoming is None:
+                    raise OSError(f"the move to {target} has no shared registry")
+                rows.plan["after"][REGISTRY_PATH] = assign_reconciled(incoming)
         except OSError as error:
             raise FastForwardCheckFailed(str(error)) from error
         try:
@@ -489,9 +495,11 @@ def _fast_forward(repo: Path, path: Path, target: str, *, registry_already_share
             raise OSError(f"registry fast-forward failed for {path}: {error}") from error
 
 
-def _reconcile_shared(repo: Path, path: Path, target: str, expected_head: str) -> bool:
+def _reconcile_shared(repo: Path, path: Path, target: str, expected_head: str, *,
+                      assign_reconciled: Callable[[str], str] | Literal["keep shared rows"] = "keep shared rows") -> bool:
     try:
-        _fast_forward(repo, path, target, registry_already_shared=True, expected_head=expected_head)
+        _fast_forward(repo, path, target, registry_already_shared=True, expected_head=expected_head,
+                      assign_reconciled=assign_reconciled)
     except OSError as error:
         raise OSError(f"{path} is shared, but local reconciliation failed: {error}") from error
     return True
@@ -539,8 +547,13 @@ def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_
         remote = _fetch(repo, branch)
     except OSError as error:
         raise OSError(f"registry publication refused: fetch failed: {error}") from error
+
+    def replay_assignment(head: str, local: str, incoming: str) -> str:
+        replayed = replay_registry(head, local, incoming)
+        return replayed if edit_after_fetch is None else edit_after_fetch(replayed)
+
     try:
-        _fast_forward(repo, path, remote, expected_head=base, replay_registry=replay_registry)
+        _fast_forward(repo, path, remote, expected_head=base, replay_registry=replay_assignment)
     except FastForwardCheckFailed as error:
         raise OSError(f"registry publication refused: fast-forward check failed: {error}") from error
     if foreign := _git(repo, "rev-list", "--abbrev-commit", f"{remote}..HEAD").split():
@@ -579,15 +592,15 @@ def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_
                 last_error = str(retry_error)
                 break
             if shared:
-                # Reconcile published rows before applying the request again.
-                reconciled = _reconcile_shared(repo, path, remote, base)
                 if edit_after_fetch is None or edit_after_fetch(remote_text) == remote_text:
-                    return reconciled
+                    return _reconcile_shared(repo, path, remote, base)
+                # Record the new assignment in the same move as the accepted rows.
+                _ = _reconcile_shared(repo, path, remote, base, assign_reconciled=edit_after_fetch)
                 continue
             if attempt + 1 == push_limit:
                 break
             try:
-                _fast_forward(repo, path, remote, expected_head=base, replay_registry=replay_registry)
+                _fast_forward(repo, path, remote, expected_head=base, replay_registry=replay_assignment)
             except OSError as retry_error:
                 last_error = f"retry fast-forward check failed: {retry_error}"
                 break
@@ -640,6 +653,7 @@ class RegistryPublication(StrEnum):
     DEFERRED = "deferred"
     LOCAL_ONLY = "disabled"
     UNCONFIRMED = "unconfirmed"
+    RETRY_REQUIRED = "requires retry"
 
 
 class SavedRegistry(NamedTuple):
@@ -649,10 +663,16 @@ class SavedRegistry(NamedTuple):
     detail: str = ""
 
 
+class RegistryTextEdit(NamedTuple):
+    before: str
+    after: str
+    additive_catalog: bool = False
+
+
 def store_registry(registry: Path, before: str, after: str, description: str, *,
                    additive_catalog: bool = False) -> str:
     """Save the registry and report a publication failure to existing callers."""
-    return _published_text(save_registry(registry, before, after, description, additive_catalog=additive_catalog))
+    return _published_text(save_registry(registry, RegistryTextEdit(before, after, additive_catalog), description))
 
 
 def _published_text(saved: SavedRegistry) -> str:
@@ -661,13 +681,37 @@ def _published_text(saved: SavedRegistry) -> str:
     return saved.text
 
 
-def save_registry(registry: Path, before: str, after: str, description: str, *,
-                  additive_catalog: bool = False,
-                  assigned_rows: tuple[registry_rows.RowChange, ...] = ()) -> SavedRegistry:
+def _assignment_pending(repo: Path, text: str, assignment: registry_rows.RowChange) -> bool:
+    head = _git(repo, "show", f"HEAD:{REGISTRY_PATH}")
+    return any((row.section, row.key) == (assignment.section, assignment.key)
+               for row in registry_rows.changes(head, text))
+
+
+def _deferred_save(repo: Path, saved: SavedRegistry, edit: RegistryTextEdit | registry_rows.RowChange) -> SavedRegistry:
+    if isinstance(edit, RegistryTextEdit) or _assignment_pending(repo, saved.text, edit):
+        return saved
+    branch = _git(repo, "symbolic-ref", "--short", "HEAD")
+    shared = _git(repo, "show", f"{_fetch(repo, branch)}:{REGISTRY_PATH}")
+    if registry_rows.changes(shared, registry_rows.replay(shared, [edit], False)):
+        return saved._replace(publication=RegistryPublication.RETRY_REQUIRED,
+                              detail="publication is deferred and the shared row differs. Run the command again.")
+    return saved
+
+
+def assignment_state(text: str, assignment: registry_rows.RowChange) -> str:
+    current = registry_rows.values(text).get((assignment.section, assignment.key), "no value")
+    return f"local registry holds {current}."
+
+
+def save_registry(registry: Path, edit: RegistryTextEdit | registry_rows.RowChange, description: str) -> SavedRegistry:
     """Return the local save and the outcome of publication."""
     path = registry.resolve()
-    changes = list(assigned_rows) or [row for row in registry_rows.changes(before, after)
-                                     if not additive_catalog or row.section in ("codex.agents", "codex.families")]
+    additive_catalog = isinstance(edit, RegistryTextEdit) and edit.additive_catalog
+    if isinstance(edit, RegistryTextEdit):
+        changes = [row for row in registry_rows.changes(edit.before, edit.after)
+                   if not additive_catalog or row.section in ("codex.agents", "codex.families")]
+    else:
+        changes = [edit]
     replay = registry_rows.replay_pending
     target = _publish_repository(path)
     lock_path = _publish_lock_path(target, path)
@@ -684,27 +728,34 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
             replay = _catalog_replay(latest, result, changes)
         changed = registry_rows.values(latest) != registry_rows.values(result)
         if changed:
-            if latest == before and not additive_catalog and not assigned_rows:
-                result = registry_rows.space_groups(after)
-            write_text_atomic(path, result)
+            if isinstance(edit, RegistryTextEdit) and latest == edit.before and not additive_catalog:
+                result = registry_rows.space_groups(edit.after)
+            try:
+                write_text_atomic(path, result)
+            except OSError as error:
+                if isinstance(edit, RegistryTextEdit):
+                    raise
+                return SavedRegistry(registry_text(path), False, RegistryPublication.RETRY_REQUIRED,
+                                     f"local save failed: {error}. Run the command again.")
     if not isinstance(target, SharedRegistry) or path != DEFAULT_PATH.resolve():
         return SavedRegistry(result, changed, RegistryPublication.LOCAL_ONLY)
     publish = os.environ.get("MODELS_CONFIG_PUBLISH")
     if publish == "0":
         return SavedRegistry(result, changed, RegistryPublication.LOCAL_ONLY)
-    if publish == "later":
-        return SavedRegistry(result, changed, RegistryPublication.DEFERRED)
     from scripts.lib import main_push_lock
     try:
+        if publish == "later":
+            return _deferred_save(target.repository, SavedRegistry(result, changed, RegistryPublication.DEFERRED), edit)
         if main_push_lock.merge_running(target.repository):
             # Main must not move under a merge; its push publishes the rows.
-            return SavedRegistry(result, changed, RegistryPublication.DEFERRED, "the running merge adds the rows to main")
+            return _deferred_save(target.repository, SavedRegistry(result, changed, RegistryPublication.DEFERRED,
+                                  "the running merge adds the rows to main"), edit)
         with ExitStack() as locks:
             if _on_main(target):
                 locks.enter_context(main_push_lock.main_push_lock(target.repository))
             lock = locks.enter_context(lock_path.open("a"))
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if assigned_rows:
+            if isinstance(edit, registry_rows.RowChange):
                 def apply_requested(text: str) -> str:
                     edited = registry_rows.replay(text, changes, additive_catalog)
                     return edited if registry_rows.changes(text, edited) else text
@@ -714,7 +765,17 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
                 _ = _publish(target.repository, path, description, replay)
             result = registry_text(path)
     except (OSError, subprocess.SubprocessError) as error:
-        return SavedRegistry(result, changed, RegistryPublication.UNCONFIRMED, " ".join(str(error).splitlines()))
+        actual = registry_text(path)
+        detail = " ".join(str(error).splitlines())
+        if isinstance(edit, registry_rows.RowChange):
+            detail = f"{detail}. Run the command again."
+            try:
+                pending = _assignment_pending(target.repository, actual, edit)
+            except (OSError, subprocess.SubprocessError):
+                pending = False
+            if not pending or registry_rows.changes(actual, registry_rows.replay(actual, [edit], False)):
+                return SavedRegistry(actual, False, RegistryPublication.RETRY_REQUIRED, detail)
+        return SavedRegistry(actual, changed, RegistryPublication.UNCONFIRMED, detail)
     return SavedRegistry(result, changed, RegistryPublication.SHARED)
 
 
@@ -750,13 +811,15 @@ def store_producer(name: str, family: str, model: str, effort: str, *,
     if configuration is None:
         _ = store_registry(path, before, after, description)
     else:
-        saved = save_registry(path, before, after, description, assigned_rows=(assignment,))
-        local = _published_text(saved)
-        if parse_registry(local).get("producers", {}).get(name) != requested:
-            raise OSError("the local producer profile does not hold the requested model and effort")
+        saved = save_registry(path, assignment, description)
+        if saved.publication == RegistryPublication.RETRY_REQUIRED:
+            raise OSError(f"{saved.detail} The {assignment_state(saved.text, assignment)}")
+        if saved.publication == RegistryPublication.UNCONFIRMED:
+            raise OSError(f"the rows are live; main does not have them yet: {saved.detail} "
+                          + f"The {assignment_state(saved.text, assignment)}")
+        if parse_registry(saved.text).get("producers", {}).get(name) != requested:
+            raise OSError(f"The {assignment_state(saved.text, assignment)} Expected {requested}. Run the command again.")
         if saved.publication == RegistryPublication.DEFERRED:
-            if not saved.changed and registry_rows.changes(before, after):
-                raise OSError("publication is deferred and the shared row differs. Repeat the command after publication resumes.")
             detail = f". {saved.detail.capitalize()}." if saved.detail else "."
             print(f"{name}: publication is deferred{detail}", file=sys.stderr)
     return settings
