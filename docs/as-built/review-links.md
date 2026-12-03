@@ -1630,6 +1630,8 @@ A progress record stores the initiator, cause, target, start time, and member or
 Each member result keeps the requested account. An unknown account shows as moving in the Now line.
 A move stops all its members before it starts any of them.
 The writer marks each member **stopped** when its stop ends, and **moved** when it is live on the target (List 1078).
+A Claude member stays **moved** if the move proved it live and the later confirmation reports unknown liveness.
+Proof of an early exit still records a failure.
 The bar shows moved, stopped and stopping members; the count line adds "N stopped" while members wait to start.
 One Now line names the members that stop; a second names the stopped members that start on the target.
 While a move runs, the page reads every `accounts_move_refresh_seconds`, 2 at the start, in `config/review_links.conf`.
