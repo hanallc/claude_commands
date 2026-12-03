@@ -463,6 +463,28 @@ class AwsPageSpendCardTests(unittest.TestCase):
                          [('2026-12-01', 'no spend day yet'), ('2026-11-30', 'no spend day yet'),
                           ('2026-12', 'no billed day yet')])
 
+    def test_month_chart_rounds_each_accrued_amount_to_cents(self) -> None:
+        start = ledger_test_support.instant('2026-12-01T00:00:00Z')
+        end, now = start + 2 * 3600, start + 4 * 3600
+        used, fixed, fee = Decimal('1.004'), Decimal('.004'), Decimal('.01')
+        today = ledger.DailySpend('2026-12-01', 'estimate', (
+            ledger.SpendGroupCost('compute', used), ledger.SpendGroupCost('storage', fixed),
+        ), 0, query_usd=fee, parts=ledger.SpendParts(machine=used), intervals=(
+            ledger.ChargedInterval(start, start + 3600, Decimal('.504'), 'gate:inside', 'instance'),
+            ledger.ChargedInterval(start + 3600, end, Decimal('.500'), 'gate:inside', 'instance'),
+            ledger.ChargedInterval(start, start + 3600, fixed, 'storage', 'fixed'),
+            ledger.ChargedInterval(start + 1, start + 1, fee, 'query', 'explorer'),
+        ))
+        billed = ledger.DailySpend('2026-11-30', 'AWS bill', (ledger.SpendGroupCost('compute', Decimal(2)),), 1)
+        spend = aws_spend.Spend((today, billed), Decimal(20), Decimal(400))
+
+        _, _, month = aws_page.spend_data(spend, now, 3)['tiles']
+        chart = month.get('chart')
+        readout = month.get('readout')
+        assert chart is not None and readout is not None
+        self.assertEqual(readout['total_usd'], '$1.01')
+        self.assertEqual(chart['points'], [(0, 0), (1, .51), (2, 1.01), (3, 1.01), (4, 1.01)])
+
     def test_forecast_uses_the_newest_past_days_with_a_bill(self) -> None:
         def day(name: str, source: str, usd: str, compute: str = '0') -> ledger.DailySpend:
             return ledger.DailySpend(name, source, (

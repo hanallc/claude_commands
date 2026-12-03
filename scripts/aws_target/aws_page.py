@@ -518,6 +518,26 @@ def hourly_spend_points(charges: Sequence[ledger.ChargedInterval], now: int) -> 
     return [(at - start, ledger.period_cost(charges, start, at)) for at in times]
 
 
+def month_hourly_spend_points(charges: Sequence[ledger.ChargedInterval], now: int,
+                              outside_sources: frozenset[str], shown_total: Decimal) -> list[tuple[int, Decimal]]:
+    """Round each accrued part as the day card does, up to the shown day total."""
+    if not charges:
+        return []
+    inside = tuple(charge for charge in charges if charge.kind == 'instance' and charge.source not in outside_sources)
+    outside = tuple(charge for charge in charges if charge.kind == 'instance' and charge.source in outside_sources)
+    fixed = tuple(charge for charge in charges if charge.kind != 'instance')
+    start = now - now % 86400
+    points: list[tuple[int, Decimal]] = []
+    zero = Decimal(0)
+    accrued = zero
+    for at in range(start + 3600, now, 3600):
+        card = aws_spend.CardSpend(ledger.period_cost(inside, start, at), ledger.period_cost(fixed, start, at),
+                                  zero, zero, ledger.period_cost(outside, start, at))
+        accrued = min(shown_total, max(accrued, card.rounded().total()))
+        points.append((at - start, accrued))
+    return points
+
+
 def spend_chart(points: list[tuple[int, Decimal]], end_hour: int, limit: Decimal, end_label: str, *,
                 month_forecast: Decimal | None = None) -> SpendChart:
     """Anchor the forecast line at the last spend point."""
@@ -587,7 +607,8 @@ def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: 
             continue
         day_start = (day_of_month - 1) * 86400
         points.extend((day_start + at, accrued + amount)
-                      for at, amount in hourly_spend_points(today_charges, now)[:-1] if at > 0)
+                      for at, amount in month_hourly_spend_points(today_charges, now,
+                          spend.outside_daily_limit_sources, day.card.total()))
         at = day_start + now % 86400
         if points[-1][0] == at:
             points[-1] = (at, month.to_date)
