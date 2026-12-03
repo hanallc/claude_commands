@@ -82,10 +82,11 @@ Report `price above max` when a type's Spot price exceeds its maximum.
 Do not query an on-demand price service.
 
 Reuse `reserve_gate` and `resolve_gate` with mode `gpu-size-trial` and the trial ID.
-Reserve the type maximum multiplied by the lifetime hours, plus the configured box extra.
+Reserve compute at the type's maximum Spot price for the booked lifetime.
+Include the estimated S3 LIST, root disk, and IPv4 costs in the selected region.
 Admit a box only when booked costs, open reservations, and the next reservation fit within USD6.
 The existing daily and monthly limits still apply.
-The box extra is USD0.05 for disk, IPv4, and transfer.
+Regions that meet the offer rules remain eligible regardless of their estimated extra cost.
 
 Run one box at a time.
 Retain the trial ID, budget, region, and type order across restarts.

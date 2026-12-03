@@ -3054,6 +3054,7 @@ def promote(args: GateArguments, *, release_lock_wait_s: float = RELEASE_LOCK_WA
 
 def promote_mac(args: GateArguments, main_repo: Path, published: promotion.PublishedMain) -> None:
     from scripts.lib import waiting_rows
+    from scripts.mac_test import mac_transport
 
     promoted = published.sha
     # Retain shell expansion of ~, while quoting arbitrary non-home paths.
@@ -3071,16 +3072,18 @@ def promote_mac(args: GateArguments, main_repo: Path, published: promotion.Publi
               f"else {check} && git merge --ff-only -q {shlex.quote(promoted)}; fi); rc=$?; "
               "printf 'ff_rc=%s\\n' \"$rc\"; exit 0")
     try:
-        result = subprocess.run([args.ssh, args.mac_host, remote],
-                                cwd=main_repo, stdin=subprocess.DEVNULL, capture_output=True,
-                                text=True, check=False, timeout=25)
+        result = mac_transport.run_mac_command([args.ssh, args.mac_host], remote,
+            lambda argv: subprocess.run(argv, cwd=main_repo, stdin=subprocess.DEVNULL, capture_output=True,
+                                        check=False, timeout=25),
+            marker=mac_transport.MacStatusMarker.FAST_FORWARD)
     except (GateRefused, KeyboardInterrupt, OSError, subprocess.SubprocessError) as error:
         raise GateRefused(f"main promoted to {promoted}; Mac fast-forward failed: {error}") from error
     print(result.stdout, end="", flush=True)
-    statuses = re.findall(r"^ff_rc=(\d+)\s*$", result.stdout, re.MULTILINE)
-    if result.returncode or statuses != ["0"]:
+    if not isinstance(result, mac_transport.MacCommandExited) or result.status != 0:
         detail = "; ".join(result.stdout.splitlines() + result.stderr.splitlines())
-        raise GateRefused(f"main promoted to {promoted}; Mac fast-forward failed: ssh exit={result.returncode}, ff_rc={statuses}; {detail}; the claude-sync job on the Mac retries within 15 minutes")
+        status = (f"ff_rc={result.status}" if isinstance(result, mac_transport.MacCommandExited)
+                  else f"no confirmed status (SSH exit={result.ssh_status})")
+        raise GateRefused(f"main promoted to {promoted}; Mac fast-forward failed: {status}; {detail}; the claude-sync job on the Mac retries within 15 minutes")
 
 
 @contextmanager

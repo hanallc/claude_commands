@@ -73,7 +73,7 @@ from scripts.lib.build_steps import CommandUnreadable as CommandUnreadable
 from scripts.build_queue.queue_wait import QueueRowName as QueueRowName
 from scripts.build_queue.queue_wait import (SHELLS, NoNamedStep, QueueKind, command_programs,
                                            public_queue_text, recorded_step, verify_value_options)
-from scripts.build_queue.scope_activity import LiveBuildRun, NotServiceSlice, ScopeProcesses
+from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun, NotServiceSlice, ScopeProcesses
 from scripts.build_queue import admission_records, target_availability
 from scripts.build_queue.memory_files import DATA_NAME, PAGE_NAME, PAGE_SOURCE, configured_output_folder
 from scripts.build_targets import target_config
@@ -1032,6 +1032,7 @@ class MachineRun(TypedDict):
 
 
 class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField):
+    assignment_target: NotRequired[str]
     run_key: NotRequired[str]
     machine_runs: NotRequired[list[MachineRun]]
     kill_ref: NotRequired[str]
@@ -1111,6 +1112,8 @@ def job_notes(job: StepJobReading, names: StepNames, *, step: str = "",
         described = StepJob(verb if verb == "cargo" else f"cargo-{verb}" if verb else kind)
 
     about = names.about(described)
+    if not about and isinstance(verify, admission_records.VerifyCall) and described.step == verify.verb:
+        about = names.about(StepJob(f"verify-{verify.verb}"))
     if not about and described.step != fallback:
         about = names.about(StepJob(fallback))
     if not about:
@@ -1322,6 +1325,7 @@ class TooltipOwnerOverride(TypedDict):
 
 class MacBuildRow(RowQueueNotes, NamedQueueRow, RunFolderField):
     kind: Literal["mac-build"]
+    kill_ref: NotRequired[str]
     row_owner: QueueRowName
     cpu: NotRequired[CpuUse]
     cpu_share: NotRequired[CpuShare]
@@ -4058,6 +4062,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                   for slot in sorted((gate.between_steps(state) for state in explanation.decided_from.slots
                                       if gate.slot_in_force(state, explanation.now)),
                                      key=lambda slot: (slot.expires_at, slot.reservation))}
+    held_run_rows: dict[str, RunRow] = {}
     walk: list[RunRow] = []
     cpu_records = local_cpu_records()
     step_seconds: dict[str, float] = {}
@@ -4105,8 +4110,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         row_labels = queue_row_labels(title_step, display_name, unit=owner.unit, ci_label=ci_label, caller=owner.caller)
         step_host = admission_records.execution_host(step, machine) if step is not None else machine
         step_home = run_homes.get(step_host, "")
+        run_key = hashlib.sha256(hold.memory.owner.encode()).hexdigest()[:24]
         walk.append({**row_labels,
-                     "run_key": hashlib.sha256(hold.memory.owner.encode()).hexdigest()[:24],
+                     "run_key": run_key,
                      "name_parts": parts if staff_names.parts_text(parts) == display_name else staff_names.text_parts(display_name),
                      **owner.fields(ci_label=ci_label), "between_steps": step is None,
                      "state": "", "pid": pid, "detail": detail, "used": use,
@@ -4142,6 +4148,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
               and (reference := between_steps_kill_reference(
                   held.run, kill_action.staff_session(members.members, held.identity.staff_id)))):
             walk[-1]["kill_ref"] = reference
+        if step is None:
+            held_run_rows[hold.memory.owner] = walk[-1]
         if program_memory is not None:
             trace_rows.append((hold.memory.owner, walk[-1]["started_at"]))
     if program_memory is not None:
@@ -4154,6 +4162,18 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     # One run has one row: a run that shows through its hold or its step needs no scope row (List 718).
     run_rows = {row["pid"] for row in walk if isinstance(row["pid"], int)}
     remote_groups: set[str] = set()
+    hidden_hold_keys: set[str] = set()
+
+    def replace_hold_with_remote_row(run: LiveBuildRun | NoLiveBuildRun, row: RunRow | MacBuildRow) -> None:
+        if not isinstance(run, LiveBuildRun):
+            return
+        held = held_run_rows.get(admission_records.run_owner(run.pid, run.start_time))
+        if held is None or (key := held.get("run_key")) is None:
+            return
+        hidden_hold_keys.add(key)
+        if "kill_ref" not in row and (reference := held.get("kill_ref")):
+            row["kill_ref"] = reference
+
     guest_placements: set[str] = set()
     guest_start_limit_seconds: float | None = None
     memory_now = time.time()
@@ -4182,6 +4202,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 guest_labels = replace(identity, unit=step.unit or identity.unit)
                 owner = replace(owner, labels=guest_labels, unit=staff_unit(guest_labels))
                 shown_step = replace(shown_step, step=job_step(job, step.step), unit=guest_labels.unit)
+            elif scaler is None and not step.mac_placement and step.assignment_target and step.project and isinstance(job, StepJob):
+                shown_step = replace(shown_step, what=f"{step.project} · {names.shown(job.step)}")
             named = local_step_name(shown_step, owner, names, labels, "",
                                     job if guest_gate or step.gate_targets is not None else NotGateStep())
             if isinstance(named, NoNamedStep):
@@ -4253,8 +4275,14 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     guest_start_limit_seconds = TRANSFER_ALLOWANCE_SECONDS + report_timeout
                 deadline = step.started_at + guest_start_limit_seconds
                 remote_row["guest_unconfirmed"] = "starting" if published.written_at < deadline else "not confirmed"
+            elif not step.mac_placement and (step.started_at > 0
+                    or isinstance(step.execution, execution_identity.ObservedExecution)):
+                remote_row["assignment_target"] = step.assignment_target or step.assignment_host
             if reference := gate_kill_reference(step):
                 remote_row["kill_ref"] = reference
+            if (remote_row.get("guest_run") or remote_row.get("guest_unconfirmed")
+                    or remote_row.get("scaler_run") or remote_row.get("assignment_target")):
+                replace_hold_with_remote_row(step.owner_run, remote_row)
             walk.append(remote_row)
             continue
         if isinstance(memory, admission_records.UnownedSliceMemory):
@@ -4448,6 +4476,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                                    verify_source_missing=verify_source_missing,
                                    tooltip_owner=members.placement_tooltip_owner(placed) if placed is not None else None)
             work_rows.append(mac_row)
+            if placed is not None:
+                replace_hold_with_remote_row(placed.owner_run, mac_row)
+    # The held slot still contributes to memory totals (List 718).
+    work_rows = [row for row in work_rows
+                 if not row.get("between_steps") or row.get("run_key") not in hidden_hold_keys]
     work_rows.sort(key=lambda row: row["started_at"])
     model = queue_view.QueueModel(parsed, labels, names=names)
     limit_cloud_names: dict[wire.Owner, str] = {}
