@@ -858,7 +858,7 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
  check(field.textContent==='a' && document.activeElement===field,'The refresh keeps the editable text and focus.');
 ''', reduced_motion=True)
 
-    def test_version_notice_item_lists_its_linked_items_with_titles(self) -> None:
+    def test_studio_detail_lists_its_linked_items_with_titles(self) -> None:
         missing = self.add("Remove this fixture record", number=406)
         closed = self.add("Close this check", number=512)
         _ = self.add("Check the notice", number=713)
@@ -866,8 +866,9 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
         shown = the_list.update(MORTY.id, shown.id, {"related_to": (512, 713, 406)}, source="morty")
         _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="morty")
         (the_list.folder(MORTY.id) / f"{missing.id}.md").unlink()
-        markup = list_page.render(self.root / "reviews", include_counts=False,
-                                  version_item=list_page.ListRecord(MORTY.id, shown)).decode()
+        root = self.root / "reviews"
+        markup = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, shown),
+                                              status=change_page.DeliveryStatus(root), review_records={}).decode()
         section = markup.split('data-linked-items>', 1)[1].split('</section>', 1)[0]
         parsed = ElementTree.fromstring('<section>' + section.replace(' data-list-linked-card ', ' data-list-linked-card="" ')
                                         + '</section>')
@@ -5631,6 +5632,27 @@ document.body.append(result);
             timed_key, dated_key = eta_sort_key(timed_row), eta_sort_key(dated_row)
             self.assertEqual((timed_key[0], dated_key[0]), (0, 0))
             self.assertLess(timed_key, dated_key)
+
+    def test_list_detail_uses_a_published_done_review(self) -> None:
+        root = self.root / 'reviews'
+        report = investigation.file(OWNER.id, 'Find the cause', 'Why did it stop?',
+                                    waiting_why='The owner must complete the investigation.')
+        _ = investigation.answer(OWNER.id, report.id, 'The cause is known.')
+        _ = investigation.mark_read(OWNER.id, report.id)
+        key = f'investigation/{OWNER.id}/{report.id}'
+        item = self.add('Follow up on the investigation')
+        item = the_list.link(MORTY.id, item.id, (key,), source='morty')
+        entry = list_page.ListRecord(MORTY.id, item)
+        status = change_page.DeliveryStatus(root)
+        snapshot = review_page.build_snapshot(root)
+        with patch('secrets.token_hex', return_value='a' * 32):
+            expected = list_page.render_item_detail(root, entry, status=status,
+                                                    review_records=list_page.LinkedReviewRead.FROM_DISK)
+            with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as read:
+                actual = list_page.render_item_detail(root, entry, status=status, review_records=snapshot.records.copy())
+        self.assertIn(b'Reviews done', expected)
+        self.assertEqual(actual, expected)
+        read.assert_not_called()
 
     def test_linked_reviews_share_one_current_read_and_link_to_the_review_cards(self) -> None:
         reviews: list[review_items.ReviewItem] = []

@@ -1017,6 +1017,14 @@ The refresh keeps the open form when its body has the same version as the new in
 If the body request or index reports a missing item, the browser closes the card and shows the missing item notice.
 The Show chips replace the right count text.
 All includes active Review records and open For you actions.
+The Review build also retains the records that open List items need for their details.
+The build uses the saved Review keys to read those records from their existing stores.
+The build records the same notice as the full reader when a linked record has a read error.
+The build uses the full reader's order to select a record when more than one file has the same key.
+List detail uses the retained records from the current snapshot.
+Changes to these records alone keep the browser index version.
+A List handoff refresh reads the current List links and updates the retained records.
+The Review build watches the source files and updates the records when a source changes.
 Old completed Change and Investigation links open the saved result or history.
 The filters-hide notice clears when the current filters include the item.
 Older Changes and Questions pages clear save notices when the item leaves the pending set.
@@ -1705,7 +1713,11 @@ When the record has no usable email, the title says **No email in the login reco
 The readings are whole numbers. Between two readings, the cell subtracts the **used / hour** rate for the time since the value last changed.
 It subtracts at most 0.9, so it never shows the next whole reading early, and the next reading corrects it by less than one point.
 With no rate or no current reading, the cell shows the whole reading, such as `60.0%`. The **left** sort uses the shown value.
-**Fable left** follows **left** and shows the cached weekly Fable percent for Claude accounts, as a whole number.
+**Fable left** follows **left** and shows the weekly Fable percent for Claude accounts.
+It uses the same estimate as **left**, with a rate from saved Fable readings that share the current reading's reset time.
+It shows one decimal place when the reset time is known and the current window gives a rate.
+Otherwise, it shows the cached whole percent, such as `42%`.
+The sort and move dialog use the shown percent.
 It is empty for Codex accounts. It shows a dash for a Claude account when the cache has no current Fable window.
 The cell is dim, at 40% opacity, when the account's weekly **left** is `accounts_fable_dim_left_percent` or less (List 1055).
 The key is in `config/review_links.conf` and starts at 1. The dim cell's title names the limit.
@@ -1956,7 +1968,8 @@ It also includes the list markup outside the rows, including the status, filters
 The comparison ignores the random title request and its signature.
 Studio builds the new list from the delta and the retained rows, then applies it through the full refresh path.
 The server sends the full page if the delta is unavailable or the request has no eligible ETag.
-Requests for a delivery or version card still read the full response.
+Requests for a delivery still read the full response.
+Studio reads individual item details with the `detail=1` query.
 A read gets the kept page while each of these stays the same:
 - every file and folder that the render opened for reading or listed, by its file stamp before the read;
 - the staff snapshot, the user zone, the saved theme and the version of the published Review records.
@@ -4272,20 +4285,24 @@ The page adds bottom scroll space and scroll padding from the top of the stack t
 A linked Review card reduces its height by the same amount.
 The card body scrolls when it has enough space between the header and footer.
 The full card scrolls when the body cannot fit between them.
-A link in the New version loaded notice opens its List item inside the notice, under its row.
-The item shows whole, down to its buttons, with no scroll bar of its own.
-While an item is open, the notice has no height limit, and the console page moves down below it.
-The page scrolls to show the item down to its buttons, and it keeps the row of the item in view.
-A click on another row opens that item under its row.
-Escape, Close or the Clear button of the row closes the item. The item also closes when its row goes away.
-The item frame does not move in the page, because a move loads its page again. The flex order puts it under its row.
-A held action on a List item from the New version loaded notice hides the item and its notice row when the Undo toast appears.
-Unpark, Unschedule and the priority buttons do not hide them.
-The notice hides when no row stays visible.
-Undo or a failed save shows the item and its row again.
-A confirmed save closes the item and clears its row, as the row's Clear button does.
-Closing the List item from the notice hides its frame while a save finishes.
-Close and Escape both return focus to the notice link.
+Delivered appears between Builds and Disks. Morty owns the page.
+It reads the List rows named by uncleared changes in the version record.
+It sorts the rows by the last transition into Delivered.
+The rows show the Studio type icon, item number, title and delivery time.
+Each time shows the day and time in the user zone, including today.
+The time column has one width and aligns the text to the right.
+The header shows the total and new counts.
+It shows a count with the Studio icon and color for each type with rows.
+The counts follow the Studio type order.
+The console news record supplies the sparkle marks for the page and its new rows.
+The navigation hides its mark while Delivered is open.
+Delivered records the displayed keys after the focused page shows the rows.
+The navigation reads the current version record for the Delivered mark.
+The item number opens Studio at the item in the console shell.
+Clear and Clear all use the Settings Undo time and the version record's clear endpoint.
+The server checks the clear form before it accepts a hold.
+After a restart, the server releases that hold if the revision still matches.
+Delivered updates the rows and counts in place on refresh and when the server confirms a clear.
 The server releases an accepted hold when its timer expires, even after a reload.
 The page removes the scroll space from frames that close or when no toast is visible.
 The toast uses the console colors.

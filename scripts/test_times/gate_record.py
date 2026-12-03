@@ -5,6 +5,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from enum import Enum, auto
 import hashlib
 import io
 import json
@@ -738,11 +739,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+class _NoHistoryFactor(Enum):
+    EXTERNAL_DEADLINE = auto()
+
+
 @dataclass(frozen=True)
 class GateTimeLimit:
-    """The history supports a deadline for this run."""
+    """The deadline duration and the factor if gate history set it."""
 
     seconds: float
+    # The factor does not change how two durations compare.
+    history_factor: float | _NoHistoryFactor = field(default=_NoHistoryFactor.EXTERNAL_DEADLINE, compare=False)
 
 
 @dataclass(frozen=True)
@@ -813,7 +820,7 @@ def history_time_limit(connection: sqlite3.Connection, vcpus: int, modules: Sequ
                  AND selection = 'full' AND step = 'gate' AND wall_s > 0 AND modules_run > 0
                ORDER BY started_at DESC, id DESC LIMIT ?""", (vcpus, jobs, count)).fetchall())]
         if walls:
-            return GateTimeLimit(factor * statistics.median(walls))
+            return GateTimeLimit(factor * statistics.median(walls), factor)
         return NoGateTimeLimit(f"no passing full gate history for {vcpus} vCPUs at {jobs} jobs")
     names = [path.removeprefix("scripts/") for path in modules]
     keys = [name.split("/", 1) for name in names]
@@ -828,7 +835,7 @@ def history_time_limit(connection: sqlite3.Connection, vcpus: int, modules: Sequ
             return NoGateTimeLimit(f"no passing module history for {name} on {vcpus} vCPUs")
         medians.append(median)
     if medians:
-        return GateTimeLimit(factor * max(max(medians), sum(medians) / jobs))
+        return GateTimeLimit(factor * max(max(medians), sum(medians) / jobs), factor)
     return NoGateTimeLimit(f"no passing module history for {vcpus} vCPUs")
 
 

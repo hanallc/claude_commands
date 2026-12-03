@@ -142,6 +142,7 @@ class SharedGateAdmissionTests(ServiceGateFixture):
     def test_suites_report_old_gate_folders_and_keep_their_records(self) -> None:
         parent = self.root / "gate-test-runs"
         fixture_parent = gate.gate_test_parent(parent / "mg-fixture")
+        self.assertEqual(fixture_parent, parent / "mg-fixture" / "gate-tests")
         fixture_parent.mkdir(parents=True)
         held = build_folders.create_build_folder(build_folders.UniqueBuildFolder(
             "merge-gate-test-", build_folders.ExplicitBuildParent(fixture_parent)))
