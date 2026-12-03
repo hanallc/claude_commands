@@ -116,9 +116,13 @@ def create_staff_launch_claude_account(label: str, login: str) -> None:
 
     home = Path.home().resolve()
     source = home / ".claude.json"
-    destinations = (source, home / f".{label}", note_file.note_path(label))
-    if home == _LOGIN_HOME.resolve() or any(not path.resolve().is_relative_to(home) for path in destinations):
+    if home == _LOGIN_HOME.resolve():
         raise AssertionError(f"staff launch fixture needs a private home: {home}")
+    destinations = (source, home / f".{label}", note_file.note_path(label))
+    for path in destinations:
+        resolved = path.resolve()
+        if not resolved.is_relative_to(home):
+            raise AssertionError(f"staff launch fixture path {path} resolves to {resolved} outside {home}")
     if not source.exists():
         write_text_atomic(source, "{}\n")
     create_claude_account(label, login)
