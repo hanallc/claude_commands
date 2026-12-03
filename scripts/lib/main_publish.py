@@ -183,9 +183,12 @@ def start_readers(*stems: str) -> list[str]:
     return [reader_start_notice(reader).notice for reader in readers_for(set(stems))]
 
 
-class PendingConfigReaders(TypedDict):
+class CommitReaderBatch(TypedDict):
     stems: list[str]
     started: list[str]
+
+
+type StartedReadersByStem = dict[str, list[str]]
 
 
 def reader_journal(checkout: Path) -> Path:
@@ -193,14 +196,23 @@ def reader_journal(checkout: Path) -> Path:
                                  "live-settings-readers.json").strip())
 
 
-def pending_readers(path: Path) -> dict[str, PendingConfigReaders]:
+def pending_readers(path: Path) -> StartedReadersByStem:
     try:
         contents = cast(object, json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
         return {}
     if not isinstance(contents, dict):
-        raise ValueError(f"{path} must contain the pending readers by commit")
-    return cast(dict[str, PendingConfigReaders], contents)
+        raise ValueError(f"{path} must contain the pending config readers")
+    pending: StartedReadersByStem = {}
+    for name, entry in cast(dict[str, list[str] | CommitReaderBatch], contents).items():
+        if isinstance(entry, dict):
+            stems, started = entry["stems"], entry["started"]
+        else:
+            stems, started = [name], entry
+        for stem in stems:
+            # Keep a reader pending if any older batch still needs it.
+            pending[stem] = [reader for reader in pending.get(stem, started) if reader in started]
+    return pending
 
 
 def changed_config_stems(checkout: Path, move: waiting_rows.CheckoutMove) -> list[str]:
@@ -216,39 +228,29 @@ def changed_config_stems(checkout: Path, move: waiting_rows.CheckoutMove) -> lis
 
 
 def retry_live_readers(checkout: Path) -> None:
-    """Start pending readers for installed commits under the settings journal lock."""
+    """Start pending readers for the live settings under the journal lock."""
     if (checkout / "config").resolve() != conf.directory().resolve():
         return
     try:
         path = reader_journal(checkout)
         pending = pending_readers(path)
-        ready: dict[str, PendingConfigReaders] = {}
-        for tip, batch in pending.items():
-            if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", tip):
-                print(f"Invalid commit in the config reader journal: {tip!r}", file=sys.stderr)
-                continue
-            relation = git(checkout, "merge-base", "--is-ancestor", tip, "HEAD", time_limit=CommandTimeLimit(30))
-            if relation.returncode == 0:
-                ready[tip] = batch
-            elif relation.returncode != 1:
-                print(f"Could not check pending config readers for {tip}: {first_line(relation)}", file=sys.stderr)
-        readers = {tip: readers_for(set(batch["stems"])) for tip, batch in ready.items()}
-        starts: dict[str, list[PendingConfigReaders]] = {}
-        for tip, batch in ready.items():
-            for reader in readers[tip]:
-                if reader not in batch["started"]:
-                    starts.setdefault(reader, []).append(batch)
-        for reader, batches in starts.items():
+        readers = {stem: readers_for({stem}) for stem in pending}
+        starts: dict[str, list[str]] = {}
+        for stem, started_readers in pending.items():
+            for reader in readers[stem]:
+                if reader not in started_readers:
+                    starts.setdefault(reader, []).append(stem)
+        for reader, stems in starts.items():
             started, notice = reader_start_notice(reader)
             print(notice)
             if started:
-                for batch in batches:
-                    batch["started"].append(reader)
+                for stem in stems:
+                    pending[stem].append(reader)
                 write_text_atomic(path, json.dumps(pending) + "\n", new_file_mode=0o600)
-        complete = [tip for tip, batch in ready.items() if set(readers[tip]) <= set(batch["started"])]
+        complete = [stem for stem, started in pending.items() if set(readers[stem]) <= set(started)]
         if complete:
-            for tip in complete:
-                del pending[tip]
+            for stem in complete:
+                del pending[stem]
             write_text_atomic(path, json.dumps(pending) + "\n", new_file_mode=0o600)
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"Could not finish the config reader journal: {error}", file=sys.stderr)
@@ -262,7 +264,8 @@ def apply_live_move(checkout: Path, move: waiting_rows.CheckoutMove, pending: wa
         if stems:
             path = reader_journal(checkout)
             readers = pending_readers(path)
-            readers[move.tip] = PendingConfigReaders(stems=stems, started=[])
+            for stem in stems:
+                readers[stem] = []
             write_text_atomic(path, json.dumps(readers) + "\n", new_file_mode=0o600)
     waiting_rows.apply_move(checkout, rows, pending)
     retry_live_readers(checkout)

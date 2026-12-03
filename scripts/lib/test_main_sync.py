@@ -18,7 +18,7 @@ from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from typing import override
 
-from scripts.lib import live_settings, main_publish, main_sync, waiting_rows
+from scripts.lib import land_main, live_settings, main_publish, main_sync, waiting_rows
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import session_send
@@ -205,6 +205,32 @@ class MainSyncTests(unittest.TestCase):
             self.assertEqual(git(self.checkout, "rev-parse", "FETCH_HEAD"), topic)
             self.assertEqual(git(self.checkout, "rev-parse", "HEAD", "origin/main").splitlines(), [tip, tip])
             self.assertEqual(git(self.checkout, "for-each-ref", "refs/main-sync"), "")
+
+        with (self.subTest(case="publish setup rebases a commit with a pending reader"),
+              unittest.mock.patch.dict(os.environ, {"CONF_DIR": str(self.checkout / "config")})):
+            path = self.checkout / "config/cloud_gate.conf"
+            _ = path.write_text("updated settings\n")
+            _ = git(self.checkout, "commit", "-qam", "tune(cloud_gate): update the settings")
+            local_tip = git(self.checkout, "rev-parse", "HEAD")
+            _ = git(self.checkout, "reset", "--hard", tip)
+            with unittest.mock.patch.object(main_publish, "launch_reader",
+                                            side_effect=(OSError("fixture start failure"), None)) as start:
+                main_publish.install_live_checkout(self.checkout, local_tip, fast_forward=True, expected_head=tip)
+                self.assertEqual(start.call_args_list, [unittest.mock.call("aws-page"), unittest.mock.call("quota")])
+            with unittest.mock.patch.object(land_main, "land", side_effect=land_main.LandError("fixture push failure")):
+                self.assertEqual(main_publish.push(self.checkout), (False, "not pushed: fixture push failure"))
+            remote_tip = self.commit("further peer work")
+            with unittest.mock.patch.object(main_publish, "launch_reader",
+                                            side_effect=(OSError("fixture start failure"), None)) as retry:
+                main_publish.ready(self.checkout)
+                self.assertEqual(git(self.checkout, "rev-parse", "HEAD^"), remote_tip)
+                self.assertNotEqual(git(self.checkout, "rev-parse", "HEAD"), local_tip)
+                self.assertEqual(path.read_text(), "updated settings\n")
+                retry.assert_called_once_with("aws-page")
+                _ = git(self.checkout, "push", "-q", "origin", "main")
+                self.assertEqual(main_sync.sync(self.checkout).state, main_sync.CURRENT)
+                self.assertEqual(main_sync.sync(self.checkout).state, main_sync.CURRENT)
+                self.assertEqual(retry.call_args_list, [unittest.mock.call("aws-page")] * 2)
 
     def test_an_advanced_checkout_cannot_move_back_during_claude_sync(self) -> None:
         base = git(self.checkout, "rev-parse", "HEAD")

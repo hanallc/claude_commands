@@ -109,8 +109,10 @@ Main synchronization, publish setup and promotion record the changed file stems 
 They start the readers after the checkout move and the restoration of waiting rows.
 On Linux, each reader runs in a transient systemd user service.
 On macOS, each reader runs in a detached process.
-Main synchronization retries failed starts for installed commits, even when the checkout is current.
+The journal records pending readers by config stem, so a rebase preserves failed starts.
+Main synchronization retries those readers even when the checkout is current.
 The `aws-page` reader publishes the AWS page from saved readings and live settings.
+Each successful regional Spot reading saves the requested instance types, including types with no offers.
 The `builds-report` reader requests a refresh on the next Builds feed cycle.
 
 ## Checks

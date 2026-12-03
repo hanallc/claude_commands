@@ -1458,6 +1458,8 @@ Changes to `aws_target.conf`, `build_steps.conf` and `cloud_gate.conf` also requ
 After each push to main, `.claude/config/post_push.sh` publishes it again
 when the push changes the page code and the pushing checkout is at the pushed commit, as the promotion step's ~/.claude is.
 The Prices and quotas card follows the Spend card.
+Each successful regional Spot reading saves all requested instance types in `requested_types`.
+A failed read preserves the prior regional reading and its requested types.
 The card uses the regional snapshot's `requested_types` list to classify missing prices.
 A requested type with no offer in a current regional snapshot shows `Not sold here`.
 If the current regional snapshot has no request record for a type, the card says `price not read yet`.

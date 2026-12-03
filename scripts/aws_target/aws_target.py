@@ -528,7 +528,8 @@ def snapshot(settings_path: Path, directory: Path, *, execute: AwsExecutor = exe
                 prices.extend(dict(region=row.region, zone=row.zone, instance_type=row.instance_type,
                     usd_per_hour=str(row.usd_per_hour), read_at=row.read_at) for row in regional)
                 readings = [row for row in readings if row.get('region') != region]
-                readings.append(dict(region=region, read_at=now, standard_vcpus=str(standard), gpu_vcpus=str(gpu)))
+                readings.append(dict(region=region, read_at=now, requested_types=list(sizes),
+                                     standard_vcpus=str(standard), gpu_vcpus=str(gpu)))
                 read_prices.extend(regional)
                 _ = failures.pop(region, None)
             except (AwsUnavailable, OSError, ValueError, KeyError, TypeError, ArithmeticError, subprocess.SubprocessError) as error:

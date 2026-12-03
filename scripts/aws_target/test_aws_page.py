@@ -18,7 +18,9 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
-from scripts.aws_target import aws_page, cloud_gate, console_help, ledger, ledger_test_support, quota_requests, run_cost, spot_table
+from scripts.aws_target import (
+    aws_page, aws_target, cloud_gate, console_help, ledger, ledger_test_support, quota_requests, run_cost, spot_table,
+)
 from scripts.aws_target import spend as aws_spend
 from scripts.aws_target.aws_cli import AwsCli
 from scripts.lib import conf, conf_reads
@@ -291,16 +293,32 @@ class AwsPageLaunchStateTests(PageCostFixture):
             self.assertEqual(tables.prices[1].not_sold, frozenset())
             self.assertTrue('price not read yet' in leaf.read_text())
             for requested, other_offer, expected, marked in (
-                (['g6.2xlarge'], True, 'price not read yet', False),
-                (['g6.2xlarge', size], False, spot_table.NOT_SOLD, True),
+                (('g6.2xlarge',), True, 'price not read yet', False),
+                (('g6.2xlarge', size), False, spot_table.NOT_SOLD, True),
             ):
                 with self.subTest(requested=requested, other_offer=other_offer):
-                    prices = [price]
                     if other_offer:
-                        prices.append({**price, 'region': 'us-east-2', 'zone': 'us-east-2a', 'instance_type': size})
-                    _ = snapshot.write_text(json.dumps({
-                        'regions': [{**reading, 'requested_types': requested}], 'prices': prices,
-                    }))
+                        other = {**price, 'region': 'us-east-2', 'zone': 'us-east-2a', 'instance_type': size}
+                        _ = snapshot.write_text(json.dumps({
+                            'regions': [{**reading, 'requested_types': list(requested)}], 'prices': [price, other],
+                        }))
+                    else:
+                        def read_aws(operation: str, *args: str, service: str = 'ec2') -> dict[str, object]:
+                            if operation == 'describe-spot-price-history':
+                                self.assertEqual(service, 'ec2')
+                                self.assertEqual(tuple(item for item in args if item.startswith('g6.')), requested)
+                                return {'SpotPriceHistory': [{
+                                    'AvailabilityZone': price['zone'], 'InstanceType': price['instance_type'],
+                                    'SpotPrice': price['usd_per_hour'],
+                                    'Timestamp': datetime.fromtimestamp(stamp, UTC).isoformat(),
+                                }]}
+                            self.assertEqual(operation, 'get-service-quota')
+                            self.assertEqual(service, 'service-quotas')
+                            return {'Quota': {'Value': 32}}
+
+                        with (mock.patch.object(AwsCli, 'call', side_effect=read_aws),
+                              mock.patch.object(aws_target, 'read_snapshot_quota_requests', return_value=())):
+                            self.assertEqual(aws_target.snapshot(self.settings, self.state, clock=lambda: stamp), 0)
                     gpu_prices = spot_table.spot_tables(self.state, stamp, settings_path=self.settings).prices[1]
                     self.assertEqual(gpu_prices.rows, (('us-east-1', '0.1600', expected),))
                     self.assertEqual(gpu_prices.not_sold, frozenset({(0, 2)}) if marked else frozenset())
