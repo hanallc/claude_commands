@@ -207,7 +207,9 @@ background:var(--card);color:var(--ink);border-radius:8px;cursor:pointer}
 
 SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT
           + page_frame.LIST_ROW_TOGGLE_SCRIPT + r"""(() => {
-let content=document.querySelector('[data-delivered]'),saving=false,itemFrame=null;
+const content=document.querySelector('[data-delivered]');
+const clearControls={querySelectorAll:()=>content.querySelectorAll('button[name=clear]')};
+let saving=false,itemFrame=null;
 const failure=document.querySelector('#delivered-failure');
 const deliveryFailures=new Map();
 let clearFailure='';
@@ -225,7 +227,7 @@ let lastSeenBody='',sendingSeen=false;
 function saveShownRows(){
  const form=content;
  requestAnimationFrame(()=>requestAnimationFrame(async ()=>{
-  if(form!==content || frame?.hidden || document.visibilityState!=='visible' ||
+  if(frame?.hidden || document.visibilityState!=='visible' ||
      !focusDocument.hasFocus() || sendingSeen) return;
   const keys=[...form.querySelectorAll('[data-delivered-key]')].map(row=>row.dataset.deliveredKey);
   const body=JSON.stringify({token:form.elements.token.value,keys});
@@ -251,6 +253,9 @@ function markRows(form){
  if(total) total.textContent=count+' new';
 }
 markRows(content);
+// Store the row markup before a user opens the item or starts a Clear.
+const rowMarkup=new WeakMap();
+for(const row of content.querySelectorAll('[data-delivered-key]')) rowMarkup.set(row,row.innerHTML);
 saveShownRows();
 focusDocument.defaultView.addEventListener('focus',saveShownRows);
 document.addEventListener('visibilitychange',saveShownRows);
@@ -342,8 +347,8 @@ function createItem(row){
  return card;
 }
 document.addEventListener('click',event=>{
- const row=event.target.closest('[data-delivered-key]');
- if(!row || event.target.closest('button[type=submit]') || saving ||
+ const row=event.target.closest('[data-delivered-key]:not([data-send-held])');
+ if(!row || event.target.closest('button[type=submit]') ||
     row.querySelector('.delivered-item[data-send-held]')) return;
  if(itemFrame?.parentElement===row && !(itemFrame.hidden && itemFrame.hasAttribute('data-load-failed'))){
   showItem(itemFrame,itemFrame.hidden);
@@ -353,29 +358,32 @@ document.addEventListener('click',event=>{
  itemFrame=row.querySelector('.delivered-item:not([data-item-closed])') ?? createItem(row);
  showItem(itemFrame,true);
 });
-function replaceRows(form){
- const cards=content.querySelectorAll('.delivered-item');
- if(!cards.length){content.replaceWith(form);content=form;return;}
- // Move rows with frames without disconnecting them.
- const rows=new Map(Array.from(cards,card=>[card.dataset.itemKey,card.parentElement]));
+function updateRows(form){
+ const incoming=new Map(Array.from(form.querySelectorAll('[data-delivered-key]'),row=>[row.dataset.deliveredKey,row]));
  const list=content.querySelector('ul');
- for(const row of [...list.children]) if(!row.querySelector('.delivered-item')) row.remove();
+ const rows=new Map();
+ for(const row of [...list.children]){
+  const key=row.dataset.deliveredKey ?? row.querySelector('.delivered-item')?.dataset.itemKey;
+  if(incoming.has(key)) rows.set(key,row);
+  else retireRow(row);
+ }
  let cursor=list.firstElementChild;
- for(const fresh of form.querySelectorAll('[data-delivered-key]')){
-  const key=fresh.dataset.deliveredKey,row=rows.get(key) ?? fresh;
+ for(const [key,fresh] of incoming){
+  const row=rows.get(key) ?? fresh,markup=fresh.innerHTML;
   if(row===fresh) list.insertBefore(row,cursor);
   else{
-   rows.delete(key);
-   for(const node of [...row.children]) if(!node.matches('.delivered-item')) node.remove();
-   row.prepend(...fresh.children);
-   row.dataset.deliveredKey=key;
-   row.hidden=false;
-   setDeliveredToggle(row);
+   if(rowMarkup.get(row)!==markup || row.hidden){
+    for(const node of [...row.children]) if(!node.matches('.delivered-item')) node.remove();
+    row.prepend(...fresh.children);
+    row.dataset.deliveredKey=key;
+    row.hidden=false;
+    setDeliveredToggle(row);
+   }
    if(row!==cursor) list.moveBefore(row,cursor);
   }
+  rowMarkup.set(row,markup);
   cursor=row.nextElementSibling;
  }
- for(const row of rows.values()) retireRow(row);
  content.querySelector('header').replaceWith(form.querySelector('header'));
  content.querySelector('.delivered-empty').hidden=form.querySelector('.delivered-empty').hidden;
  content.elements.token.value=form.elements.token.value;
@@ -422,13 +430,12 @@ async function refresh(_supersede,current){
  if(newer) return newer;
  markRows(form);
  const focus=document.activeElement;
- const row=focus.closest('[data-delivered-key]');
+ const key=focus.closest('[data-delivered-key]')?.dataset.deliveredKey;
  const restore=content.contains(focus) && focus!==itemFrame;
- const submitting=Boolean(content.dataset.sending);
- replaceRows(form);
- if(submitting) setCardSubmitting(content,true);
- const next=row && content.querySelector('[data-delivered-key="'+CSS.escape(row.dataset.deliveredKey)+'"]');
- if(restore){
+ updateRows(form);
+ if(content.dataset.sending) setCardSubmitting(content,true,clearControls);
+ if(restore && document.activeElement!==focus){
+  const next=key && content.querySelector('[data-delivered-key="'+CSS.escape(key)+'"]');
   const selector=focus.matches('[data-delivered-toggle]') ? '[data-delivered-toggle]' : 'button[type=submit]';
   const target=next?.querySelector(selector) || content.querySelector('header button');
   target?.focus({preventScroll:true});
@@ -445,13 +452,23 @@ function holdClear(button){
  const rows=all ? [...form.querySelectorAll('[data-delivered-key]')] : [button.closest('[data-delivered-key]')];
  const [row,...companions]=rows;
  if(!row) return;
+ const openedItem=itemFrame?.hidden ? null : itemFrame;
  const hold=holdCard(row,undefined,{companions});
  saving=true;
  refreshPage.abandon();
  clearFailure='';
  showFailures();
- setCardSubmitting(form,true);
+ setCardSubmitting(form,true,clearControls);
  const undoText=all ? 'Clear all delivered items.' : 'Clear #'+button.value+'.';
+ function releaseClear(){
+  setCardSubmitting(form,false,clearControls);
+  if(document.activeElement===document.body){
+   const openedToggle=itemFrame && itemFrame!==openedItem && !itemFrame.hidden
+    ? itemFrame.parentElement.querySelector('[data-delivered-toggle]') : null;
+   const target=openedToggle ?? (button.isConnected ? button : content.querySelector('header button'));
+   target?.focus({preventScroll:true});
+  }
+ }
  return {hold,undoText,async finish(confirmed,refreshRows,failureMessage=''){
   if(failureMessage){
    clearFailure=failureMessage;
@@ -460,12 +477,9 @@ function holdClear(button){
   if(confirmed) confirmClear(rows);
   else hold.restore();
   saving=false;
-  setCardSubmitting(content,false);
-  if(document.activeElement===document.body){
-   const target=button.isConnected ? button : content.querySelector('header button');
-   target?.focus({preventScroll:true});
-  }
+  if(!confirmed) releaseClear();
   if(confirmed || refreshRows) await refreshPage.refresh(true);
+  if(confirmed) releaseClear();
   refreshPage.changed();
  }};
 }
