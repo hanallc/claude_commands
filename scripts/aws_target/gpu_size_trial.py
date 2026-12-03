@@ -564,15 +564,23 @@ def held_trial(folder: Path) -> Generator[None]:
 
 
 @contextmanager
-def new_trial(folder: Path, *, prune_previous: bool = True) -> Generator[None]:
+def new_trial(folder: Path, *, prune_previous: bool = True, region: PinValue = UNPINNED) -> Generator[None]:
+    """Reserve a trial folder and check the existing claims before preparation."""
     folder = host_trial_folder(folder)
     root = trial_root()
     with ExitStack() as held:
         with control_lock(root):
             if folder.exists() or folder.is_symlink():
                 raise FileExistsError('The new trial folder already exists: ' + str(folder))
-            # The existing option now reports previous trials for manual removal.
+            if isinstance(region, Pinned) or prune_previous:
+                claims = tuple(held for held in claim_state.read_claims(gpu_claim_paths())
+                               if held.record.get('cleanup_pending') or not gpu_claim_owner_ended(held.record))
+                if isinstance(region, Pinned) and region.value in full_gpu_regions(claims, folder.name):
+                    raise ValueError(f'The Hana GPU region {region.value} is busy')
+            else:
+                claims = ()
             if prune_previous:
+                regional_trials = {held.record['claim_id'] for held in claims if held.record.get('gpu_region')}
                 previous_folders = [path for path in sorted(root.iterdir())
                                     if path.name != '.locks' and (path.is_dir() or path.is_symlink())]
                 busy = False
@@ -581,6 +589,8 @@ def new_trial(folder: Path, *, prune_previous: bool = True) -> Generator[None]:
                     if previous.is_symlink():
                         continue
                     _ = host_trial_folder(previous)
+                    if previous.name in regional_trials:
+                        continue
                     try:
                         with trial_lock(previous, exclusive=True):
                             pass
@@ -2798,7 +2808,7 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
         # The queued path checks AWS before its claim; the hand command checks it here, before the preparation.
         require_hana_gpu_setup()
     folder = trial_root() / (launch.trial if isinstance(launch, AssignedHanaGpuLaunch) else uuid4().hex)
-    with new_trial(folder, prune_previous=False):
+    with new_trial(folder, prune_previous=False, region=request.region):
         with redirect_stdout(sys.stderr):
             prepare_locked(repo, commit, folder, request)
 

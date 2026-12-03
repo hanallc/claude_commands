@@ -115,6 +115,45 @@ def close_in_thread(server: service.AdmissionServer, closed: threading.Event) ->
 
 
 class PlacementStatusTests(unittest.TestCase):
+    def test_pinned_hana_gpu_regions_share_the_target_and_wait_when_their_region_is_full(self) -> None:
+        from scripts.aws_target.gate_pin import Pinned
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
+        from scripts.build_targets.target_config import PinnedTarget
+        from scripts.mac_test.claim_state import RepositoryScope
+
+        with PlacementFixture() as fixture:
+            write_memory_config(fixture.root / "build_admission.conf", gpu_test_slots="4")
+            _ = (fixture.root / "build_targets.conf").write_text(
+                "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                + "pinned_targets=hana-gpu\nkind.hana-gpu=ssh\nplatform.hana-gpu=linux\n"
+                + "settings.hana-gpu=cloud_gate.conf\n# whole: 1..\nunreachable_wait_seconds=600\n")
+            _ = (fixture.root / "cloud_gate.conf").write_text(
+                "execution_transport=hana-gpu\n# range: 1..60\napi_timeout_s=30\n"
+                + "# whole: 1..\nhana_gpu_runs_per_region=1\n")
+            destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana"), 1)
+
+            def submit(region: str) -> wire.Reply:
+                fixture.allow_next_start()
+                request = placement_request(fixture)
+                request = replace(request, route=PinnedTarget("hana-gpu"),
+                    constraints=replace(request.constraints, selection=placement.PinnedHost("hana-gpu"),
+                        candidates=(placement.PlacementCandidate(destination),), hana_gpu_region=Pinned(region)))
+                _ = publish_candidate(fixture, request)
+                reply, = fixture.connect(request).replies()
+                return reply
+
+            first = submit("eu-north-1")
+            self.assertIsInstance(first, wire.Assignment)
+            waiting = submit("eu-north-1")
+            assert isinstance(waiting, wire.PlacementWait), waiting
+            reason = "the requested Hana GPU region is busy"
+            self.assertEqual(waiting.wait, wire.PlacementResourceWait("hana-gpu", reason))
+            self.assertEqual(waiting.eligibility, (placement.CandidateEligibility(
+                destination, placement.TemporaryExclusion(reason)),))
+            self.assertIsInstance(submit("eu-west-2"), wire.Assignment)
+            self.assertIsInstance(submit("eu-south-1"), wire.Assignment)
+            self.assertEqual(len(fixture.server.current_assignments), 3)
+
     def replace_waiting_placement(self, fixture: PlacementFixture) -> wire.PlacementRequest:
         from scripts.build_queue.test_place_take import mac_step, replacing, unit_request, wait_in_line
         from scripts.build_queue.placement_test_support import local_candidate
