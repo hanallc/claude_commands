@@ -897,14 +897,18 @@ def claim_kind(record: RunRecord) -> MacClaimKind:
     return MacClaimKind.GUEST if record["claim_id"].startswith(MAC_LINUX_CLAIM_ID_PREFIX) else MacClaimKind.MIRROR
 
 
+def claim_uses_mac_lane(claim: HeldClaim, kind: MacClaimKind) -> bool:
+    """Keep unscoped claims in both lanes until they settle."""
+    return isinstance(claim.scope, WholeMacScope) or claim_kind(claim.record) is kind
+
+
 def mac_claim_holders(scope: RepositoryScope, claims: tuple[HeldClaim, ...], *,
                       kind: MacClaimKind, mirror_name: str = "") -> tuple[HeldClaim, ...]:
     """Find claims that share a repository or a native Mac mirror."""
     return tuple(claim for claim in claims
-                 if scopes_overlap(claim.scope, scope, mac=True)
-                 or (kind is MacClaimKind.MIRROR and claim_kind(claim.record) is MacClaimKind.MIRROR
-                     and isinstance(claim.scope, RepositoryScope)
-                     and claim.scope.name == (mirror_name or scope.name)))
+                 if claim_uses_mac_lane(claim, kind) and (scopes_overlap(claim.scope, scope, mac=True)
+                 or (kind is MacClaimKind.MIRROR and isinstance(claim.scope, RepositoryScope)
+                     and claim.scope.name == (mirror_name or scope.name))))
 
 
 def live_claims(paths: StatePaths) -> tuple[HeldClaim, ...]:
@@ -2255,12 +2259,15 @@ def claim_once(args: CliArguments, paths: StatePaths, scope: ClaimScope,
     except ClaimStateUnreadable as error:
         return unreadable_claim(error.path)
     for fence in fences:
+        if paths.platform == "macos" and isinstance(scope, RepositoryScope) and not claim_uses_mac_lane(fence, mac_kind):
+            continue
         if claim_blocks_scope(paths, fence, scope):
             start_claim_watcher(paths)
             return ClaimBusy(fence.record)
     if isinstance(replaces, _VerifiedMacReservation):
         claims = tuple(claim for claim in claims if claim.path != replaces.path)
-    overlapping = tuple(claim for claim in claims if scopes_overlap(claim.scope, scope, mac=paths.platform == "macos"))
+    overlapping = tuple(claim for claim in claims if scopes_overlap(claim.scope, scope, mac=paths.platform == "macos")
+        and (paths.platform != "macos" or not isinstance(scope, RepositoryScope) or claim_uses_mac_lane(claim, mac_kind)))
     identity = claim_state.ClaimIdentity(args.claim_id, args.episode, args.attempt)
     try:
         block = blocking_claim_block(paths, session)
@@ -2286,10 +2293,13 @@ def claim_once(args: CliArguments, paths: StatePaths, scope: ClaimScope,
                                                    claim_state.WaitReservationLocation.for_claim(claim.path, record))
                 return finished_claim(args, record, claim.path)
     try:
+        from scripts.mac_test.eligibility import KnownRepository
+
         registry = conf.read("build_targets")
         target = "mac-linux" if mac_kind is MacClaimKind.GUEST else paths.target
         if (not target_config.target_enabled(registry, target)
-                or isinstance(scope, RepositoryScope) and target_config.lane_limit(registry, target, scope.name) == 0):
+                or isinstance(scope, RepositoryScope) and isinstance(target_config.lane_limit(registry, target,
+                    KnownRepository(scope.name, scope.key).policy_name), target_config.ClosedLane)):
             return ClaimDenied(12, f"The {target} lane is off")
     except ConfigError as error:
         return ClaimDenied(12, str(error), to_stderr=True)
@@ -2341,7 +2351,13 @@ def claim_once(args: CliArguments, paths: StatePaths, scope: ClaimScope,
         claimed["repo_key"] = scope.key
     path = claim_path(paths, scope)
     if isinstance(mac_repository, claim_state.MacMirrorIdentity) and isinstance(scope, RepositoryScope):
-        selected_repository = mac_repository.for_new_claim()
+        prefix = MAC_LINUX_CLAIM_ID_PREFIX if mac_kind is MacClaimKind.GUEST else ""
+        selected_repository = mac_repository.for_new_claim(prefix=prefix)
+        if mac_kind is MacClaimKind.MIRROR and any(
+                claim.path == paths.claims / selected_repository.claim_file and not claim_uses_mac_lane(claim, mac_kind)
+                for claim in claims):
+            # A guest from older code can still hold the original claim file.
+            selected_repository = mac_repository.for_new_claim(prefix="native-")
         if "remote_host" in claimed:
             selected_repository = selected_repository.for_remote_claim()
         claimed["mac_repository"] = selected_repository.record()
@@ -2501,6 +2517,8 @@ def adopt_wait_claim(args: CliArguments, paths: StatePaths, scope: ClaimScope,
     if "remote_host" not in claim.record:
         for other in all_claims:
             if (other.path != claim.path and scopes_overlap(other.scope, scope, mac=paths.platform == "macos")
+                    and (paths.platform != "macos" or not isinstance(claim.scope, RepositoryScope)
+                         or claim_uses_mac_lane(other, claim_kind(claim.record)))
                     and run_is_live(other.record)):
                 return ClaimBusy(other.record)
         try:
@@ -3014,7 +3032,10 @@ def free_now(
         if not recover_mac_backoff and isinstance(eligibility.read_backoff(time.time(), paths.target),
                                                    eligibility.ActiveBackoff):
             return "backoff"
-    elif not guest:
+    elif guest:
+        if not target_config.target_enabled(conf.read("build_targets"), eligibility.MAC_LINUX_TARGET):
+            return "off"
+    else:
         if not target_config.target_enabled(conf.read("build_targets"), paths.target):
             return "off"
         target_settings = (eligibility.read_target_settings(settings)
@@ -3043,15 +3064,18 @@ def free_now(
         fences = claim_state.read_lost_mac_fences(paths)
     except (OSError, StateReadError):
         return "state"
-    if any(claim_blocks_scope(paths, fence, scope) for fence in fences):
+    if any(claim_blocks_scope(paths, fence, scope) and (paths.platform != "macos"
+           or not isinstance(scope, RepositoryScope) or claim_uses_mac_lane(fence, mac_kind)) for fence in fences):
         if recover_mac_backoff:
             start_claim_watcher(paths)
         return "busy"
     repository_name = (None if guest else repository.repo_name(str(repo_root)) if paths.platform == "linux"
                        else scope.name if isinstance(scope, RepositoryScope) else None)
-    if repository_name is not None and target_config.lane_limit(
-            conf.read("build_targets"), paths.target, repository_name) == 0:
-        return "off"
+    lane = "mac-linux" if guest else paths.target
+    if isinstance(scope, RepositoryScope):
+        name = eligibility.KnownRepository(scope.name, scope.key).policy_name
+        if isinstance(target_config.lane_limit(conf.read("build_targets"), lane, name), target_config.ClosedLane):
+            return "off"
     if repository_name is not None and isinstance(
             eligibility.read_mirror_busy(time.time(), repository_name, paths.target), eligibility.ActiveBackoff):
         return "busy"

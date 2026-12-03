@@ -29,6 +29,7 @@ class KeyRefusalTests(CostFixture):
         self.lifecycle_error = None
         self.refresh_error = None
         self.switch(hana='on', gate='on')
+        self.configure_targets('enabled.hana-gpu=off')
 
     def switch(self, *, hana: str, gate: str) -> None:
         self.configure_targets(f'enabled.hana-aws={hana}')
@@ -106,7 +107,11 @@ class KeyRefusalTests(CostFixture):
         self.assertEqual(self.tick(), 0)
         self.switch(hana='on', gate='on')
         self.assertEqual(self.tick(), 0)
+        self.configure_targets('enabled.hana-gpu=on')
         self.switch(hana='off', gate='off')
+        self.assertEqual(self.tick(), 0)
+        self.assertEqual(key_refusal.read(self.state), key_refusal.KeyRefused('AuthFailure', 1000, off_seen=False))
+        self.configure_targets('enabled.hana-gpu=off')
         self.assertEqual(self.tick(), 0)
         self.assertEqual(key_refusal.read(self.state), key_refusal.KeyRefused('AuthFailure', 1000, off_seen=True))
         self.assertEqual(self.events, [])

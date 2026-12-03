@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from scripts.aws_target.hana_placement import HanaEvidenceRequest
     from scripts.build_queue import admission_records as records, placement
     from scripts.build_targets.target_config import SshTarget
+    from scripts.build_targets import target_config
     from scripts.lib import conf
     from scripts.mac_test import claim_state
 
@@ -36,11 +37,8 @@ def read_execution_transport(target: SshTarget) -> ExecutionTransport:
 
     return target_config.read_execution_transport(target)
 
-def read_settings(configuration: conf.ConfigRead) -> HanaRouteSettings:
-    """Read the workload without reading credentials or deployment records."""
-    from scripts.build_targets import target_config
+def _repository_and_kinds(configuration: conf.ConfigRead) -> tuple[str, tuple[placement.CommandKind, ...]]:
     from scripts.buildlog.repository import remote_identity
-    from scripts.lib import conf
 
     def repository_key(value: str) -> str:
         if value != remote_identity(value, str(configuration.source.parent)):
@@ -55,18 +53,27 @@ def read_settings(configuration: conf.ConfigRead) -> HanaRouteSettings:
             raise ValueError('Hana permits only check and lint judgments')
         return cast('tuple[placement.CommandKind, ...]', kinds)
 
+    return configuration.value('repository_identity', repository_key), configuration.value('kinds', permitted_kinds)
+
+
+def read_settings(configuration: conf.ConfigRead) -> HanaRouteSettings:
+    """Read the workload without reading credentials or deployment records."""
+    from scripts.build_targets import target_config
+    from scripts.lib import conf
+
     registry = conf.read("build_targets")
     try:
         enabled = target_config.target_enabled(registry, "hana-aws")
     except conf.Unusable:
         return DisabledHanaRoute()
-    maximum = target_config.lane_limit(registry, "hana-aws", "hana") if enabled else 0
-    if maximum != 1:
+    if not enabled:
         return DisabledHanaRoute()
-    key = configuration.value('repository_identity', repository_key)
-    kinds = configuration.value('kinds', permitted_kinds)
+    limit = target_config.lane_limit(registry, "hana-aws", "hana")
+    if not isinstance(limit, target_config.CappedLane):
+        return DisabledHanaRoute()
+    key, kinds = _repository_and_kinds(configuration)
     floor = configuration.value('free_floor_gib', conf.positive_whole)
-    return EnabledHanaRoute(key, kinds, maximum, floor)
+    return EnabledHanaRoute(key, kinds, limit.count, floor)
 
 
 def classify_command(step: str, kind: str, command: tuple[str, ...]) -> HanaStepPolicy:
@@ -373,6 +380,18 @@ def fixed_policy(transport: HanaControlTransport, repository: str, kind: str) ->
     return configured_route(conf.read(transport.settings), repository, kind)
 
 
+def _step_refusal(repository_key: str, kind: str, allowed_key: str, kinds: tuple[placement.CommandKind, ...]) -> str:
+    if repository_key != allowed_key:
+        return 'repo'
+    return '' if kind in kinds else 'command'
+
+
+def fixed_step_refusal(configuration: conf.ConfigRead, repository_key: str, kind: str) -> str:
+    """Check the repository and command without reading the current lane."""
+    allowed_key, kinds = _repository_and_kinds(configuration)
+    return _step_refusal(repository_key, kind, allowed_key, kinds)
+
+
 def configured_route(configuration: conf.ConfigRead, repository: str, kind: str) -> HanaStepRefused | EnabledHanaRoute:
     from scripts.mac_test import eligibility
 
@@ -380,11 +399,9 @@ def configured_route(configuration: conf.ConfigRead, repository: str, kind: str)
     if isinstance(settings, DisabledHanaRoute):
         return HanaStepRefused('off')
     identity = eligibility.repository_identity(Path(repository))
-    if isinstance(identity, eligibility.UnknownRepository) or identity.key != settings.repository_key:
-        return HanaStepRefused('repo')
-    if kind not in settings.kinds:
-        return HanaStepRefused('command')
-    return settings
+    key = identity.key if isinstance(identity, eligibility.KnownRepository) else ''
+    refusal = _step_refusal(key, kind, settings.repository_key, settings.kinds)
+    return HanaStepRefused(refusal) if refusal else settings
 
 
 def read_evidence(key: placement.HostEvidenceKey, request: HanaEvidenceRequest, *,
@@ -559,14 +576,28 @@ def gpu_cargo_command(kind: str, command: tuple[str, ...]) -> GpuCargoCommand | 
 def gpu_setup(transport: HanaGpuNextestTransport, *, configuration: conf.ConfigRead | None = None
               ) -> tuple[str, ...] | HanaStepRefused:
     """Read the Hana GPU lane and the saved gate grants without calling AWS."""
+    if not _gpu_lane_open():
+        return HanaStepRefused(GPU_SETUP_REQUIRED)
+    return _gpu_granted_sizes(transport, configuration=configuration)
+
+
+def _gpu_lane_open() -> bool:
+    from scripts.build_targets import target_config
+
+    try:
+        return not isinstance(gpu_claim_limit(), target_config.ClosedLane)
+    except (OSError, ValueError):
+        return False
+
+
+def _gpu_granted_sizes(transport: HanaGpuNextestTransport, *, configuration: conf.ConfigRead | None = None
+                       ) -> tuple[str, ...] | HanaStepRefused:
     from scripts.build_targets.target_config import ssh_target_state_directory
     from scripts.mac_test import claim_state
     from scripts.lib import conf
 
     settings = conf.read(transport.settings) if configuration is None else configuration
     try:
-        if gpu_claim_limit() == 0:
-            return HanaStepRefused(GPU_SETUP_REQUIRED)
         sizes = tuple(settings.words('hana_gpu_instance_types'))
         record = claim_state.read_json_object(ssh_target_state_directory('aws') / 'gate-deployment.json')
         granted = record.get('gpu_instance_types') if record else None
@@ -580,6 +611,18 @@ def gpu_setup(transport: HanaGpuNextestTransport, *, configuration: conf.ConfigR
 def gpu_step(transport: HanaGpuNextestTransport, repository: str, package: str, kind: str,
              command: tuple[str, ...], *, configuration: conf.ConfigRead | None = None
              ) -> placement.AllowedHost | placement.FixedExclusion:
+    """Check the command and the current GPU setup."""
+    from scripts.build_queue import placement
+
+    policy = fixed_gpu_step(transport, repository, package, kind, command, configuration=configuration)
+    if isinstance(policy, placement.AllowedHost) and not _gpu_lane_open():
+        return placement.FixedExclusion(GPU_SETUP_REQUIRED)
+    return policy
+
+
+def fixed_gpu_step(transport: HanaGpuNextestTransport, repository: str, package: str, kind: str,
+                   command: tuple[str, ...], *, configuration: conf.ConfigRead | None = None
+                   ) -> placement.AllowedHost | placement.FixedExclusion:
     """Allow the configured repository and a supported verify command."""
     from scripts.build_queue import placement
     from scripts.lib import conf
@@ -591,7 +634,7 @@ def gpu_step(transport: HanaGpuNextestTransport, repository: str, package: str, 
         return placement.FixedExclusion(f'{GPU_COMMAND_REQUIRED} for {package}' if package else GPU_COMMAND_REQUIRED)
     if command and isinstance(cargo := gpu_cargo_command(kind, command), HanaStepRefused):
         return placement.FixedExclusion(cargo.reason)
-    setup = gpu_setup(transport, configuration=settings)
+    setup = _gpu_granted_sizes(transport, configuration=settings)
     return placement.FixedExclusion(setup.reason) if isinstance(setup, HanaStepRefused) else placement.AllowedHost()
 
 
@@ -660,7 +703,7 @@ def gpu_claim_pending(target: str, claim_id: str) -> bool:
     return any(held.record['claim_id'] == claim_id for held in claim_state.read_claims(claim_state.state_paths(target)))
 
 
-def gpu_claim_limit() -> int | None:
+def gpu_claim_limit() -> target_config.LaneLimit:
     from scripts.build_targets import target_config
     from scripts.lib import conf
 
@@ -852,7 +895,8 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
             if record['gpu_region'] and record['gpu_region'] in gpu_size_trial.full_gpu_regions(claims, claim_id):
                 raise ValueError(f"The Hana GPU region {record['gpu_region']} is busy")
             limit = gpu_claim_limit()
-            if limit is not None and len(claims) >= limit:
+            if (isinstance(limit, target_config.ClosedLane)
+                    or isinstance(limit, target_config.CappedLane) and len(claims) >= limit.count):
                 raise ValueError('All Hana GPU claims are in use')
             if any('gpu_region' not in held.record for held in claims):
                 raise ValueError('An earlier Hana GPU claim has no saved region')

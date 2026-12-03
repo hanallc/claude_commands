@@ -6456,6 +6456,8 @@ class AdmissionServer:
                                            mac_scope=destination.scope)
             if mac_answer in ("blocked", "busy", "state"):
                 eligibility = placement.TemporaryExclusion(mac_answer)
+        if paths.platform == "macos":
+            held = tuple(claim for claim in held if mac_test.claim_uses_mac_lane(claim, mac_test.MacClaimKind.MIRROR))
         adopted: list[placement.AdoptedProviderClaim] = []
         cleanup: list[placement.RetainedCleanupClaim] = []
         executions: list[tuple[placement.ProviderClaimReference, execution_identity.ExecutionEvidence]] = []
@@ -7189,6 +7191,7 @@ done
 
     def _lane_exclusion(self, request: wire.PlacementRequest, destination: placement.PlacementDestination) -> str:
         """Check the current switch and lane before new work uses a target."""
+        from scripts.mac_test.eligibility import KnownRepository
         from scripts.mac_test.claim_state import RepositoryScope
 
         registry = _provider_configuration().read("build_targets")
@@ -7199,12 +7202,12 @@ done
         elif destination.provider == "scaler" or is_mac_linux_guest(destination):
             name = "claude_commands"
         elif isinstance(destination.scope, RepositoryScope):
-            name = destination.scope.name
+            name = KnownRepository(destination.scope.name, destination.scope.key).policy_name
         else:
             name = ""
         if name and name != "unknown" and not Path(name).is_absolute():
-            if target_config.lane_limit(registry, destination.target, name) == 0:
-                return "mac_linux_off" if is_mac_linux_guest(destination) else "repo"
+            if isinstance(target_config.lane_limit(registry, destination.target, name), target_config.ClosedLane):
+                return "mac_linux_off" if is_mac_linux_guest(destination) else placement.LANE_CLOSED
         return ""
 
     def _can_hold_local_place(self, request: wire.PlacementRequest) -> bool:
@@ -7620,7 +7623,7 @@ done
             refusal = next((candidate.eligibility.reason for candidate in candidates
                 if candidate.destination.target == "mac"
                 and isinstance(candidate.eligibility, (placement.FixedExclusion, placement.TemporaryExclusion))
-                and candidate.eligibility.reason not in ("busy", placement.MAC_OUTAGE_WAIT)), "")
+                and candidate.eligibility.reason not in ("busy", placement.MAC_OUTAGE_WAIT, placement.LANE_CLOSED)), "")
             if refusal:
                 return wire.DispatchStatus(placement.UnknownAssignment(request.episode, ""),
                     placement.ClosedAssignment(refusal), placement.NoLaunchPermission(refusal),
@@ -7628,6 +7631,7 @@ done
         if isinstance(selection, placement.PinnedHost):
             selected = tuple(candidate for candidate in candidates if candidate.destination.target == selection.target)
             if selected and all(isinstance(candidate.eligibility, (placement.FixedExclusion, placement.TemporaryExclusion))
+                    and candidate.eligibility != placement.TemporaryExclusion(placement.LANE_CLOSED)
                     and not waits_for_hana_gpu_region(candidate)
                     and isinstance(placement.retry_decision(candidate.destination, candidate.eligibility.reason, self.clock.now(),
                                                             self._decline_wait_seconds()),

@@ -15,7 +15,7 @@ from scripts.build_targets import target_config
 
 @dataclass(frozen=True)
 class AwsOn:
-    """Each named target has an on switch."""
+    """At least one named target has an on switch."""
 
 
 @dataclass(frozen=True)
@@ -43,6 +43,15 @@ def aws_switch(*targets: str) -> AwsSwitch:
         except conf.Unusable as error:
             unusable.append(str(error))
     return AwsSwitchUnusable('; '.join(unusable)) if unusable else AwsOff()
+
+
+def cloud_gate_launch_switch() -> AwsSwitch:
+    """Check whether the switch and lane permit new cloud gates."""
+    try:
+        limit = target_config.enabled_lane_limit(conf.read("build_targets"), "claude-aws", "claude_commands")
+    except conf.Unusable as error:
+        return AwsSwitchUnusable(str(error))
+    return AwsOff() if isinstance(limit, target_config.ClosedLane) else AwsOn()
 
 
 def cloud_gate_off_reason(switch: AwsOff | AwsSwitchUnusable) -> str:

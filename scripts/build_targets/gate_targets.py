@@ -37,7 +37,7 @@ def uses_parent_reservation(command: tuple[str, ...]) -> bool:
 
 def scaler_gate_exclusion(registry: conf.ConfigRead, target: target_config.ScalerTarget) -> str:
     """Read the reason when a scaler switch is off."""
-    if target_config.enabled_lane_limit(registry, target.name, "claude_commands") == 0:
+    if isinstance(target_config.enabled_lane_limit(registry, target.name, "claude_commands"), target_config.ClosedLane):
         return placement.CLOUD_GATE_OFF_REASON
     return ""
 
@@ -115,7 +115,7 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...]) -> placemen
         kind = gate_target_kind(target.name)
         if kind is None:
             continue
-        if target_config.enabled_lane_limit(registry, target.name, "claude_commands") == 0:
+        if isinstance(target_config.enabled_lane_limit(registry, target.name, "claude_commands"), target_config.ClosedLane):
             reasons[kind] = "off"
             continue
         fixed = builder(repo_root, "", "final", command, NoOwningSession(),

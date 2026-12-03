@@ -3315,7 +3315,8 @@ class LocalHoldPlacementTests(unittest.TestCase):
             target = target_config.SshTarget("mac", "macos", settings)
             request = placement_request(fixture)
             destination = request.constraints.candidates[0].destination
-            mirror = claim_state.ResolvedMacMirror("fixture-hana", "hana", "hana.json", "hana", request.constraints.repository)
+            mirror = claim_state.ResolvedMacMirror("https://fixture.invalid/team/hana", "hana", "hana.json", "hana",
+                                                  request.constraints.repository)
             probe = MacProbe()
             with (mock.patch.object(target_config, "read_targets", return_value=(target,)),
                   mock.patch.object(claim_state, "mac_repository_identity", return_value=mirror),

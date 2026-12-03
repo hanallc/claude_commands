@@ -1,7 +1,7 @@
 """Check mac-linux claims against the native Mac claim path."""
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 import errno
 import fcntl
@@ -78,7 +78,9 @@ class MacRunTests(unittest.TestCase):
         _ = (self.root / "machines.conf").write_text("mac.hosts=fixture-mac\n")
         _ = write_config_fixture(self.root / "build_targets.conf",
             "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
-            + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE)
+            + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
+            + "lanes.mac-linux.checkout=1\nlanes.mac-linux.hana=1\nlanes.mac.checkout=1\n"
+            + "lanes.mac.hana.slot-2=1\nlanes.mac.project=1\nlanes.mac.other=1\n" + UNREACHABLE_WAIT_FIXTURE)
         _ = write_config_fixture(self.root / "mac_test.conf", "host=fixture-mac\n")
         copies_config = self.root / "copies.conf"
         _ = copies_config.write_text("# range: 5e-324..\ngit_timeout_seconds=5\n")
@@ -133,9 +135,8 @@ class MacRunTests(unittest.TestCase):
         args.claim_id, args.episode, args.attempt = repo.name, "native-episode", "native-attempt"
         return args
 
-    def test_guest_and_native_share_one_claim_and_another_repository_can_run(self) -> None:
-        with ExitStack() as guest:
-            _ = guest.enter_context(mac_run.held(self.checkout, "mac", SuiteMode.GATE, StepJob("test-all")))
+    def test_guest_and_native_can_hold_separate_claims_for_the_same_repository(self) -> None:
+        with mac_run.held(self.checkout, "mac", SuiteMode.GATE, StepJob("test-all")):
             claim, = claim_state.read_claims(self.paths)
             self.assertEqual(claim.scope, claim_state.RepositoryScope("checkout", REPOSITORY_KEY))
             self.assertEqual(claim.record["what"], "mac-linux test-all")
@@ -149,23 +150,19 @@ class MacRunTests(unittest.TestCase):
             self.assertEqual(mac_test.command_release(other, self.paths), 0)
 
             native = self.native_claim(self.checkout)
-            self.assertEqual(mac_test.free_now(self.paths, self.root / "mac_test.conf", self.checkout), "busy")
-            self.assertEqual(mac_test.command_claim(native, self.paths, watch_claim=False), 11)
-            native.wait = 10
+            self.assertEqual(mac_test.command_claim(native, self.paths, watch_claim=False), 0)
+            held = claim_state.read_claims(self.paths)
+            self.assertEqual(len(held), 2)
+            self.assertIn(claim, held)
+            second_native = self.native_claim(self.repo)
+            self.assertEqual(mac_test.command_claim(second_native, self.paths, watch_claim=False), 11)
 
-            def release_guest(_seconds: float) -> None:
-                self.assertEqual(claim_state.read_claims(self.paths), (claim,))
-                guest.close()
-
-            waited = mock.Mock(side_effect=release_guest)
-            with mock.patch.object(mac_test, "time", mock.Mock(wraps=time, sleep=waited)):
-                self.assertEqual(mac_test.command_claim(native, self.paths, watch_claim=False), 0)
-            waited.assert_called_once()
-
-        with self.assertRaisesRegex(mac_run.MacRunRefused, "busy with native Mac run"):
+        self.assertEqual([item.record["claim_id"] for item in claim_state.read_claims(self.paths)], [native.claim_id])
+        try:
             with mac_run.held(self.checkout, "mac", SuiteMode.GATE, GATE_JOB_NOT_RECORDED):
-                self.fail("The guest took the native run's place")
-        self.assertEqual(mac_test.command_release(native, self.paths), 0)
+                self.assertEqual(len(claim_state.read_claims(self.paths)), 2)
+        finally:
+            self.assertEqual(mac_test.command_release(native, self.paths), 0)
         self.assertEqual(claim_state.read_claims(self.paths), ())
 
     def test_claim_held_names_only_the_exact_guest_claim_holder(self) -> None:
@@ -227,10 +224,9 @@ class MacRunTests(unittest.TestCase):
         self.assertEqual(claim_state.target_claim_scope(self.paths, str(self.checkout)),
                          claim_state.RepositoryScope("checkout", REPOSITORY_KEY))
         settings = self.root / "mac_test.conf"
-        self.assertEqual(mac_test.free_now(self.paths, settings, self.checkout, mac_kind=mac_test.MacClaimKind.GUEST),
-                         "busy")
+        self.assertEqual(mac_test.free_now(self.paths, settings, self.checkout), "busy")
         with self.assertRaisesRegex(mac_run.MacRunRefused, "busy with native Mac run"):
-            with mac_run.held(self.checkout, "mac", SuiteMode.GATE, GATE_JOB_NOT_RECORDED):
+            with mac_run.repository_claim(self.checkout, "mac", "check", mac_test.MacClaimKind.MIRROR):
                 self.fail("The quoted origin bypassed the native claim")
 
     def test_legacy_claim_blocks_native_and_guest_claims_with_or_without_its_checkout(self) -> None:
@@ -277,7 +273,7 @@ class MacRunTests(unittest.TestCase):
             placement.PlacementDestination("mac", "mac", "fixture-mac", old_scope),
             execution_identity.SourceKeyUnavailable("The fixture has no source key"),
             placement.SubmittingOwner("fixture-host", waiting.pid, start.start), NoOwningSession(), 0)
-        with mac_run.held(self.checkout, "mac", SuiteMode.GATE, GATE_JOB_NOT_RECORDED):
+        with mac_run.repository_claim(self.checkout, "mac", "check", mac_test.MacClaimKind.MIRROR):
             self.assertEqual(mac_test.command_claim(waiting, self.paths, watch_claim=False, assignment=assignment), 11)
 
         resolve = repository.mac_source_repository
@@ -503,8 +499,8 @@ sys.exit(71)
         native = self.native_claim(self.repo)
         self.assertEqual(mac_test.command_claim(native, self.paths, watch_claim=False), 0)
         self.addCleanup(mac_test.command_release, native, self.paths)
-        with self.assertRaises(mac_run.MacRunRefused), mac_run.held(
-                self.checkout, "mac", SuiteMode.GATE, GATE_JOB_NOT_RECORDED):
+        with self.assertRaises(mac_run.MacRunRefused), mac_run.repository_claim(
+                self.checkout, "mac", "check", mac_test.MacClaimKind.MIRROR):
             self.fail("The clone exceeded the repository limit")
 
     def test_mac_capacity_uses_only_the_shared_git_origin_and_rewrites(self) -> None:
@@ -537,7 +533,7 @@ sys.exit(71)
         for checkout in (self.checkout, linked):
             with self.subTest(checkout=checkout.name):
                 with self.assertRaisesRegex(mac_run.MacRunRefused, "busy with native Mac run"):
-                    with mac_run.held(checkout, "mac", SuiteMode.GATE, GATE_JOB_NOT_RECORDED):
+                    with mac_run.repository_claim(checkout, "mac", "check", mac_test.MacClaimKind.MIRROR):
                         self.fail("A worktree override bypassed the repository limit")
                 self.assertEqual(claim_state.target_claim_scope(self.paths, str(checkout)),
                                  claim_state.RepositoryScope(".claude", REPOSITORY_KEY))
@@ -568,7 +564,7 @@ sys.exit(71)
                 self.assertEqual(claim_state.target_claim_scope(self.paths, str(checkout)),
                                  claim_state.RepositoryScope(name, "https://github.com/team/hana"))
                 with self.assertRaisesRegex(mac_run.MacRunRefused, "busy with native Mac run"):
-                    with mac_run.held(checkout, "mac", SuiteMode.GATE, GATE_JOB_NOT_RECORDED):
+                    with mac_run.repository_claim(checkout, "mac", "check", mac_test.MacClaimKind.MIRROR):
                         self.fail("An alias bypassed the repository limit")
 
     def test_separate_git_directory_with_a_relative_origin_shares_capacity(self) -> None:
@@ -593,13 +589,13 @@ sys.exit(71)
                 self.assertEqual(claim_state.target_claim_scope(self.paths, str(checkout)),
                                  claim_state.RepositoryScope(".claude", REPOSITORY_KEY))
                 with self.assertRaisesRegex(mac_run.MacRunRefused, "busy with native Mac run"):
-                    with mac_run.held(checkout, "mac", SuiteMode.GATE, GATE_JOB_NOT_RECORDED):
-                        self.fail("The guest took the native run's place")
+                    with mac_run.repository_claim(checkout, "mac", "check", mac_test.MacClaimKind.MIRROR):
+                        self.fail("A clone took the native run's place")
 
         _ = subprocess.run(["git", "-C", str(separate), "config", "--unset", "core.worktree"], check=True)
         for checkout in (separate, self.checkout):
             with self.assertRaisesRegex(mac_run.MacRunRefused, "busy with native Mac run"):
-                with mac_run.held(checkout, "mac", SuiteMode.GATE, GATE_JOB_NOT_RECORDED):
+                with mac_run.repository_claim(checkout, "mac", "check", mac_test.MacClaimKind.MIRROR):
                     self.fail("A clone took the origin repository's slot")
         self.assertEqual(mac_test.command_release(native, self.paths), 0)
         config = eligibility.OffloadConfig(True, eligibility.SshConnectionSettings("fixture-mac", 1, 1, UNREACHABLE_WAIT_FIXTURE_SECONDS),
@@ -857,8 +853,8 @@ sys.exit(71)
         def claim_guest() -> None:
             self.assertTrue(retiring.wait(TEST_HANG_GUARD_SECS), "the old claim did not reach removal")
             with self.assertRaisesRegex(mac_run.MacRunRefused, "busy with replacement"):
-                with mac_run.held(self.checkout, "mac", SuiteMode.GATE, GATE_JOB_NOT_RECORDED):
-                    self.fail("The guest took the shared slot")
+                with mac_run.repository_claim(self.checkout, "mac", "check", mac_test.MacClaimKind.MIRROR):
+                    self.fail("The caller took the native slot")
 
         def retire(path: Path, missing_ok: bool = False) -> None:
             if path == legacy:
@@ -2048,7 +2044,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
             self.assertEqual(original.path.read_bytes(), original_data)
         self.assertEqual(claim_state.read_claims(self.paths), (original,))
 
-    def test_native_adoption_waits_for_a_live_numbered_guest_claim(self) -> None:
+    def test_native_adoption_preserves_a_live_numbered_guest_claim(self) -> None:
         native = self.native_claim(self.checkout)
         self.assertEqual(mac_test.command_claim(native, self.paths, watch_claim=False), 0)
         reservation, = claim_state.read_claims(self.paths)
@@ -2067,11 +2063,11 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
             guest.path.unlink()
             _ = reservation.path.write_bytes(reserved)
 
-            self.assertEqual(mac_test.command_claim(native, self.paths, watch_claim=False), 11)
-            self.assertEqual(reservation.path.read_bytes(), reserved)
+            self.assertEqual(mac_test.command_claim(native, self.paths, watch_claim=False), 0)
+            adopted = next(item for item in claim_state.read_claims(self.paths) if item.path != numbered)
+            self.assertEqual(adopted.record.get("remote_host"), "fixture-mac")
             self.assertTrue(numbered.is_file())
 
-        self.assertEqual(mac_test.command_claim(native, self.paths, watch_claim=False), 0)
         adopted, = claim_state.read_claims(self.paths)
         self.assertEqual(adopted.record.get("remote_host"), "fixture-mac")
 
@@ -2177,7 +2173,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
             claim, = claim_state.read_claims(self.paths)
             self.assertEqual(claim.record["what"], "migrate --repo claude_commands")
             self.assertEqual(claim.record["worktree"], str(self.checkout))
-            self.assertTrue(claim.record["claim_id"].startswith(mac_test.MAC_LINUX_CLAIM_ID_PREFIX))
+            self.assertIs(mac_test.claim_kind(claim.record), mac_test.MacClaimKind.MIRROR)
             commands.append(command)
             return 255
 

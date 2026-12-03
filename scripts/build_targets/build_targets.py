@@ -499,7 +499,7 @@ def fixed_remote_candidates(
             else:
                 # The adapter loads the Hana box module, so only a Hana target imports it.
                 from scripts.aws_target import hana_placement_adapter
-                policy = hana_placement_adapter.gpu_step(transport,
+                policy = hana_placement_adapter.fixed_gpu_step(transport,
                     repository.key if isinstance(repository, eligibility.KnownRepository) else '',
                     package, kind, command, configuration=configuration)
             destination = placement.PlacementDestination('ssh', target.name, transport.host, scope, 1)
@@ -510,11 +510,11 @@ def fixed_remote_candidates(
 
             scope = (claim_state.RepositoryScope(repository.name, repository.key)
                      if isinstance(repository, eligibility.KnownRepository) else claim_state.WHOLE_MAC)
-            route = hana_placement_adapter.configured_route(configuration, str(repo_root), kind)
             if isinstance(rule, NatedevOnly):
                 policy = placement.FixedExclusion(rule.reason)
-            elif isinstance(route, hana_placement.HanaStepRefused):
-                policy = placement.FixedExclusion(route.reason)
+            elif refusal := hana_placement_adapter.fixed_step_refusal(configuration,
+                    repository.key if isinstance(repository, eligibility.KnownRepository) else '', kind):
+                policy = placement.FixedExclusion(refusal)
             elif command:
                 judgment = hana_placement.classify_command('check' if kind == 'check' else 'clippy', kind, command)
                 if isinstance(judgment, hana_placement.HanaStepRefused):

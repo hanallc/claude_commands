@@ -2093,10 +2093,11 @@ def read_memory_config(*, report: bool = True, registry: conf.ConfigRead | None 
                            for key in values if key.startswith("program_first_peak_gib.")}
             registry = conf.read("build_targets") if registry is None else registry
             run_limits = {
-                f"natedev.{name}": limit
+                f"natedev.{name}": target_config.lane_count(limit)
                 for name, limit in target_config.repository_lanes(registry, "natedev").items()
             }
-            gpu_lanes = target_config.repository_lanes(registry, "natedev", gpu_tests=True)
+            gpu_lanes = {name: target_config.lane_count(limit) for name, limit in
+                         target_config.repository_lanes(registry, "natedev", gpu_tests=True).items()}
             exempt_unit = registry.value(target_config.LANE_EXEMPT_UNIT_KEY, str, default="")
             if "cargo" not in first_peaks:
                 first_peaks["cargo"] = gib("program_first_peak_gib.cargo")

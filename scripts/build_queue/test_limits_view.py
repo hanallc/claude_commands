@@ -280,6 +280,26 @@ class BuildLimitsTests(unittest.TestCase):
         self.assertEqual(rows["other"], limits_view.Cell())
         self.assertEqual(shown.mac.waits, {})
 
+    def test_guest_run_counts_only_against_the_guest_lane(self) -> None:
+        started = process_start.process_start(os.getpid())
+        assert isinstance(started, process_start.Started)
+        scope = claim_state.RepositoryScope("claude_commands")
+        claim: claim_state.ProcessBoundClaim = {"claim_id": "mac-linux-guest", "episode": "episode",
+            "attempt": "attempt", "submitting_session": "guest", "pid": os.getpid(), "proc_start": started.start,
+            "what": "gate", "worktree": "/fixture", "since": "2026-11-22T12:00:00+00:00"}
+        snapshot = targets.TargetSnapshot(target_config.SshTarget("mac", "macos", Path("mac.conf")),
+            (targets.Free(),), (claim_state.HeldClaim(scope, Path("/guest.json"), claim),), eligibility.NO_BACKOFF)
+        with AdmissionFixture():
+            mac = limits_view.read_mac(snapshot)
+        base = head_reading()
+        step = records.RunningStep("guest", "guest", "gate", "/fixture", 0, records.MeasuredMemory(0),
+                                   pid=os.getpid(), assignment_target="mac-linux")
+        reading = replace(base, view=replace(base.view, running=(step,)))
+        saved = limits_view.Background(frozenset(), limits_view.Metric("money", None, None), guest_lanes=1)
+        shown = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC, mac=mac)
+        row = next(item for item in shown.repositories if item.name == "claude_commands")
+        self.assertEqual((row.mac.used, row.mac_linux.used), (0, 1))
+
     def test_kept_mac_claim_counts_in_the_limit_but_is_not_in_use(self) -> None:
         started = process_start.process_start(os.getpid())
         assert isinstance(started, process_start.Started)

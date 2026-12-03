@@ -71,7 +71,8 @@ def _hana_on() -> bool:
     from scripts.build_targets import target_config
 
     return (isinstance(aws_switch("hana-aws"), AwsOn)
-            and target_config.lane_limit(conf.read("build_targets"), "hana-aws", "hana") != 0)
+            and not isinstance(target_config.lane_limit(conf.read("build_targets"), "hana-aws", "hana"),
+                               target_config.ClosedLane))
 
 
 def read_settings(configuration: conf.ConfigRead) -> PermitSettings:

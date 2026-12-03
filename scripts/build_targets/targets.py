@@ -190,8 +190,8 @@ def local_lane_eligibility(target: LocalTarget, repo_root: Path) -> EligibleTarg
     if not target_config.target_enabled(registry, target.name):
         return ExcludedTarget(target, "off")
     repository = eligibility.repository_identity(repo_root)
-    if isinstance(repository, eligibility.KnownRepository) and target_config.lane_limit(
-            registry, target.name, repository.policy_name) == 0:
+    if isinstance(repository, eligibility.KnownRepository) and isinstance(target_config.lane_limit(
+            registry, target.name, repository.policy_name), target_config.ClosedLane):
         return ExcludedTarget(target, "repo")
     return EligibleTarget(target)
 
@@ -216,7 +216,7 @@ def mac_policy_eligibility(
         elif not target_config.target_enabled(registry, target.name):
             results.append(ExcludedTarget(target, "off"))
         elif (isinstance(repository, eligibility.UnknownRepository)
-              or target_config.lane_limit(registry, target.name, repository.name) == 0):
+              or isinstance(target_config.lane_limit(registry, target.name, repository.policy_name), target_config.ClosedLane)):
             results.append(ExcludedTarget(target, "repo"))
         else:
             config = eligibility.read_target_settings(target.settings)

@@ -54,23 +54,24 @@ Boxes receive signed URLs and no scaler credential file.
 
 ## AWS off
 
-Two existing keys switch the two AWS machines:
+The AWS target switches and repository lanes are in `config/build_targets.conf`.
 
-- `enabled` in `config/cloud_gate.conf` switches the cloud gate box.
-  With `off`, the cloud worker refuses a new gate launch and the pinned `hana-gpu` step.
+- `enabled.claude-aws` switches the cloud gate target.
+  The worker refuses a new gate launch when the switch is off or `lanes.claude-aws.claude_commands` is closed.
   The hourly job reads no placement scores.
   The refusal gives the reason `cloud gates are off (check the switch and lane in build_targets.conf)`.
-- `enabled` in `config/hana_aws.conf` switches the Hana box.
-  With `off`, placement and the controller give no claim and start no box, and the controller makes no AWS call for a box at rest.
+- `enabled.hana-aws` switches the Hana box.
+  When the switch is off, placement and the controller give no claim and start no box.
+  The controller makes no AWS call for a box at rest.
+- `enabled.hana-gpu` switches the pinned Hana GPU target.
 
-AWS is off when both keys are `off`.
+AWS is off when all three switches are off.
 Then `aws-target.service` reads no account charges, and the hourly job reads no prices or quotas.
 The hourly job also skips the hours-gap check, because a bill that no charge refresh updates stays provisional.
 
-`aws_switch()` in `scripts/aws_target/config.py` is the one function that unattended code uses to read these keys.
-Each caller gives the settings of the machine that it serves.
-Unattended code decides on a key only through `aws_switch()`.
-An invalid live value counts as `off`, and a missing key or a missing live file takes the committed value.
+`aws_switch()` in `scripts/aws_target/config.py` reads the named target switches for AWS account work.
+Account refresh runs while any AWS target is on.
+An invalid live switch does not enable its target.
 `hana_guest.read_settings()` also reads the Hana key, but only the image build (`hana_render.py`) uses that value, and it refuses an invalid live value.
 So no image holds a switch value that the user did not set, and the image files do not import `config.py`.
 
@@ -83,7 +84,7 @@ A live gate worker ends its own box, and with no reservation due for cleanup the
 An error when the route starts the reconcile step prints its own line, and the route still gives the off reason.
 With `enabled.hana-gpu=off`, `gpu_setup()` refuses the pinned Hana GPU route.
 `deploy.py` reads the Hana key through `aws_switch()` only to print the placement state, and it refuses no command.
-`aws_trial.py`, a `gpu_size_trial.py` run by hand, and quota requests do not read the switch, because a person runs them.
+A manual `gpu_size_trial.py` launch checks the Hana GPU switch and lane before it starts.
 
 ## AWS plan identity
 
@@ -980,8 +981,8 @@ When a passing AWS gate requests type checks, natedev runs those checks.
 A gate without an assignment runs its tests on natedev.
 An AWS assignment occupies one slot under `lanes.claude-aws.claude_commands`.
 The AWS limit of the Builds page counts these slots.
-The route checks `enabled` in `cloud_gate.conf` before it reads deployment state.
-The worker checks both switches before it sends a launch request.
+The route checks the cloud gate switch and lane before it reads deployment state.
+The worker checks both values again before it sends a launch request.
 
 The legacy slot queue sorts requests by unit rank, then by queue time.
 Grouped requests keep their unit rank and use the group start time.

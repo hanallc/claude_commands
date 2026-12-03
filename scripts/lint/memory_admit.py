@@ -647,8 +647,8 @@ def read_admission_configuration() -> UsableAdmissionConfiguration | UnusableAdm
         with conf.diagnostics(report=False) as messages:
             settings = conf.read("build_admission")
             registry = conf.read("build_targets")
-            cloud_gate_slots = target_config.enabled_lane_limit(registry, "claude-aws", "claude_commands")
-            hana_gpu_slots = target_config.enabled_lane_limit(registry, "hana-gpu", "hana")
+            cloud_gate_slots = target_config.lane_count(target_config.enabled_lane_limit(registry, "claude-aws", "claude_commands"))
+            hana_gpu_slots = target_config.lane_count(target_config.enabled_lane_limit(registry, "hana-gpu", "hana"))
             cloud_gate_stale_pushes = settings.whole("cloud_gate_stale_pushes")
             progress_profile_rank = settings.whole("progress_profile_rank")
             peak_history_share_percent = settings.whole("peak_history_share_percent")

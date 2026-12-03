@@ -711,7 +711,7 @@ class AccountRefresh:
         self.start_read = start_read
 
     def tick(self) -> None:
-        if not isinstance(aws_switch("claude-aws", "hana-aws"), AwsOn):
+        if not isinstance(aws_switch("claude-aws", "hana-aws", "hana-gpu"), AwsOn):
             return
         now = int(self.clock())
         configuration = conf.read(self.settings_path)
@@ -746,7 +746,7 @@ def key_refusal_holds(directory: Path) -> bool:
     refusal = key_refusal.read(directory)
     if isinstance(refusal, key_refusal.NoKeyRefusal):
         return False
-    switch = aws_switch("claude-aws", "hana-aws")
+    switch = aws_switch("claude-aws", "hana-aws", "hana-gpu")
     if not isinstance(switch, AwsOn):
         # An unusable value is no proof that a person turned the machines off.
         if isinstance(switch, AwsOff) and not refusal.off_seen:
@@ -855,7 +855,7 @@ def hana_disk_check(settings_path: Path, directory: Path, *, execute: AwsExecuto
 def hourly(settings_path: Path, directory: Path, *, allow_aws_unavailable: bool = False) -> int:
     """Read prices and placement scores, check billed hours and the Hana disk, only while AWS is on."""
     # With AWS off, no charge refresh runs, so a provisional bill would give false hours-gap notices.
-    if not isinstance(aws_switch("claude-aws", "hana-aws"), AwsOn):
+    if not isinstance(aws_switch("claude-aws", "hana-aws", "hana-gpu"), AwsOn):
         return 0
     # After a refused key, each call is refused too; only the controller tick clears the record.
     if isinstance(key_refusal.read(directory), key_refusal.KeyRefused):

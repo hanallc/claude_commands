@@ -308,7 +308,8 @@ def mac_linux_target(registry: conf.ConfigRead) -> target_config.SshTarget:
 
 
 def mac_linux_enabled(registry: conf.ConfigRead) -> bool:
-    return target_config.enabled_lane_limit(registry, MAC_LINUX_TARGET, "claude_commands") != 0
+    return not isinstance(target_config.enabled_lane_limit(registry, MAC_LINUX_TARGET, "claude_commands"),
+                          target_config.ClosedLane)
 
 
 def ssh_target_state_directory(target: str) -> Path:
@@ -573,7 +574,7 @@ def mac_step_eligibility(config: OffloadConfig | conf.ConfigRead, repo_root: Pat
     if isinstance(mac_repository, claim_state.WholeMacScope):
         return IneligibleMacStep("repo")
     repository = KnownRepository(mac_repository.mirror_name, mac_repository.key)
-    if target_config.lane_limit(registry, target or "mac", repository.name) == 0:
+    if isinstance(target_config.lane_limit(registry, target or "mac", repository.policy_name), target_config.ClosedLane):
         return IneligibleMacStep("repo")
     policy = linux_only_policy(config, repository, repo_root, package, kind or verb_kind(verb))
     if isinstance(policy, IneligibleMacStep):

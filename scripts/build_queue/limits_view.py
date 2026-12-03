@@ -456,7 +456,7 @@ def aws_routes() -> AwsRoutes | ReadingState:
                 else:
                     hana.append(HanaRoute(target.name, transport, workload.text("repository_identity"), 0))
             if isinstance(transport, HanaGpuNextestTransport):
-                limit = target_config.enabled_lane_limit(settings, target.name, "hana")
+                limit = target_config.lane_count(target_config.enabled_lane_limit(settings, target.name, "hana"))
                 paths = claim_state.state_paths(target.name)
                 try:
                     used = len(claim_state.read_claims(paths))
@@ -494,13 +494,13 @@ def spending(now: float) -> Metric:
 
 
 def read_cloud_slots() -> int | None:
-    return target_config.enabled_lane_limit(conf.read("build_targets"), "claude-aws", "claude_commands")
+    return target_config.lane_count(target_config.enabled_lane_limit(conf.read("build_targets"), "claude-aws", "claude_commands"))
 
 
 def read_guest_lanes() -> int:
     limit = target_config.enabled_lane_limit(conf.read("build_targets"), "mac-linux", "claude_commands")
-    assert limit is not None
-    return limit
+    assert not isinstance(limit, target_config.UnlimitedLane)
+    return limit.count if isinstance(limit, target_config.CappedLane) else 0
 
 
 def safe_read[T](read: Callable[[], T]) -> T | ReadingState:
@@ -672,6 +672,8 @@ def read_mac(snapshot: targets.TargetSnapshot) -> MacReading:
             return MacReading()
     live: dict[claim_state.ClaimIdentity, claim_state.HeldClaim] = {}
     for claim in recorded:
+        if mac_test.claim_kind(claim.record) is mac_test.MacClaimKind.GUEST:
+            continue
         identity = claim_state.claim_identity(claim.record)
         if identity not in live and mac_test.run_is_live(claim.record):
             live[identity] = claim
@@ -693,7 +695,8 @@ def read_mac(snapshot: targets.TargetSnapshot) -> MacReading:
         enabled = target_config.target_enabled(registry, target.name)
     except conf.Unusable:
         return MacReading(tuple(claims), claims_readable=True)
-    configured = {name: limit if enabled else 0 for name, limit in lanes.items() if limit is not None}
+    configured = {name: limit.count if enabled and isinstance(limit, target_config.CappedLane) else 0
+                  for name, limit in lanes.items() if not isinstance(limit, target_config.UnlimitedLane)}
     return MacReading(tuple(claims), configured, claims_readable=True, lanes_readable=True)
 
 

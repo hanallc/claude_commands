@@ -74,6 +74,17 @@ def setUpModule() -> None:
 
 
 class HanaGpuPlacementTests(unittest.TestCase):
+    def test_renamed_hana_checkout_uses_the_hana_gpu_lane(self) -> None:
+        with PlacementFixture() as fixture:
+            destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu",
+                RepositoryScope("checkout", HANA_REPOSITORY), 1)
+            initial = placement_request(fixture)
+            request = replace(initial, constraints=replace(initial.constraints,
+                selection=placement.PinnedHost("hana-gpu"), hana_gpu_region=Pinned("us-east-1"),
+                candidates=(placement.PlacementCandidate(destination),)))
+            _ = publish_candidate(fixture, request)
+            self.assertEqual(assignment_for(fixture, request).destination, destination)
+
     def test_hana_gpu_waits_for_both_assignment_limits(self) -> None:
         with PlacementFixture() as fixture:
             _ = write_config_fixture(fixture.root / "build_targets.conf",
@@ -5801,13 +5812,27 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 self.assertNotIn("guard_grace_seconds='broken'", warnings.getvalue())
                 self.assertEqual(start.call_count, 2)
 
-    def test_hana_client_and_service_refuse_the_same_invalid_lane(self) -> None:
+    def test_waiting_hana_request_can_use_a_lane_that_opens(self) -> None:
+        with PlacementFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker):
+            _settings, request = self.idle_hana(fixture)
+            registry = fixture.root / "build_targets.conf"
+            _ = write_config_fixture(registry, "lanes.hana-aws.hana=0\nlanes.fixture.hana=0\n")
+            candidates = tuple(candidate for candidate in self.client_constraints(request).candidates
+                               if candidate.destination.target == "fixture")
+            request = replace(request, constraints=replace(request.constraints, candidates=candidates))
+            waiting, = fixture.connect(request).replies()
+            self.assertIsInstance(waiting, wire.PlacementWait)
+            _ = write_config_fixture(registry, "lanes.hana-aws.hana=1\nlanes.fixture.hana=1\n")
+            _ = publish_candidate(fixture, request)
+            self.assertEqual(assignment_for(fixture, request).destination, candidates[0].destination)
+
+    def test_hana_service_refuses_an_invalid_lane_after_fixed_routing(self) -> None:
         with PlacementFixture() as fixture:
             _settings, request = self.idle_hana(fixture)
             _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.hana-aws.hana=2\n")
             candidates = self.client_constraints(request).candidates
-            self.assertFalse(any(candidate.destination.target == "fixture" and candidate.eligibility == ALLOWED_HOST
-                                 for candidate in candidates))
+            candidate, = (candidate for candidate in candidates if candidate.destination.target == "fixture")
+            self.assertEqual(candidate.eligibility, ALLOWED_HOST)
             evidence = self.read_target(fixture, request)
             assert isinstance(evidence, placement.HostEvidenceUnavailable), evidence
             self.assertIn("expected 0 or 1", evidence.reason)

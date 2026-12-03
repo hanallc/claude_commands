@@ -392,8 +392,8 @@ class MacMirrorIdentity:
     fence_directory: str
     fence_generation: str = field(default="", kw_only=True)
 
-    def for_new_claim(self) -> Self:
-        fence = mac_claim_stem(self.key)
+    def for_new_claim(self, *, prefix: str = "") -> Self:
+        fence = mac_claim_stem(prefix + self.key)
         return replace(self, claim_file=f"{fence}.json", fence_directory=fence, fence_generation="")
 
     def for_remote_claim(self) -> Self:

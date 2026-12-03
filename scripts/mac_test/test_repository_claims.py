@@ -258,6 +258,7 @@ class RepositoryClaimTests(unittest.TestCase):
                 for claim in mac_test.read_claims(mac_test.state_paths(target))}
 
     def test_origin_forms_and_clone_names_share_repository_capacity(self) -> None:
+        _ = write_config_fixture(self.root / "build_targets.conf", "lanes.mac-linux.hana=1\n")
         main = self.repository("hana", "git@GitHub.com:Nate/Hana.git")
         clone = self.repository("tmp/phase-copy", "https://github.com/nate/hana/")
         linked = self.repository("worktrees/feature", "ssh://git@github.com:22/nate/hana.git", main)
@@ -275,6 +276,7 @@ class RepositoryClaimTests(unittest.TestCase):
         paths = mac_test.state_paths("mac")
         for worktree, pid, expected in ((main, 101, 0), (clone, 102, 11)):
             args = self.arguments("mac", worktree, pid)
+            args.claim_id = f"{mac_test.MAC_LINUX_CLAIM_ID_PREFIX}{pid}"
             mirror = claim_state.mac_repository_identity(args.worktree)
             assert isinstance(mirror, claim_state.ResolvedMacMirror)
             saved = mirror.claim_repository()
@@ -288,9 +290,11 @@ class RepositoryClaimTests(unittest.TestCase):
             else:
                 self.assertIsInstance(result, mac_test.ClaimBusy)
 
-        self.assertEqual(self.claim("mac", linked, 103)[0], 11)
+        self.assertEqual(self.claim("mac", linked, 103)[0], 0)
+        self.assertEqual(self.claim("mac", clone, 102)[0], 11)
         self.assertNotIn("slot", self.claims("mac")[101])
         self.release("mac", 101)
+        self.release("mac", 103)
         self.assertEqual(self.claim("mac", clone, 102), (0, "claimed\n"))
 
     def test_saved_github_key_in_mixed_case_still_holds_capacity(self) -> None:

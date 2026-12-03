@@ -28,6 +28,7 @@ from scripts.aws_target.controller_lock import HanaCommandAccess, hana_command_l
 from scripts.aws_target.ledger_test_support import CostFixture, git_only, install_hana_spending_settings, text_setting
 from scripts.aws_target.test_hana_box import FakeProvider, IDENTITY, record_lifecycle_image
 from scripts.build_targets import build_targets, target_config
+from scripts.build_targets.execution_transport import HanaGpuNextestTransport
 from scripts.build_queue import admission_protocol as wire, admission_records as records, placement
 from scripts.buildlog import store
 from scripts.lib import conf, process_start
@@ -155,10 +156,10 @@ class HanaPlacementTests(CostFixture):
             _ = target_config.read_execution_transport(self.target)
 
     def test_disabled_and_wrong_repository_create_no_provider_calls(self) -> None:
-        text_setting(self.workload, 'enabled', 'off')
+        self.configure_targets('enabled.hana-aws=off')
         self.assertEqual(hana.fixed_policy(hana.HanaControlTransport(self.workload, 'fixture-hana'), str(self.root), 'check'),
             hana.HanaStepRefused('off'))
-        text_setting(self.workload, 'enabled', 'on')
+        self.configure_targets('enabled.hana-aws=on')
         with mock.patch.object(eligibility, 'repository_identity', return_value=eligibility.KnownRepository('hana', 'wrong-origin')):
             self.assertEqual(hana.fixed_policy(hana.HanaControlTransport(self.workload, 'fixture-hana'), str(self.root), 'check'),
                 hana.HanaStepRefused('repo'))
@@ -741,13 +742,15 @@ class HanaGpuPlacementTests(CostFixture):
                 self.assertEqual(self.candidate(command=(*self.command, option)).eligibility,
                                  placement.FixedExclusion('Hana refuses repair flags and command path overrides'))
 
-    def test_refuses_when_setup_is_off_or_missing_a_type(self) -> None:
+    def test_fixed_gpu_policy_checks_the_grant_types_and_live_setup_checks_the_switch(self) -> None:
         grants = self.grants.read_text()
         _ = self.grants.write_text(json.dumps({'gpu_instance_types': ['g6.2xlarge']}))
         self.assertEqual(self.candidate().eligibility, placement.FixedExclusion(adapter.GPU_SETUP_REQUIRED))
         _ = self.grants.write_text(grants)
         _ = write_config_fixture(self.root / 'build_targets.conf', 'enabled.hana-gpu=off\n')
-        self.assertEqual(self.candidate().eligibility, placement.FixedExclusion(adapter.GPU_SETUP_REQUIRED))
+        self.assertEqual(self.candidate().eligibility, placement.AllowedHost())
+        transport = HanaGpuNextestTransport(self.root / 'cloud_gate.conf', 'hana-gpu')
+        self.assertEqual(adapter.gpu_setup(transport), hana.HanaStepRefused(adapter.GPU_SETUP_REQUIRED))
 
     def run_fake_gpu(self, code: int | str, *, confirm_cleanup: bool = True, refuse_start: bool = False,
                      report_unavailable: bool = False, refuse_release: bool = False, pin: GatePin = NO_PIN,

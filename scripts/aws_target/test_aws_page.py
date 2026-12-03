@@ -254,6 +254,10 @@ class AwsPageLaunchStateTests(PageCostFixture):
                                  'reason': 'AWS could not authenticate the launch credentials.',
                                  'first_at': self.now - 60, 'count': 1, 'latest_attempt_at': self.now - 60})
 
+    def test_a_closed_gate_lane_shows_the_launch_alert_with_the_switch_on(self) -> None:
+        self.configure_targets('enabled.claude-aws=on\nlanes.claude-aws.claude_commands=0')
+        self.assertEqual(self.published_launch_state()['kind'], 'off')
+
     def test_publisher_settings_have_fixed_fixture_values(self) -> None:
         settings = conf.read(self.settings)
         self.assertEqual((settings.whole('spend_pace_days'), settings.whole('run_cost_days'),
