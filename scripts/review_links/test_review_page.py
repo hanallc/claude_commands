@@ -7700,6 +7700,16 @@ window.fetch=async(url,options)=>{
   check(content.dataset.show==='open' && rows().length===1 &&
    rows()[0].dataset.key===answered && rows()[0].dataset.state==='Waiting',
    'Answers in Open shows the question that waits for a reply.');
+  const answer=rows()[0];
+  check(answer.querySelector('.list-state').textContent==='Answering','The Answers row displays Answering.');
+  check(JSON.parse(answer.dataset.sortValues)[4]==='Answering','State sort uses Answering.');
+  const input=content.querySelector('#list-search');
+  const search=text=>{input.value=text;input.dispatchEvent(new Event('input'));};
+  search('answering');
+  check(rows().length===1 && rows()[0].dataset.key===answered && answers.querySelector('b').textContent==='1',
+   'Search finds the Answering row and the Answers count matches.');
+  search('waiting');
+  check(rows().length===0 && answers.querySelector('b').textContent==='0','Search uses the displayed state.');
  }catch(error){failures.push(String(error));}
  finally{releaseRefresh(Response.json({version:content.dataset.version,facts:pageRefreshFacts()}));}
  await fetchPage('/results',{method:'POST',body:JSON.stringify(failures)});

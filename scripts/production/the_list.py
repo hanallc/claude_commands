@@ -98,6 +98,38 @@ class ItemState(StrEnum):
     CLOSED = "Closed"
 
 
+class ListChip(StrEnum):
+    """Item 941: one Show chip for each state, and Parked for the hidden items."""
+
+    ALL = "all"
+    NEW = "new"
+    WORKING = "working"
+    NEEDS_ME = "needs-me"
+    # Item 1037: a question item is in one of three chips until it closes.
+    # Question: the question waits for nate's answer.
+    QUESTION = "question"
+    # Answering: nate asked, and the producer has not answered.
+    ANSWERING = "answering"
+    # Answered: the answer is back for nate to read.
+    ANSWERED = "answered"
+    BLOCKED = "blocked"
+    PAUSED = "paused"
+    DELIVERED = "delivered"
+    CLOSED = "closed"
+    PARKED = "parked"
+
+    @property
+    def label(self) -> str:
+        return self.value.replace("-", " ").capitalize()
+
+
+class OrdinaryStateChip(StrEnum):
+    FROM_ITEM_STATE = ""
+
+
+type ReplyChip = ListChip | OrdinaryStateChip
+
+
 class ItemMark(StrEnum):
     NEEDS_ME = "Needs me"
     NEW_ANSWER = "New answer"
@@ -4244,9 +4276,7 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
     if not _is_question_type(item) and (work_type(item) or not isinstance(submission_question, NativeQuestionItem)):
         marks = changed.marks
         if changed.state in MARKABLE_STATES:
-            waits = any(exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
-                        and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN for exchange in saved.values())
-            if waits:
+            if has_open_question_to_nate(changed):
                 marks |= {ItemMark.NEEDS_ME}
             elif ends_wait:
                 marks -= {ItemMark.NEEDS_ME}
@@ -8056,9 +8086,34 @@ def log_go_not_delivered(keeper: staff.StaffId, identity: str, go_id: str, recip
     return _change(keeper, identity, edit, event, "the List").item
 
 
+def reply_chip(*, open_question: bool = False, open_followup: bool = False, unread_answer: bool = False,
+               parked: bool = False, open_ask: bool = False, question_to_nate: bool = False,
+               question_state: ItemState | NoQuestionItem = NoQuestionItem.ORDINARY) -> ReplyChip:
+    """Find the Show chip for a question, an ask or an unread reply."""
+    if question_state is ItemState.CLOSED:
+        return ListChip.CLOSED
+    if open_ask or question_to_nate and not parked:
+        return ListChip.QUESTION
+    if unread_answer and (parked or not open_followup):
+        return ListChip.ANSWERED
+    if open_question and not parked:
+        return ListChip.ANSWERING
+    if question_state is NoQuestionItem.ORDINARY:
+        return OrdinaryStateChip.FROM_ITEM_STATE
+    if question_state in (ItemState.ANSWERED, ItemState.DELIVERED):
+        return ListChip.ANSWERED
+    return ListChip.PARKED if parked else ListChip.ANSWERING
+
+
 def has_open_question(item: ListItem) -> bool:
     """Check if a List question or a native question item waits for an answer to nate."""
     return any(question.answer is None for question in item.questions) or _native_answer_pending(item)
+
+
+def has_open_question_to_nate(item: ListItem) -> bool:
+    """Check if an agent's question waits for nate's answer."""
+    return any(exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
+               and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN for exchange in item.filed_exchanges)
 
 
 def asked_after_park(item: ListItem) -> bool:
@@ -8112,9 +8167,7 @@ def answerable_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, 
 def _waits_for_nate(item: ListItem, moment: datetime) -> bool:
     """Return True for an unparked item that waits for nate with no open question and no ask that nate can answer."""
     return (ItemMark.NEEDS_ME in item.marks and not has_open_question(item)
-            and not any(exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
-                        and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN
-                        for exchange in item.filed_exchanges)
+            and not has_open_question_to_nate(item)
             and not answerable_asks(item, staff.snapshot()) and not parking_active(item.parked_until, moment))
 
 

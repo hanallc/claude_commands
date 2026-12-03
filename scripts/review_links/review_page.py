@@ -589,8 +589,6 @@ def has_open_review_question(item: ReviewItem) -> bool:
 
 def card_entry(item: ReviewItem, members: staff.StaffSnapshot, names: staff_names.StaffNames,
                zone: ZoneInfo) -> ReviewIndexEntry:
-    from scripts.review_links import list_page
-
     owner = owner_name(item, members)
     source = review_items.name(item.source_unit, members)
     entry = ReviewIndexEntry(key=item.key, id=item.id, type=item.type, owner=str(item.owner),
@@ -603,9 +601,8 @@ def card_entry(item: ReviewItem, members: staff.StaffSnapshot, names: staff_name
     if unread_answer:
         entry['unreadAnswer'] = True
     open_followup = has_open_review_question(item)
-    reply = list_page.reply_chip(open_question=open_followup, open_followup=open_followup,
-                                unread_answer=unread_answer, parked=False)
-    if reply is list_page.ListChip.ANSWERING:
+    reply = the_list.reply_chip(open_question=open_followup, open_followup=open_followup, unread_answer=unread_answer)
+    if reply is the_list.ListChip.ANSWERING:
         entry['answering'] = True
     if isinstance(item.source, review_items.ChangeSource) and item.source.handed_at is not None:
         requested = item.source.handed_at.astimezone(zone)
@@ -2928,7 +2925,9 @@ const colored=(name,markup)=>markup || escapeText(name);
 // The Age column sorts by age, so its down arrow puts the largest age first.
 // A record with no filed time sorts as the oldest, as before.
 const ageSortValue=filed=>filed ? -filed : 0;
-const entrySortValues=entry=>[entry.id,entry.type,entry.ownerName,entry.title,entry.state,ageSortValue(entry.filed)];
+const reviewShownState=entry=>entry.actionStatus==='withdrawn' ? 'Withdrawn' :
+ entry.answering ? 'Answering' : entry.state;
+const entrySortValues=entry=>[entry.id,entry.type,entry.ownerName,entry.title,reviewShownState(entry),ageSortValue(entry.filed)];
 const detailId=key=>'review-detail-'+encodeURIComponent(key);
 function reviewAge(since,full=false){
  const minutes=Math.max(0,Math.floor((Date.now()-since)/60000));
@@ -2955,7 +2954,7 @@ function reviewCardSummary(entry,titleLimit,icon){
  const first=entry.title.split(/\r?\n/)[0],short=first.slice(0,titleLimit);
  const stamp=entry.filed ? reviewAge(entry.filed*1000) : '';
  const typeLabel=entry.type==='for-you' ? 'For you' : entry.type[0].toUpperCase()+entry.type.slice(1);
- const stateLabel=entry.actionStatus==='withdrawn' ? 'Withdrawn' : entry.state;
+ const stateLabel=reviewShownState(entry);
  const validating=entry.state==='Validating' && entry.type==='change';
  const handoff=entry.handoff?.[0];
  const age=handoff ? ' · Validating for <time data-validating-age datetime="'+escapeText(handoff)+'">'
@@ -2967,7 +2966,7 @@ function reviewCardSummary(entry,titleLimit,icon){
   icon+typeLabel,colored(entry.ownerName,entry.ownerHtml)
   +(entry.sourceName!==entry.ownerName ? '<small>· '+colored(entry.sourceName,entry.sourceHtml)+'</small>' : ''),
   '<strong class="review-title" title="'+escapeText(entry.title)+'">'+escapeText(short===entry.title ? short : short+'…')+'</strong>'+handoffLine+reviewWaiting(entry)+(entry.unreadAnswer ? newAnswerMarkup : '')+(urgency ? '<small>'+escapeText(urgency)+'</small>' : ''),
-  '<span class="list-state '+(entry.state==='Open' ? 'warning' : 'muted')+'">'+stateLabel+'</span>',stamp];
+  '<span class="list-state '+(stateLabel==='Open' ? 'warning' : 'muted')+'">'+stateLabel+'</span>',stamp];
  node.innerHTML='<tr class="list-row">'+cells.map((cell,at)=>'<td'+(at===0 ? ' class="record-id"' : '')+' data-label="'+['Id','Type','Owner','Item','State','Age'][at]+'">'+cell+'</td>').join('')
   +'</tr><tr data-detail id="'+panel+'" hidden><td colspan="6"><p data-record-loading role="status">Loading the item…</p></td></tr>';
  return node;
@@ -3412,10 +3411,10 @@ function mountCard(page,replaceCard=false){
  row.className='review-box';
  Object.assign(row.dataset,{listItem:'',key:entry.key,state:entry.state,type:entry.type});
  const type=entry.type==='for-you' ? 'For you' : entry.type[0].toUpperCase()+entry.type.slice(1);
- const state=entry.actionStatus==='withdrawn' ? 'Withdrawn' : entry.state,urgency=reviewUrgency(entry);
+ const state=reviewShownState(entry),urgency=reviewUrgency(entry);
  row.innerHTML='<header class="review-box-header"><h1>'+escapeText(entry.title)+'</h1><div class="review-box-meta">'
   +'<span>'+escapeText(entry.id)+'</span><span>'+type+'</span><span>'+colored(entry.ownerName,entry.ownerHtml)+'</span>'
-  +'<span class="list-state '+(entry.state==='Open' ? 'warning' : 'muted')+'">'+state+'</span>'
+  +'<span class="list-state '+(state==='Open' ? 'warning' : 'muted')+'">'+state+'</span>'
   +(entry.filed ? '<time datetime="'+new Date(entry.filed*1000).toISOString()+'">'+reviewAge(entry.filed*1000)+'</time>' : '')
   +reviewWaiting(entry)+(entry.unreadAnswer ? newAnswerMarkup : '')+(urgency ? '<span>'+escapeText(urgency)+'</span>' : '')+'</div></header>'
   +'<div class="review-box-scroll" role="region" aria-label="Review details" tabindex="0"><div data-review-detail></div></div>';
@@ -3732,7 +3731,7 @@ const hasWaitingAnswers=()=>[...index.values()].some(entry=>entry.answering);
 function availableForFilters(entry,{query,keys,now=Date.now()}){
  const linked=keys?.has(entry.key);
  return (!keys?.size || linked) && (linked || view.linkedItem===entry.key || reviewQueue(entry,now)!=='later') &&
-  (!query || fuzzyMatches(query,[entry.id.toLowerCase(),entry.title.toLowerCase()]));
+  (!query || fuzzyMatches(query,[entry.id.toLowerCase(),entry.title.toLowerCase(),reviewShownState(entry).toLowerCase()]));
 }
 function ownerHasType(entry,{owner,type}){
  return rowOwners(entry).includes(owner) && rowTypes(entry).includes(type);
@@ -3902,7 +3901,7 @@ const view=createRecordTable({...reviewPlaceOptions,...reviewRecordLinks,content
     for(const item of items){
      if(!index.has(item.dataset.key) || !matches(item,filters)) continue;
      const entry=item.dataset;
-     yield [entry.id,entry.type,entry.ownerName,entry.sourceName,entry.title,entry.state,
+     yield [entry.id,entry.type,entry.ownerName,entry.sourceName,entry.title,reviewShownState(entry),
       new Date(entry.filed*1000).toISOString()];
     }
    })()
