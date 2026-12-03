@@ -1027,6 +1027,7 @@ New answers mark the navigation entry until the user visits the page.
   The [Console text standard](../console_text_standard.md) applies to `ask` and to answers and replies from the writer.
   The fast check tests text patterns. The model reviewer also reads a draft that fails the fast check,
   so one refusal names both kinds of failure (List 2237).
+  So a draft that fails the fast check costs one model call.
   The model checks how the parts of a structured question relate and returns a draft verdict.
   The cache reuses an approval when the title, exact draft text, rules, date, time zone, and caption layout match.
   The model reviews a held split draft again.
@@ -1034,6 +1035,8 @@ New answers mark the navigation entry until the user visits the page.
   The cache reuses independent verdicts for unchanged parts with the same rules, date, and time zone.
   A draft that is not split into parts, such as a reply, gets its saved result again for the same exact text.
   The check keeps each passed sentence. A later draft fails only on a new or changed sentence, or on one that failed before.
+  A sentence that a model pass did not name stays passed, so a fault that the pass missed in it is not named later.
+  This is the accepted cost of a check that ends (morty, Dec 3).
   It keeps the latest valid part verdicts and the verdicts of earlier drafts that are not split, and removes drafts inactive for seven days.
   If a cache lock stays busy until the deadline, the filing command holds the draft.
   The review allows at most three questions for missing facts across all verdicts.
