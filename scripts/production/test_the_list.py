@@ -531,6 +531,27 @@ class TheListTests(unittest.TestCase):
                     self.assertEqual(saved.eta, expected)
                     self.assertEqual(saved.log[-1].what, words)
 
+        store = record_store.NumberedRecords(MORTY.id, "list", "L", "List item", the_list.ListError)
+        for old in the_list.LegacyEtaWord:
+            with self.subTest(retired_eta=old):
+                item = self.add(changes={"state": the_list.ItemState.DELIVERED,
+                                         "eta": the_list.EtaStatus.NO_ETA_YET})
+                fields, body = store.read(item.id)
+                store.write(item.id, {**fields, "eta": old}, body)
+                _ = the_list.save_image_answer(MORTY.id, item.id, "review:state", "Feedback.",
+                                               image_id=image, approved=False)
+                saved = the_list.load(MORTY.id, item.id)
+                self.assertEqual((saved.state, saved.eta),
+                                 (the_list.ItemState.WORKING, the_list.EtaStatus.NO_ETA_YET))
+                self.assertEqual(store.read(item.id)[0]["eta"], old)
+                self.notices.clear()
+                code, output, errors = self.command("eta-move", "--write")
+                self.assertEqual((code, errors), (0, ""))
+                self.assertIn(f"{item.id}  {old} -> No ETA yet", output)
+                [(recipient, words)] = self.notices
+                self.assertEqual(recipient, RUNNER.id)
+                self.assertIn(item.id, words)
+
     def test_tag_normalizes_one_line_and_refuses_invalid_text(self) -> None:
         self.assertEqual(the_list.Tag(" Review  Flow ").text, "review flow")
         for text in ("", "  ", "review,flow", "review\nflow", "review\r", "review\u2028flow"):
@@ -5071,6 +5092,58 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual(fields["eta"], "No ETA yet")
                 self.assertNotIn("eta_move_request", fields)
 
+        for state, projected, old, sends in (
+            ("Needs me", the_list.ItemState.WORKING, "Not asked", True),
+            ("Waiting for nate", the_list.ItemState.WORKING, "Pending", True),
+            ("Blocked", the_list.ItemState.WORKING, "Delivered", True),
+            ("Paused", the_list.ItemState.WORKING, "Not asked", False),
+            ("Needs me", the_list.ItemState.NEW, "Not asked", False),
+        ):
+            with self.subTest(legacy_state=state, projected=projected, eta=old):
+                item, _, _ = legacy_record("Legacy wait state", old, the_list.NO_ITEM_MARKS, RUNNER.id, projected)
+                fields, body = store.read(item.id)
+                store.write(item.id, {**fields, "state": state}, body)
+                before = the_list.load(MORTY.id, item.id)
+                self.assertIs(before.state, projected)
+                self.notices.clear()
+                code, output, errors = self.command("eta-move", "--write")
+                self.assertEqual((code, errors), (0, ""))
+                saved = the_list.load(MORTY.id, item.id)
+                self.assertEqual((saved.state, saved.marks), (before.state, before.marks))
+                if projected is the_list.ItemState.WORKING:
+                    self.assertIn(f"{item.id}  {old} -> No ETA yet", output)
+                    self.assertIs(saved.eta, the_list.EtaStatus.NO_ETA_YET)
+                else:
+                    self.assertEqual(saved, before)
+                self.assertEqual(self.notices, [(RUNNER.id, "name an ETA\n" + request_line(item.id, item.title))]
+                                 if sends else [])
+
+        missing = staff.StaffId("22222222-2222-4222-8222-222222222222")
+        item, _, _ = legacy_record("Missing recipient", "Not asked", the_list.NO_ITEM_MARKS,
+                                    missing, the_list.ItemState.WORKING)
+        fields, body = store.read(item.id)
+        store.write(item.id, {**fields, "producer": missing}, body)
+        reachable, _, _ = legacy_record("Reachable recipient", "Pending", the_list.NO_ITEM_MARKS,
+                                         RUNNER.id, the_list.ItemState.WORKING)
+        self.notices.clear()
+        for first_write in (True, False):
+            with self.subTest(first_write=first_write):
+                code, output, errors = self.command("eta-move", "--write")
+                self.assertEqual(code, 0)
+                self.assertIn(f"ETA move request for {missing} remains pending.", errors)
+                self.assertIn(request_line(item.id, item.title), output)
+                fields, body = store.read(item.id)
+                self.assertEqual((fields["eta"], fields["eta_move_request"]),
+                                 ("No ETA yet", the_list.EtaMoveRequest.NAME_ETA))
+                if not first_write:
+                    self.assertIn("unchanged\n", output)
+                self.assertEqual(self.notices, [(RUNNER.id, "name an ETA\n" + request_line(reachable.id, reachable.title))])
+        store.write(item.id, {**fields, "producer": MORTY.id}, body)
+        code, _, errors = self.command("eta-move", "--write")
+        self.assertEqual((code, errors), (0, ""))
+        self.assertEqual(self.notices[-1], (MORTY.id, "name an ETA\n" + request_line(item.id, item.title)))
+        self.assertNotIn("eta_move_request", store.read(item.id)[0])
+
         bad, _, body = legacy_record("Unreadable ETA", "No time yet", the_list.NO_ITEM_MARKS, RUNNER.id,
                                      the_list.ItemState.WORKING)
         later, _, _ = legacy_record("Readable ETA", "No time yet", the_list.NO_ITEM_MARKS, RUNNER.id,
@@ -5128,6 +5201,27 @@ the_list.fire_scheduled(timedelta(minutes=2))
                          (0, "", ""))
         self.assertEqual(the_list.load(MORTY.id, item.id).needs_me_sentence, "")
         refused(the_list.NEEDS_ME_SENTENCE, "--mark", "Needs me")
+
+        for mark, options in (("Needs me", ("--needs-me-sentence", sentence)),
+                              ("Blocked", ("--blocked-by", f"{item.id}:shipped")),
+                              ("Paused", ())):
+            with self.subTest(mark=mark):
+                code, output, errors = self.command("add", "--item-type", "Task", "--title", "Wait",
+                    "--owner", "Not recorded", "--state", "Working", "--mark", mark, *options, "--source", "nate")
+                self.assertEqual((code, errors), (0, ""))
+                identity = output.strip()
+                saved = the_list.load(MORTY.id, identity)
+                self.assertIs(saved.eta, the_list.EtaStatus.NO_ETA_YET)
+                added = saved.log[0].what
+                assert isinstance(added, the_list.FieldChange)
+                self.assertIs(added.fields.get("eta"), the_list.EtaStatus.NO_ETA_YET)
+                self.assertEqual(self.command("update", "--id", identity, "--eta", "Dec 5",
+                                              "--source", "nate"), (0, "", ""))
+                saved = the_list.load(MORTY.id, identity)
+                self.assertEqual((saved.owner, saved.eta), (the_list.UnassignedOwner.NOT_RECORDED, date(2026, 12, 5)))
+                self.assertEqual(self.command("update", "--id", identity, "--eta", "Delivered", "--source", "nate"),
+                                 (1, "", f"the_list: {the_list.WORKING_FIELDS}\n"))
+                self.assertEqual(the_list.load(MORTY.id, identity), saved)
 
         for final_state in (the_list.ItemState.DELIVERED, the_list.ItemState.CLOSED):
             with self.subTest(final_state=final_state):
@@ -6635,6 +6729,19 @@ the_list.fire_scheduled(timedelta(minutes=2))
                              (0, "", ""))
             self.assertEqual(self.command("start", item.id), (0, f"{item.id} Working\n", ""))
             self.assertEqual(the_list.load(MORTY.id, item.id).eta, eta)
+
+        for eta in (the_list.EtaStatus.NOT_ASKED, the_list.EtaStatus.PENDING, the_list.EtaStatus.DELIVERED):
+            with self.subTest(saved_working_eta=eta):
+                item = self.add(f"Saved Working ETA {eta}", changes={"state": the_list.ItemState.WORKING, "eta": eta})
+                code, output, errors = self.command("list")
+                self.assertEqual((code, errors), (0, ""))
+                [row] = [line for line in output.splitlines() if line.startswith(f"| {item.number} |")]
+                self.assertEqual(row.split("|")[7].strip(), "No ETA yet")
+                card = io.StringIO()
+                with redirect_stdout(card):
+                    self.assertEqual(the_list.goal_main(["set", item.id]), 0)
+                self.assertIn("\nETA: No ETA yet\n", card.getvalue())
+                self.assertEqual(the_list.load(MORTY.id, item.id), item)
 
 if __name__ == "__main__":
     _ = unittest.main()

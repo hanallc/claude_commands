@@ -680,7 +680,8 @@ Without `--proof`, the item stays Working, and the status starts with `Live, not
 
 - Only a Working item goes to Needs me, Blocked or Paused. `add` starts an item New, Working or Scheduled.
 - A Working item needs an owner and an ETA. The tool accepts a date, `No ETA yet`, or a saved legacy ETA description.
-  A wait mark permits a move to Working without an ETA. The move saves `No ETA yet`.
+  A wait mark permits a Working item without an owner. An explicit ETA still must be valid for Working.
+  Add and update save `No ETA yet` when a wait mark permits Working without an ETA.
 - A Needs me item needs `--needs-me-sentence`, one sentence on what nate does. The item drops it when it leaves Needs me.
 - A Blocked item needs `--blocked-by` with the numbers of the items it waits for.
 - A report item follows the same model. Only a Working report goes to Delivered, and a Delivered report leaves only through Works or Not fixed.

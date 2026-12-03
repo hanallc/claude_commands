@@ -3099,7 +3099,8 @@ def _stored_log_line(entry: ItemChange) -> str:
 
 
 def _goal_status(item: ListItem) -> goal.ItemStatus:
-    eta = "none recorded" if item.eta is EtaStatus.NOT_ASKED else eta_text(item.eta)
+    shown_eta = working_eta(item.eta) if item.state is ItemState.WORKING else item.eta
+    eta = "none recorded" if shown_eta is EtaStatus.NOT_ASKED else eta_text(shown_eta)
     return goal.ItemStatus(item.title, _state_with_marks(item), "—" if ItemMark.PAUSED in item.marks else eta)
 
 
@@ -3823,11 +3824,11 @@ def _require_model_state(before: ItemState, item: ListItem, fields: Collection[s
         raise ListError(NEEDS_ME_SENTENCE)
     if ItemMark.BLOCKED in item.marks and ("marks" in fields or "blocked_by" in fields) and not item.blocked_by:
         raise ListError(BLOCKED_NUMBERS)
-    if (item.state is ItemState.WORKING
-            and ("eta" in fields or item.marks.isdisjoint(WAIT_MARKS))
-            and (moved or "owner" in fields or "eta" in fields)
-            and working_without_person(item)):
-        raise ListError(WORKING_FIELDS)
+    if item.state is ItemState.WORKING and (moved or "owner" in fields or "eta" in fields):
+        if item.marks.isdisjoint(WAIT_MARKS) and working_without_person(item):
+            raise ListError(WORKING_FIELDS)
+        if "eta" in fields and working_eta(item.eta) != item.eta:
+            raise ListError(WORKING_FIELDS)
 
 
 def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
@@ -3873,13 +3874,14 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
             item = _new_item(chosen, title, owner, keeper, source, {**changes, "item_type": likely_type(title)},
                              requested_by=requested_by, new_item_draft_id=new_item_draft_id)
         marked = mark_edit.apply(item, item.state, changes)
+        if state_rules is StateRules.MODEL:
+            _require_model_state(ItemState.NEW, marked, changes)
+            marked = _with_working_eta(marked)
         if marked != item:
             added = item.log[0]
             assert isinstance(added.what, FieldChange)
-            event = replace(added.what, fields={**added.what.fields, "marks": marked.marks})
+            event = replace(added.what, fields={**added.what.fields, "marks": marked.marks, "eta": marked.eta})
             item = replace(marked, log=(replace(added, what=event), *item.log[1:]))
-        if state_rules is StateRules.MODEL:
-            _require_model_state(ItemState.NEW, item, changes)
         if isinstance(assignee_copy, ScheduledAssigneeCopy):
             assert isinstance(item.opened, datetime)
             message = new_item_dialog.append_feedback(
@@ -5249,7 +5251,9 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             keep_reply_update = (not reads_question and question_move is not QuestionMove.MAKE_WORK_ITEM
                                  and isinstance(item.question_kind, QuestionItemKind)
                                  and bool(unread_answer_ids(item)))
-            unread_since = (item.unread_since if tags_only or type_only or keep_reply_update and not stays_unread
+            unpauses_in_studio = isinstance(request, PageRequest) and request.action == "unpause"
+            unread_since = (item.unread_since if tags_only or type_only or unpauses_in_studio
+                            or keep_reply_update and not stays_unread
                             else moment if stays_unread else NoTimestamp.UNSET)
             changed = replace(changed, updated=moment, unread_since=unread_since)
             if (isinstance(event, FieldChange) and event.action == "Updated"
@@ -6997,7 +7001,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
         return (ItemChange(moment, notice, source),)
 
     return _record_decision(_change(keeper, identity, edit, event, source, assigned_to=scope, page_action=page_edit,
-                                    follow=unpause_notice, unread=not studio_unpause, action_words=unpause_words))
+                                    follow=unpause_notice, action_words=unpause_words))
 
 
 def unpause_item(keeper: staff.StaffId, identity: str, request: str, words: str = "") -> ListItem:
@@ -8922,7 +8926,8 @@ def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str
         keeps_delivery = item.state is ItemState.DELIVERED and (approved or awaits_check)
         if item.state is ItemState.DELIVERED and not keeps_delivery:
             changes["state"] = ItemState.WORKING
-            changes["eta"] = working_eta(item.eta)
+            if (eta := working_eta(item.eta)) != item.eta:
+                changes["eta"] = eta
         _require_question_move(item, QuestionMove.OTHER, changes.get("state", item.state))
         picture = re.compile(r"(?<![a-z0-9])" + re.escape(image_id) + r"(?![a-z0-9])", re.IGNORECASE)
         closed_go = GoClosedInTab(moment) if approved else GoClosedNo(moment)
@@ -9176,9 +9181,10 @@ def _run_eta_move(keeper: staff.StaffId, members: staff.StaffSnapshot, root: Pat
     def scan(store: record_store.NumberedRecords, identity: str) -> None:
         fields, body = store.read(identity)
         old = fields.get("eta", "")
-        working_without_eta = (fields.get("state") == ItemState.WORKING
-                               and old in (EtaStatus.NOT_ASKED, EtaStatus.PENDING, EtaStatus.DELIVERED))
-        if old not in LegacyEtaWord and not working_without_eta and "eta_move_request" not in fields:
+        may_need_eta = (old in (EtaStatus.NOT_ASKED, EtaStatus.PENDING, EtaStatus.DELIVERED)
+                        and _stored_state(fields.get("state", "")) in
+                        (ItemState.WORKING, ItemState.ANSWERED, *LegacyWaitState))
+        if old not in LegacyEtaWord and not may_need_eta and "eta_move_request" not in fields:
             return
         item = _read_item(store, identity, fields, body)
         eligible = (item.state is ItemState.WORKING and isinstance(item.eta, EtaStatus)
@@ -9250,8 +9256,8 @@ def _run_eta_move(keeper: staff.StaffId, members: staff.StaffSnapshot, root: Pat
         if not write:
             continue
         if member is None or member.awaits_legacy_removal:
-            print(f"the_list: no staff member can receive the ETA move request for {name}", file=sys.stderr)
-            failed = True
+            print(f"the_list: ETA move request for {name} remains pending. No active staff row can receive it.",
+                  file=sys.stderr)
             continue
         try:
             _send_assignment_notice(member, words, accept_deferred=True)
@@ -9307,7 +9313,8 @@ def _format_table(items: Sequence[ListItem], record: staff.StaffSnapshot, *, inc
         elif isinstance(item.parked_until, datetime) and item.parked_until > moment:
             state += "; parked until " + parking_date(item.parked_until, user_zone())
         producer = record.by_id(item.producer)
-        eta = "—" if ItemMark.PAUSED in item.marks else eta_text(item.eta)
+        shown_eta = working_eta(item.eta) if item.state is ItemState.WORKING else item.eta
+        eta = "—" if ItemMark.PAUSED in item.marks else eta_text(shown_eta)
         cells = (str(item.number), owner.name if owner is not None else item.owner,
                  producer.name if producer is not None else item.producer, item.title, state,
                  item.next_step, eta, "●" if isinstance(item.unread_since, datetime) else "—")

@@ -6857,30 +6857,39 @@ window.fetch=(url,options)=>{
 
     def test_studio_unpause_resets_the_eta_and_sends_one_producer_notice(self) -> None:
         root = self.root / "reviews"
-        item = self.add("Resume the work")
-        paused = the_list.update(MORTY.id, item.id, {"eta": NOW + timedelta(days=1),
-                                 "marks": frozenset({the_list.ItemMark.PAUSED})}, source="morty")
-        body = self.render_card_fixture(root, include_counts=False).decode()
-        self.assertIn('<button name="action" value="unpause">Unpause</button>', body)
-        request = urlencode(self.fields(paused, "unpause"))
-        submission, state = list_page.save_action(root, request, include_detail=True,
-                                                  review_records={})
-        self.assertIsInstance(submission, review_actions.StudioNoticeDelivery)
-        assert state is not None
-        self.assertEqual(state.get("eta_short"), "No ETA yet")
-        self.assertEqual(state["item_state"], "Working")
-        self.assertEqual(state.get("item_marks"), "[]")
-        self.assertNotIn('value="unpause"', state.get("detail_html", ""))
-        self.assertEqual(list_page.submit(root, request), submission)
-        with patch.object(change_page, "send_with_retries", return_value=[]) as send:
-            list_page.deliver(submission)
-            list_page.deliver(list_page.submit(root, request))
-        send.assert_called_once()
-        self.assertEqual(send.call_args.args[1], (item.producer,))
-        saved = the_list.load(MORTY.id, item.id)
-        [notice] = the_list.feedback_requests(saved).values()
-        self.assertEqual(notice.state, "sent")
-        self.assertEqual((saved.eta, saved.marks), (the_list.EtaStatus.NO_ETA_YET, set()))
+        for unread in (True, False):
+            with self.subTest(unread=unread):
+                item = self.add("Resume the work")
+                paused = the_list.update(MORTY.id, item.id, {"eta": NOW + timedelta(days=1),
+                                         "marks": frozenset({the_list.ItemMark.PAUSED})}, source="morty")
+                if not unread:
+                    paused = the_list.mark_read(MORTY.id, item.id, source="nate")
+                self.assertEqual(isinstance(paused.unread_since, datetime), unread)
+                body = self.render_card_fixture(root, include_counts=False).decode()
+                self.assertIn('<button name="action" value="unpause">Unpause</button>', body)
+                request = urlencode(self.fields(paused, "unpause"))
+                with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=1)):
+                    submission, state = list_page.save_action(root, request, include_detail=True,
+                                                              review_records={})
+                self.assertIsInstance(submission, review_actions.StudioNoticeDelivery)
+                assert state is not None
+                self.assertEqual(state.get("eta_short"), "No ETA yet")
+                self.assertEqual(state["item_state"], "Working")
+                self.assertEqual(state.get("item_marks"), "[]")
+                self.assertNotIn('value="unpause"', state.get("detail_html", ""))
+                self.assertEqual(list_page.submit(root, request), submission)
+                with patch.object(change_page, "send_with_retries", return_value=[]) as send:
+                    list_page.deliver(submission)
+                    list_page.deliver(list_page.submit(root, request))
+                send.assert_called_once()
+                self.assertEqual(send.call_args.args[1], (item.producer,))
+                saved = the_list.load(MORTY.id, item.id)
+                [notice] = the_list.feedback_requests(saved).values()
+                self.assertEqual(notice.state, "sent")
+                self.assertEqual((saved.eta, saved.marks), (the_list.EtaStatus.NO_ETA_YET, set()))
+                self.assertEqual(saved.unread_since, paused.unread_since)
+                self.assertFalse(any(isinstance(entry.what, the_list.MarkedRead)
+                                     for entry in saved.log[len(paused.log):]))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_unpause_sends_the_box_words_to_the_producer(self) -> None:
