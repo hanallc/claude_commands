@@ -3608,6 +3608,38 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 self.assertEqual(evidence.eligibility, placement.AllowedHost())
             self.assertEqual(fixture.probe.call_count, 1)
 
+    def test_mac_cycle_observes_work_in_a_kept_cleanup_claim(self) -> None:
+        from scripts.mac_test import claim_state, mac_test, offload
+
+        def configure_probe(fixture: MacBackoffTestFixture) -> Callable[[Sequence[str]], offload.CommandOutput]:
+            paths = claim_state.state_paths(fixture.key.destination.target)
+            request = fixture.admission.server.host_requests[fixture.key]
+            key = "https://fixture.invalid/team/hana"
+            record: claim_state.RemoteJobClaim = {
+                "claim_id": "kept", "episode": "previous", "attempt": "previous-attempt",
+                "submitting_session": "", "pid": request.owner.pid, "proc_start": "ended",
+                "remote_host": fixture.key.destination.host, "what": "check", "cleanup_pending": True,
+                "worktree": str(fixture.admission.root / "hana"), "since": "2026-11-17T11:00:00+00:00",
+                "repo_name": "hana", "repo_key": key,
+                "mac_repository": claim_state.MacMirrorIdentity(key, "hana", "hana.json", "hana").record(),
+            }
+            paths.claims.mkdir(parents=True, exist_ok=True)
+            mac_test.write_json(paths.claims / "hana.json", record)
+            return lambda _arguments: offload.CommandOutput(0,
+                "free_gib=60\nhost=fixture-mac\nrc=0\nmirror_process=0\t41\tkept-start\n", "")
+
+        with self.mac_cycle_fixture(keys=1, configure_probe=configure_probe) as (fixture, keys):
+            server = fixture.admission.server
+            key, = keys
+            evidence = server.host_evidence(key)
+            assert isinstance(evidence, placement.FreshHostEvidence), evidence
+            kept, = evidence.cleanup_claims
+            self.assertIs(kept.owner, placement.CleanupOwner.ENDED)
+            self.assertEqual(evidence.executions, ((kept.reference, execution_identity.ObservedExecution(
+                execution_identity.ProcessExecution(key.destination.host, "", 41, "kept-start"))),))
+            reply, = server.handle_request(server.host_requests[key])
+            self.assertIsInstance(reply, wire.PlacementWait)
+
     @contextmanager
     def mac_disk_sweep_fixture(self) -> Generator[MacDiskSweepFixture]:
         from scripts.mac_test import offload

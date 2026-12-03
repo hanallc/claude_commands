@@ -6205,7 +6205,6 @@ class AdmissionServer:
             probed_claims = {claim.path: claim for claim in claim_state.read_claims(paths)}
         mirrors = sorted({mirror.mirror_name for claim in probed_claims.values()
                           if claim.record.get("remote_host") == settings.host
-                          and not claim.record.get("cleanup_pending", False)
                           and isinstance(mirror := claim_state.saved_mac_repository(claim.record),
                                          claim_state.MacMirrorIdentity)})
         probe_started = time.monotonic_ns()
@@ -6489,7 +6488,9 @@ class AdmissionServer:
                 owner = (placement.CleanupOwner.ENDED if paths.platform == "macos" and claim_state.claim_owner_ended(record)
                          else placement.CleanupOwner.LIVE)
                 cleanup.append(placement.RetainedCleanupClaim(reference, "provider cleanup remains unresolved", owner))
-                executions.append((reference, execution_identity.ExecutionEvidenceUnavailable("provider cleanup remains unresolved", self.clock.now())))
+                execution = (self._mac_claim_execution(shared, claim, record) if isinstance(shared, _MacHostReading)
+                    else execution_identity.ExecutionEvidenceUnavailable("provider cleanup remains unresolved", observed_at))
+                executions.append((reference, execution))
                 continue
             adopted.append(placement.AdoptedProviderClaim(reference,
                 placement.ClaimHolderIdentity(self.host, record["pid"], record["proc_start"]),
@@ -6703,8 +6704,18 @@ done
         if self._claim_holder_ended(saved):
             return True
         if (not isinstance(evidence, placement.FreshHostEvidence)
-                or any(claim.reference == saved.provider for claim in (*evidence.claims, *evidence.cleanup_claims))):
+                or any(claim.reference == saved.provider for claim in evidence.claims)):
             return False
+        kept = next((claim for claim in evidence.cleanup_claims if claim.reference == saved.provider), None)
+        if kept is not None:
+            # Close the assignment and leave the claim and its fence for the next holder to check.
+            owner = assignment.owner
+            return (assignment.destination.provider == "mac" and kept.owner is placement.CleanupOwner.ENDED
+                    and isinstance(saved.permission, placement.PermissionConsumed)
+                    and evidence.probe_answered and evidence.observed_at > saved.permission.consumed_at
+                    and self._confirmed_local_holder_ended(saved.holder) and owner.host == self.host
+                    and not owner_may_be_live(self.proc.owner_start(owner.pid), owner.start_time)
+                    and not self._observed_claim_process(evidence, kept.reference))
         report = saved.terminal_report
         if isinstance(report, placement.TerminalAttemptReport):
             if (assignment.destination.provider == "mac"
@@ -6728,9 +6739,8 @@ done
         """A provider claim whose holder and submitting owner ended frees its assignment.
 
         The Mac can keep the claim after its holder ends. The next claim for the scope takes it
-        over and checks for leftovers, so the old assignment holds nothing. A live owner can still
-        send a terminal report, and a pending start can still launch, so both keep it current until
-        the owner asks again (`_recover_abandoned_attempt`).
+        over and checks for leftovers. A live owner can still send a terminal report.
+        A pending start requires provider evidence (`_provider_claim_released`).
         """
         return (not is_mac_linux_guest(saved.assignment.destination)
             and self._ended_claim_holder(saved)
@@ -7065,7 +7075,7 @@ done
                                     ) -> placement.HostEligibility:
         """Keep a step off a provider resource that a retained claim still holds.
 
-        A cleanup claim whose saved owner ended lets one step through to take over the cleanup.
+        A cleanup claim whose owner ended lets one step through when the probe finds no process for it.
         Other steps wait while that step holds an open assignment on the same resource. A claim
         with a closed refused attempt waits until the claim goes.
         """
@@ -7088,13 +7098,19 @@ done
                          for saved in self.assignments.values())
         if any(scopes_overlap(claim.reference.scope, destination.scope, mac=destination.provider == "mac")
                 and (isinstance(claim, placement.RetainedCleanupClaim)
-                     and (claim.owner is placement.CleanupOwner.LIVE or taker_open)
+                     and (claim.owner is placement.CleanupOwner.LIVE or taker_open
+                          or self._observed_claim_process(evidence, claim.reference))
                      or any(claim.reference == item[0] for item in retained))
                 for claim in (*evidence.cleanup_claims, *evidence.claims)):
             return placement.TemporaryExclusion("busy")
         if evidence.observed_at < max((item[1] for item in retained), default=float("-inf")):
             return placement.EvidenceNeeded("provider evidence predates the retained claim report")
         return allowed
+
+    @staticmethod
+    def _observed_claim_process(evidence: placement.FreshHostEvidence, claim: placement.ProviderClaimReference) -> bool:
+        return any(reference == claim and isinstance(execution, execution_identity.ObservedExecution)
+                   for reference, execution in evidence.executions)
 
     def _wait_for_new_host_evidence(self, key: placement.HostEvidenceKey, reason: str) -> placement.EvidenceNeeded:
         # A cached reading can have no reader. Start one so the step does not wait for expiry.

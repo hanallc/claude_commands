@@ -7627,6 +7627,74 @@ class MacOrderTests(unittest.TestCase):
                 self.assertEqual(self.assigned(fixture, older, younger), expected)
 
     @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
+    def test_kept_mac_start_closes_and_hands_cleanup_to_the_next_hana_step(self) -> None:
+        for blocker in ("none", "holder", "owner", "Mac process"):
+            with self.subTest(blocker=blocker), PlacementFixture() as fixture:
+                older, younger, assignment, claim = self.consumed_hana_pair(fixture)
+                server = fixture.server
+                holder = fixture.proc.spawn()
+                identity = placement.ClaimHolderIdentity(server.host, holder.pid, holder.start_time)
+                key = server.current_assignments[older.episode]
+                server.assignments[key] = replace(server.assignments[key], holder=identity)
+                self.write_mac_claim(fixture, assignment, claim, identity)
+                paths = claim_state.state_paths(claim.target)
+                path = mac_test.claim_path(paths, claim.scope)
+                record = claim_state.read_run(path)
+                assert isinstance(record, dict) and "remote_host" in record
+                record["cleanup_pending"] = True
+                mac_test.write_json(path, record)
+                pending = claim_state.claim_pending_start(paths, path, record)
+                pending.parent.mkdir(parents=True, exist_ok=True)
+                _ = pending.write_text(offload.MIRROR_OBSERVATION_ONLY)
+                if blocker != "holder":
+                    fixture.proc.kill(holder)
+                waiters = [younger.episode]
+                if blocker != "owner":
+                    fixture.proc.kill(wire.Owner(older.owner.pid, older.owner.start_time))
+                else:
+                    own_waiter = replace(placement_request(fixture, scope=claim.scope), owner=older.owner,
+                                         run=older.run)
+                    self.assertIsInstance(fixture.connect(own_waiter).replies()[-1], wire.PlacementWait)
+                    waiters.append(own_waiter.episode)
+                fixture.clock.advance(1)
+                owner = placement.CleanupOwner.LIVE if blocker == "holder" else placement.CleanupOwner.ENDED
+                execution = (execution_identity.ObservedExecution(execution_identity.ProcessExecution(
+                    claim.target, "", 123, "start")) if blocker == "Mac process" else
+                    execution_identity.ExecutionEvidenceUnavailable("the exact start remains pending", fixture.clock.now()))
+                for request in (older, younger):
+                    evidence = replace(publish_candidate(fixture, request),
+                        cleanup_claims=(placement.RetainedCleanupClaim(claim, "cleanup pending", owner),),
+                        executions=((claim, execution),))
+                    fixture.provider_evidence[evidence.key] = evidence
+                    server.publish_host_evidence(evidence)
+                _ = fixture.run_pass()
+                self.assertTrue(pending.exists())
+                if blocker != "none":
+                    self.assertIn(older.episode, server.current_assignments)
+                    self.assertTrue(server.current_assignments.keys().isdisjoint(waiters))
+                    self.assertEqual(claim_state.read_run(path), record)
+                    continue
+                self.assertEqual(self.assigned(fixture, older, younger), [younger.episode])
+                self.assertEqual(server.assignments[key].state, placement.ClosedAssignment("lost"))
+                granted = server.assignments[server.current_assignments[younger.episode]].assignment
+                take = mac_test.CliArguments()
+                take.pid = younger.owner.pid
+                take.remote = granted.destination.host
+                take.claim_id = execution_identity.assigned_claim_id(granted.episode, granted.attempt)
+                take.episode, take.attempt = granted.episode, granted.attempt
+                with claim_state.locked(paths.lock):
+                    reply = mac_test.claim_once(take, paths, claim.scope,
+                        session=granted.session, assignment=granted)
+                assert isinstance(reply, mac_test.ClaimFinished), reply
+                self.assertEqual(reply.status, 13)
+                saved = claim_state.read_run(path)
+                assert isinstance(saved, dict)
+                self.assertEqual(saved["pid"], take.pid)
+                self.assertEqual(claim_state.claim_identity(saved), claim_state.claim_identity(record))
+                self.assertEqual(saved.get("cleanup_request_id"), take.claim_id)
+                self.assertTrue(pending.exists())
+
+    @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
     def test_a_yielding_copy_allows_a_normal_hana_grant(self) -> None:
         for gives_way in (False, True):
             with self.subTest(gives_way=gives_way), PlacementFixture() as fixture:

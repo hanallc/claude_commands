@@ -253,7 +253,9 @@ The watcher clears it after it confirms the exact run ended on the saved Mac.
   It answers `off`, `backoff`, `blocked`, `state`, `busy`, `bad` or `free`, in that order.
   It exits 0 only for `free`.
   A live claim blocks only its repository.
-  A kept claim, whose holder process is gone, does not answer `busy`: the next claim takes it over and cleans its leftovers.
+  A kept claim whose holder ended can answer `free` for cleanup.
+  At placement, the queue also checks the submitting owner and the Mac process reading.
+  The next eligible step takes the claim with its original fence and checks for leftovers before it can launch.
   A live mirror refusal time also answers `busy` for that repository.
   A failed target probe blocks every repository.
   A version decline blocks only its repository.
