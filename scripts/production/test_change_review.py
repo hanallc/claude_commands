@@ -21,11 +21,13 @@ import sys
 import tempfile
 import threading
 import unittest
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from collections.abc import Callable, Generator
 from datetime import UTC, date, datetime
 from dataclasses import dataclass, replace
 from pathlib import Path
+from time import monotonic
+from types import SimpleNamespace
 from typing import ClassVar, TextIO, cast, override
 from unittest import mock
 from uuid import UUID
@@ -36,7 +38,7 @@ from scripts.lib import conf, copy_record, file_lock, main_push_lock, session_fo
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.checkout_test_support import write_python_tool
 from scripts.lib.git_test_support import fixture_git_environment
-from scripts.lint.memory_test_support import config_environment
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production import (
     showrunners, staff, change_routing, delivery_state, merge_checkpoint, session_staff, production_doc, unit_config, unit_lookup,
 )
@@ -5641,6 +5643,73 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
                 self.assertEqual(error, "")
                 self.assertEqual(self.last(), (f"change-review: hana verdict {row}", ["change-review/change-review - hana.md"]))
                 self.assertIn(f"| {row} | A | works |", self.git("show", "HEAD:change-review/change-review - hana.md"))
+
+        config = self.repo.parent / "config"
+        for row, release_when in (("C3", "first try"), ("C4", "after save"), ("C5", "after deadline")):
+            with self.subTest(row=row, release_when=release_when):
+                _ = run_with_image("add", "--production", DOC, "--list", str(self.path), "--change", "A",
+                                   "--check", "B", "--see", "C")
+                before = self.git("rev-parse", "HEAD")
+                root = self.repo.parent / "reviews"
+                cleanup = change_review.PendingVerdictCleanup.for_row(root, self.path, row)
+                timeout = 0.4
+                environment = {**config_environment(config), "REVIEW_LINKS_ROOT": str(root)}
+                with mock.patch.dict(os.environ, environment), self.hold_vault_lock() as release:
+                    settings = f"verdict_commit_wait_seconds={timeout}\n"
+                    late_release = release_when == "after deadline"
+                    if late_release:
+                        settings += "verdict_commit_retry_ms=137\n"
+                    _ = write_config_fixture(conf.path("review_links"), settings)
+                    lock_stat = (self.repo / ".git" / "main-push.lock").stat()
+                    real_flock = fcntl.flock
+                    failed_at: list[float] = []
+
+                    def observe_flock(descriptor: int | TextIO, operation: int) -> None:
+                        try:
+                            real_flock(descriptor, operation)
+                        except BlockingIOError:
+                            number = descriptor if isinstance(descriptor, int) else descriptor.fileno()
+                            if os.path.samestat(os.fstat(number), lock_stat):
+                                failed_at.append(monotonic())
+                                if release_when == "first try" and len(failed_at) == 1:
+                                    release()
+                            raise
+
+                    with ExitStack() as stack:
+                        _ = stack.enter_context(mock.patch.object(fcntl, "flock", observe_flock))
+                        retries: list[float] = []
+                        if late_release:
+                            ticks = [0.0]
+
+                            def resume_after_deadline(seconds: float) -> None:
+                                retries.append(seconds)
+                                ticks[0] = timeout + 0.01
+                                release()
+
+                            clock = SimpleNamespace(monotonic=lambda: ticks[0], sleep=resume_after_deadline)
+                            _ = stack.enter_context(mock.patch.object(change_review, "time", clock))
+                        if release_when == "first try":
+                            result = change_review.save_verdict(self.path, row, "works", PRODUCTION, cleanup=cleanup)
+                            self.assertIsInstance(result, change_review.VerdictSaved)
+                        else:
+                            with self.assertRaises(change_review.VerdictDurabilityUnconfirmed):
+                                _ = change_review.save_verdict(self.path, row, "works", PRODUCTION, cleanup=cleanup)
+                            self.assertTrue(failed_at, "The publish did not try to acquire the lock.")
+                            if late_release:
+                                self.assertEqual(retries, [0.137])
+                            else:
+                                waited = monotonic() - failed_at[0]
+                                self.assertGreaterEqual(waited, timeout * 0.9)
+                                self.assertLess(waited, timeout + 1.0)
+                                release()
+                if release_when == "first try":
+                    self.assertTrue(failed_at, "The publish did not encounter the held lock.")
+                    self.assertEqual(self.last(), (f"change-review: hana verdict {row}",
+                                                   ["change-review/change-review - hana.md"]))
+                else:
+                    self.assertEqual(self.git("rev-parse", "HEAD"), before)
+                    rows = {record["#"]: record for record in change_review.review_rows(self.path)}
+                    self.assertEqual(rows[row]["Verdict"], "works")
 
     def test_unchanged_edit_keeps_list_bytes_timestamp_and_git_history(self) -> None:
         _ = change_review.append_rows(self.path, pictured_changes([GRID]), date(2026, 10, 15), "216c4e1d", PRODUCTION, record=staff.snapshot())

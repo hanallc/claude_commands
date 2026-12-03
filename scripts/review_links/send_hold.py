@@ -29,11 +29,12 @@ HOLD_PATH = "/send-hold"
 HOLD_HEADER = "X-Undo-Hold"
 REQUEST_HEADER = "X-Undo-Request"
 REPLAY_HEADER = "X-Undo-Replay"
+BACKGROUND_SAVE_HEADER = "X-Undo-Background-Save"
 REPLAY_PROOF_HEADER = "X-Undo-Replay-Proof"
 LIST_COMMIT_HEADER = "X-Undo-List-Commit"
 HOLD_FOLDER = ".review-link-holds"
 # The request headers that a replay needs. The handlers read the body, its type, and the origin checks.
-REPLAY_HEADERS = frozenset(("content-type", "origin", "host", "accept"))
+REPLAY_HEADERS = frozenset(("content-type", "origin", "host", "accept", BACKGROUND_SAVE_HEADER.lower()))
 # The server waits this long after the browser's Undo time ends, so a late Undo click still wins.
 RELEASE_GRACE_SECONDS = 1.0
 # A browser reads the result of a released send within this time; the sweep then deletes the result file.
@@ -260,10 +261,12 @@ class Holds:
         hold_id = request_id or new_hold_id()
         if not valid_hold_id(hold_id):
             raise ValueError("Invalid hold id")
+        replay_headers = {name: value for name, value in headers.items() if name.lower() in REPLAY_HEADERS}
+        grace = (0.0 if seconds == 0 and any(name.lower() == BACKGROUND_SAVE_HEADER.lower() and value == "1"
+                                           for name, value in replay_headers.items()) else RELEASE_GRACE_SECONDS)
         saved: PendingFile = {
             "state": "pending", "path": path, "body": base64.b64encode(body).decode("ascii"),
-            "headers": {name: value for name, value in headers.items() if name.lower() in REPLAY_HEADERS},
-            "due": time.time() + seconds + RELEASE_GRACE_SECONDS}
+            "headers": replay_headers, "due": time.time() + seconds + grace}
         with self._lock:
             if hold_id in self._releasing or hold_id in self._replay_handlers or hold_id in self._failed:
                 return {"hold": hold_id, "seconds": 0}

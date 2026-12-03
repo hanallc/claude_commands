@@ -152,14 +152,16 @@ class HoldsTests(unittest.TestCase):
         self.assertEqual(replays.sent, [("/list", {}, b"words")])
 
     def test_send_now_releases_a_pending_send_once(self) -> None:
-        replays = Replays()
-        holds = Holds(self.folder, replays)
-        hold_id = holds.hold("/review", {}, b"words", 60)["hold"]
-        self.assertTrue(holds.send_now(hold_id))
-        self.assertEqual(holds.result(hold_id, wait=5), OK)
-        self.assertFalse(holds.send_now(hold_id))
-        self.assertIs(holds.undo(hold_id), UndoResult.ALREADY_SENT)
-        self.assertEqual(len(replays.sent), 1)
+        for headers in ({}, {"X-Undo-Background-Save": "1"}):
+            with self.subTest(headers=headers):
+                replays = Replays()
+                holds = Holds(self.folder, replays)
+                hold_id = holds.hold("/review", headers, b"words", 60)["hold"]
+                self.assertTrue(holds.send_now(hold_id))
+                self.assertEqual(holds.result(hold_id, wait=5), OK)
+                self.assertFalse(holds.send_now(hold_id))
+                self.assertIs(holds.undo(hold_id), UndoResult.ALREADY_SENT)
+                self.assertEqual(replays.sent, [("/review", headers, b"words")])
 
     def test_a_stop_waits_for_a_running_replay_and_no_replay_starts_after_it(self) -> None:
         started, finish, calls = threading.Event(), threading.Event(), list[str]()

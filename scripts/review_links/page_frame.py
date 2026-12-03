@@ -803,6 +803,7 @@ color:var(--ink-2);margin:0 0 20px;min-height:21px;background:var(--bg,Canvas)}
 @keyframes page-status-turn{to{transform:rotate(360deg)}}
 @media(prefers-reduced-motion:reduce){[data-status-icon=Reading] svg{animation:none}}
 .review-actions{display:flex;align-items:flex-end;gap:26px;flex-wrap:wrap}
+[data-verdict-controls-hidden]{display:none!important}
 .review-action-group>span{display:block;font-size:11px;color:var(--ink-3);text-transform:uppercase;margin-bottom:5px}
 .review-action-group>div{display:flex;gap:8px;flex-wrap:wrap}
 .review-actions label.action-select{display:inline-flex;align-items:center;gap:8px;margin:0;font:inherit;max-width:100%}
@@ -889,13 +890,22 @@ def send_button(label: str, receiver: SendReceiver, attributes: str, *, show_rec
 def verdict_button(item_type: VerdictItemType, action: VerdictAction, *,
                    primary: bool = False, selected: bool = False, suggested: bool = False,
                    receiver: SendReceiver = SendWithoutName.UNAVAILABLE,
-                   with_words: SendReceiver = SendWithoutName.UNAVAILABLE) -> str:
+                   with_words: SendReceiver = SendWithoutName.UNAVAILABLE,
+                   quick_id: str = '', disabled: bool = False) -> str:
     """Render the verdict for a change or a List repair."""
     label = "Works" if action is VerdictAction.WORKS else NEGATIVE_VERDICT_LABELS[item_type]
     pressed = 'aria-pressed="true" ' if selected else ""
     highlight = 'data-suggested ' if suggested else ""
     style = ' class="primary"' if primary else ""
-    return send_button(label, receiver, f'{pressed}{highlight}name="{item_type}" value="{action}"{style}',
+    if quick_id:
+        fields = (f'type="button" id="{html.escape(quick_id, quote=True)}" data-change-verdict="{action}"'
+                  + f' aria-pressed="{str(selected).lower()}"'
+                  + (' disabled' if disabled else ''))
+    else:
+        fields = f'{pressed}{highlight}name="{item_type}" value="{action}"{style}'
+    if item_type is VerdictItemType.CHANGE:
+        fields += f' data-verdict-label="{label}"'
+    return send_button(label, receiver, fields,
                        with_words=with_words)
 
 
@@ -1276,6 +1286,7 @@ UNDO_TOAST_STYLE = '''
 border:1px solid var(--border,#2d3748);border-radius:8px;background:var(--nav,#141b28);color:var(--text,#e4eaf4);
 box-shadow:0 4px 16px #0008;font:500 14px/20px system-ui,sans-serif;overflow:hidden;min-width:0}
 [data-send-undo][hidden]{display:none}
+[data-inline-send-undo]:not([hidden]){display:inline-flex;margin-inline-start:8px;padding:2px 8px;box-shadow:none}
 [data-send-undo] span{min-width:0;overflow-wrap:anywhere}
 [data-send-undo] button{flex:none;padding:4px 10px;border:0;border-radius:4px;background:none;color:var(--accent,#c2d4ff);
 font:600 14px/20px system-ui,sans-serif;cursor:pointer}
@@ -1410,6 +1421,7 @@ return ()=>document.querySelector('[data-send-undo-stack]') || createSendUndoSta
 })();'''
 
 HELD_SEND_SCRIPT = (f'window.heldFetch || (() => {{\nconst SEND_HOLD_PATH={json.dumps(send_hold.HOLD_PATH)},'
+                    f'BACKGROUND_SAVE_HEADER={json.dumps(send_hold.BACKGROUND_SAVE_HEADER)},'
                     f'SEND_REQUEST_HEADER={json.dumps(send_hold.REQUEST_HEADER)},'
                     f'RELEASE_GRACE_SECONDS={send_hold.RELEASE_GRACE_SECONDS},'
                     f'REPLAY_TIMEOUT_SECONDS={send_hold.REPLAY_TIMEOUT_SECONDS},'
@@ -1454,17 +1466,57 @@ function trackHeldRequest(key,id){
  heldRequests.set(key,request);
  return request;
 }
-function createSendToast(){
- const host=sendUndoHost(),view=host.defaultView;
+function createSendToast(anchor){
+ const inline=anchor?.isConnected;
+ const host=inline ? anchor.ownerDocument : sendUndoHost(),view=host.defaultView;
  if(!view.getSendUndoStack){
   // Install the observer in the top window so it stays active after a frame closes.
   const script=host.createElement('script');script.textContent=SEND_UNDO_STACK_SCRIPT;
   host.head.append(script);script.remove();
  }
- const toast=host.createElement('div'),text=host.createElement('span');
- toast.dataset.sendUndo='';toast.append(text);view.getSendUndoStack().append(toast);
+ const toast=host.createElement(inline ? 'span' : 'div'),text=host.createElement('span');
+ toast.dataset.sendUndo='';toast.append(text);
+ if(inline){
+  view.getSendUndoStack();
+  toast.dataset.inlineSendUndo='';anchor.append(toast);
+ }else view.getSendUndoStack().append(toast);
  return {host,view,toast,text};
 }
+const backgroundNotices=new WeakMap();
+let latestBackgroundAction=0,latestBackgroundNotice;
+window.startBackgroundAction=label=>{
+ const action=++latestBackgroundAction;
+ latestBackgroundNotice?.remove();
+ return (message,status)=>{
+  const current=action===latestBackgroundAction;
+  if(current) latestBackgroundNotice?.remove();
+  const toast=showBackgroundActionFailure(message,status,{label,showOnPage:current});
+  if(current) latestBackgroundNotice=toast;
+ };
+};
+function showBackgroundActionFailure(message,status,{label,showOnPage=true}={}){
+ const duration=Number((status?.closest('[data-card-fade-out-ms]') ??
+  document.querySelector('[data-card-fade-out-ms]'))?.dataset.cardFadeOutMs ?? 0);
+ if(status?.isConnected){
+  backgroundNotices.get(status)?.cancel();
+  showActionFailure(status,message);
+  const animation=fadeSendToast(status,duration);
+  backgroundNotices.set(status,animation);
+  animation.finished.then(()=>{
+   if(backgroundNotices.get(status)===animation && status.textContent===message) showActionFailure(status);
+   animation.cancel();
+  },()=>{});
+  const box=status.getBoundingClientRect();
+  if(status.checkVisibility({visibilityProperty:true,contentVisibilityAuto:true}) &&
+   box.bottom>0 && box.top<status.ownerDocument.defaultView.innerHeight) return;
+ }
+ if(!showOnPage) return;
+ const {toast,text}=createSendToast();
+ text.setAttribute('role','alert');
+ showFiledReceipt(toast,text,label ? label+' — '+message : message,()=>toast.remove());
+ return toast;
+}
+window.showBackgroundActionFailure=showBackgroundActionFailure;
 // The countdown starts now. A busy page can otherwise start it at an older frame time, so it ends early.
 function startSendCountdown(animation,view){
  animation.startTime=view.performance.now();
@@ -1477,10 +1529,10 @@ function fadeSendToast(toast,duration){
 function filedReceiptText(response,result,filedReceipt){
  return response?.ok && result && !result.send_failure && filedReceipt?.(result);
 }
-function showFiledReceipt(toast,text,message,remove){
+function showFiledReceipt(toast,text,message,remove,duration=3000){
  toast.dataset.reportReceipt='';
  text.textContent=message;toast.hidden=false;
- fadeSendToast(toast,3000).finished.then(remove,remove);
+ fadeSendToast(toast,duration).finished.then(remove,remove);
 }
 async function showImmediateReceipt(request,response,filedReceipt){
  if(!filedReceipt || !response.ok || request.closed) return;
@@ -1490,20 +1542,36 @@ async function showImmediateReceipt(request,response,filedReceipt){
  const {toast,text}=createSendToast();
  showFiledReceipt(toast,text,message,()=>toast.remove());
 }
-function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,onEnd}={}){
- const {hold}=request,{host,view,toast,text}=createSendToast();
- const button=host.createElement('button'),bar=host.createElement('div');
+function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,anchor,
+                                              backgroundSave=false,label}={}){
+ const {hold}=request,{view,toast,text}=createSendToast();
  const sent=receiver===null ? 'Saved.' : receiver ? 'Sent to '+receiver+'.' : 'Sent.';
  text.textContent=reason || (receiver || receiver===null ? sent : 'Sending.');
  if(reason) text.setAttribute('role','alert');
- button.type='button';button.textContent='Undo';
  const canUndo=!saved || Boolean(hold);
- if(canUndo){bar.dataset.sendUndoBar='';toast.append(button,bar);}
  const timing={duration:seconds*1000,easing:'linear',fill:'forwards'};
  const countdown=fadeSendToast(toast,timing.duration);
+ const inline=anchor?.isConnected ? createSendToast(anchor) : null;
+ if(inline){
+  inline.text.textContent=text.textContent;
+  fadeSendToast(inline.toast,timing.duration);
+ }
+ const controls=canUndo ? [toast,...(inline ? [inline.toast] : [])].map(line=>{
+  const button=line.ownerDocument.createElement('button'),bar=line.ownerDocument.createElement('span');
+  button.type='button';button.textContent='Undo';
+  if(label) button.setAttribute('aria-label','Undo '+label);
+  if(label && line===toast){
+   const item=line.ownerDocument.createElement('span');
+   item.textContent=label;line.append(item);
+  }
+  bar.dataset.sendUndoBar='';line.append(button,bar);
+  const shrink=startSendCountdown(bar.animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],timing),
+   line.ownerDocument.defaultView);
+  return {button,bar,shrink};
+ }):[];
  const removeUndo=()=>{
-  button.remove();bar.remove();
-  const ended=onEnd;onEnd=undefined;ended?.();
+  controls.forEach(({button,bar})=>{button.remove();bar.remove();});
+  inline?.toast.remove();
  };
  return new Promise((resolve,reject)=>{
   let done=false,removalTimer=0;
@@ -1518,6 +1586,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    done=true;remove();resolve(undone);
   };
   const reportResult=async(response,late=false,warning)=>{
+   if(backgroundSave && !late && !warning){remove();return;}
    const result=await response?.clone().json().catch(()=>null);
    if(request.closed || !toast.parentNode) return;
    const message=filedReceiptText(response,result,filedReceipt);
@@ -1556,10 +1625,10 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    onExpiry?.();
    resolve(reportResult);
   },()=>{});
-  if(!canUndo) return;
-  const shrink=startSendCountdown(bar.animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],timing),view);
-  button.addEventListener('click',async()=>{
-   button.disabled=true;countdown.pause();shrink.pause();
+  const undo=async()=>{
+   if(done || controls[0].button.disabled) return;
+   countdown.pause();
+   controls.forEach(({button,shrink})=>{button.disabled=true;shrink.pause();});
    const signal=saved || resumable ? undoRequestSignal() : undefined;
    let answer=null;
    for(let tries=0;tries<2 && !answer && !signal?.aborted;tries++){
@@ -1597,27 +1666,32 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    text.textContent=failed;
    const warning=pause(3000,view).then(()=>{if(text.textContent===failed) toast.hidden=true;});
    resolve((response,pending)=>{if(!pending) return reportResult(response,false,warning);});
-  });
+  };
+  controls.forEach(({button})=>button.addEventListener('click',undo));
  });
 }
-async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,undoText='',...init}={},
+async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,undoText='',
+                          undoAnchor,undoLabel,backgroundSave=false,onSaved,retryPost=true,renewExpiredHold=false,...init}={},
                           receiver,onHold,holdId,onUndoEnd){
  const postSignal=init.signal ?? (requestTimeoutSeconds===undefined ? undefined : AbortSignal.timeout(requestTimeoutSeconds*1000));
  const headers=new Headers(init.headers);
  if(allowUndo) headers.set('X-Undo-Hold','1');
+ if(backgroundSave) headers.set(BACKGROUND_SAVE_HEADER,'1');
  const body=String(init.body ?? '');
  const key=holdId ?? holdRequestId ?? JSON.stringify([new URL(url,location.href).href,headers.get('Content-Type'),body]);
+ if(renewExpiredHold && heldRequests.get(key)?.expired()) heldRequests.get(key).finish();
  const request=heldRequests.get(key) || trackHeldRequest(key,holdId ?? holdRequestId ?? newHoldId());
  onRequestId?.(request.id);
  headers.set(SEND_REQUEST_HEADER,request.id);
- const keepalive=body.length<=KEEPALIVE_LIMIT && new TextEncoder().encode(body).length<=KEEPALIVE_LIMIT;
+ const keepalive=init.keepalive!==false && body.length<=KEEPALIVE_LIMIT &&
+  new TextEncoder().encode(body).length<=KEEPALIVE_LIMIT;
  const post=async keepalive=>{
   if(request.expired()) throw new Error('The retry time ended. The send may have left.');
   postSignal?.throwIfAborted();
   return fetch(url,{...init,headers,keepalive,signal:postSignal});
  };
  const first=await post(keepalive).catch(error=>{
-  if(!keepalive) throw error;
+  if(!retryPost) throw error;
   return post(false);
  });
  const holdStatus=first.headers.get('X-Send-Hold');
@@ -1635,7 +1709,8 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  let undo=false;
  if(!request.closed && seconds>0){
   // undoText names the action in the toast in place of the send words.
-  const shown=showSendUndo(request,seconds,receiver,{reason:undoText,resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{
+  const shown=showSendUndo(request,seconds,receiver,{reason:undoText,resumable,filedReceipt,backgroundSave,
+   anchor:undoAnchor,label:undoLabel,onExpiry:()=>{
    undoExpired=true;
    // The countdown runs on the animation clock, which can end a frame before the wall clock.
    // The slack keeps the wall release time then. A countdown that ends early still moves the release forward.
@@ -1643,15 +1718,19 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
   }});
   onHold?.();
   undo=await shown;
+  if(undo!==true) onUndoEnd?.();
  }
  if(undo===true){request.finish();throw new SendUndone();}
- const result=await readHeldResult(hold,request,undo,resumable,{requestTimeoutSeconds,undoExpired,onPending});
+ const result=await readHeldResult(hold,request,undo,resumable,
+  {requestTimeoutSeconds,undoExpired,onPending,backgroundSave,onSaved});
  if(filedReceipt && !undo) await showImmediateReceipt(request,result,filedReceipt);
  return result;
 }
 async function readHeldResult(hold,request,undo,resumable,
-                              {requestTimeoutSeconds,undoExpired=false,configuredUndoSeconds=0,onPending}={}){
+                              {requestTimeoutSeconds,undoExpired=false,configuredUndoSeconds=0,onPending,
+                               backgroundSave=false,onSaved,initialReceipt,replayDeadline}={}){
  let signal=resumable ? undoRequestSignal() : undefined,nextRead;
+ let savedReceipt=initialReceipt;
  if(requestTimeoutSeconds!==undefined){
   // A pending result does not give the remaining Undo time.
   const releaseDueAt=request?.releaseDueAt ?? (releaseGraceEndsAt()+configuredUndoSeconds*1000);
@@ -1662,14 +1741,18 @@ async function readHeldResult(hold,request,undo,resumable,
   const releaseMs=undoExpired ? 0 : remainingReleaseMs;
   signal=AbortSignal.timeout(requestTimeoutSeconds*1000+releaseMs);
   // A pending answer shows that the server still sends. The next read gets a new time limit until the replay limit.
-  const replayEnds=AbortSignal.timeout(REPLAY_TIMEOUT_SECONDS*1000+releaseMs);
+  const now=performance.timeOrigin+performance.now();
+  replayDeadline ??=now+REPLAY_TIMEOUT_SECONDS*1000+releaseMs;
+  const replayEnds=AbortSignal.timeout(Math.max(0,Math.ceil(replayDeadline-now)));
   nextRead=()=>AbortSignal.any([AbortSignal.timeout(requestTimeoutSeconds*1000),replayEnds]);
+  if(savedReceipt) signal=nextRead();
  }
  try{
   for(let failures=0;;){
    signal?.throwIfAborted();
    try{
-    const headers=onPending ? {[SEND_REQUEST_HEADER]:hold} : undefined;
+    const headers=savedReceipt ? {[BACKGROUND_SAVE_HEADER]:'1'} :
+     onPending ? {[SEND_REQUEST_HEADER]:hold} : undefined;
     const response=await fetch(SEND_HOLD_PATH+'/'+hold,{cache:'no-store',signal,headers});
     if(response.headers.get('X-Send-Hold')==='pending'){
      if(onPending && onPending(await response.json())){
@@ -1680,6 +1763,20 @@ async function readHeldResult(hold,request,undo,resumable,
      }else if(nextRead) signal=nextRead();
      continue;
     }
+    if(backgroundSave && response.ok){
+     const receipt=await response.clone().json().catch(()=>null);
+     if(receipt?.delivery_pending===true){
+      if(!savedReceipt && onSaved?.(response,{hold,initialReceipt:receipt,requestTimeoutSeconds,replayDeadline})){
+       request?.finish();
+       if(typeof undo==='function') await undo(response);
+       return response;
+      }
+      savedReceipt=receipt;
+      if(nextRead) signal=nextRead();
+      continue;
+     }
+    }
+    if(savedReceipt && !response.ok) throw new Error('The delivery receipt is unavailable.');
     if(resumable || response.status!==404 || !request?.expired()) request?.finish();
     if(typeof undo==='function') await undo(response);
     if(resumable && response.status===404 && response.headers.get('X-Send-Hold-Outcome')==='undone')
@@ -1691,6 +1788,13 @@ async function readHeldResult(hold,request,undo,resumable,
    }
   }
  }catch(error){
+  if(savedReceipt){
+   request?.finish();
+   const result=Response.json({...savedReceipt,delivery_pending:false,
+    send_failure:'The sender has not confirmed delivery.'});
+   if(typeof undo==='function') await undo(result);
+   return result;
+  }
   if(!(error instanceof SendUndone) && typeof undo==='function') await undo();
   throw error;
  }
@@ -1699,6 +1803,16 @@ heldFetch.newId=newHoldId;
 heldFetch.resume=(id,limits)=>{
  const request=heldRequests.get(id);
  return readHeldResult(request?.hold ?? id,request,false,true,limits);
+};
+heldFetch.followDelivery=async({hold,...limits},label)=>{
+ let message;
+ try{
+  const response=await readHeldResult(hold,undefined,false,false,{...limits,backgroundSave:true});
+  message=(await response.json()).send_failure;
+ }catch(_){
+  message='The sender has not confirmed delivery.';
+ }
+ if(message) showBackgroundActionFailure(message,undefined,{label});
 };
 heldFetch.showSaved=({hold,seconds,reason})=>{
  const request={hold,closed:false};
@@ -1745,10 +1859,56 @@ function setCardSubmitting(form,submitting,controls=form){
  if(submitting) form.dataset.sending='true';else delete form.dataset.sending;
  controls.querySelectorAll('button').forEach(button=>button.disabled=submitting);
 }
+function showPendingVerdict(button,form,{status,controls=[],notice=form.querySelector('[data-send-status]'),deliveryLabel}={}){
+ const label=button?.dataset.verdictLabel;
+ if(!label) return;
+ const actions=form.querySelector('.review-actions');
+ const hidden=[actions,...controls].filter(control=>control && !control.hidden);
+ const verdict=document.createElement('span');
+ verdict.dataset.pendingVerdict=button.value || button.dataset.changeVerdict;
+ verdict.setAttribute('role','status');verdict.textContent=status ? label : 'Verdict: '+label;
+ if(status){
+  verdict.className=status.className;
+  status.replaceWith(verdict);
+ }else if(actions) actions.before(verdict);
+ else form.append(verdict);
+ hidden.forEach(control=>control.setAttribute('data-verdict-controls-hidden',''));
+ const undoLabel=button.closest('[data-studio-change]')?.dataset.studioChange || form.elements.row?.value;
+ const report=startBackgroundAction(undoLabel);
+ return {anchor:verdict,undoLabel,report:(message,status=notice)=>report(message,status),
+  reportDelivery:message=>showBackgroundActionFailure(message,undefined,{label:deliveryLabel ?? undoLabel}),restore(){
+  if(status) verdict.replaceWith(status);
+  else verdict.remove();
+  hidden.forEach(control=>control.removeAttribute('data-verdict-controls-hidden'));
+ }};
+}
+function postBackgroundAction(hold,url,options,receiver,{anchor,undoLabel,deliveryFinished,followDelivery}={}){
+ const init={...options,backgroundSave:true,undoAnchor:anchor,undoLabel};
+ if(!deliveryFinished && !followDelivery) return hold.post(url,init,receiver);
+ return new Promise((resolve,reject)=>{
+  let deliveryPending=false;
+  const onSaved=(response,delivery)=>{
+   if(followDelivery) void followDelivery(delivery);
+   else deliveryPending=true;
+   resolve(response);
+   return Boolean(followDelivery);
+  };
+  hold.post(url,{...init,onSaved},receiver).then(response=>{
+   if(deliveryPending) return response.json().then(deliveryFinished);
+   resolve(response);
+  }).catch(error=>{
+   if(deliveryPending) deliveryFinished?.({send_failure:'The sender has not confirmed delivery.'});
+   else reject(error);
+  });
+ });
+}
 function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false,companions=[]}={}){
  let held=false,motion;
  function setHeld(value,undoEnded=false){
-  if(held===value) return false;
+  if(held===value){
+   if(undoEnded) changed?.(held,true);
+   return false;
+  }
   held=value;
   if(held && card.hasAttribute('data-list-item')){
    // A departing row can still have a visible copy.

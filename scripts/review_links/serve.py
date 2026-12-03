@@ -51,7 +51,7 @@ from scripts.production import change_routing, change_review, investigation, rec
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
-from scripts.review_links import delivered_page, org_chart, version_notice
+from scripts.review_links import delivered_page, org_chart, question_path, version_notice
 from scripts.whoami import agent_accounts, usage_store
 
 # A restart passes the listening socket to the new process in this variable.
@@ -1071,6 +1071,7 @@ class SavedReviewAttempt:
         ReviewDeliveryRetryAbsent.NO_SAVED_RESPONSE)
     delivery_outcome: ReviewDeliveryFailure | ReviewDeliveryFailureAbsent | ReviewDeliveryInProgress = (
         ReviewDeliveryFailureAbsent.NO_REPORTED_FAILURE)
+    save_reply: dict[str, object] = field(default_factory=dict, kw_only=True)
 
     def last_failure(self) -> ReviewDeliveryFailure | ReviewDeliveryFailureAbsent:
         if isinstance(self.delivery_outcome, ReviewDeliveryInProgress):
@@ -1136,6 +1137,11 @@ class HeldReviewSave:
 
 
 @dataclass(frozen=True)
+class PendingReviewHold:
+    hold_id: str
+
+
+@dataclass(frozen=True)
 class ReviewAttemptHoldReference:
     hold_id: str
 
@@ -1198,9 +1204,11 @@ class ReviewSaveAttempts:
                         pass
                 running = saved.get('delivery_running')
                 delivery_outcome = ReviewDeliveryInProgress(running, failure) if isinstance(running, str) else failure
+                save_reply = saved.get('save_reply')
                 return SavedReviewAttempt(words_saved, hold_id if isinstance(hold_id, str) else ReviewHoldAbsent.DIRECT_SAVE,
                                           delivery_id if isinstance(delivery_id, str) else ReviewDeliveryIdAbsent.NO_MESSAGE,
-                                          target, delivery_outcome)
+                                          target, delivery_outcome,
+                                          save_reply=cast(dict[str, object], save_reply) if isinstance(save_reply, dict) else {})
             case {"refused": int(status), "reason": str(reason), "attempt": str(refused_attempt)}:
                 return RefusedReviewSave(status, reason, refused_attempt)
             case {"hold": str(hold_id), "replay_started": bool(started)} if send_hold.valid_hold_id(hold_id):
@@ -1251,6 +1259,8 @@ class ReviewSaveAttempts:
                     fields['hold'] = receipt.hold_id
             case SavedReviewAttempt():
                 fields = {'outcome': 'saved', 'words_saved': receipt.words_saved}
+                if receipt.save_reply:
+                    fields['save_reply'] = receipt.save_reply
                 if isinstance(receipt.hold_id, str):
                     fields['hold'] = receipt.hold_id
                 if isinstance(receipt.delivery_id, str):
@@ -1285,11 +1295,11 @@ class ReviewSaveAttempts:
 
     @contextmanager
     def processing(self, attempt: str, *, from_hold: bool = False, admitting_hold: bool = False
-                   ) -> Generator[ReviewSaveOutcome | Literal[ReviewSaveAdmission.ACCEPTED]]:
+                   ) -> Generator[ReviewSaveOutcome | PendingReviewHold | Literal[ReviewSaveAdmission.ACCEPTED]]:
         if not attempt:
             yield ReviewSaveAdmission.ACCEPTED
             return
-        admitted: ReviewSaveOutcome | Literal[ReviewSaveAdmission.ACCEPTED]
+        admitted: ReviewSaveOutcome | PendingReviewHold | Literal[ReviewSaveAdmission.ACCEPTED]
         lease = object()
         with self._lock:
             record, receipt = self._record(attempt)
@@ -1299,7 +1309,9 @@ class ReviewSaveAttempts:
                         and (not from_hold or receipt.replay_started
                              or receipt.replay_state is ReviewSaveAttemptState.REPLAY_INTERRUPTED)) or (
                     isinstance(receipt, SavedReviewAttempt) and isinstance(receipt.delivery_outcome, ReviewDeliveryInProgress)):
-                admitted = ReviewSaveAttemptState.PENDING
+                admitted = (PendingReviewHold(receipt.hold_id)
+                            if not from_hold and isinstance(receipt, SavedReviewAttempt)
+                            and isinstance(receipt.hold_id, str) else ReviewSaveAttemptState.PENDING)
             elif receipt is ReviewSaveAdmission.UNRECORDED or isinstance(receipt, HeldReviewSave):
                 self._active[record] = lease
                 admitted = ReviewSaveAdmission.ACCEPTED
@@ -1397,6 +1409,9 @@ class ReviewSaveAttempts:
                     self._persist_pending(attempt, ReviewAttemptHoldReference(hold_id))
             except OSError as error:
                 raise ReviewHoldReceiptFailed(str(error)) from error
+            if (isinstance(receipt, SavedReviewAttempt) and isinstance(receipt.delivery_outcome, ReviewDeliveryInProgress)
+                    and isinstance(receipt.hold_id, str)):
+                return {'hold': receipt.hold_id, 'seconds': 0}
             if isinstance(receipt, (ReviewSaveAttemptState, SavedReviewAttempt, RefusedReviewSave)):
                 return receipt
             if isinstance(receipt, ReservedResponseSave):
@@ -2268,9 +2283,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return
             request_id = request_ids[0] if request_ids else ""
             seconds = settings_page.undo_seconds(server.store_folder, conf.read("review_links"))
-            if seconds or (request_id and server.send_holds.has_hold(request_id)):
+            background = (self.headers.get(send_hold.BACKGROUND_SAVE_HEADER) == "1"
+                          and (route.path == review_page.PAGE_PATH or route.path in LIST_ACTION_PATHS))
+            if seconds or background or (request_id and server.send_holds.has_hold(request_id)):
                 attempt = (self.review_save_attempt()
                            if route.path == review_page.PAGE_PATH or route.path in LIST_ACTION_PATHS else '')
+                if background and route.path == review_page.PAGE_PATH and not attempt:
+                    attempt = secrets.token_hex(16)
                 with server.review_attempts.processing(attempt, admitting_hold=True) as admission:
                     if admission is ReviewSaveAdmission.ACCEPTED:
                         self.hold_post(route, seconds, request_id, attempt)
@@ -2317,7 +2336,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.html_response(400, change_page.document("<p>Use the answer form on the review page.</p>"))
             return
         if route.path == review_page.PAGE_PATH:
-            self._write_post(self.review_post)
+            self.held_save_post(server, self.review_post)
             return
         if route.path == images.PAGE_PATH:
             if self.headers.get(send_hold.REPLAY_HEADER) == "1":
@@ -2334,7 +2353,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self._write_post(self.investigation_post)
             return
         if route.path in LIST_ACTION_PATHS:
-            self._write_post(self.list_post)
+            self.held_save_post(server, self.list_post)
             return
         if route.path == go_ledger.GO_PATH:
             self._write_post(self.go_post)
@@ -2385,6 +2404,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 action()
         finally:
             server.clear_staff_snapshot()
+
+    def held_save_post(self, server: ReviewLinksServer, action: Callable[[], None]) -> None:
+        """Keep the replay active after its save reply while delivery runs."""
+        with server.send_holds.answering() if self.background_save_replay() else nullcontext():
+            self._write_post(action)
+
+    def background_save_replay(self) -> bool:
+        return (self.headers.get(send_hold.REPLAY_HEADER) == "1"
+                and self.headers.get(send_hold.BACKGROUND_SAVE_HEADER) == "1")
 
     def _change_post(self, page: change_page.ReviewPage) -> None:
         server = cast(ReviewLinksServer, self.server)
@@ -3727,9 +3755,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         attempt = self.headers.get(review_page.SAVE_ATTEMPT_HEADER, '')
         return attempt if re.fullmatch(r'[0-9a-f]{32}', attempt) else ''
 
-    def review_attempt_reply(self, outcome: ReviewSaveOutcome, *, hold_admission: bool = False) -> None:
+    def review_attempt_reply(self, outcome: ReviewSaveOutcome | PendingReviewHold, *, hold_admission: bool = False,
+                             body: str | bytes | None = None) -> None:
         if isinstance(outcome, SavedReviewAttempt):
-            self.json_response(200, {"outcome": "saved", **outcome.reply_fields()})
+            reply = outcome.save_reply
+            if 'answer' not in reply and self.command == "POST" and urlsplit(self.path).path == review_page.PAGE_PATH:
+                reply = {**reply, **self.legacy_studio_later_reply(body)}
+            self.json_response(200, {"outcome": "saved", **reply, **outcome.reply_fields()})
+        elif isinstance(outcome, PendingReviewHold):
+            self.json_response(202, {"hold": outcome.hold_id, "seconds": 0}, hold=send_hold.HoldHeader.HELD)
         elif isinstance(outcome, RefusedReviewSave):
             marker = send_hold.HoldHeader.REFUSED if hold_admission else None
             self.json_response(outcome.status, {"reason": outcome.reason, "failure_attempt": outcome.attempt},
@@ -3741,6 +3775,65 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                      "hold_state": send_hold.HoldState.MISSING.value})
         else:
             self.json_response(202 if outcome is ReviewSaveAttemptState.PENDING else 200, {"outcome": outcome})
+
+    def legacy_studio_later_reply(self, body: str | bytes | None) -> dict[str, object]:
+        """Read the saved parking time for a receipt that predates the full reply."""
+        server = cast(ReviewLinksServer, self.server)
+        try:
+            if body is None:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= new_item_dialog.read_new_item_limits().body_read_bytes:
+                    return {}
+                body = self.rfile.read(size)
+            fields = review_page.review_fields(body.decode() if isinstance(body, bytes) else body)
+            if fields['outcome'] != ['later'] or 'studio_item' in fields or not self.signed_review_save(fields):
+                return {}
+            snapshot = server.review_cache.get()
+            review = snapshot.records.get(fields['row'][0])
+            if (review is None or not isinstance(review.source, review_items.QuestionSource)
+                    or not isinstance(handoff := review.exchange_handoff, review_items.FiledReviewExchange)):
+                return {}
+            destination = handoff.destination
+            item = the_list.load(destination.keeper, f'L{destination.number}')
+            request = fields.get('request', [''])[0]
+            zone = user_zone()
+            if request:
+                notice = the_list.feedback_requests(item).get(request)
+                if (notice is None or notice.action != 'park' or notice.origin is not the_list.PageNoticeOrigin.STUDIO
+                        or notice.form_words != fields['feedback'][0]):
+                    return {}
+                until = notice.parked_until
+            else:
+                until = question_path.read_later(fields.get('later', [''])[0], lambda time: time.replace(tzinfo=zone))
+                if until != item.parked_until and not any(
+                    isinstance(event := entry.what, the_list.FieldChange) and event.action == 'Parked'
+                    and event.fields.get('parked_until') == until for entry in item.log
+                ):
+                    return {}
+            if not isinstance(until, datetime):
+                return {}
+        except (OSError, ValueError) as error:
+            print(f"review-links Studio Later receipt: {error}", file=sys.stderr)
+            return {}
+        answer = 'later until ' + until.astimezone(zone).strftime('%Y-%m-%d %H:%M %Z')
+        return self.review_save_fields(answer, snapshot.version, review, review_page.ClosedReviewDetail())
+
+    @staticmethod
+    def review_save_fields(answer: str, version: str, item: review_items.ReviewItem | review_page.ReviewRecordNotPublished,
+                           detail: review_page.ReviewActionDetail) -> dict[str, object]:
+        fields: dict[str, object] = {'answer': answer, 'version': version, 'delivery_pending': False}
+        if isinstance(detail, review_page.ConfirmedReviewDetail):
+            fields.update(detail_html=detail.body, detail_revision=detail.revision)
+        elif isinstance(detail, review_page.ClosedReviewDetail):
+            fields['detail_closed'] = True
+        else:
+            fields['detail_unavailable'] = True
+        if isinstance(item, review_items.ReviewItem):
+            later = item.times.later
+            state = review_items.ReviewState.DONE if review_items.on_list(item) else item.state
+            fields.update(state=state, type=item.type,
+                          later=0 if isinstance(later, review_items.NoLaterTime) else later.timestamp()*1000)
+        return fields
 
     def review_refusal(self, status: int, reason: str, error: Exception, fields: dict[str, list[str]],
                        attempt: str, hold_id: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE, *,
@@ -3793,7 +3886,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if admission is ReviewSaveAdmission.ACCEPTED:
                     self.save_review(body, fields, held_attempt)
                 else:
-                    self.review_attempt_reply(admission)
+                    self.review_attempt_reply(admission, body=body)
             return
         self.save_review(body, fields, attempt)
 
@@ -3849,7 +3942,19 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             and isinstance(saved.delivery.page, change_page.ReviewMessagePage)
             and 'action_feedback' in saved.delivery.page.saved))
         replay = self.headers.get(send_hold.REPLAY_HEADER) == "1"
-        receipt = SavedReviewAttempt(saved.words_saved, hold_id)
+        background_delivery = self.background_save_replay()
+        studio_delivery = (isinstance(action_delivery, review_actions.StudioNoticeDelivery) or
+                           (isinstance(action_delivery, change_page.MessageDelivery)
+                            and change_page.studio_review_delivery(action_delivery.page)))
+        report_delivery = (not studio_delivery and (replay or response_send or action_feedback)
+                           or not replay and self.headers.get(review_page.DELIVERY_RESULT_HEADER) == "1")
+        save_reply = self.review_save_fields(saved.answer, saved.version, saved.item, saved.detail)
+        if report_delivery and not background_delivery:
+            if action_feedback:
+                save_reply['action_feedback'] = True
+            if not pending:
+                save_reply['no_message'] = True
+        receipt = SavedReviewAttempt(saved.words_saved, hold_id, save_reply=save_reply)
         failure_attempt = attempt or secrets.token_hex(16)
         if isinstance(delivery := saved.delivery, change_page.MessageDelivery):
             receipt = replace(receipt, delivery_id=delivery.attempt)
@@ -3860,6 +3965,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     key, delivery.page.review_list, fields['feedback'][0]))
             elif not change_page.studio_review_delivery(delivery.page):
                 receipt = replace(receipt, response_delivery=SavedReviewDelivery(delivery.page.review_list, delivery.row))
+        if isinstance(action_delivery, change_page.MessageDelivery) or (background_delivery and pending):
             try:
                 server.review_attempts.prepare_delivery(attempt, replace(
                     receipt, delivery_outcome=ReviewDeliveryInProgress(failure_attempt)))
@@ -3867,21 +3973,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 print(f"review-links Review delivery preparation: {error}", file=sys.stderr)
         else:
             server.review_attempts.finish(attempt, receipt)
-        result: dict[str, object] = {'answer':saved.answer, 'version':saved.version, 'delivery_pending':pending}
-        if isinstance(saved.detail, review_page.ConfirmedReviewDetail):
-            result.update(detail_html=saved.detail.body, detail_revision=saved.detail.revision)
-        elif isinstance(saved.detail, review_page.ClosedReviewDetail):
-            result['detail_closed'] = True
-        else:
-            result['detail_unavailable'] = True
-        if isinstance(saved.item, review_items.ReviewItem):
-            later = saved.item.times.later
-            state = review_items.ReviewState.DONE if review_items.on_list(saved.item) else saved.item.state
-            result.update(state=state, type=saved.item.type,
-                          later=0 if isinstance(later, review_items.NoLaterTime) else later.timestamp()*1000)
-        studio_delivery = (isinstance(action_delivery, review_actions.StudioNoticeDelivery) or
-                           (isinstance(action_delivery, change_page.MessageDelivery)
-                            and change_page.studio_review_delivery(action_delivery.page)))
+        result = {**save_reply, 'delivery_pending': pending}
 
         def deliver_saved(*, report_outcome: bool = False) -> change_page.DeliveryOutcome:
             if isinstance(action_delivery, review_actions.ListFeedbackDelivery):
@@ -3889,21 +3981,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             delivery = change_page.finish_verdict_cleanup(action_delivery, server.delivery_status)
             return self.deliver_review(server, delivery, report_outcome=report_outcome)
 
-        report_delivery = (not studio_delivery and (replay or response_send or action_feedback)
-                           or not replay and self.headers.get(review_page.DELIVERY_RESULT_HEADER) == "1")
-        if report_delivery:
+        if report_delivery and not background_delivery:
             outcome = deliver_saved(report_outcome=True) if pending else change_page.DeliveryConfirmed()
             if pending and not studio_delivery:
                 receipt = self.record_review_delivery(server, attempt, receipt, outcome, failure_attempt)
             if action_feedback:
-                result.update(words_delivery_result(outcome), action_feedback=True)
+                result.update(words_delivery_result(outcome))
             elif not studio_delivery and not attempt:
                 result.update(held_delivery_result(outcome, not pending))
             result['delivery_pending'] = False
             if pending:
                 self.publish_review_delivery(server, key)
-            else:
-                result['no_message'] = True
             if isinstance(hold_id, str) and replay:
                 result = {'review_save_record': True, **result}
             else:
@@ -3915,6 +4003,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     self.file_review_failure(failure.message, fields, failure.failure_attempt)
             return
         result.update(receipt.reply_fields())
+        if background_delivery and pending and isinstance(hold_id, str):
+            result = {'review_save_record': True, **result}
         with server.item_delivery(pending) as check:
             if check:
                 result['delivery'] = check
@@ -3923,9 +4013,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             finally:
                 outcome = deliver_saved(report_outcome=bool(attempt))
                 if pending:
-                    if attempt and not studio_delivery:
+                    if attempt and (not studio_delivery or background_delivery):
                         finished = self.record_review_delivery(server, attempt, receipt, outcome, failure_attempt)
-                        if isinstance(failure := finished.delivery_outcome, ReviewDeliveryFailure):
+                        if not studio_delivery and isinstance(failure := finished.delivery_outcome, ReviewDeliveryFailure):
                             self.file_review_failure(failure.message, fields, failure.failure_attempt)
                     self.publish_review_delivery(server, key)
 
@@ -4386,7 +4476,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         replay = self.headers.get(send_hold.REPLAY_HEADER) == "1"
         commit = self.headers.get(send_hold.LIST_COMMIT_HEADER)
-        repair_hold = ""
+        released_hold = ""
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= 100000:
@@ -4396,7 +4486,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 accepted = server.send_holds.take_list_commit(body, self.path, commit) if replay else None
                 if accepted is None:
                     raise ValueError("The List send does not match an accepted hold.")
-                repair_hold, body = body, accepted.decode("utf-8")
+                released_hold, body = body, accepted.decode("utf-8")
         except ValueError as error:
             self.browser_failure(400, str(error), error)
             return
@@ -4418,7 +4508,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.review_attempt_reply(admission)
                 return
             self.save_list_action(server, body, fields, attempt, accepted_hold=commit is not None,
-                                  repair_hold=repair_hold)
+                                  released_hold=released_hold)
 
     def release_repair_hold(self, server: ReviewLinksServer, body: str) -> None:
         """Record a Not fixed send that needs no Undo time."""
@@ -4444,7 +4534,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.hold_admission_refusal(route.path, 503, "The server could not record the hold.")
 
     def save_list_action(self, server: ReviewLinksServer, body: str, fields: dict[str, list[str]],
-                         attempt: str, *, accepted_hold: bool, repair_hold: str) -> None:
+                         attempt: str, *, accepted_hold: bool, released_hold: str) -> None:
         fixture = server.mode is ServerMode.LIST_FIXTURE
         action = fields.get("action", [""])[0]
         hold_id: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE
@@ -4492,7 +4582,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 server.review_attempts.finish(attempt, RefusedReviewSave(503, reason, attempt))
                 self.browser_failure(503, reason, error)
             return
-        server.review_attempts.finish(attempt, SavedReviewAttempt(True, hold_id))
+        background_hold = bool(released_hold and self.background_save_replay())
+        if not background_hold:
+            server.review_attempts.finish(attempt, SavedReviewAttempt(True, hold_id))
         saved_fields: dict[str, object] = {"detail_unavailable": True} if current is None else dict(current)
         if fixture:
             self.json_response(200, {"state": "saved", "delivery_pending": False, **saved_fields})
@@ -4536,7 +4628,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if receipt is None or receipt["state"] != receipt_state:
                 reply["not_fixed_receipt"] = list_page.NotFixedReceipt(
                     request=delivery.request, state=list_page.NotFixedReceiptState.ACCEPTED)
-                with server.show_saved_repair(repair_hold, reply):
+                with server.show_saved_repair(released_hold, reply):
                     outcome = server.deliver_repair(delivery)
                 if not isinstance(outcome, change_page.DeliveryConfirmed):
                     receipt_state = list_page.NotFixedReceiptState.ACCEPTED
@@ -4547,15 +4639,38 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(200, reply)
             return
         if self.headers.get(send_hold.REPLAY_HEADER) == "1":
-            try:
-                outcome = list_page.deliver_with_outcome(original)
-            except OSError as error:
-                print(f"review-links delivery status: {error}", file=sys.stderr)
-                outcome = change_page.DeliveryUnconfirmed()
+            def deliver_saved(action_submission: list_page.ListActionSubmission) -> change_page.DeliveryOutcome:
+                try:
+                    return list_page.deliver_with_outcome(action_submission)
+                except OSError as error:
+                    print(f"review-links delivery status: {error}", file=sys.stderr)
+                    return change_page.DeliveryUnconfirmed()
+
+            separate_words = isinstance(submission, list_page.ListActionWithWords) and submission.words != delivery
+            if background_hold and (pending or has_words):
+                receipt = SavedReviewAttempt(action == "read", released_hold)
+                server.review_attempts.finish(released_hold, replace(
+                    receipt, delivery_outcome=ReviewDeliveryInProgress(released_hold)))
+                with server.item_delivery(True) as check:
+                    try:
+                        self.json_response(200, {"review_save_record": True, **reply,
+                                                 "delivery_pending": True, "delivery": check})
+                    finally:
+                        outcome = deliver_saved(original) if pending else change_page.DeliveryConfirmed()
+                        if separate_words and isinstance(submission, list_page.ListActionWithWords):
+                            words_outcome = deliver_saved(submission.words)
+                            if isinstance(outcome, change_page.DeliveryConfirmed):
+                                outcome = words_outcome
+                        _ = self.record_review_delivery(server, released_hold, receipt, outcome, released_hold)
+                return
+
+            if background_hold:
+                server.review_attempts.finish(attempt, SavedReviewAttempt(True, hold_id))
+            outcome = deliver_saved(original)
             if action not in ("read", "question"):
                 reply.update(held_delivery_result(outcome, not pending))
             reply["delivery_pending"] = False
-            more = isinstance(submission, list_page.ListActionWithWords) and submission.words != delivery
+            more = separate_words
             with server.item_delivery(more) as check:
                 if check:
                     reply["delivery"] = check
@@ -4937,7 +5052,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     route.path, dict(self.headers.items()), body, seconds, request_id=hold_id,
                     validate_list=validate_list if route.path in LIST_ACTION_PATHS else None))
                 if isinstance(held, (ReviewSaveAttemptState, SavedReviewAttempt, RefusedReviewSave)):
-                    self.review_attempt_reply(held, hold_admission=True)
+                    self.review_attempt_reply(held, hold_admission=True, body=original)
                 else:
                     self.json_response(202, held, hold=send_hold.HoldHeader.HELD)
         except (send_hold.HoldsStopped, ReviewHoldReceiptFailed) as error:
@@ -4984,16 +5099,25 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if result.body.startswith(b'{"review_save_record": true'):
                 fields = cast(dict[str, object], json.loads(result.body))
                 if fields.pop('review_save_record', False) is True:
+                    check = fields.get('delivery')
+                    pending = False
+                    if isinstance(check, str) and fields.get('delivery_pending') is True:
+                        if self.headers.get(send_hold.BACKGROUND_SAVE_HEADER) == "1":
+                            server.await_item_delivery(check, wait_seconds=wait)
+                        pending = server.item_delivery_pending(check)
                     try:
                         receipt = server.review_attempts.outcome(hold_id, server.delivery_status)
                     except (OSError, ValueError) as error:
                         print(f"review-links Review hold result {hold_id}: {error}", file=sys.stderr)
-                        self.json_response(503, {"reason": send_hold.MAY_HAVE_LEFT})
-                        return
+                        receipt = ReviewSaveAttemptState.UNKNOWN
                     if isinstance(receipt, SavedReviewAttempt):
-                        self.json_response(result.status, {**fields, **receipt.reply_fields()})
+                        self.json_response(result.status, {**fields, **receipt.reply_fields(), 'delivery_pending': False})
                     elif isinstance(receipt, RefusedReviewSave):
                         self.review_attempt_reply(receipt)
+                    elif isinstance(check, str) and fields.get('delivery_pending') is True:
+                        if not pending:
+                            fields.update(held_delivery_result(change_page.DeliveryUnconfirmed()), delivery_pending=False)
+                        self.json_response(result.status, fields)
                     else:
                         self.json_response(503, {"reason": send_hold.MAY_HAVE_LEFT})
                     return
@@ -5443,12 +5567,13 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 print(f"review-links Studio notice {delivery.identity}: {error}", file=sys.stderr)
                 with self._item_delivery_lock:
                     self._studio_notice_retries.add(delivery)
-    def await_item_delivery(self, check: str) -> None:
+    def await_item_delivery(self, check: str, *, wait_seconds: float | None = None) -> None:
         """Allow a words receipt to report the result of the first send."""
         with self._item_delivery_lock:
             done = self._item_deliveries.get(check)
         if done is not None:
-            _ = done.wait(conf.read("review_links").whole("page_request_timeout_seconds"))
+            limit = conf.read("review_links").whole("page_request_timeout_seconds") if wait_seconds is None else wait_seconds
+            _ = done.wait(limit)
 
     def studio_document(self, query: str) -> bytes:
         """Render the Studio page with its owner control."""

@@ -33,6 +33,9 @@ The Delivered chip shows those instructions with **Works** and **Not fixed**.
 How is the repair instruction. When is the time the item became Delivered. Proof is the time nate pressed Works.
 A record from before item 941 reads Repaired as Delivered and Done as Closed at its last update.
 **Not fixed** sets Working and sends the user's words to the owner and producer.
+In Studio, the row shows Not fixed when you press it.
+The row shows Working before the save reply if the Undo time ends or the server rejects Undo.
+A confirmed Undo keeps the row in Delivered.
 A producer records Not fixed said outside the Studio with `the_list.py not-fixed`. The latest status quotes the user's words.
 
 Review files a Change when the user sends feedback or returns the change to a team.
@@ -129,7 +132,15 @@ Native replies appear with the List report and stay out of Review counts and `/n
 
 Studio shows readable List rows when a record fails to load.
 The page names the unavailable source and offers **Retry**.
-A refresh clears a failed action notice when the saved row changes or leaves the List.
+
+## Studio row actions
+
+Studio shows the new state in the same row at the press and keeps the Undo control for actions that support it.
+Undo restores the previous state and keeps the draft. After the hold, the server saves the action before it sends a notice.
+The current filters apply to the saved row. A refused save restores its previous state.
+Each receipt reader follows its own request. Only the current request can update the row.
+A final delivery warning appears in a page alert with the item number and short title.
+A later action or draft edit does not hide the earlier request's warning.
 
 ## Work queue
 

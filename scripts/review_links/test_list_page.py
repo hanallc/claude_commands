@@ -14,7 +14,7 @@ import time
 import unittest
 from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, date, datetime, timedelta
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -42,7 +42,8 @@ from scripts.review_links import (console, go_ledger, image_store, list_page, or
                                   staff_names, studio_page)
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
 from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions
-from scripts.review_links.browser_test_support import Chrome, assert_status_states, firefox_probe_results
+from scripts.review_links import delivered_page, version_notice
+from scripts.review_links.browser_test_support import Chrome, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import (ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW,
@@ -1036,6 +1037,55 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
         self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial, open_number=4)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_tag_draft_saves_after_the_keeper_alias_changes(self) -> None:
+        item = self.add("Edit tags after refresh", number=1)
+        keeper = staff.StaffId("000-list-alias")
+        alias = the_list.folder(keeper)
+        alias.parent.mkdir(parents=True, exist_ok=True)
+        draft = "review flow"
+        row = f'document.querySelector(\'[data-list-item][data-number="{item.number}"]\')'
+        field = f"{row}.querySelector('[data-tag-input]')"
+        form = f"recordDetails({row}).querySelector('[data-feedback-form]')"
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#" + urlencode({"item": f"{MORTY.id}/{item.id}"}))
+            self.studio_wait(form)
+            _ = self.studio_evaluate(f"""(() => {{
+ const input={field};
+ window.originalTagInput=input;
+ input.focus();input.value={json.dumps(draft)};
+ input.dispatchEvent(new Event('input',{{bubbles:true}}));
+ input.setSelectionRange(1,4,'backward');
+}})()""")
+            alias.symlink_to(the_list.folder(MORTY.id), target_is_directory=True)
+            _ = the_list.add_tag(keeper, item.id, the_list.Tag("existing tag"), source="morty")
+            _ = self.studio_evaluate("""dispatchEvent(new MessageEvent('message',{
+ source:window,origin:location.origin,data:'console-shown'
+}))""")
+            self.studio_wait(f"{form}?.elements.keeper.value==={json.dumps(keeper)}")
+            self.assertIs(self.studio_evaluate(f"document.activeElement==={field}"), True)
+            self.assertEqual(self.studio_evaluate(f"{field}.value"), draft)
+            self.assertEqual(self.studio_evaluate(
+                f"[{field}.selectionStart,{field}.selectionEnd,{field}.selectionDirection]"), [1, 4, "backward"])
+            result = self.studio_evaluate(f"""new Promise(resolve=>{{
+ const fetchPage=window.fetch;
+ window.fetch=async(url,options)=>{{
+  const response=await fetchPage(url,options);
+  if(options?.body?.get('action')==='add-tag'){{
+   window.fetch=fetchPage;
+   resolve([options.body.get('keeper'),response.status,await response.clone().json()]);
+  }}
+  return response;
+ }};
+ {field}.dispatchEvent(new KeyboardEvent('keydown',{{key:'Enter',bubbles:true,cancelable:true}}));
+}})""")
+            self.assertIsInstance(result, list)
+            assert isinstance(result, list)
+            self.assertEqual(result[:2], [keeper, 200], result)
+            self.assertIs(self.studio_evaluate("!window.originalTagInput.isConnected"), True)
+            self.assertEqual(the_list.load(keeper, item.id).tags,
+                             (the_list.Tag("existing tag"), the_list.Tag(draft)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_reads_detail_on_open_and_retains_the_draft(self) -> None:
         source = self.add("Check the first card", number=1)
         target = self.add("Check the linked card", number=2)
@@ -1404,6 +1454,17 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
  const row=titleRow(1),toggle=row.querySelector('.list-toggle');
  const button=row.querySelector('[data-feedback-form] button[value="{action}"]');
  window.priorityPage=document.querySelector('[data-list]');
+ const request=window.fetch;
+ window.priorityHold=new Promise(resolve=>{{
+  window.fetch=async(url,options)=>{{
+   const response=await request(url,options);
+   if(response.headers.get('X-Send-Hold')==='held'){{
+    window.fetch=request;
+    resolve((await response.clone().json()).hold);
+   }}
+   return response;
+  }};
+ }});
  button.click();
  const band=priorityPage.querySelector('[data-top-band="staff:{MORTY.id}"] .list-top-link');
  const visibleBand=band ?? priorityPage.querySelector('[data-top-band="none"]');
@@ -1415,6 +1476,15 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
  return preview;
 }})()
 """), [action == "top", label, True, f"#1 {item.title}" if action == "top" else "", action == "top"])
+                    self.assertIs(self.title_eval(browser, """
+(async()=>{
+ const hold=await priorityHold;
+ await titleWait(()=>document.querySelector('[data-send-undo] button'));
+ const response=await fetch('/send-hold/'+hold+'/send',{method:'POST'});
+ document.querySelector('[data-send-undo]').getAnimations()[0].finish();
+ return response.ok;
+})()
+"""), True)
                     _ = self.title_eval(browser, """
  titleWait(()=>!priorityPage.isConnected && recordIsOpen(titleRow(1)) &&
                titleRow(1).querySelector('[data-edit-title]') &&
@@ -1783,6 +1853,129 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
  check(!opened().querySelector('.list-top-mark') && !row(2).querySelector('.list-top-mark'),
   'Clear removes both priority flags.');
 """)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_delivered_linked_clear_refreshes_the_form_and_keeps_the_draft(self) -> None:
+        target = self.add("Check the priority item", number=2)
+        source = self.add("Read the delivered item", the_list.ItemState.DELIVERED, number=18)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
+        _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(target.number))
+        change = version_notice.Change(source.number, f"{MORTY.id}/{source.id}", source.title)
+        root = self.root / "reviews"
+        root.mkdir(exist_ok=True)
+        _ = (root / version_notice.FILE).write_text(json.dumps(asdict(version_notice.Notice("a" * 40, (change,)))))
+        with self.studio_review_server() as origin:
+            self.chrome().navigate(origin + delivered_page.PAGE_PATH)
+            self.studio_click("document.querySelector('[data-delivered-toggle]')")
+            page = "document.querySelector('.delivered-item').contentDocument"
+            link = f"{page}?.querySelector('[data-list-linked-card]')"
+            self.studio_wait(link)
+            _ = self.studio_evaluate(f"{link}.click()")
+            overlay = f"{page}.querySelector('[data-list-linked-overlay]')"
+            form = f"{overlay}.querySelector('[data-feedback-form]')"
+            clear = f"{form}?.querySelector('[value=clear-top]:enabled')"
+            self.studio_wait(clear)
+            _ = self.studio_evaluate(f"""(() => {{
+ const doc={page},field={form}.elements.words;
+ doc.beforeClear=doc.querySelector('[data-list]');
+ field.value='Keep the draft.';
+ field.dispatchEvent(new doc.defaultView.Event('input',{{bubbles:true}}));
+}})()""")
+            _ = self.studio_evaluate(f"{clear}.click()")
+            self.studio_wait(f"!{page}.beforeClear.isConnected")
+            self.assertIs(self.studio_evaluate(f"{overlay}.closest('dialog').open"), True)
+            self.assertIs(self.studio_evaluate(f"Boolean({form}.querySelector('[value=top]:enabled'))"), True)
+            self.assertIs(self.studio_evaluate(f"Boolean({overlay}.querySelector('.list-top-mark'))"), False)
+            self.assertEqual(self.studio_evaluate(f"{form}.elements.words.value"), "Keep the draft.")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_linked_clear_renews_the_signature_at_the_same_row_version(self) -> None:
+        source = self.linked_overlay_fixture()
+        assigned = staff.set_producer_top_item(MORTY.id, staff.TopItem(2)).top_item
+        assert isinstance(assigned, staff.TopItem)
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#" + urlencode({"item": source.key}))
+            main = "document.querySelector('[data-list]')"
+            link = f"{main}.querySelector('[data-list-linked-card]')"
+            self.studio_wait(link)
+            self.studio_click(link)
+            row = "document.querySelector('[data-list-linked-overlay] [data-list-item]')"
+            form = f"{row}.querySelector('[data-feedback-form]')"
+            clear = f"{form}?.querySelector('[value=clear-top]:enabled')"
+            self.studio_wait(clear)
+            version = self.studio_evaluate(f"{row}.dataset.listCardVersion")
+            token = self.studio_evaluate(f"{form}.elements.token.value")
+            _ = staff.clear_producer_top_item(MORTY.id, assigned)
+            reassigned = staff.set_producer_top_item(MORTY.id, staff.TopItem(2)).top_item
+            assert isinstance(reassigned, staff.TopItem)
+            self.assertNotEqual(assigned.revision, reassigned.revision)
+            _ = self.studio_evaluate(f"""(() => {{
+ document.beforeClear={main};
+ {clear}.click();
+}})()""")
+            self.studio_wait("!document.beforeClear.isConnected")
+            self.studio_wait(clear)
+            self.assertEqual(self.studio_evaluate(f"{row}.dataset.listCardVersion"), version)
+            self.assertNotEqual(self.studio_evaluate(f"{form}.elements.token.value"), token)
+            _ = self.studio_evaluate(f"{clear}.click()")
+            self.studio_wait(f"{form}?.querySelector('[value=top]:enabled')")
+            producer = staff.snapshot().by_id(MORTY.id)
+            assert producer is not None
+            self.assertIsInstance(producer.top_item, staff.NoTopItem)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_linked_clear_refreshes_the_report_with_its_signature(self) -> None:
+        item = self.file_repaired_report("Check the menu", "Check the first repair.")
+        source = self.add("Open the linked repair", number=18)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (item.number,)}, source="morty")
+        assigned = staff.set_producer_top_item(DWIGHT.id, staff.TopItem(item.number)).top_item
+        assert isinstance(assigned, staff.TopItem)
+        source_key = list_page.ListRecord(MORTY.id, source).key
+        item_key = list_page.ListRecord(MORTY.id, item).key
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#" + urlencode({"item": source_key}))
+            main = "document.querySelector('[data-list]')"
+            link = f"{main}.querySelector('[data-list-linked-card]')"
+            self.studio_wait(link)
+            self.studio_click(link)
+            row = "document.querySelector('[data-list-linked-overlay] [data-list-item]')"
+            form = f"{row}.querySelector('[data-feedback-form]')"
+            clear = f"{form}?.querySelector('[value=clear-top]:enabled')"
+            report = f"{row}.querySelector('.list-field-next_step').textContent"
+            self.studio_wait(clear)
+            self.assertIn("Check the first repair.", str(self.studio_evaluate(report)))
+            row_version = self.studio_evaluate(f"{row}.dataset.listCardVersion")
+            _ = staff.clear_producer_top_item(DWIGHT.id, assigned)
+            _ = staff.set_producer_top_item(DWIGHT.id, staff.TopItem(item.number))
+            _ = self.studio_evaluate(f"""(() => {{
+ const fetchPage=window.fetch,words={form}.elements.words;
+ words.value='Keep the draft.';
+ words.dispatchEvent(new Event('input',{{bubbles:true}}));
+ document.beforeClear={main};
+ window.fetch=(url,options)=>{{
+  const query=new URL(url,location.href).searchParams;
+  if(query.get('item')!=={json.dumps(item_key)} || query.get('detail')!=='1') return fetchPage(url,options);
+  window.fetch=fetchPage;
+  return new Promise(resolve=>{{window.readNewRepair=()=>resolve(fetchPage(url,options));}});
+ }};
+ {clear}.click();
+}})()""")
+            self.studio_wait("window.readNewRepair")
+            _ = the_list.check_report(MORTY.id, item.id, the_list.ReportVerdict.NOT_FIXED, "Check it again.",
+                                      request="retry-repair", revision=item.repair_revision)
+            repaired = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.DELIVERED,
+                                       "next_step": "Check the second repair."}, source="dwight")
+            self.assertNotEqual(repaired.repair_revision, item.repair_revision)
+            _ = self.studio_evaluate("window.readNewRepair()")
+            self.studio_wait("!document.beforeClear.isConnected")
+            self.assertEqual(self.studio_evaluate(f"{row}.dataset.listCardVersion"), row_version)
+            self.assertIn("Check the second repair.", str(self.studio_evaluate(report)))
+            self.assertEqual(self.studio_evaluate(f"{form}.elements.words.value"), "Keep the draft.")
+            works = f"{form}.querySelector('[value=works]:enabled')"
+            self.studio_wait(works)
+            _ = self.studio_evaluate(f"{works}.click()")
+            self.studio_wait("!document.querySelector('[data-list-review-dialog]').open")
+            self.assertIs(the_list.load(MORTY.id, item.id).state, the_list.ItemState.CLOSED)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_linked_overlay_close_handles_missing_item_and_returns_focus(self) -> None:
@@ -2154,7 +2347,10 @@ window.fetch=()=>new Promise(resolve=>{
  const other=recordDetails(studio.querySelector('[data-number="2"]'));
  const otherButton=other.querySelector('button:is([value="top"],[value="clear-top"])');
  const otherLabel=otherButton.textContent;
+ const top=row.getBoundingClientRect().top;
  submit(ACTION);
+ check(!row.hidden && row.getClientRects().length && Math.abs(row.getBoundingClientRect().top-top)<1,
+  'The priority action keeps its row visible in place.');
  check(number()===PREVIEW && flags()===(PREVIEW ? String(PREVIEW) : ''),
   'The band and both row flags change before the reply.');
  const shown=[...studio.querySelectorAll('[data-top-band]')].filter(band=>band.getClientRects().length);
@@ -2169,9 +2365,51 @@ window.fetch=()=>new Promise(resolve=>{
  check(number()===ORIGINAL && flags()===(ORIGINAL ? String(ORIGINAL) : ''),
   'Refusal restores the band and both row flags.');
  check(button.textContent===originalLabel && otherButton.textContent===otherLabel,'Refusal restores both buttons.');
- check(studio.textContent.includes('The priority save was refused.'),'The refusal shows the save error.');
+ check([...document.querySelectorAll('[role="alert"]')].some(node=>node.getClientRects().length &&
+  node.textContent.includes('Item 1 · First item') && node.textContent.includes('The priority save was refused.')),
+  'The page notice names the item and shows the refusal.');
 '''.replace("ACTION", json.dumps(action)).replace("ORIGINAL", str(original)).replace("PREVIEW", str(preview))
                 self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=markup)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_undo_priority_words_leaves_no_retry_after_reload(self) -> None:
+        _ = self.add("Check Make top priority", number=1)
+        _ = self.studio_avatars(MORTY.id)
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+        with (patch.object(change_page, "send_to_staff") as send, self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_review_check(r"""
+ const item=row(1),form=(await openRow(item)).querySelector('[data-feedback-form]');
+ const words='Keep these priority words.';
+ window.priorityUndoProbe=true;
+ const top=()=>recordDetails(item).querySelector('[value="top"]:enabled');
+ const post=window.fetch,requests=[];
+ window.fetch=(url,options)=>{
+  if(options?.method==='POST' && new URL(url,location.href).pathname===location.pathname)
+   requests.push(new URLSearchParams(options.body));
+  return post(url,options);
+ };
+ form.elements.words.value=words;
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ top().click();
+ const undo=()=>document.querySelector('[data-send-undo] button');
+ await until(undo);
+ check(requests.length===1 && requests[0].get('action')==='top' && requests[0].get('words')===words,
+  'Make top priority starts one held request with words.');
+ undo().click();
+ await until(()=>!undo() && top());
+ check(form.elements.words.value===words && !item.querySelector('.list-top-mark'),
+  'Undo restores the words and the original priority.');
+""")
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_review_check(r"""
+ const item=row(1),detail=await openRow(item);
+ check(!window.priorityUndoProbe,'Studio loaded a new document.');
+ check(detail.querySelector('[value="top"]:enabled'),'The item still offers Make top priority after reload.');
+ check(!detail.querySelector('[data-action-words-retries] button'),
+  'Reload does not offer Retry words for the canceled request.');
+""")
+        send.assert_not_called()
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_priority_refusal_keeps_remove_buttons_disabled(self) -> None:
@@ -2877,6 +3115,81 @@ window.fetch=()=>new Promise(resolve=>{
  check(change(2).querySelector('[data-change-exchange]').textContent.includes('It works on phones.'),
        'The closed change shows the reply.');
 """)
+            self.check_studio_linked_changes(r"""
+ await openChange(3);
+ const actual=window.fetch.bind(window);
+ let hold='a'.repeat(24);
+ let accept,refuse,held=false,undos=0;
+ window.fetch=(url,options)=>{
+  const path=new URL(url,location.href).pathname;
+  if(path.endsWith('/send-hold/'+hold+'/undo')){
+   undos++;
+   return Promise.resolve(Response.json({outcome:'undone'}));
+  }
+  if(path.endsWith('/send-hold/'+hold)) return new Promise(resolve=>{refuse=resolve;});
+  if(options?.method==='POST' && path.endsWith('/review.html')){
+   held=new Headers(options.headers).get('X-Undo-Hold')==='1';
+   return new Promise(resolve=>{accept=resolve;});
+  }
+  return actual(url,options);
+ };
+ try{
+  const works=()=>thumb(3,'works'),fault=()=>thumb(3,'not works');
+  const shown=()=>change(3).querySelector('[data-pending-verdict="works"]');
+  const visibleFailure=()=>[...document.querySelectorAll('[data-change-notice],[role="alert"]')].find(node=>
+   node.getClientRects().length && node.textContent.includes('The verdict save failed.'));
+  works().scrollIntoView({block:'center'});
+  works().click();
+  check(shown()?.textContent==='Works' && shown().getClientRects().length,
+        'Works shows while the first request has no reply.');
+  if(!accept) throw new Error('The verdict did not start a request.');
+  check(held,'The verdict starts a hold before it saves.');
+  accept(Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}}));
+  await ready(()=>refuse,'the save result request');
+  check(shown()?.getClientRects().length,'Works shows while the save result is pending.');
+  refuse(Response.json({reason:'The verdict save failed.'},{status:400}));
+  await ready(visibleFailure,'the save failure message');
+  await ready(()=>!works().disabled && !fault().disabled,'the restored verdict buttons');
+  check(!shown() && works().getClientRects().length && fault().getClientRects().length,
+        'The failed save restores both verdict buttons.');
+  const duration=Number(document.querySelector('[data-card-fade-out-ms]').dataset.cardFadeOutMs);
+  const inlineNotice=change(3).querySelector('[data-change-notice]');
+  check(inlineNotice.getAnimations().some(animation=>animation.effect.getTiming().duration===duration),
+   'The inline failure uses the configured fade duration.');
+  check(!document.querySelector('dialog[open]'),'The save failure opens no dialog.');
+  await ready(()=>!visibleFailure(),'the failure message to fade');
+  hold='b'.repeat(24);
+  accept=undefined;refuse=undefined;
+  works().click();
+  await ready(()=>accept,'the second verdict request');
+  accept(Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}}));
+  await ready(()=>refuse,'the second save result request');
+  row(1).querySelector('.list-toggle').click();
+  check(!recordIsOpen(row(1)) && inlineNotice.isConnected,'The item detail is collapsed before the save fails.');
+  refuse(Response.json({reason:'The verdict save failed.'},{status:400}));
+  await ready(visibleFailure,'the visible failure for the collapsed change');
+  const line=visibleFailure().closest('[data-send-undo]');
+  check(!recordIsOpen(row(1)) && line,'The page notice is visible while the item detail stays collapsed.');
+  await ready(()=>!visibleFailure(),'the collapsed change failure to fade');
+  await openRow(row(1));
+  await openChange(3);
+  hold='c'.repeat(24);
+  accept=undefined;
+  works().click();
+  await ready(()=>accept,'the verdict request with Undo');
+  accept(Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}}));
+  const inline=()=>shown()?.querySelector('[data-inline-send-undo] button');
+  await ready(()=>inline()?.getClientRects().length,'the inline Undo button');
+  row(1).querySelector('.list-toggle').click();
+  check(!inline()?.getClientRects().length,'Collapsing the item detail hides inline Undo.');
+  const pageUndo=()=>[...window.top.document.querySelectorAll('[data-send-undo-stack] button')].filter(node=>
+   node.getAttribute('aria-label')==='Undo sdlc/C3' && node.getClientRects().length);
+  await ready(()=>pageUndo().length===1,'one page Undo button for the collapsed change');
+  pageUndo()[0].click();
+  await ready(()=>!shown(),'the restored change after Undo');
+  check(undos===1,'The page Undo button cancels the held verdict once.');
+ }finally{window.fetch=actual;}
+""")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_showrunner_verdict_preserves_the_linked_change_question(self) -> None:
@@ -2934,8 +3247,8 @@ window.fetch=()=>new Promise(resolve=>{
             self.assertTrue(all(review_page.linked_change_answer(change) is not None for change in changes.values()))
             self.check_studio_linked_changes(r"""
  itemRead().click();
- const detail=()=>recordDetails(row(1));
- await ready(()=>detail().querySelector('[data-send-status]')?.textContent.includes('A new answer arrived'),
+ await ready(()=>[...document.querySelectorAll('[role="alert"]')].some(node=>
+  node.getClientRects().length && node.textContent.includes('A new answer arrived')),
              'the stale read message');
  check(state()==='Answered','The stale read keeps the Question open.');
 """)
@@ -3064,7 +3377,8 @@ window.fetch=()=>new Promise(resolve=>{
             self.check_studio_linked_changes(r"""
  const overlay=()=>dialog.querySelector('[data-list-item]');
  const read=()=>overlay()?.querySelector('[data-feedback-form] [value="read"]');
- const notice=()=>overlay()?.querySelector('[data-feedback-form] [data-send-status]');
+ const notice=()=>[...document.querySelectorAll('[role="alert"]')].find(node=>
+  node.getClientRects().length && node.textContent.includes('A new answer arrived'));
  read().focus();read().click();
  await ready(()=>notice()?.textContent.includes('A new answer arrived'),'the stale read refusal');
  check(dialog.open && overlay().dataset.state==='Answered','The first press leaves the Question open.');
@@ -4230,6 +4544,8 @@ window.fetch=()=>new Promise(resolve=>{
  check(form.querySelector('[data-later-toggle]').textContent.trim().startsWith('Later'),'The card has Later.');
  show('question').click();await paint();
  form.querySelector('[value="answer"]').click();
+ check(!item.hidden && item.getClientRects().length && item.querySelector('[data-studio-action-preview]')?.textContent==='Answered',
+  'Answer shows Answered on the visible row at the press.');
  await until(()=>row(1)?.hidden);
  check(!dialog.open,'Answer leaves Questions without opening a window.');
 """)
@@ -4276,7 +4592,9 @@ window.fetch=()=>new Promise(resolve=>{
  item.querySelector('.list-toggle').click();
  const readForm=()=>recordDetails(item).querySelector('[data-studio-question-card] [data-review-form]');
  await until(readForm);
- const form=readForm(),notice=form.querySelector('[data-send-status]');
+ const form=readForm();
+ const notice=()=>[...document.querySelectorAll('[data-send-undo] [role="alert"]')].find(node=>
+  node.getClientRects().length && node.textContent.includes('Item 1 ·'));
  const toggle=form.querySelector('[data-later-toggle]'),soon=form.querySelector('[data-later-preset="soon"]');
  const post=window.fetch.bind(window),requests=[];
  let now=Date.now();Date.now=()=>now;
@@ -4286,18 +4604,27 @@ window.fetch=()=>new Promise(resolve=>{
   requests.push(String(init.body));
   const response=await post(url,init);
   if(!response.ok) throw new Error('The request failed with HTTP '+response.status+'.');
+  if(requests.length===1 && response.headers.get('X-Send-Hold')==='held'){
+   const {hold,seconds}=await response.clone().json();
+   if(seconds>0) await post('/send-hold/'+hold+'/send',{method:'POST'});
+   const saved=await post('/send-hold/'+hold);
+   check(saved.ok && saved.headers.get('X-Send-Hold')!=='pending','The server saves the first Later request.');
+  }
   if(drop) throw new Error('The fixture lost the response.');
   return response;
  };
  form.elements.feedback.value='Wait for the desktop check.';
  toggle.click();soon.click();
- await until(()=>!form.dataset.sending && !notice.hidden);
+ check(!item.hidden && item.getClientRects().length && item.querySelector('[data-studio-action-preview]')?.textContent==='Parked',
+  'Later shows Parked on the visible row at the press.');
+ await until(()=>!form.dataset.sending && notice());
+ const firstNotice=notice();
  check(requests.length===2 && requests[0]===requests[1],'The browser retries the first POST once.');
  now+=1000;
  toggle.click();soon.click();
- await until(()=>!recordIsOpen(item) || !form.dataset.sending && !notice.hidden);
+ await until(()=>!recordIsOpen(item) || !form.dataset.sending && notice() && notice()!==firstNotice);
  check(requests.length===3 && requests[2]===requests[0],'Later sends the original deadline and request ID.');
- check(!recordIsOpen(item),'The confirmed reply closes the row.');
+ check(!recordIsOpen(item),'The confirmed reply closes the row. '+(notice()?.textContent ?? ''));
 """)
             delivered.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
         send.assert_called_once()
@@ -4317,7 +4644,9 @@ window.fetch=()=>new Promise(resolve=>{
  item.querySelector('.list-toggle').click();
  const readForm=()=>recordDetails(item).querySelector('[data-studio-question-card] [data-review-form]');
  await until(readForm);
- const form=readForm(),notice=form.querySelector('[data-send-status]');
+ const form=readForm();
+ const notice=()=>[...document.querySelectorAll('[data-send-undo] [role="alert"]')].find(node=>
+  node.getClientRects().length && node.textContent.includes('Item 1 ·'));
  const toggle=form.querySelector('[data-later-toggle]'),soon=form.querySelector('[data-later-preset="soon"]');
  const post=window.fetch.bind(window),requests=[];
  const present=Date.parse(FIXTURE_NOW);let now=present-604800000;Date.now=()=>now;
@@ -4329,12 +4658,13 @@ window.fetch=()=>new Promise(resolve=>{
  };
  form.elements.feedback.value='Wait for the desktop check.';
  toggle.click();soon.click();
- await until(()=>!form.dataset.sending && !notice.hidden);
- check(notice.textContent.includes('Choose a future parking date.'),'The server refuses the expired deadline.');
+ await until(()=>!form.dataset.sending && notice());
+ const firstNotice=notice();
+ check(firstNotice.textContent.includes('Choose a future parking date.'),'The server refuses the expired deadline.');
  check(requests.length===1,'The confirmed refusal ends the request.');
  now=present;
  toggle.click();soon.click();
- await until(()=>!recordIsOpen(item) || !form.dataset.sending && !notice.hidden);
+ await until(()=>!recordIsOpen(item) || !form.dataset.sending && notice() && notice()!==firstNotice);
  check(requests.length===2,'Later sends a second request.');
  check(requests[0].get('request')!==requests[1].get('request'),'The second request has a new ID.');
  check(Date.parse(requests[1].get('later'))>present,'The second request has a future deadline.');
@@ -4504,6 +4834,164 @@ window.fetch=()=>new Promise(resolve=>{
   link.click();
  }
 """.replace("KEY", json.dumps(key)))
+
+    def open_linked_works_fixture(self, origin: str, item: the_list.ListItem) -> None:
+        evidence = origin + review_page.card_url("sdlc/C1")
+        _ = the_list.update(MORTY.id, item.id, {"evidence": evidence}, source="morty")
+        self.open_studio_review_fixture(origin)
+        self.studio_review_check(r"""
+ const detail=await openRow(row(ITEM_NUMBER));
+ await open(detail.querySelector('.item-links a'));
+""".replace("ITEM_NUMBER", str(item.number)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_works_conflict_keeps_the_refreshed_card_whole(self) -> None:
+        item, _, _ = self.linked_change_records()
+        steps = r"""
+ const view=card.defaultView,request=view.fetch;
+ const article=()=>card.querySelector('article.review-box');
+ const old=article(),title=old.querySelector('h1').textContent;
+ const reason='The review changed while this card was open.';
+ const body='The current review has new instructions.';
+ const notice=()=>[...card.querySelectorAll('[role="status"],[role="alert"]'),
+  ...(card===document ? [] : document.querySelectorAll('[role="status"],[role="alert"]'))]
+  .find(node=>node.textContent.includes(reason) && node.getClientRects().length &&
+   (node.matches('[data-review-card-notice]') || !article().contains(node)));
+ const ready=async(condition,message)=>{
+  const end=performance.now()+5000;
+  while(!condition()){
+   if(performance.now()>end) throw new Error(message);
+   await paint();
+  }
+ };
+ let posts=0;
+ view.fetch=async(url,options)=>{
+  if(options?.method==='POST'){
+   check(options.body.get('outcome')==='works','The conflict is a Works verdict.');
+   posts++;
+   return view.Response.json({reason},{status:409});
+  }
+  const response=await request.call(view,url,options);
+  if(String(url)!==view.location.href || !response.ok) return response;
+  return new view.Response((await response.text()).replace('Open the console and check the window.',body));
+ };
+ try{
+  const button=old.querySelector('[value="works"]');
+  button.form.requestSubmit(button);
+  await ready(()=>article()!==old,'Works did not refresh the card.');
+  await paint();
+  check(notice(),'The 409 appears in the notice region or outside the card.');
+  const fading=(notice()?.closest('[data-send-undo]') ?? notice() ?? article()).getAnimations();
+  check(fading.length>0,'The 409 notice starts a fade.');
+  for(const animation of fading) animation.finish();
+  await paint();
+  check(!notice(),'The 409 notice clears after the fade.');
+  check(article().getClientRects().length && !article().hidden &&
+   article().querySelector('h1')?.textContent===title &&
+   article().querySelector('[data-review-body]')?.textContent.includes(body) &&
+   article().querySelector('[data-review-form] [value="works"]:enabled'),
+   'The refreshed card keeps its visible heading, new body, and enabled Works button after the fade.');
+  check(posts===1,'Works sends one POST.');
+ }finally{view.fetch=request;}
+"""
+        with self.studio_review_server() as origin:
+            with self.subTest(card="linked"):
+                self.open_linked_works_fixture(origin, item)
+                self.studio_review_check("const card=dialog.querySelector('iframe').contentDocument;" + steps)
+            with self.subTest(card="standalone"):
+                self.chrome().navigate(origin + review_page.card_url("sdlc/C1"))
+                self.studio_review_check("const card=document;" + steps)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_linked_works_reports_unavailable_saved_detail(self) -> None:
+        item, _, _ = self.linked_change_records()
+        with self.studio_review_server() as origin:
+            self.open_linked_works_fixture(origin, item)
+            self.studio_review_check(r"""
+ const card=dialog.querySelector('iframe').contentDocument,view=card.defaultView,request=view.fetch;
+ const button=card.querySelector('[data-review-form] [value="works"]');
+ const listFetch=window.fetch,refresh=Promise.withResolvers();
+ window.fetch=(url,options)=>String(url)===location.pathname && options?.signal
+  ? refresh.promise : listFetch(url,options);
+ view.fetch=(url,options)=>{
+  if(options?.method!=='POST') return request.call(view,url,options);
+  check(options.body.get('outcome')==='works','The unavailable detail follows a Works verdict.');
+  return Promise.resolve(view.Response.json({answer:'works',words_saved:false,detail_unavailable:true}));
+ };
+ const notice=document.querySelector('[data-review-refresh-error]');
+ try{
+  button.form.requestSubmit(button);
+  check(dialog.open && card.querySelector('[data-pending-verdict="works"]')?.getClientRects().length,
+   'Works shows before the save reply.');
+  await until(()=>!notice.hidden);
+  check(notice.textContent==='Saved; the item could not refresh.','The List reports the unavailable detail.');
+  refresh.resolve(new Response(null,{status:503}));
+  await until(()=>!dialog.open);
+  check(!notice.hidden,'A failed refresh keeps the notice visible after the saved card closes.');
+ }finally{
+  refresh.resolve(new Response(null,{status:503}));
+  window.fetch=listFetch;
+ }
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_standalone_works_reports_late_delivery_failure_without_reload(self) -> None:
+        _ = self.linked_change_records()
+        with self.studio_review_server() as origin:
+            for refresh_fails in (False, True):
+                with self.subTest(refresh_fails=refresh_fails):
+                    self.chrome().navigate(origin + review_page.card_url("sdlc/C1"))
+                    self.check_standalone_works_delivery_failure(refresh_fails=refresh_fails)
+
+    def check_standalone_works_delivery_failure(self, *, refresh_fails: bool) -> None:
+        self.studio_review_check(r"""
+ const button=document.querySelector('[data-review-form] [value="works"]');
+ const actual=window.fetch,hold='a'.repeat(24),reads=[];
+ const saved={answer:'works',words_saved:false,state:'Done'};
+ window.worksCardRefreshReads=0;
+ window.fetch=(url,options)=>{
+  if(String(url).endsWith('/send-hold/'+hold))
+   return new Promise(resolve=>reads.push(resolve));
+  if(options?.method==='POST')
+   return Promise.resolve(Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}}));
+  if(REFRESH_FAILS && String(url)===location.href){
+   window.worksCardRefreshReads++;
+   return Promise.resolve(new Response(null,{status:503}));
+  }
+  return actual(url,options);
+ };
+ const received=async count=>{
+  const end=performance.now()+5000;
+  while(reads.length<count){
+   if(performance.now()>end) throw new Error('The card did not read receipt '+count+'.');
+   await paint();
+  }
+ };
+ window.worksCardBeforeDelivery=true;
+ button.form.requestSubmit(button);
+ await received(1);
+ reads[0](Response.json({...saved,delivery_pending:true}));
+ await received(2);
+ window.finishWorksDelivery=()=>reads[1](Response.json({...saved,delivery_pending:false,
+  send_failure:'Delivery failed: The owner is offline.'}));
+""".replace("REFRESH_FAILS", json.dumps(refresh_fails)))
+        _ = self.studio_evaluate("window.finishWorksDelivery()")
+        self.studio_wait("""!window.worksCardBeforeDelivery ||
+ [...document.querySelectorAll('[role=alert],[role=status]')].some(node=>
+  node.getClientRects().length && node.textContent.includes('The owner is offline.'))""")
+        self.assertIs(self.studio_evaluate("window.worksCardBeforeDelivery"), True,
+                      "The standalone card reloaded before it could show the delivery warning.")
+        if refresh_fails:
+            self.studio_review_check(r"""
+ const article=document.querySelector('article.review-box');
+ const verdict=article.querySelector('[data-saved-verdict]');
+ check(window.worksCardRefreshReads===1,'The saved card refresh returns HTTP 503.');
+ check(verdict?.getClientRects().length && verdict.textContent==='Verdict: Works' &&
+  article.querySelector('.list-state').textContent==='Done','The card shows the saved Works verdict.');
+ check(!article.querySelector('[data-pending-verdict]') &&
+  article.querySelector('[data-review-form] [value="works"]:enabled') &&
+  article.querySelector('[data-review-form] textarea:enabled'),'The card restores the verdict controls.');
+""")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_review_close_restores_the_source_row_after_refresh(self) -> None:
@@ -6931,7 +7419,7 @@ window.fetch=async(_path,options={})=>{
   }
   await choose('working','106');row('106').querySelector('.list-toggle').click();
   const removed=submit('106','remove');
-  check(row('106').hidden,'Remove hides the row before the response');
+  check(!row('106').hidden && row('106').dataset.state==='Closed','Close item shows Closed before the response.');
   check(row('106').dataset.unread==='false' && row('106').dataset.unread!=='true' &&
    !removed.querySelector('[value="read"]'),'Remove clears the unread controls before the response');
   check([...removed.querySelectorAll('button')].every(button=>button.disabled),'Remove disables the form buttons');
@@ -6941,24 +7429,29 @@ window.fetch=async(_path,options={})=>{
   await choose('all','106');check(visible()==='106','Remove keeps the item in All as Closed');
   check(row('106').querySelector('.list-state').textContent==='Closed','Remove updates the state text');
   await choose('working','105');row('105').querySelector('.list-toggle').click();
-  const refused=submit('105','remove');check(row('105').hidden,'a refused Remove hides the row while pending');
+  const refused=submit('105','remove');
+  check(!row('105').hidden && row('105').dataset.state==='Closed','Close item shows Closed while the request is pending.');
   finishPost({headers:new Headers(),ok:false,reason:'The fixture refuses this close.'});await flush();await flush();
   check(!row('105').hidden && row('105').dataset.state==='Working','a refused Remove restores the row');
   check(row('105').dataset.unread==='true' && row('105').dataset.unread==='true' &&
    refused.querySelector('[value="read"]'),'a refused Remove restores the unread controls');
-  check(refused.querySelector('[data-send-status]').textContent==='Not saved: The fixture refuses this close.','a refused Remove shows its reason');
+  check([...document.querySelectorAll('[role="alert"]')].some(node=>
+   node.textContent==='Item 105 · Console status — Not saved: The fixture refuses this close.'),
+   'A refused Close item shows the item label and the reason.');
   const restore=document.querySelector('[data-record-motion]')?.getAnimations({subtree:true}) ?? [];
   for(const animation of restore) animation.finish();
   await Promise.allSettled(restore.map(animation=>animation.finished));
   check(!refused.querySelector('[value="remove"]').disabled,'a refused Remove enables another attempt');
   refused.elements.until.value='2026-12-03';const parked=submit('105','park');
   check(parked.querySelector('[value=top]:enabled'),'Park keeps Make top priority enabled');
-  check(row('105').hidden,'Park hides the row before the response');
-  check(document.querySelector('[data-record-motion]')?.getAnimations({subtree:true}).length,
-   'Park animates the row when it leaves Working');
+  check(!row('105').hidden && row('105').querySelector('[data-studio-action-preview]')?.textContent==='Parked',
+   'Park shows Parked in Working before the response.');
+  check(!document.querySelector('[data-record-motion]'),'Park does not move the row before the response.');
   submit('105','park');check(requests.length===3,'a second Park press sends nothing');
   finishPost({item_state:'Working',parked:'true'});await flush();await flush();
   check(row('105').hidden,'Park stays outside Working after success');
+  check(document.querySelector('[data-record-motion]')?.getAnimations({subtree:true}).length,
+   'Park animates the row when the confirmed save leaves Working.');
   await choose('parked','105');check(visible()==='105','Park updates the Parked view');
   check(!document.querySelector('[data-record-inline-view]') && !parked.querySelector('[data-send-status]').textContent,
    'Park closes the dialog without repeating the saved state.');
@@ -7581,8 +8074,8 @@ window.fetch=async(_path,options={})=>{
   window.fetch=send;
   if(advanceRun){
    const reason='The next run changed. Open the item again.';
-   check(result.reason===reason && recordIsOpen(row(1)) &&
-    form.querySelector('[data-send-status]').textContent.includes(reason),'The page shows why the stale action was refused.');
+   check(result.reason===reason && recordIsOpen(row(1)) && [...document.querySelectorAll('[role="alert"]')].some(node=>
+    node.getClientRects().length && node.textContent.includes(reason)),'The page shows why the stale action was refused.');
   }
   if(lost) check(readback?.remove_request_saved && readback.item_state==='Scheduled' &&
    !recordIsOpen(row(1)),'The removal receipt confirms the save and closes the detail.');
@@ -7861,6 +8354,48 @@ window.fetch=async(_path,options={})=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_failed_park_words_show_after_unpark_starts(self) -> None:
+        item = self.add("Check the Park delivery", number=1)
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\ndelivery_tries=1\n")
+        entered, release = threading.Event(), threading.Event()
+        words = "Check the saved Park words."
+
+        def relay(_recipient: staff.StaffId, _sender: str, message: str, **_options: object) -> None:
+            if words in message:
+                entered.set()
+                self.assertTrue(release.wait(TEST_HANG_GUARD_SECS), "Unpark did not release the Park relay.")
+                raise OSError("The Park relay is offline.")
+
+        with (patch.object(change_page, "send_to_staff", side_effect=relay),
+              patch.object(change_page, "alert_delivery_failures", return_value=False),
+              self.studio_review_server() as origin):
+            try:
+                self.open_studio_review_fixture(origin, "?show=all")
+                self.studio_review_check(r"""
+ const item=row(1),form=(await openRow(item)).querySelector('[data-feedback-form]');
+ form.elements.words.value=PARK_WORDS;
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('[data-later-toggle]').click();
+ form.querySelector('[data-later-preset="delivered"]').click();
+ await until(()=>row(1).dataset.parked==='delivered' && !recordIsOpen(row(1)));
+""".replace("PARK_WORDS", json.dumps(words)))
+                self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS), "Park did not start the relay.")
+                self.studio_review_check(r"""
+ const item=row(1),form=(await openRow(item)).querySelector('[data-feedback-form]');
+ form.elements.words.value='';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('[value="unpark"]').click();
+ check(item.querySelector('[data-studio-action-preview]')?.textContent==='Unparked','Unpark starts while Park sends.');
+""")
+            finally:
+                release.set()
+            self.studio_wait("""[...document.querySelectorAll('[data-send-undo] [role="alert"]')].some(node=>
+ node.getClientRects().length && node.textContent.includes('Item 1 · Check the Park delivery') &&
+ node.textContent.includes('The Park relay is offline.'))""")
+            self.studio_wait("document.querySelector('[data-number=\"1\"]').dataset.parked==='false'")
+        self.assertIs(the_list.load(MORTY.id, item.id).parked_until, the_list.NoTimestamp.UNSET)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_park_reuses_the_pending_words_request_after_reopening(self) -> None:
         self.browser_action_sequence(r"""
  show('all');
@@ -8025,24 +8560,28 @@ window.fetch=async(_path,options={})=>{
  Date.now=()=>now;
  show('all');
  const toggle=form.querySelector('[data-later-toggle]'),week=form.querySelector('[data-later-preset="week"]');
- const words=form.elements.words,notice=form.querySelector('[data-send-status]');
+ const words=form.elements.words;
+ const notices=()=>[...document.querySelectorAll('[data-send-undo] [role="alert"]')]
+  .filter(node=>node.getClientRects().length);
  words.value='Original words';
  toggle.click();week.click();
  const first=requests[0];
  check(first?.get('until')==='2026-11-23T14:00:00.000Z','The first click sends the deadline');
- now=Date.parse('2026-11-30T14:01:00Z');
  words.value='Edited words';words.dispatchEvent(new Event('input',{bubbles:true}));
  await loseParkPost();
  const replay=requests[1];
- check(notice.hidden && !form.querySelector('[value="retry-park"]'),
+ check(notices().length===0 && !form.querySelector('[value="retry-park"]'),
   'The pending retry shows no failure line or Retry Park button');
  check(replay?.toString()===first.toString() && replay.get('words')==='Original words' && words.value==='Edited words',
   'The automatic retry sends the original request and keeps the edited draft');
  losePost();await flush();await finishRowMotion();
- const above=document.querySelector('[data-hidden-action-status]');
- check(requests.length===2 && !notice.hidden &&
-  notice.textContent==='Save not confirmed: Fixture lost response' && above.hidden,
-  'The final failure shows one notice');
+ const warnings=notices();
+ check(requests.length===2 && warnings.length===1 &&
+  warnings[0].textContent.endsWith('Save not confirmed: Fixture lost response'),
+  'The final failure shows one page notice.');
+ for(const animation of warnings[0]?.closest('[data-send-undo]').getAnimations() ?? []) animation.finish();
+ await flush();
+ now=Date.parse('2026-11-30T14:01:00Z');
  toggle.click();
  check(week.querySelector('small').textContent==='Mon 09:00','Next week stays available as a relative choice');
  week.click();
@@ -8051,7 +8590,7 @@ window.fetch=async(_path,options={})=>{
   second.get('until')==='2026-12-07T14:00:00.000Z' && second.get('words')==='Edited words',
   'A new preset click sends a fresh request with a new deadline');
  if(second){finishPost({parked:'true',parked_until:'Dec 7 09:00 EST'});await flush();}
- check(notice.hidden && requests.length===3,'A confirmed save leaves no failure or retry');
+ check(notices().length===0 && requests.length===3,'A confirmed save leaves no failure or retry');
 """, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -8094,10 +8633,11 @@ window.fetch=async(_path,options={})=>{
  form.querySelector('[data-later-choose]').click();
  const time=form.querySelector('[data-later-time]'),save=form.querySelector('[value="park"]');
  time.value='1930';time.dispatchEvent(new Event('input',{bubbles:true}));
+ now=Date.parse('2026-12-04T00:29:30Z');
  save.click();
  const first=requests[0];
  check(first?.get('until')==='2026-12-04T00:30:00.000Z','The first save sends the chosen instant');
- now=Date.parse('2026-12-05T13:00:00Z');
+ now=Date.parse('2026-12-04T00:30:30Z');
  finishPost({status:503,reason:'The park reply is unavailable.'});
  await flush();await flush();
  check(requests.length===2 && requests[1].toString()===first.toString(),
@@ -8141,13 +8681,14 @@ window.fetch=async(_path,options={})=>{
  const save=form.querySelector('[value="park"]');
  show('working');
  save.focus();save.click();
- check(requests.length===1 && row.hidden,'Save submits Park and hides the row from Working');
+ check(requests.length===1 && !row.hidden && row.querySelector('[data-studio-action-preview]')?.textContent==='Parked',
+  'Save submits Park and shows Parked in Working.');
  finishPost({reason:'The fixture refuses Park'});
  await flush();
  for(const animation of document.getAnimations()) animation.finish();
- await flush();
+ await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  check(!row.hidden && !toggle.disabled && document.activeElement===toggle,
-  'The restored row returns focus to Park');
+  'The restored row returns focus to Park. Focus: '+document.activeElement?.outerHTML.slice(0,180));
  check(requests.length===1,'The browser does not retry a refusal');
 """)
 
@@ -8200,7 +8741,8 @@ window.fetch=async(_path,options={})=>{
  const save=form.querySelector('[value="park"]');
  show('working');
  save.focus();save.click();
- check(requests.length===1 && row.hidden,'Save submits Park and hides the row from Working');
+ check(requests.length===1 && !row.hidden && row.querySelector('[data-studio-action-preview]')?.textContent==='Parked',
+  'Save submits Park and shows Parked in Working.');
  finishPost({reason:'The fixture refuses Park'});
  await flush();
  const search=document.getElementById('list-search');
@@ -9061,55 +9603,48 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_shows_a_lost_remove_notice_when_its_details_are_closed(self) -> None:
         self.browser_action_sequence('''
+
  show('working');
  submit('remove');
- check(row.hidden,'the row leaves Working during Remove');
- check(document.querySelector('[data-record-motion]'),'Remove starts its exit animation');
- await finishRowMotion();
+ check(!row.hidden && row.dataset.state==='Closed','Close item shows Closed during the save.');
  losePost();await flush();
- await finishRowMotion();
- check(!row.hidden && row.dataset.unread==='true' && row.dataset.unread==='true',
-  'a lost Remove restores the row and unread mark');
+ check(!row.hidden && row.dataset.state==='Working' && row.dataset.unread==='true',
+  'A lost response restores the Working state and unread mark.');
  row.querySelector('.list-row').click();
- check(!recordIsOpen(row),'the user can close the details after a lost response');
- const hiddenStatus=document.querySelector('[data-hidden-action-status]');
- check(!hiddenStatus.hidden && hiddenStatus.textContent==='Item 1: Save not confirmed: Fixture lost response',
-  'the table shows the lost response while the details are closed');
- row.querySelector('.list-toggle').click();
- check(hiddenStatus.hidden && form.querySelector('[data-send-status]').getClientRects().length>0,
-  'opening the details shows the inline notice only');
- row.querySelector('.list-toggle').click();
- check(!hiddenStatus.hidden,'closing the details restores the notice above the table');
+ check(!recordIsOpen(row),'The user can collapse the details after a lost response.');
+ const notice=()=>[...document.querySelectorAll('[role="alert"]')].find(node=>
+  node.textContent.includes('Save not confirmed: Fixture lost response') && node.getClientRects().length);
+ check(notice(),'The failed save shows a message while the details are closed.');
+ check(!document.querySelector('dialog[open]'),'The failure opens no dialog.');
+ const fade=notice()?.closest('[data-send-undo]')?.getAnimations()[0];
+ check(fade,'The message has a fade animation.');
+ if(fade){fade.finish();await fade.finished;await flush();}
+ check(!notice(),'The message is removed after it fades.');
  row.querySelector('.list-toggle').click();
  submit('remove');finishPost({reason:'Fixture refuses Remove'});await flush();
- check(row.dataset.state==='Working' && row.dataset.unread==='true' && row.dataset.unread==='true',
-  'a refused Remove retry restores the last saved unread state');
+ check(row.dataset.state==='Working' && row.dataset.unread==='true',
+  'A refused retry restores the last saved state and unread mark.');
 ''')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_switching_rows_moves_a_lost_remove_notice(self) -> None:
+    def test_browser_switching_rows_keeps_a_lost_remove_notice_visible(self) -> None:
         _ = self.add("Test List action retries", number=1)
         _ = self.add("Second List item", number=2)
         self.browser_action_sequence('''
  show('all');
- submit('remove');
- await finishRowMotion();
- losePost();await flush();
- await finishRowMotion();
- const above=document.querySelector('[data-hidden-action-status]');
- const inline=form.querySelector('[data-send-status]');
- const message='Save not confirmed: Fixture lost response';
- const inlineOnly=()=>above.hidden && inline.textContent===message && inline.getClientRects().length>0;
- const aboveOnly=()=>!above.hidden && above.textContent==='Item 1: '+message && !inline.getClientRects().length;
- check(inlineOnly(),'The open row has the notice in its details.');
+ submit('remove');losePost();await flush();
+ const message='Item 1 · Test List action retries — Save not confirmed: Fixture lost response';
+ const notice=[...document.querySelectorAll('[role="alert"]')].find(node=>node.textContent===message);
+ check(notice?.getClientRects().length,'The lost response shows a visible message.');
  document.querySelector('[data-number="2"] .list-toggle').click();
- check(aboveOnly(),'Opening another row moves the notice above the table.');
+ check(notice?.getClientRects().length,'Opening another row keeps the message visible.');
  row.querySelector('.list-toggle').click();
- check(inlineOnly(),'Opening the first row returns the notice to its details.');
+ check(notice?.getClientRects().length && form.querySelector('[value="remove"]:enabled'),
+  'Reopening the first row keeps the message and enables Close item.');
 ''', add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_shows_only_the_latest_hidden_remove_notice(self) -> None:
+    def test_browser_close_failure_notices_fade_when_details_are_closed(self) -> None:
         _ = self.add("Test List action retries", number=1)
         _ = self.add("Second List item", number=2)
         self.browser_action_sequence('''
@@ -9118,21 +9653,17 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
  for(const item of [row,second]){
   if(!recordIsOpen(item)) item.querySelector('.list-toggle').click();
   submit('remove',recordDetails(item).querySelector('[data-feedback-form]'));
-  losePost();await flush();
+  finishPost({reason:'Close failed for item '+item.dataset.number+'.'});await flush();
   item.querySelector('.list-row').click();
  }
- const status=document.querySelector('[data-hidden-action-status]');
- const message=number=>'Item '+number+': Save not confirmed: Fixture lost response';
- const shows=number=>!status.hidden && status.textContent.includes(message(number));
- check(!shows(1) && shows(2),'only the latest hidden notice appears above the table');
- row.querySelector('.list-toggle').click();
- check(!shows(1) && shows(2),'opening row one preserves the latest notice');
- check(form.querySelector('[data-send-status]').textContent==='Save not confirmed: Fixture lost response',
-  'row one shows its notice inline');
- row.querySelector('.list-toggle').click();
- check(!shows(1) && shows(2),'Closing row one does not restore the older notice.');
- second.querySelector('.list-toggle').click();
- check(status.hidden,'opening the latest failed row hides the notice above the table');
+ const notices=()=>[...document.querySelectorAll('[role="alert"]')].filter(node=>node.getClientRects().length);
+ for(const item of [row,second]){
+  const notice=notices().find(node=>node.textContent.includes('Close failed for item '+item.dataset.number+'.'));
+  check(notice,'Each failure shows its reason.');
+  const fade=notice?.closest('[data-send-undo]')?.getAnimations()[0];
+  if(fade){fade.finish();await fade.finished;await flush();}
+  check(!notice?.isConnected,'Each notice fades without a click.');
+ }
 ''', add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -9142,8 +9673,9 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
  form.elements.words.dispatchEvent(new Event('input'));
  const attempt=submit('question');
  finishPost({status:503,reason:'Fixture delivery status unavailable'});await flush();
- check(form.querySelector('[data-send-status]').textContent===
-  'Save not confirmed: Fixture delivery status unavailable','a service error leaves the save unconfirmed');
+ check([...document.querySelectorAll('[role="alert"]')].some(node=>node.getClientRects().length &&
+  node.textContent.endsWith('Save not confirmed: Fixture delivery status unavailable')),
+  'A service error leaves the save unconfirmed.');
  const retry=submit('question');
  check(retry.id===attempt.id && retry.token===attempt.token,'the retry uses the original signature');
  finishPost({item_state:'Working',parked:'false'});await flush();
@@ -9200,7 +9732,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
  };
  const toast=await new Promise(resolve=>{
   const observer=new MutationObserver(()=>{
-   const text=document.querySelector('[data-send-undo] span');
+   const text=document.querySelector('[data-send-undo]:has(button) span');
    if(text){observer.disconnect();resolve(text.textContent);}
   });
   observer.observe(document.body,{childList:true,subtree:true});
@@ -10091,28 +10623,23 @@ document.body.append(result);
         self.browser_action_sequence('''
  show('working');
  const remove=submit('remove');
- check(row.hidden,'Remove immediately hides the row in Working');
+ check(!row.hidden && row.dataset.state==='Closed','Close item shows Closed while the request is pending.');
  losePost();await flush();
- check(!row.hidden && row.dataset.state==='Working','the lost response restores the Working row');
- await finishRowMotion();
- check(submit('remove').id===remove.id,'the exact Remove retry uses the same ID');
+ check(!row.hidden && row.dataset.state==='Working','The lost response restores the Working row.');
+ check(submit('remove').id===remove.id,'The exact retry uses the same request ID.');
  show('blocked');
  finishPost({reason:'Fixture refuses Remove'});await flush();
- const hiddenStatus=document.querySelector('[data-hidden-action-status]');
- check(row.hidden && hiddenStatus.getClientRects().length>0 &&
-  hiddenStatus.textContent==='Item 1: Not saved: Fixture refuses Remove',
-  'the refusal is visible when the Blocked filter hides the restored row');
+ const notice=[...document.querySelectorAll('[role="alert"]')].find(node=>
+  node.textContent==='Item 1 · Test List action retries — Not saved: Fixture refuses Remove');
+ check(row.hidden && notice?.getClientRects().length,
+  'The refusal is visible when the Blocked filter hides the restored row.');
  show('working');
- check(!row.hidden && row.dataset.state==='Working','the refusal restores the confirmed row to Working');
- const noticeBox=hiddenStatus.getBoundingClientRect();
- check(!recordIsOpen(row) && hiddenStatus.textContent==='Item 1: Not saved: Fixture refuses Remove' &&
-  noticeBox.height>0 && noticeBox.top>=0 && noticeBox.bottom<=innerHeight,
-  'the Blocked filter closed the row, so the page notice shows the refusal in view');
+ check(!row.hidden && row.dataset.state==='Working','The refusal restores the confirmed row to Working.');
+ check(!recordIsOpen(row) && notice?.getClientRects().length,
+  'Switching back to Working keeps the refusal visible.');
  row.querySelector('.list-toggle').click();
- const notice=form.querySelector('[data-send-status]');
- check(notice.getClientRects().length>0 && notice.textContent==='Not saved: Fixture refuses Remove',
-  'the refusal is visible on the reopened row');
- check(hiddenStatus.hidden,'the page hides the extra notice when the reopened row shows the refusal');
+ check(form.querySelector('[value="remove"]:enabled') && notice?.getClientRects().length,
+  'The reopened row has an enabled Close item button and the refusal is still visible.');
 ''', window_size=(800, 720))  # Item 941: the nine Show chips need more height than the default window.
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -10164,7 +10691,7 @@ document.body.append(result);
  await loseParkPost();
  check(requests[1]?.get('request')===park.id && readKey===undefined,'Park retries before reading the item.');
  losePost();await flush();
- check(row.hidden && readKey===row.dataset.key,'Park reads the current item after both responses are lost.');
+ check(!row.hidden && readKey===row.dataset.key,'Park keeps the row visible while it reads the current item.');
  finishReadback({item_state:'Working',unread:'true',parked:'true',parked_until:'Dec 3 00:00 EST',park_request_saved:true});
  await flush();
  check(row.hidden,'The saved Park stays out of Working.');
@@ -10201,7 +10728,9 @@ document.body.append(result);
   throw new Error('The item read failed.');
  };
  const park=submit(PARK_ACTION);
- check(row.hidden,'The pending park hides the row from Working.');
+ const label=PARK_ACTION==='park' ? 'Parked' : 'Parked until delivery';
+ check(!row.hidden && row.querySelector('[data-studio-action-preview]')?.textContent===label,
+  'The pending park shows its new state in Working.');
  await loseParkPost();
  losePost();await flush();
  check(readRequest===park.id,'The item read uses the original request ID.');
@@ -10239,17 +10768,18 @@ document.body.append(result);
  };
  form.elements.until.value='2026-12-03';
  const park=submit(action);
- check(!isLinked(),'Park releases the link at submission.');
+ const label=action==='park' ? 'Parked' : 'Parked until delivery';
+ check(isLinked() && row.querySelector('[data-studio-action-preview]')?.textContent===label,
+  'Park shows its new state in the linked row at submission.');
  await loseParkPost();
  check(requests[1]?.toString()===requests[0].toString(),'The retry sends the exact Park request.');
- const notice=form.querySelector('[data-send-status]');
- const above=document.querySelector('[data-hidden-action-status]');
+ const notices=()=>[...document.querySelectorAll('[data-send-undo] [role="alert"]')]
+  .filter(status=>status.getClientRects().length);
  finishPost({status:403,reason:'The fixture refuses the signed request.'});await flush();
- check(readReceipt && notice.hidden && above.hidden,'A refused retry waits for the receipt before showing a failure.');
+ check(readReceipt && notices().length===0,'A refused retry waits for the receipt before showing a failure.');
  readReceipt?.();await flush();
- check(isLinked()===!saved,'Only a missing receipt restores the link.');
- const visible=[recordDetails(row).querySelector('[data-send-status]'),above]
-  .filter(status=>status?.getClientRects().length);
+ check(isLinked()===!saved,'The link stays open until the receipt confirms Park.');
+ const visible=notices();
  check(saved ? visible.length===0 :
   visible.length===1 && visible[0].textContent.endsWith('Not saved: The fixture refuses the signed request.'),
   'A refused retry shows one failure line only when the receipt is missing.');
@@ -10306,27 +10836,21 @@ document.body.append(result);
 """, reduced_motion=True, add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_remove_refusal_restores_the_unread_key_during_motion(self) -> None:
+    def test_browser_remove_refusal_restores_the_unread_key_while_open(self) -> None:
         _ = self.add("Test List action retries", number=1)
         with patch.object(the_list, "now", return_value=NOW - timedelta(minutes=1)):
             _ = self.add("An older unread update", number=2)
         self.browser_action_sequence(r"""
+
  show('working');
- const animation=()=>document.querySelector('[data-record-motion]')?.getAnimations({subtree:true})[0];
  const updateKey=()=>JSON.parse(row.dataset.sortValues)[7];
  const original=updateKey();
- check(original>0,'the unread item has an unread key');
+ check(original>0,'The unread item has an unread key.');
  submit('remove');
- const exit=animation();
- if(!exit) throw new Error('Remove must animate the exit.');
- exit.pause();exit.currentTime=exit.effect.getTiming().duration/2;
- check(row.hidden && updateKey()===0,'Remove clears the unread key during the exit');
+ check(row.dataset.state==='Closed' && updateKey()===0,'Close item clears the unread key during the save.');
  finishPost({reason:'Fixture refuses Remove'});await flush();
- const restore=animation();
- check(!row.hidden && restore && restore!==exit,'the refusal reverses the exit animation');
- check(updateKey()===original,'the refusal restores the unread key');
- restore?.finish();await flush();
- check(!animation() && !row.hidden,'the row stays after the animation');
+ check(!row.hidden && row.dataset.state==='Working','The refusal restores the Working row.');
+ check(updateKey()===original,'The refusal restores the exact unread key.');
 """, add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -10479,38 +11003,23 @@ document.body.append(result);
  const next=document.querySelector('[data-number="2"]');
  show('working');
  const top=element=>element.getBoundingClientRect().top;
- const start=top(next),first=top(row);
- const motion=()=>document.querySelector('[data-record-motion]');
- const halfway=animation=>{animation.pause();animation.currentTime=animation.effect.getTiming().duration/2;};
+ const first=top(row);
  submit('remove');
- check(row.hidden && requests.length===1,'Remove starts the POST and hides the record in the same turn');
- const leaving=motion();
- check(leaving?.querySelector('[data-detail]:not([hidden])'),'The expanded row fades with its detail.');
- const exit=leaving?.getAnimations({subtree:true})[0];
- check(exit,'Remove starts the shared animation');
- if(!exit) throw new Error('No exit animation');
- halfway(exit);
- const opacity=Number(getComputedStyle(exit.effect.target).opacity);
- check(opacity>0 && opacity<1,'the row fades before it disappears');
- check(top(next)<start && top(next)>first,'the next row moves up during the fade');
- exit.finish();await flush();
- check(!motion() && Math.abs(top(next)-first)<2,'the next row ends in the removed row position');
- finishPost({reason:'Fixture refuses Remove'});await flush();
- const restored=motion()?.getAnimations({subtree:true})[0];
- check(!row.hidden && restored,'the refusal restores the row with an animation');
- if(!restored) throw new Error('No restore animation');
- halfway(restored);
- check(top(next)<start && top(next)>first,'the next row moves down during restore');
+ check(!row.hidden && row.dataset.state==='Closed' && requests.length===1,
+  'Close item starts the request and shows Closed at once.');
+ check(!document.querySelector('[data-record-motion]') && top(next)>first,
+  'The pending row stays above the next row.');
  form.requestSubmit(form.querySelector('[value="remove"]'));
- check(!row.hidden && requests.length===1,'A second Remove during the fade sends no POST.');
- restored.finish();await flush();
+ check(requests.length===1,'A second press during the save sends no request.');
+ finishPost({reason:'Fixture refuses Remove'});await flush();
+ check(!row.hidden && row.dataset.state==='Working' && recordIsOpen(row),
+  'A refusal restores the open Working item.');
  submit('remove');
- await finishRowMotion();
- check(!motion() && Math.abs(top(next)-first)<2,'Remove works after the fade ends.');
  finishPost({item_state:'Closed',unread:'false'});await flush();
- // Item 941: All shows a Closed item.
+ await finishRowMotion();
+ check(row.hidden && Math.abs(top(next)-first)<2,'The next row fills the gap after the close saves.');
  show('all');
- check(!row.hidden && !motion(),'a filter change to All shows the Closed item');
+ check(!row.hidden && row.dataset.state==='Closed','All shows the Closed item.');
 """, add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -10523,13 +11032,17 @@ document.body.append(result);
  const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
  check(reduced===EXPECTED_REDUCTION,'the browser uses the selected motion preference');
  submit('remove');
- check(row.hidden,'Remove hides the item before the response');
- check(Boolean(document.querySelector('[data-record-motion]'))===!reduced,
-  'only the full motion setting animates the exit');
+ check(!row.hidden && row.dataset.state==='Closed','Close item shows Closed while the save is pending.');
+ check(!document.querySelector('[data-record-motion]'),'The pending row stays in place.');
  finishPost({reason:'Fixture refuses Remove'});await flush();
- check(!row.hidden,'the refusal restores the row');
- check(Boolean(document.querySelector('[data-record-motion]'))===!reduced,
-  'only the full motion setting animates the restoration');
+ check(!row.hidden && row.dataset.state==='Working','The refusal restores Working.');
+ check(!document.querySelector('[data-record-motion]'),'The refusal keeps the row in place.');
+ submit('remove');
+ finishPost({item_state:'Closed',unread:'false'});await flush();
+ const motion=document.querySelector('[data-record-motion]');
+ check(Boolean(motion)===!reduced,'The successful close animates only with full motion.');
+ await finishRowMotion();
+ check(row.hidden,'The closed row leaves Working in both motion modes.');
 """.replace('EXPECTED_REDUCTION', json.dumps(reduced_motion)), reduced_motion=reduced_motion, add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -10542,14 +11055,157 @@ document.body.append(result);
  check(!row.hidden,'Mark read keeps the row in All before the response');
  losePost();await flush();
  check(!row.hidden && row.dataset.unread==='true','a lost Mark read response keeps the row unread');
- check(form.querySelector('[data-send-status]').textContent==='Save not confirmed: Fixture lost response',
-  'the restored item shows the failure reason');
+ check([...document.querySelectorAll('[role="alert"]')].some(node=>node.getClientRects().length &&
+  node.textContent.endsWith('Save not confirmed: Fixture lost response')),'The page shows the failure reason.');
  check(!form.querySelector('[value="read"]').disabled,'the restored item can retry Mark read');
  check(submit('read').id===read.id,'the exact Mark read retry uses the same ID');
  finishPost({unread:'false'});await flush();
  check(!row.hidden && row.dataset.unread==='false' && row.dataset.unread!=='true',
   'the saved Mark read clears the dot and keeps the row in All');
 """, add_item=False)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_studio_unpark_counts_use_the_search_after_unpark(self) -> None:
+        item = self.add("Check the new layout")
+        _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=3), source="nate")
+        self.browser_action_sequence(r"""
+ const search=document.querySelector('#list-search');
+ search.value='parked';
+ search.dispatchEvent(new CustomEvent('filterchange',{detail:search.value}));
+ const counts=()=>['all','parked','new'].map(chip=>
+  Number(document.querySelector('[data-filter-row="show"] [data-filter-value="'+chip+'"]').dataset.filterCount));
+ check(counts().join(',')==='1,1,0','The parked search shows one result.');
+ submit('unpark');
+ check(counts().join(',')==='0,0,0','Unpark removes the only search result from All and Parked.');
+ check(!row.hidden && recordIsOpen(row),'The preview keeps the row open.');
+ finishPost({reason:'The fixture refuses Unpark.'});
+ await flush();await flush();
+ check(counts().join(',')==='1,1,0','The refusal restores the counts.');
+""", add_item=False, open_number=item.number)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_studio_previews_park_unpark_and_mark_read_until_undo_or_refusal(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+        _ = self.add("Park this item", number=1)
+        parked = self.add("Unpark this item", number=2)
+        _ = the_list.park(MORTY.id, parked.id, NOW + timedelta(days=3), source="nate")
+        unread = self.add("Read this item", number=3)
+        _ = the_list.update(MORTY.id, unread.id, {"latest_status": "A new result is ready."}, source="morty")
+        steps = r"""
+ const [action,chip,label]=CASE;
+ show(chip);
+ const request=window.fetch,holds=[];
+ let resolvePost,undos=0;
+ window.fetch=(url,options={})=>{
+  const path=new URL(url,location.href).pathname;
+  if(path.endsWith('/undo')){undos++;return Promise.resolve(Response.json({outcome:'undone'}));}
+  if(options.method!=='POST') return request(url,options);
+  requests.push(new URLSearchParams(options.body));
+  holds.push(new Headers(options.headers).get('X-Undo-Request'));
+  return new Promise(resolve=>{resolvePost=resolve;});
+ };
+ const title=row.querySelector('[data-label="Item"] strong').textContent;
+ const shown=()=>row.isConnected && !row.hidden && row.getClientRects().length>0;
+ const state=()=>[row.dataset.state,row.dataset.parked,row.dataset.unread].join('|');
+ const savedState=state();
+ const preview=()=>[...row.querySelectorAll('.list-state')].find(node=>
+  node.getClientRects().length && node.textContent===label);
+ const wait=async(test,message)=>{
+  const deadline=performance.now()+5000;
+  while(!test()){
+   if(performance.now()>deadline) throw new Error(message);
+   await flush();
+  }
+ };
+ const liveForm=()=>recordDetails(row)?.querySelector('[data-feedback-form]');
+ const press=()=>{
+  if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
+  const current=liveForm();
+  if(action==='park') current.elements.until.value='2026-12-03';
+  const top=row.getBoundingClientRect().top;
+  submit(action,current);
+  check(shown() && Math.abs(row.getBoundingClientRect().top-top)<1 && preview(),
+   label+' shows on the same visible row at the press.');
+ };
+ press();
+ resolvePost(Response.json({hold:holds[0],seconds:30},{status:202,headers:{'X-Send-Hold':'held'}}));
+ const undo=()=>document.querySelector('[data-send-undo] button');
+ await wait(undo,'Undo did not appear for '+label+'.');
+ check(shown() && preview(),label+' stays visible during Undo.');
+ undo().click();
+ await wait(()=>!preview() && !liveForm()?.dataset.sending,'Undo did not settle for '+label+'.');
+ check(undos===1 && shown() && state()===savedState,'Undo restores the saved row state.');
+ press();
+ resolvePost(Response.json({reason:'The fixture refuses this action.'},{status:400}));
+ const notice=()=>[...document.querySelectorAll('[data-send-undo] [role="alert"]')].find(node=>
+  node.getClientRects().length && node.textContent.includes('The fixture refuses this action.'));
+ await wait(notice,'The refusal did not appear on the page for '+label+'.');
+ check(notice().textContent.includes('Item '+row.dataset.number+' · '+title),'The refusal names the item.');
+ check(shown() && !preview() && state()===savedState,'The refusal restores the saved row state.');
+"""
+        cases = ((1, "park", "working", "Parked"), (2, "unpark", "parked", "Unparked"),
+                 (3, "read", "working", "Marked read"))
+        for number, action, chip, label in cases:
+            with self.subTest(action=action):
+                self.browser_action_sequence(steps.replace("CASE", json.dumps((action, chip, label))),
+                                             add_item=False, open_number=number)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_studio_previews_other_row_actions_in_place(self) -> None:
+        working = self.add("Check the working item", number=1)
+        repaired = self.file_repaired_report("Check the repaired item")
+        schedule = the_list.ScheduledRun(NOW + timedelta(days=15), "Read the report.")
+        scheduled = the_list.add(MORTY.id, "Check the scheduled item", owner=OWNER.id, source="nate",
+                                 changes={"state": the_list.ItemState.SCHEDULED, "schedule": schedule})
+        series = the_list.ScheduledSeries(schedule, repeat_rule.parse("FREQ=DAILY"), the_list.series_run_limit())
+        repeated = the_list.add(MORTY.id, "Check the repeated item", owner=OWNER.id, source="nate",
+                                changes={"state": the_list.ItemState.SCHEDULED, "schedule": series})
+        steps = r"""
+ const [chip,selector,label,action]=CASE;
+ show(chip);
+ if(action==='schedule' || action==='park-until-delivered') form.querySelector('[data-later-toggle]').click();
+ if(action==='schedule'){
+  const words=form.querySelector('[data-schedule-words]');
+  words.value='Read the new report.';
+  words.dispatchEvent(new Event('input',{bubbles:true}));
+ }else if(['tell','question','not works'].includes(action)){
+  form.elements.words.value='Check the result.';
+  form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ }
+ const before=row.getBoundingClientRect().top;
+ form.querySelector(selector).click();
+ if(label==='Run closed'){
+  const dialog=document.querySelector('.list-schedule-dialog[open]');
+  dialog.querySelector('[value="this"]').click();
+  dialog.querySelector('[data-done]').click();
+  await flush();
+ }
+ check(!row.hidden && row.getClientRects().length && Math.abs(row.getBoundingClientRect().top-before)<1,
+  label+' keeps the same row visible in place at the press.');
+ check([...row.querySelectorAll('.list-state')].some(node=>node.getClientRects().length && node.textContent===label),
+  label+' shows at the press.');
+ const fields=requests.at(-1);
+ if(action==='park-until-delivered'){
+  check(fields?.get('action')==='park' && fields?.get('until')==='delivered','Park until delivery posts its deadline.');
+ }else check(fields?.get('action')===action,'The control posts '+action+'.');
+ if(label==='Run closed') check(fields?.get('scope')==='this','Close run posts the selected run scope.');
+"""
+        cases = (
+            (working.number, "working", '[data-later-preset="delivered"]', "Parked until delivery", "park-until-delivered"),
+            (working.number, "working", '[value="tell"]', "Sending words", "tell"),
+            (working.number, "working", '[value="question"]', "Asking a question", "question"),
+            (working.number, "working", '[value="remove"]', "Closed", "remove"),
+            (repaired.number, "delivered", '[value="works"]', "Works", "works"),
+            (repaired.number, "delivered", '[value="not works"]', "Not fixed", "not works"),
+            (scheduled.number, "new", '[value="park"]', "Scheduled", "schedule"),
+            (scheduled.number, "new", '[value="unpark"]', "Unscheduled", "unschedule"),
+            (scheduled.number, "new", '[value="start-now"]', "Starting now", "start-now"),
+            (repeated.number, "new", '[value="remove"]', "Run closed", "remove"),
+        )
+        for number, chip, selector, label, action in cases:
+            with self.subTest(action=action):
+                self.browser_action_sequence(steps.replace("CASE", json.dumps((chip, selector, label, action))),
+                                             add_item=False, open_number=number)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_explicit_actions_keep_open_rows_in_all(self) -> None:
@@ -10716,44 +11372,76 @@ document.body.append(result);
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_list_undo_keeps_the_words_and_leaves_the_row_unsent(self) -> None:
-        self.browser_action_sequence(r'''
+        steps = r'''
  const until=(test,label)=>new Promise((resolve,reject)=>{
   const ready=()=>{
    if(!test()) return;
    observer.disconnect();clearTimeout(timer);resolve();
   };
   const observer=new MutationObserver(ready);
-  observer.observe(document,{subtree:true,childList:true,characterData:true});
+  observer.observe(document,{subtree:true,childList:true,characterData:true,attributes:true});
   const timer=setTimeout(()=>{
    observer.disconnect();reject(new Error(label));
-  },HANG_GUARD_MS);
+  },8000);
   ready();
  });
+ const action=ACTION,scenario=SCENARIO;
+ const deliveryFailure=scenario==='delivery failure',hold='a'.repeat(24);
+ const warning='Delivery failed: The relay is offline.';
+ if(action==='remove') show('all');
  const before={state:row.dataset.state,unread:row.dataset.unread};
  const listFetch=window.fetch;let undos=0;
  window.fetch=async(path,options={})=>{
   if(String(path).endsWith('/undo')){undos++;return Response.json({outcome:'undone'});}
   if(options.method==='POST' && !requests.length){
+   if(action==='remove') check(new Headers(options.headers).get('X-Undo-Background-Save')==='1',
+    'Close item uses the background save path.');
    requests.push(new URLSearchParams(options.body));
-   return Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
+   return Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   }
+  if(deliveryFailure && String(path).endsWith('/send-hold/'+hold))
+   return Response.json({item_state:'Closed',unread:'false',delivery_pending:false,send_failure:warning});
   return listFetch(path,options);
  };
  const words=form.elements.words,notice=form.querySelector('[data-send-status]');
  words.value='Tell morty after Undo.';words.dispatchEvent(new Event('input'));
- submit('tell');
- await until(()=>document.querySelector('[data-send-undo] button'),'The Undo toast did not show.');
- check(document.querySelector('[data-send-undo] span').textContent==='Sent to morty.',
-  'The toast names the record keeper.');
- check(!row.getClientRects().length,'The List item leaves when the Undo toast shows.');
- document.querySelector('[data-send-undo] button').click();
- await until(()=>notice.textContent==='Undone. Edit and send again.','The row did not say that the send was undone.');
- check(words.value==='Tell morty after Undo.','After Undo the Tell keeps its words.');
- await until(()=>row.getClientRects().length && document.activeElement===words,'Undo did not show the row and focus the draft.');
- check(row.dataset.state===before.state && row.dataset.unread===before.unread,
-  'After Undo the row keeps its state and its unread mark, so it is not marked sent.');
- check(undos===1 && requests.length===1,'Undo posts once and nothing else is sent.');
-'''.replace('HANG_GUARD_MS', str(TEST_HANG_GUARD_SECS * 1000)))
+ submit(action);
+ if(action==='remove'){
+  check(row.dataset.state==='Closed','Close item shows Closed before the hold gets a reply.');
+  check(row.querySelector('.list-state')?.textContent.trim()==='Closed','The visible state badge says Closed.');
+  check(row.getClientRects().length>0,'All shows the closed item during the hold.');
+ }
+ const toast=()=>document.querySelector('[data-send-undo]:has(button)');
+ await until(toast,'The Undo toast did not show.');
+ if(deliveryFailure){
+  toast().getAnimations()[0].finish();
+  await until(()=>[...document.querySelectorAll('[role="alert"]')].some(node=>
+   node.getClientRects().length && node.textContent.includes(warning)),
+   'The close receipt did not show the delivery warning.');
+  check(row.dataset.state==='Closed' && undos===0 && requests.length===1,
+   'The closed item stays saved after delivery fails.');
+ }else{
+  if(action==='tell'){
+   check(toast().querySelector('span').textContent==='Sent to morty.','The toast names the record keeper.');
+   check(row.getClientRects().length && row.querySelector('[data-studio-action-preview]')?.textContent==='Sending words',
+    'The row shows Sending words while Undo is available.');
+  }else check(row.dataset.state==='Closed','The List item remains Closed while Undo is available.');
+  toast().querySelector('button').click();
+  await until(()=>notice.textContent==='Undone. Edit and send again.','The row did not say that the send was undone.');
+  check(words.value==='Tell morty after Undo.','After Undo the action keeps its words.');
+  await until(()=>row.getClientRects().length && document.activeElement===words,'Undo did not show the row and focus the draft.');
+  check(row.dataset.state===before.state && row.dataset.unread===before.unread,
+   'After Undo the row keeps its state and its unread mark, so it is not marked sent.');
+  check(undos===1 && requests.length===1,'Undo posts once and nothing else is sent.');
+ }
+'''
+        cases = (("tell", "undo"), ("remove", "undo"), ("remove", "delivery failure"))
+        for number, (action, scenario) in enumerate(cases, 1):
+            with self.subTest(action=action, scenario=scenario):
+                _ = self.add("Check the List action", number=number)
+                probe = steps.replace("ACTION", json.dumps(action)).replace("SCENARIO", json.dumps(scenario))
+                self.browser_action_sequence(probe,
+                                             add_item=False, open_number=number)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_ordinary_question_and_answer_move_between_studio_chips(self) -> None:
@@ -10811,7 +11499,7 @@ document.body.append(result);
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_held_actions_do_not_return_the_row_to_its_chip(self) -> None:
-        """Each held action moves the row out of its chip once; it stays gone while the server delivers (L853/I211)."""
+        """A held action stays out of its chip after it leaves."""
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
         park = "form.querySelector('[data-later-toggle]').click();form.querySelector('[data-later-choose]').click();"
         for action, words, before in (("not works", "Two choices are still missing.", ""), ("works", "", ""),
@@ -10823,8 +11511,63 @@ document.body.append(result);
                 show = "answered" if action == "read" else "delivered"
                 self.assertEqual(self.held_action_steps(item, action, words, before, show), [])
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_firefox_overlapping_close_failures_show_both_items_until_reload(self) -> None:
+        _ = self.add("Close the first item", number=1)
+        _ = self.add("Close the second item", number=2)
+        page = self.render_card_fixture(self.root / "reviews", include_counts=False)
+        probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
+(async()=>{
+ const {realFetch,until}=fixtureUndo(),reloadKey='close-notices-before-reload';
+ const failures=JSON.parse(sessionStorage.getItem(reloadKey) || '[]');
+ const check=(ok,message)=>{if(!ok) failures.push(message);};
+ const notices=()=>[...window.top.document.querySelectorAll('[data-send-undo] [role="alert"]')];
+ const older='The first close failed.',newer='The second close failed.';
+ try{
+  if(sessionStorage.getItem(reloadKey)){
+   sessionStorage.removeItem(reloadKey);
+   check(!notices().some(node=>node.textContent.includes(older) || node.textContent.includes(newer)),
+    'Reload clears both close failure notices.');
+  }else{
+   const replies=[];
+   window.fetch=(url,options)=>{
+    if(options?.method==='POST' && new URLSearchParams(options.body).get('action')==='remove')
+     return new Promise(resolve=>replies.push(resolve));
+    return realFetch(url,options);
+   };
+   document.querySelector('#filter-show-working').click();
+   const row=number=>document.querySelector('[data-list-item][data-number="'+number+'"]');
+   for(const number of [1,2]){
+    row(number).querySelector('.list-toggle').click();
+    const button=()=>recordDetails(row(number))?.querySelector('[value="remove"]:enabled');
+    await until(button,'The Close item button did not appear.');
+    button().form.requestSubmit(button());
+    await until(()=>replies.length===number,'The close request did not start.');
+   }
+   replies[0](Response.json({reason:older},{status:400}));
+   await until(()=>notices().some(node=>node.textContent.includes(older)),'The first failure did not appear.');
+   replies[1](Response.json({reason:newer},{status:400}));
+   await until(()=>[1,2].every(number=>row(number)?.dataset.state==='Working' && !row(number).hidden),
+    'The refusals did not restore their rows.');
+   await until(()=>notices().some(node=>node.textContent.includes(newer)),'The second failure did not appear.');
+   const shown=notices().filter(node=>node.getClientRects().length).map(node=>node.textContent);
+   check(shown.length===2 && shown[0].includes(older) && shown[1].includes(newer),
+    'Both failures appear with the newer notice last. '+JSON.stringify(shown));
+   check(shown.some(text=>text.includes(older) && /\bItem 1\b/.test(text)),
+    'The first failure notice names Item 1.');
+   check(shown.some(text=>text.includes(newer) && /\bItem 2\b/.test(text)),
+    'The second failure notice names Item 2.');
+   sessionStorage.setItem(reloadKey,JSON.stringify(failures));
+   window.top.location.reload();
+   return;
+  }
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        self.assertEqual(firefox_probe_results(page.replace(b'</body>', probe.encode() + b'</body>')), [[]])
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_list_held_question_hides_the_item_and_failure_restores_it(self) -> None:
+    def test_list_held_question_previews_the_item_and_failure_restores_it(self) -> None:
         item = self.add("Ask about the first item", number=1)
         _ = self.add("Keep the second item visible", number=2)
         steps = r'''
@@ -10841,7 +11584,10 @@ document.body.append(result);
  const all=document.querySelector('[data-filter-row="show"] [data-filter-value="all"]');
  const order=()=>shown().map(item=>item.dataset.key).join();
  const before=order(),words=form.elements.words;
- const notice=form.querySelector('[data-send-status]'),text='Which check passed?';
+ const notice=()=>[...document.querySelectorAll('[data-send-undo] [role="alert"]')].find(node=>
+  node.getClientRects().length && node.textContent.includes('Item 1 · Ask about the first item') &&
+  node.textContent.endsWith('Not saved: The question failed. Your words were not sent.'));
+ const text='Which check passed?';
  const changed=async(test,message)=>{
   const end=performance.now()+4000;
   while(!test()){
@@ -10855,12 +11601,11 @@ document.body.append(result);
  await changed(toast,'The Undo toast did not show.');
  const message=toast().querySelector('span').textContent;
  check(message==='Saved.','The toast shows the usual saved message.');
- check(shown().length===1 && !row.getClientRects().length && all.dataset.filterCount==='1',
-  'The held question removes its item from the List and the chip count.');
+ check(order()===before && all.dataset.filterCount==='2' &&
+  row.querySelector('[data-studio-action-preview]')?.textContent==='Asking a question',
+  'The held question shows its new state and keeps the row and chip count.');
  toast().getAnimations()[0].finish();
- await changed(()=>notice.textContent==='Not saved: The question failed. Your words were not sent.',
-  'The row did not report the failure.');
- await changed(()=>row.getClientRects().length,'The failed question did not return.');
+ await changed(notice,'The page did not report the failure with the item name.');
  check(order()===before && recordIsOpen(row) && words.value===text && all.dataset.filterCount==='2',
   'Failure restores the open item, its draft, and the chip count.');
 '''
@@ -10873,7 +11618,9 @@ document.body.append(result);
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_list_refused_held_ask_shows_unsent_words_and_keeps_the_draft(self) -> None:
         self.browser_action_sequence(r'''
- const notice=form.querySelector('[data-send-status]');
+ const notice=()=>[...document.querySelectorAll('[data-send-undo] [role="alert"]')].find(node=>
+  node.getClientRects().length && node.textContent.includes('Item 1 · Test List action retries') &&
+  node.textContent.includes('Your words were not sent.'));
  const failure='the List token does not match this page';
  const draft='Which check passed?';
  const words=form.elements.words;
@@ -10895,9 +11642,7 @@ document.body.append(result);
  const toast=()=>document.querySelector('[data-send-undo]:has(button)');
  await changed(toast,'The Undo toast did not show.');
  toast().getAnimations()[0].finish();
- await changed(()=>notice.getClientRects().length && !notice.hidden,'The refusal did not appear.');
- check(notice.getClientRects().length && notice.textContent.includes('Your words were not sent.'),
-  'The open card shows that the words were not sent.');
+ await changed(notice,'The page did not show that the words were not sent.');
  check(recordIsOpen(row) && words.value===draft,'The open card keeps the words.');
 ''', window_size=(500, 900))
 
@@ -11108,10 +11853,11 @@ document.body.append(result);
  if(action==='question')
   check(!error.hidden && error.textContent==='Saved; the item could not refresh.',
    'The confirmed save reports a display error.');
- else
-  check((form.querySelector('[data-send-status]').textContent+
-   document.querySelector('[data-hidden-action-status]').textContent).includes('Save not confirmed: Fixture lost response'),
+ else{
+  const notices=[...document.querySelectorAll('[role="alert"]')];
+  check(notices.some(node=>node.textContent.includes('Save not confirmed: Fixture lost response')),
    'The closing save stays unconfirmed.');
+ }
  check(!form.dataset.sending && followUps>0,'The timeout releases the save and lets a List refresh start.');
 '''
         for action in ("question", "park", "remove"):
@@ -12116,8 +12862,8 @@ window.fetch=async(_path,options={})=>{
   'The text box names dwight.');
  words.value='Check this result.';words.dispatchEvent(new Event('input'));
  const tell=submit('tell',current);
- check(holds.length===2 && holds[0]===null && holds[1]==='1',
-  'With Undo off, Mark read sends directly and Tell requests a hold.');
+ check(holds.length===2 && holds.every(header=>header==='1'),
+  'Mark read and Tell request a hold even when the Undo time is zero.');
  check(tell.id===signed.request.value && tell.id.endsWith('~'+RECIPIENT_ID) && tell.token===signed.token.value,
   'Tell uses the request and token for dwight.');
  finishPost({unread:'false'});await flush();

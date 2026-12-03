@@ -29,7 +29,6 @@ from scripts.review_links import review_items, review_page, search_fold
 from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, firefox_probe_results
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.browser_test_support import newer_script_reload_results
-from scripts.review_links.test_record_table import save_notice_failures
 from scripts.review_links.test_review_page import CONTROL_SAVE_TIMEOUT, EXPIRE_SAVE
 from scripts.review_links.list_page_test_support import (ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW,
                                                          LAYOUT_PROOF_FONT, REVIEW_CARD_CONFLICT_CHECK,
@@ -549,12 +548,18 @@ class ListPageFirefoxTests(ListPageFixture):
  const failures=[],serverFetch=window.fetch.bind(window),lostReply=LOST_REPLY;
  const row=document.querySelector('[data-list-item]'),toggle=row.querySelector('.list-toggle');
  const form=()=>recordDetails(row).querySelector('[data-feedback-form]');
- let post,finishPost,failSnapshot,reads=0,posts=0;
+ let post,hold,finishPost,failSnapshot,reads=0,posts=0;
  window.fetch=(url,options)=>{
   if(url==='/results') return serverFetch(url,options);
   if(options?.method==='POST'){
    posts++;
-   post=options.body;
+   const id=new Headers(options.headers).get('X-Undo-Request');
+   if(lostReply && posts===2){
+    if(!hold || id!==hold || options.body.toString()!==post.toString())
+     failures.push('The transport retry keeps the Close run request and hold ID.');
+    return Promise.reject(new Error('The Remove retry reply was lost.'));
+   }
+   post=options.body;hold=id;
    return new Promise((resolve,reject)=>{
     finishPost=()=>lostReply ? reject(new Error('The Remove reply was lost.')) :
      resolve(Response.json({state:'saved',delivery_pending:false,detail_unavailable:true}));
@@ -596,7 +601,8 @@ class ListPageFirefoxTests(ListPageFixture):
   }
   finishPost();
   await studioUntil(()=>failSnapshot,'Remove requests a snapshot.');
-  if(reads!==1 || posts!==1) failures.push('Remove reads the item once without sending again.');
+  if(reads!==1 || posts!==(lostReply ? 2 : 1))
+   failures.push('Close run reads the item once after the expected transport requests.');
   const checkSaved=()=>{
    if(row.dataset.state!=='Closed') failures.push('Readback shows the last run as Closed.');
    if(lostReply){
@@ -1064,6 +1070,7 @@ class ListPageFirefoxTests(ListPageFixture):
         list_place = studio_page.PAGE_PATH + '#' + urlencode({"show": "working", "item": f"{MORTY.id}/{item.id}"})
         review_place = review_page.PAGE_PATH + '#' + urlencode({"show": "Done", "type": "question", "q": "keep"})
         destination = "/proof" + console.place_query("studio", list_place) + "&" + urlencode({"at.review": review_place})
+        conflict_check = REVIEW_CARD_CONFLICT_CHECK.replace('[value="works"]', '[value="validate"]')
         probe = r'''<script>
 const failures=[],check=(ok,text)=>{if(!ok) failures.push(text);};
 const params=new URLSearchParams(location.search);
@@ -1353,8 +1360,8 @@ async function inspect(){
    return fetchList(url,options);
   };
   savedWindow.fetch=(_url,options)=>Promise.resolve(savedWindow.Response.json({
-   answer:'works',words_saved:Boolean(options.body.get('feedback').trim()),detail_unavailable:true}));
-  savedForm.requestSubmit(savedForm.querySelector('[value=works]'));
+   answer:'saved',words_saved:Boolean(options.body.get('feedback').trim()),detail_unavailable:true}));
+  savedForm.requestSubmit(savedForm.querySelector('[value=validate]'));
   await reading;
   check(!dialog.open && doc.activeElement===link('sdlc/C1'),
    'The card stays closed and returns focus during the List refresh.');
@@ -1451,6 +1458,8 @@ async function inspect(){
   check(status()==='Not saved: The test save failed.','The failure remains visible.');
   check(sendReads===1 && formInCard().elements.feedback.value===words,'Failure restores the card and its words.');
   await checkReviewCardConflict(card,'short',check,advance);
+  check(JSON.stringify(fades)===JSON.stringify([['ARTICLE',180],['ARTICLE',260]]),
+   'Show updates uses the configured card fade durations: '+JSON.stringify(fades)+'.');
   delayRefresh=true;
  }
  const before=row(),listBefore=doc.querySelector('[data-list]');
@@ -1468,26 +1477,26 @@ async function inspect(){
   observer.observe(doc.body,{childList:true,subtree:true,attributes:true,attributeFilter:['open']});
  });
  submit('works');
- check(!dialog.open,'The verdict closes the dialog at Send.');
+ const pending=card.querySelector('[data-pending-verdict="works"]');
+ check(dialog.open && pending?.getClientRects().length,'Works appears in the open card at Send.');
  if(!phone){
   await changed(sendingFrame,()=>!sendingFrame.hasAttribute('data-saving'),'the verdict is saved');
   check(status()==='' && !card.querySelector('[data-send-status]'),'The verdict shows no status text.');
   await animationFrames(win);
-  check(!dialog.open && listReads===0 && row()===before,'The Review refresh waits for the pending List action.');
+  check(listReads===0 && row()===before,'The Review refresh waits for the pending List action.');
   releaseList(new win.Response(JSON.stringify({reason:'The test List action was refused.'}),{status:400}));
   await changed(doc.body,()=>!win.recordDetails(row()).querySelector('textarea[name="words"]').form.dataset.sending,
    'the refused List action ends');
-  check(listReads===1 && !dialog.open && button('works').disabled,
+  check(listReads===1 && button('works').disabled,
    'A refused List action starts one refresh and keeps the saved form disabled.');
   submit('works');
   check(reviewPosts===4,'The saving form sends no second POST during the refresh.');
   releaseRefresh();
  }
  await refreshed;
+ check(!dialog.open,'The dialog closes after the confirmed save refreshes the List.');
  if(!phone) check(doc.querySelector('[data-review-refresh-error]').hidden,
   'A good refresh clears the previous error.');
- if(!phone) check(JSON.stringify(fades)===JSON.stringify([['ARTICLE',180],['ARTICLE',260]]),
-  'Show updates uses the configured card fade durations.');
  check(doc.querySelector('[data-list]')!==listBefore && row()===before &&
   row().querySelector('[data-label="State"]').textContent.includes('Reviews done'),
   'The refresh displays the saved verdict.');
@@ -1505,9 +1514,9 @@ const inspectPage=()=>{void inspect().catch(error=>{failures.push(String(error))
 if(direct) inspectPage();
 else listFrame.addEventListener('load',inspectPage,{once:true});
 if(direct || shot){const image=new Image();image.hidden=true;image.src='/complete';document.body.append(image);}
-</script>'''.replace('WAITING_KEY', json.dumps(waiting_key)).replace('CONFLICT_CHECK', REVIEW_CARD_CONFLICT_CHECK).replace(
+</script>'''.replace('WAITING_KEY', json.dumps(waiting_key)).replace('CONFLICT_CHECK', conflict_check).replace(
             'REVIEW_TITLE', json.dumps(title)).replace('TALL_TITLE', json.dumps("\n".join(tall_title)))
-        standalone_probe = '<script>' + REVIEW_CARD_CONFLICT_CHECK + r'''
+        standalone_probe = '<script>' + conflict_check + r'''
 (async()=>{
  const failures=[];
  try{
@@ -2157,11 +2166,56 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_clears_the_list_save_notice(self) -> None:
-        for number in range(1, 9):
-            _ = self.add(f"List item {number}", number=number)
-        with patch.object(list_page, "counts_strip", return_value=""):
-            page = self.render_card_fixture(self.root / "reviews")
-        self.assertEqual(save_notice_failures(page, 'remove'), [[]])
+        _ = self.add("Check the close notice", number=1)
+        page = self.render_card_fixture(self.root / "reviews", include_counts=False)
+        probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
+(async()=>{
+ const {realFetch,until}=fixtureUndo(),failures=[];
+ const check=(ok,message)=>{if(!ok) failures.push(message);};
+ const message='The close could not be saved.';
+ let finish,posts=0;
+ window.fetch=(url,options)=>{
+  if(options?.method==='POST' && new URLSearchParams(options.body).get('action')==='remove'){
+   posts++;
+   return new Promise(resolve=>{finish=resolve;});
+  }
+  return realFetch(url,options);
+ };
+ try{
+  document.querySelector('#filter-show-working').click();
+  const row=document.querySelector('[data-list-item][data-number="1"]');
+  row.querySelector('.list-toggle').click();
+  const form=()=>recordDetails(row).querySelector('[data-feedback-form]');
+  const close=()=>form()?.querySelector('[value="remove"]:enabled');
+  const notice=()=>[...window.top.document.querySelectorAll('[role="alert"]')].find(node=>
+   node.getClientRects().length && node.textContent.includes(message));
+  const submit=async()=>{
+   finish=undefined;
+   form().requestSubmit(close());
+   check(!row.hidden && row.dataset.state==='Closed' && row.querySelector('.list-state').textContent.trim()==='Closed',
+    'Close item shows Closed before the save reply.');
+   await until(()=>finish,'The close request did not start.');
+  };
+  await until(close,'The Close item button did not appear.');
+  await submit();
+  finish(Response.json({reason:message},{status:400}));
+  await until(notice,'The refusal did not show a page notice.');
+  check(!document.querySelector('dialog[open]'),'The refusal opens no dialog.');
+  await until(()=>!row.hidden && row.dataset.state==='Working' && close(),'The refusal did not restore the row.');
+  const fade=notice()?.closest('[data-send-undo]')?.getAnimations().find(animation=>
+   Number(animation.effect.getKeyframes().at(-1).opacity)===0);
+  check(fade,'The page notice fades.');
+  fade?.finish();
+  await until(()=>!notice(),'The page notice did not clear after the fade.');
+  await submit();
+  finish(Response.json({state:'sent',item_state:'Closed',unread:'false',delivery_pending:false}));
+  await until(()=>row.hidden || !row.isConnected,'The confirmed close did not leave Working.');
+  check(posts===2 && !notice(),'The successful retry leaves no failure notice.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        self.assertEqual(self.firefox_probe(page.replace(b'</body>', probe.encode() + b'</body>')), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_undo_restores_park_mark_read_and_remove(self) -> None:
@@ -2182,6 +2236,8 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
   const order=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(item=>item.dataset.key).join(',');
   const state=()=>JSON.stringify([row.dataset.state,row.dataset.parked,row.dataset.unread,JSON.parse(row.dataset.sortValues)]);
   const before=order(),original=state();
+  const labels={park:'Parked','park-until-delivered':'Parked until delivery',read:'Marked read'};
+  const preview=()=>row.querySelector('[data-studio-action-preview]');
   form.elements.words.value='Keep this draft.';
   for(const action of ['park','park-until-delivered','read','remove']){
    if(action.startsWith('park')){
@@ -2189,19 +2245,22 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
     form.elements.until.value='2026-12-03';
    }
    form.querySelector('[value="'+action+'"]').click();
-   check(row.hidden,action+' hides the row at once.');
    if(action==='remove'){
+    check(!row.hidden && row.dataset.state==='Closed','Close item shows Closed during Undo.');
     const toast=()=>window.top.document.querySelector('[data-send-undo]');
     await until(()=>toast()?.querySelector('button'),'Remove did not show the Undo toast.');
     check(!document.querySelector('dialog[open]'),'Remove opens no confirmation window.');
     check(toast().getAnimations().some(animation=>animation.effect.getKeyframes().at(-1).opacity==='0'),
      'The Remove toast fades.');
-   }
+   }else check(!row.hidden && row.getClientRects().length && order()===before &&
+    preview()?.getClientRects().length && preview().textContent===labels[action],
+    action+' shows the new state in the same row at the press.');
    await undo();
    await until(()=>!row.hidden && recordIsOpen(row) &&
     form.querySelector('[value="read"]:enabled'),action+' did not restore the open row.');
    check(order()===before,action+' restores the row order.');
    check(state()===original,action+' restores the row state.');
+   check(!preview(),action+' clears the preview after Undo.');
    check(form.elements.words.value==='Keep this draft.',action+' keeps the draft.');
    await until(()=>!document.querySelector('[data-record-motion]'),'The return animation did not finish.');
   }
@@ -2227,11 +2286,14 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
   const row=document.querySelector('[data-list-item][data-number="1"]'),parking=row.dataset.parked;
   row.querySelector('.list-toggle').click();
   const button=recordDetails(row).querySelector('[value=unpark]');
+  const preview=()=>row.querySelector('[data-studio-action-preview]');
   button.click();
-  if(!row.hidden) failures.push('Unpark hides the row at once.');
+  if(row.hidden || !row.getClientRects().length || !preview()?.getClientRects().length ||
+     preview().textContent!=='Unparked') failures.push('Unpark shows Unparked in the same visible row.');
   await undo();
   await until(()=>!row.hidden && recordIsOpen(row) && !button.disabled,'Undo did not restore the parked row.');
   if(!parking || row.dataset.parked!==parking || button.hidden) failures.push('Undo keeps the original parking time.');
+  if(preview()) failures.push('Undo clears the Unparked preview.');
   if(posts.map(post=>post.get('action')).join()!=='unpark') failures.push('Unpark creates one hold.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -2251,16 +2313,19 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
  try{
   const row=document.querySelector('[data-list-item][data-number="1"]'),parking=row.dataset.parked;
   const key=row.dataset.key,linked=document.querySelector('[data-linked-item]');
+  const linkedKey=()=>new URLSearchParams(location.hash.slice(1)).get('item');
   location.hash=new URLSearchParams({show:'working',item:key,reveal:'1'});
   await until(()=>!linked.hidden && linked.contains(row) && recordIsOpen(row),'The link did not open the parked row.');
   const button=recordDetails(row).querySelector('[value=unpark]');
+  const preview=()=>row.querySelector('[data-studio-action-preview]');
   button.click();
-  if(!row.hidden || history.state.recordTable.linkedItem) failures.push('Held Unpark hides the row and releases the link.');
-  await until(()=>linked.hidden,'The linked section did not hide.');
+  if(linked.hidden || !linked.contains(row) || row.hidden || linkedKey()!==key ||
+     !preview()?.getClientRects().length || preview().textContent!=='Unparked')
+   failures.push('Held Unpark shows Unparked in the open linked row.');
   await undo();
-  await until(()=>!linked.hidden && linked.contains(row) && !row.hidden && recordIsOpen(row),
+  await until(()=>!linked.hidden && linked.contains(row) && !row.hidden && recordIsOpen(row) && !preview(),
    'Undo did not restore the linked row.');
-  if(history.state.recordTable.linkedItem!==key || row.dataset.parked!==parking)
+  if(linkedKey()!==key || row.dataset.parked!==parking)
    failures.push('Undo keeps the link and the original parking time.');
   if(posts.length!==1 || posts[0].get('action')!=='unpark') failures.push('Unpark creates one hold.');
  }catch(error){failures.push(String(error));}
@@ -2490,9 +2555,11 @@ const act=async (action,words='')=>{
   observer=new win.MutationObserver(()=>{if(!form.dataset.sending) resolve();});
   observer.observe(form,{attributeFilter:['data-sending']});
  });
- win.fetch=(url,options)=>options?.method==='POST'
-  ? (post=fetch(url,options))
-  : Promise.resolve(new win.Response('',{status:503}));
+ win.fetch=(url,options)=>{
+  if(options?.method==='POST') return (post=fetch(url,options));
+  if(new URL(url,win.location.href).pathname.startsWith('/send-hold/')) return fetch(url,options);
+  return Promise.resolve(new win.Response('',{status:503}));
+ };
  try{
   input.value=words;input.dispatchEvent(new win.Event('input'));
   form.querySelector('[value="'+action+'"]').click();
@@ -2829,7 +2896,7 @@ async function pressWithWords(number,words,count,press){
  await until(()=>detail(number)?.querySelector('textarea[name=words]'),'Load the words field.');
  draft(number,words);
  press(detail(number));
- await until(()=>[...frame.contentDocument.querySelectorAll('[role=status]')]
+ await until(()=>[...frame.contentDocument.querySelectorAll('[role=status]'),...document.querySelectorAll('[role=alert]')]
   .some(status=>status.textContent.includes('The sender has not confirmed delivery.')),'Wait for the delivery status.');
  await until(()=>{openIfClosed(number);return retries(number).length===count;},'Show the pending retries.');
 }

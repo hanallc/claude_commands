@@ -58,7 +58,6 @@ from scripts.review_links.browser_test_support import (
     FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, newer_script_reload_results,
     shared_firefox,
 )
-from scripts.review_links.test_record_table import save_notice_failures
 from scripts.review_links.test_review_submissions import PNG
 from scripts.statusline import counts_row
 
@@ -308,9 +307,10 @@ SAVE_STAGE_MARKS = {
     'const pendingSaves=new Map(),recovering=new Map();':
         'const pendingSaves=new Map(),recovering=new Map();'
         + 'window.fixtureSavePage=()=>({saves:pendingSaves.size,rowMotion:view.hasActiveRowAnimations});',
-    'await saved(result);': "traceFixtureSave('saved start');await saved(result);traceFixtureSave('saved end');",
-    'await finished(conflict);':
-        "traceFixtureSave('finished start');await finished(conflict);traceFixtureSave('finished end');",
+    'await saved(result,sendFailure);':
+        "traceFixtureSave('saved start');await saved(result,sendFailure);traceFixtureSave('saved end');",
+    'await finished(conflict && !verdict);':
+        "traceFixtureSave('finished start');await finished(conflict && !verdict);traceFixtureSave('finished end');",
     "if(outcome==='later') await afterRowAnimations(applySaved);":
         "if(outcome==='later'){traceFixtureSave('later wait');await afterRowAnimations(applySaved);"
         + "traceFixtureSave('later applied');}",
@@ -1204,6 +1204,41 @@ window.fetch=(url,options)=>{
  """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_pending_review_delivery_retry_warns_after_the_draft_changes(self) -> None:
+        self.check_not_saved_list(r"""
+ const fixtureFetch=window.fetch;
+ const firstFailure='Delivery failed: The first relay is offline.';
+ const retryFailure='Delivery failed: The retry relay is offline.';
+ let retryBody;
+ window.fetch=(url,options)=>{
+  if(url!==reviewDeliveryRetryPath) return fixtureFetch(url,options);
+  retryBody=new URLSearchParams(options.body);
+  return Promise.resolve(Response.json({outcome:'pending'},{status:202}));
+ };
+ form.requestSubmit(form.querySelector('[value="read"]'));
+ await until(()=>requests.length===1,'The original Review action did not start.');
+ requests[0](Response.json({answer:'feedback sent',words_saved:true,send_failure:firstFailure,retry_delivery:true}));
+ await until(()=>filings.length===1,'The original delivery failure did not start a receipt read.');
+ const original=filings[0].body.get('failure_attempt');
+ filings[0].respond(Response.json({outcome:'saved',words_saved:true,send_failure:firstFailure,retry_delivery:true}));
+ await until(()=>!reviewSaveReports.active && entry(key)?.querySelector('button'),'Review did not offer a delivery retry.');
+ draftButton.click();
+ entry(key).querySelector('button').click();
+ await until(()=>retryBody && filings.length===2,'The pending retry did not start a receipt read.');
+ check(retryBody.get('failure_attempt')===original && filings[1].body.get('failure_attempt')===original,
+  'Retry and receipt use the original attempt ID.');
+ const newer='Keep the words edited while delivery retries.';
+ form.elements.feedback.value=newer;
+ form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+ filings[1].respond(Response.json({outcome:'saved',words_saved:true,send_failure:retryFailure,retry_delivery:true}));
+ await until(()=>!reviewSaveReports.active,'The final receipt did not finish.');
+ check([...top.document.querySelectorAll('[data-send-undo] [role="alert"]')].some(node=>
+  node.getClientRects().length && node.textContent===key+' — '+retryFailure),
+  'The page shows the original retry warning after the draft changes.');
+ check(form.elements.feedback.value===newer,'The final receipt keeps the edited words.');
+ """)
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_review_bug_filing_retries_after_503_and_a_network_error(self) -> None:
         self.check_not_saved_list(r"""
   const fixtureFetch=window.fetch,realTimeout=window.setTimeout,reports=[];
@@ -1506,9 +1541,11 @@ function installCardTransport(view){
   form.elements.feedback.value=words;
   form.elements.feedback.dispatchEvent(new card.contentWindow.Event('input',{bubbles:true}));
   form.requestSubmit(form.querySelector('[value="works"]'));
-  await until(()=>reports.length && !card.hasAttribute('data-saving') &&
-   card.contentDocument.querySelector('[data-review-card-notice]').textContent.includes('The save outcome is not known yet.'),
+  const notices=()=>[...window.top.document.querySelectorAll('[role="alert"]')];
+  await until(()=>notices().some(node=>
+   node.getClientRects().length && node.textContent.includes('The save outcome is not known yet.')),
    'The linked save failure did not show.');
+  await until(()=>reports.length && !card.hasAttribute('data-saving'),'The linked save failure was not reported.');
   card.reviewDraft.release();
   card.remove();
   const count=reports.length;
@@ -1653,7 +1690,7 @@ function installCardTransport(view){
   draftButton.click();
   check(entry(key).querySelector('p').textContent==='Not saved.',
    'The list entry starts without a Bug.');
-  otherForm.requestSubmit(otherForm.querySelector('[value="works"]'));
+  otherForm.requestSubmit(otherForm.querySelector('[value="validate"]'));
   const clip=content.querySelector('[data-record-motion-key="'+CSS.escape(other.dataset.key)+'"] .record-motion-clip');
   const fade=clip?.getAnimations()[0];
   if(!fade) throw new Error('The other card did not start to fade.');
@@ -4563,9 +4600,9 @@ function installCardTransport(view){
   await until(()=>!row('page-owner/C4') && !stale.dataset.sending &&
    document.querySelector('[data-review]').dataset.version!==conflictVersion,
    'the refreshed view without the completed row',stale);
-  const conflictNotice=document.querySelector('[data-hidden-action-status]');
-  check(document.querySelector('[data-review]').dataset.show==='open' &&
-   !conflictNotice.hidden && conflictNotice.textContent.includes('This item is already Done.'),
+  const conflictNotice=[...window.top.document.querySelectorAll('[role="alert"]')].find(node=>
+   node.textContent.includes('This item is already Done.'));
+  check(document.querySelector('[data-review]').dataset.show==='open' && conflictNotice?.getClientRects().length,
    'F015: HTTP 409 keeps the reason when the completed item leaves Review.');
   await open(DRAFT_KEY);
   conflict='/revise-conflict';
@@ -4826,14 +4863,14 @@ STEPS
   if(target===url){reads++;return Promise.resolve(fresh());}
   throw new Error('Unexpected request '+target);
  };
- original.requestSubmit(original.querySelector('[value="works"]'));
- await until(()=>!show.hidden && !original.dataset.sending,'Show updates',doc.body);
+ original.requestSubmit(original.querySelector('[value="validate"]'));
+ await until(()=>!show.hidden && !original.dataset.sending,'Show updates',doc.body,8000);
  refresh();
  await frames();
  if(reads!==1 || form()!==original || show.hidden)
   throw new Error('The refresh replaced the form while Show updates was pending.');
  show.click();
- await until(()=>show.hidden,'the accepted revision',doc.body);
+ await until(()=>show.hidden,'the accepted revision',doc.body,8000);
  check(revision()==='fresh-revision','Show updates applies the replacement.');
 """)
 
@@ -11268,12 +11305,123 @@ window.fetch=async(url)=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_clears_the_review_save_notice(self) -> None:
-        fixture = self.fixture
-        _ = change_review.append_rows(fixture.review_list, pictured_changes([
-            change_review.Visible(f'Change {number}', 'Read the diff', 'Check the result')
-            for number in range(4, 9)
-        ]), datetime.now(user_zone()).date(), '', fixture.production, record=staff.snapshot())
-        self.assertEqual(save_notice_failures(browser_markup(self.root).encode(), 'works'), [[]])
+        _ = change_review.append_rows(self.fixture.review_list, pictured_changes([
+            change_review.Visible('Check the verdict', 'Read the diff', 'Check the result')
+        ]), datetime.now(user_zone()).date(), '', self.fixture.production, record=staff.snapshot())
+        markup = browser_markup(self.root)
+        probe = r'''<script>
+(async()=>{
+ const failures=[],actual=window.fetch.bind(window),hold='a'.repeat(24);
+ const check=(ok,message)=>{if(!ok) failures.push(message);};
+ const until=async(test,message)=>{
+  const end=performance.now()+8000;
+  while(!test()){
+   if(performance.now()>end) throw new Error(message);
+   await nextFrame();
+  }
+ };
+ const scenario=SCENARIO,host=window.top.document;
+ const posts=new Map();
+ let finish,undo=0,reads=0;
+ window.fetch=(url,options)=>{
+  const path=new URL(url,location.href).pathname;
+  if(path.endsWith('/undo')){undo++;return Promise.resolve(Response.json({outcome:'undone'}));}
+  if(path.endsWith('/send-hold/'+hold)){
+   reads++;
+   return new Promise(resolve=>{finish=resolve;});
+  }
+  if(options?.method==='POST'){
+   const data=new URLSearchParams(options.body);
+   if(data.get('outcome')==='works') return new Promise(resolve=>posts.set(data.get('row'),resolve));
+  }
+  return actual(url,options);
+ };
+ try{
+  document.querySelector('#filter-show-all').click();
+  const key=document.querySelector('[data-list-item][data-type="change"]').dataset.key;
+  const row=()=>document.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
+  row().querySelector('.list-toggle').click();
+  const form=await readyReviewCard(row());
+  const submit=()=>form.requestSubmit(form.querySelector('[value="works"]'));
+  const verdict=()=>recordDetails(row())?.querySelector('[data-pending-verdict="works"]');
+  const shown=()=>verdict()?.firstChild?.textContent==='Verdict: Works' && verdict().getClientRects().length>0;
+  const toast=()=>verdict()?.querySelector('[data-send-undo] button');
+  const visibleMessage=(message,root=document)=>[...root.querySelectorAll('[role="status"],[role="alert"]')].find(node=>
+   node.getClientRects().length && Number(node.ownerDocument.defaultView.getComputedStyle(node).opacity)>0 &&
+   node.textContent.includes(message));
+  const other=document.querySelector('[data-list-item][data-type="change"]:not([data-key="'+CSS.escape(key)+'"])');
+  const saved={answer:'saved',words_saved:true,state:'Done'};
+  submit();
+  check(shown(),'Review shows Works before the first request gets a reply.');
+  await until(()=>posts.has(key),'Works did not start a request.');
+  if(scenario==='older failure'){
+   other.querySelector('.list-toggle').click();
+   const newer=await readyReviewCard(other);
+   newer.requestSubmit(newer.querySelector('[value="works"]'));
+   await until(()=>posts.has(other.dataset.key),'The newer save did not start.');
+   posts.get(other.dataset.key)(Response.json(saved));
+   await until(()=>!newer.dataset.sending && !other.isConnected,'The newer save did not settle.');
+   posts.get(key)(Response.json({reason:'The older verdict save failed.'},{status:400}));
+   await until(()=>!form.dataset.sending,'The older save did not settle.');
+   await nextFrame(2);
+   check(!visibleMessage('The older verdict save failed.',host),
+    'An older failure adds no page notice after a newer success.');
+   row().querySelector('.list-toggle').click();
+   await readyReviewCard(row());
+   check(visibleMessage('The older verdict save failed.')?.closest('[data-review-form]')?.elements.row.value===key,
+    'The older failure stays on its own card.');
+   await actual('/results',{method:'POST',body:JSON.stringify(failures)});
+   return;
+  }
+  const undoEnabled=scenario.startsWith('undo');
+  posts.get(key)(Response.json({hold,seconds:undoEnabled ? 30 : 0},{status:202,headers:{'X-Send-Hold':'held'}}));
+  if(undoEnabled){
+   await until(toast,'Undo did not show.');
+   check(shown() && !reads,'Review shows Works during Undo before reading the save result.');
+   if(scenario==='undo after switch'){
+    other.querySelector('.list-toggle').click();
+    check(!shown(),'Opening another card hides the inline verdict.');
+    const buttons=()=>[...host.querySelectorAll('[data-send-undo-stack] button')].filter(node=>
+     node.getAttribute('aria-label')==='Undo '+key && node.getClientRects().length);
+    await until(()=>buttons().length===1,'One page Undo button must stay visible for the hold.');
+    buttons()[0].click();
+    await until(()=>!form.dataset.sending,'Undo did not finish after the switch.');
+    if(!recordIsOpen(row())) row().querySelector('.list-toggle').click();
+   }else toast().click();
+  }else{
+   await until(()=>finish,'The save result was not requested.');
+   check(shown(),'Review still shows Works before the save result.');
+   if(scenario==='delivery failure'){
+    finish(Response.json({...saved,delivery_pending:true}));
+    await until(()=>reads>=2,'Review stopped reading while delivery was pending.');
+    const message='Delivery failed: The owner is offline.';
+    finish(Response.json({...saved,delivery_pending:false,send_failure:message}));
+    await until(()=>visibleMessage(message,host),'Review did not show the later delivery failure.');
+    check(!row(),'Review removes the saved card after the delivery fails.');
+    await actual('/results',{method:'POST',body:JSON.stringify(failures)});
+    return;
+   }
+   finish(Response.json({reason:'The verdict save failed.'},{status:400}));
+  }
+  const assertRestored=()=>recordDetails(row())?.querySelector('[value="works"]:enabled');
+  await until(assertRestored,'Review did not restore the Works button.');
+  check(!shown(),'The local verdict is removed.');
+  if(undoEnabled) check(undo===1 && reads===0,'Undo cancels the held save before its result is requested.');
+  else{
+   const notice=()=>visibleMessage('The verdict save failed.') || visibleMessage('The verdict save failed.',host);
+   await until(notice,'Review did not show the save failure.');
+   check(!document.querySelector('dialog[open]'),'Review opens no dialog for the save failure.');
+   await until(()=>!notice(),'The save failure message did not fade.');
+  }
+ }catch(error){failures.push(String(error));}
+ window.fetch=actual;
+ await actual('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>'''
+        for scenario in ('save failure', 'undo inline', 'undo after switch', 'delivery failure', 'older failure'):
+            with self.subTest(scenario=scenario):
+                script = probe.replace('SCENARIO', json.dumps(scenario))
+                self.assertEqual(self.firefox_probe_results(markup.replace('</body>', script + '</body>').encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_card_actions_fade_and_slide(self) -> None:
@@ -11302,8 +11450,14 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
    form.querySelector('[data-later-toggle]').click();
    form.querySelector('[data-later-preset="soon"]').click();
   }else form.requestSubmit(form.querySelector('button[value="'+action+'"]'));
-  if(action==='question' || action==='feedback'){
+  if(action==='question' || action==='feedback' || ['works','not works'].includes(action)){
    check(posts[0]===action && row.isConnected && recordIsOpen(row),'The action posts and keeps the row open for the reply.');
+   if(['works','not works'].includes(action)){
+    const verdict=recordDetails(row).querySelector('[data-pending-verdict]');
+    check(verdict?.dataset.pendingVerdict===action && verdict.getClientRects().length,
+     'The verdict is visible before the save replies.');
+    check(!document.querySelector('[data-record-motion]'),'The verdict does not start a departure during the save.');
+   }
    await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
    return;
   }
@@ -11362,7 +11516,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  const following=top(next);
  check(near(top(row),before) && following>before+recordDetails(row).getBoundingClientRect().height,
   'The row opens below its summary and leaves the summary in place.');
- send(form);
+ send(form,'validate');
  const clip=copy(panel);
  check(clip && near(top(clip),before),'The summary copy starts at the original position.');
  check(next.isConnected && near(top(next),following),'The visible next card keeps its position.');
@@ -11392,7 +11546,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
   const last=rows().at(-1),lastForm=await openCard(last);
   lastForm.elements.feedback.value=words;
   scrollTo(0,document.scrollingElement.scrollHeight);await nextFrame(2);
-  send(lastForm);
+  send(lastForm,'validate');
   const key=motionKey(last),clip=copy(key),exit=clip.getAnimations()[0];
   scrollTo(0,document.scrollingElement.scrollHeight);await nextFrame(2);
   const bottom=scrollY,position=top(clip);
@@ -11486,7 +11640,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  form.requestSubmit(form.querySelector('[value="'+action.outcome+'"]'));
  const clip=copy(motionKey(row));
  const motion=clip?.getAnimations()[0];
- const staysOpen=['feedback','question'].includes(action.outcome);
+ const staysOpen=['feedback','question','works','not works'].includes(action.outcome);
  if(!posts.has(row.dataset.key) || (staysOpen ? !recordIsOpen(row) : !motion))
   throw new Error('The save did not start with the expected row state.');
  posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'saved',words_saved:Boolean(form.elements.feedback.value.trim()),state:action.state,later:0})});
@@ -11927,7 +12081,7 @@ window.fetch=async(url,options)=>{
         probe = r"""<script>
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
- const host=window.top.document,words='Keep these words.';
+ const words='Keep these words.';
  let sentTo='';
  const until=async(test,label)=>{
   const end=performance.now()+8000;
@@ -11947,15 +12101,17 @@ window.fetch=async(url,options)=>{
   form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   const works=form.querySelector('[value="works"]');
   form.requestSubmit(works);
-  await until(()=>host.querySelector('[data-send-undo] button'),'The Undo toast did not show.');
-  sentTo=host.querySelector('[data-send-undo] span').textContent;
+  const pending=()=>recordDetails(row())?.querySelector('[data-pending-verdict="works"]');
+  const toast=()=>pending()?.querySelector('[data-send-undo]');
+  await until(()=>toast()?.querySelector('button'),'Undo did not show beside Works.');
+  sentTo=toast().querySelector('span').textContent;
   check(sentTo==='Sent to page-owner and builder-unit.',
         'The toast names every receiver of the verdict with words.');
   const receiver=works.getAttribute('aria-label')?.replace(/^Works, /,'');
-  check(host.querySelector('[data-send-undo] span').textContent==='Sent to '+receiver+'.',
+  check(toast().querySelector('span').textContent==='Sent to '+receiver+'.',
         'The Works button and toast name the same receivers.');
-  check(!row()?.getClientRects().length,'The verdict card is gone when the Undo toast shows.');
-  host.querySelector('[data-send-undo] button').click();
+  check(pending()?.getClientRects().length,'Works stays visible during the hold.');
+  toast().querySelector('button').click();
   const cardForm=()=>row()?.isConnected && !row().hidden ? recordDetails(row())?.querySelector('[data-review-form]') : null;
   const undone=()=>cardForm()?.querySelector('[data-send-status]').textContent==='Undone. Edit and send again.';
   await until(()=>undone() || (row()?.isConnected && !row().hidden && !cardForm()),'Undo did not return the item.');
@@ -12040,9 +12196,9 @@ window.fetch=async(url,options)=>{
     def test_browser_refused_card_reverses_above_the_next_departing_card(self) -> None:
         self.check_card_motion(browser_markup(self.root), r"""
  const [first,second,next]=rows(),firstPanel=motionKey(first),secondPanel=motionKey(second);
- const firstForm=await openCard(first);send(firstForm);
+ const firstForm=await openCard(first);send(firstForm,'validate');
  const firstClip=copy(firstPanel);halfway(firstClip.getAnimations()[0]);
- const secondForm=await openCard(second);send(secondForm);
+ const secondForm=await openCard(second);send(secondForm,'validate');
  const secondClip=copy(secondPanel);halfway(secondClip.getAnimations()[0]);
  const height=firstClip.getBoundingClientRect().height,opacity=Number(getComputedStyle(firstClip).opacity);
  const following=top(next);
@@ -12063,10 +12219,10 @@ window.fetch=async(url,options)=>{
         self.check_card_motion(browser_markup(self.root), r"""
  const [first,second]=rows(),firstPanel=motionKey(first),secondPanel=motionKey(second);
  const firstKey=first.dataset.key;
- send(await openCard(first));
+ send(await openCard(first),'validate');
  const firstExit=copy(firstPanel).getAnimations()[0];
  halfway(firstExit);
- send(await openCard(second));
+ send(await openCard(second),'validate');
  const secondClip=copy(secondPanel),secondExit=secondClip.getAnimations()[0];
  halfway(secondExit);
  posts.get(firstKey)({headers:new Headers(),ok:false,json:async()=>({reason:'Try again.'})});
@@ -12122,20 +12278,18 @@ window.fetch=async(url,options)=>{
  const [first,row,next]=rows(),panel=motionKey(row);
  check([first,row,next].every(node=>node.dataset.state==='Open'),'Three open cards are sorted by State.');
  send(await openCard(row));
- const clip=copy(panel),exit=clip.getAnimations()[0];
- halfway(exit);
- const position=top(clip),following=top(next);
- check(top(first)<position && position<following,'The departing card starts between its neighbors.');
+ const position=top(row),following=top(next);
+ check(row.isConnected && !copy(panel) && top(first)<position && position<following,
+  'The row stays between its neighbors while the verdict saves.');
  posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'works',words_saved:true,state:'Done',later:0})});
  await nextFrame(2);
- check(copy(panel)===clip && near(top(clip),position),'The saved card keeps its position during the fade.');
- check(near(top(next),following),'The next card keeps its position when the save completes.');
- exit.finish();await exit.finished;await nextFrame(2);
- check(!copy(panel) && top(next)<following,'The next card fills the gap when the fade ends.');
+ const exit=copy(panel)?.getAnimations()[0];
+ if(exit){exit.finish();await exit.finished;await nextFrame(2);}
+ check(!row.isConnected && !copy(panel) && top(next)<following,'The next card fills the gap after the verdict saves.');
 """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_browser_completed_card_leaves_after_remount_during_save(self) -> None:
+    def test_browser_completed_card_leaves_after_scrolling_during_save(self) -> None:
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         records = [replace(change, key=f'change-{number}', id=f'C{number}') for number in range(1, 181)]
         with patch.object(review_items, 'read', return_value=records):
@@ -12145,27 +12299,20 @@ window.fetch=async(url,options)=>{
  const row=rows()[1],key=row.dataset.key,panel=motionKey(row);
  const current=()=>rows().find(node=>node.dataset.key===key);
  send(await openCard(row));
- check(posts.has(key) && !row.isConnected,'The pending save removes the original row.');
- const firstExit=copy(panel)?.getAnimations()[0];
- if(!firstExit) throw new Error('The original row must animate when it leaves.');
+ check(posts.has(key) && row.isConnected && !copy(panel),'The pending verdict stays on the original row.');
  scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'});await nextFrame(2);
- check(scrollY>innerHeight && !current() && copy(panel),'Scrolling away preserves the first fade.');
- firstExit.finish();await firstExit.finished;await nextFrame(2);
- check(!current() && !copy(panel),'The first fade ends while the row is outside the window.');
+ check(scrollY>innerHeight && !copy(panel),'The page scrolls away during a pending save.');
  scrollTo({top:0,behavior:'instant'});
  // The list mounts rows on its scroll event, which can come some frames late under load.
  for(let frame=0;frame<120 && !current();frame++) await nextFrame(1);
- const remounted=current();
- if(!remounted || remounted===row) throw new Error('The pending row must mount again.');
- const form=await readyReviewCard(remounted);
- check(form.dataset.sending==='true','The remounted form shows the pending save.');
+ const form=await readyReviewCard(current());
+ check(form.dataset.sending==='true','The card still shows a pending save after scrolling back.');
  posts.get(key)({headers:new Headers(),ok:true,json:async()=>({answer:'works',words_saved:true,state:'Done',later:0})});
  await nextFrame(2);
  check(!current(),'The completed row leaves the table.');
  const exit=copy(panel)?.getAnimations()[0];
- if(!exit) throw new Error('The remounted row must animate when it leaves.');
- exit.finish();await exit.finished;await nextFrame(2);
- check(!current() && !document.querySelector('[data-record-motion]'),'The animation leaves no row or spacer.');
+ if(exit){exit.finish();await exit.finished;await nextFrame(2);}
+ check(!current() && !document.querySelector('[data-record-motion]'),'The completed row leaves no spacer.');
 """)
 
     def check_card_motion(self, source: str, steps: str) -> None:
@@ -12194,7 +12341,7 @@ Element.prototype.animate=function(...args){
  const motionKey=row=>row.dataset.key;
  const copy=key=>document.querySelector('[data-record-motion-key="'+CSS.escape(key)+'"] .record-motion-clip');
  const openCard=async row=>{row.querySelector('.list-toggle').click();return readyReviewCard(row);};
- const send=form=>form.requestSubmit(form.querySelector('button[value="works"]'));
+ const send=(form,action='works')=>form.requestSubmit(form.querySelector('button[value="'+action+'"]'));
  try{
   frameElement.style.width='1280px';frameElement.style.height='820px';
   document.documentElement.style.overflowAnchor='none';
@@ -12805,23 +12952,13 @@ window.fetch=(url,options={})=>{
    form.requestSubmit(form.querySelector('button[value="works"]'));
    if(!form.dataset.sending) throw new Error('The save did not start for '+key+'.');
    if(key==='page-owner/C1'){
-    const clip=document.querySelector('[data-record-motion-key="'+
-     CSS.escape(row.dataset.key)+'"]')?.querySelector('.record-motion-clip');
-    const exit=clip?.getAnimations()[0];
-    if(!exit) throw new Error('The Change must fade during the save.');
-    const midpoint=exit.effect.getTiming().duration/2;
-    exit.pause();exit.currentTime=midpoint;
+    check(recordDetails(row).querySelector('[data-pending-verdict="works"]')?.getClientRects().length,
+     'Works is visible while the save is pending.');
     await follow({show:'all',owner});
     finishVerdict();
-    await saved;
-    check(clip.isConnected && exit.currentTime===midpoint && !change(key),
-     'The link waits for the fade after the save.');
-    if(clip.isConnected){
-     exit.finish();await exit.finished;
-     await nextFrame();
-    }
    }
    await saved;
+   await nextFrame(2);
    check(!form.querySelector('[data-send-status]').textContent,key+' saves without action status.');
    check(!change(key),'The save removes '+key+'.');
    if(key==='page-owner/C2'){
@@ -12831,8 +12968,11 @@ window.fetch=(url,options={})=>{
   }
   check(!change('page-owner/C1') && selectedOwner()===owner,
    'A link during a save keeps the completed Change hidden and preserves the owner.');
-  check(!(await follow({show:'all'})) && review.dataset.show==='all',
-   'A same-tab link cannot reopen the completed Change under All.');
+  const beforeAllLink=location.hash;
+  await follow({show:'all'});await nextFrame(2);
+  check(!change('page-owner/C1'),'A same-tab link cannot reopen the completed Change under All.');
+  check(review.dataset.show==='all','The completed Change link selects All. Before: '+beforeAllLink+
+   '. After: '+location.hash+'. Show: '+review.dataset.show);
   selectShow('open');
   check(!(await follow({show:'open'})) && review.dataset.show==='open',
    'A same-tab link cannot reopen the completed Change under Open.');
@@ -12990,24 +13130,24 @@ window.fetch=async(_url,options={})=>{
   other.querySelector('.list-toggle').click();
   let otherForm=await readyReviewCard(other);
   let rejected=holdPost();
-  otherForm.requestSubmit(otherForm.querySelector('[value="works"]'));
+  otherForm.requestSubmit(otherForm.querySelector('[value="validate"]'));
   check(leavingNow(other),'The row starts to leave before the response.');
   let releaseBody;
   heldBody={key:other.dataset.key,ready:new Promise(resolve=>{releaseBody=resolve;})};
   let refreshed=nextSaveRefresh();rejected.refuse('Fixture older refusal');await refreshed;
   const returnedOther=liveRow(other.dataset.key);
   otherForm=await readyReviewCard(returnedOther);
-  const retainedWorks=otherForm.querySelector('[value="works"]');
-  check(retainedWorks.disabled && !otherForm.elements.feedback.disabled,
+  const retainedAction=otherForm.querySelector('[value="validate"]');
+  check(retainedAction.disabled && !otherForm.elements.feedback.disabled,
    'During refresh the retained form disables actions and keeps the draft editable.');
   const postCount=posts.length;
-  retainedWorks.click();
+  retainedAction.click();
   check(posts.length===postCount,'Clicking the disabled action sends no request.');
   releaseBody();heldBody=null;
-  const works=()=>recordDetails(returnedOther).querySelector('[value="works"]:enabled:not([aria-disabled="true"])');
-  await until(works,'the actions in the returned card');
+  const validate=()=>recordDetails(returnedOther).querySelector('[value="validate"]:enabled:not([aria-disabled="true"])');
+  await until(validate,'the actions in the returned card');
   check(visibleStatus('Not saved: Fixture older refusal'),'A refused row shows the reason.');
-  rejected=holdPost();works().click();
+  rejected=holdPost();validate().click();
   refreshed=nextSaveRefresh();rejected.refuse('Fixture newer refusal');await refreshed;
   check(!visibleStatus('Not saved: Fixture older refusal'),'A later refusal replaces the previous reason.');
   const targetKey=initialTarget.dataset.key;
@@ -13017,7 +13157,8 @@ window.fetch=async(_url,options={})=>{
   const target=liveRow(targetKey);
   const form=recordDetails(target).querySelector('form'),savedResponse=holdPost();
   form.requestSubmit(form.querySelector('[value="works"]'));
-  check(leavingNow(target),'A save starts the departure before the response.');
+  check(recordDetails(target).querySelector('[data-pending-verdict="works"]')?.getClientRects().length,
+   'The row shows Works before the save response.');
   refreshed=nextSaveRefresh();savedResponse.save();
   await flush();
   check(!form.querySelector('[data-send-status]').textContent,'The saved row shows no action status.');

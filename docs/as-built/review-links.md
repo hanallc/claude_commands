@@ -180,15 +180,15 @@ The state shows when the item entered New, Working, or Delivered.
 The producer uses `the_list.py update --state Delivered --next-step "How to try the repair"` after testing.
 Needs me shows the repair instructions and the Works and Not fixed buttons on a Delivered report.
 An unread answer moves the item to Answers. Mark read returns the item to Needs me for a verdict.
-Works closes the item after the Undo timer expires.
+Works shows its result in the row at the press. The server closes the item after the Undo timer expires.
 Not fixed sends a notice to the owner and producer through the same Undo control.
 The notice includes any words the user enters.
 An empty or blank box sends the notice with no words.
 The box accepts up to 10,000 characters.
 Both verdicts clear the repair instructions from Next step.
-A saved Not fixed verdict puts the item under All and Working while the owner and producer receive the notice.
-The row stays off all chips during Undo. When Undo ends, including when the server rejects Undo, the row returns as Working before the server reply.
-So the row does not come back to Needs me. If the server does not save the verdict, the row returns as Delivered.
+The row shows Not fixed in place during Undo.
+When the timer ends or the server rejects Undo, the row shows Working before the save reply.
+The Working row appears under All and Working. A confirmed Undo or a refused save keeps the item Delivered.
 The action releases a direct link that kept the item visible outside the selected filter.
 The browser stores the signed Not fixed request and its hold ID before sending.
 The card keeps Not fixed available after an unknown result, including after a reload.
@@ -202,7 +202,8 @@ A retry reads the original hold if the browser has not received its result.
 A code restart waits for the replay to finish.
 A sender timeout shows that the item was saved and delivery is unconfirmed.
 A definite delivery failure shows the sender's reason.
-When the row leaves the selected chip, Studio shows pending delivery, a timeout, or a refusal below the chips.
+Studio can show pending delivery below the chips when the row leaves the selected chip.
+A final delivery warning appears in a page alert with the item number and short title.
 Confirmed delivery clears the draft if it still contains the unchanged submitted words.
 When Tell or Ask clears the draft, the browser also clears its stored copy.
 Server recovery retries pending notices with the same delivery key.
@@ -801,7 +802,8 @@ The draft stays editable during the refresh and stays in the new detail.
 The next open shows the latest detail.
 A question or feedback on a change or a proposal keeps its row open, and the row shows its own saved result immediately.
 A Tell that completes a proposal keeps the completed result in its open row.
-Every other save fades the row out during the save and closes it.
+Works and Does not work show the verdict in place at the press.
+Other Review saves can fade the row during the save and close it.
 If the response has no detail, the page requests the detail immediately.
 A confirmed action that closes the item closes the row, even if the detail cannot refresh.
 The response reports whether message delivery is pending.
@@ -1433,7 +1435,7 @@ The menu has three presets.
 
 **Tomorrow** shows its time on the right.
 **Next week** shows its weekday and time, such as `Mon 09:00`.
-A preset click calculates the deadline and hides the item at once.
+A preset click calculates the deadline. In Review it hides the item at once. In Studio it shows Parked in place.
 **Pick a date…** shows a calendar and a time field in the same menu.
 Review Later and List Park share the date and time picker in `record_table.py`.
 The shared menu and picker use the width of their contents up to the viewport limit.
@@ -2491,12 +2493,12 @@ The POST response includes the current unread state.
 The form keeps its signed update until a page refresh shows a new snapshot.
 The page clears the unread state and the Mark read button when that state is false.
 It restores both controls when the response reports a new unread update.
-Mark read, Park, and Close release the link to the item.
-If the item stops matching the filters, it starts to fade as soon as the user submits the action.
+In-place Mark read, Park, and Close release the link when the server confirms the save.
+Inline Mark read and Park release the link at submission.
+After the save, the current filters determine whether the row stays visible.
 If the read write fails, the question or feedback remains saved and the sender can deliver it.
 The store keeps the unread update if the read write fails or a newer update exists.
-Tell shows only the fading Undo message, which names the producer.
-Tell applies the current filters.
+Tell shows Sending words in the row. The Undo toast names the producer.
 Tell with empty words changes no record.
 Ask question saves an open question in the item record under the List lock.
 List and Mockups share the code that saves and sends a question.
@@ -2753,7 +2755,7 @@ The page shows “Parking time already expired” for an expired time.
 It shows “No active parking time to clear” when the time is absent.
 Both results preserve the parking draft.
 A replay of a successful Unpark reports the original result and any newer active parking time.
-With Undo on, a cleared Unpark shows only the fading Undo message.
+Unpark shows Unparked in the same row at the press. The row stays visible during Undo.
 With Undo off, a row that stays open shows “Unparked”.
 With Undo off, a row that leaves Parked shows “Item #N unparked.”
 The page shows confirmations for hidden rows next to the Show filter.
@@ -2787,26 +2789,19 @@ A List notice that stays unconfirmed waits for confirmation and recovers.
 A refusal before transport is a failure on every path.
 Tell keeps the parking time.
 Tell clears Needs me in the same write that saves the feedback. Tell moves a Delivered item to Working.
-Close hides the item at once and closes it when the save succeeds.
-Park moves an item to the parked group at once.
-The item stays visible in All if it matches the other filters.
-The row returns when the server reports an unread update and the row matches the current filters.
-The shared table fades and collapses the row and its open details when an action hides them.
-The request starts without waiting for the animation.
-The page disables all row buttons while the request runs.
+Close item shows Closed in the row at the press. Park shows Parked in the row at the press.
+The Studio keeps the row in place during Undo. It applies the saved state and current filters after the save.
+The page disables the controls for the action while the request runs.
 A second press sends no request.
 The page applies the saved state and parking status from the response.
 The page uses the saved parking condition to update the labels in the row summary and its open detail.
 A refusal restores the last confirmed item state, parking status, and unread state together.
 The unread state includes the unread key of the row.
 If Mark read, Ask question, or Tell loses its response, the page restores the unread flag from before the request.
-The page opens the restored row and shows the reason there.
-The restored row slides back into view.
-After a Park refusal, the page can return focus to **Park**.
-The document body must have focus.
-The button must be visible and enabled.
-Each row keeps its own inline failure notice.
-The List uses the same rules as Review for notices above the table.
+The Studio shows a save refusal for an in-place action in a page alert that names the item.
+It returns focus to the pressed control if focus has stayed in that control or its menu, or moved to the document body.
+The control must be visible and enabled.
+Each request keeps its own delivery receipt reader. A later action on the same row can update the row.
 If Close loses its response, the page restores the confirmed row and reports that the save is unconfirmed.
 If a Park retry fails, the List checks the original receipt and reads the current row.
 The List shows the shared failure line if the receipt cannot confirm Park.
@@ -2871,7 +2866,7 @@ A repeated POST retries a pending request without adding another pending log ent
 Sent and alerted requests do not send again.
 A process claim prevents concurrent sends of one request without holding the List lock during delivery.
 Delivery is at least once; a crash after a send but before its saved result can cause another send.
-The State cell shows a notice only when delivery fails.
+A final delivery warning appears in a page alert with the item number and short title.
 The Log keeps the sent record.
 The log and retry use the original recipient after reassignment.
 The page retains draft words, dates, actions, request IDs, and tokens during a refresh.
@@ -4241,7 +4236,7 @@ List 707. nate can paste an image into a words box. The image goes with the word
 The following actions wait so the user can undo them.
 
 1. Review items hold all answers, Later, and Validate.
-2. The Studio holds Tell, Ask question, both Park choices, Unpark, Mark read, and Close.
+2. The Studio holds row actions such as Tell, Ask question, Park, Unpark, Mark read, Works, Not fixed and Close.
 3. Mockups holds Approved, Send Feedback, and Ask question.
 4. The New item dialog waits on each console page.
 5. The change browser holds each answer and the question Skip action.
@@ -4313,11 +4308,9 @@ Delivered records the displayed keys after the focused page shows the rows.
 The navigation reads the current version record for the Delivered mark.
 Click the Studio chevron, item number or row to open or hide the List item.
 The chevron points down when the item is open and right when it is closed.
-Works, Close item, Not fixed, Mark read and Park hide the open item during Undo.
-The chevron shows the held item as collapsed and blocks clicks on its row.
-Undo restores the same open item and its draft.
-After the save, the row can open the item again.
-Delivered keeps a closed Not fixed frame until delivery ends and shows a notice if delivery fails.
+Studio row actions show their new state in the same row at the press. The row stays visible during Undo.
+Undo restores the previous state and keeps the draft. The saved state and current filters determine row visibility after the save.
+Delivered keeps a closed Not fixed frame until delivery ends. The page alert names the item if delivery fails.
 The console frame keeps List and linked Review drafts if Clear lets Delivered reload.
 An open related item reads its own row and answers on refresh.
 Clear and Clear all use the shared card hold and the version record's clear endpoint.
@@ -4330,10 +4323,9 @@ The page removes the scroll space from frames that close or when no toast is vis
 The toast uses the console colors.
 The toast moves to the top open modal dialog, or to the page, so no dialog covers it or makes it inert.
 The toast stays clear for the first half of the time and then fades out. The bar becomes shorter over the full time.
-Mockups, Review, and List usually hide the item while the Undo toast is available.
+Mockups and Review can hide an item while the Undo toast is available.
 The page frame keeps this visibility in memory for the view that sent the request.
 Studio reads the current Review card when it refreshes an open Review window.
-A Studio row hides when the Tell Undo toast appears.
 Escape closes an open Studio row when focus is in the row. Menus and dialogs handle their own Escape keys.
 A Response follow-up in a List dialog stays open until the Undo toast appears.
 The Review save response uses the Boolean `words_saved` to confirm that it saved the submitted words.
@@ -4398,7 +4390,7 @@ A saved attempt clears its Not saved entry when the outcome confirms that the se
 A recovered delivery failure keeps the draft and its retry action.
 **Got it** retries the saved feedback delivery, even after the closed Response leaves the index.
 The retry uses the original delivery ID. It clears the draft after delivery succeeds.
-Newer edits stay in the draft.
+Newer edits stay in the draft. A pending retry checks the original attempt ID and shows its final warning after an edit.
 The List keeps pending attempts when a linked card closes. A List refresh can check them with the card closed.
 Review reports refusals from the Undo checks with the submitted words.
 Confirmed Undo keeps the draft and files no Bug.
@@ -4411,7 +4403,7 @@ A successful List refresh clears the error.
 A change browser answer goes back in the list with an **Open it** button.
 **Undo** restores the Review or List row in the current sort order.
 Undo after Unpark restores the row to Parked.
-Held Unpark hides a linked parked row during the hold. Undo restores the row and its link.
+A Studio Unpark keeps its row visible during the hold. A confirmed Undo keeps the parking state and its link.
 Undo returns to a skipped question if the user stays at the next question.
 The page tracks the request from the first POST until the server confirms the result or Undo.
 The action POST uses `keepalive` for bodies of 64 KiB or less. Larger bodies use a regular POST.
@@ -4421,16 +4413,17 @@ The server sends the request at once. If the release arrives first, the server r
 A failed Undo leaves release on close active.
 
 When the grace period ends, the server sends the saved request to its own bound address.
-The normal handler then saves and sends, as for a send that does not wait.
-If delivery fails after a confirmed save, the toast shows the delivery failure. The action stays saved.
+The handler saves the action before it sends the message.
+If delivery fails after a Studio save, the action stays saved. A page alert names the item number and short title.
 An Undo after release gets 409.
 The toast waits for the result, then shows `Too late to undo. Sent to <name>.`, the save text, or the failure.
 The browser retries an Undo once if it loses the connection.
 A failed Undo says "Undo failed. The send can still leave."
-The toast still reads the result and shows any delivery failure.
+The browser still reads the result for that request. A later action or draft edit does not stop its final warning.
 The page reads `GET /send-hold/<id>`, with the same Tailscale and origin checks as the New item options.
-The server answers 202 with `X-Send-Hold: pending` until the send ends.
-It then gives the saved response, so each page shows its normal result.
+The server can answer 202 with `X-Send-Hold: pending` while the request runs.
+For a Studio save, the response can confirm the save and report that delivery is pending.
+The browser reads the receipt for that hold until it reports the final delivery result.
 A read that loses its connection tries again each second. After 30 failed reads, the page shows the error.
 A failed connection to itself gives a 503 result.
 Before the replay, the server writes a 503 result: "The send may have left. Check before you send again."

@@ -2759,28 +2759,63 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(list((self.root / send_hold.HOLD_FOLDER).glob("*.json")), [])
 
     def test_a_held_review_answer_leaves_after_the_undo_time_with_its_normal_answer(self) -> None:
-        case = self.review_fixture(changes=1)
-        key = "page-owner/C1"
+        case = self.review_fixture(changes=2)
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
-        form = case.card_body(cache.get(), key, "works", "The held answer.")
-        marked = {send_hold.HOLD_HEADER: "1", "Content-Type": "application/x-www-form-urlencoded"}
-        with (patch.object(self.server, "review_cache", cache),
-              patch.object(self.server, "delivery_status", case.status),
-              patch.object(send_hold, "RELEASE_GRACE_SECONDS", 0.0),
-              patch.object(cache, "save", wraps=cache.save) as save):
-            status, hold, fields = self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=marked)
-            self.assertEqual((status, hold, fields["seconds"]), (202, "held", 1), fields)
-            save.assert_not_called()
-            self.assertEqual(cache.get().records[key].state, review_items.ReviewState.OPEN)
-            status, hold, answer = self.held_http("GET", f"{send_hold.HOLD_PATH}/{fields['hold']}")
-            self.assertEqual((status, hold), (200, ""), answer)
-            self.assertTrue({"answer", "version", "delivery_pending"} <= answer.keys(), answer)
-            self.assertIs(answer["words_saved"], True)
-            self.assertTrue(self.review_posts.wait_until_none_run())
-            save.assert_called_once()
-        rows = {row["#"]: row for row in change_review.review_rows(case.fixture.review_list)}
-        self.assertEqual(rows["C1"]["Verdict"], "works: The held answer.")
+        for key, slow_relay in (("page-owner/C1", False), ("page-owner/C2", True)):
+            with self.subTest(slow_relay=slow_relay):
+                marked = {send_hold.HOLD_HEADER: "1", "Content-Type": "application/x-www-form-urlencoded"}
+                if slow_relay:
+                    marked["X-Undo-Background-Save"] = "1"
+                form = case.card_body(cache.get(), key, "works", "The held answer.")
+                entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+                if not slow_relay:
+                    release.set()
+
+                def relay(*_args: object, **_options: object) -> None:
+                    entered.set()
+                    self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+                    finished.set()
+
+                with (patch.object(self.server, "review_cache", cache),
+                      patch.object(self.server, "delivery_status", case.status),
+                      patch.object(send_hold, "RELEASE_GRACE_SECONDS", 0.0),
+                      patch.object(cache, "save", wraps=cache.save) as save,
+                      patch.object(change_page, "send_to_staff", side_effect=relay) as send,
+                      ThreadPoolExecutor(max_workers=1) as worker):
+                    if slow_relay:
+                        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+                        status, hold, fields = self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=marked)
+                        self.assertEqual((status, hold, fields["seconds"]), (202, "held", 30), fields)
+                        address = f"{send_hold.HOLD_PATH}/{fields['hold']}"
+                        self.assertEqual(self.held_http("POST", address + "/undo")[::2], (200, {"outcome": "undone"}))
+                        self.assertEqual(self.held_http("GET", address)[0], 404)
+                        save.assert_not_called()
+                        send.assert_not_called()
+                        self.assertEqual(cache.get().records[key].state, review_items.ReviewState.OPEN)
+                    _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
+                    status, hold, fields = self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=marked)
+                    self.assertEqual((status, hold, fields["seconds"]), (202, "held", 1), fields)
+                    save.assert_not_called()
+                    send.assert_not_called()
+                    self.assertEqual(cache.get().records[key].state, review_items.ReviewState.OPEN)
+                    address = f"{send_hold.HOLD_PATH}/{fields['hold']}"
+                    try:
+                        response = worker.submit(self.held_http, "GET", address)
+                        self.assertTrue(entered.wait(10), "Relay delivery did not start.")
+                        status, hold, answer = response.result(10)
+                        self.assertEqual((status, hold), (200, ""), answer)
+                        self.assertTrue({"answer", "version", "delivery_pending"} <= answer.keys(), answer)
+                        self.assertIs(answer["words_saved"], True)
+                        if slow_relay:
+                            self.assertIs(answer["delivery_pending"], True)
+                            self.assertEqual(self.held_http("GET", address)[::2], (200, answer))
+                        save.assert_called_once()
+                    finally:
+                        release.set()
+                    self.assertTrue(finished.wait(10))
+                    self.assertTrue(self.review_posts.wait_until_none_run())
+                rows = {row["#"]: row for row in change_review.review_rows(case.fixture.review_list)}
+                self.assertEqual(rows[key.split("/")[1]]["Verdict"], "works: The held answer.")
 
     def test_a_held_review_answer_reports_a_delivery_failure_after_saving(self) -> None:
         case = self.review_fixture(changes=1)
@@ -2812,6 +2847,55 @@ addEventListener('DOMContentLoaded', async () => {
         bug, = investigation.records(keeper.id)
         self.assertIn('The owner is offline.', bug.question)
         self.assertEqual(len(items), 2)
+
+    def test_a_background_review_receipt_reports_a_late_delivery_failure(self) -> None:
+        case = self.review_fixture(changes=1)
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        key = "page-owner/C1"
+        form = case.card_body(cache.get(), key, "works", "The proof passed.")
+        with (patch.object(self.server, "review_cache", cache),
+              patch.object(self.server, "delivery_status", case.status)):
+            self.check_background_save_receipt(review_page.PAGE_PATH, form, {
+                "answer": "works: The proof passed.", "words_saved": True,
+            })
+
+    def check_background_save_receipt(self, path: str, form: str, expected: dict[str, object]) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\ndelivery_tries=1\n")
+        entered, release = threading.Event(), threading.Event()
+        reason = "The relay is offline."
+
+        def relay(*_args: object, **_options: object) -> None:
+            entered.set()
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+            raise OSError(reason)
+
+        headers = {send_hold.HOLD_HEADER: "1", send_hold.BACKGROUND_SAVE_HEADER: "1",
+                   "Content-Type": "application/x-www-form-urlencoded"}
+        with (patch.object(change_page, "send_to_staff", side_effect=relay),
+              patch.object(change_page, "alert_delivery_failures", return_value=False),
+              patch.object(send_hold, "RESULT_WAIT_SECONDS", 0.5)):
+            status, marker, fields = self.held_http("POST", path, form.encode(), headers=headers)
+            self.assertEqual((status, marker), (202, "held"), fields)
+            endpoint = f"{send_hold.HOLD_PATH}/{fields['hold']}"
+            try:
+                self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+                self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS), "The relay did not start.")
+                status, _, saved = self.held_http("GET", endpoint)
+                self.assertEqual(status, 200, saved)
+                for name, value in expected.items():
+                    self.assertEqual(saved[name], value)
+                self.assertIs(saved.get("delivery_pending"), True, saved)
+                self.assertNotIn("send_failure", saved)
+            finally:
+                release.set()
+                self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+            status, _, failed = self.held_http("GET", endpoint)
+            self.assertEqual(status, 200, failed)
+            for name, value in expected.items():
+                self.assertEqual(failed[name], value)
+            self.assertIs(failed.get("delivery_pending"), False, failed)
+            self.assertEqual(failed.get("send_failure"), f"Delivery failed: {reason}")
 
     def test_a_held_send_after_the_test_body_writes_no_state(self) -> None:
         case = self.review_fixture(changes=1)
@@ -8439,7 +8523,11 @@ addEventListener('DOMContentLoaded', async () => {
   if(park) form().querySelector('[data-later-toggle]').click();
   button().click();
   await until(undo,label+' did not show Undo.');
-  check(!shown(card) && card.isConnected,label+' hides the open item during Undo.');
+  const closing=selector==='[value="remove"]';
+  if(closing){
+   check(shown(card) && child.querySelector('[data-list-item][data-state="Closed"] .list-state')?.textContent==='Closed',
+    'Close item shows Closed during Undo.');
+  }else check(!shown(card) && card.isConnected,label+' hides the open item during Undo.');
   const row=card.parentElement,toggle=row.querySelector('[data-delivered-toggle]');
   if(checkToggle){
    check(toggle.getAttribute('aria-expanded')==='false' && toggle.getAttribute('aria-disabled')==='true',
@@ -8484,6 +8572,49 @@ addEventListener('DOMContentLoaded', async () => {
  await verify(question,'Later','[data-later-preset="soon"]',{park:true});
 """), undo_seconds=3, console_page="delivered", delivered_question=True,
             on_step={"Publish two more items.": publish_items})
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
+    def test_browser_delivered_shows_a_close_warning_after_the_item_frame_leaves(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
+        entered, release = threading.Event(), threading.Event()
+
+        def relay(*_args: object, **_options: object) -> None:
+            entered.set()
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS), "The browser did not release the relay.")
+            raise OSError("The relay is offline.")
+
+        def release_delivery(keeper: staff.StaffRow, _status: change_page.DeliveryStatus) -> None:
+            try:
+                self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS), "The relay did not start.")
+                self.assertIs(the_list.load(keeper.id, "L504").state, the_list.ItemState.CLOSED)
+            finally:
+                release.set()
+
+        with (patch.object(change_page, "send_to_staff", side_effect=relay),
+              patch.object(change_page, "alert_delivery_failures", return_value=False)):
+            try:
+                _ = self.check_console_browser(console_probe(br"""
+ const page=()=>document.querySelector('iframe[data-console-page="delivered"]')?.contentDocument;
+ const row=()=>page()?.querySelector('[name="clear"][value="504"]')?.closest('li');
+ await until(row,'Delivered did not show item 504.');
+ row().querySelector('[data-delivered-toggle]').click();
+ const card=row().querySelector('iframe.delivered-item');
+ const close=()=>card.contentDocument?.querySelector('[data-detail]:not([hidden]) [value="remove"]:enabled');
+ await until(close,'The inline item did not show Close item.');
+ close().click();
+ await until(()=>!card.isConnected,'The saved close did not remove the inline frame.');
+ const warning=()=>[...document.querySelectorAll('[role="alert"]')].find(node=>
+  node.getClientRects().length && node.textContent.includes('Delivery failed: The relay is offline.'));
+ check(!warning(),'The warning did not wait for the relay result.');
+ await step('Release the failed Close item delivery.');
+ await until(warning,'The late delivery warning disappeared with the inline frame.');
+ check(warning().textContent.includes('Item 504') &&
+  warning().textContent.includes('The Studio filters stay in view.'),'The warning names item 504.');
+ check(!card.isConnected,'The delivery warning leaves the inline frame closed.');
+"""), undo_seconds=1, console_page="delivered",
+                    on_step={"Release the failed Close item delivery.": release_delivery})
+            finally:
+                release.set()
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Delivered page.")
     def test_browser_delivered_reports_a_failed_not_fixed_send_after_closing(self) -> None:
@@ -8931,7 +9062,8 @@ addEventListener('DOMContentLoaded', async () => {
  form.querySelector('[value="tell"]:enabled').click();
  const undo=()=>document.querySelector('[data-send-undo]:not([hidden]) button');
  await until(undo,'Tell did not show Undo.');
- check(undo().previousElementSibling.textContent==='Sent to morty.','Tell names the recipient.');
+ check(undo().closest('[data-send-undo]').firstElementChild.textContent==='Sent to morty.',
+  'Tell names the recipient.');
  await until(()=>realm.recordIsOpen(row()) && details()?.textContent.includes('Tell from the filtered row.'),
   'Tell did not save in the open filtered row.');
  check(filter().getAttribute('aria-pressed')==='true','The producer filter stays active.');
@@ -9054,12 +9186,14 @@ addEventListener('DOMContentLoaded', async () => {
   form.querySelector('[value="tell"]:enabled').click();
   const undo=()=>document.querySelector('[data-send-undo]:not([hidden]) button');
   await until(undo,'Tell did not show Undo.');
-  check(!row(page).getClientRects().length,'The Studio row leaves when the Undo toast appears.');
+  const sending=()=>row(page).getClientRects().length &&
+   row(page).querySelector('[data-studio-action-preview]')?.textContent==='Sending words';
+  check(sending(),'The Studio row shows Sending words when the Undo toast appears.');
   await new Promise(resolve=>setTimeout(resolve,Math.max(0,seconds*1000-(performance.now()-start))));
   const pressEscape=control=>control.dispatchEvent(new realm.KeyboardEvent('keydown',{
    key:'Escape',bubbles:true,cancelable:true}));
-  check(!row(page).getClientRects().length,'The Studio row stays hidden during Undo.');
-  check(undo()?.getClientRects().length && undo().previousElementSibling.textContent==='Sent to morty.',
+  check(sending(),'The Studio row shows Sending words during Undo.');
+  check(undo()?.getClientRects().length && undo().closest('[data-send-undo]').firstElementChild.textContent==='Sent to morty.',
    'The console must keep the recipient and Undo visible.');
   if(undoSend) undo().click();
   await until(()=>!undo() && !form.hasAttribute('data-sending'),'The held action did not finish.');
@@ -12085,6 +12219,73 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(item.parked_until, later)
             self.assertIn("Later: Wait for the desktop check.", [entry.what for entry in item.log])
 
+    def test_studio_later_with_words_reports_failure_after_a_pending_receipt(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        data = self.server.review_cache.get().body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
+        shown = re.search(rb'name="revision" value="([^"]+)"', data)
+        assert shown is not None
+        until = (datetime.now(timezone.utc) + timedelta(days=1)).replace(microsecond=0)
+        form = case.body(key, "later", "Wait for the desktop check.") + "&" + urlencode({
+            "revision": shown[1].decode(), "later": until.isoformat(), "request": send_hold.new_hold_id(),
+        })
+        self.check_background_save_receipt(review_page.PAGE_PATH, form, {"words_saved": True})
+        self.assertEqual(the_list.load(row.keeper, row.item.id).parked_until, until)
+
+    def test_studio_later_replays_during_delivery_and_from_a_legacy_receipt(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        data = self.server.review_cache.get().body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
+        shown = re.search(rb'name="revision" value="([^"]+)"', data)
+        assert shown is not None
+        until = (datetime.now(timezone.utc) + timedelta(days=1)).replace(microsecond=0)
+        form = (case.body(key, "later", "Wait for the desktop check.") + "&" + urlencode({
+            "revision": shown[1].decode(), "later": until.isoformat(), "request": send_hold.new_hold_id(),
+        })).encode()
+        attempt, hold = secrets.token_hex(16), send_hold.new_hold_id()
+        headers = {send_hold.HOLD_HEADER: "1", send_hold.BACKGROUND_SAVE_HEADER: "1",
+                   "Content-Type": "application/x-www-form-urlencoded",
+                   send_hold.REQUEST_HEADER: hold, review_page.SAVE_ATTEMPT_HEADER: attempt}
+        endpoint = f"{send_hold.HOLD_PATH}/{hold}"
+        entered, release = threading.Event(), threading.Event()
+
+        def relay(*_args: object, **_options: object) -> str:
+            entered.set()
+            if not release.wait(TEST_HANG_GUARD_SECS):
+                raise OSError("The test did not release delivery.")
+            return "sent"
+
+        with patch.object(change_page, "send_to_staff", side_effect=relay) as sender:
+            status, marker, held = self.held_http("POST", review_page.PAGE_PATH, form, headers=headers)
+            self.assertEqual((status, marker, held.get("hold")), (202, "held", hold))
+            try:
+                self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+                self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+                self.assertEqual(self.held_http("POST", review_page.PAGE_PATH, form, headers=headers),
+                                 (202, "held", {"hold": hold, "seconds": 0}))
+            finally:
+                release.set()
+                self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+            status, _, saved = self.held_http("GET", endpoint)
+            self.assertEqual(status, 200, saved)
+            folder = self.server.review_attempts.folder
+            path = folder / hold[:2] / f"{hold}.json"
+            receipt = cast(dict[str, object], json.loads(path.read_text()))
+            del receipt["save_reply"]
+            _ = path.write_text(json.dumps(receipt))
+            _ = the_list.park(row.keeper, row.item.id, until + timedelta(days=1), source="nate")
+            current = the_list.load(row.keeper, row.item.id)
+            restarted_cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+            self.addCleanup(restarted_cache.close)
+            with (patch.object(self.server, "review_attempts", serve.ReviewSaveAttempts(folder)),
+                  patch.object(self.server, "review_cache", restarted_cache)):
+                status, _, replay = self.held_http("POST", review_page.PAGE_PATH, form, headers=headers)
+            self.assertEqual(status, 200, replay)
+            for field in ("answer", "detail_closed", "delivery_pending", "words_saved", "hold", "state", "type", "later"):
+                self.assertEqual(replay[field], saved[field], field)
+            self.assertEqual(replay["version"], restarted_cache.get().version)
+            self.assertEqual(the_list.load(row.keeper, row.item.id), current)
+            sender.assert_called_once()
+
     def test_studio_inline_team_question_ask_sends_words_to_the_owner(self) -> None:
         case, key, row = self.filed_studio_team_question()
         data = self.server.review_cache.get().body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
@@ -15001,6 +15202,18 @@ addEventListener('DOMContentLoaded', async () => {
         return dict(re.findall(r'<input type="hidden" name="(keeper|id|request|token)" value="([^"]+)">', panel[1])) | {
             "action": "clear-top", "words": "", "until": "",
         }
+
+    def test_studio_close_returns_the_save_while_delivery_is_blocked(self) -> None:
+        keeper = self.configure_list_keeper()
+        item = the_list.add(keeper.id, "Close the item", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={})
+        request, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, item),
+                                                      list_page.form_secret(self.root))
+        form = urlencode({"keeper": keeper.id, "id": item.id, "request": request,
+                          "token": token, "action": "remove", "words": "", "until": ""})
+        with patch.object(self.server, "verified_tailscale_address", self.server.bound_address):
+            self.check_background_save_receipt(studio_page.PAGE_PATH, form, {"item_state": "Closed"})
+        self.assertIs(the_list.load(keeper.id, item.id).state, the_list.ItemState.CLOSED)
 
     def test_studio_remove_updates_both_producer_bands_after_reassignment(self) -> None:
         morty = self.configure_list_keeper()

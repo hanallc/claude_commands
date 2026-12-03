@@ -250,6 +250,8 @@ class ListPageDeliveryTests(ListPageFixture):
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_older_mark_read_receipt_keeps_a_newer_pending_or_refused_request(self) -> None:
         self.check_overlapping_mark_reads(r"""
+ const refusal=message=>[...document.querySelectorAll('[data-send-undo] [role="alert"]')].some(node=>
+  node.getClientRects().length && node.textContent.endsWith('Not saved: '+message+' Your words were not sent.'));
  const first=await linked();
  unknown(await send(first,'First words.'));
  await checkReports(1);
@@ -261,7 +263,7 @@ class ListPageDeliveryTests(ListPageFixture):
  check(second.dataset.sending && status(second).hidden,'The older Bug does not change the pending request.');
  reply(Response.json({reason:'The second save was refused.'},{status:409}));
  await paint();
- check(status(second).textContent==='Not saved: The second save was refused. Your words were not sent.',
+ check(refusal('The second save was refused.'),
   'The newer refusal stays visible.');
  check(second.elements.words.value==='Second words.','The newer refusal keeps its words.');
  close();
@@ -275,7 +277,7 @@ class ListPageDeliveryTests(ListPageFixture):
  await paint();
  reports[1].reply(Response.json({outcome:'saved',words_saved:true}));
  await paint();
- check(status(fourth).textContent==='Not saved: The fourth save was refused. Your words were not sent.',
+ check(refusal('The fourth save was refused.'),
   'The older save receipt leaves the newer refusal visible.');
 """)
 
@@ -1008,8 +1010,9 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
   send_failure:'Delivery failed: The producer is unavailable.'});
  await flush();
  check(words.value==='Check both rows.\nKeep the headings.','A failed send keeps the draft.');
- check(form.querySelector('[data-send-status]').textContent.includes('The producer is unavailable.'),
-  'A failed send shows its reason.');
+ const warning='Item 1 · Test List action retries — Delivery failed: The producer is unavailable.';
+ check([...document.querySelectorAll('[data-send-undo] [role="alert"]')].some(node=>
+  node.textContent===warning && node.getClientRects().length),'The page shows the failed send and its reason.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -1434,8 +1437,9 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
     def test_browser_clears_only_the_sent_draft_after_a_panel_refresh(self) -> None:
         _ = self.add("Check the item after a refresh", number=1)
         markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
-        markup = markup.replace("function applyListSnapshot(fresh){",
-            "window.applyListSnapshot=applyListSnapshot;\nfunction applyListSnapshot(fresh){", 1)
+        declaration = "function applyListSnapshot(fresh,overlaySnapshot){"
+        self.assertIn(declaration, markup)
+        markup = markup.replace(declaration, "window.applyListSnapshot=applyListSnapshot;\n" + declaration, 1)
         for action, readonly, edit_after in (
             ("question", True, False),
             ("tell", False, False),
@@ -1510,7 +1514,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 _ = self.studio_evaluate(f"""{form}.elements.words.value='Two choices are still missing.';
  {form}.elements.words.dispatchEvent(new Event('input'));""")
                 self.studio_click(f'{form}.querySelector(\'[value="not works"]\')')
-                self.studio_wait(f'!{row}.getClientRects().length && document.querySelector("[data-send-undo] button")')
+                self.studio_wait(f'{row}.getClientRects().length && document.querySelector("[data-send-undo] button") && '
+                                 + f'{row}.querySelector("[data-studio-action-preview]")?.textContent==="Not fixed"')
                 self.studio_wait('!document.querySelector("[data-send-undo] button")')
                 self.studio_wait(f'!{row}.hasAttribute("data-send-held") && !{form}.dataset.sending')
                 position = f"""[{row}.dataset.state,{row}.hidden,
@@ -1557,13 +1562,12 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  const item=()=>{row};
  const button=recordDetails(item()).querySelector('[value="not works"]');
  const undo=()=>Boolean(document.querySelector("[data-send-undo] button"));
- const held=()=>item().hasAttribute("data-send-held");
- let duringUndo,afterUndo;
+ const preview=()=>item().querySelector('[data-studio-action-preview]');
+ let duringUndo;
  await new Promise((resolve,reject)=>{{
   const timer=setTimeout(()=>{{observer.disconnect();reject(new Error('Studio did not show the pending delivery.'));}},25000);
   const observer=new MutationObserver(()=>{{
-   if(undo()) duringUndo=held();
-   else if(duringUndo!==undefined && afterUndo===undefined) afterUndo=held();
+   if(undo()) duringUndo=Boolean(item().getClientRects().length && preview()?.textContent==='Not fixed');
    const status=recordDetails(item())?.querySelector('[data-send-status]')?.textContent;
    if(!undo() && status==='Saved. Delivery is pending.'){{
     observer.disconnect();clearTimeout(timer);resolve();
@@ -1574,19 +1578,19 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  }});
  const working=document.querySelector("#filter-show-working");
  const all=[item().dataset.state,Boolean(item().getClientRects().length),undo(),
-                held(),working.dataset.filterCount];
+                Boolean(preview()),working.dataset.filterCount];
  working.click();
  const inWorking=Boolean(item().getClientRects().length);
  document.querySelector("#filter-show-needs-me").click();
  const inNeedsMe=Boolean(item().getClientRects().length);
  document.querySelector("#filter-show-all").click();
  if(!recordIsOpen(item()) && item().getClientRects().length) item().querySelector(".list-toggle").click();
- return [all,inWorking,inNeedsMe,duringUndo,afterUndo];
+ return [all,inWorking,inNeedsMe,duringUndo];
 }})()''')
                 self.assertTrue(not owner_receipt.done())
                 status = f'recordDetails({row})?.querySelector("[data-send-status]")?.textContent'
                 self.studio_wait(f"{status}==='Saved. Delivery is pending.'")
-                self.assertEqual(result, [["Working", True, False, False, "1"], True, False, True, False])
+                self.assertEqual(result, [["Working", True, False, False, "1"], True, False, True])
                 self.assertFalse(owner_receipt.done())
                 self.assertEqual(self.studio_evaluate(status), "Saved. Delivery is pending.")
             finally:
@@ -1638,13 +1642,15 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  };
  repairButton().click();
 """)
-                self.studio_wait("window.originalRepairCheck && repairStatus().includes('lost the held result')")
+                self.studio_wait("window.originalRepairCheck")
+                self.studio_wait("""[...document.querySelectorAll('[data-send-undo] [role="alert"]')].some(node=>
+ node.getClientRects().length && node.textContent.includes('lost the held result'))""")
                 _ = self.studio_evaluate("repairButton().click()")
                 self.studio_wait("followedRepairChecks.length && repairRow().dataset.state==='Working'")
                 self.assertIs(self.studio_evaluate("followedRepairChecks[0]===originalRepairCheck && repairPosts===1"),
                               True)
                 release.set()
-                self.studio_wait("repairStatus()===''")
+                self.studio_wait("repairStatus()==='' && repairForm().elements.words.value===''")
                 self.assertEqual(self.studio_evaluate("repairForm().elements.words.value"), "")
             finally:
                 release.set()
@@ -1719,8 +1725,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         self.assertIs(self.studio_evaluate("repairRow().dataset.state==='Working' && repairRow().hidden"),
                                       True)
                         release.set()
-                        final = f"Item #{item.number}: {message}"
-                        self.studio_wait(f'!{status}.hidden && {status}.textContent==={json.dumps(final)}')
+                        self.wait_for_repair_warning(item, message)
                     finally:
                         release.set()
 
@@ -1744,17 +1749,18 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             try:
                 self.open_not_fixed_probe(origin, item, show="delivered")
                 self.studio_click("repairButton()")
-                self.studio_wait("repairRow().hasAttribute('data-send-held')")
+                preview = ('repairRow().getClientRects().length && '
+                           + 'repairRow().querySelector("[data-studio-action-preview]")?.textContent==="Not fixed"')
+                self.studio_wait(preview + ' && document.querySelector("[data-send-undo] button")')
                 self.studio_click(other_toggle)
                 self.assertIs(self.studio_evaluate(f"{other_toggle}.getAttribute('aria-expanded')==='true' && "
-                                                   + "repairRow().hasAttribute('data-send-held')"), True)
+                                                   + f"Boolean({preview})"), True)
                 # The row shows Working at Undo end; the pending status follows with the server reply.
                 pending = json.dumps(f"Item #{item.number}: Saved. Delivery is pending.")
                 self.studio_wait(f"!{status}.hidden && {status}.textContent==={pending}")
                 self.assertIs(self.studio_evaluate("repairRow().dataset.state==='Working' && repairRow().hidden"), True)
                 release.set()
-                final = f"Item #{item.number}: Delivery failed: {reason}"
-                self.studio_wait(f"!{status}.hidden && {status}.textContent==={json.dumps(final)}")
+                self.wait_for_repair_warning(item, f"Delivery failed: {reason}")
                 self.assertEqual(self.studio_evaluate(f"{other_toggle}.getAttribute('aria-expanded')"), "true")
             finally:
                 release.set()
@@ -1767,8 +1773,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
               self.studio_review_server() as origin):
             self.open_not_fixed_probe(origin, item)
             _ = self.studio_evaluate("repairButton().click()")
-            self.studio_wait("repairStatus().includes('has not confirmed delivery')")
-            self.assertEqual(self.studio_evaluate("repairStatus()"), "Saved. The sender has not confirmed delivery.")
+            self.wait_for_repair_warning(item, "Saved. The sender has not confirmed delivery.")
             self.assertIs(self.studio_evaluate("repairRow().dataset.state==='Working' && !repairButton().disabled"), True)
             self.assertIs(self.studio_evaluate('document.querySelector("[data-hidden-action-status]").hidden'), True)
 
@@ -1782,9 +1787,48 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
               self.studio_review_server() as origin):
             self.open_not_fixed_probe(origin, item)
             _ = self.studio_evaluate("repairButton().click()")
-            self.studio_wait("repairStatus() && repairStatus()!=='Saved. Delivery is pending.'")
-            self.assertEqual(self.studio_evaluate("repairStatus()"), f"Delivery failed: {reason}")
+            self.wait_for_repair_warning(item, f"Delivery failed: {reason}")
             self.assertEqual(self.studio_evaluate("repairRow().dataset.state"), "Working")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_warning_stays_visible_after_park_starts(self) -> None:
+        item = self.file_repaired_report("Check the Not fixed delivery")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\ndelivery_tries=1\n")
+        entered, release = threading.Event(), threading.Event()
+        reason = "The Not fixed relay is offline."
+
+        def relay(_recipient: staff.StaffId, _sender: str, message: str, **_options: object) -> None:
+            if "The last choice is still missing." in message:
+                entered.set()
+                self.assertTrue(release.wait(TEST_HANG_GUARD_SECS), "The browser did not release the Not fixed relay.")
+                raise OSError(reason)
+
+        with (patch.object(change_page, "send_to_staff", side_effect=relay),
+              patch.object(change_page, "alert_delivery_failures", return_value=False),
+              self.studio_review_server() as origin):
+            try:
+                self.open_not_fixed_probe(origin, item)
+                _ = self.studio_evaluate("repairButton().click()")
+                self.studio_wait("repairRow().dataset.state==='Working' && !repairForm().dataset.sending")
+                self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS), "Not fixed did not start the relay.")
+                self.studio_review_check(r"""
+ const form=(await openRow(repairRow())).querySelector('[data-feedback-form]');
+ form.elements.words.value='';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('[data-later-toggle]').click();
+ form.querySelector('[data-later-preset="delivered"]').click();
+ check(repairRow().querySelector('[data-studio-action-preview]')?.textContent==='Parked until delivery',
+  'Park starts while Not fixed sends.');
+""")
+            finally:
+                release.set()
+            self.wait_for_repair_warning(item, f"Delivery failed: {reason}")
+            self.studio_wait("repairRow().dataset.parked==='delivered'")
+
+    def wait_for_repair_warning(self, item: the_list.ListItem, warning: str) -> None:
+        self.studio_wait("""[...document.querySelectorAll('[data-send-undo] [role="alert"]')].some(node=>
+ node.getClientRects().length && node.textContent===WARNING)"""
+                         .replace("WARNING", json.dumps(f"Item {item.number} · {item.title} — {warning}")))
 
     def test_repair_and_not_fixed_keep_links_in_the_open_item(self) -> None:
         repair_url = "https://example.test/repair"
@@ -1852,6 +1896,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  const text=REPAIR_WORDS;
  const reject=form.querySelector('[value="not works"]');
  const toast=()=>document.querySelector('[data-send-undo]:has(button)');
+ const pageError=reason=>[...document.querySelectorAll('[data-send-undo] [role="alert"]')].some(node=>
+  node.getClientRects().length && node.textContent.includes(reason));
  // Item 941: a Delivered repair shows under Delivered.
  show('delivered');
  check(row.getClientRects().length && recordIsOpen(row),'Delivered contains the open Repaired item.');
@@ -1868,13 +1914,14 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  Storage.prototype.setItem=function(){throw new Error('Storage unavailable');};
  reject.click();
  Storage.prototype.setItem=store;
- check(!requests.length && form.querySelector('[data-send-status]').textContent.includes('cannot store Not fixed'),
+ check(!requests.length && pageError('cannot store Not fixed'),
   'A storage failure shows before any request leaves.');
  submit('not works');
  await until(toast,'The Undo toast did not show.');
  check(requests[0].get('words')===EXPECTED_WORDS,'Not fixed sends the verdict with or without words.');
  check(toast().textContent.includes('Sent to sdlc and dwight.'),'The toast names the owner and producer.');
- check(!row.getClientRects().length,'The held repair report is hidden.');
+ check(row.getClientRects().length && row.querySelector('[data-studio-action-preview]')?.textContent==='Not fixed',
+  'The row shows Not fixed during Undo.');
  toast().querySelector('button').click();
  if(undoOutcome!=='undone'){
   await until(()=>!form.dataset.sending && row.getClientRects().length,'An uncertain Undo did not restore the row.');
@@ -1885,7 +1932,9 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
   check(words.value===text && !reject.disabled,'An uncertain Undo keeps the words and permits retry.');
   check(!form.querySelector('[data-send-status]').textContent.startsWith('Undone.'),'The card reports uncertainty.');
  }else{
-  await until(()=>row.getClientRects().length && words===document.activeElement,'Undo did not restore the draft.');
+  const works=()=>form.isConnected && !form.dataset.sending && form.querySelector('[value="works"]:enabled');
+  await until(()=>row.getClientRects().length && words===document.activeElement && works(),
+   'Undo did not restore the draft and Works.');
   check(row.dataset.state==='Delivered' && words.value===text && undos===1,'Undo keeps the Repaired state and words.');
   check(!Object.keys(sessionStorage).some(key=>key.includes('/list-not-fixed-v1/')),
    'Undo before acceptance removes the request from storage.');
@@ -1894,7 +1943,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
   check(toast().textContent.includes('Saved.') && row.dataset.state==='Delivered',
    'Works offers Undo before it changes the state.');
   toast().querySelector('button').click();
-  await until(()=>row.getClientRects().length && words===document.activeElement,'Undo did not restore the repair.');
+  await until(()=>row.getClientRects().length && words===document.activeElement && works(),
+   'Undo did not restore the repair.');
   check(row.dataset.state==='Delivered' && undos===2,'Undo keeps the repair in Delivered.');
   submit('works');
   await until(toast,'Works did not offer Undo again.');
@@ -2118,8 +2168,10 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  const key=Object.keys(sessionStorage).find(name=>name.includes('/list-not-fixed-v1/'));
  const saved=JSON.parse(sessionStorage.getItem(key));
  check(saved?.payload.request===initial.id && words.value===text,'The timeout keeps the request and the words.');
- check(form.querySelector('[data-send-status]').textContent.includes('The Undo response timed out.'),
-  'The card reports the timeout.');
+ check([...document.querySelectorAll('[data-send-undo] [role="alert"]')].some(node=>
+  node.getClientRects().length && node.textContent.includes('Item 1 · Fix the menu') &&
+  node.textContent.includes('The Undo response timed out. The send can still leave.')),
+  'The visible page alert names the item and gives the Undo timeout reason.');
  button.click();
  await until(()=>requests.length===2,'Retry did not send the original request.');
  const resumed=deadlines.get(resultSignal)?.milliseconds;

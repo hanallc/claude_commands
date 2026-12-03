@@ -37,6 +37,7 @@ import shlex
 import stat
 import subprocess
 import sys
+import time
 from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
@@ -645,7 +646,7 @@ def _write_review_table(path: Path, text: str) -> None:
 def _edit(path: Path, production: Path, day: date, write: Callable[[list[str]], Result],
           what: Callable[[Result], str], *, report_warning: Callable[[str], None] = _print_warning,
           publish: Callable[[Path, str], None] | None = None,
-          defer_commit: Callable[[Path, str, Result], None] | None = None) -> Result:
+          defer_commit: Callable[[Path, str, Result], None] | None = None, verdict: bool = False) -> Result:
     """Change the list's lines under the lock, then write and commit them.
 
     A change that raises an error writes nothing. The lock is the list's directory.
@@ -665,14 +666,14 @@ def _edit(path: Path, production: Path, day: date, write: Callable[[list[str]], 
                 (publish or _write_review_table)(path, "".join(lines))
         subject = f"{_owner(path)} {what(result)}"
         if defer_commit is None:
-            _commit([path], subject, report_warning=report_warning)
+            _commit([path], subject, report_warning=report_warning, verdict=verdict)
         else:
             defer_commit(path, subject, result)
         return result
 
 
 def _commit(paths: Sequence[Path], what: str, *, report_warning: Callable[[str], None] = _print_warning,
-            readiness: _ReadinessCommits | None = None) -> None:
+            readiness: _ReadinessCommits | None = None, verdict: bool = False) -> None:
     """Commit only the lists through Git plumbing, without refreshing the index."""
     folder = paths[0].parent
 
@@ -698,7 +699,25 @@ def _commit(paths: Sequence[Path], what: str, *, report_warning: Callable[[str],
             return
         root = Path(checked("rev-parse", "--show-toplevel"))
         folder = root
-        with main_push_lock.main_push_lock(root, "change-review", wait=False):
+        wait_seconds = 0.0
+        retry_seconds = 0.0
+        if verdict:
+            settings = conf.read_or_repository("review_links", missing_keys_from_repository=True)
+            wait_seconds = settings.number("verdict_commit_wait_seconds")
+            retry_seconds = settings.whole("verdict_commit_retry_ms") / 1000
+        deadline = time.monotonic() + wait_seconds
+        with ExitStack() as locks:
+            while True:
+                try:
+                    locks.enter_context(main_push_lock.main_push_lock(root, "change-review", wait=False))
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise
+                    time.sleep(min(retry_seconds, remaining))
+                    if time.monotonic() >= deadline:
+                        raise
             blobs = [(str(path.resolve().relative_to(root)),
                       checked("hash-object", "-w", "--path", str(path.resolve().relative_to(root)), "--", str(path.resolve())))
                      for path in paths]
@@ -722,7 +741,7 @@ def _commit(paths: Sequence[Path], what: str, *, report_warning: Callable[[str],
                         return
                     if attempt == 4 or git("rev-parse", "--verify", "-q", "HEAD").stdout.strip() == head:
                         raise ChangeReviewError(updated.stderr.strip() or "git update-ref failed")
-    except (ChangeReviewError, OSError) as error:
+    except (ChangeReviewError, OSError, conf.Unusable) as error:
         reason = next(iter(str(error).splitlines()), type(error).__name__)
         if readiness is None:
             report_warning(f"change review: {paths[0]} written but not committed: {reason}; the next write commits it")
@@ -3666,7 +3685,7 @@ def record_verdict(
     """Record a verdict once. Remove unused images from unlinked rows."""
     change = _verdict_write(path, row, verdict, day, superseded=superseded, file_linked_report=file_linked_report)
     result = _edit(path, production, day, change.write, lambda _: f"verdict {row}",
-                   report_warning=commit_warning or report_warning, publish=publish)
+                   report_warning=commit_warning or report_warning, publish=publish, verdict=True)
     try:
         change.after()
     except Exception as error:
@@ -4356,7 +4375,8 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
             result = _edit(path, production, day,
                            lambda lines: _write_linked_verdict(path, lines, local_row, verdict, day, attempt),
                            lambda _: f'verdict {local_row}', publish=publish,
-                           report_warning=cleanup.commit_failed if cleanup.require_git_commit else warnings.append)
+                           report_warning=cleanup.commit_failed if cleanup.require_git_commit else warnings.append,
+                           verdict=True)
         elif isinstance(cleanup, NoVerdictCleanup):
             result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,
                                     file_linked_report=file_linked_report)
