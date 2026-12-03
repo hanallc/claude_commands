@@ -383,9 +383,10 @@ This narrows spec 6a item 3.
 Herdr cannot read and clear the composer in one step.
 A clear can erase a user keystroke.
 
-The command checks the composer before it verifies the conversation and terminal.
+The command checks the visible composer before it verifies the conversation and terminal.
 It reads the composer again before submission and refuses a draft.
 A keystroke between the final read and submission can join the input.
+The command reads the footer from the active terminal screen for both harnesses.
 For Codex, the command checks new transcript entries for mixed input.
 It reads complete rollout records after the offset it saved before submission.
 The latest settings event for the selected thread must match the requested model and effort.

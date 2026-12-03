@@ -3336,11 +3336,15 @@ class Herdr:
             raise HerdrFailure(f"{pane}: the terminal changed", "wrong_target")
 
     def command_footer(self, pane: str, terminal: str, *, target: str, codex: bool) -> tuple[str, ...]:
-        """Read the live footer for the verified conversation."""
-        visible = self._visible_screen(pane)
-        self.check_command_target(pane, terminal, target=target, codex=codex)
-        active = _composer_region(visible, codex=codex)
-        return tuple(_prompt_screen(visible).splitlines()[active.end:]) if isinstance(active, ComposerRegion) else ()
+        """Read the footer from the active terminal screen for the verified conversation."""
+        screen = self.run("pane", "read", pane, "--source", "detection")
+        try:
+            self.check_command_target(pane, terminal, target=target, codex=codex)
+        except subprocess.TimeoutExpired:
+            operation_deadline.check()
+            raise
+        composer = _composer_region(screen, codex=codex)
+        return tuple(screen.splitlines()[composer.end:]) if isinstance(composer, ComposerRegion) else ()
 
     def _check_empty_command_composer(self, pane: str, *, codex: bool) -> None:
         region = _composer_region(self._visible_screen(pane), codex=codex)

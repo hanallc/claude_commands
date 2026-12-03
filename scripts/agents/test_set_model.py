@@ -6,6 +6,7 @@ import io
 import json
 import math
 import os
+import subprocess
 import tempfile
 import time
 import unittest
@@ -86,6 +87,7 @@ class FakePane:
     final_status: str | None = None
     conversation: str = ""
     next_conversation: str = ""
+    scrolled_up: bool = False
 
     def screen(self) -> str:
         if self.family == "codex":
@@ -129,6 +131,9 @@ class FakeHerdr(herdr.Herdr):
     def run(self, *arguments: str, deadline: float = math.inf) -> str:
         del deadline
         match arguments:
+            case ["pane", "read", pane, "--source", "visible", "--format", "ansi"]:
+                fixture = self.fixtures[pane]
+                return "Earlier output" if fixture.scrolled_up else fixture.screen()
             case ["pane", "read", pane, *_]:
                 return self.fixtures[pane].screen()
             case ["agent", "prompt", pane, text]:
@@ -445,22 +450,44 @@ class SetModelTests(unittest.TestCase):
                 self.assertEqual([call[-1] for call in FakeHerdr.calls], [OPUS_COMMAND, "/effort high"])
 
     def test_claude_confirms_working_pane_when_the_footer_changes(self) -> None:
-        fixture = FakePane("claude", "Fixture history", status="Fable 5.2 medium",
-                           agent_status=herdr.AgentStatus.WORKING, refuses=True)
-        pane = self.row("brain", fixture)
-        waited_for: list[str] = []
+        for scenario, expected_code, expected_output in (
+            ("live viewport", 0, "100 percent\n"),
+            ("scrolled viewport", 0, "100 percent\n"),
+            ("process check timed out", 1, "brain: the screen did not confirm the model and effort\n"),
+        ):
+            with self.subTest(scenario=scenario):
+                FakeHerdr.calls.clear()
+                fixture = FakePane("claude", "Fixture history", status="Fable 5.2 medium",
+                                   agent_status=herdr.AgentStatus.WORKING, refuses=True)
+                pane = self.row("brain", fixture)
+                waited_for: list[str] = []
+                now = time.monotonic()
 
-        def update_footer(seconds: float) -> None:
-            del seconds
-            command = FakeHerdr.calls[-1][-1]
-            waited_for.append(command)
-            if waited_for.count(command) == 2:
-                fixture.status = "Opus 5.5 medium" if command == OPUS_COMMAND else "Opus 5.5 high"
+                def update_footer(seconds: float) -> None:
+                    del seconds
+                    command = FakeHerdr.calls[-1][-1]
+                    waited_for.append(command)
+                    if command == "/effort high" and scenario == "scrolled viewport":
+                        fixture.scrolled_up = True
+                    if waited_for.count(command) == 2:
+                        fixture.status = "Opus 5.5 medium" if command == OPUS_COMMAND else "Opus 5.5 high"
 
-        self.assert_panes(self.invoke("producers", "opus", panes=(pane,), on_wait=update_footer),
-                          0, "100 percent\n")
-        self.assertEqual([call[-1] for call in FakeHerdr.calls], [OPUS_COMMAND, "/effort high"])
-        self.assertEqual(waited_for, [OPUS_COMMAND, OPUS_COMMAND, "/effort high", "/effort high"])
+                def check_process(pane_id: str, kind: str, timeout: float, *,
+                                  pane_row: object = None) -> herdr.NativeAgentProcess:
+                    nonlocal now
+                    if scenario == "process check timed out" and fixture.status == "Opus 5.5 high":
+                        now += timeout
+                        self.assertEqual(now, worker_lifecycle.effective_deadline())
+                        raise subprocess.TimeoutExpired(["herdr", "pane", "process-info"], timeout)
+                    return self.native_pane_process(pane_id, kind, timeout, pane_row=pane_row)
+
+                with (patch.object(FakeHerdr, "native_pane_process", side_effect=check_process),
+                      patch.object(set_model, "_checks", return_value=set_model.ScreenChecks(0, 1)),
+                      patch.object(time, "monotonic", side_effect=lambda: now)):
+                    self.assert_panes(self.invoke("producers", "opus", panes=(pane,), on_wait=update_footer),
+                                      expected_code, expected_output)
+                self.assertEqual([call[-1] for call in FakeHerdr.calls], [OPUS_COMMAND, "/effort high"])
+                self.assertEqual(waited_for, [OPUS_COMMAND, OPUS_COMMAND, "/effort high", "/effort high"])
 
     def test_claude_waits_until_the_pane_deadline_without_a_footer_change(self) -> None:
         fixture = FakePane("claude", "Fixture history", status="Opus 5.5 medium",
