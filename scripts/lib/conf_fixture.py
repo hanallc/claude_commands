@@ -303,7 +303,6 @@ TEST_CONFIG_DEFAULTS = {
         "gpu_size_trial_spot_max_usd_per_hour={\"g6.xlarge\":0.81,\"g6.2xlarge\":0.98,\"g6.4xlarge\":1.32,\"g6.8xlarge\":2.01,\"g4dn.xlarge\":0.53}\n"
         "gpu_instance_types=g6.xlarge g4dn.xlarge g4ad.xlarge g5.xlarge\n"
         "hana_gpu_repository=https://github.com/hanallc/hana\n"
-        "hana_gpu_selections=hana_mimesis_tools:shader_variants\n"
         "hana_gpu_instance_types=g4dn.2xlarge g6.2xlarge\n"
         "hana_gpu_spot_max_usd_per_hour={\"g4dn.2xlarge\":0.75,\"g6.2xlarge\":0.98,\"g6.4xlarge\":1.32,\"g6.8xlarge\":2.01}\n"
         "region_transfer_usd={\"ca-central-1\":0.0002,\"sa-east-1\":0.0014,\"eu-west-1\":0.0002,\"eu-west-2\":0.0002,\"eu-west-3\":0.0002,\"eu-central-1\":0.0002,\"ap-south-1\":0.0009,\"ap-northeast-1\":0.0009,\"ap-northeast-2\":0.0008,\"ap-northeast-3\":0.0009,\"ap-southeast-1\":0.0009,\"ap-southeast-2\":0.001}\n"

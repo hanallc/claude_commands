@@ -293,6 +293,10 @@ elif name == 'cargo':
         assert target.is_dir() and not list(target.iterdir())
         assert os.environ['CARGO_BUILD_JOBS'] == '8'
         assert os.environ['CARGO_NET_OFFLINE'] == 'true'
+        if progress_mode in ('empty package', 'empty target'):
+            policy = 'warn' if '--no-tests=warn' in args else args[args.index('--no-tests') + 1]
+            print('warning: no tests to run', file=sys.stderr)
+            sys.exit(0 if policy == 'warn' else 4)
         if progress_mode in ('record', 'split start'):
             compile_line = os.environ['FIXTURE_COMPILE_LINE']
             print(compile_line, file=sys.stderr, flush=True)
@@ -335,11 +339,16 @@ elif name == 'cargo':
                 ('0.9.143', hardware, '', 'ordinary'),
                 ('0.9.143', hardware, '', 'record'),
                 ('0.9.143', hardware, '', 'split start'),
-                ('0.9.143', hardware, '', 'fail')):
+                ('0.9.143', hardware, '', 'fail'),
+                ('0.9.143', hardware, '', 'empty package'),
+                ('0.9.143', hardware, '', 'empty target')):
             with self.subTest(version=version, device=device, progress=progress_mode):
                 finished.unlink(missing_ok=True)
                 progress.unlink(missing_ok=True)
                 manifest['nextest'] = 'cargo-nextest ' + version
+                selection = (['--workspace', '-E', 'package(hana_mimesis_tools)', '--no-tests=warn']
+                             if progress_mode == 'empty package' else arguments)
+                manifest['hana_nextest'] = {'arguments': selection, 'instance_types': ['g6.2xlarge']}
                 trial.write_json(folder / 'manifest.json', manifest)
                 result = subprocess.run([sys.executable, str(guest)], capture_output=True, text=True,
                     timeout=TEST_HANG_GUARD_SECS,
@@ -354,15 +363,25 @@ elif name == 'cargo':
                     self.assertFalse((folder / 'cargo-invocations').exists())
                     shutil.rmtree(folder / 'source')
                     continue
-                actual = trial.nextest_result(document, 'fixture-attempt', manifest)
+                calls = folder / 'cargo-invocations'
+                call, = calls.read_text().splitlines()
+                shutil.rmtree(folder / 'source')
+                shutil.rmtree(folder / 'target')
+                calls.unlink()
                 records_progress = progress_mode in ('record', 'split start')
-                if records_progress:
-                    extra_stderr = stderr_burst if progress_mode == 'split start' else ''
-                    self.assertEqual((actual.exit_code, actual.stdout, actual.stderr),
-                                     (0, NEXTEST_PASSED, compile_line + '\n' + NEXTEST_PLAN + extra_stderr))
+                if progress_mode == 'empty target':
+                    with self.assertRaisesRegex(ValueError, 'Cargo nextest selected no tests'):
+                        _ = trial.nextest_result(document, 'fixture-attempt', manifest)
                 else:
-                    self.assertEqual((actual.exit_code, actual.stdout, actual.stderr),
-                                     (100, 'fixture stdout\n', 'fixture stderr\n'))
+                    actual = trial.nextest_result(document, 'fixture-attempt', manifest)
+                    if progress_mode == 'empty package':
+                        expected = (0, '', 'warning: no tests to run\n')
+                    elif records_progress:
+                        extra_stderr = stderr_burst if progress_mode == 'split start' else ''
+                        expected = (0, NEXTEST_PASSED, compile_line + '\n' + NEXTEST_PLAN + extra_stderr)
+                    else:
+                        expected = (100, 'fixture stdout\n', 'fixture stderr\n')
+                    self.assertEqual((actual.exit_code, actual.stdout, actual.stderr), expected)
                 if records_progress or progress_mode == 'fail':
                     records = [trial.mapping(cast(object, json.loads(line))) for line in progress.read_text().splitlines()]
                     self.assertEqual([row['step'] for row in records[:2]], ['runner start', 'build start'])
@@ -373,14 +392,13 @@ elif name == 'cargo':
                         self.assertEqual(records[compiling]['step'], 'build start')
                         last_line = test_line if progress_mode == 'split start' else NEXTEST_PLAN.strip()
                         self.assertEqual(ledger.text(records[testing], 'line').strip(), last_line)
-                call, = (folder / 'cargo-invocations').read_text().splitlines()
-                self.assertEqual(cast(object, json.loads(call)),
-                                 ['nextest', 'run', '--locked', '--offline', '--target-dir', str(folder / 'target'),
-                                  '--no-tests', 'fail', '--color', 'never', '--message-format', 'libtest-json',
-                                  '--message-format-version', '0.1', *arguments])
-                shutil.rmtree(folder / 'source')
-                shutil.rmtree(folder / 'target')
-                (folder / 'cargo-invocations').unlink()
+                if progress_mode == 'empty package':
+                    self.assertIn('--no-tests=warn', trial.string_list(cast(object, json.loads(call))))
+                else:
+                    self.assertEqual(cast(object, json.loads(call)),
+                                     ['nextest', 'run', '--locked', '--offline', '--target-dir', str(folder / 'target'),
+                                      '--no-tests', 'fail', '--color', 'never', '--message-format', 'libtest-json',
+                                      '--message-format-version', '0.1', *arguments])
         finished.unlink()
         cargo_manifest: dict[str, object] = {**manifest, 'hana_nextest': trial.HanaGpuRequest(
             ('--workspace', '--', '-D', 'warnings'), ('g6.2xlarge',), step=trial.CargoStep('clippy')).fields()}
@@ -3255,13 +3273,22 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
     def test_nextest_counts_a_successful_retry_as_the_original_test(self) -> None:
         size = 'g6.2xlarge'
         self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
-        self.fake.nextest_stdout = NEXTEST_PASSED.replace(
+        retried = NEXTEST_PASSED.replace(
             '"event":"ok","name":"fixture::shader_variants$draws"',
             '"event":"ok","name":"fixture::shader_variants$draws#2"')
-        code, output, errors = self.nextest_cli((size,), ('--test', 'shader_variants', '--', 'draws', '--exact'))
-        self.assertEqual(code, 0, errors)
-        result = trial.mapping(cast(object, json.loads(output)))
-        self.assertEqual(result['stdout'], self.fake.nextest_stdout)
+        cases = (
+            ('integration target', ('--test', 'shader_variants', '--', 'draws', '--exact'), retried, NEXTEST_PLAN),
+            ('workspace', ('--workspace', '--tests', '--no-tests=warn'),
+             retried + NEXTEST_PASSED.replace('fixture::shader_variants', 'another_crate::lib'),
+             '    Starting 2 tests across 2 binaries\n'),
+        )
+        for case, arguments, stdout, stderr in cases:
+            with self.subTest(case=case):
+                self.fake.nextest_stdout, self.fake.nextest_stderr = stdout, stderr
+                code, output, errors = self.nextest_cli((size,), arguments)
+                self.assertEqual(code, 0, errors)
+                result = trial.mapping(cast(object, json.loads(output)))
+                self.assertEqual(result['stdout'], stdout)
 
     def test_expiry_backstop_fits_reservation_and_guest_arms_before_import(self) -> None:
         size = 'g6.2xlarge'
@@ -4441,7 +4468,7 @@ sys.exit(status)
 
         cancel = shell_functions(trial.ROOT / 'scripts/direct/verify.sh',
                                  'remove_tool_folder', 'remove_tree_watch', 'stop_assigned_gpu_unit',
-                                 'cancel_tree_run', 'forward_mac_runner_signal')
+                                 'finish_hana_gpu_cost', 'cancel_tree_run', 'forward_mac_runner_signal')
         cancel += """
 after_tree_change() { return 0; }
 find_mac_runner_pid() { runner_pid=42; }
