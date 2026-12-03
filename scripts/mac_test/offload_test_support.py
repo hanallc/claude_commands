@@ -686,18 +686,18 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
             return ["--assignment-file", str(assignment_file)]
 
     def end_fixture_placements(self, *, keep: str = "") -> None:
-        """Cancel earlier waits and unused grants for this test process.
+        """Cancel waits and unused grants from fixture assignment files.
 
-        In-process commands use the test process as their coordinator. It stays alive between commands.
-        A wait after a busy refusal can get a grant when a new probe reads the Mac as free.
-        Cancel that wait so it cannot reserve the Mac after its command ends.
+        The fixture supplies these assignments without a Verify coordinator.
+        It must end the retry wait when the adapter command ends.
         """
         admission = caller_admission(self, self.root, self.environment)
         with self.protect_wait("unused fixture placements to end"), admission.loop_turn():
             server = admission.server
             waiting = cast(Callable[[wire.PlacementRequest], bool], getattr(server, "_placement_waiting"))
             for episode, request in tuple(server.placement_requests.items()):
-                if episode == keep or request.owner.pid != os.getpid():
+                if (episode == keep or request.owner.pid != os.getpid()
+                        or not (self.root / f"assignment-{episode}.json").is_file()):
                     continue
                 key = server.current_assignments.get(episode, "")
                 saved = server.assignments.get(key)

@@ -5430,7 +5430,8 @@ def submit_direct_placement(request: OffloadRequest, since: float,
         time.sleep(records.read_memory_config().waiting_pass_seconds)
 
 
-def report_placement_result(controller: ProcessController, request: OffloadRequest, result: MacOffloadResult) -> None:
+def report_placement_result(controller: ProcessController, request: OffloadRequest, result: MacOffloadResult, *,
+                            direct: bool = False) -> None:
     """Report a settled adapter path without inventing a remote process identity."""
     from scripts.build_queue import admission_client, admission_protocol as wire, admission_records
 
@@ -5442,6 +5443,12 @@ def report_placement_result(controller: ProcessController, request: OffloadReque
         return
     evidence = controller.attempt_evidence
     provider = evidence.provider
+    path = (placement.DispatchPathSettled() if isinstance(controller.pending, SettledDispatchOperations)
+            else placement.DispatchPathPending("a claim or start child remains active"))
+    if direct and assigned.destination.provider == "mac" and isinstance(result, BusyMacDecline):
+        _ = admission_client.report_execution(wire.ExecutionReport(uuid.uuid4().hex, assigned, provider,
+            evidence.execution, placement.AttemptCancelled(result.reason), path))
+        return
     if (isinstance(provider, placement.ProviderClaimReference)
             and (provider.episode, provider.attempt) != (assigned.episode, assigned.attempt)):
         if isinstance(controller.pending, SettledDispatchOperations):
@@ -5486,17 +5493,16 @@ def report_placement_result(controller: ProcessController, request: OffloadReque
         outcome = placement.AttemptDeclined(result.reason)
     else:
         outcome = placement.AttemptOutcomeUnavailable("the provider has unresolved execution or cleanup")
-    path = (placement.DispatchPathSettled() if isinstance(controller.pending, SettledDispatchOperations)
-            else placement.DispatchPathPending("a claim or start child remains active"))
     _ = admission_client.report_execution(wire.ExecutionReport(uuid.uuid4().hex, assigned, provider,
                                                                evidence.execution, outcome, path))
 
 
 def write_attempt_records(controller: ProcessController, request: OffloadRequest, result: MacOffloadResult, started: float,
-                          hana_writes: Sequence[OffloadRecordWrite] = ()) -> None:
+                          hana_writes: Sequence[OffloadRecordWrite] = (), *, direct: bool = False) -> None:
     writes = (
         *hana_writes,
-        OffloadRecordWrite('the placement report', partial(report_placement_result, controller, request, result)),
+        OffloadRecordWrite('the placement report', partial(report_placement_result, controller, request, result,
+                                                          direct=direct)),
         OffloadRecordWrite('the attempt', partial(persist_attempt, request, result, controller.attempt_evidence, started)),
     )
     for entry in writes:
@@ -5534,7 +5540,7 @@ def report_result_details(request: OffloadRequest, result: MacOffloadResult) -> 
 
 
 def report_offload_completion(controller: ProcessController, request: OffloadRequest,
-                              result: MacOffloadResult, started: float) -> None:
+                              result: MacOffloadResult, started: float, *, direct: bool = False) -> None:
     """Report completion after the caller has the verdict."""
     with suppress(Exception):
         try:
@@ -5542,7 +5548,7 @@ def report_offload_completion(controller: ProcessController, request: OffloadReq
             if sys.stderr is not None and isinstance(controller.pending, PendingHanaOperation):
                 print(f'offload: Hana cleanup pending. {controller.pending.reason}', file=sys.stderr)
         finally:
-            write_attempt_records(controller, request, result, started, controller.hana_record_writes)
+            write_attempt_records(controller, request, result, started, controller.hana_record_writes, direct=direct)
 
 
 def main() -> int:
@@ -5630,7 +5636,7 @@ def main() -> int:
                 pass
         status = 75
     else:
-        report_offload_completion(controller, request, result, started)
+        report_offload_completion(controller, request, result, started, direct=direct)
         return status
     write_attempt_records(controller, request, result, started)
     return status
