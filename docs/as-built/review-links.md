@@ -918,6 +918,19 @@ Proposal filing reports the reason before it saves a record or reserves its ID.
 Review checks that the selected Question still matches the saved record before it replaces a pending follow-up.
 The `answer-question` command rereads the selected Question file before draft review and under the owner lock.
 The command checks the record owner and the saved ID and refuses an unreadable target.
+A reply to an earlier Ask question keeps the latest question open.
+The pending Studio message stores the question ID and the log position of its original Ask.
+The first send and each retry use this same Ask ID in the sender log.
+A delayed message for a superseded Ask includes its original command and the supersession notice while the Question is open.
+A delayed message for a closed Question gives the closure notice and omits the reply command.
+Review uses sent, queued and kept entries to recover an earlier Ask.
+A recorded Ask ID identifies the Ask even if other Asks have the same words.
+The recorded Ask ID also identifies the original Ask in older messages with a reply command for a newer Ask.
+A routing line change does not affect recovery by a recorded Ask ID.
+For a legacy entry without a recorded ID, Review renders each saved Ask with the send formatter.
+Review compares the full message, including any routing line or delayed delivery notice, and normalizes only whitespace.
+Review refuses the legacy reply unless exactly one Ask matches.
+Review skips the write if that Ask already has the same answer, including a legacy answer without an ID.
 Ordinary reminders serve the owner's session; Review excludes them from items and counts.
 Questions without an owner remain visible under Owner unavailable.
 An owner id with no staff row also shows as Owner unavailable in the Owner menu and on each card.
@@ -2130,16 +2143,20 @@ Each item must have every selected tag.
 Type part of a tag in the pop-up box to show only the tags that contain it. Enter selects the first one.
 Select All in the pop-up, or the X on the Tag pill, to clear the tag selection.
 
-The Tags cell of each row also holds the tag field. The open item has no Tags section.
-The field binds at its first focus, and a click in the field does not open or close the row.
+When the item view is closed, the tag field stays in the Tags cell.
+On an open item, the tag editor shows below the title. The pencil stays beside the last word.
+Focus the editor to see existing tags. Type to filter the suggestions and mark the matching letters.
+Use the arrow keys to move the highlight. Press Enter or select a suggestion to add the tag.
+Selecting a tag clears the query.
+The suggestions offer Create for a new tag and scroll when they exceed the available space.
+Select the × on a pill, or press Backspace in the empty field, to remove a tag at once.
+The editor keeps focus after each edit. The suggestions move under the cursor when a pill leaves.
+
+A click in either tag field does not open or close the item.
 The editor reuses signed List action data when the item has it.
 Otherwise, it requests signed data for the keeper and item when the field gets focus.
-Type a tag in the field and press Enter, or select a suggestion.
-The suggestions show matching tags first and offer Create for a new tag.
-The field keeps focus after a save.
 The field shows the tag validation error for invalid text.
 Tags cannot contain Unicode control characters (`Cc`) or lone surrogates (`Cs`).
-Point at a tag and select its ×, or press Backspace in the empty field, to remove a tag.
 The editor offers Undo only for a removal that the server confirms.
 If another session already removed the tag, the editor shows the current tags.
 Select Undo before the notice fades to add the tag again.
@@ -2147,10 +2164,12 @@ The same signed List action path uses `the_list.add_tag` and `the_list.remove_ta
 The List sends tag edits for one item in order and shows the pending count.
 Backspace uses the tag order after the pending edits.
 If a save fails, the List reads the item's current tags.
+If the add fails, the open item editor restores the query and its suggestions if the user has made no newer edit.
 The editor shows a save error only for the latest edit.
 
 Each item shows under one Show chip.
-New, Working, Delivered and Closed follow the state. Needs me, Blocked and Paused follow the marks.
+New, Working, Delivered and Closed follow the saved state. Needs me, Blocked and Paused follow the marks.
+A Paused mark on a Working item keeps it out of the Working count, including when a producer owes a follow-up.
 Answered includes items with New answer and Answered Question items.
 New also holds Scheduled items, because no one works on them before their start time.
 The scheduler sets Working at the start time.
@@ -2364,7 +2383,9 @@ A segment wraps within a word only if the segment exceeds the available width.
 The Owner menu includes record owners without a current staff row.
 The Producer menu beside it lists each producer that a record names.
 An address with a producer that no record names shows all producers.
-The State column shows the saved state of each item.
+The State column shows the saved state of each item. A Paused mark replaces the Working pill.
+The expanded item and the item on the Delivered page use the same pill.
+State sorting and search use the displayed state for paused work.
 Closing an item clears its unread mark.
 An older address with `show=done` or `state=Closed` opens Closed.
 An older address with `show=unread` or `unread=1` opens All and ignores the retired Unread only filter.
@@ -3638,6 +3659,11 @@ A server restart loses the receipts.
 The new server acknowledges a request for an earlier generation when the request never reached it, so the snapshot shows its result.
 Mockups and Review check the script version before the snapshot sequence so a rollback can reload the page.
 A reload restores the drafts, including drafts for removed pictures.
+A complete snapshot shows a draft for a removed picture in the read-only card if no retry remains.
+A read-only **Unsent feedback** card keeps the draft words available to copy.
+A refresh keeps keyboard focus on **Delete** if its draft card remains.
+**Delete** removes the draft from memory and session storage.
+The browser removes the card at once and sends no request.
 The card list keeps its column when no picture card is left, so a draft card for a removed picture keeps the full width.
 If draft storage fails, the page keeps the drafts in memory and blocks automatic reloads.
 While one request is active for a picture, its submit buttons are disabled.
