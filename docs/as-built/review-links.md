@@ -1630,7 +1630,10 @@ A progress record stores the initiator, cause, target, start time, and member or
 Each member result keeps the requested account. An unknown account shows as moving in the Now line.
 A move stops all its members before it starts any of them.
 The writer marks each member **stopped** when its stop ends, and **moved** when it is live on the target (List 1078).
-The bar shows moved, stopped and stopping members; the count line adds "N stopped" while members wait to start.
+A member stays **moved** if the move proved it live and a later check reports unknown liveness.
+Proof of an early exit still records a failure.
+The bar shows moved, stopped and stopping members.
+The count line shows "1 starts" or "N start" while stopped members wait to start.
 One Now line names the members that stop; a second names the stopped members that start on the target.
 While a move runs, the page reads every `accounts_move_refresh_seconds`, 2 at the start, in `config/review_links.conf`.
 The Next line names the next unit and gives the number of other units that wait.
@@ -1649,27 +1652,30 @@ The note uses `move.stuck_seconds` in `config/shutdown.conf`.
 The note uses "task" when the command does not identify the type of task.
 Each refresh adds or removes the card and replaces the dialog history, also while the dialog is open.
 The page preserves open move details that still exist.
-The writer saves the current batch with each result and saves the full batch at the end.
+The writer saves the current batch with each result and marks the full batch ended in its final write.
 The page offers retry when the member is off the target account and no operation holds it.
 The page uses the board's local session read to check the account, including sessions outside counted roles.
 The Accounts POST accepts one failed member from one saved batch.
 The server starts the standard hand move command in a detached process.
 The command handles the row lock, queue and wait limit.
-The failure line and retry response use the same rule for these messages.
+The failure line gives one of these details when it applies.
 
-- `Another move is in progress. Try again when it ends.`
+- `Another move is in progress.`
 - `<unit> has no saved session.`
-- `Another task held its row. Try again when it ends.`
-- `The move ended before it reached this row. Try again.`
-- `The retry did not start. Try again.`
+- `Another task held its row.`
+- `The move ended before it reached this row.`
 
 A move whose process ended without a result shows each unfinished member as failed with the move-ended text.
 A held or move-ended staff member shows `moved` with `at a later start` when its row later starts on the target.
+The page can recover a failed Claude result after the writer marks the batch ended.
+It can also recover the result when it proves the writer process is gone.
+The page checks that the same process generation runs the session in the full destination folder.
+For other failures it saves a plain `moved` result with the recorded duration.
 
 The progress record keeps the diagnostic for the move.
 The server logs one diagnostic line to stderr when it refuses a retry or fails to start it.
 The browser accepts a retry only when the HTTP response succeeds and its state is `saved`.
-A malformed retry or any other response uses the third message.
+A malformed retry or any other response shows `The retry did not start. Try again.`
 A second retry starts another hand move.
 A hand move to the account the member already uses reports "already on" and stops no process.
 The server keeps the last good page, its completion time, its render times, and its data revision under one lock.
@@ -2144,7 +2150,8 @@ If a save fails, the List reads the item's current tags.
 The editor shows a save error only for the latest edit.
 
 Each item shows under one Show chip.
-New, Working, Delivered and Closed follow the state. Needs me, Blocked and Paused follow the marks.
+New, Working, Delivered and Closed follow the saved state. Needs me, Blocked and Paused follow the marks.
+A Paused mark on a Working item keeps it out of the Working count, including when a producer owes a follow-up.
 Answered includes items with New answer and Answered Question items.
 New also holds Scheduled items, because no one works on them before their start time.
 The scheduler sets Working at the start time.
@@ -2358,7 +2365,9 @@ A segment wraps within a word only if the segment exceeds the available width.
 The Owner menu includes record owners without a current staff row.
 The Producer menu beside it lists each producer that a record names.
 An address with a producer that no record names shows all producers.
-The State column shows the saved state of each item.
+The State column shows the saved state of each item. A Paused mark replaces the Working pill.
+The expanded item and the item on the Delivered page use the same pill.
+State sorting and search use the displayed state for paused work.
 Closing an item clears its unread mark.
 An older address with `show=done` or `state=Closed` opens Closed.
 An older address with `show=unread` or `unread=1` opens All and ignores the retired Unread only filter.
@@ -3632,6 +3641,11 @@ A server restart loses the receipts.
 The new server acknowledges a request for an earlier generation when the request never reached it, so the snapshot shows its result.
 Mockups and Review check the script version before the snapshot sequence so a rollback can reload the page.
 A reload restores the drafts, including drafts for removed pictures.
+A complete snapshot shows a draft for a removed picture in the read-only card if no retry remains.
+A read-only **Unsent feedback** card keeps the draft words available to copy.
+A refresh keeps keyboard focus on **Delete** if its draft card remains.
+**Delete** removes the draft from memory and session storage.
+The browser removes the card at once and sends no request.
 The card list keeps its column when no picture card is left, so a draft card for a removed picture keeps the full width.
 If draft storage fails, the page keeps the drafts in memory and blocks automatic reloads.
 While one request is active for a picture, its submit buttons are disabled.

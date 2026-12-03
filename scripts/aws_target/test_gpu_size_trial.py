@@ -2037,6 +2037,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 expected: dict[str, object] = {'region': region, 'zone': launched_zone}
                 if case != 'report write fails':
                     expected['instance'] = instance
+                    expected['instance_type'] = size
                 if case in ('AWS launch time', 'first describe has the launch time', 'later describe has the launch time',
                             'describe time write retries'):
                     expected['launched_at'] = launched_at

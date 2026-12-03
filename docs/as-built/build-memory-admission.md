@@ -3211,11 +3211,18 @@ When it starts, its need reduces the room for rows behind it.
 The hand command and the size comparison hold no place, so their preparation waits in the line.
 The queued path checks that AWS is on and the `hana-gpu` slot is free in `run_gpu_assignment` before preparation.
 The feed uses the assignment's claim ID to find the GPU trial folder.
-It uses the selected attempt in `online.json` to find the current box after a retry.
-When `online.json` is absent, the feed requires a running booking that matches the box.
-The Machine cell shows `instance_type` from the box's `request.json`.
+The feed reads the GPU type from the selected attempt in `online.json` or a running booking for the trial.
+Before selection, it uses a single type in the trial's `request.json` or the runner's `--box-type` value.
+After launch, `launch.json` supplies the actual instance type when it has that field.
 The feed reads `launched_at` and `spot_price` from the box's `launch.json`.
 The Cost cell uses the saved hourly price and increases while the box runs on the live page.
+
+Before a CPU gate selects a box, the feed shows the pin or the only eligible configured type.
+When the gate records a selection, the feed shows that type from the linked `launch.json`.
+For a legacy gate, the feed links the worker to the run by its sidecar and process start time.
+For the kept Hana CPU box, the feed reads the type from the setup record for the assigned instance.
+The Machine cell shows `—` when these records give no type.
+
 The hand command runs the same `gpu_setup` check before its preparation.
 Its folder is the exported trial source under `~/.local/state/gpu-size-trial`.
 Its need reads only `build` peaks whose folder is under that root, so Cargo build peaks never size it.

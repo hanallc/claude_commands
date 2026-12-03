@@ -293,7 +293,7 @@ class OffloadCommandTests(SeededCleanupFixture):
                         if call["command"] == "pgrep":
                             self.assertEqual(call["args"], ["-u", str(os.getuid()), "-f", command_pattern])
                         if call["command"] == "lsof":
-                            self.assertEqual(call["args"], ["-a", "-u", str(os.getuid()), "-d", "cwd", "-Fpn"])
+                            self.assertEqual(call["args"], ["-n", "-P", "-a", "-u", str(os.getuid()), "-d", "cwd", "-Fpn"])
                     answer = (self.stub_directory / "selector-answer").read_text()
                     if pgrep_status == 1 and lsof_status == 0:
                         self.assertNotIn("sleep", names)

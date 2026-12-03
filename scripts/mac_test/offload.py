@@ -2770,7 +2770,7 @@ def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSe
     script = [_MAC_DISK_PROBE]
     timeout = config.probe_timeout_s
     if mirrors:
-        script.append('if mac_cwd_records=$(lsof -a -u "$(id -u)" -d cwd -Fpn); then')
+        script.append('if mac_cwd_records=$(lsof -n -P -a -u "$(id -u)" -d cwd -Fpn); then')
         script.append('lsof() { printf "%s\\n" "$mac_cwd_records"; }')
         for index, mirror in enumerate(mirrors):
             selector = mirror_selector_script(KnownRepository(mirror), target)
@@ -3580,7 +3580,8 @@ def mac_mirror_selector_script(scope: MirrorScope, fixed: HeldOffloadFolder | Re
         [ "$selector_result" -eq 1 ] || return 1
     fi
 '''
-        + f'    file_records=$(lsof -a -u "$(id -u)"{file_scope} -Fpn) || return 1\n'
+        # -n and -P skip host and port name lookups; with them a full Mac scan takes 21 s, not under 1 s.
+        + f'    file_records=$(lsof -n -P -a -u "$(id -u)"{file_scope} -Fpn) || return 1\n'
         + r'''\
     file_pids=$(printf '%s\n' "$file_records" | awk -v pattern="$mirror_file_pattern" '/^p/ { pid = substr($0, 2) } $0 ~ pattern { print pid }') || return 1
     printf '%s\n%s\n' "$command_pids" "$file_pids" | awk '/^[0-9]+$/ && !seen[$0]++ { print }'

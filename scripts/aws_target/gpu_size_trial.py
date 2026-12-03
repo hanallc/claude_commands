@@ -2015,7 +2015,8 @@ def gpu_launch_report(launched: dict[str, object], instance: str, region: str, z
     launched_zone = reply_zone if isinstance(reply_zone, str) and reply_zone else zone
     reply_size = launched.get('InstanceType')
     launched_size = reply_size if isinstance(reply_size, str) and reply_size else size
-    report: dict[str, object] = {'region': region, 'zone': launched_zone, 'instance': instance}
+    report: dict[str, object] = {'region': region, 'zone': launched_zone, 'instance': instance,
+                                 'instance_type': launched_size}
     launched_at = gpu_launch_timestamp(launched.get('LaunchTime'))
     if launched_at != 'unreported':
         report['launched_at'] = launched_at
