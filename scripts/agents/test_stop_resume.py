@@ -6159,7 +6159,9 @@ class StopResumeTests(unittest.TestCase):
         identity = self.entry["session_id"]
         registry = sessions.sessions_dir() / "456.json"
         socket_path = str(self.root / "456.sock")
-        settings = conf.read("shutdown")
+        shutdown_config = self.root / "configuration" / "shutdown.conf"
+        _ = write_config_fixture(shutdown_config, "start_seconds=20\nopening_prompt_seconds=90\n")
+        settings = conf.read(shutdown_config)
         ready_at = settings.number("start_seconds") + 1
         opening_seconds = settings.number("opening_prompt_seconds")
         owner = unit_lookup.ProvedLiveUnit(unit_lookup.LiveClaude("alpha", identity, socket_path, 456),
@@ -6265,6 +6267,9 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(self.client.closed, [])
 
     def test_move_records_the_callers_process_account_instead_of_a_stale_source(self) -> None:
+        shutdown_config = self.root / "configuration" / "shutdown.conf"
+        _ = write_config_fixture(shutdown_config, "stay_seconds=10\n")
+        stay_seconds = conf.read(shutdown_config).number("stay_seconds")
         for label in ("codex1", "codex2"):
             home = self.root / f".{label}"
             home.mkdir(exist_ok=True)
@@ -6304,7 +6309,7 @@ class StopResumeTests(unittest.TestCase):
                     if stay == "complete":
                         return ""
                     if stay == "deadline":
-                        self.clock.elapsed = deadline - min(0.05, conf.read("shutdown").number("stay_seconds") / 2)
+                        self.clock.elapsed = deadline - min(0.05, stay_seconds / 2)
                     with patch.object(stop_resume, "_same_process", side_effect=observe_process):
                         return _REAL_CHECK_STAY(session, pane, account_label, pid, generation, requester, why)
 
