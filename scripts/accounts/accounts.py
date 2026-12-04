@@ -3087,20 +3087,20 @@ def live_group_members() -> dict[ClaudeGroup, list[LiveGroupMember]]:
 
 @dataclass(frozen=True)
 class InvalidProducerSettings:
-    """The producer has no usable launch settings for this operation."""
+    """The producers have no usable launch settings for this operation."""
 
 
-_scoped_producer_settings: ContextVar[dict[staff.StaffId, models_registry.LaunchSettings | InvalidProducerSettings]] = (
+_scoped_producer_settings: ContextVar[list[models_registry.LaunchSettings | InvalidProducerSettings]] = (
     ContextVar("scoped_producer_settings"))
 
 
 @contextmanager
 def settings_report_scope() -> Generator[None]:
-    """Resolve and report each producer's settings once within an operation."""
+    """Resolve and report the producer settings once within an operation."""
     try:
         _ = _scoped_producer_settings.get()
     except LookupError:
-        token = _scoped_producer_settings.set({})
+        token = _scoped_producer_settings.set([])
         try:
             yield
         finally:
@@ -3109,18 +3109,18 @@ def settings_report_scope() -> Generator[None]:
         yield
 
 
-def producer_settings(member: staff.StaffRow) -> models_registry.LaunchSettings | InvalidProducerSettings:
-    """Read one producer's settings and exclude it when its settings are invalid."""
-    resolved = _scoped_producer_settings.get({})
-    if member.id in resolved:
-        return resolved[member.id]
+def producer_settings() -> models_registry.LaunchSettings | InvalidProducerSettings:
+    """Read the settings of all producers; invalid settings exclude each producer."""
+    resolved = _scoped_producer_settings.get([])
+    if resolved:
+        return resolved[0]
     try:
         settings: models_registry.LaunchSettings | InvalidProducerSettings = (
-            models_registry.launch_settings("producers", member.name))
+            models_registry.producer_launch_settings())
     except ValueError as error:
-        account_anomaly(f"{member.name}: {error}")
+        account_anomaly(f"producers: {error}")
         settings = InvalidProducerSettings()
-    resolved[member.id] = settings
+    resolved.append(settings)
     return settings
 
 
@@ -3133,7 +3133,7 @@ def eligible_producers(membership: staff.StaffSnapshot, family: str) -> tuple[st
                  if not isinstance(row.paused, staff.Paused)
                  and (not isinstance(row.doc, staff.LiveDoc) or row.doc.machine == machine)
                  and (not isinstance(row.worktree, staff.PresentWorktree) or row.worktree.machine == machine)
-                 and isinstance(settings := producer_settings(row), models_registry.LaunchSettings)
+                 and isinstance(settings := producer_settings(), models_registry.LaunchSettings)
                  and settings.kind == family)
 
 
@@ -3246,8 +3246,8 @@ def placement(group: ClaudeGroup, now: datetime, *, exclude: frozenset[str] = _N
 def group_family(group: ClaudeGroup) -> refusals.ModelFamily | refusals.UnknownFamily:
     """Read the group's model family from the staff model setting in the model registry.
 
-    Producers use their [producers] rows; showrunners and unit directors use [production.claude].
-    Producers on two families, or an unreadable setting, give an unknown family.
+    Producers use producer_defaults.model; showrunners and unit directors use [production.claude].
+    An unreadable setting gives an unknown family.
     """
     families = group_model_families(group)
     return next(iter(families)) if len(families) == 1 else refusals.UNKNOWN_FAMILY
@@ -3265,16 +3265,12 @@ def group_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily |
         role = "director" if group == "units" else "showrunner"
         model = sections.get("production.claude", {}).get(role, "").partition(":")[0]
         return frozenset({refusals.model_family(model, known)})
-    families: set[refusals.ModelFamily | refusals.UnknownFamily] = set()
-    for value in sections.get("producers", {}).values():
-        try:
-            profile = models_registry.parse_producer_profile(value)
-        except ValueError:
-            families.add(refusals.UNKNOWN_FAMILY)
-            continue
-        if profile.family == "claude":
-            families.add(refusals.model_family(profile.model, known))
-    return frozenset(families)
+    section, key = models_registry.PRODUCER_PROFILE_ROW
+    try:
+        profile = models_registry.parse_producer_profile(sections.get(section, {}).get(key, ""))
+    except ValueError:
+        return frozenset({refusals.UNKNOWN_FAMILY})
+    return frozenset({refusals.model_family(profile.model, known)} if profile.family == "claude" else ())
 
 
 def group_label(groups: GroupAccounts, group: ClaudeGroup) -> str | GroupNotConfigured:
@@ -8664,7 +8660,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         if owner is not None and owner.kind in ("showrunner", "worker"):
             role = "showrunners" if owner.kind == "showrunner" else "workers"
         if owner is not None and owner.kind == "producer":
-            settings = producer_settings(owner)
+            settings = producer_settings()
             role = ("producers" if isinstance(settings, models_registry.LaunchSettings) and settings.kind == "claude"
                     else "")
         label = claude_config_label(directory) if directory is not None else "account unreadable"
@@ -8688,7 +8684,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     # A member without a live session belongs to its selected role account.
     for member in (*staff.active(membership, "unit"), *staff.active(membership, "showrunner"),
                    *(row for row in staff.active(membership, "producer")
-                     if isinstance(settings := producer_settings(row), models_registry.LaunchSettings)
+                     if isinstance(settings := producer_settings(), models_registry.LaunchSettings)
                      and settings.kind == "claude")):
         if member.current_session in live or not local_member(member):
             continue
@@ -8735,7 +8731,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         if include_workers and member.id not in observed_workers and member.current_session not in observed_workers
         and isinstance(membership.backends.get(member.id), staff.CodexBackend) and local_member(member)]
     codex_producers = [member for member in staff.active(membership, "producer")
-        if local_member(member) and isinstance(settings := producer_settings(member), models_registry.LaunchSettings)
+        if local_member(member) and isinstance(settings := producer_settings(), models_registry.LaunchSettings)
         and settings.kind == "codex"]
     if include_session_starts or open_codex_workers or unobserved_workers or codex_producers:
         codex_processes = _local_codex_processes()

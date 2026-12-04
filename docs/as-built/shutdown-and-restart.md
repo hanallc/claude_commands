@@ -523,9 +523,9 @@ A completed recovery rerun restores the workers again.
 Account moves and restart share the same resume arguments, account selection, and pane launch code.
 Each producer uses its own tab in the `producers` workspace of the shared herdr session.
 `config/staff.conf` supplies the workspace through `producer_workspace`.
-`restart.producer_launch(row)` resumes `row.current_session` with the producer's configured settings.
+`restart.producer_launch(row)` resumes `row.current_session` with the producer profile.
 `restart.producer_resume(row, entry)` preserves saved launch options through `pane_record.configured_resume_arguments`.
-It takes the family, model, and effort from the current producer settings.
+It takes the family, model, and effort from the current producer profile.
 `pane_launch` reads `--effort` and `--autocompact` as options with a value.
 
 Claude launches use the auto-compact window for producer, showrunner, unit, or worker from `[compact_windows]` in `config/models.conf`.
@@ -544,17 +544,17 @@ First admission binds the new conversation to the existing producer row.
 A retry uses the saved admission record to complete the launch or bind the live conversation.
 If an interruption occurs after tab creation and before the admission write, a retry can leave an extra shell tab open.
 
-`models_registry.launch_settings("producers", name)` validates each `family:model:effort` value in `config/models.conf`.
-The configured lines are:
+`producer_defaults.model` in `config/models.conf` is the one saved profile of all producers, in the form `family:model:effort`.
+`agents set-model producers` writes it.
+`models_registry.producer_launch_settings()` validates it for each producer start, restart, resume, move, transfer, and clone.
+No row for one producer exists. A `[producers]` section in the file has no effect.
 
 ```ini
-[producers]
-morty=claude:fable:high
-brain=claude:fable:high
-dwight=claude:fable:high
+[producer_defaults]
+model=claude:fable:medium
 ```
 
-These model names are aliases that the shared model registry resolves.
+The model name is an alias that the shared model registry resolves.
 `member_account.producer_account(kind, *, to="")` selects the account before admission.
 An admitted producer's same-family resume uses `member_account.resume_account`.
 Both functions select the workers account for Codex.
@@ -562,8 +562,8 @@ Claude uses the producers account, or the showrunners account while the producer
 An explicit `--to` overrides that selection.
 
 `accounts.eligible_producers(membership, family)` selects active, unpaused, local producers of the configured family.
-`accounts.producer_settings(member)` returns `LaunchSettings` or `InvalidProducerSettings`.
-Invalid settings exclude that producer.
+`accounts.producer_settings()` returns the `LaunchSettings` of all producers, or `InvalidProducerSettings`.
+Invalid settings exclude each producer.
 `settings_report_scope` limits its warning to one per operation.
 A workers swap includes eligible Codex producers.
 A producers group move includes eligible Claude producers.
@@ -606,9 +606,9 @@ It skips tool results, hook text, system reminders and messages from other sessi
 
 ### Create a producer
 
-`agents add-producer NAME` reads `producer_defaults.model` from `config/models.conf`.
-The create command validates the name and records its profile and README text before it writes them.
-The staff owner publishes the creation machine and creation ID under `[producer_creations]` with the profile.
+`agents add-producer NAME` validates `producer_defaults.model` in `config/models.conf`.
+The create command validates the name and records the README text before it writes the README.
+The staff owner publishes the creation machine and creation ID under `[producer_creations]`.
 The staff owner compares names without case distinctions and refuses a claim when a marker or staff row exists.
 The staff owner checks the current marker before removal.
 A pending creation requires the local creation record on that machine.
@@ -626,8 +626,7 @@ The command reports the staff id, account and tab.
 
 ### Rename or retire a producer
 
-`agents rename OLD NEW` moves the registry key and retains the staff id.
-If the old name no longer belongs to the saved staff id, the retry keeps the old key.
+`agents rename OLD NEW` renames the staff row and retains the staff id.
 It updates the session label and tab title.
 The staff document path still names the original folder.
 Rename and retire refuse while the producer has a pending admission.
@@ -636,16 +635,17 @@ Rename and retire refuse while the producer has a pending admission.
 Without `handoff.md`, it asks the producer for the file and returns.
 The command stops the conversation and closes its tab before it reads the open List items.
 It moves those items with log source `agents retire` and tells each item's showrunner.
-The retirement receipt keeps the profile, session id, and notices.
+The retirement receipt keeps the session id and notices.
 The command records notice delivery after the send succeeds.
 A retry refuses if the producer has a different session id.
-The command removes the producer key after a final read confirms that no open List items remain assigned to the producer.
-The command removes the staff record and keeps the conversation files and document folder.
+The command removes the staff record after a final read confirms that no open List items remain assigned to the producer.
+It keeps the conversation files and document folder.
 A producer clone skips the handoff.
 
 ### First start
 
-`ProducerFirstStart(name, folder)` represents a configured producer before staff admission.
+`ProducerFirstStart(name, folder)` represents a producer before staff admission.
+`agents add-producer` starts it. `agents resume NAME` continues a pending creation.
 It is separate from an admitted `StaffRow`.
 `producer_folder_root` in `config/staff.conf` defaults to `~/rust/hanadocs`.
 The first start requires `<root>/<name>/README.md`.
@@ -683,7 +683,7 @@ Several tabs with the producer label therefore do not select a different convers
 The shared native process reader uses Claude's session registry to prove a plain `claude` start.
 The process arguments need no session ID.
 
-`agents transfer NAME [--model MODEL --effort EFFORT]` gives a producer role to the conversation that runs it.
+`agents transfer NAME` gives a producer role to the conversation that runs it.
 `producer_transfer.transfer` checks for a pending admission while it holds the `producer-first-NAME` slot.
 If an admission is pending, transfer asks the user to run `agents resume NAME` first.
 `producer_transfer.transfer` holds the `producer-first-NAME` slot and the row lock for these steps:
@@ -691,17 +691,15 @@ If an admission is pending, transfer asks the user to run `agents resume NAME` f
 1. Refuse a caller that another staff row records. Refuse a producer on another machine.
 2. Prove the caller through `stop_resume.producer_adoption_launch`: native id, family, account home, folder, and pane.
 3. Refuse a Claude caller outside the selected producer account. Print the `agents move` command.
-4. Validate the settings through `models_registry.producer_settings`. Without options, the configured family must match the caller.
+4. Read the settings through `models_registry.producer_launch_settings`. The family of the producer profile must match the caller.
 5. Stop the old conversation through `restart.stop_row`, print its `catch_up.py` command, and close its panes.
-6. Publish `[producers].NAME` through `models_registry.store_producer`.
-7. Write the row through `staff.transfer_producer`, then publish the pane record as the producer binding.
-8. Give the tab the producer name through `retitle_row`; the saved layout supplies the position of the old tab.
+6. Write the row through `staff.transfer_producer`, then publish the pane record as the producer binding.
+7. Give the tab the producer name through `retitle_row`; the saved layout supplies the position of the old tab.
 
 `restart.restart(stop_all=True, only=(row id,))` then restarts the caller outside the row lock.
 The restart runs in a detached process and sends no opening prompt.
 The row id, the document, and the `staff:<row id>` message queue do not change.
 Each step is safe to run again; a caller that already holds the row skips step 5.
-A failure between steps 6 and 7 leaves the new settings on the old session until the next run.
 
 `agents remove-stray NAME SESSION` removes a local stray producer conversation.
 The command uses this order:

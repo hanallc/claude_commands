@@ -1178,7 +1178,6 @@ class AccountsTests(unittest.TestCase):
             self.write_note(label, label + "@example.invalid")
             self.codex_login(label + "@example.invalid", self.home / ("." + label))
         machine = cast(Callable[[], str], getattr(accounts, "_session_counts_machine"))()
-        claude = fixture_member("producer", name="fixture-claude")
         codex = fixture_member("producer", name="fixture-codex")
         paused = replace(fixture_member("producer", name="fixture-paused"),
                          paused=staff.Paused("now", "user", "hold"))
@@ -1188,13 +1187,11 @@ class AccountsTests(unittest.TestCase):
                                doc=staff.LiveDoc(remote.other_machine(), self.root / "remote.md"))
         unmapped = fixture_member("producer", name="fixture-unmapped")
         runner = fixture_member("showrunner", name="fixture-runner")
-        membership = staff.StaffSnapshot((claude, codex, paused, stopped, remote_member, unmapped, runner))
-        registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producers": {
-            member.name: "claude:opus:max" if member == claude else "codex:gpt-test:high"
-            for member in (claude, codex, paused, stopped, remote_member, unmapped)}})
-        live = [sessions.SessionRecord(pid=990901 + index, sessionId=member.current_session,
-            name=member.name, messagingSocketPath="", updatedAt=1, tmux="", formerNames=[], status="busy")
-            for index, member in enumerate((claude, runner))]
+        membership = staff.StaffSnapshot((codex, paused, stopped, remote_member, unmapped, runner))
+        registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf",
+                                  {"producer_defaults": {"model": "codex:gpt-test:high"}})
+        live = [sessions.SessionRecord(pid=990902, sessionId=runner.current_session,
+            name=runner.name, messagingSocketPath="", updatedAt=1, tmux="", formerNames=[], status="busy")]
         before = Path(os.environ["STAFF_FILE"]).read_bytes()
         with (patch.dict(os.environ, {"CONF_DIR": str(registry.parent), "PATH": MODELS_RESOLVER_PATH}),
               patch.object(staff, "local_snapshot", return_value=membership),
@@ -1215,12 +1212,11 @@ class AccountsTests(unittest.TestCase):
                                  getattr(accounts, "_read_local_role_sessions"))
             observed = read_sessions({"showrunners": "claude1"})
         self.assertEqual(observed.counts, {
-            (self.home / ".claude4", "producers"): {claude.current_session: "busy"},
             (self.home / ".claude4", "showrunners"): {runner.current_session: "busy"},
             (self.home / ".codex2", "producers"): {codex.current_session: "idle", paused.current_session: "paused"},
             (self.home / ".codex1", "producers"): {stopped.current_session: "exited"}})
         self.assertEqual({member.session_id for member in observed.members["showrunners"]}, {runner.current_session})
-        self.assertEqual({member.session_id for member in observed.members["producers"]}, {claude.current_session})
+        self.assertEqual(observed.members["producers"], [])
         self.assertIn("producer fixture-unmapped: unmapped fixture", observed.session_lines)
         publish = cast(Callable[[dict[tuple[Path, str], dict[str, session_state.SessionState]]], accounts.MachineSessionCounts],
                        getattr(accounts, "_session_counts_document"))
@@ -1237,14 +1233,12 @@ class AccountsTests(unittest.TestCase):
 
         for label in ("claude2", "claude4"):
             self.login_directory(label, label + "@example.invalid")
-        registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producers": {
-            "producer-claude": "claude:opus:max", "producer-codex": "codex:gpt-test:high"}})
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(registry.parent), "PATH": MODELS_RESOLVER_PATH})))
+        registry = Path(os.environ["CONF_DIR"]) / "models.conf"
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"PATH": MODELS_RESOLVER_PATH})))
         cases: tuple[tuple[staff.Kind, accounts.ClaudeGroup, str, str, str], ...] = (
             ("unit", "units", "claude", "", ""), ("producer", "producers", "claude", "", ""),
             ("producer", "producers", "codex", "", ""),
-            ("unit", "units", "claude", "live", ""), ("producer", "producers", "claude", "live", ""),
-            ("unit", "units", "claude", "stopped", ""), ("producer", "producers", "claude", "stopped", ""),
+            ("unit", "units", "claude", "live", ""), ("unit", "units", "claude", "stopped", ""),
             ("unit", "units", "claude", "", "paused"),
             ("showrunner", "showrunners", "claude", "", "paused"),
             ("unit", "units", "claude", "", "wrapped"),
@@ -1254,6 +1248,8 @@ class AccountsTests(unittest.TestCase):
             ("producer", "producers", "claude", "", "paused"))
         for kind, group, family, missing_settings, state in cases:
             with self.subTest(kind=kind, family=family, missing_settings=missing_settings, state=state):
+                profile = "claude:opus:max" if family == "claude" else "codex:gpt-test:high"
+                _ = write_registry(registry, {"producer_defaults": {} if missing_settings else {"model": profile}})
                 member = (unit_membership("fixture", "models") if kind == "unit" else
                     fixture_member(kind, name=kind + "-" + family))
                 if state == "paused":
@@ -1279,7 +1275,7 @@ class AccountsTests(unittest.TestCase):
                 members = [member]
                 live = [owner]
                 if missing_settings:
-                    invalid = fixture_member("producer", name="missing-settings-producer")
+                    invalid = fixture_member("producer", name="excluded-producer")
                     members.append(invalid)
                     if missing_settings == "live":
                         live.append(sessions.SessionRecord(pid=990902, sessionId=invalid.current_session, name=invalid.name,
@@ -1305,7 +1301,7 @@ class AccountsTests(unittest.TestCase):
                             unproved = accounts.move_group(group, "claude2", dry_run=True)
                 if missing_settings:
                     self.assertEqual(len(errors.getvalue().splitlines()), 1)
-                    self.assertIn("invalid launch settings for producers.missing-settings-producer:", errors.getvalue())
+                    self.assertIn("producers: invalid launch settings for producer_defaults.model:", errors.getvalue())
                 else:
                     self.assertEqual(errors.getvalue(), "")
                 document = cast(accounts.StatusDocument, json.loads(accounts.render_status_json(reading)))
@@ -8985,7 +8981,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         producer = fixture_member("producer", name="codex-producer", backend=staff.CodexBackend(source),
             doc=staff.LiveDoc(machine, self.root / "codex-producer/plan.md"),
             worktree=staff.PresentWorktree(machine, self.root / "codex-producer"))
-        registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producers": {"codex-producer": "codex:gpt-test:high"}})
+        registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}})
         identity = str(producer.current_session)
 
         with (patch.dict(os.environ, {"CONF_DIR": str(registry.parent), "PATH": MODELS_RESOLVER_PATH}),
@@ -9027,7 +9023,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         producer = fixture_member("producer", name="codex-producer", backend=staff.CodexBackend(source),
             doc=staff.LiveDoc(machine, self.root / "codex-producer/plan.md"),
             worktree=staff.PresentWorktree(machine, self.root / "codex-producer"))
-        registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producers": {"codex-producer": "codex:gpt-test:high"}})
+        registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}})
 
         with (patch.dict(os.environ, {"CONF_DIR": str(registry.parent), "PATH": MODELS_RESOLVER_PATH}),
               patch.object(stop_resume, "move_sessions", return_value=[stop_results.ResumePending(
@@ -9063,88 +9059,69 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                 self.assertEqual(self.run_cli("move", *arguments)[0], 1)
 
     def test_workers_swap_selects_the_target_before_stops_and_keeps_pending_and_refused_workers(self) -> None:
-        for missing_settings in (False, True):
-            with self.subTest(missing_settings=missing_settings):
-                _, target = self.workers_fixture()
-                failed = self.workers_member("project-review")
-                pending = self.workers_member("project-test")
-                machine = cast(Callable[[], str], getattr(accounts, "_session_counts_machine"))()
-                producer = fixture_member("producer", name="codex-producer", backend=staff.CodexBackend(self.home / ".codex2"),
-                    doc=staff.LiveDoc(machine, self.root / "codex-producer/plan.md"),
-                    worktree=staff.PresentWorktree(machine, self.root / "codex-producer"))
-                for name, paused, document_machine, worktree_machine in (
-                        ("paused-producer", True, machine, machine),
-                        ("remote-document-producer", False, remote.other_machine(), machine),
-                        ("remote-worktree-producer", False, machine, remote.other_machine())):
-                    excluded = fixture_member("producer", name=name,
-                        doc=staff.LiveDoc(document_machine, self.root / name / "plan.md"),
-                        worktree=staff.PresentWorktree(worktree_machine, self.root / name))
-                    if paused:
-                        _ = staff.set_hold(str(excluded.id), staff.Paused("now", "user", "hold"))
-                _ = fixture_member("producer", name="claude-producer")
-                if missing_settings:
-                    _ = fixture_member("producer", name="missing-settings-producer",
-                        doc=staff.LiveDoc(machine, self.root / "missing-settings-producer/plan.md"),
-                        worktree=staff.PresentWorktree(machine, self.root / "missing-settings-producer"))
-                registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producers": {
-                    "codex-producer": "codex:gpt-test:high", "claude-producer": "claude:opus:max",
-                    "paused-producer": "codex:gpt-test:high", "remote-document-producer": "codex:gpt-test:high",
-                    "remote-worktree-producer": "codex:gpt-test:high"}})
-                _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(registry.parent), "PATH": MODELS_RESOLVER_PATH})))
-                before = Path(os.environ["STAFF_FILE"]).read_bytes()
+        _, target = self.workers_fixture()
+        failed = self.workers_member("project-review")
+        pending = self.workers_member("project-test")
+        machine = cast(Callable[[], str], getattr(accounts, "_session_counts_machine"))()
+        producer = fixture_member("producer", name="codex-producer", backend=staff.CodexBackend(self.home / ".codex2"),
+            doc=staff.LiveDoc(machine, self.root / "codex-producer/plan.md"),
+            worktree=staff.PresentWorktree(machine, self.root / "codex-producer"))
+        for name, paused, document_machine, worktree_machine in (
+                ("paused-producer", True, machine, machine),
+                ("remote-document-producer", False, remote.other_machine(), machine),
+                ("remote-worktree-producer", False, machine, remote.other_machine())):
+            excluded = fixture_member("producer", name=name,
+                doc=staff.LiveDoc(document_machine, self.root / name / "plan.md"),
+                worktree=staff.PresentWorktree(worktree_machine, self.root / name))
+            if paused:
+                _ = staff.set_hold(str(excluded.id), staff.Paused("now", "user", "hold"))
+        registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf",
+                                  {"producer_defaults": {"model": "codex:gpt-test:high"}})
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(registry.parent), "PATH": MODELS_RESOLVER_PATH})))
+        before = Path(os.environ["STAFF_FILE"]).read_bytes()
 
-                observed: list[Path] = []
-                def move(row: staff.StaffRow, record: staff.StaffSnapshot, target_label: str,
-                         why: str, run: Path) -> accounts.SessionMoveOutcome:
-                    del why
-                    self.assertEqual(record.backends[row.id].family, "codex")
-                    self.assertEqual((target_label, run), ("codex1", self.root / "worker-run"))
-                    observed.append(agent_accounts.workers_home())
-                    return (accounts.SessionMoveRefused(row.id, "source process could not stop") if row.id == failed.id
-                            else stop_results.ResumePending(row.id, target_label, "destination is not ready"))
+        observed: list[Path] = []
+        def move(row: staff.StaffRow, record: staff.StaffSnapshot, target_label: str,
+                 why: str, run: Path) -> accounts.SessionMoveOutcome:
+            del why
+            self.assertEqual(record.backends[row.id].family, "codex")
+            self.assertEqual((target_label, run), ("codex1", self.root / "worker-run"))
+            observed.append(agent_accounts.workers_home())
+            return (accounts.SessionMoveRefused(row.id, "source process could not stop") if row.id == failed.id
+                    else stop_results.ResumePending(row.id, target_label, "destination is not ready"))
 
-                with (patch.object(pane_moves, "move_worker", side_effect=move) as stopped,
-                      patch.object(stop_resume, "move_sessions", return_value=[stop_results.ResumePending(
-                          producer.current_session, "codex1", "destination is not ready")]) as producer_move):
-                    code, output, errors = self.run_cli("swap", "workers", "codex1")
-                if missing_settings:
-                    self.assertEqual(code, 1)
-                    self.assertEqual(len(errors.splitlines()), 1)
-                    self.assertIn("invalid launch settings for producers.missing-settings-producer:", errors)
-                else:
-                    self.assertEqual((code, errors), (1, ""), errors)
-                self.assertEqual(agent_accounts.workers_home(), target)
-                self.assertEqual(Path(os.environ["STAFF_FILE"]).read_bytes(), before)
-                self.assertEqual({cast(staff.StaffRow, entry.args[0]).id for entry in stopped.call_args_list}, {failed.id, pending.id})
-                self.assertEqual(stopped.call_count, 2)
-                producer_move.assert_called_once_with([str(producer.current_session)], "codex1", why="by hand",
-                                                     cause="by hand", source_accounts={},
-                                                     intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT, user_command=True)
-                self.assertEqual(observed, [target, target])
-                self.assertEqual(self.run_cli("role", "workers"), (0, "codex1\n", ""))
-                lines = output.splitlines()
-                self.assertEqual(len(lines), 3)
-                failed_line = next(line for line in lines if failed.id in line)
-                self.assertIn("source process could not stop", failed_line)
-                self.assertNotIn("resumed", failed_line)
-                pending_line = next(line for line in lines if pending.id in line)
-                self.assertIn("pending", pending_line)
-                self.assertIn("codex1", pending_line)
-                self.assertNotIn("failed", pending_line)
-                with (patch.object(pane_moves, "preview_worker", return_value=accounts.SessionMoveRefused(
-                          failed.id, "preview refusal")) as preview,
-                      patch.object(stop_resume, "move_sessions") as producer_move):
-                    code, output, errors = self.run_cli("swap", "workers", "codex1", "--dry-run")
-                if missing_settings:
-                    self.assertEqual(code, 0)
-                    self.assertEqual(len(errors.splitlines()), 1)
-                    self.assertIn("invalid launch settings for producers.missing-settings-producer:", errors)
-                else:
-                    self.assertEqual((code, errors), (0, ""))
-                self.assertEqual({cast(staff.StaffRow, entry.args[0]).id for entry in preview.call_args_list}, {failed.id, pending.id})
-                self.assertEqual(len(output.splitlines()), 3)
-                self.assertIn(f"{producer.name} ({producer.id}): would stop and resume", output)
-                producer_move.assert_not_called()
+        with (patch.object(pane_moves, "move_worker", side_effect=move) as stopped,
+              patch.object(stop_resume, "move_sessions", return_value=[stop_results.ResumePending(
+                  producer.current_session, "codex1", "destination is not ready")]) as producer_move):
+            code, output, errors = self.run_cli("swap", "workers", "codex1")
+        self.assertEqual((code, errors), (1, ""), errors)
+        self.assertEqual(agent_accounts.workers_home(), target)
+        self.assertEqual(Path(os.environ["STAFF_FILE"]).read_bytes(), before)
+        self.assertEqual({cast(staff.StaffRow, entry.args[0]).id for entry in stopped.call_args_list}, {failed.id, pending.id})
+        self.assertEqual(stopped.call_count, 2)
+        producer_move.assert_called_once_with([str(producer.current_session)], "codex1", why="by hand",
+                                             cause="by hand", source_accounts={},
+                                             intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT, user_command=True)
+        self.assertEqual(observed, [target, target])
+        self.assertEqual(self.run_cli("role", "workers"), (0, "codex1\n", ""))
+        lines = output.splitlines()
+        self.assertEqual(len(lines), 3)
+        failed_line = next(line for line in lines if failed.id in line)
+        self.assertIn("source process could not stop", failed_line)
+        self.assertNotIn("resumed", failed_line)
+        pending_line = next(line for line in lines if pending.id in line)
+        self.assertIn("pending", pending_line)
+        self.assertIn("codex1", pending_line)
+        self.assertNotIn("failed", pending_line)
+        with (patch.object(pane_moves, "preview_worker", return_value=accounts.SessionMoveRefused(
+                  failed.id, "preview refusal")) as preview,
+              patch.object(stop_resume, "move_sessions") as producer_move):
+            code, output, errors = self.run_cli("swap", "workers", "codex1", "--dry-run")
+        self.assertEqual((code, errors), (0, ""))
+        self.assertEqual({cast(staff.StaffRow, entry.args[0]).id for entry in preview.call_args_list}, {failed.id, pending.id})
+        self.assertEqual(len(output.splitlines()), 3)
+        self.assertIn(f"{producer.name} ({producer.id}): would stop and resume", output)
+        producer_move.assert_not_called()
 
     def test_worker_release_refusals_name_the_reason_and_next_action(self) -> None:
         _ = self.workers_fixture()
@@ -10975,12 +10952,12 @@ class PickerTests(unittest.TestCase):
 
     def test_group_family_reads_the_staff_model_setting(self) -> None:
         registry = conf.path("models")
-        for producers, expected in (("morty=claude:fable:high\nbob=claude:fable:high\n", refusals.ModelFamily("fable")),
-                                    ("morty=claude:fable:high\nbob=claude:opus:high\n", refusals.UNKNOWN_FAMILY)):
+        for producers, expected in (("[producer_defaults]\nmodel=claude:fable:high\n", refusals.ModelFamily("fable")),
+                                    ("[producers]\nmorty=claude:fable:high\n", refusals.UNKNOWN_FAMILY)):
             with self.subTest(producers=producers):
                 families = "[claude.families]\nfable=fable\nopus=opus\nsonnet=sonnet\n"
                 staff = "[production.claude]\ndirector=opus:xhigh\nshowrunner=sonnet:high\n"
-                _ = registry.write_text(f"{families}\n[producers]\n{producers}\n{staff}")
+                _ = registry.write_text(f"{families}\n{producers}\n{staff}")
                 self.assertEqual(accounts.group_family("producers"), expected)
                 self.assertEqual(accounts.group_family("units"), refusals.ModelFamily("opus"))
                 self.assertEqual(accounts.group_family("showrunners"), refusals.ModelFamily("sonnet"))

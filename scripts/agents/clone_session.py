@@ -182,8 +182,7 @@ def _arguments(source: CloneSource, settings: models_registry.LaunchSettings, na
 
 
 def _admit_clone(name: str, source: CloneSource, client: herdr.Herdr, launched: herdr.ForkLaunched,
-                 prepared: herdr.PreparedAgentEnvironment, environment: dict[str, str], home: Path,
-                 profile: models_registry.ProducerProfile | staff.NotAClone) -> str:
+                 prepared: herdr.PreparedAgentEnvironment, environment: dict[str, str], home: Path) -> str:
     pane, terminal = launched.pane, launched.terminal
     try:
         native = stop_resume.wait_for_native_session(client, pane,
@@ -210,10 +209,9 @@ def _admit_clone(name: str, source: CloneSource, client: herdr.Herdr, launched: 
             try:
                 machine = remote.local_machine()
                 if isinstance(source.producer_clone, staff.ProducerClone):
-                    assert isinstance(profile, models_registry.ProducerProfile)
                     row = producer_creation.admit_clone(
                         name, native, source.producer_clone, staff.PresentWorktree(machine, prepared.directory),
-                        staff.SessionHome(home), profile=profile)
+                        staff.SessionHome(home))
                 else:
                     row = staff.create_session(name, native, staff.SessionLaunchFolder(machine, prepared.directory),
                                                staff.SessionHome(home))
@@ -258,17 +256,11 @@ def run(reference: str, name: str) -> int:
         prepared = replace(prepared, env={**{key: value for key, value in prepared.env.items() if key not in unset},
                                           **environment},
                            unset_environment=(prepared.unset_environment | unset).difference(environment))
-        profile: models_registry.ProducerProfile | staff.NotAClone = staff.NotAClone()
         if isinstance(source.producer_clone, staff.ProducerClone):
             configuration = models_registry.launch_configuration(os.environ)
-            profiles = models_registry.parse_registry(configuration.text).get("producers", {})
-            try:
-                profile = models_registry.parse_producer_profile(profiles.get(source.name, ""))
-            except ValueError as error:
-                raise ValueError(f"invalid launch settings for producers.{source.name}: {error}") from error
-            if profile.family != source.kind:
-                raise ValueError(f"{source.name}: the registered family differs from the live conversation")
-            settings = models_registry.producer_settings(name, *profile, configuration=configuration)
+            settings = models_registry.producer_launch_settings(configuration=configuration)
+            if settings.kind != source.kind:
+                raise ValueError(f"{source.name}: the producer family differs from the live conversation")
             prepared = replace(prepared, env=configuration.environment(prepared.env))
         else:
             settings = _live_settings(source, client, home)
@@ -282,7 +274,7 @@ def run(reference: str, name: str) -> int:
         if not isinstance(launched, herdr.ForkLaunched):
             raise ValueError(f"{name}: cannot prove the fork terminal")
         try:
-            native = _admit_clone(name, source, client, launched, prepared, environment, home, profile)
+            native = _admit_clone(name, source, client, launched, prepared, environment, home)
         except _AdmissionUnconfirmed as error:
             raise ValueError(str(error)) from error
     print(f"{name}: cloned {source.name} as {native} in pane {launched.pane}")

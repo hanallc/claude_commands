@@ -83,7 +83,7 @@ def default_changes(role: Role, word: str, target: models_registry.LaunchSetting
     pair = f"{word}:{target.effort}"
     profile = f"{target.kind}:{pair}"
     if role.kind == "producer":
-        return [_change("producer_defaults", "model", profile)]
+        return [_change(*models_registry.PRODUCER_PROFILE_ROW, profile)]
     if role.kind in ("unit", "showrunner"):
         key = "director" if role.kind == "unit" else "showrunner"
         return [_change(f"production.{target.kind}", key, pair)]
@@ -497,20 +497,20 @@ def _update_sessions(rows: list[staff.StaffRow], target: models_registry.LaunchS
                                         SessionState.NO_PANE), limit={"kind": "while link alive"})}
 
 
-def _save(path: Path, before: str, after: str, description: str, label: str, *,
-          preserve_producer_rows: bool = False) -> tuple[str, bool]:
+def _save(path: Path, before: str, after: str, description: str) -> bool:
+    """Save the role default; return False when main does not have it."""
+    label = "role default"
     try:
-        saved = models_registry.save_registry(path, before, after, description,
-                                             preserve_producer_rows=preserve_producer_rows)
+        saved = models_registry.save_registry(path, before, after, description)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"{label}: local save failed: {error}", file=sys.stderr)
         print(f"{label}: publication skipped", file=sys.stderr)
-        return before, False
+        return False
     local = "saved locally" if saved.changed else "local rows are current"
     print(f"{label}: {local}", file=sys.stderr)
     detail = f": {saved.detail}" if saved.detail else ""
     print(f"{label}: publication {saved.publication}{detail}", file=sys.stderr)
-    return saved.text, saved.publication != models_registry.RegistryPublication.UNCONFIRMED
+    return saved.publication != models_registry.RegistryPublication.UNCONFIRMED
 
 
 def run(role_name: str, model: str, effort: str) -> int:
@@ -525,18 +525,9 @@ def run(role_name: str, model: str, effort: str) -> int:
     rows = role_rows(staff.initial_snapshot(), role)
     after = registry_rows.replay(before, default_changes(role, model, target), False)
     description = f"set {role_name} to {model} {effort}"
-    registry_ok = True
-    if registry_rows.values(before) != registry_rows.values(after):
-        after, registry_ok = _save(path, before, after, description, "role default")
+    registry_ok = (registry_rows.values(before) == registry_rows.values(after)
+                   or _save(path, before, after, description))
     results = _update_sessions(rows, target, _checks(settings))
-    if role.kind == "producer":
-        profiles = models_registry.parse_registry(after).get("producers", {})
-        missing = [_change("producers", row.name, f"{target.kind}:{model}:{target.effort}") for row in rows
-                   if row.name not in profiles and results[row.id].state == SessionState.CONFIRMED]
-        if missing:
-            _, profiles_ok = _save(path, after, registry_rows.replay(after, missing, False),
-                                   description, "producer profiles", preserve_producer_rows=True)
-            registry_ok = registry_ok and profiles_ok
     failed = False
     for row in rows:
         result = results[row.id]

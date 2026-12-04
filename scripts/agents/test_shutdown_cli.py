@@ -161,15 +161,15 @@ class AgentsUsageTests(unittest.TestCase):
                     self.assertEqual(ssh.call_count, calls)
             resume.assert_not_called()
 
-    def test_resume_dwight_admits_the_first_conversation_and_retains_the_live_conversation(self) -> None:
+    def test_resume_dwight_retains_the_live_conversation_of_the_first_start(self) -> None:
         with (mock.patch.object(test_stop_resume, "write_config_fixture", write_pinned_fixture_setting),
               mock.patch.object(test_stop_resume, "write_machine_config", shutdown_fixture_configuration),
               test_stop_resume.producer_first_fixture("claude") as world):
-            for attempt in range(2):
-                with self.subTest(attempt=attempt):
-                    code, output, errors = self.invoke(["resume", "dwight"])
-                    self.assertEqual(code, 0, errors + output)
-                    self.assertIn(world.identity, output)
+            first = test_stop_resume.resume_dwight()
+            self.assertIsInstance(first, stop_resume.ClaudeUp, first)
+            code, output, errors = self.invoke(["resume", "dwight"])
+            self.assertEqual(code, 0, errors + output)
+            self.assertIn(world.identity, output)
             row = staff.initial_snapshot().rows[0]
             self.assertEqual((row.name, row.kind, row.current_session), ("dwight", "producer", world.identity))
             self.assertEqual(len(world.arguments), 1)
@@ -227,8 +227,8 @@ class AgentsUsageTests(unittest.TestCase):
         self.assertIn("pause --production SHOWRUNNER [--except UNIT ...] [--finish-step] [--keep-workers] --why TEXT", output)
         self.assertIn("resume PRODUCER --resend-opening-prompt", output)
         self.assertIn("clone NAME NEW_NAME", output)
-        self.assertIn("transfer NAME [--model MODEL --effort EFFORT]", output)
-        self.assertIn("add-producer NAME [--model MODEL] [--effort EFFORT] [--job TEXT]", output)
+        self.assertIn("transfer NAME\n", output)
+        self.assertIn("add-producer NAME [--job TEXT]", output)
         self.assertIn("set-model ROLE MODEL [EFFORT]", output)
         self.assertIn("retire NAME [--to PRODUCER]", output)
         self.assertIn("reboot [--dry-run]", output)
@@ -239,12 +239,10 @@ class AgentsUsageTests(unittest.TestCase):
         for command in ("records", "held-sessions", "remote-control"):
             self.assertNotIn(command, output)
 
-    def test_transfer_gives_the_name_and_settings_to_the_producer_transfer(self) -> None:
+    def test_transfer_gives_the_name_to_the_producer_transfer(self) -> None:
         with mock.patch.object(producer_transfer, "transfer", return_value=0) as transfer:
-            self.assertEqual(self.invoke(["transfer", "morty", "--model", "opus", "--effort", "high"])[0], 0)
             self.assertEqual(self.invoke(["transfer", "brain"])[0], 0)
-        self.assertEqual(transfer.call_args_list, [mock.call("morty", model="opus", effort="high"),
-                                                   mock.call("brain", model="", effort="")])
+        self.assertEqual(transfer.call_args_list, [mock.call("brain")])
         with mock.patch.object(producer_transfer, "transfer", side_effect=ValueError("morty: no producer row")):
             code, output, errors = self.invoke(["transfer", "morty"])
         self.assertEqual((code, output), (2, ""))

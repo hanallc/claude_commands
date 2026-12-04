@@ -255,7 +255,7 @@ Claude groups can share an account.
 Codex producers use the workers account.
 Claude producers use the producers account when it has a selection.
 They use the showrunners account until the first producers selection.
-`[producers]` in `config/models.conf` selects each producer's family, model, and effort.
+`producer_defaults.model` in `config/models.conf` selects the family, model, and effort of all producers.
 `[compact_windows]` sets the Claude auto-compact window by role when an account move starts a session.
 The unit session's recorded window takes precedence over its role setting.
 An explicit move saves a group selection.
@@ -308,9 +308,9 @@ Recorded provider refusals block a destination until the refusal resolves.
 A refusal for one model family blocks only work of that family.
 When the family is not known, any unresolved family refusal blocks the destination.
 `group_family()` reads a group's family from the staff model setting in `config/models.conf`.
-The producers use their `[producers]` rows.
+The producers use `producer_defaults.model`.
 Unit directors and showrunners use `director` and `showrunner` in `[production.claude]`.
-Producers on two families, or an unreadable setting, give an unknown family.
+An unreadable setting gives an unknown family.
 Fable work needs room in the all-model weekly window and the Fable weekly window.
 This rule also applies to a group that launches Fable and other models.
 The existing Claude usage reader saves the Fable entry of the `limits` list (`kind` `weekly_scoped`, `scope.model.display_name` `Fable`) as `weekly_fable`.
@@ -452,8 +452,8 @@ A workers swap also selects eligible Codex producers.
 Their move requests record group scope and retain the selected account for retry.
 A producers group move selects only eligible Claude producers.
 `eligible_producers` requires active, local, unpaused staff rows with valid settings for the requested family.
-`producer_settings` returns `LaunchSettings` or `InvalidProducerSettings`.
-One `settings_report_scope` limits each producer's invalid-settings warning to one per operation.
+`producer_settings()` returns the `LaunchSettings` of all producers, or `InvalidProducerSettings`.
+One `settings_report_scope` limits the invalid-settings warning to one per operation.
 A repeated move selects a stopped producer even when its home already names the target.
 Only proof that the producer runs on the target permits a skip.
 Unreadable live account evidence prevents the stop, start, and home change.

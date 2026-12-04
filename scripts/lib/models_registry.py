@@ -174,6 +174,10 @@ def claude_arguments(arguments: Sequence[str], environment: Mapping[str, str]) -
     return resolved
 
 
+# The one saved profile of all producers. `agents set-model producers` writes it.
+PRODUCER_PROFILE_ROW = ("producer_defaults", "model")
+
+
 class ProducerProfile(NamedTuple):
     family: Literal["claude", "codex"]
     model: str
@@ -191,18 +195,25 @@ def parse_producer_profile(value: str) -> ProducerProfile:
             raise ValueError("expected <family>:<model>:<effort>")
 
 
-def producer_defaults() -> ProducerProfile:
-    """Read and validate the default profile for a new producer."""
-    path = registry_path()
-    key = "producer_defaults.model"
+def producer_launch_settings(*, configuration: LaunchModelConfiguration | FreshLaunchConfiguration =
+                             FRESH_LAUNCH_CONFIGURATION) -> LaunchSettings:
+    """Read the launch settings of each producer from the one saved profile."""
+    if isinstance(configuration, FreshLaunchConfiguration):
+        configuration = launch_snapshot()
+    value = next((row.value for row in reversed(configuration.rows)
+                  if (row.section, row.key) == PRODUCER_PROFILE_ROW), "")
+    context = ".".join(PRODUCER_PROFILE_ROW)
     try:
-        text = registry_text(path)
-        profile = parse_producer_profile(parse_registry(text).get("producer_defaults", {}).get("model", ""))
-        configuration = LaunchModelConfiguration(path, text, tuple(registry_rows.records(text)))
-        _ = launch_settings("producer_defaults", "model", configuration=configuration)
-    except (OSError, ValueError) as error:
-        raise ValueError(f"{path}: {key}: {' '.join(str(error).splitlines())}") from error
-    return profile
+        profile = parse_producer_profile(value)
+    except ValueError as error:
+        raise ValueError(f"invalid launch settings for {context}: {error}") from error
+    settings = _resolve_settings(
+        configuration,
+        'AGENT_FAMILY="$4"; _agents_validate_pair "$2.$3" "$4" "$5" && _agents_resolve_service_tier "$2.$3" "$4"',
+        [*PRODUCER_PROFILE_ROW, profile.family, f"{profile.model}:{profile.effort}"], context)
+    if settings.effort == "unset":
+        raise ValueError(f"{configuration.path}: {context}: missing effort")
+    return settings
 
 
 def launch_snapshot(environment: Mapping[str, str] | None = None) -> LaunchModelConfiguration:
@@ -242,16 +253,6 @@ def launch_settings(section: str, key: str, family: Literal["claude", "codex", "
         return _cli_launch_settings(key, family, configuration)
     resolver = 'agents_resolve "$2.$3"' if family == "assigned" else '_agents_resolve_in_family "$2.$3" "$4"'
     resolver_arguments: list[str] = [] if family == "assigned" else [family]
-    if section in ("producers", "producer_defaults"):
-        value = next((row.value for row in reversed(configuration.rows)
-                      if row.section == section and row.key == key), "")
-        try:
-            profile = parse_producer_profile(value)
-        except ValueError as error:
-            raise ValueError(f"invalid launch settings for {section}.{key}: {error}") from error
-        resolver_arguments = [profile.family, f"{profile.model}:{profile.effort}"]
-        resolver = ('AGENT_FAMILY="$4"; _agents_validate_pair "$2.$3" "$4" "$5" && '
-                    '_agents_resolve_service_tier "$2.$3" "$4"')
     settings = _resolve_settings(configuration, resolver, [section, key, *resolver_arguments],
                                  f"{section}.{key}")
     if not settings.effort or settings.effort == "unset":
@@ -619,34 +620,21 @@ class SavedRegistry(NamedTuple):
 
 
 def store_registry(registry: Path, before: str, after: str, description: str, *,
-                   additive_catalog: bool = False, preserve_producer_rows: bool = False) -> str:
+                   additive_catalog: bool = False) -> str:
     """Save the registry and report a publication failure to existing callers."""
-    saved = save_registry(registry, before, after, description, additive_catalog=additive_catalog,
-                          preserve_producer_rows=preserve_producer_rows)
+    saved = save_registry(registry, before, after, description, additive_catalog=additive_catalog)
     if saved.publication == RegistryPublication.UNCONFIRMED:
         raise OSError(f"the rows are live; main does not have them yet: {saved.detail}; the notes timer tries again")
     return saved.text
 
 
 def save_registry(registry: Path, before: str, after: str, description: str, *,
-                  additive_catalog: bool = False, preserve_producer_rows: bool = False) -> SavedRegistry:
+                  additive_catalog: bool = False) -> SavedRegistry:
     """Return the local save and the outcome of publication."""
     path = registry.resolve()
     changes = [row for row in registry_rows.changes(before, after)
                if not additive_catalog or row.section in ("codex.agents", "codex.families")]
     replay = registry_rows.replay_pending
-    if preserve_producer_rows:
-        keys = {(row.section, row.key) for row in changes}
-        if any(section != "producers" for section, _ in keys) or keys & registry_rows.values(before).keys():
-            raise ValueError("expected new producer rows")
-
-        def replay_preserving_producers(head: str, local: str, target: str) -> str:
-            existing = registry_rows.values(target)
-            pending = [row for row in registry_rows.changes(head, local)
-                       if (row.section, row.key) not in keys or (row.section, row.key) not in existing]
-            return registry_rows.replay(target, pending, False)
-
-        replay = replay_preserving_producers
     target = _publish_repository(path)
     lock_path = _publish_lock_path(target, path)
     with ExitStack() as locks:
@@ -657,9 +645,6 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
             journal = locks.enter_context(waiting_rows.locked_journal(waiting_rows.journal_path()))
             journal.restore(target.repository, "HEAD")
         latest = registry_text(path)
-        if preserve_producer_rows:
-            existing = registry_rows.values(latest)
-            changes = [row for row in changes if (row.section, row.key) not in existing]
         result = registry_rows.replay(latest, changes, additive_catalog) if changes else latest
         if changes and additive_catalog:
             replay = _catalog_replay(latest, result, changes)
@@ -690,87 +675,6 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
     except (OSError, subprocess.SubprocessError) as error:
         return SavedRegistry(result, changed, RegistryPublication.UNCONFIRMED, " ".join(str(error).splitlines()))
     return SavedRegistry(result, changed, RegistryPublication.SHARED)
-
-
-def _producer_candidate(name: str, family: str, model: str, effort: str, *,
-                        configuration: LaunchModelConfiguration | None = None) -> tuple[Path, str, str, LaunchSettings]:
-    if configuration is None:
-        path = registry_path()
-        before = registry_text(path)
-    else:
-        path, before = configuration.path, configuration.text
-    after = registry_rows.replay(before, [registry_rows.RowChange("producers", name, f"{name}={family}:{model}:{effort}")], False)
-    settings = launch_settings("producers", name,
-                               configuration=LaunchModelConfiguration(path, after, tuple(registry_rows.records(after))))
-    return path, before, after, settings
-
-
-def producer_settings(name: str, family: str, model: str, effort: str, *,
-                      configuration: LaunchModelConfiguration | None = None) -> LaunchSettings:
-    """Validate one producer's candidate settings without a write."""
-    return _producer_candidate(name, family, model, effort, configuration=configuration)[3]
-
-
-def store_producer(name: str, family: str, model: str, effort: str) -> LaunchSettings:
-    """Validate one producer's settings, then publish its row; an equal row changes nothing."""
-    path, before, after, settings = _producer_candidate(name, family, model, effort)
-    _ = store_registry(path, before, after, f"{name} producer uses {family}:{model}:{effort}")
-    return settings
-
-
-def rename_producer(old: str, new: str, profile: ProducerProfile, *, keep_old: bool = False) -> None:
-    """Publish the new producer key and remove the old key when permitted."""
-    path = registry_path()
-    before = registry_text(path)
-    rows = parse_registry(before).get("producers", {})
-    if (not keep_old and old in rows and rows[old] != profile.value()) or (new in rows and rows[new] != profile.value()):
-        raise ValueError(f"{path}: producer settings changed during rename")
-    edits = [] if keep_old else [registry_rows.RowChange("producers", old, "")]
-    edits.append(registry_rows.RowChange("producers", new, f"{new}={profile.value()}"))
-    _ = store_registry(path, before, registry_rows.replay(before, edits, False), f"rename producer {old} to {new}")
-
-
-def remove_producer(name: str, profile: ProducerProfile) -> None:
-    """Remove the key after the lifecycle operation saves its value."""
-    path = registry_path()
-    before = registry_text(path)
-    rows = parse_registry(before).get("producers", {})
-    if name in rows and rows[name] != profile.value():
-        raise ValueError(f"{path}: producer settings changed during retirement")
-    edits = [registry_rows.RowChange("producers", name, "")]
-    _ = store_registry(path, before, registry_rows.replay(before, edits, False), f"retire producer {name}")
-
-
-def remove_failed_clone_profile(name: str, profile: ProducerProfile) -> None:
-    """Remove a failed clone's profile from the registry that owns it."""
-    from scripts.lib import main_push_lock
-    path = registry_path().resolve()
-    target = _publish_repository(path)
-    if not isinstance(target, SharedRegistry) or path != DEFAULT_PATH.resolve():
-        remove_producer(name, profile)
-        return
-    if os.environ.get("MODELS_CONFIG_PUBLISH") in ("0", "later"):
-        raise OSError(f"{name}: cannot confirm removal while registry publication is disabled or deferred")
-
-    def remove(text: str) -> str:
-        rows = parse_registry(text).get("producers", {})
-        if name not in rows:
-            return text
-        if rows[name] != profile.value():
-            raise ValueError(f"{path}: {name}'s producer profile changed")
-        return registry_rows.replay(text, [registry_rows.RowChange("producers", name, "")], False)
-
-    def replay(head: str, local: str, shared: str) -> str:
-        return registry_rows.replay_pending(head, remove(local), remove(shared))
-
-    with ExitStack() as locks:
-        if _on_main(target):
-            locks.enter_context(main_push_lock.main_push_lock(target.repository))
-        lock = locks.enter_context(_publish_lock_path(target, path).open("a"))
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        _ = _publish(target.repository, path, f"remove failed producer clone {name}", replay, edit_after_fetch=remove)
-        if name in parse_registry(registry_text(path)).get("producers", {}):
-            raise OSError(f"{name}: the producer profile remains after publication")
 
 
 @final

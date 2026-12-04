@@ -98,10 +98,7 @@ def restart_command_configuration() -> FixtureConfiguration:
         configuration = Path(directory) / "conf"
         restart_configuration().copy_to(configuration)
         _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
-        _ = write_registry(configuration / "models.conf", {"producers": {
-            "unit-0": "claude:opus:max", "probe-codex": "codex:gpt-test:high",
-            "morty": "claude:opus:max", "TEST-agent": "claude:opus:max",
-            "TEST-brain": "codex:gpt-test:high", "owner": "claude:opus:max"}})
+        _ = write_registry(configuration / "models.conf", {"producer_defaults": {"model": "claude:opus:max"}})
         return FixtureConfiguration.capture(configuration)
 
 
@@ -3534,6 +3531,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         unit = self.rows[0]
         standalone = self.standalone_codex_row()
         producer = replace(unit, kind="producer", unit_type=staff.NotUnit(), name="probe-codex")
+        _ = write_registry(models_registry.registry_path(), {"producer_defaults": {"model": "codex:gpt-test:high"}}, update=True)
         for row in (standalone, producer):
             for saved in (False, True):
                 for requested in ("", "codex3"):
@@ -3660,8 +3658,9 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 self.assertEqual(arguments.count("--autocompact"), 1)
                 self.assertEqual(arguments[arguments.index("--autocompact") + 1], "300000")
                 self.assertFalse(pane_record.parse_claude_arguments(["claude", *arguments]).has_prompt)
-        codex = replace(row, name="probe-codex")
-        self.assertNotIn("--autocompact", restart.producer_first_arguments(codex.name)[1])
+        _ = write_registry(registry, {"producer_defaults": {"model": "codex:gpt-test:high"}}, update=True)
+        self.assertNotIn("--autocompact", restart.producer_first_arguments(row.name)[1])
+        _ = write_registry(registry, {"producer_defaults": {"model": "claude:opus:max"}}, update=True)
         unit = pane_record.launch("w1:p1", str(self.rows[1].current_session), str(self.root), {},
                                   ["claude", "--resume", str(self.rows[1].current_session), "-n", self.rows[1].name])
         self.assertNotIn("--autocompact", restart._saved_launch(unit, str(self.rows[1].current_session),  # pyright: ignore[reportPrivateUsage]

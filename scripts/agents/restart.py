@@ -952,7 +952,7 @@ def _saved_launch(entry: pane_record.PaneLaunch, identity: str, name: str, *,
 def producer_first_arguments(name: str) -> tuple[Literal["claude", "codex"], list[str]]:
     """Select the configured producer settings and compact window without a resume identity."""
     configuration = models_registry.launch_snapshot()
-    settings = models_registry.launch_settings("producers", name, configuration=configuration)
+    settings = models_registry.producer_launch_settings(configuration=configuration)
     return settings.kind, producer_arguments(name, settings, configuration)
 
 
@@ -976,7 +976,7 @@ def producer_launch(row: staff.StaffRow, *, configuration: models_registry.Launc
                     ) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]:
     """Resume the producer's current conversation with its configured settings."""
     configuration = models_registry.launch_snapshot() if configuration is None else configuration
-    settings = models_registry.launch_settings("producers", row.name, configuration=configuration)
+    settings = models_registry.producer_launch_settings(configuration=configuration)
     mode = code_mode.resume_mode(row, row.current_session, {}) if settings.kind == "claude" else staff.NoCodeMode()
     arguments = producer_arguments(row.name, settings, configuration, mode=mode)
     environment = configuration.environment({}) if settings.kind == "claude" else {}
@@ -990,7 +990,7 @@ def producer_resume(row: staff.StaffRow, entry: pane_record.PaneLaunch, *,
                     ) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]:
     """Keep saved launch options with the producer's current model settings; a Claude producer runs with Remote Control."""
     configuration = models_registry.launch_snapshot() if configuration is None else configuration
-    settings = models_registry.launch_settings("producers", row.name, configuration=configuration)
+    settings = models_registry.producer_launch_settings(configuration=configuration)
     if settings.kind == "claude":
         entry = entry.copy()
         entry["remote_control"] = True

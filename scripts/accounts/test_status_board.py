@@ -241,44 +241,46 @@ class StatusBoardTests(unittest.TestCase):
             for index, member in enumerate(claude_roles)]
         backends = {member.id: staff.CodexBackend(codex_home) for member in (*codex_roles[1:], open_worker)}
         read = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_read_local_role_sessions"))
-        def settings(member: staff.StaffRow) -> models_registry.LaunchSettings:
-            return models_registry.LaunchSettings(
-                "claude" if member == claude_roles[2] else "codex", "different-launch-model", "low", "")
-
         open_pid = 990021
         def process_options(pid: int) -> accounts.SessionModelOptions:
             self.assertEqual(pid, open_pid)
             return accounts.SessionModelOptions("gpt-6.2-sol", "low")
 
-        with (scratch_account_home(root, {}, clear=True),
-              patch.object(staff, "local_snapshot", return_value=membership),
-              patch.object(staff.StaffSnapshot, "backends", new_callable=PropertyMock, return_value=backends),
-              patch.object(sessions, "running_sessions", return_value=live),
-              patch.object(sessions, "sessions_dir", return_value=root / "registry"),
-              patch.object(pane_launch, "record_directory", return_value=root / "launches"),
-              patch.object(session_staff, "pane_parents", return_value=(unit,)),
-              patch.object(worker_panes, "observe_parents", return_value={
-                  unit.id: [worker_panes.OpenWorker(open_worker, "w1:p1", "fixture", herdr.AgentStatus.IDLE)]}),
-              patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
-              patch.object(accounts, "producer_settings", side_effect=settings),
-              patch.object(accounts, "_session_counts_machine", return_value=workspace.machine),
-              patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(claude_home)),
-              patch.object(accounts, "_local_codex_processes", return_value={
-                  **{member.current_session: accounts.CodexRoleProcess(990011 + index, "idle")
-                     for index, member in enumerate(codex_roles)},
-                  open_worker.current_session: accounts.CodexRoleProcess(open_pid, "idle")}),
-              patch.object(account, "process_codex_home", return_value=account.ProcessCodexHome(codex_home)),
-              patch.object(accounts, "_model_process_options", side_effect=process_options)):
-            observed = read(accounts.GroupAccounts(), include_models=True)
-        expected = {
-            (home, member.current_session): accounts.ObservedSessionModel(model, effort)
-            for home, members, models in ((claude_home, claude_roles, claude_models), (codex_home, codex_roles, codex_models))
-            for member, model, effort in zip(members, models, efforts)
-        }
-        expected[codex_home, open_worker.current_session] = accounts.ObservedSessionModel("gpt-6.2-sol", "low")
-        self.assertEqual(observed.models, expected)
-        self.assertEqual({(address[0], identity) for address, members in observed.counts.items()
-                          for identity in members}, set(expected))
+        # Each producer uses the one producer profile, so each run counts the producers of one family.
+        families: tuple[Literal["claude", "codex"], ...] = ("claude", "codex")
+        for family in families:
+            with (scratch_account_home(root, {}, clear=True),
+                  patch.object(staff, "local_snapshot", return_value=membership),
+                  patch.object(staff.StaffSnapshot, "backends", new_callable=PropertyMock, return_value=backends),
+                  patch.object(sessions, "running_sessions", return_value=live),
+                  patch.object(sessions, "sessions_dir", return_value=root / "registry"),
+                  patch.object(pane_launch, "record_directory", return_value=root / "launches"),
+                  patch.object(session_staff, "pane_parents", return_value=(unit,)),
+                  patch.object(worker_panes, "observe_parents", return_value={
+                      unit.id: [worker_panes.OpenWorker(open_worker, "w1:p1", "fixture", herdr.AgentStatus.IDLE)]}),
+                  patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
+                  patch.object(accounts, "producer_settings",
+                               return_value=models_registry.LaunchSettings(family, "different-launch-model", "low", "")),
+                  patch.object(accounts, "_session_counts_machine", return_value=workspace.machine),
+                  patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(claude_home)),
+                  patch.object(accounts, "_local_codex_processes", return_value={
+                      **{member.current_session: accounts.CodexRoleProcess(990011 + index, "idle")
+                         for index, member in enumerate(codex_roles)},
+                      open_worker.current_session: accounts.CodexRoleProcess(open_pid, "idle")}),
+                  patch.object(account, "process_codex_home", return_value=account.ProcessCodexHome(codex_home)),
+                  patch.object(accounts, "_model_process_options", side_effect=process_options)):
+                observed = read(accounts.GroupAccounts(), include_models=True)
+            expected = {
+                (home, member.current_session): accounts.ObservedSessionModel(model, effort)
+                for home, members, models in ((claude_home, claude_roles, claude_models), (codex_home, codex_roles, codex_models))
+                for member, model, effort in zip(members, models, efforts)
+            }
+            expected[codex_home, open_worker.current_session] = accounts.ObservedSessionModel("gpt-6.2-sol", "low")
+            other_producer = (codex_home, codex_roles[0]) if family == "claude" else (claude_home, claude_roles[2])
+            del expected[other_producer[0], other_producer[1].current_session]
+            self.assertEqual(observed.models, expected)
+            self.assertEqual({(address[0], identity) for address, members in observed.counts.items()
+                              for identity in members}, set(expected))
 
     def test_model_aliases_use_the_catalog_and_missing_evidence_stays_unknown(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
