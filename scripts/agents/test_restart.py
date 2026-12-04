@@ -5584,6 +5584,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         row = self.rows[0]
         identity = str(row.current_session)
         pane: herdr.PaneIdentity = {"pane_id": "w1:p0", "workspace_id": "w1", "session_id": identity}
+        pane_record.write("agents", self.retained_director().entry)
         with (patch.object(pane_launch, "reference_panes", return_value=[pane]),
               patch.object(herdr, "check_target", return_value=True),
               patch.object(pane_record, "end") as ended, redirect_stderr(io.StringIO())):
@@ -5593,7 +5594,14 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 ended.assert_not_called()
                 return result
 
-            with patch.object(stop_resume, "stop", side_effect=stop):
+            with patch.object(stop_resume, "stop", side_effect=stop) as stopped:
+                with (self.subTest(restore_write_fails=True),
+                      patch.object(pane_record, "save", side_effect=OSError("fixture restore write failure")),
+                      redirect_stderr(io.StringIO()) as errors):
+                    self.assertFalse(restart.stop_row(row, herdr.Herdr("agents")))
+                stopped.assert_not_called()
+                ended.assert_not_called()
+                self.assertIn("fixture restore write failure", errors.getvalue())
                 result = stop_resume.StopFailed(identity, "fixture signal refusal")
                 self.assertFalse(restart.stop_row(row, herdr.Herdr("agents")))
                 ended.assert_not_called()

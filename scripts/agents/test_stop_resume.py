@@ -4373,9 +4373,10 @@ class StopResumeTests(unittest.TestCase):
         self.live.return_value = sessions.LiveSessionProcess(123)
         self.process.side_effect = self.alive_until_kill
 
-        def release(session: str, *, force: bool = False) -> send.Result:
+        def release(session: str, *, force: bool = False, stopped: bool = False) -> send.Result:
             self.assertEqual(session, identity)
             self.assertTrue(force)
+            self.assertTrue(stopped)
             self.assertEqual(self.kill.call_args_list, [call(123, signal.SIGTERM), call(123, signal.SIGKILL)])
             self.start.assert_not_called()
             return send.Result("queued", "fixture offline queue")
@@ -4383,7 +4384,7 @@ class StopResumeTests(unittest.TestCase):
         with patch.object(send, "release_director_batch", side_effect=release) as flush:
             result = stop_resume.move("alpha", "claude4", why="limit")
         self.assertIsInstance(result, stop_resume.ClaudeUp)
-        flush.assert_called_once_with(identity, force=True)
+        flush.assert_called_once_with(identity, force=True, stopped=True)
 
     def test_stop_queues_the_director_group_after_exit(self) -> None:
         identity = self.entry["session_id"]
@@ -4411,6 +4412,65 @@ class StopResumeTests(unittest.TestCase):
         self.assertIn("Saved report.", entry["text"])
         self.assertFalse(review_hold.has_producer_batch(key))
 
+        with self.subTest(timer_holds_group=True):
+            self.kill.reset_mock()
+            self.clock.elapsed = 0
+            _ = write_config_fixture(self.root / "configuration/send.conf")
+            timer_has_lock, stop_finished = Event(), Event()
+            results: list[send.Result] = []
+            mailbox = send.ConversationRecipient(send.machine(), identity)
+            replacement = send.ClaudeDeliveryAttempt(mailbox, 124, "generation-2", str(self.root / "replacement.sock"))
+            plan = send.RelayAttempt(send.Message(f"uds:{replacement.socket}", "", "", "", None,
+                                                  claude_attempt=replacement))
+            replacement_record: sessions.SessionRecord = {
+                "sessionId": identity, "pid": replacement.pid, "procStart": replacement.started,
+                "name": "selected", "messagingSocketPath": replacement.socket, "updatedAt": 1,
+                "tmux": "", "formerNames": [],
+            }
+
+            def process_started(pid: int) -> str:
+                return replacement.started if pid == replacement.pid else "generation-1"
+
+            with (patch.object(send, "STATE", relay_state), patch.object(send, "relay") as relay,
+                  patch.object(send, "relay_plan", return_value=plan) as selected_plan,
+                  patch.object(send, "resolve_recipient", return_value=send.ClaudeRecipient(mailbox.address)),
+                  patch.object(sessions, "live_sessions", return_value=[replacement_record]),
+                  patch.object(sessions, "process_start", side_effect=process_started),
+                  patch.object(unit_lookup, "current_claude_record", return_value=replacement_record),
+                  patch.object(review_hold, "_run_timer", return_value=True),
+                  redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(send.pending(mailbox.address).count("Saved report."), 1)
+                _ = review_hold.keep_producer_message(
+                    key, review_hold.ReviewMessage("fixture", 1, "Report for the original process."),
+                    urgent=False, wait=review_hold.BatchWait.DIRECTOR,
+                    generation=review_hold.DirectorBatchGeneration(123, "generation-1"))
+
+                def timer() -> None:
+                    with review_hold.pause_lock(staff.StaffId(key.value)):
+                        timer_has_lock.set()
+                        if stop_finished.wait(5):
+                            results.append(send.release_director_batch(identity, force=True))
+
+                thread = Thread(target=timer)
+                thread.start()
+                try:
+                    self.assertTrue(timer_has_lock.wait(2))
+                    began = time.monotonic()
+                    self.assertEqual(stop_resume.stop(identity, deadline=began + 0.5),
+                                     stop_resume.Stopped(identity, 123))
+                    self.assertLess(time.monotonic() - began, 0.5)
+                    self.assertEqual(errors.getvalue().count(f"director group for {identity}:"), 1)
+                    self.assertFalse(queue.exists())
+                finally:
+                    stop_finished.set()
+                    thread.join(timeout=5)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual([result.outcome for result in results], ["queued"], results)
+                selected_plan.assert_called_once()
+                relay.assert_not_called()
+                self.assertEqual(send.pending(mailbox.address).count("Report for the original process."), 1)
+                self.assertEqual(send.pending(mailbox.address), "")
+
     def test_failed_director_release_does_not_block_stop_resume_or_account_move(self) -> None:
         identity = self.entry["session_id"]
         self.live.return_value = sessions.LiveSessionProcess(123)
@@ -4423,7 +4483,9 @@ class StopResumeTests(unittest.TestCase):
             self.kill.reset_mock()
             self.launched.clear()
             self.assertIsInstance(stop_resume.move("alpha", "claude4", why="limit"), stop_resume.ClaudeUp)
-        self.assertEqual(release.call_args_list, [call(identity, force=True)] * 3)
+        self.assertEqual(release.call_args_list, [
+            call(identity, force=True, stopped=True), call(identity, force=True), call(identity, force=True, stopped=True),
+        ])
         self.assertEqual(errors.getvalue().count(f"director group for {identity}: {failure.detail}"), 3)
         self.kill.assert_any_call(123, signal.SIGTERM)
 

@@ -911,7 +911,13 @@ def stop_row(row: staff.StaffRow, client: herdr.Herdr, *, deadline: float = math
                     terminal=str(panes[0].get("terminal_id", "")), client=client):
                 return False
             end_after_stop = row.kind in ("unit", "showrunner")
-            if panes and not end_after_stop:
+            if panes and end_after_stop:
+                # Check that the active restore record can be saved before signaling.
+                with pane_record.locked(client.session):
+                    entries = pane_record.read_strict(client.session)
+                    if str(panes[0]["pane_id"]) in entries:
+                        pane_record.save(client.session, entries)
+            elif panes:
                 # End the restore entry before the signal, so no restore revives the stopped session.
                 pane_record.end(client.session, str(panes[0]["pane_id"]), str(row.current_session),
                                 record=staff.StaffSnapshot((row,)))

@@ -1516,11 +1516,13 @@ def _stop(session: str, kind: str = "", *,
             reason += f"; pid {signal_pid} received {last_signal} and still runs"
         return StopFailed(identity, reason)
     finally:
-        delivery_access.close()
-        if group_lock_error:
-            print(f"director group for {identity}: {group_lock_error}", file=sys.stderr)
-        elif release_after_stop:
-            send.release_director_batch_for_lifecycle(identity)
+        try:
+            if group_lock_error:
+                print(f"director group for {identity}: {group_lock_error}", file=sys.stderr)
+            elif release_after_stop:
+                send.release_director_batch_for_lifecycle(identity, stopped=True)
+        finally:
+            delivery_access.close()
 
 
 NO_WORKERS_TO_KEEP_RUNNING: frozenset[StaffId] = frozenset()

@@ -3044,7 +3044,25 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(result.outcome, "sent", result.detail)
         delivered, = self.relayed
         self.assertEqual(delivered.text, "Deliver after the hold write fails.")
-        self.assertFalse(review_hold.has_producer_batch(review_hold.BatchRecipientKey.director("recipient")))
+        key = review_hold.BatchRecipientKey.director("recipient")
+        self.assertFalse(review_hold.has_producer_batch(key))
+
+        body = "Keep the report that the failed write published."
+        sync = atomic_file.sync_folder
+
+        def fail_after_publication(folder: Path) -> None:
+            if folder == key.state_path.parent and key.state_path.exists() and body in key.state_path.read_text():
+                raise OSError("fixture directory sync failure")
+            sync(folder)
+
+        with (self.subTest(published=True),
+              mock.patch.object(atomic_file, "sync_folder", side_effect=fail_after_publication)):
+            result = self.send_director(body)
+        self.assertEqual(result.outcome, "kept", result.detail)
+        self.assertEqual(self.relayed, [delivered])
+        self.assertTrue(review_hold.has_producer_batch(key))
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "sent")
+        self.assertEqual(self.relayed[-1].text.count(body), 1)
 
     def test_showrunner_group_waits_until_typing_ends(self) -> None:
         at = self.director_batch(showrunner=True)
@@ -3115,6 +3133,9 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "pending")
         self.assertEqual(review_hold.reserved_batch(key), reservation)
         self.assertEqual(len(self.relayed), 1)
+        self.assertEqual(send.release_director_batch("recipient", stopped=True).outcome, "pending")
+        self.assertEqual(review_hold.reserved_batch(key), reservation)
+        self.assertFalse(send.queue_path("session-recipient").exists())
 
     def test_offline_director_group_queues_one_copy_for_its_original_conversation(self) -> None:
         _ = self.director_batch()
@@ -3129,6 +3150,32 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(entry["to"], "session:recipient")
         self.assertIn("Report for the original conversation.", entry["text"])
         self.assertEqual(self.relayed, [])
+
+        with self.subTest(queue_sync_fails=True):
+            key = review_hold.BatchRecipientKey.director("recipient")
+            body = "Report with an interrupted queue write."
+            _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", 1, body),
+                                                  urgent=False, wait=review_hold.BatchWait.DIRECTOR)
+            path = send.queue_path("session-recipient")
+            sync = atomic_file.sync_folder
+
+            def fail_queue_sync(folder: Path) -> None:
+                if folder == path.parent:
+                    raise OSError("fixture queue sync failure")
+                sync(folder)
+
+            with mock.patch.object(atomic_file, "sync_folder", side_effect=fail_queue_sync):
+                self.assertEqual(send.release_director_batch("recipient", stopped=True).outcome, "failed")
+            reservation = review_hold.reserved_batch(key)
+            assert isinstance(reservation, review_hold.ReservedMessageBatch)
+            self.assertFalse(send.once_accepted(reservation.receipt))
+            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
+            self.assertTrue(send.once_accepted(reservation.receipt))
+            self.assertFalse(review_hold.has_producer_batch(key))
+            copies = [item for item in send.read_queue(path) if item["key"] == reservation.receipt]
+            self.assertEqual(len(copies), 1)
+            self.assertIn(body, copies[0]["text"])
+            self.assertEqual(self.relayed, [])
 
     def test_failed_director_group_release_still_keeps_a_worker_result_and_delivers_the_pause_notice(self) -> None:
         at = self.director_batch()
@@ -3158,6 +3205,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         with mock.patch.object(send, "now", return_value=due):
             self.assertEqual(send.main(callback.callback), 0)
             self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
+            self.assertEqual(send.release_director_batch("recipient", stopped=True).outcome, "skipped")
+        self.assertFalse(send.queue_path("session-recipient").exists())
         self.assertEqual(self.relayed, [])
         hold = review_hold.director_pause(self.staff_rows["recipient"], directory=send.STATE)
         assert isinstance(hold, review_hold.DirectorPauseHold)

@@ -793,9 +793,7 @@ def _lifecycle(options: CommandLine) -> int:
             if not already_exited:
                 held = staff.exit(str(row.id), why)
         else:
-            notice = _message(row, review_hold.PAUSE_NOTICE)
-            if notice["kind"] != "queued" and not restart_support.message_was_delivered(notice):
-                code = max(code, 1)
+            _ = _message(row, review_hold.PAUSE_NOTICE)
         print(f"{row.name}: {'exited' if isinstance(held.exited, staff.Exited) else 'paused'}")
     return code
 

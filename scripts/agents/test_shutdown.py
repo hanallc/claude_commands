@@ -28,7 +28,7 @@ from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib import atomic_file, conf, git_exclude, waiting_rows
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import roster, send as message_send, sessions
+from scripts.message import roster, send as message_send, send_budget, sessions
 from scripts.production import (
     change_review, production_admission, production_doc, record_store, showrunners, staff, the_list, unit_move, worker,
 )
@@ -479,6 +479,38 @@ class PauseWorkersTests(StaffTestCase):
         self.assertEqual(output.getvalue(), "selected: paused\n")
         self.assertEqual(errors.getvalue(), "")
         send_notice.assert_called_once()
+
+        offline = local_unit("offline", owner.id)
+        state = self.root / "offline-notice"
+        mailbox = message_send.ConversationRecipient(message_send.machine(), str(offline.current_session))
+
+        def run_sender(command: list[str], *, input: str, **_options: object) -> subprocess.CompletedProcess[str]:
+            sent, diagnostics = io.StringIO(), io.StringIO()
+            with (patch.object(sys, "stdin", io.StringIO(input)),
+                  redirect_stdout(sent), redirect_stderr(diagnostics)):
+                code = message_send.main(command[1:])
+            self.assertIn("FAILED: no live director answers to ", sent.getvalue())
+            return subprocess.CompletedProcess(command, code, sent.getvalue(), diagnostics.getvalue())
+
+        with (self.subTest(notice="offline refusal"),
+              patch.object(herdr, "reboot_lock", side_effect=ExitStack),
+              patch.object(stop_resume, "stop_unit_workers", return_value=()),
+              patch.object(restart_support, "_send_command", return_value=["send.py", "--here"]),
+              patch.object(send_budget, "seconds", return_value=5),
+              patch.object(restart_support, "subprocess", SimpleNamespace(run=run_sender)),
+              patch.object(message_send, "STATE", state),
+              patch.object(roster, "roster", return_value=roster.Roster([], [])),
+              patch.object(message_send, "resolve_recipient", return_value=message_send.ClaudeRecipient(mailbox.address)),
+              patch.object(message_send, "relay_plan", return_value=message_send.SessionIdWithoutLiveRecipient(mailbox)),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+            _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "send.conf")
+            self.assertEqual(shutdown.main(["pause", offline.name, "--why", "maintenance"]), 0)
+        paused = staff.by_id(offline.id)
+        assert paused is not None
+        self.assertIsInstance(paused.paused, staff.Paused)
+        self.assertEqual(output.getvalue(), "offline: paused\n")
+        self.assertIn("no live director answers to ", errors.getvalue())
+        self.assertFalse((state / "queue").exists())
 
     def test_stopped_kept_worker_resume_restores_the_pause_after_rejection(self) -> None:
         owner = fixture_member("showrunner", name="production")
