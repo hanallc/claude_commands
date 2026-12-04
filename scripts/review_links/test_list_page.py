@@ -10718,22 +10718,33 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         before = "Show the ask <in detail>.\nIt can be long."
         item = the_list.update(MORTY.id, item.id, {"description": before}, source="morty")
 
-        def section(entry: the_list.ListItem) -> str:
-            detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, entry), status=status,
-                                                  review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        def render_detail(entry: the_list.ListItem) -> str:
+            return list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, entry), status=status,
+                                                review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+
+        def section(detail: str) -> str:
             found = re.search(r'<section class="list-field-description".*?</section>', detail, re.S)
             assert found is not None
             self.assertLess(detail.index(found[0]), detail.index('data-log-toggle'))
             return found[0]
 
-        shown = section(item)
+        detail = render_detail(item)
+        shown = section(detail)
         self.assertIn(f'data-description="{html.escape(before, quote=True)}"', shown)
         self.assertIn("Show the ask &lt;in detail&gt;.", shown)
-        editor = re.search(r'data-request="([0-9a-f]{32})" data-token="([^"]+)"', shown)
+        self.assertIn('<form data-description-editor ', shown)
+        source = re.search(r'<template data-list-signatures="([^"]+)"></template>', detail)
+        assert source is not None
+        signatures = cast(list_page.ListSignatures, json.loads(html.unescape(source[1])))
+        editor = signatures["edit"]
         assert editor is not None
+        self.assertRegex(editor["request"], r"^[0-9a-f]{32}$")
+        self.assertTrue(editor["token"])
+        self.assertEqual((signatures["keeper"], signatures["id"]), (MORTY.id, item.id))
 
         def save(words: list[str]) -> tuple[object, list_page.SavedActionState | None]:
-            fields = {"keeper": MORTY.id, "id": item.id, "request": editor[1] + "." + "c" * 32, "token": editor[2],
+            fields = {"keeper": signatures["keeper"], "id": signatures["id"],
+                      "request": editor["request"] + "." + "c" * 32, "token": editor["token"],
                       "action": "edit-description", "words": json.dumps(words), "until": ""}
             return list_page.save_action(root, urlencode(fields), status, include_detail=True)
 
@@ -10746,7 +10757,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertNotIn("detail_html", state)
         self.assertEqual(the_list.load(MORTY.id, item.id).description, "One ask.\n\nTwo parts.")
         closed = the_list.close(MORTY.id, item.id, "The check passed.", source="morty")
-        self.assertNotIn("data-edit-description", section(closed))
+        self.assertNotIn("data-edit-description", section(render_detail(closed)))
 
     def test_recovery_and_list_reject_a_changed_question_message(self) -> None:
         root = self.root / "reviews"

@@ -7251,6 +7251,7 @@ function bindStudioQuestion(item,card,form,view){
 }
 const listDetailRequests=new Map();
 const listSignatures=new Map();
+const usedListFeedbackRequests=new WeakSet();
 // Order signature records by request start. Keep that order when a card is copied.
 let listSignatureRevision=0;
 function stampListSignatures(detail,revision){
@@ -8061,8 +8062,11 @@ function bindFeedbackForm(form,view=tableView){
    tellLabel:tell?.textContent,askReceiver:sendReceiver(ask),
    showAskName:form.hasAttribute('data-studio-question')};
   const newRequest=()=>{
-   const signed=listSignatures.get(item.dataset.itemId);
-   return {...listActionFields(signed,'feedback'),changeRead:signed.feedback.change_read,...recipients};
+   const {keeper,id,feedback}=listSignatures.get(item.dataset.itemId);
+   const {request,token,change_read:changeRead}=feedback;
+   const attempt=usedListFeedbackRequests.has(feedback) ? freshListRequest(request) : request;
+   usedListFeedbackRequests.add(feedback);
+   return {keeper,id,request:attempt,token,changeRead,...recipients};
   };
   const draft=drafts.get(key);if(draft) words.value=draft.words;
   let draftStamp=draft?.stamp ?? 0;
