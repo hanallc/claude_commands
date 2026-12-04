@@ -677,7 +677,12 @@ def _check_saved_slice(scope: RunSliceIdentity) -> None:
 
 def slice_has_ended(scope: RunSliceIdentity) -> bool:
     """Check the local slice and its controller records."""
-    return slice_processes_have_ended(scope) and not _gate_controller_records(scope["unit"])
+    if not slice_processes_have_ended(scope):
+        return False
+    try:
+        return not _gate_controller_records(scope["unit"])
+    except (OSError, ValueError, RecursionError) as error:
+        raise ControllerCleanupFailedAfterSliceEnd(str(error)) from error
 
 
 def slice_processes_have_ended(scope: RunSliceIdentity) -> bool:

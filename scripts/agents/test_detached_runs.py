@@ -2306,7 +2306,6 @@ sys.exit(1)
                     with (patch.object(process_stop, "CGROUP_ROOT", cgroups),
                           (path.parent / ".start.lock").open("a") as admission,
                           contextlib.redirect_stderr(io.StringIO())):
-                        self.assertEqual(detached_runs._recover_orphan_slice_stops(path.parent), [])  # pyright: ignore[reportPrivateUsage]
                         fcntl.flock(admission, fcntl.LOCK_EX)
                         reaped = detached_runs._reap_orphans_locked(path.parent)  # pyright: ignore[reportPrivateUsage]
                     self.assertEqual(reaped.run_ids, [path.stem])
@@ -2749,26 +2748,72 @@ sys.exit(1)
         self.assertIn(f"Cleanup error: {link.resolve()}: invalid gate controller record", result)
 
     @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
-    def test_start_delivers_the_saved_exit_from_an_empty_slice_with_pending_cleanup(self) -> None:
+    def test_start_resumes_a_committed_stop_with_a_live_supervisor(self) -> None:
+        path, cgroups, events = self.record_populated_slice()
+        self.update_record(path, stop_pass_requested=True, stop_reason="private committed stop")
+
+        def finish_scope(_directory: int, _scope: process_stop.RunSliceIdentity) -> None:
+            _ = events.write_text("populated 0\n")
+
+        with (patch.object(detached_runs, "caller_from_environment", return_value=detached_runs.NotDetachedWorker()),
+              patch.object(detached_run_process, "supervises", return_value=True),
+              patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.root / "runtime")}),
+              patch.object(process_stop, "CGROUP_ROOT", cgroups),
+              patch.object(process_stop, "_term_slice", side_effect=finish_scope) as term):
+            self.start(["next command"])[0].assert_called_once()
+        term.assert_called_once()
+        self.assertEqual(events.read_text(), "populated 0\n")
+        saved = detached_run_record.read_detached_record(path)
+        self.assertEqual(saved["status"], "running")
+        self.assertIs(saved.get("stop_pass_requested"), True)
+        self.assertEqual(self.sent, [])
+
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_start_recovers_a_saved_exit_with_a_child_in_the_slice(self) -> None:
         path, cgroups, events = self.record_populated_slice()
         self.update_record(path, pid=DEAD_PID, exit_code=7, slice_cleanup_pending=True)
-        _ = events.write_text("populated 0\n")
+
+        def finish_scope(_directory: int, _scope: process_stop.RunSliceIdentity) -> None:
+            _ = events.write_text("populated 0\n")
+
         with (patch.object(detached_runs, "caller_from_environment", return_value=detached_runs.NotDetachedWorker()),
               patch.object(detached_runs, "prune_finished", return_value=[]),
+              patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.root / "runtime")}),
               patch.object(process_stop, "CGROUP_ROOT", cgroups),
-              patch.object(process_stop, "SYSTEM_CGROUP_ROOT", cgroups),
-              patch.object(process_stop, "release_slice", return_value=process_stop.SliceRelease.COMPLETE) as release,
-              patch.object(process_stop, "finish_slice_controllers") as finish_controllers):
+              patch.object(process_stop, "_term_slice", side_effect=finish_scope) as term):
             self.start(["next command"])[0].assert_called_once()
+            term.assert_called_once()
             saved = detached_run_record.read_detached_record(path)
             self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", 7))
             self.assertNotIn("slice_cleanup_pending", saved)
-            finish_controllers.assert_not_called()
-            assert "command_slice" in saved
-            release.assert_called_once_with(saved["command_slice"])
             detached_runs.reap_orphan(path)
         (result,) = self.sent
         self.assertIn("Result: FAIL (exit 7)", result)
+
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_start_defers_the_notice_when_it_cannot_read_a_slice(self) -> None:
+        path, cgroups, events = self.record_populated_slice()
+        self.update_record(path, pid=DEAD_PID, exit_code=7, slice_cleanup_pending=True)
+        events.unlink()
+        with (patch.object(detached_runs, "caller_from_environment", return_value=detached_runs.NotDetachedWorker()),
+              patch.object(process_stop, "CGROUP_ROOT", cgroups),
+              patch.object(detached_runs, "_start_deferred_delivery") as defer,
+              patch.object(send, "send", return_value=send.Result("queued", "private fixture")) as send_notice,
+              contextlib.redirect_stderr(io.StringIO())):
+            self.start(["next command"])[0].assert_called_once()
+            send_notice.assert_not_called()
+            saved = detached_run_record.read_detached_record(path)
+            self.assertEqual((saved["status"], saved.get("exit_code")), ("running", 7))
+            defer.assert_called_once_with(path, saved, ANY)
+            (argument,) = cast(tuple[str, ...], defer.call_args.args[2])
+            self.assertTrue(argument.startswith("--open-slice-error=cannot read cgroup.events"))
+            self.assertEqual(detached_runs.main(["deliver-deferred", str(path), argument]), 0)
+            send_notice.assert_called_once()
+            options = cast(send.Options, send_notice.call_args.args[0])
+            self.assertTrue(options.once_per_key)
+            self.assertEqual(options.key, f"detached-run:{path.stem}:open-slice")
+            self.assertIn(f"Run {path.stem} remains open.", options.text or "")
+        self.assertEqual(self.sent, [])
 
     @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
     def test_reap_saves_a_controller_cleanup_error_after_the_supervisor_exits(self) -> None:
@@ -2782,6 +2827,20 @@ sys.exit(1)
         (result,) = self.sent
         self.assertIn("Result: FAIL (exit 3)", result)
         self.assertIn(f"Cleanup error: {link.resolve()}: invalid gate controller record", result)
+
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_reap_delivers_a_saved_exit_when_the_controller_registry_is_unreadable(self) -> None:
+        path, _, _ = self.record_slice_with_broken_controller()
+        self.update_record(path, pid=DEAD_PID, exit_code=3, slice_cleanup_pending=True)
+        error = "private controller registry is unreadable"
+        with (patch.object(process_stop, "_gate_controller_records", side_effect=PermissionError(error)),
+              contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [path.stem])
+        saved = detached_run_record.read_detached_record(path)
+        self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", 3))
+        (result,) = self.sent
+        self.assertIn("Result: FAIL (exit 3)", result)
+        self.assertIn(f"Cleanup error: {error}", result)
 
     @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
     def test_watcher_delivers_the_saved_exit_with_a_controller_cleanup_error_once(self) -> None:
@@ -2808,23 +2867,14 @@ sys.exit(1)
                                           "slice": events.parent.name}))
         _ = target.with_suffix(".started").write_text(invocation + "\n")
 
-        def controller_has_ended(_unit: str, _timeout: float) -> process_stop.UserUnitReading:
-            with (path.parent / ".start.lock").open("a") as admission:
-                fcntl.flock(admission, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return process_stop.UserUnitReading(process_stop.UserUnitState.GONE, "", "")
-
-        def supervises(_pid: int, record: Path) -> bool:
-            return record != path
-
         self.update_record(path, pid=DEAD_PID, exit_code=0, slice_cleanup_pending=True)
         with (patch.object(detached_runs, "caller_from_environment", return_value=detached_runs.NotDetachedWorker()),
-              patch.object(detached_run_process, "supervises", side_effect=supervises),
-              patch.object(process_stop, "read_user_unit", side_effect=controller_has_ended) as read_unit):
+              patch.object(detached_runs, "prune_finished", return_value=[]),
+              patch.object(process_stop, "read_user_unit", return_value=process_stop.UserUnitReading(
+                  process_stop.UserUnitState.GONE, "", "")) as read_unit):
             self.start(["next command"])[0].assert_called_once()
-            read_unit.assert_not_called()
-            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [path.stem])
             read_unit.assert_called_once()
-            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
+            detached_runs.reap_orphan(path)
         saved = detached_run_record.read_detached_record(path)
         self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", 0))
         error = f"{unit}: AWS cleanup is not confirmed. No cleanup receipt for {invocation}."
@@ -2898,7 +2948,7 @@ sys.exit(1)
             self.assertEqual(cast(object, json.loads(index.read_text())), [])
 
     @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
-    def test_reap_and_failed_stop_recover_from_an_invalid_slice_index(self) -> None:
+    def test_start_and_failed_stop_recover_from_an_invalid_slice_index(self) -> None:
         index = self.root / "state/detached-runs/failed-slice-stops.json"
         index.parent.mkdir(parents=True)
         depth = 20_000
@@ -2909,8 +2959,8 @@ sys.exit(1)
                   patch.object(detached_runs, "caller_from_environment", return_value=detached_runs.NotDetachedWorker()),
                   contextlib.redirect_stderr(io.StringIO()) as errors):
                 _ = index.write_text(data, encoding="utf-8")
-                with self.subTest(case=case, operation="reap"):
-                    self.assertEqual(detached_runs.main(["reap", "--session-dir", str(self.session)]), 0)
+                with self.subTest(case=case, operation="start"):
+                    self.start(["next command", case])[0].assert_called_once()
                     self.assertEqual(sum(str(index) in line for line in errors.getvalue().splitlines()), 1)
 
                 _ = errors.seek(0)
@@ -2957,8 +3007,9 @@ sys.exit(1)
 
         with (patch.object(process_stop, "CGROUP_ROOT", cgroups),
               patch.object(process_stop, "SYSTEM_CGROUP_ROOT", cgroups),
-              patch.object(process_stop, "subprocess", SimpleNamespace(run=stop))):
-            self.assertEqual(detached_runs.main(["reap", "--session-dir", str(self.session)]), 0)
+              patch.object(process_stop, "subprocess", SimpleNamespace(run=stop)),
+              patch.object(detached_runs, "caller_from_environment", return_value=detached_runs.NotDetachedWorker())):
+            self.start(["next command"])[0].assert_called_once()
         self.assertEqual(cast(object, json.loads(index.read_text())), [new_entry])
 
     def record_populated_slice(self) -> tuple[Path, Path, Path]:
