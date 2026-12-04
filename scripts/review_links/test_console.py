@@ -26,12 +26,12 @@ from scripts.build_queue import memory_feed
 from scripts.disks import disks_page
 from scripts.lib import conf
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
-from scripts.production import investigation, producer_map, staff
+from scripts.production import investigation, producer_map, record_store, staff, the_list
 from scripts.production.change_routing import UnavailableProduction
 from scripts.rebuild import need
 from scripts.review_links import (
-    change_browser, change_page, console, for_you, investigations_page, page_frame, record_table, review_link,
-    review_submissions, serve,
+    change_browser, change_page, console, for_you, investigations_page, item_links, list_page, page_frame, record_table, review_link,
+    review_items, review_page, review_submissions, serve,
 )
 from scripts.review_links.browser_test_support import firefox_probe_results, firefox_until_complete
 from scripts.review_links.test_page_frame import window_probe_results
@@ -522,6 +522,345 @@ addEventListener('load', async () => {
                 studio_home: b'<textarea name="words" aria-label="Tell draft"></textarea>',
                 "/console/review.html": review_links,
             }, "/console/?" + query, "firefox"), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for this browser test.")
+    def test_review_item_number_opens_studio_and_keeps_the_question_open(self) -> None:
+        studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio",
+                                    console.AvailablePage(page_frame.STUDIO_PAGE_PATH))
+        review = console.ConsolePage("review", "Review", "inbox", "Review",
+                                     console.AvailablePage("/console/review.html"))
+        target = item_links.ItemLinkTarget("keeper", 2262, "Compare the result", True)
+        link = item_links.link_html("Check item 2262.", {2262: target}.get, item_links.ItemLinkLocation.STUDIO_PAGE)
+        question = f'<details open><summary>The question</summary><p>{link}</p></details>'
+        probe = b"""<script>
+addEventListener('load',async()=>{
+ const failures=[];
+ const review=document.querySelector('[data-console-page="review"]');
+ const question=review.contentDocument.querySelector('details');
+ question.querySelector('a').click();
+ const studio=document.querySelector('[data-console-page="studio"]');
+ const place=new URL(location.href).searchParams;
+ if(studio?.hidden!==false || place.get('page')!=='studio' ||
+    studio.getAttribute('src')!=='/console/studio.html#item=keeper%2FL2262&reveal=1')
+  failures.push('The link must open the item at its Studio place.');
+ document.querySelector('[data-page="review"]').click();
+ if(review.hidden || review.contentDocument.querySelector('details[open]')!==question)
+  failures.push('Review must keep its open question.');
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+},{once:true});
+</script>"""
+        shell = console.render((studio, review), console.UnavailablePage()).replace(b"</body>", probe + b"</body>")
+        self.assertEqual(window_probe_results({
+            "/console/": shell, page_frame.STUDIO_PAGE_PATH: b"<title>Studio fixture</title>",
+            "/console/review.html": question.encode(),
+        }, "/console/?page=review", "firefox"), [[]])
+
+        with self.subTest(studio="open with an unsaved description"):
+            keeper = staff.StaffId("keeper")
+            producer = staff.StaffRow(keeper, "producer", "keeper", staff.StaffRoot(), current_session=keeper)
+            members = staff.StaffSnapshot((producer,))
+            root = self.root / "snapshots"
+            _ = write_config_fixture(self.configuration / "user_zone.conf", "zone=UTC\n")
+            with (patch.object(record_store, "list_keeper", return_value=producer),
+                  patch.object(staff, "authority_snapshot", return_value=members),
+                  patch.object(staff, "snapshot", return_value=members)):
+                draft = the_list.add(keeper, "Draft source", owner=keeper, number=2261, source="test",
+                                     changes={"description": "The saved description."})
+                closed = the_list.add(keeper, target.title, owner=keeper, number=target.number, source="test",
+                                      changes={})
+                closed = the_list.close(keeper, closed.id, "The check passed.", source="test")
+                dialog_draft = the_list.add(keeper, "Edit this item in the dialog", owner=keeper, number=2263,
+                                            source="test", changes={"description": "The saved dialog description."})
+                second = the_list.add(keeper, "Check the second result", owner=keeper, number=2264, source="test",
+                                      changes={})
+                late = the_list.add(keeper, "Read the closed result", owner=keeper, number=2265, source="test",
+                                    changes={})
+                late = the_list.close(keeper, late.id, "The check passed.", source="test")
+                dialog_draft = the_list.update(keeper, dialog_draft.id, {"related_to": (second.number,)}, source="test")
+                linked_review = investigation.file(keeper, "Check the result", "Read item 2262.", waiting_why="Work continues.")
+                review_key = review_items.investigation_record_key(linked_review)
+                second = the_list.link(keeper, second.id, (review_key,), source="test")
+                draft = the_list.update(keeper, draft.id, {"related_to": (closed.number, dialog_draft.number)},
+                                         source="test")
+                status = change_page.DeliveryStatus(root)
+                review_records = {record.key: record for record in review_items.investigation_items(
+                    members, owners=(keeper,), sources=[])}
+                details = {f"{keeper}/{item.id}": list_page.render_item_detail(
+                    root, list_page.ListRecord(keeper, item), status=status, review_records=review_records).decode()
+                    for item in (draft, closed, dialog_draft, second, late)}
+                studio_page = list_page.render(root, include_counts=False, status=status, review_records=review_records)
+                closed_rows = list_page.render_closed_rows(root)
+                with (patch.object(change_browser, "browser_manifest", return_value=("test-token", "")),
+                      patch.object(review_items, "read", return_value=list(review_records.values()))):
+                    review_card = review_page.build_snapshot(root).body(
+                        review_key, view=review_page.ReviewBodyView.STUDIO_QUESTION)
+            second_target = item_links.ItemLinkTarget(str(keeper), second.number, second.title, False)
+            second_link = item_links.link_html(
+                "Then check item 2264.", {second.number: second_target}.get, item_links.ItemLinkLocation.STUDIO_PAGE)
+            editor_target = item_links.ItemLinkTarget(str(keeper), dialog_draft.number, dialog_draft.title, False)
+            editor_link = item_links.link_html(
+                "Return to item 2263.", {dialog_draft.number: editor_target}.get, item_links.ItemLinkLocation.STUDIO_PAGE)
+            warm_question = question.replace("</details>", f"<p>{second_link}</p><p>{editor_link}</p></details>")
+            studio_setup = br"""<script>
+const fixtureDetails=FIXTURE_DETAILS,nativeFetch=window.fetch.bind(window);
+window.fetch=(path,options)=>{
+ const params=new URL(path,location.href).searchParams;
+ const detail=fixtureDetails[params.get('item')];
+ if(params.get('detail')==='1' && detail) return Promise.resolve(new Response(detail));
+ return nativeFetch(path,options);
+};
+</script>""".replace(b"FIXTURE_DETAILS", json.dumps(details).replace("</", "<\\/").encode())
+            studio_page = studio_page.replace(b"<head>", b"<head>" + studio_setup, 1)
+            warm_probe = br"""<script>
+addEventListener('load',async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const until=async(predicate,label)=>{
+  const limit=performance.now()+8000;
+  while(!predicate()){
+   if(performance.now()>limit) throw new Error(label);
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+ };
+ try{
+  const studio=document.querySelector('[data-console-page="studio"]');
+  const page=studio.contentDocument;
+  const saved=page.querySelector('[data-number="2261"]');
+  saved.querySelector('.list-toggle').click();
+  const detail=()=>studio.contentWindow.recordDetails(saved);
+  await until(()=>detail().querySelector('[data-edit-description]'),'The Description editor did not load.');
+  detail().querySelector('[data-edit-description]').click();
+  const editor=detail().querySelector('[data-description-editor]');
+  const words='Keep the unsaved description.';
+  editor.elements.description.value=words;
+  document.querySelector('[data-page="review"]').click();
+  const review=document.querySelector('[data-console-page="review"]');
+  await new Promise(resolve=>review.addEventListener('load',resolve,{once:true}));
+  const question=review.contentDocument.querySelector('details');
+  question.querySelector('a').click();
+  const dialog=page.querySelector('[data-list-review-dialog]');
+  await until(()=>studio.contentDocument!==page || dialog.querySelector('[data-number="2262"]'),
+   'Studio did not open the linked item.');
+  check(!studio.hidden && studio.contentDocument===page,'Studio must keep the existing document.');
+  check(dialog.open && dialog.querySelector('[data-number="2262"]'),'Studio must open the closed target.');
+  check(editor.isConnected && !editor.hidden && editor.elements.description.value===words,
+   'The Description editor must keep the unsaved text.');
+  if(dialog.open) dialog.querySelector('[data-close]').click();
+  check(editor.isConnected && editor.elements.description.value===words,'Closing the target must keep the draft.');
+  document.querySelector('[data-page="review"]').click();
+  check(review.contentDocument.querySelector('details[open]')===question,'Review must keep the question open.');
+
+  document.querySelector('[data-page="studio"]').click();
+  editor.querySelector('[data-cancel-description]').click();
+  const itemLink=(scope,number)=>[...scope.querySelectorAll('[data-list-linked-card]')]
+   .find(link=>link.textContent==='#'+number);
+  const draftLink=itemLink(detail(),2263),close=()=>dialog.querySelector('[data-close]').click();
+  const dialogItem=number=>dialog.querySelector('[data-number="'+number+'"]');
+  const editDialog=()=>dialogItem(2263)?.querySelector('[data-edit-description]');
+  const dialogWords='Keep the unsaved Description.\nKeep  the spaces.';
+  const openDialogEditor=async()=>{
+   draftLink.focus();draftLink.click();
+   await until(editDialog,'The dialog Description editor did not load.');
+   editDialog().click();
+   const form=dialogItem(2263).querySelector('[data-description-editor]');
+   form.elements.description.value=dialogWords;
+   return form;
+  };
+  const openReviewTargets=async()=>{
+   for(const [index,number] of [[0,2262],[1,2264]]){
+    document.querySelector('[data-page="review"]').click();
+    question.querySelectorAll('a')[index].click();
+    await until(()=>dialogItem(number) || page.querySelector('[data-list] [data-number="'+number+'"] .list-row.open'),
+     'Studio did not open item '+number+'.');
+    check(dialog.open && dialogItem(number),'Review link '+(index+1)+' must open its target in the dialog.');
+   }
+  };
+  const editorRestored=dialogEditor=>dialog.open && dialogItem(2263)?.contains(dialogEditor) && !dialogEditor.hidden &&
+    dialogEditor.elements.description.value===dialogWords && page.activeElement===dialogEditor.elements.description;
+  const reviewLink=()=>dialogItem(2264)?.querySelector('[data-list-review-card]');
+  const openLinkedReview=async()=>{
+   await until(reviewLink,'Item 2264 did not show its Review link.');
+   reviewLink().click();
+   const frame=dialog.querySelector('iframe');
+   await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
+   return frame;
+  };
+  const dialogEditor=await openDialogEditor();
+  await openReviewTargets();
+  if(dialog.open) close();
+  check(dialog.open && dialogItem(2263)?.contains(dialogEditor) && !dialogEditor.hidden &&
+    dialogEditor.elements.description.value===dialogWords && page.activeElement===dialogEditor.elements.description,
+    'Closing the last target must restore the dialog editor, its draft, and focus.');
+
+  itemLink(dialogItem(2263),2264).click();
+  check(dialog.open && dialogItem(2264),'The Studio link must open its target over the editor.');
+  close();
+  check(editorRestored(dialogEditor),'Closing the Studio target must restore the same editor, draft, and focus.');
+  if(dialog.open) close();
+
+  const heldEditor=await openDialogEditor();
+  itemLink(dialogItem(2263),2264).click();
+  const coveringPencil=()=>dialogItem(2264)?.querySelector('[data-edit-description]');
+  await until(coveringPencil,'Item 2264 did not show its Description pencil.');
+  const pencil=coveringPencil(),coveringItem=dialogItem(2264);
+  check(!pencil.hidden && pencil.getClientRects().length,'F007: The covering item keeps its pencil visible.');
+  check(coveringItem.innerText.includes('Item #2263 has an open Description editor. Close this card to return to it.'),
+   'F007: The covering item names the open editor and explains how to return.');
+  pencil.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+  check(coveringItem.querySelector('[data-description-editor]').hidden,'F007: A second Description editor cannot open.');
+  const heldReview=await openLinkedReview();
+  close();
+  check(!heldReview.isConnected && editorRestored(heldEditor),'F007: Close restores the original editor, text, and focus.');
+  heldEditor.querySelector('[data-cancel-description]').click();
+  itemLink(dialogItem(2263),2264).click();
+  await until(coveringPencil,'Item 2264 did not load after Cancel.');
+  coveringPencil().click();
+  check(!dialogItem(2264).querySelector('[data-description-editor]').hidden,
+   'F007: The covering item allows edits after Cancel.');
+  close();
+
+  for(const action of ['Close','cancel','Escape']){
+   const form=await openDialogEditor();
+   await openReviewTargets();
+   const frame=await openLinkedReview();
+   check(frame.contentWindow.location.search.includes('view=card'),'Studio must load a Review card.');
+   check(dialog.open && !frame.hidden && !dialogItem(2263) && !dialogItem(2264),
+    action+': the dialog must show only the Review card.');
+   if(action==='Close') close();
+   if(action==='cancel') dialog.dispatchEvent(new Event('cancel',{cancelable:true}));
+   if(action==='Escape') frame.contentDocument.body.dispatchEvent(new KeyboardEvent('keydown',
+    {key:'Escape',bubbles:true,cancelable:true}));
+   check(!frame.isConnected && editorRestored(form),
+    action+': dismissing Review must remove its frame and restore the same editor, draft, and focus.');
+   if(dialog.open) close();
+   check(!dialog.open && page.activeElement===draftLink,
+    action+': closing the editor card must focus the original Studio link.');
+   if(frame.isConnected) close();
+  }
+
+  const feedbackWords='Keep the unsent feedback.\nKeep  the spaces.';
+  const feedbackField=frame=>frame.contentDocument.querySelector('[data-review-form] textarea[name="feedback"]');
+  const followConsoleLink=async index=>{
+   document.querySelector('[data-page="review"]').click();
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+   check(dialog.querySelector('iframe:not([hidden])'),'F008: A tab switch keeps the Review card with feedback.');
+   question.querySelectorAll('a')[index].click();
+  };
+  const form=await openDialogEditor();
+  itemLink(dialogItem(2263),2264).click();
+  const frame=await openLinkedReview();
+  feedbackField(frame).value=feedbackWords;
+  await followConsoleLink(0);
+  if(!frame.isConnected) await until(()=>dialogItem(2262),'The Console link did not load item 2262.');
+  check(!studio.hidden && dialog.open && dialogItem(2262) && !dialogItem(2263) && !frame.isConnected,
+   'F008: The Console link must replace Review with only item 2262.');
+  close();
+  check(editorRestored(form),'F008: Studio restores the original Description editor, text, and focus.');
+  itemLink(dialogItem(2263),2264).click();
+  const reopened=await openLinkedReview();
+  check(feedbackField(reopened).value===feedbackWords,'F008: The reopened Review card keeps its exact unsent feedback.');
+  await followConsoleLink(2);
+  check(!reopened.isConnected && editorRestored(form),'F008: A link to the suspended item restores its editor directly.');
+  close();
+  check(!dialog.open && page.activeElement===draftLink,'F008: Close focuses the original Studio link.');
+
+  const consolePage=document;
+  const nestedWords='Keep this feedback from Review.\nKeep  these spaces.';
+  const nestedEditor=await openDialogEditor();
+  itemLink(dialogItem(2263),2264).click();
+  const nestedFrame=await openLinkedReview();
+  feedbackField(nestedFrame).value=nestedWords;
+  const nestedPage=nestedFrame.contentDocument;
+  const nestedLink=nestedPage.querySelector('a.list-number-reference');
+  check(nestedLink?.textContent==='2262' && nestedLink.target==='_top','F011: Review renders the closed item link.');
+  nestedPage.addEventListener('click',event=>{
+   check(event.defaultPrevented,'F011: Console must handle the nested link.');
+   // Keep the probe running if native navigation would replace it.
+   event.preventDefault();
+  },{once:true});
+  nestedLink.click();
+  if(!nestedFrame.isConnected) await until(()=>dialogItem(2262),'The nested link did not load item 2262.');
+  check(window.frameElement.contentDocument===consolePage && studio.contentDocument===page,
+   'F011: Console and Studio must keep their documents.');
+  check(dialog.open && dialogItem(2262) && !dialogItem(2263) && !nestedFrame.isConnected,
+   'F011: The nested link opens only the closed target.');
+  close();
+  check(editorRestored(nestedEditor),'F011: Close restores the same Description editor, words, and focus.');
+  itemLink(dialogItem(2263),2264).click();
+  const nestedReopened=await openLinkedReview();
+  check(feedbackField(nestedReopened).value===nestedWords,'F011: Review keeps the exact unsent feedback.');
+  close();
+  close();
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+},{once:true});
+</script>"""
+            warm_review = replace(review, destination=console.AvailablePage("/console/review"))
+            warm_shell = console.render((studio, warm_review), console.UnavailablePage()).replace(
+                b"</body>", warm_probe + b"</body>")
+            self.assertEqual(window_probe_results({
+                "/console/": warm_shell, page_frame.STUDIO_PAGE_PATH: studio_page,
+                "/console/review": warm_question.encode(), review_page.PAGE_PATH: review_card,
+            }, "/console/?page=studio", "firefox"), [[]])
+
+        with self.subTest(studio="open without an editor"):
+            late_target = item_links.ItemLinkTarget(str(keeper), late.number, late.title, True)
+            late_link = item_links.link_html("Read item 2265.", {late.number: late_target}.get,
+                                            item_links.ItemLinkLocation.STUDIO_PAGE)
+            reveal_question = f'<details open><summary>The question</summary>{second_link} {late_link}</details>'
+            reveal_page = studio_page.replace(b'data-show-closed="true"', b'data-show-closed="false"')
+            reveal_page = reveal_page.replace(
+                (page_frame.STUDIO_PAGE_PATH + "?" + list_page.CLOSED_ROWS_QUERY).encode(), b"/fixture-closed-rows")
+            reveal_page = reveal_page.replace(b"<head>", b"""<head><style>
+[data-number="2261"] .list-row{height:1400px}
+</style>""", 1)
+            reveal_probe = br"""<script>
+addEventListener('load',async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const until=async(predicate,label)=>{
+  const limit=performance.now()+8000;
+  while(!predicate()){
+   if(performance.now()>limit) throw new Error(label);
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+ };
+ try{
+  const studio=document.querySelector('[data-console-page="studio"]');
+  const page=studio.contentDocument,view=studio.contentWindow;
+  const row=number=>page.querySelector('[data-list] [data-number="'+number+'"] .list-row');
+  const place=()=>new URLSearchParams(view.location.hash.slice(1));
+  const reviewTab=document.querySelector('[data-page="review"]');
+  check(place().get('show')==='new' && place().get('q')==='Draft source','Studio starts with both filters.');
+  for(const [index,number] of [[0,2264],[1,2265]]){
+   reviewTab.click();
+   const review=document.querySelector('[data-console-page="review"]');
+   await until(()=>review.contentDocument.querySelector('details a'),'Review did not load.');
+   const historyLength=view.history.length;
+   if(number===2265) check(!row(number),'The closed row must wait for its link.');
+   review.contentDocument.querySelectorAll('details a')[index].click();
+   await until(()=>studio.contentDocument!==page || row(number)?.classList.contains('open'),
+    'Studio did not expand item '+number+'.');
+   await new Promise(resolve=>view.requestAnimationFrame(()=>view.requestAnimationFrame(resolve)));
+   check(!studio.hidden && studio.contentDocument===page,'Studio must keep its document for item '+number+'.');
+   check(view.history.length===historyLength+1,'Studio must add one history entry for item '+number+'.');
+   const box=row(number)?.getBoundingClientRect(),header=page.querySelector('.page-top').getBoundingClientRect();
+   check(box?.height>0 && box.top>=header.bottom && box.bottom<=view.innerHeight,
+    'Studio must show the row for item '+number+' between the frozen header and the viewport bottom.');
+   if(number===2264){
+    check(place().get('show')==='new','The matching Show filter must remain.');
+    check(place().get('q')==='','The conflicting search filter must clear.');
+   }
+  }
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+},{once:true});
+</script>"""
+            reveal_shell = console.render((studio, warm_review), console.UnavailablePage()).replace(
+                b"</body>", reveal_probe + b"</body>")
+            start = urlencode({"page": "studio", "at.studio": page_frame.STUDIO_PAGE_PATH + "#show=new&q=Draft+source"})
+            self.assertEqual(window_probe_results({
+                "/console/": reveal_shell, page_frame.STUDIO_PAGE_PATH: reveal_page,
+                "/console/review": reveal_question.encode(), "/fixture-closed-rows": closed_rows,
+            }, "/console/?" + start, "firefox"), [[]])
 
     def test_builds_url_resolves_from_its_public_function(self) -> None:
         folder = self.root / "snapshots/builds"

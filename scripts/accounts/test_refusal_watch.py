@@ -3018,7 +3018,7 @@ class RefusalWatchTests(unittest.TestCase):
         registry = conf.path("models")
         _ = registry.write_text("\n".join((
             "[claude.families]", *(f"{name}={name}" for name in sorted(CLAUDE_FAMILIES)), "",
-            "[producers]", "brain=claude:fable:high", "morty=claude:fable:high", "",
+            "[producer_defaults]", "model=claude:fable:high", "",
             "[production.claude]", f"director={director}:xhigh", "showrunner=opus:high", "")))
 
     def test_fable_overage_refusal_entry_gives_a_fable_family_refusal_with_its_reset(self) -> None:
