@@ -2343,11 +2343,15 @@ def open_question_items(path: Path, document: Path | staff.StaffRow | None,
         raise QuestionStoreUnreadable(str(error)) from error
 
 
+def _question_lookup_title(text: str) -> str:
+    return text.strip()
+
+
 def resolve_question_title(words: str, records: list[OpenItemRecord], action: QuestionAction, *,
                            partial: bool = False, history: Sequence[AnsweredItem] = ()
                            ) -> OpenItemRecord | AnsweredItem | NoTitleMatch:
     """Resolve one title before checking what the selected item permits."""
-    wanted = words.strip()
+    wanted = _question_lookup_title(words)
 
     def contains(item: OutstandingItem | AnsweredItem) -> bool:
         return bool(wanted) and (wanted in item["text"] or wanted in item.get("question", ""))
@@ -3066,8 +3070,8 @@ def _prepare_state_question_rewrite(draft: review.ConsoleDraft, original_title: 
     if isinstance(checked, RefusedQuestionTitle):
         raise ValueError(checked.reason)
     _ = _state_question_text(draft.text)
-    title = draft.title.strip()
-    if title in occupied_titles or submitted_titles[title] > int(title == original_title.strip()):
+    title = _question_lookup_title(draft.title)
+    if title in occupied_titles or submitted_titles[title] > int(title == _question_lookup_title(original_title)):
         raise ValueError("The question title is already in use.")
     return draft
 
@@ -3152,11 +3156,14 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
     for item in replacement.items:
         if item.text not in items_by_text:
             items_by_text[item.text] = item
+    occupied_titles = {_question_lookup_title(record.item["text"]) for record in records}
+    occupied_titles.update(_question_lookup_title(entry["text"]) for entry in legacy_entries(outstanding)
+                           if "question" in entry)
     # Validate the selected entries before starting any review.
     for item in items_by_text.values():
-        if isinstance(item, QuestionForReview):
+        if isinstance(item, QuestionForReview) and _question_lookup_title(item.text) in occupied_titles:
             existing = previous.get(item.text)
-            if existing is not None and (isinstance(existing, OutstandingReminder) or existing.question != item.question):
+            if existing is None or isinstance(existing, OutstandingReminder) or existing.question != item.question:
                 raise RegistrationFailure("questions", f"{item.text!r} belongs to another open item.")
         if item.text not in previous and isinstance(item, OpenQuestionWithoutText):
             raise RegistrationFailure("questions", f"{item.text}: a new question needs its full text in `question`")
@@ -3171,8 +3178,7 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
                 refused.append(f"{text}: {checked.reason}")
     if refused:
         raise RegistrationFailure("questions", "; ".join(refused))
-    occupied_titles = {record.item["text"].strip() for record in records}
-    submitted_titles = Counter(title.strip() for title in items_by_text)
+    submitted_titles = Counter(_question_lookup_title(title) for title in items_by_text)
     for item in items_by_text.values():
         entry = OutstandingItem(since=previous[item.text].since.strftime("%Y-%m-%dT%H:%M")
                                 if item.text in previous else since, text=item.text)
@@ -3199,7 +3205,7 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
                 pending.append(accepted)
             else:
                 if isinstance(accepted.outcome, review.QuestionRewriteSuggested):
-                    occupied_titles.add(accepted.outcome.checked_rewrite.title.strip())
+                    occupied_titles.add(_question_lookup_title(accepted.outcome.checked_rewrite.title))
                 held.append((item.text, question_review_details(accepted.outcome)))
         entries.append(entry)
     if held:

@@ -1135,15 +1135,21 @@ class QuestionIdentityTests(RegistrationFixture):
     def test_questions_holds_rewrites_with_occupied_titles(self) -> None:
         question_title = "Choose the layout"
         reminder_title = "Review the labels"
+        legacy_title = "Keep the panel"
         self.file_question(question_title, "Keep the current layout?")
         seeded = self.run_command("questions", "--state", str(self.question_state([reminder_title])))
         self.assertEqual(seeded.returncode, 0, seeded.stdout + seeded.stderr)
         rows = self.question_rows()
-        reminders = self.outstanding().read_bytes()
+        outstanding = self.outstanding()
+        saved = cast(list[dict[str, str]], json.loads(outstanding.read_text(encoding="utf-8")))
+        saved.append({"since": "2026-10-06T08:00", "text": legacy_title, "question": "Keep the old panel?"})
+        _ = outstanding.write_text(json.dumps(saved), encoding="utf-8")
+        before = outstanding.read_bytes()
         notify = self.state / "notify"
         body = "Both labels fit."
 
-        for title, siblings in ((question_title, []), (reminder_title, []), ("Check the panel", ["Check the panel"])):
+        for title, siblings in ((question_title, []), (reminder_title, []), (f" {legacy_title}", []),
+                                ("Check the panel", ["Check the panel"])):
             runner = ConsoleEditingReviewer(({"title": title, "text": body},))
             with (self.subTest(title=title), mock.patch.dict(self.env, {"NOTIFY_STATE_DIR": str(notify)}),
                   mock.patch.object(review, "review_question") as reader,
@@ -1159,8 +1165,39 @@ class QuestionIdentityTests(RegistrationFixture):
                 self.assertEqual(len(runner.prompts), 1)
                 reader.assert_not_called()
                 self.assertEqual(self.question_rows(), rows)
-                self.assertEqual(self.outstanding().read_bytes(), reminders)
+                self.assertEqual(outstanding.read_bytes(), before)
                 self.assertFalse(list((notify / "question-verdicts").glob("*.json")))
+
+    def test_questions_refuses_a_padded_resend_after_the_title_is_taken(self) -> None:
+        title = "Check the panel"
+        body = "Both labels fit."
+        runner = ConsoleEditingReviewer((
+            {"title": title, "text": body},
+            {"verdict": "send", "title": "", "action": None, "body": f"## {title}\n\n{body}",
+             "questions": [], "failed_rules": [], "preserves_original": True},
+        ))
+        initial = self.question_state([{"text": "Open the panel", "question": "Read /tmp/layout.toml. Both labels fit."}])
+        with (mock.patch.dict(self.env, {"NOTIFY_STATE_DIR": str(self.state / "notify")}),
+              mock.patch.object(review, "review_question", side_effect=AssertionError("The title check runs first")) as reader,
+              mock.patch.object(review, "GUIDE", self.root),
+              mock.patch.object(review, "reviewer_environment", return_value=({}, "claude2")),
+              mock.patch.object(review, "reviewer_binary", return_value=review.ResolvedReviewerBinary(Path("claude"))),
+              mock.patch.object(review, "run_process", new=runner)):
+            held = self.run_command("questions", "--state", str(initial))
+            self.assertEqual(held.returncode, 2, held.stdout + held.stderr)
+            _, _, after_heading = held.stdout.partition("The Console check rewrote the draft.\n\n")
+            printed, _, _ = after_heading.partition("\n\nSend this text again as written")
+            self.assertEqual(printed, f"## {title}\n\n{body}")
+            heading, _, copied_body = printed.partition("\n\n")
+            self.file_question(title, "Is the panel open?")
+            rows = self.question_rows()
+            retry = self.question_state([{"text": " " + heading.removeprefix("## "), "question": copied_body}])
+            refused = self.run_command("questions", "--state", str(retry))
+        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+        self.assertIn("another open item", refused.stdout)
+        self.assertEqual(self.question_rows(), rows)
+        self.assertEqual(len(runner.prompts), 2)
+        reader.assert_not_called()
 
     def test_questions_reserves_the_titles_of_approved_rewrites(self) -> None:
         title = "Check the panel"
