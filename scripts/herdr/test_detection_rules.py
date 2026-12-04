@@ -20,25 +20,7 @@ from scripts.herdr import herdr_types
 from scripts.herdr import herdr
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
-REMOTE = """id = "claude"
-version = "2026.10.11.1"
-min_engine_version = 2
-
-[[rules]]
-id = "live_prompt_box"
-state = "idle"
-priority = 950
-region = "prompt_box_body"
-visible_idle = true
-line_regex = ['^\\s*❯']
-
-[[rules]]
-id = "bash_permission_prompt"
-state = "blocked"
-priority = 850
-region = "whole_recent"
-contains = ["do you want to proceed?"]
-"""
+REMOTE = Path(__file__).with_name("saved_detection_rules").read_text(encoding="utf-8")
 
 RULE = "─" * 60
 DIALOG = [
@@ -217,13 +199,12 @@ class RefreshTests(unittest.TestCase):
 
 
 HERDR = shutil.which("herdr")
-LIVE_REMOTE = Path.home() / ".local" / "state" / "herdr" / "agent-detection" / "remote" / "claude.toml"
 
 
 @final
-@unittest.skipUnless(HERDR and LIVE_REMOTE.exists(), "needs herdr and its downloaded Claude rules")
+@unittest.skipUnless(HERDR, "needs herdr")
 class HerdrMatcherTests(unittest.TestCase):
-    """herdr's own matcher, on the downloaded rules and on the override built from them."""
+    """Run Herdr with the saved rules and the override built from them."""
 
     root: Path = Path()
 
@@ -232,17 +213,31 @@ class HerdrMatcherTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        override_file = self.root / "herdr" / "agent-detection" / "claude.toml"
+        self.enterContext(patch.dict(os.environ, {
+            "HOME": str(self.root),
+            "XDG_CONFIG_HOME": str(self.root / "config"),
+            "XDG_STATE_HOME": str(self.root / "state"),
+            "XDG_DATA_HOME": str(self.root / "data"),
+            "XDG_CACHE_HOME": str(self.root / "cache"),
+            "XDG_RUNTIME_DIR": str(self.root / "runtime"),
+        }))
+        remote_file = detection_rules.remote_path()
+        remote_file.parent.mkdir(parents=True)
+        _ = remote_file.write_text(REMOTE, encoding="utf-8")
+        override_file = detection_rules.override_path()
         override_file.parent.mkdir(parents=True)
-        _ = override_file.write_text(detection_rules.built_rules(LIVE_REMOTE.read_text(encoding="utf-8")),
-                                     encoding="utf-8")
+        _ = override_file.write_text(detection_rules.built_rules(REMOTE), encoding="utf-8")
 
     def state(self, screen: list[str], *, fixed: bool) -> str:
         path = self.root / "screen.txt"
         _ = path.write_text("\n".join(screen) + "\n", encoding="utf-8")
-        environment = {**os.environ, "XDG_CONFIG_HOME": str(self.root if fixed else self.root / "none")}
+        environment = dict(os.environ)
+        if not fixed:
+            environment["XDG_CONFIG_HOME"] = str(self.root / "empty_config")
         result = subprocess.run([cast(str, HERDR), "agent", "explain", "--file", str(path), "--agent", "claude"],
                                 capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, env=environment, check=True)
+        manifest = detection_rules.override_path() if fixed else detection_rules.remote_path()
+        self.assertIn(f"{manifest} ", result.stdout)
         return next(line for line in result.stdout.splitlines() if line.startswith("state:")).removeprefix("state: ")
 
     def test_a_dialog_under_a_stray_rule_reads_blocked(self) -> None:

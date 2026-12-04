@@ -57,6 +57,7 @@ import compileall
 import fcntl
 from functools import cache, partial
 import hashlib
+from http.client import HTTPException, HTTPResponse
 import inspect
 from importlib import import_module
 import importlib.util
@@ -79,6 +80,7 @@ import tempfile
 import threading
 import time
 from typing import TYPE_CHECKING, BinaryIO, Literal, NoReturn, Protocol, TextIO, cast
+from urllib import request
 
 from scripts.agents import remote
 from scripts.alerts import switch
@@ -3758,6 +3760,13 @@ class MainRedClosed:
 
 
 @dataclass(frozen=True)
+class MainRedNotice:
+    change: str
+    first_outcome: str = "pending"
+    accepted: bool = False
+
+
+@dataclass(frozen=True)
 class MainRedResult:
     """A test module that stays red on an origin/main first-parent commit."""
 
@@ -3772,6 +3781,7 @@ class MainRedResult:
     assignment: NightlyFixUnassigned | NightlyFixAssigned = NightlyFixUnassigned()
     alerted: NightlyAlertUnsent | NightlyAlertSent = NightlyAlertUnsent()
     closed: MainRedOpen | MainRedClosed = MainRedOpen()
+    notice: MainRedNotice | None = None
 
 
 def save_main_red(directory: Path, result: MainRedResult) -> None:
@@ -3782,11 +3792,16 @@ def read_main_red(path: Path) -> MainRedResult:
     record = SavedRedRecord(path, "main red result")
     saved = record.table(cast(object, json.loads(path.read_text())))
     closed = record.table(saved.get("closed"))
+    notice = saved.get("notice")
+    notice_fields = record.table(notice) if notice is not None else {}
     return MainRedResult(record.identity(saved), record.text(saved, "module"), record.text(saved, "commit"),
         record.text(saved, "tree"), record.text(saved, "latest"), record.at(saved, "finished"),
         record.text(saved, "team"), record.lines(saved, "lines"), record.assignment(saved),
         record.alert(saved.get("alerted")),
-        MainRedClosed(record.at(closed, "at"), record.text(closed, "tree")) if closed else MainRedOpen())
+        MainRedClosed(record.at(closed, "at"), record.text(closed, "tree")) if closed else MainRedOpen(),
+        MainRedNotice(record.text(notice_fields, "change"), record.text(notice_fields, "first_outcome"),
+                      notice_fields.get("accepted") is True)
+        if notice is not None else None)
 
 
 @dataclass(frozen=True)
@@ -3876,6 +3891,29 @@ def _main_run(repo: Path, run: GateRun, commit: str, parent: str) -> MainRun:
                    tuple(f"{job.suite}/{job.module}" for job in jobs if not job.returncode), tuple(red))
 
 
+def _send_main_red_notice(directory: Path, result: MainRedResult) -> MainRedResult:
+    """Send a pending first notice and save its delivery outcome."""
+    notice = result.notice
+    if (notice is None or notice.accepted
+            or not isinstance(result.closed, MainRedOpen) or not isinstance(result.assignment, NightlyFixUnassigned)):
+        return result
+    try:
+        outcome = showrunners.tell(result.team, f"main-red:{result.tree[:12]}:{result.module}",
+            f"Test module {result.module} is red on main at commit {result.commit[:10]}. {notice.change}\n"
+            + "\n".join(result.lines)
+            + f"\nAssign the fix, then run gate.py nightly-assigned --result {result.id} --unit UNIT.", sender="gate")
+    except (GateRefused, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        outcome = f"could not tell {result.team}: {error}"
+    first_outcome = outcome if notice.first_outcome == "pending" else notice.first_outcome
+    # showrunners.tell reports "told" for both sent and kept notices.
+    updated = replace(notice, first_outcome=first_outcome, accepted=outcome == f"told {result.team}")
+    if updated != notice:
+        result = replace(result, notice=updated)
+        save_main_red(directory, result)
+    print(f"Main red notice: {outcome}", flush=True)
+    return result
+
+
 def _count_main_run(directory: Path, repo: Path, run: MainRun, *, owner_told: bool = False) -> None:
     """Join or close the open result of each module, then tell the team of each new red module."""
     now = datetime.now(UTC).isoformat()
@@ -3883,18 +3921,21 @@ def _count_main_run(directory: Path, repo: Path, run: MainRun, *, owner_told: bo
     open_modules: set[str] = set()
     for path in sorted(directory.glob("*.json")):
         result = read_main_red(path)
-        if not isinstance(result.closed, MainRedOpen) or (result.module not in red and result.module not in run.passed):
+        if not isinstance(result.closed, MainRedOpen):
             continue
-        open_modules.add(result.module)
-        if run.commit == result.latest or git(repo, "merge-base", "--is-ancestor", result.latest, run.commit).returncode:
-            continue
-        if result.module in red:
-            save_main_red(directory, replace(result, latest=run.commit))
-            print(f"Main red {result.module} at {run.commit[:10]} joins result {result.id}.", flush=True)
-        else:
-            save_main_red(directory, replace(result, closed=MainRedClosed(now, run.tree)))
-            open_modules.discard(result.module)
-            print(f"Main red result {result.id} closed: {result.module} passed at {run.commit[:10]}.", flush=True)
+        if result.module in red or result.module in run.passed:
+            open_modules.add(result.module)
+            if (run.commit != result.latest
+                    and not git(repo, "merge-base", "--is-ancestor", result.latest, run.commit).returncode):
+                if result.module in red:
+                    result = replace(result, latest=run.commit)
+                    print(f"Main red {result.module} at {run.commit[:10]} joins result {result.id}.", flush=True)
+                else:
+                    result = replace(result, closed=MainRedClosed(now, run.tree))
+                    open_modules.discard(result.module)
+                    print(f"Main red result {result.id} closed: {result.module} passed at {run.commit[:10]}.", flush=True)
+                save_main_red(directory, result)
+        _ = _send_main_red_notice(directory, result)
     new = [item for item in run.red if item.module not in open_modules]
     owner = staff.snapshot().by_id(staff.StaffId(nightly_owner(GateArguments(merge_branch="main")))) if new and owner_told else None
     for item in new:
@@ -3902,11 +3943,10 @@ def _count_main_run(directory: Path, repo: Path, run: MainRun, *, owner_told: bo
             print(f"Main red {item.module}: the nightly notice to {item.team} covers it.", flush=True)
             continue
         identity = hashlib.sha256(f"{item.module}\n{run.tree}\n{now}".encode()).hexdigest()[:24]
-        save_main_red(directory, MainRedResult(identity, item.module, run.commit, run.tree, run.commit, now, item.team, item.lines))
-        outcome = showrunners.tell(item.team, f"main-red:{run.tree[:12]}:{item.module}",
-            f"Test module {item.module} is red on main at commit {run.commit[:10]}. {item.change}\n" + "\n".join(item.lines)
-            + f"\nAssign the fix, then run gate.py nightly-assigned --result {identity} --unit UNIT.", sender="gate")
-        print(f"Main red notice: {outcome}", flush=True)
+        result = MainRedResult(identity, item.module, run.commit, run.tree, run.commit, now, item.team, item.lines,
+                               notice=MainRedNotice(item.change))
+        save_main_red(directory, result)
+        _ = _send_main_red_notice(directory, result)
 
 
 def _keep_main_candidate(directory: Path, run: MainRun, main_tip: str) -> None:
@@ -4002,6 +4042,9 @@ def alert_main_red_unassigned() -> tuple[bool, bool]:
         for path in sorted(directory.glob("*.json")):
             try:
                 result = read_main_red(path)
+                updated = _send_main_red_notice(directory, result)
+                changed = changed or updated != result
+                result = updated
                 now = datetime.now(UTC)
                 since = datetime.fromisoformat(result.alerted.at if isinstance(result.alerted, NightlyAlertSent)
                                                else result.finished)
@@ -4440,6 +4483,24 @@ def launch_nightly(args: GateArguments) -> int:
     return status
 
 
+def report_nightly_herdr_rules(clone: Path) -> None:
+    """Report a change to the saved Herdr rules in the nightly log."""
+    manifest = Path("scripts/herdr/saved_detection_rules")
+    try:
+        saved = (clone / manifest).read_bytes()
+    except OSError as error:
+        print(f"Nightly notice: could not read the saved Herdr detection rules: {error}", flush=True)
+        return
+    try:
+        with cast(HTTPResponse, request.urlopen("https://herdr.dev/agent-detection/claude.toml", timeout=10)) as response:
+            current = response.read()
+    except (OSError, HTTPException) as error:
+        print(f"Nightly notice: could not download the Herdr detection rules: {error}", flush=True)
+        return
+    if current != saved:
+        print(f"Nightly notice: Herdr detection rules differ from {manifest}.", flush=True)
+
+
 def nightly(args: GateArguments, clone: Path) -> int:
     """Run the nightly from the checkout that contains this gate."""
     from scripts.build_queue import first_step
@@ -4471,6 +4532,7 @@ def nightly(args: GateArguments, clone: Path) -> int:
             print(f"Nightly suite runner failed: {error}", flush=True)
             run = GateRun((GateJobResult("runner", "suite-run", 1, 0, str(error),
                                         kind=GateJobKind.RUNNER_FAILURE),), 0, 0)
+        report_nightly_herdr_rules(clone)
         marker = gate_state_dir() / "full-required"
         if run.passed:
             marker.unlink(missing_ok=True)
