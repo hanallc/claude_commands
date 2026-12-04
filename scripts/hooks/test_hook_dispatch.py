@@ -1160,6 +1160,8 @@ class ShowrunnerGuardDispatchTests(GuardFixture):
         outside = {"file_path": str(self.outside / "note.md")}
         config = self.main / "config/showrunner_write_guard.conf"
         defaults = config.read_text()
+        legacy_doc = self.main / "legacy-production-live.md"
+        legacy_contents = legacy_doc.read_bytes()
         for fault, inputs, session, refusal, unknown, detail in (
             ("timeout", protected, self.session_id, True, "", "The hook exceeded its deadline."),
             ("exit", protected, self.session_id, True, "", "fixture child error"),
@@ -1176,9 +1178,16 @@ class ShowrunnerGuardDispatchTests(GuardFixture):
             with self.subTest(fault=fault, inputs=inputs, session=session):
                 _ = config.write_text(defaults.replace("policy_timeout_seconds=2", "policy_timeout_seconds=0.05")
                                       if fault == "scope timeout" else defaults)
-                result = self.run_fixture(["-c", driver, "dispatch", json.dumps(self.fixtures), "", fault], {
-                    "session_id": session, "cwd": str(self.main), "tool_name": "Edit", "tool_input": inputs,
-                })
+                if session == self.legacy_session:
+                    # Keep enrollment unknown until the fault check uses the fixture resolver.
+                    legacy_doc.unlink()
+                try:
+                    result = self.run_fixture(["-c", driver, "dispatch", json.dumps(self.fixtures), "", fault], {
+                        "session_id": session, "cwd": str(self.main), "tool_name": "Edit", "tool_input": inputs,
+                    })
+                finally:
+                    if session == self.legacy_session:
+                        _ = legacy_doc.write_bytes(legacy_contents)
                 if refusal:
                     self.assertEqual((result.returncode, result.stdout), (2, ""))
                     self.assertIn("The showrunner guard hook failed for a protected call.", result.stderr)
@@ -1212,31 +1221,44 @@ class ShowrunnerGuardDispatchTests(GuardFixture):
                     self.assertIn(AGENT_REASON, reason)
         self.assert_allow(self.run_front("dispatch", "Read", {"file_path": str(target)}))
         self.assert_unknown(self.run_front("dispatch", "Bash", {}), "target")
-        with self.subTest(host="unenrolled Mac"):
-            driver = textwrap.dedent("""
-                import os, sys
-                from scripts.hooks import hook_dispatch as dispatch
+        driver = textwrap.dedent("""
+            import os, sys
+            from scripts.hooks import hook_dispatch as dispatch
+            from scripts.production import staff
 
-                run_dispatch = dispatch.main
+            host = sys.argv.pop()
+            run_dispatch = dispatch.main
 
-                def run_as_mac():
+            def run_without_guard():
+                if host == "unenrolled Mac":
                     sys.platform = "darwin"
                     os.environ.pop("STAFF_FILE")
-                    run_dispatch()
+                run_dispatch()
 
-                def unexpected_child(*args):
-                    raise AssertionError("The guard must skip its child on an unenrolled Mac.")
+            def unexpected_child(*args):
+                raise AssertionError("The guard must skip its child for an unenrolled session.")
 
-                dispatch.run_hook = unexpected_child
-                dispatch.main = run_as_mac
-            """) + GUARD_DRIVER
+            def unexpected_snapshot():
+                raise AssertionError("The enrollment check must read only the local session row.")
+
+            dispatch.run_hook = unexpected_child
+            staff.snapshot = unexpected_snapshot
+            dispatch.main = run_without_guard
+        """) + GUARD_DRIVER
+        for host, session in (
+            ("unenrolled Mac", self.session_id),
+            ("local producer", self.producer_session),
+            ("local legacy showrunner", self.legacy_session),
+            ("unregistered local session", "unregistered-session"),
+        ):
             for front in ("dispatch", "dispatch post"):
-                result = self.run_fixture(["-c", driver, front, json.dumps(self.fixtures), ""], {
-                    "session_id": self.session_id, "tool_name": "Edit", "cwd": str(self.main),
-                    "tool_input": {"file_path": str(target)},
-                })
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assert_allow(result)
+                with self.subTest(host=host, front=front):
+                    result = self.run_fixture(["-c", driver, front, json.dumps(self.fixtures), "", host], {
+                        "session_id": session, "tool_name": "Edit", "cwd": str(self.main),
+                        "tool_input": {"file_path": str(target)},
+                    })
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assert_allow(result)
         with self.subTest(other_hook="refuses"):
             _ = (self.root / "refusing_hook.py").write_text(
                 "import sys\nprint('fixture hook refuses', file=sys.stderr)\nraise SystemExit(2)\n"

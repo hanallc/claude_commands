@@ -21,8 +21,8 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.accounts.accounts import ALWAYS_LINKED, SHARED, NamedAccount
-from scripts.agents import remote
-from scripts.herdr import herdr
+from scripts.agents import member_account, member_launch, pane_record, remote, stop_resume
+from scripts.herdr import herdr, pane_launch
 from scripts.hooks.codex_hooks import HOOKS, SHOWRUNNER_GUARD, SHOWRUNNER_GUARD_POST
 from scripts.hooks.test_codex_hooks import STUB
 from scripts.hooks.test_showrunner_guard import (
@@ -39,14 +39,16 @@ from scripts.hooks.test_showrunner_guard import (
 from scripts.lib import build_folders
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.message import sessions
 from scripts.production import (
     add_showrunner, production_admission, production_doc, promote_showrunner,
     showrunners, staff, unit_lookup,
 )
 from scripts.production import production_lifecycle
+from scripts.production.ci_points import REQUIRED_CI_JOB
 from scripts.production.merge_checkpoint_test_support import DELIVERS, STARTED, TRIAL, MergeCheckpointFixture
-from scripts.production.production_names import MOVE_RECORD
-from scripts.production.staff_test_support import fixture_member
+from scripts.production.production_names import CARGO_LINER_PRODUCTION, MOVE_RECORD
+from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.production.test_production_doc import enrolled_document
 from scripts.style import add_style, rules
 from scripts.worktree import worktrees
@@ -116,6 +118,23 @@ for case in json.load(sys.stdin)["edits"]:
     result = forked_main(run_case, arguments, environment, folder, timeout=float(timeout))
     results.append([result.returncode, result.stdout, result.stderr])
 print(json.dumps(results))
+"""
+
+LOAD_RECOVERY_FRONT = """
+import importlib.util
+import sys
+from pathlib import Path
+from scripts import hooks
+
+folder = Path(sys.argv[1]).parent
+for name in ("showrunner_guard", "hook_dispatch"):
+    qualified = f"scripts.hooks.{name}"
+    spec = importlib.util.spec_from_file_location(qualified, folder / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[qualified] = module
+    setattr(hooks, name, module)
+    spec.loader.exec_module(module)
 """
 
 CODEX_TOOLS = ("Bash", "apply_patch")
@@ -191,6 +210,7 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         }}))
         self.prepare_app_server(STUB)
         self.trust_registrations((self.codex_home,))
+        self.enroll_other_executor()
 
     def link_script_dependencies(self) -> None:
         # Python loads all scripts from one checkout.
@@ -412,29 +432,156 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         self.assertEqual(self.git("rev-parse", "HEAD"), self.revision)
 
     def test_registered_guard_allows_named_writers(self) -> None:
-        with patch.dict(os.environ, self.environment, clear=True):
-            merge_unit = fixture_member("unit", name="natemerge", parent=staff.native_id(self.owner_notes.name))
-        routes = (
-            ("registration LOG", self.session_id, "production/update_registration.py",
-             "log", "--production", "owner", "Keep the production LOG."),
-            ("load", self.session_id, "production/production_lifecycle.py", "load", "--production", "owner"),
-            ("open", self.session_id, "production/production_lifecycle.py", "open", "--production", "owner"),
-            ("launch", self.session_id, "production/add_unit.py", "--production", "owner", "fixture-unit"),
-            ("checkpoint tests", self.session_id, "production/gate.py", "--tests-only"),
-            ("CI point", self.session_id, "production/ci_points.py", "ci", "collect",
-             "--production", "owner", "--state-dir", str(self.state)),
-            ("question record", self.session_id, "production/update_registration.py",
-             "ask", "--production", "owner", "--ask", "Check the fixture?"),
-            ("Review page", self.session_id, "review_links/serve.py", "--list-fixture", str(self.outside)),
-            ("checkpoint publication", merge_unit.current_session, "production/merge_checkpoint.py",
-             "--production", "owner", "--batch", str(self.outside / "checkpoints.txt")),
+        notes = self.owner_notes
+        notes.mkdir(parents=True)
+        self.prepare_writer_routes()
+        routes = self.writer_routes()
+        for route, argv, saved, text in routes:
+            with self.subTest(route=route):
+                self.check_writer_guard(argv, self.session_id)
+                run = self.run_fixture(argv)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn(text, saved.read_text())
+        with self.subTest(route="checkpoint batch and review publication"):
+            self.check_checkpoint_writers()
+
+    def check_writer_guard(self, argv: list[str], session: str) -> None:
+        command = shlex.join(["scripts/lib/py", *argv])
+        for client in ("Claude", "Codex"):
+            with self.subTest(client=client):
+                result = self.hook(client, "Bash", {"command": command}, session=session, cwd=self.main)
+                self.assert_allow(result)
+
+    def prepare_writer_routes(self) -> None:
+        notes = self.owner_notes
+        state = notes / "state"
+        admission = state / "admission"
+        admission.mkdir(parents=True)
+        _ = (admission / f"{notes.name}.json").write_text(json.dumps({
+            "document": str(self.owner_doc), "machine": remote.local_machine(), "basis": "guard and document",
+        }))
+        self.environment.update(SHOWRUNNER_STATE_DIR=str(state), USER_ZONE="UTC")
+        ci = notes / "ci"
+        ci.mkdir()
+        tip = self.git("-C", str(self.integration), "rev-parse", "HEAD")
+        _ = (ci / "ci_run.json").write_text(json.dumps({"repo": "fixture/local", "run_id": "1", "tip": tip}))
+        gh = self.outside / "gh"
+        response = json.dumps({"headSha": tip, "status": "completed", "conclusion": "success",
+                               "jobs": [{"name": REQUIRED_CI_JOB, "conclusion": "success"}]})
+        _ = gh.write_text(f"#!/bin/sh\nif [ \"$2\" = view ]; then printf '%s\\n' {shlex.quote(response)}; fi\n")
+        gh.chmod(0o755)
+        self.environment["PATH"] = f'{self.outside}{os.pathsep}{self.environment["PATH"]}'
+        scratch = self.outside / "scratch"
+        scratch.mkdir()
+        _ = (scratch / "showrunner_state.json").write_text('{"next":[]}')
+        origin = self.outside / "writer-origin.git"
+        _ = self.git("init", "--bare", str(origin))
+        _ = self.git("remote", "add", "origin", str(origin))
+        _ = self.git("push", "origin", "integration")
+
+    def writer_routes(self) -> tuple[tuple[str, list[str], Path, str], ...]:
+        scripts = self.main / "scripts/production"
+        registration, lifecycle, ci = (str(scripts / script) for script in (
+            "update_registration.py", "production_lifecycle.py", "ci_points.py",
+        ))
+        notes = self.owner_notes
+        log = self.main / "owner-LOG.md"
+        add_record = """
+import sys
+from pathlib import Path
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.production import add_unit
+from scripts.production.production_doc import read_production
+
+worktree = Path(sys.argv[1])
+add_unit.record(add_unit.UnitLaunch(
+    production=read_production("owner"), branch="fixture-unit", worktree=worktree,
+    plan=add_unit.Standby(), port=add_unit.OmittedCell(), session=add_unit.NewSession(),
+    timeout=TEST_HANG_GUARD_SECS, identity=add_unit.UnitIdentity("fixture-unit", "fixture-unit"),
+))
+"""
+        question = """
+import sys
+from pathlib import Path
+from scripts.production import staff, update_registration
+
+owner = staff.native_id(sys.argv[1])
+item = update_registration.OutstandingItem(since="2026-12-03T10:00", text="Check the fixture?",
+    asked_by=owner, question="Check the fixture?")
+update_registration.write_question_record(
+    update_registration.QuestionRecord(Path(sys.argv[2]), owner, owner, item, "open"))
+"""
+        question_file = notes / "question-fixture.md"
+        checkpoint_step = """
+import sys
+from pathlib import Path
+from scripts.production import checkpoint_gate
+
+step = checkpoint_gate.CheckpointTestStep(
+    "fixture", [sys.executable, "-c", "print('Checkpoint test output.')"], Path.cwd())
+checkpoint_gate.run_logged_step(step, Path(sys.argv[1]))
+"""
+        checkpoint_log = notes / "checkpoint-tests.log"
+        return (
+            ("load", [lifecycle, "load", "--production", "owner", "--scratch", str(self.outside / "scratch")],
+             notes / "state" / notes.name / "session/showrunner_state.json", '{"next":[]}'),
+            ("open", [lifecycle, "open", "--production", "owner"], self.owner_doc, "PRODUCTION — running."),
+            ("registration LOG", [registration, "log", "--production", "owner", "Keep the production LOG."],
+             log, "Keep the production LOG."),
+            ("launch LOG", ["-c", add_record, str(self.outside)], log, "added fixture-unit (standby)"),
+            ("CI point", [ci, "ci", "collect", "--production", "owner", "--state-dir", str(notes / "ci")],
+             notes / "ci/ci_points.json", self.git("-C", str(self.integration), "rev-parse", "HEAD")),
+            ("question record", ["-c", question, notes.name, str(question_file)], question_file, "Check the fixture?"),
+            ("checkpoint test log", ["-c", checkpoint_step, str(checkpoint_log)], checkpoint_log,
+             "Checkpoint test output.\nfixture_EXIT=0"),
         )
-        for route, session, script, *arguments in routes:
-            command = shlex.join(["scripts/lib/py", f"scripts/{script}", *arguments])
-            for client in ("Claude", "Codex"):
-                with self.subTest(route=route, client=client):
-                    result = self.hook(client, "Bash", {"command": command}, session=session, cwd=self.main)
-                    self.assert_allow(result)
+
+    def check_checkpoint_writers(self) -> None:
+        fixture = MergeCheckpointFixture()
+        fixture.bind_fixture(self.root / "checkpoint-publication")
+        with isolated_staff_file(Path(fixture.env["STAFF_FILE"]), fixture.env):
+            fixture.build_fixture()
+            _ = fixture.git("switch", "--detach", "main", cwd=fixture.promote)
+            _ = fixture.git("switch", "main")
+            integration = fixture.root / "integration"
+            _ = fixture.git("worktree", "add", str(integration), "production")
+            owner = showrunners.owner_for("example")
+            live_doc = fixture.checkout / "example-production-live.md"
+            reviews = Path(fixture.env["HOME"]) / "rust/hanadocs/change-review"
+            notes = fixture.checkout / ".showrunner-notes" / owner.id
+            notes.mkdir(parents=True)
+            reviews.rmdir()
+            reviews.symlink_to(notes)
+            review_list = notes / "change-review - example.md"
+            _ = live_doc.write_text(fixture.doc.read_text() + f"\n- **Merge checkout:** `{integration}`\n"
+                                    + f"- **Change review:** `{review_list}`\n"
+                                    + f"- **Promote:** {fixture.checkout}\n")
+            with (fixture.checkout / ".git/info/exclude").open("a") as output:
+                _ = output.write(f"\n/{live_doc.name}\n/.showrunner-notes/{owner.id}/\n")
+            _ = staff.set_doc(owner.id, staff.LiveDoc(remote.local_machine(), live_doc))
+            staging = fixture.root / "natemerge"
+            _ = fixture.git("worktree", "add", "-qb", "natemerge", str(staging))
+            merge_unit = staff.ensure("unit", name="natemerge", parent=staff.ReportsTo(owner.id),
+                                      worktree=staff.PresentWorktree(remote.local_machine(), staging),
+                                      unit_type="merge", runtime_id=fixture_runtime_id("writer-natemerge"))
+            checkpoint = fixture.checkpoint(subject="Keep the guarded checkpoint\n\n"
+                                           + "Change-Review: Guarded review result | Read | Proof | image 012345abcdef")
+            batch = fixture.root / "checkpoints.txt"
+            _ = batch.write_text(shlex.join([
+                "alpha", "2", checkpoint, "--started", STARTED, "--review-trial", TRIAL, "--delivers", DELIVERS,
+            ]) + "\n")
+            arguments = ["--production", owner.name, "--batch", str(batch)]
+            with patch.dict(self.environment, {"STAFF_FILE": fixture.env["STAFF_FILE"]}):
+                self.check_writer_guard([str(self.main / "scripts/production/merge_checkpoint.py"), *arguments],
+                                        merge_unit.current_session)
+            result = fixture.invoke(arguments)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            published = fixture.git("rev-parse", "production", cwd=fixture.origin)
+            self.assertEqual(fixture.git("rev-parse", f"{published}^2", cwd=fixture.origin), checkpoint)
+            self.assertIn("alpha phase 2", fixture.log.read_text())
+            self.assertTrue(fixture.events("checkpoint-test"), result.stdout)
+            self.assertIn("Guarded review result", review_list.read_text() if review_list.is_file() else "",
+                          result.stdout + result.stderr)
 
     def test_the_guard_allows_the_approved_move_files_route(self) -> None:
         with (patch.dict(os.environ, self.environment, clear=True),
@@ -505,26 +652,63 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         main_tip = self.git("rev-parse", "main")
         old_document = owner.doc.path.read_bytes()
         new_binding = staff.LiveDoc(remote.local_machine(), live_doc)
-        command = ["-c", """
-import subprocess
-import sys
-from pathlib import Path
-from scripts.production import session_staff, staff
+        launches: list[tuple[str, str]] = []
 
-owner = staff.by_id(staff.native_id(sys.argv[1]))
-assert owner is not None and isinstance(owner.doc, staff.LiveDoc)
-folder = session_staff.showrunner_folder(owner.doc.path, machine=owner.doc.machine)
-client = 'import sys; from pathlib import Path; print(Path.cwd()); sys.exit(Path.cwd() != Path(sys.argv[1]))'
-raise SystemExit(subprocess.run([sys.executable, "-c", client, sys.argv[2]], cwd=folder, check=False).returncode)
-""", owner.id, str(legacy)]
-        with patch.dict(os.environ, self.environment, clear=True):
+        def launch(_tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, *_args: object,
+                   **_options: object) -> sessions.LiveSessionProcess:
+            launches.append((entry["session_id"], entry["cwd"]))
+            if entry["cwd"] == str(self.main):
+                raise OSError("Fixture launch failed in main.")
+            pane_record.write(client.session, entry)
+            return sessions.LiveSessionProcess(os.getpid())
+
+        records = self.root / "pane-records"
+        records.mkdir()
+        _ = write_config_fixture(self.main / "config/shutdown.conf")
+        transcript = self.project / f"{owner.current_session}.jsonl"
+        _ = transcript.write_text(json.dumps({"sessionId": owner.current_session, "cwd": str(legacy)}) + "\n")
+        pane = "w1:p1"
+        tab = herdr.TabSession(pane, owner.name, "", owner.current_session)
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(pane_record, "RECORD_DIR", records),
+              patch.object(herdr, "herdr_binary", return_value=str(self.outside / "herdr")),
+              patch.object(herdr.Herdr, "panes", return_value=[]),
+              patch.object(herdr.Herdr, "retitle"),
+              patch.object(herdr.Herdr, "close_tab_confirmed"),
+              patch.object(member_launch, "configured_launch", return_value=member_launch.LaunchWithoutStaff()),
+              patch.object(member_account, "resume_account", return_value=NamedAccount("claude2", self.account)),
+              patch.object(stop_resume, "_tab_of", return_value=tab),
+              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
+              patch.object(stop_resume, "_resume_liveness", return_value=sessions.SessionNotLive()),
+              patch.object(stop_resume, "_start_session", side_effect=launch),
+              patch.object(stop_resume, "_watch_resume")):
+            client = herdr.Herdr("agents")
+            owner = staff.set_home(owner.id, staff.SessionHome(self.account))
+            assert isinstance(owner.doc, staff.LiveDoc)
+            entry = pane_launch.launch(pane, owner.current_session, str(self.main), self.environment,
+                                       ["claude", "-n", owner.name])
+            _ = entry.pop("staff_id", None)
+            _ = pane_record.record_path(client.session).write_text(json.dumps({pane: entry}))
             _ = staff.set_doc(owner.id, new_binding, expected=owner.doc)
-            failed = self.run_fixture(command)
-            self.assertEqual((failed.returncode, failed.stdout.strip()), (1, str(self.main)), failed.stderr)
-            _ = staff.set_doc(owner.id, owner.doc, expected=new_binding)
+            failed = stop_resume.resume(owner.name, client=client, keep_workers=True)
+            assert isinstance(failed, stop_resume.ResumeFailed), failed
+            self.assertEqual((failed.session_id, failed.reason),
+                             (owner.current_session, "Fixture launch failed in main."), failed.reason)
+            restored = subprocess.run(
+                ["scripts/lib/py", "scripts/production/staff.py", "set-doc", owner.id,
+                 "--machine", owner.doc.machine, "--path", str(owner.doc.path), "--state", "live",
+                 "--expected-machine", new_binding.machine, "--expected-path", str(new_binding.path),
+                 "--expected-state", "live"],
+                cwd=self.main, env=self.environment, capture_output=True, text=True, check=False,
+                timeout=TEST_HANG_GUARD_SECS,
+            )
+            self.assertEqual(restored.returncode, 0, restored.stdout + restored.stderr)
             self.assertEqual(staff.by_id(owner.id), owner)
-        resumed = self.run_fixture(command)
-        self.assertEqual((resumed.returncode, resumed.stdout.strip()), (0, str(legacy)), resumed.stderr)
+            resumed = stop_resume.resume(owner.name, client=client, keep_workers=True)
+            self.assertIsInstance(resumed, stop_resume.ClaudeUp, resumed)
+            retained = pane_record.read_strict(client.session)[pane]
+            self.assertEqual(pane_record.resume_launch(retained)["cwd"], str(legacy))
+        self.assertEqual(launches, [(owner.current_session, str(folder)) for folder in (self.main, legacy)])
         self.assertEqual(self.git("rev-parse", "main"), main_tip)
         self.assertEqual(owner.doc.path.read_bytes(), old_document)
 
@@ -558,15 +742,90 @@ raise SystemExit(subprocess.run([sys.executable, "-c", client, sys.argv[2]], cwd
         self.assertEqual(approval.read_bytes(), original)
         return original
 
-    def check_move_guard(self, inputs: dict[str, str], approval: Path, original: bytes, executor: str) -> None:
+    def enroll_other_executor(self) -> None:
         with patch.dict(os.environ, self.environment, clear=True):
             other = staff.by_current_session(self.other_session)
             assert other is not None
-            name = "other-executor-production-live.md"
-            other_doc = self.main / name
-            if not other_doc.exists():
-                _ = self.make_document(other_doc, "other-executor", "other-LOG.md")
-                _ = staff.set_doc(other.id, staff.LiveDoc(remote.local_machine(), other_doc))
+            other_doc = self.main / "other-executor-production-live.md"
+            _ = self.make_document(other_doc, "other-executor", "other-LOG.md")
+            _ = staff.set_doc(other.id, staff.LiveDoc(remote.local_machine(), other_doc))
+
+    def test_closed_cargo_liner_approval_allows_only_the_approved_reverse(self) -> None:
+        production, original_record, receipt = self.prepare_cargo_liner_reverse()
+        lifecycle = str(self.main / "scripts/production/production_lifecycle.py")
+        forward = [lifecycle, "move-files", "--production", production.name]
+        reverse = [*forward, "--reverse"]
+        inputs = {"command": shlex.join(["scripts/lib/py", *reverse])}
+        approval = self.state / production.owner.id / MOVE_RECORD
+        with patch.dict(self.environment, {"CLAUDE_CODE_SESSION_ID": self.session_id}):
+            moved = self.run_fixture(forward)
+            self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+            self.assertEqual(worktrees.read_record(receipt).merge_branch, "cargo-liner-merges-integration")
+            closed = approval.read_bytes()
+            saved = json_object(cast(object, json.loads(closed)))
+            self.assertEqual(json_object(saved["status"])["kind"], "closed")
+            destinations = json_object(saved["destinations"])
+            wrong_paths = {**saved, "destinations": {**destinations, "log": str(self.main / "unapproved.log")}}
+            for session, record, reason in (
+                (self.session_id, closed, ""),
+                (self.other_session, closed, "approval must name this production and executor"),
+                (self.session_id, json.dumps(wrong_paths).encode(), "approval must name both move destinations"),
+            ):
+                try:
+                    _ = approval.write_bytes(record)
+                    for client in ("Claude", "Codex"):
+                        with self.subTest(client=client, reason=reason):
+                            result = self.hook(client, "Bash", inputs, session=session)
+                            if reason:
+                                self.assertIn(reason, self.assert_deny(result))
+                            else:
+                                self.assert_allow(result)
+                finally:
+                    _ = approval.write_bytes(closed)
+            reversed_move = self.run_fixture(reverse)
+            self.assertEqual(reversed_move.returncode, 0, reversed_move.stdout + reversed_move.stderr)
+        self.assertEqual(worktrees.read_record(receipt), original_record)
+        self.assertEqual(approval.read_bytes(), closed)
+
+    def prepare_cargo_liner_reverse(self) -> tuple[production_doc.Production, worktrees.WorktreeRecord, Path]:
+        name = CARGO_LINER_PRODUCTION
+        merge_unit = f"{name}-merges"
+        branch = f"{merge_unit}-integration"
+        folders = self.root / merge_unit
+        folders.mkdir()
+        staging = folders / "staging"
+        _ = self.git("worktree", "add", "-qb", branch, str(folders / "integration"), "main")
+        _ = self.git("worktree", "add", "-qb", f"{merge_unit}-staging", str(staging), "main")
+        document = self.main / f"{name}-production.md"
+        log = self.main / f"{name}-log.md"
+        _ = document.write_text(f"# {name}\n\n- **Merge branch:** `main`\n- **Repository:** `{self.main}`\n")
+        _ = log.write_text("Keep the cargo-liner log.\n")
+        with (self.main / ".git/info/exclude").open("a") as output:
+            _ = output.write(f"\n/{log.name}\n/{document.stem}-live.md\n")
+        self.environment["WORKTREES_STATE_DIR"] = str(self.state / "worktrees")
+        original = worktrees.WorktreeRecord(1, str(staging), "merge-staging", str(self.main),
+                                            "main", "main", merge_unit, "2026-11-20T00:00:00Z")
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(showrunners, "SHOWRUNNER_STATE_DIR", self.state),
+              redirect_stdout(io.StringIO())):
+            owner = fixture_member("showrunner", name=name, doc=staff.LiveDoc(remote.local_machine(), document),
+                                   showrunner_log=staff.ShowrunnerLog(Path(log.name)))
+            _ = staff.ensure("unit", name=merge_unit, parent=staff.ReportsTo(owner.id),
+                             worktree=staff.PresentWorktree(remote.local_machine(), staging), unit_type="merge",
+                             runtime_id=fixture_runtime_id(merge_unit))
+            worktrees.write_record(original)
+            record_path = worktrees.record_file(staging)
+            _ = production_admission.capture_rollout_inventory((owner.id,))
+            record = staff.snapshot()
+            executor = record.by_current_session(self.session_id)
+            assert executor is not None
+            production = production_doc.read_production(owner, record)
+            now = datetime.now(UTC)
+            production_lifecycle.approve_move(production, executor, now - timedelta(minutes=1),
+                                              now + timedelta(minutes=10), document.read_text().splitlines())
+        return production, original, record_path
+
+    def check_move_guard(self, inputs: dict[str, str], approval: Path, original: bytes, executor: str) -> None:
         for client in ("Claude", "Codex"):
             with self.subTest(client=client, approval="open"):
                 self.assert_allow(self.hook(client, "Bash", inputs, session=executor))
@@ -746,7 +1005,10 @@ raise SystemExit(subprocess.run([sys.executable, "-c", client, sys.argv[2]], cwd
         result = subprocess.run(command, shell=True, env=self.environment, cwd=self.integration,
                                 input=json.dumps(payload), text=True, capture_output=True, check=False,
                                 timeout=TEST_HANG_GUARD_SECS)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        if payload["hook_event_name"] == "PostToolUse" and result.stdout.removesuffix("\n") == '{"continue": true}':
+            self.assertEqual((result.returncode, result.stderr), (0, ""), result.stderr)
+            return
+        self.assert_allow(result)
 
 
 class TerminalRecoveryProofTests(MergeCheckpointFixture):
@@ -766,7 +1028,7 @@ class TerminalRecoveryProofTests(MergeCheckpointFixture):
 
         self.assert_natemerge_refused(runner, command)
         self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), installed)
-        files = ("settings.json", "scripts/hooks/hook_dispatch.py")
+        files = ("settings.json", "scripts/hooks/hook_dispatch.py", "scripts/hooks/showrunner_guard.py")
         _ = self.git("restore", "--source", f"{installed}^", "--staged", "--worktree", "--", *files,
                      cwd=self.promote)
         _ = self.git("restore", "--source", installed, "--staged", "--worktree", "--", *files, cwd=self.promote)
@@ -790,14 +1052,17 @@ class TerminalRecoveryProofTests(MergeCheckpointFixture):
         before = installed.replace("    SHOWRUNNER_GUARD,\n", "").replace("    SHOWRUNNER_GUARD_POST,\n", "")
         self.write(self.promote, settings, '{"hooks":{}}\n')
         self.write(self.promote, dispatcher, before)
-        self.write(self.promote, policy, (ROOT / policy).read_text())
+        healthy = (ROOT / policy).read_text()
+        self.write(self.promote, policy, healthy)
         _ = self.git("add", "--", settings, dispatcher, policy, cwd=self.promote)
         _ = self.git("commit", "-m", "Record the dispatcher before the guard", cwd=self.promote)
         self.write(self.promote, settings, json.dumps({"hooks": {
             event: [guard_group(CLAUDE_MATCHER, command)] for event, command in CLAUDE_COMMANDS.items()
         }}) + "\n")
-        self.write(self.promote, dispatcher, installed)
-        _ = self.git("add", "--", settings, dispatcher, cwd=self.promote)
+        self.write(self.promote, dispatcher, installed + "\n\ndef _skip_showrunner_guard(session):\n    return False\n")
+        self.write(self.promote, policy, healthy + "\n\ndef claude_front(payload):\n"
+                   + '    return Deny("Defective guard blocked the serving merge unit.")\n')
+        _ = self.git("add", "--", settings, dispatcher, policy, cwd=self.promote)
         _ = self.git("commit", "-m", "Install the guard", cwd=self.promote)
         _ = self.git("push", "origin", "main", cwd=self.promote)
         return self.git("rev-parse", "HEAD", cwd=self.promote)
@@ -807,33 +1072,36 @@ class TerminalRecoveryProofTests(MergeCheckpointFixture):
         _ = self.git("push", "origin", "production")
         _ = self.doc.write_text(self.doc.read_text() + f"\n- **Promote:** {self.promote}\n")
         example = showrunners.owner_for("example")
-        _ = staff.rename(example.id, "sdlc")
-        checkout = self.root / "natemerge-main"
-        integration = self.root / "natemerge-integration"
-        _ = self.git("clone", "-b", "main", str(self.origin), str(checkout))
-        _ = self.git("worktree", "add", "-qb", "natemerge", str(integration), cwd=checkout)
-        live_doc = checkout / "natemerge-production-live.md"
-        enrolled_document(live_doc, integration)
-        with (checkout / ".git/info/exclude").open("a") as output:
-            _ = output.write(f"\n/{live_doc.name}\n/natemerge-log.md\n")
-        return fixture_member("showrunner", name="natemerge", doc=staff.LiveDoc(remote.local_machine(), live_doc),
-                              showrunner_log=staff.ShowrunnerLog(Path("natemerge-log.md")))
+        sdlc = staff.rename(example.id, "sdlc")
+        staging = self.root / "natemerge"
+        _ = self.git("worktree", "add", "-qb", "natemerge", str(staging))
+        merge_unit = staff.ensure(
+            "unit", name="natemerge", parent=staff.ReportsTo(sdlc.id),
+            worktree=staff.PresentWorktree(remote.local_machine(), staging), unit_type="merge",
+            runtime_id=fixture_runtime_id("natemerge"),
+        )
+        self.assertEqual(staff.serving_merge_unit(sdlc.id), merge_unit)
+        return merge_unit
 
     def assert_natemerge_refused(self, runner: staff.StaffRow, command: str) -> None:
-        dispatcher = self.promote / "scripts/hooks/hook_dispatch.py"
         event = "PreToolUse"
         settings = json_object(cast(object, json.loads((self.promote / "settings.json").read_text())))
         groups = cast(list[dict[str, object]], json_object(settings["hooks"])[event])
         group, = groups
         self.assertIsNotNone(re.fullmatch(cast(str, group["matcher"]), "Bash"))
         _ = shutil.copyfile(ROOT / "config/showrunner_write_guard.conf", self.root / "showrunner_write_guard.conf")
-        result = subprocess.run(
-            [sys.executable, "-c", RUN_FRONT, str(dispatcher), event, "", "pre_tool_use"],
-            input=json.dumps({"hook_event_name": event, "session_id": runner.current_session, "tool_name": "Bash",
-                              "tool_input": {"command": command}, "cwd": str(self.checkout)}),
-            text=True, capture_output=True, check=False, env={**self.env, "PYTHONPATH": str(ROOT)},
-            cwd=self.checkout, timeout=TEST_HANG_GUARD_SECS,
-        )
+        policy = self.checkout / "scripts/hooks/showrunner_guard.py"
+        fixture_dispatcher = self.checkout / "scripts/hooks/hook_dispatch.py"
+        defective = {file: file.read_bytes() for file in (policy, fixture_dispatcher)}
+        _ = shutil.copyfile(ROOT / "scripts/hooks/showrunner_guard.py", policy)
+        _ = shutil.copyfile(ROOT / "scripts/hooks/hook_dispatch.py", fixture_dispatcher)
+        try:
+            allowed = self.recovery_front(fixture_dispatcher, runner, command)
+            self.assertEqual((allowed.returncode, allowed.stdout, allowed.stderr), (0, "", ""))
+        finally:
+            for file, source in defective.items():
+                _ = file.write_bytes(source)
+        result = self.recovery_front(fixture_dispatcher, runner, command)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(result.stdout.strip(), result.stderr)
         response = json_object(cast(object, json.loads(result.stdout)))
@@ -841,6 +1109,16 @@ class TerminalRecoveryProofTests(MergeCheckpointFixture):
         decision = json_object(response["hookSpecificOutput"])
         self.assertEqual(decision["permissionDecision"], "deny")
         self.assertIn("serving merge unit", cast(str, decision["permissionDecisionReason"]))
+
+    def recovery_front(self, dispatcher: Path, runner: staff.StaffRow, command: str) -> CompletedProcess[str]:
+        event = "PreToolUse"
+        return subprocess.run(
+            [sys.executable, "-c", LOAD_RECOVERY_FRONT + RUN_FRONT, str(dispatcher), event, "", "pre_tool_use"],
+            input=json.dumps({"hook_event_name": event, "session_id": runner.current_session, "tool_name": "Bash",
+                              "tool_input": {"command": command}, "cwd": str(self.checkout)}),
+            text=True, capture_output=True, check=False, env={**self.env, "PYTHONPATH": str(ROOT)},
+            cwd=self.checkout, timeout=TEST_HANG_GUARD_SECS,
+        )
 
 
 if __name__ == "__main__":

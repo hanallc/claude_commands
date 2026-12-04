@@ -19,15 +19,30 @@ They report an unknown identity or target.
 The Claude dispatcher also checks the scope after a PreToolUse child fault and applies the same rule.
 It uses the configured policy timeout for this check.
 The Mac skips the guard and its staff lookup because no showrunner is enrolled there.
+On the staff host, the Claude dispatcher checks the local session row and reads the showrunner's document.
+A confirmed unenrolled session skips the guard child, its capture files, and its budget reads.
 
 `production_lifecycle.py move-files --production <name>` uses the lifecycle move approval.
 Only the named executor can use the approval for the two recorded destinations during its open window.
+The executor can use `--reverse` for cargo-liner with the same approval and destinations after the window closes.
 
 The PreToolUse hook saves one snapshot per session when the staff state folder and both call IDs are available.
 PostToolUse compares the protected paths, index entries, and branch state when both IDs match.
 It reports partial coverage if another call overwrites the snapshot or the comparison exceeds its budget.
 It records observed writes in `~/.local/state/showrunner/<staff-id>/guard-writes.log`.
 `config/showrunner_write_guard.conf` supplies the policy and report budgets.
+
+## Restore the sdlc document binding after a resume failure
+
+Use the staff ID and the old document path saved in the sdlc launch record.
+Run the command from `~/.claude` with the current live document path.
+The command restores the binding only if the current binding matches the expected values.
+
+```sh
+scripts/lib/py scripts/production/staff.py set-doc "<sdlc-staff-id>" \
+    --machine "<machine>" --path "<old-doc>" --state live \
+    --expected-machine "<machine>" --expected-path "<live-doc>" --expected-state live
+```
 
 ## Record the installation
 

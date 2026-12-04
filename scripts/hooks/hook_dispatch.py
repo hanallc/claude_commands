@@ -23,10 +23,10 @@ Error messages retain the hook's whole stripped stderr (including traceback),
 or "exit N" when stderr is blank. A timeout discards all output and decisions.
 With no JSON and no errors, stdout stays empty.
 
-Each child inherits the dispatcher's imports. The copy policy child uses its
-loaded entry point. Other children load their hooks as fresh __main__ modules
-through importlib's bytecode cache. Each child's streams, file descriptors,
-argv, environment, cwd and signals are isolated from later hooks.
+Each child inherits the dispatcher's imports. The copy policy and showrunner
+guard children call their loaded entry points. Other children load their hooks
+as fresh __main__ modules through importlib's bytecode cache. Each child
+isolates its streams, file descriptors, argv, environment, cwd, and signals.
 The parent enforces the hook deadline independently of alarms in the child.
 The settings.json timeout covers the largest sum of matching hook budgets.
 PreToolUse reserves part of its 30-second overhead for the procfd guard.
@@ -164,6 +164,7 @@ STOP = (
 EVENTS = {"pre_tool_use": PRE_TOOL_USE, "post_tool_use": POST_TOOL_USE, "stop": STOP}
 HOOKS = Path(__file__).resolve().parent
 COPY_POLICY_PATH = (HOOKS / CopyPolicyHook.filename).resolve()
+SHOWRUNNER_GUARD_PATH = (HOOKS / SHOWRUNNER_GUARD.filename).resolve()
 SHOWRUNNER_GUARD_POST_PATH = (HOOKS / SHOWRUNNER_GUARD_POST.filename).resolve()
 
 
@@ -208,6 +209,11 @@ def _execute(path: Path) -> None:
     if path == COPY_POLICY_PATH:
         from scripts.copies.copy_guard import main as copy_policy_main
         copy_policy_main()
+        return
+    if path == SHOWRUNNER_GUARD_PATH:
+        from scripts.hooks.showrunner_guard import claude_front, emit
+
+        emit(claude_front(sys.stdin.read()))
         return
     if path == SHOWRUNNER_GUARD_POST_PATH:
         from scripts.hooks.showrunner_guard import post_tool_front
@@ -553,10 +559,12 @@ def _freeze_parent_heap() -> Generator[None]:
             gc.unfreeze()
 
 
-def _run_hooks(event: str, hooks: Iterable[HookRegistration], payload: str) -> DispatchResult:
+def _run_hooks(event: str, hooks: Iterable[HookRegistration], payload: str, session: object) -> DispatchResult:
     with _freeze_parent_heap():
         results: list[HookResult] = []
         for spec in hooks:
+            if isinstance(spec, (ShowrunnerGuardHook, ShowrunnerGuardPostHook)) and _skip_showrunner_guard(session):
+                continue
             timeout = spec.timeout if isinstance(spec, HookSpec) else lambda spec=spec: spec.timeout
             if not isinstance(spec, ShowrunnerGuardHook):
                 results.append(run_hook(HOOKS / spec.filename, payload, timeout))
@@ -582,8 +590,29 @@ def _approved_hooks(hooks: Sequence[HookRegistration],
             return
 
 
+def _skip_showrunner_guard(session: object) -> bool:
+    try:
+        from scripts.hooks.showrunner_guard_writes import SESSION_ID, guard_applies_here
+
+        if not guard_applies_here():
+            return True
+        if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
+            return False
+        from scripts.production import staff
+
+        if not staff.is_owner():
+            return False
+        row = staff.local_by_current_session(session)
+        if row is None or row.kind != "showrunner" or not isinstance(row.doc, staff.LiveDoc):
+            return True
+        lines = row.doc.path.expanduser().read_text(encoding="utf-8").splitlines()
+        return not staff.declares_merge_checkout(lines)
+    except Exception:
+        return False
+
+
 def _preloaded_dispatch(event: str, hooks: Sequence[HookRegistration],
-                        payload: str, modules: Sequence[str]) -> DispatchResult:
+                        payload: str, session: object, modules: Sequence[str]) -> DispatchResult:
     deadline = time.monotonic() + HOOK_SETUP_SECONDS
     parent, child = socket.socketpair()
     with parent, child, tempfile.TemporaryFile() as report:
@@ -595,7 +624,7 @@ def _preloaded_dispatch(event: str, hooks: Sequence[HookRegistration],
                 child.sendall(b"1")
                 # Wait for permission before a hook can change state.
                 if child.recv(1):
-                    result = _run_hooks(event, _approved_hooks(hooks, child), payload)
+                    result = _run_hooks(event, _approved_hooks(hooks, child), payload, session)
                     _write_frame(report, [result.exit_code, result.stdout, result.stderr])
             except BaseException:
                 os._exit(1)
@@ -619,7 +648,7 @@ def _preloaded_dispatch(event: str, hooks: Sequence[HookRegistration],
             _ = report.seek(0)
             code, stdout, stderr = cast(tuple[int, str, str], json.load(report))
             return DispatchResult(code, stdout, stderr)
-    return _run_hooks(event, hooks, payload)
+    return _run_hooks(event, hooks, payload, session)
 
 
 def main() -> NoReturn:
@@ -632,19 +661,16 @@ def main() -> NoReturn:
         parsed = _mapping(cast(object, json.loads(payload)))
     except ValueError:
         parsed = {}
-    if event == "stop" and isinstance(session := parsed.get("session_id"), str):
+    session = parsed.get("session_id")
+    if event == "stop" and isinstance(session, str):
         from scripts.hooks import staff_start
 
         staff_start.record_hook_start(session, "claude")
     tool_name = cast(ToolEventPayload, cast(object, parsed)).get("tool_name", "")
     hooks = [spec for spec in EVENTS[event] if spec.matcher is None or re.fullmatch(spec.matcher, tool_name)]
-    if sys.platform == "darwin":
-        from scripts.hooks.showrunner_guard_writes import guard_applies_here
-
-        if not guard_applies_here():
-            hooks = [spec for spec in hooks if not isinstance(spec, (ShowrunnerGuardHook, ShowrunnerGuardPostHook))]
     modules = _shared_dependencies(hooks)
-    result = _preloaded_dispatch(event, hooks, payload, modules) if modules else _run_hooks(event, hooks, payload)
+    result = (_preloaded_dispatch(event, hooks, payload, session, modules) if modules
+              else _run_hooks(event, hooks, payload, session))
     if result.stdout:
         print(result.stdout)
     if result.stderr:

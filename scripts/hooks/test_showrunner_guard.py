@@ -24,7 +24,7 @@ from scripts.hooks import showrunner_guard
 from scripts.lib.fork_test_support import forked_main
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import production_doc, production_lifecycle as lifecycle, showrunners, staff
-from scripts.production.production_names import MOVE_RECORD
+from scripts.production.production_names import CARGO_LINER_PRODUCTION, MERGE_CHECKOUT_FIELD, MOVE_RECORD
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -329,14 +329,16 @@ class GuardFixture(unittest.TestCase):
 
     def member(self, name: str, main: Path, *, enrolled: bool = True, kind: staff.Kind = "showrunner") -> staff.StaffRow:
         doc = main / f"{name}-production-live.md"
-        _ = doc.write_text(f"# {name}\n")
+        integration = self.root / f"{name}-integration"
+        merge_checkout = f"- **{MERGE_CHECKOUT_FIELD}:** `{integration}`\n" if enrolled else ""
+        _ = doc.write_text(f"# {name}\n{merge_checkout}")
         log = staff.ShowrunnerLog(Path(f"{name}-LOG.md")) if kind == "showrunner" else staff.SHOWRUNNER_LOG_UNFILLED
         row = fixture_member(kind, name=name, runtime_id=fixture_runtime_id(name),
                              doc=staff.LiveDoc(remote.local_machine(), doc), showrunner_log=log)
         if enrolled:
             self.fixtures[str(doc)] = [str(path) for path in (
                 main, doc, main / f"{name}-LOG.md", main / ".showrunner-notes" / row.id,
-                self.root / f"{name}-integration",
+                integration,
             )]
         return row
 
@@ -750,26 +752,46 @@ class ShowrunnerGuardTests(GuardFixture):
         doc = legacy / "moving-production.md"
         _ = doc.write_text("# Moving\n\n- **Merge branch:** `moving`\n")
         _ = (legacy / "moving-log.md").write_text("Original LOG.\n")
+        cargo_doc = legacy / "cargo-liner-production.md"
+        _ = cargo_doc.write_text(doc.read_text())
+        _ = (legacy / "cargo-liner-log.md").write_text("Original cargo-liner LOG.\n")
+        merge_name = f"{CARGO_LINER_PRODUCTION}-merges"
+        merge_root = self.root / merge_name
+        merge_root.mkdir()
+        staging = merge_root / "staging"
+        _ = self.git("worktree", "add", "-b", f"{merge_name}-staging", str(staging))
+        _ = self.git("worktree", "add", "-b", f"{merge_name}-integration", str(merge_root / "integration"))
         state = Path(self.environment["SHOWRUNNER_STATE_DIR"])
         with patch.dict(os.environ, self.environment, clear=True):
             moving = fixture_member("showrunner", name="moving", doc=staff.LiveDoc(remote.local_machine(), doc),
                                     showrunner_log=staff.ShowrunnerLog(Path("moving-log.md")))
+            cargo = fixture_member("showrunner", name=CARGO_LINER_PRODUCTION,
+                                   doc=staff.LiveDoc(remote.local_machine(), cargo_doc),
+                                   showrunner_log=staff.ShowrunnerLog(Path("cargo-liner-log.md")))
+            _ = staff.ensure("unit", name=merge_name, parent=staff.ReportsTo(cargo.id), unit_type="merge",
+                             worktree=staff.PresentWorktree(remote.local_machine(), staging),
+                             runtime_id=fixture_runtime_id(merge_name))
             record = staff.snapshot()
             executor = record.by_current_session(self.session_id)
             assert executor is not None
-            production = production_doc.read_production(moving, record)
             now = datetime.now(UTC)
             with patch.object(showrunners, "SHOWRUNNER_STATE_DIR", state), redirect_stdout(io.StringIO()):
-                lifecycle.approve_move(production, executor, now - timedelta(minutes=1),
-                                       now + timedelta(minutes=1), lifecycle.doc_lines(production))
-        approval_path = state / moving.id / MOVE_RECORD
-        original = lifecycle.read_move_approval(approval_path)
+                for owner in (moving, cargo):
+                    production = production_doc.read_production(owner, record)
+                    lifecycle.approve_move(production, executor, now - timedelta(minutes=1),
+                                           now + timedelta(minutes=1), lifecycle.doc_lines(production))
+        original = lifecycle.read_move_approval(state / moving.id / MOVE_RECORD)
+        cargo_approval = lifecycle.read_move_approval(state / cargo.id / MOVE_RECORD)
         assert isinstance(original, lifecycle.MoveApproval)
+        assert isinstance(cargo_approval, lifecycle.MoveApproval)
         script = ROOT / "scripts/production/production_lifecycle.py"
         command = shlex.join(["python3", str(script), "move-files", "--production", moving.name])
+        reverse = shlex.join(["python3", str(script), "move-files", "--production", cargo.name, "--reverse"])
         changed = replace(original.destinations, log=self.main / "different.log")
         expired = replace(original, approved_at=now - timedelta(minutes=3),
                           window_start=now - timedelta(minutes=3), window_end=now - timedelta(minutes=2))
+        rollback = replace(cargo_approval, approved_at=expired.approved_at, window_start=expired.window_start,
+                           window_end=expired.window_end, status=lifecycle.MoveClosed(expired.window_start))
         for case, approval, session, call, reason in (
             ("open", original, self.session_id, command, ""),
             ("other executor", original, self.other_session, command, "must name this production and executor"),
@@ -782,8 +804,19 @@ class ShowrunnerGuardTests(GuardFixture):
             ("expired", expired, self.session_id, command, "requires an open approval"),
             ("additional Git write", original, self.session_id, command + " && git add source.py",
              "Git add changes a protected checkout"),
+            ("reverse after closure", rollback, self.session_id, reverse, ""),
+            ("reverse by another executor", rollback, self.other_session, reverse,
+             "must name this production and executor"),
+            ("reverse to another LOG", replace(rollback, destinations=replace(rollback.destinations, log=changed.log)),
+             self.session_id, reverse, "must name both move destinations"),
+            ("reverse to another document",
+             replace(rollback, destinations=replace(rollback.destinations, live_doc=self.main / "different.md")),
+             self.session_id, reverse, "must name both move destinations"),
+            ("reverse of another production", original, self.session_id, command + " --reverse",
+             "Only cargo-liner has worktree records to reverse."),
         ):
             with self.subTest(case=case):
+                approval_path = state / approval.target_staff_id / MOVE_RECORD
                 _ = approval_path.write_text(approval.encode())
                 result = self.run_front("claude", "Bash", {"command": call}, session_id=session)
                 if reason:

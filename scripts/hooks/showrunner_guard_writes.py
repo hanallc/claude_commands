@@ -20,6 +20,7 @@ from scripts.lib import git_files
 from scripts.lib.showrunner_state import state_root
 
 GUARD_REPORT_PREFIX = "showrunner guard report: "
+SESSION_ID = re.compile(r"[A-Za-z0-9_-]+")
 _ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
 _RUNTIME_FOLDERS = frozenset(("debug", "telemetry", "cache", "backups", "jobs"))
 _RUNTIME_FILES = frozenset(("stats-cache.json", "daemon.log"))

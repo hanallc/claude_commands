@@ -29,6 +29,7 @@ from typing import Literal, TypedDict, cast, final
 
 from scripts.copies import shell_syntax as shell
 from scripts.hooks import showrunner_guard_writes
+from scripts.hooks.showrunner_guard_writes import SESSION_ID
 from scripts.lib import git_files
 
 CLAUDE_MATCHER = "Bash|Edit|Write|NotebookEdit|MultiEdit|Agent"
@@ -43,7 +44,6 @@ GIT_ENV_PATHS = frozenset(("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_IN
 GIT_WORKTREE_WRITES = frozenset(("checkout", "switch", "reset", "restore", "clean", "merge", "pull", "rebase",
                                 "cherry-pick", "revert", "am", "stash", "apply", "mv", "rm"))
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z_0-9]*=")
-SESSION_ID = re.compile(r"[A-Za-z0-9_-]+")
 SHELL_BUILTINS = frozenset(("cd", "pushd", "popd", "dirs", "export", "declare", "typeset", "unset", "command", "builtin", "exec"))
 TARGET_ENV = GIT_ENV_PATHS | {"PATH"}
 AGENT_REFUSAL = (
@@ -475,13 +475,16 @@ def _refusal(operation: Operation) -> Deny:
 def _approved_move(enrolled: Enrolled, call: MoveFiles) -> Allow | Deny:
     from scripts.lib.showrunner_state import state_root
     from scripts.production import production_doc, production_lifecycle as lifecycle, staff
-    from scripts.production.production_names import MOVE_RECORD
+    from scripts.production.production_names import CARGO_LINER_PRODUCTION, MOVE_RECORD
 
     try:
         if call.script != Path(lifecycle.__file__).resolve():
             return Deny("Use the installed production_lifecycle.py for move-files.")
         options = list(call.arguments)
         options.remove("move-files")
+        reverse = "--reverse" in options
+        if reverse:
+            options.remove("--reverse")
         match options:
             case ["--production", reference]:
                 pass
@@ -498,10 +501,13 @@ def _approved_move(enrolled: Enrolled, call: MoveFiles) -> Allow | Deny:
         if (approval.production != production.name or approval.target_staff_id != target
                 or approval.executor_staff_id != enrolled.staff_id):
             return Deny("The move approval must name this production and executor.")
-        _ = lifecycle.require_move_window(approval)
+        if not reverse:
+            _ = lifecycle.require_move_window(approval)
         plan = lifecycle.move_plan(production, lifecycle.doc_lines(production))
         if approval.destinations != plan.destinations:
             return Deny("The move approval must name both move destinations.")
+        if reverse and production.name != CARGO_LINER_PRODUCTION:
+            return Deny("Only cargo-liner has worktree records to reverse.")
     except (production_doc.Refusal, OSError, ValueError) as error:
         return Deny(f"Cannot run move-files. {error}")
     return Allow()

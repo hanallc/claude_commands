@@ -11,7 +11,9 @@ import cost again.
 
 `scripts/hooks/hook_dispatch.py <event>` starts one Python interpreter for the event.
 The events are `pre_tool_use`, `post_tool_use` and `stop`.
-The dispatcher reads stdin once and forks one child per matching hook in table order.
+The dispatcher reads stdin once and starts the matching hooks in table order.
+It skips the showrunner guard when it confirms that the session has no enrollment.
+Each remaining hook runs in a child process.
 The decisions, the text to Claude and the user, and the exit codes stay the same.
 
 ## The tables
