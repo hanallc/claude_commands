@@ -4437,7 +4437,7 @@ def open_libproc(path, *, use_errno):
 ctypes.CDLL = open_libproc
 os.getpgid = group_of
 os.killpg = signal_group
-groups_at_check = iter((os.getpgrp(), 2344) if {failure is FenceGroupFailure.CALLER_GROUP!r} else ())
+groups_at_check = iter((2347, 2344) if {failure is FenceGroupFailure.CALLER_GROUP!r} else ())
 os.getpgrp = lambda: next(groups_at_check, 2347)
 time.sleep = lambda _seconds: None
 program = sys.argv.pop(1)
