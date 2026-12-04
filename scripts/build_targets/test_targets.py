@@ -385,6 +385,33 @@ class EligibilityTests(IsolatedTargetTest):
         self.assertEqual(results[0], targets.ExcludedTarget(targets.SshTarget("mac", "macos", self.settings), "repo"))
         self.assertEqual(results[1], targets.EligibleTarget(targets.LocalTarget("natedev", "linux")))
 
+    def test_constraints_report_a_closed_mac_lane_before_linux_only(self) -> None:
+        _ = write_config_fixture(self.settings, "linux_only.hana=hana\n", template="mac_test")
+        _ = write_config_fixture(self.root / "build_targets.conf", "lanes.mac.hana=0\n")
+        self.assertEqual(self.constraint_rows(), [
+            "any_target", f"mac\texcluded\trepo\t{self.settings}\tmacos", "natedev\teligible\t-\t-\t-",
+        ])
+
+    def test_constraints_exclude_a_second_mac_with_its_switch_off(self) -> None:
+        settings = self.root / "mac2.conf"
+        _ = write_config_fixture(settings, "host=test-mac2\n", template="mac_test")
+        _ = write_config_fixture(self.root / "build_targets.conf",
+                                 "targets=mac,natedev,mac2\nkind.mac2=ssh\nplatform.mac2=macos\n"
+                                 + "settings.mac2=mac2.conf\nenabled.mac2=off\nlanes.mac2.hana=1\n")
+        self.assertEqual(self.constraint_rows(), [
+            "any_target", f"mac\teligible\t-\t{self.settings}\tmacos", "natedev\teligible\t-\t-\t-",
+            f"mac2\texcluded\toff\t{settings}\tmacos",
+        ])
+
+    def constraint_rows(self) -> list[str]:
+        mirror = fixture_mac_mirror(self.root, "hana", "https://fixture.invalid/hana")
+        args = build_targets.CliArguments()
+        args.repo_root, args.kind, args.package = str(self.root), "test", "hana"
+        with (mock.patch.object(claim_state, "mac_repository_identity", return_value=mirror),
+              target_config.command_configuration(), redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(build_targets.command_constraints(args), 0)
+        return output.getvalue().splitlines()
+
     def test_reversed_order_and_alternate_settings_decide_eligibility(self) -> None:
         alternate = self.root / "alternate.conf"
         _ = write_config_fixture(alternate, "linux_only.hana=hana\n", template="mac_test")

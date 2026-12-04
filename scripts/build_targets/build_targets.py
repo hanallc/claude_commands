@@ -589,18 +589,16 @@ def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, rep
     return placement.PlacementCandidate(destination, policy, settings)
 
 
-def natedev_followup_targets(constraints: placement.PlacementConstraints, targets: Mapping[str, LocalTarget | SshTarget],
+def natedev_followup_targets(constraints: placement.PlacementConstraints, eligible_targets: Mapping[str, LocalTarget | SshTarget],
                             repo_root: Path, package: str) -> list[str]:
     """List the Mac targets whose compile step also needs a Linux compile."""
-    from scripts.build_queue import placement
     from scripts.mac_test import eligibility
 
     names: list[str] = []
     for candidate in constraints.candidates:
         destination = candidate.destination
-        target = targets.get(destination.target)
+        target = eligible_targets.get(destination.target)
         if (not isinstance(target, SshTarget) or target.platform != "macos"
-                or not isinstance(candidate.eligibility, placement.AllowedHost)
                 or not isinstance(destination.scope, claim_state.RepositoryScope)):
             continue
         repository = eligibility.KnownRepository(destination.scope.name)
@@ -639,10 +637,39 @@ def command_natedev_coverage(args: CliArguments) -> int:
     return 0
 
 
-def command_constraints(args: CliArguments) -> int:
-    """Print fixed candidates without probing or selecting a host."""
-    from scripts.mac_test import eligibility
+def constraint_target_result(target: LocalTarget | SshTarget, candidate: placement.PlacementCandidate,
+                             registry: conf.ConfigRead, repo_root: Path, selection: TargetSelection
+                             ) -> EligibleTarget | ExcludedTarget:
+    """Read the current switch and lane for the target table."""
     from scripts.build_queue import placement
+    from scripts.build_targets import target_config
+    from scripts.mac_test import eligibility
+
+    try:
+        if not target_config.target_enabled(registry, target.name):
+            return ExcludedTarget(target, "off")
+        scope = candidate.destination.scope
+        if isinstance(target, LocalTarget):
+            repository = eligibility.repository_identity(repo_root)
+        elif isinstance(scope, claim_state.RepositoryScope):
+            repository = eligibility.KnownRepository(scope.name, scope.key)
+        else:
+            repository = eligibility.UNKNOWN_REPOSITORY
+        if isinstance(repository, eligibility.KnownRepository) and isinstance(
+                target_config.lane_limit(registry, target.name, repository.policy_name), target_config.ClosedLane):
+            return ExcludedTarget(target, "repo")
+    except conf.Unusable as error:
+        return ExcludedTarget(target, f"state unreadable: {error}")
+    if isinstance(candidate.eligibility, placement.FixedExclusion):
+        return ExcludedTarget(target, candidate.eligibility.reason)
+    if isinstance(selection, Pinned) and target.name != selection.target:
+        return ExcludedTarget(target, "pinned to another target")
+    return EligibleTarget(target)
+
+
+def command_constraints(args: CliArguments) -> int:
+    """Print current target eligibility without probing or selecting a host."""
+    from scripts.mac_test import eligibility
     from scripts.lib.atomic_file import write_text_atomic
     from scripts.build_targets import target_config
 
@@ -662,37 +689,37 @@ def command_constraints(args: CliArguments) -> int:
     selected_name = selection.target if isinstance(selection, Pinned) and isinstance(rule, AnyTarget) else ""
     repo_root = Path(args.repo_root).resolve()
     source = execution_identity.SourceKeyUnavailable("source is not submitted yet")
-    shown: set[str] = set()
+    results: dict[str, EligibleTarget | ExcludedTarget] = {}
     with conf.report_key_changes():
+        registry = target_config.read_registry()
         targets = {target.name: target for target in read_targets(
-            selected=selected_name, purpose=RegistryRead.PLACEMENT)}
+            selected=selected_name, purpose=RegistryRead.PLACEMENT, configuration=registry)}
         followup: list[str] = []
         inspect_followup = (args.natedev_followup_file and kind in ("check", "lint")
                             and selection == ROUTED and routing == ANY_ELIGIBLE_TARGET)
         constraints = fixed_placement_constraints(repo_root, args.package, kind, (), session, source, routing, selection,
             gpu_test_targets=tuple(args.gpu_test_targets.split()))
+        for candidate in constraints.candidates:
+            name = candidate.destination.target
+            target = targets.get(name)
+            if target is None or name in results:
+                continue
+            if args.mac_only and (not isinstance(target, SshTarget) or target.platform != "macos"):
+                continue
+            results[name] = constraint_target_result(target, candidate, registry, repo_root, selection)
         if inspect_followup:
             try:
-                followup = natedev_followup_targets(constraints, targets, repo_root, args.package)
+                eligible_targets = {name: result.target for name, result in results.items()
+                                    if isinstance(result, EligibleTarget)}
+                followup = natedev_followup_targets(constraints, eligible_targets, repo_root, args.package)
             except (OSError, ValueError, conf.Unusable) as error:
                 print(f"build targets: cannot check Linux-only package coverage: {error}", file=sys.stderr)
                 return 2
     if args.natedev_followup_file:
         write_text_atomic(Path(args.natedev_followup_file), "".join(f"{name}\n" for name in followup))
     print("any_target" if isinstance(rule, AnyTarget) else f"natedev_only {rule.reason}")
-    for candidate in constraints.candidates:
-        destination = candidate.destination
-        if destination.target in shown:
-            continue
-        shown.add(destination.target)
-        target = targets.get(destination.target)
-        if target is None:
-            continue
-        if args.mac_only and (not isinstance(target, SshTarget) or target.platform != "macos"):
-            continue
-        reason = (candidate.eligibility.reason if isinstance(candidate.eligibility, placement.FixedExclusion)
-                  else "pinned to another target" if isinstance(selection, Pinned) and target.name != selection.target else "")
-        print_eligible_target(ExcludedTarget(target, reason) if reason else EligibleTarget(target))
+    for result in results.values():
+        print_eligible_target(result)
     if args.remote_kinds_file:
         write_text_atomic(Path(args.remote_kinds_file), "".join(
             f"{remote_verb(cast(StepKind, step))}\t{step}\n" for step in eligibility.remote_step_kinds(args.kind)))
