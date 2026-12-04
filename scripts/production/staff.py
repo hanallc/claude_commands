@@ -2785,6 +2785,9 @@ def _staff_transaction(
             record, changes = review_update
             for row in changes:
                 _migrate_review(row, record)
+        if isinstance(result, StaffSnapshot):
+            history = original.review_sessions if review_update is None else review_update[0].review_sessions
+            return cast(_Result, replace(result, review_sessions=history))
         return result
     except worker_lifecycle.OperationDeadlineExpired:
         raise

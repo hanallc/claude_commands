@@ -3580,7 +3580,8 @@ class StaffTests(StaffCommandTestCase):
               mock.patch.object(staff, "_remote_row", return_value=worker) as remote_row):
             self.assertEqual(staff.ensure_worker(worker_id, worker.name, runner.id, design_claim=claim), worker)
         remote_row.assert_called_once_with(["ensure-worker", worker_id, "--name", worker.name,
-                                            "--parent", runner.id, "--design-role", str(claim)])
+                                            "--parent", runner.id, "--design-role", str(claim)],
+                                           review_handoff=True)
         with self.assertRaisesRegex(staff.StaffRefused, "the design role already has a worker"):
             another = staff.native_id(fixture_runtime_id("another-worker"))
             _ = staff.ensure_worker(another, "other-worker", runner.id, design_claim=claim)

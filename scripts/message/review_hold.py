@@ -456,6 +456,9 @@ def _import_legacy_file(key: BatchRecipientKey, source: Path, state: RecipientBa
     return state
 
 
+_REVIEW_READ_ERRORS = (OSError, ValueError, OverflowError, KeyError, TypeError, AttributeError)
+
+
 def import_legacy_review(key: BatchRecipientKey, *sessions: str, release_now: bool, wait: bool = True,
                          membership: StaffSnapshot | None = None) -> bool:
     """Move available legacy holds to their fixed batch."""
@@ -488,7 +491,7 @@ def import_legacy_review(key: BatchRecipientKey, *sessions: str, release_now: bo
                         state = _import_legacy_file(key, source, state, release_now=release_now)
             except FileNotFoundError:
                 continue
-            except (OSError, ValueError, OverflowError, KeyError, TypeError, AttributeError) as error:
+            except _REVIEW_READ_ERRORS as error:
                 print(f"saved review messages: {source}: {error}", file=sys.stderr)
                 state = _read_state(path)
         return state.release_legacy and bool(state.messages or isinstance(state.releasing, ReservedMessageBatch))
@@ -517,7 +520,7 @@ def sweep_legacy_reviews(read_staff: Callable[[], StaffSnapshot], *,
                                          release_now=row.kind != "producer")
         except FileNotFoundError:
             continue
-        except (OSError, ValueError, KeyError, TypeError) as error:
+        except _REVIEW_READ_ERRORS as error:
             print(f"saved review messages: {error}", file=sys.stderr)
 
 
@@ -528,7 +531,7 @@ def kept_once(key: str) -> bool:
             continue
         try:
             state = _read_state(path)
-        except (OSError, ValueError, TypeError, KeyError):
+        except _REVIEW_READ_ERRORS:
             continue
         if any(item.key == key and item.once_per_key for item in state.saved):
             return True
