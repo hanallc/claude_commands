@@ -730,6 +730,8 @@ The default is `on`.
 `off` stops a new push only. A push that was already sent can repeat until its alert clears.
 The Builds page continues to use the saved alert.
 
+The Build limits card follows the pressure pill and precedes the Target availability and memory cards.
+The card starts closed.
 The Build limits table shows a lane box for each repository and target.
 The box shows the lane limit beside marks for runs, kept places, and waits.
 The `hana GPU tests` row shows the GPU test limit on natedev and AWS.
@@ -767,6 +769,7 @@ It refreshes the Mac claim counts on each Mac facts refresh.
 
 The feed reads `machine_facts.read_facts(machine_facts.state_path())` once per render.
 `limits_view.machine_facts_display()` supplies the link and load line and the saved battery reading.
+Each machine heading shows these facts in `.build-limit-facts` below its state.
 The heading shows the battery icon with its percentage.
 The heading dims the battery icon and percentage when the machine uses mains power.
 The battery tooltip shows the charge and whether the machine uses the battery.
@@ -3119,7 +3122,29 @@ The CI summary and hand-made Mac Linux runs have no `Folder` field.
 The hover shows the machines that the step named under `Targets`, as the Machine column icons.
 A waiting row's `Machine` cell shows one icon at half opacity for each machine that can take the step, in the feed's order.
 A waiting CI step has one target: the host machine, where the CI runners run (`memory_feed.ci_target_notes`). The running CI row shows the same machine.
-Its hover names those machines in words under `Runs on`, after the `Waits for` reason.
+Hover a target in the Machine cell to see `Runs on`, `Place`, and `Waiting for`.
+Each line shows the target icon, the place in that target's queue, and the current wait.
+The feed counts placement waits in admission order for each target.
+The AWS slot queue uses its published order and its own count.
+An AWS launch with a reserved slot shows a dash for its place. It uses no place in the slot queue.
+The feed uses the admission reason for natedev and the placement reason for remote targets when available.
+A specific placement reason, such as a disk wait, takes priority.
+The Mac line names an applicable build hold when placement reports `blocked` or gives no reason.
+The feed matches the hold to the target in the Machine tooltip.
+A pinned step uses its named target when placement has no target list.
+The hold text names the holder, the end time, and any recorded reason.
+A build hold permits work from the session that owns the hold.
+The hold owner's row and Machine tooltips show the step's wait.
+Without a placement reason, the Mac line can name an active claim for the step's repository.
+The feed uses the repository scope that placement records for the Mac.
+For older rows without a recorded scope, the feed reads the current Git configuration once per folder in each reading.
+A hold or outage for the whole Mac applies to all repositories.
+The Machine tooltip shows a dash if the queue has no reason for a target.
+A target outside the step's route has no line in the Machine tooltip.
+The row tooltip keeps its Because field.
+A feed refresh updates the open Machine tooltip. The tooltip closes if the row has no machine entries.
+The Machine tooltip shows `Pending` for placement ranks while a queue move waits for confirmation from the feed.
+The row hover still shows the overall place and wait.
 A machine with no icon shows its name as text in its machine color.
 An icon keeps the 20 px text line, so it does not make a row taller, and a row of icons never wraps.
 `fitWalkDetails` measures the Step header and the running step names.
@@ -3174,6 +3199,7 @@ Waiting rows use `#` in the first column for their queue place.
 Both sections use the same column widths.
 The table is always beside the chart, and each step uses one row at every pane width.
 The Running column headings stay below the Builds title when the chart and table fit across the pane and Running exceeds the available height.
+The Build limits card scrolls out of view before the Running header holds below the Builds title.
 The Running card clips the opaque band to its edges during cap changes.
 The band is one header row high. The header and band leave the view at the end of the Running rows.
 The scroll handler uses cached bounds. It adjusts the header offset during release.
