@@ -235,7 +235,7 @@ SECTIONS: tuple[Section, ...] = (
         Alert(7, "GPU stopped", "Fatal NVIDIA Xid in the journal", NONE, "Phone", _fixed("Once per boot"), "Reboot",
               "/etc/nixos/modules/linux/gpu-watch.nix"),
         Alert(8, "Setup check", "A setup step nix cannot declare fails", _fixed("Every 24 h · Mac 8 h"), "Desktop",
-              _fixed("When the list changes"), "Check passes", "/etc/nixos/modules/darwin/setup-check.nix"),
+              _fixed("When the list changes"), "Check passes", "/etc/nixos/modules/common/setup-check.nix"),
         Alert(9, "Mac battery", "No alert exists", NONE, "—", NONE, "—", "—",
               Missing("No program watches the Mac battery.", "A Mac on battery runs down with no notice.",
                       "Add a battery check with a phone notice to the Mac setup check."), Switch.LOCKED),
