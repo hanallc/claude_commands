@@ -13,9 +13,11 @@ def _trusted_folders(folder: Path) -> tuple[Path, ...]:
         if checkout.git_dir == checkout.common_dir or main_folder == folder:
             return (folder,)
         main_checkout = git_files.locate(main_folder)
+        if main_checkout.toplevel != main_folder or main_checkout.git_dir != checkout.common_dir:
+            return (folder,)
+        if git_files.core_bare(checkout.common_dir):
+            return (folder,)
     except (git_files.GitFilesError, OSError):
-        return (folder,)
-    if main_checkout.toplevel != main_folder or main_checkout.git_dir != checkout.common_dir:
         return (folder,)
     return folder, main_folder
 

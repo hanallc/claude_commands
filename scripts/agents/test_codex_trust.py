@@ -65,12 +65,21 @@ class CodexTrustTests(unittest.TestCase):
     def test_linked_worktree_of_a_bare_repository_trusts_only_the_folder(self) -> None:
         storage = self.root / "bare-storage"
         storage.mkdir()
-        bare = storage / "bare.git"
-        self.git("clone", "-q", "--bare", str(self.main), str(bare))
-        folder = self.root / "bare-worktree"
-        self.git("-C", str(bare), "worktree", "add", "-q", "--detach", str(folder))
+        for name in ("bare.git", ".git"):
+            with self.subTest(name=name):
+                bare = storage / name
+                self.git("clone", "-q", "--bare", str(self.main), str(bare))
+                folder = self.root / f"worktree-{name}"
+                self.git("-C", str(bare), "worktree", "add", "-q", "--detach", str(folder))
 
-        self.assert_trust(folder, folder)
+                self.assert_trust(folder, folder)
+
+    def test_unreadable_git_config_trusts_only_the_launch_folder(self) -> None:
+        config = self.main / ".git" / "config"
+        config.unlink()
+        config.mkdir()
+
+        self.assert_trust(self.worktree, self.worktree)
 
     def test_linked_worktree_with_separate_git_storage_trusts_only_the_folder(self) -> None:
         separate = self.root / "separate-checkout"
