@@ -13,6 +13,13 @@ worktree with:
 ```
 
 Use the parent showrunner row's `name` for `--production`.
+Start the first item reference in `--why` with `List` or `Item`, as in `List 123: Keep the panel open`.
+A bare `L753` at the start names no item.
+The commit subject is `fast-track(<unit>): <why>`. The commit has a `Fast-Track: <unit>` trailer.
+Fast-track adds one `Change-Review-Item: L123` trailer when the reason names one item.
+It omits that trailer when the reason names no item or several items.
+A fast track commit has no `Change-Review` line.
+One List item carries all changes to its work. Publication creates a separate item when no work item resolves.
 Read the doc from that row's `doc.path`. Its `Promote:` field names the installation targets.
 Name only the fix's files, including new files.
 The command takes their changes against HEAD and refuses paths outside the repo, empty patches, and conflicts with main.
