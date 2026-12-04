@@ -4489,16 +4489,6 @@ class HerdrTests(unittest.TestCase):
               patch.object(client, "run", side_effect=run)):
             yield commands
 
-    def test_codex_footer_discards_a_model_line_after_a_blank_row_in_a_draft(self) -> None:
-        client = self.herdr
-        screen = "› A draft with a blank row\n\n  gpt-6.2-astra xhigh"
-        with patch.object(client, "run", return_value=screen):
-            self.assertEqual(client.footer("w1:p1", codex=True), ())
-        background, reset = "\x1b[48;2;49;52;57m", "\x1b[0m"
-        visible = "\n".join(f"{background}{row}{reset}" for row in screen.splitlines())
-        with patch.object(client, "run", side_effect=[screen, visible]):
-            self.assertEqual(client.footer("w1:p1", codex=True), ())
-
     def test_codex_clone_reads_the_footer_below_a_short_draft(self) -> None:
         from scripts.agents import clone_session
         from scripts.lib import models_registry
@@ -4509,10 +4499,7 @@ class HerdrTests(unittest.TestCase):
         launch = herdr.ForegroundLaunch(process, 42, str(self.root), ["codex"])
         source = clone_session.CloneSource(identity, pane, "codex", launch, staff.NotAClone())
         screen = "› A short draft\n\n  gpt-6.2-astra xhigh"
-        visible = ("\x1b[48;2;49;52;57m› A short draft    \x1b[0m\n"
-                   "\x1b[48;2;49;52;57m    \x1b[0m\n"
-                   "  \x1b[38;2;171;223;167mgpt-6.2-astra xhigh    \x1b[0m")
-        with (patch.object(client, "run", side_effect=[screen, visible]),
+        with (patch.object(client, "run", side_effect=[screen]),
               patch.object(client, "command_terminal", return_value="fixture-terminal"),
               patch.object(client, "native_session", return_value=identity)):
             live = clone_session._live_settings(source, client, self.root)  # pyright: ignore[reportPrivateUsage]

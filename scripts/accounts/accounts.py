@@ -7971,8 +7971,7 @@ class SessionModelReader:
 
     @staticmethod
     def _claude_transcript_model(home: Path, identity: str, started: datetime) -> SessionModel:
-        """Verify the shared reader's model pair against a turn from this launch."""
-        from scripts.agents import pane_record
+        """Read the model and effort from the latest assistant turn of this launch."""
         from scripts.lib.transcripts import transcript_paths
 
         if not re.fullmatch(r"[A-Za-z0-9_-]+", identity):
@@ -7991,10 +7990,9 @@ class SessionModelReader:
                             latest = at, model, row.get("effort")
                         break
             if latest is not None:
-                turn = pane_record.claude_turn_settings(identity, home)
-                if (isinstance(turn, pane_record.ClaudeTurnSettings) and (turn.model, turn.effort) == latest[1:]
-                        and turn.effort in MODEL_EFFORTS):
-                    return ObservedSessionModel(turn.model, turn.effort)
+                _, model, effort = latest
+                if isinstance(effort, str) and effort in MODEL_EFFORTS:
+                    return ObservedSessionModel(model, effort)
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
         return SessionModelUnknown()

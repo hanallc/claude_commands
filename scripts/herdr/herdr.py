@@ -737,7 +737,6 @@ class _OpeningComposer(Enum):
 
 
 _SGR = re.compile(r"\x1b\[([0-9;:]*)m")
-_COMPOSER_BACKGROUND = re.compile(r"\x1b\[(?:48[;:]|(?:4[0-7]|10[0-7])m)")
 _ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
@@ -3345,27 +3344,7 @@ class Herdr:
         """Read the footer from the active terminal screen."""
         screen = self.run("pane", "read", pane, "--source", "detection")
         composer = _composer_region(screen, codex=codex)
-        if isinstance(composer, NoComposer):
-            return ()
-        footer = tuple(screen.splitlines()[composer.end:])
-        if not codex or not footer:
-            return footer
-        if _prompt_screen(footer[0]).strip():
-            return ()
-        if composer.input.text.strip() and any(line.strip() for line in footer):
-            # The background marks Codex input, including blank rows inside the draft.
-            visible = self._visible_screen(pane)
-            region = _composer_region(visible, codex=True)
-            if isinstance(region, NoComposer):
-                return ()
-            rows = visible.splitlines()
-            visible_footer = rows[region.end:]
-            plain = [_prompt_screen(line).rstrip() for line in visible_footer]
-            if ("\n".join(plain).rstrip() != "\n".join(line.rstrip() for line in footer).rstrip()
-                    or not _COMPOSER_BACKGROUND.search(rows[region.end - 1])
-                    or any(line and _COMPOSER_BACKGROUND.search(raw) for line, raw in zip(plain, visible_footer))):
-                return ()
-        return footer
+        return tuple(screen.splitlines()[composer.end:]) if isinstance(composer, ComposerRegion) else ()
 
     def command_footer(self, pane: str, terminal: str, *, target: str, codex: bool) -> tuple[str, ...]:
         """Read the footer from the active terminal screen for the verified conversation."""

@@ -2261,9 +2261,9 @@ class AccountsTests(unittest.TestCase):
             screen="› A long draft extends beyond the\n   visible part of the composer.\n  Keep the draft for the next turn",
             reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh", launch_only=True))
 
-    def test_worker_model_reads_equals_flags_when_a_narrow_draft_looks_like_a_footer(self) -> None:
+    def test_worker_model_reads_equals_flags_when_the_narrow_pane_shows_the_draft(self) -> None:
         self._check_worker_model(
-            screen="› A long draft extends beyond the\n   visible part of the composer.\n  gpt-6.2-astra xhigh",
+            screen="› A long draft extends beyond the\n   visible part of the composer.\n  Keep the draft for the next turn",
             reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-sol", "medium", launch_only=True),
             flags=["--model=gpt-6.2-sol", "--config=model_reasoning_effort=medium"],
             changes=((-1, "gpt-6.2-astra", "xhigh"),))
@@ -2314,6 +2314,7 @@ class AccountsTests(unittest.TestCase):
             with path.open("a", encoding="utf-8") as stream:
                 _ = stream.write(turn(1, "high"))
                 _ = stream.write('{"type":"assistant","nested":' + "[" * 12000 + "0" + "]" * 12000 + "}\n")
+                _ = stream.write(turn(3, "max").removesuffix("\n"))
             self.assertEqual(reader.worker(home, identity, "claude"),
                              accounts.ObservedSessionModel("claude-opus-5-5", "high"))
 
