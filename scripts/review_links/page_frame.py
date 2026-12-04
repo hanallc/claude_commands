@@ -64,8 +64,8 @@ def snapshot_generation() -> str:
     return _snapshot_generation
 
 
-OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "disks", "images", "list", "aws_machines", "placement_disk",
-                         "rebuilds", "review", "settings", "studio"))
+OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "disks", "images", "list", "aws_machines", "machines",
+                         "placement_disk", "rebuilds", "review", "settings", "studio"))
 TITLE_ELEMENT = re.compile(rb"<h1(?=[\s>])[^>]*>.*?</h1>", re.DOTALL)
 STATUS_ELEMENT = re.compile(rb'\s*<p class="page-status"(?=[\s>])[^>]*>.*?</p>', re.DOTALL)
 PAGE_TOP = '<div class="page-top">'

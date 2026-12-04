@@ -11,7 +11,7 @@ import argparse
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from enum import IntEnum
+from enum import IntEnum, StrEnum
 from fractions import Fraction
 import os
 from pathlib import Path
@@ -91,6 +91,20 @@ class TunableSetting:
 
 SETTINGS_PAGE = "settings"
 BUILDS_PAGE = "builds"
+MACHINES_PAGE = "machines"
+
+
+class LanePage(StrEnum):
+    BUILDS = BUILDS_PAGE
+    MACHINES = MACHINES_PAGE
+
+
+MACHINES_UNLIMITED_LANES = frozenset({
+    "lanes.claude-aws.claude_commands", "lanes.hana-gpu.hana", "lanes.hana-gpu.hana.gpu_tests",
+    "lanes.natedev.claude_commands", "lanes.natedev.hana", "lanes.natedev.hana.gpu_tests", "lanes.natedev.cargo-liner",
+})
+
+
 SETTINGS: dict[tuple[str, str], TunableSetting] = {
     (SETTINGS_PAGE, github_unlock.UNLOCK_DAYS_KEY): TunableSetting("accounts", "Settings", Decimal(1), Decimal(90), Decimal(1)),
 }
@@ -107,8 +121,8 @@ class TuneOutcome:
 
 def save(page: str, key: str, value: str, *, shown_value: str = "") -> TuneOutcome:
     """Check the registered setting, publish it, and read its live value."""
-    if page == BUILDS_PAGE:
-        return _save_build_limit(key, value, shown_value)
+    if page in LanePage:
+        return save_lane(LanePage(page), key, value, shown_value)
     if (setting := SETTINGS.get((page, key))) is None:
         reason = "This page cannot change that setting."
         return TuneOutcome(Refused(reason), conf.UnavailableValue(reason))
@@ -123,31 +137,53 @@ def save(page: str, key: str, value: str, *, shown_value: str = "") -> TuneOutco
     return TuneOutcome(result, live)
 
 
-def _save_build_limit(key: str, value: str, shown_value: str) -> TuneOutcome:
+def _lane_value(page: LanePage, key: str, value: str) -> str:
+    if page is LanePage.MACHINES:
+        if key in MACHINES_UNLIMITED_LANES and value == "unlimited":
+            return value
+        return str(int(limits_view.editable_lane_count(value)))
+    return limits_view.editable_lane_count(value)
+
+
+def editable_lanes(registry: conf.ConfigRead, page: LanePage) -> dict[str, str]:
+    """Return the current values of the lanes this page can edit."""
+    lanes = {setting.key: setting.value for rows in limits_view.lane_settings(registry).values()
+             for setting in rows.values()}
+    entries = registry.settings
+    if page is LanePage.MACHINES and isinstance(entries, dict):
+        for key in MACHINES_UNLIMITED_LANES:
+            if key in entries and conf.host_override(entries, key) is None:
+                reading = registry.origin(key, lambda value: _lane_value(page, key, value))
+                if isinstance(reading, conf.UsableLiveValue):
+                    lanes[key] = reading.value
+    return lanes
+
+
+def save_lane(page: LanePage, key: str, value: str, shown_value: str) -> TuneOutcome:
     """Validate the form and report the result of the journal Save."""
     document = limits_view.LANE_SETTINGS_DOCUMENT
     read_at = time.time()
-    cells = limits_view.lane_settings(conf.read(document))
-    setting = next((item for rows in cells.values() for item in rows.values() if item.key == key), None)
-    if setting is None:
+    current_value = editable_lanes(conf.read(document), page).get(key)
+    if current_value is None:
         reason = "The live limit is unavailable or this page cannot change it."
         return TuneOutcome(Refused(reason), conf.UnavailableValue(reason))
-    live = conf.UsableLiveValue(setting.value)
+    live = conf.UsableLiveValue(current_value)
     try:
-        _ = limits_view.editable_lane_count(shown_value)
+        shown_value = _lane_value(page, key, shown_value)
     except ValueError:
-        return TuneOutcome(Refused("Send the limit shown on the Builds page."), live, read_at)
+        return TuneOutcome(Refused(f"Send the limit shown on the {page.title()} page."), live, read_at)
     try:
-        number = limits_view.editable_lane_count(value)
+        number = _lane_value(page, key, value)
         _ = live_settings.editable_setting(document, key, number)
         local_time = datetime.now(user_zone.user_zone()).strftime("%H:%M %Z")
     except (OSError, ValueError) as error:
         return TuneOutcome(Refused(str(error)), live, read_at)
-    result = publish_build_limit(key, number, shown_value, local_time)
+    result = (publish_build_limit(key, number, shown_value, local_time) if page is LanePage.BUILDS
+              else publish_build_limit(key, number, shown_value, local_time, page=page))
     if isinstance(result, BuildLimitChanged):
         return TuneOutcome(SaveConflict(CHANGED_LIMIT), conf.UsableLiveValue(result.value), result.read_at)
     read_at = time.time()
-    current = conf.read(document).origin(key, limits_view.editable_lane_count)
+    current = conf.read(document).origin(key, lambda raw: _lane_value(page, key, raw))
     if isinstance(current, conf.RecoveredValue):
         current = conf.UnavailableValue(current.reason)
     return TuneOutcome(result, current, read_at)
@@ -162,17 +198,24 @@ class BuildLimitChanged(Exception):
         self.read_at: float = read_at
 
 
-def stage_build_limit(key: str, value: str, shown_value: str, local_time: str) -> None:
+def stage_build_limit(key: str, value: str, shown_value: str, local_time: str, *,
+                      page: LanePage = LanePage.BUILDS) -> None:
     """Compare the displayed value at the journal and publish the accepted change."""
     document = limits_view.LANE_SETTINGS_DOCUMENT
 
     def check_displayed(current: str) -> None:
-        if int(limits_view.editable_lane_count(current)) != int(shown_value):
+        normalized = current if current == "unlimited" else str(int(limits_view.editable_lane_count(current)))
+        shown = shown_value if shown_value == "unlimited" else str(int(shown_value))
+        if normalized != shown:
             raise BuildLimitChanged(current, time.time())
 
     def describe(current: str) -> str:
         # The journal calls this before it records a change, while it holds the lock.
         check_displayed(current)
+        if page is LanePage.MACHINES:
+            return (f"{tune.SUBJECT}{document}): {key} {current} -> {value}\n\n"
+                    "The user changed this setting on Machines.\n\n"
+                    f"User-Approved: Set the {key.removeprefix('lanes.')} lane limit to {value} on the Machines page")
         return (f"{tune.SUBJECT}{document}): {key} {current} -> {value}\n\n"
                 f"The user changed {key} on the Builds page.\n\n"
                 f"User-Approved: Save on the Builds page, {local_time}, {key} {current} to {value}")
@@ -187,8 +230,9 @@ def stage_build_limit(key: str, value: str, shown_value: str, local_time: str) -
 
 
 def publish_build_limit(key: str, value: str, shown_value: str,
-                        local_time: str) -> Saved | SaveFailed | BuildLimitChanged:
-    command = (*CONSOLE_TUNE, "--build-limit", "--", key, value, shown_value, local_time)
+                        local_time: str, *, page: LanePage = LanePage.BUILDS) -> Saved | SaveFailed | BuildLimitChanged:
+    source = ("--lane-page", page) if page is LanePage.MACHINES else ()
+    command = (*CONSOLE_TUNE, "--build-limit", *source, "--", key, value, shown_value, local_time)
     try:
         done = subprocess.run(command, capture_output=True, text=True, check=False)
     except OSError as error:
@@ -197,7 +241,7 @@ def publish_build_limit(key: str, value: str, shown_value: str,
         observed = done.stdout.split()
         if len(observed) == 2:
             try:
-                value = limits_view.editable_lane_count(observed[0])
+                value = observed[0] if observed[0] == "unlimited" else _lane_value(page, key, observed[0])
                 read_at = float(observed[1])
             except ValueError:
                 return SaveFailed("The journal did not report the current limit and read time.")
@@ -272,26 +316,26 @@ def main(arguments: list[str] | None = None) -> int:
 
 
 def build_limit_main(argv: list[str]) -> int:
-    """Publish a Builds limit on the machine that owns the journal."""
+    """Publish a lane limit on the machine that owns the journal."""
     parser = argparse.ArgumentParser(description=build_limit_main.__doc__)
     _ = parser.add_argument("--build-limit", action="store_true", required=True)
+    _ = parser.add_argument("--lane-page", type=LanePage, choices=tuple(LanePage), default=LanePage.BUILDS)
     _ = parser.add_argument("key")
     _ = parser.add_argument("value")
     _ = parser.add_argument("shown_value")
     _ = parser.add_argument("local_time")
     try:
         args = parser.parse_args(argv, namespace=BuildLimitArguments())
-        cells = limits_view.lane_settings(conf.read(limits_view.LANE_SETTINGS_DOCUMENT))
-        if not any(setting.key == args.key for rows in cells.values() for setting in rows.values()):
+        if args.key not in editable_lanes(conf.read(limits_view.LANE_SETTINGS_DOCUMENT), args.lane_page):
             raise conf.Unusable("The live limit is unavailable or this page cannot change it.")
-        for value in (args.value, args.shown_value):
-            _ = limits_view.editable_lane_count(value)
+        value = _lane_value(args.lane_page, args.key, args.value)
+        shown_value = _lane_value(args.lane_page, args.key, args.shown_value)
         if not args.local_time.strip() or len(args.local_time.splitlines()) != 1:
             raise conf.Unusable("The local time must fit on one line.")
         if platform.system() == "Darwin":
             return main_publish.forward("review_links/console_tune.py", argv, label="tune",
                                         ssh_program=os.environ.get("ZONE_SSH") or "ssh")
-        stage_build_limit(args.key, args.value, args.shown_value, args.local_time)
+        stage_build_limit(args.key, value, shown_value, args.local_time, page=args.lane_page)
         return BuildSaveExit.SAVED
     except BuildLimitChanged as conflict:
         print(conflict.value, conflict.read_at)
@@ -305,6 +349,7 @@ def build_limit_main(argv: list[str]) -> int:
 
 
 class BuildLimitArguments(argparse.Namespace):
+    lane_page: LanePage = LanePage.BUILDS
     key: str = ""
     value: str = ""
     shown_value: str = ""

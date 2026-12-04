@@ -2951,7 +2951,7 @@ class Deployment:
             template = ledger.mapping(cast(object, json.loads(source)))
             definitions = ledger.mapping(template['Parameters'])
             spending = read_settings(self.settings_path)
-            gpu_types = list(machines.listed('gpu', values, list_name='test_machines'))
+            gpu_types = list(machines.grant_types(machines.DeploymentGrant.GPU, values))
             wait_s = conf.read(self.settings_path).whole('stack_wait_timeout_s')
             print('plan guard: home gate stack and scaler credentials passed', flush=True)
             images = ledger.rows(api.call('describe-images', '--image-ids', settings.ami_id), 'Images')
@@ -3126,7 +3126,7 @@ class Deployment:
                 'security_group': outputs['GateSecurityGroup']}
             manifest: dict[str, object] = {
                 'deployment_id': deployment_id, 'revision': revision,
-                'instance_types': machines.listed('cpu', values),
+                'instance_types': machines.grant_types(machines.DeploymentGrant.STANDARD, values),
                 'gpu_instance_types': gpu_types,
                 'bucket': outputs['GateBucket'], 'artifact_prefix': 'artifacts/' + outputs['GateRoleId'] + ':',
                 'regions': [home],
@@ -3448,7 +3448,7 @@ def gate_parameters(settings: DeploymentSettings, values: conf.ConfigRead, parti
         'GateVpcs': ','.join([f'arn:{partition}:ec2:{settings.region}:{account}:vpc/{settings.vpc_id}',
                               *(f'arn:{partition}:ec2:{network.region}:{account}:vpc/{network.vpc}' for network in networks)]),
         'GateRegionImages': ','.join(f'arn:{partition}:ec2:{network.region}::image/{network.image}' for network in networks),
-        'GateInstanceTypes': ','.join(machines.listed('cpu', values)),
+        'GateInstanceTypes': ','.join(machines.grant_types(machines.DeploymentGrant.STANDARD, values)),
         'GateGpuInstanceTypes': ','.join(gpu_types),
         'GateGpuBucketArns': ','.join(bucket_arns),
         'GateGpuInputArns': ','.join(arn + '/' + GPU_TRIAL_REQUEST_PREFIX + '*' for arn in bucket_arns),

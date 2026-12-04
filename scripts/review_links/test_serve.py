@@ -1548,6 +1548,7 @@ addEventListener('DOMContentLoaded', async () => {
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_shared_dialog_opens_from_all_served_console_pages(self) -> None:
         from scripts.disks import disks_page
+        from scripts.review_links import machines_page as console_machines_page
         from scripts.review_links.test_new_item_dialog import DialogFixture, capture_dialogs
 
         owner = fixture_member("producer", name="console-owner")
@@ -1573,6 +1574,7 @@ addEventListener('DOMContentLoaded', async () => {
             "disks": f"/disks/{disks_page.PAGE_NAME}",
             "images": images.PAGE_PATH,
             "list": list_page.PAGE_PATH,
+            "machines": console_machines_page.PAGE_PATH,
             "placement_disk": placement_disk.PAGE_PATH,
             "rebuilds": f"/console/{change_page.REBUILDS_NAME}",
             "review": review_page.PAGE_PATH,
@@ -1603,6 +1605,7 @@ addEventListener('DOMContentLoaded', async () => {
         documents: dict[int, bytes] = {}
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(accounts_page, "render_with_facts", return_value=accounts_page.AccountsRender(document, 0, 0)),
+              patch.object(console_machines_page, "render", return_value=document),
               patch.object(change_browser, "render_rebuilds", return_value=document)):
             for index, (page, path) in enumerate(pages.items(), start=800):
                 with self.subTest(page=page):

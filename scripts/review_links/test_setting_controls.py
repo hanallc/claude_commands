@@ -328,10 +328,11 @@ class SettingControlsTests(unittest.TestCase):
         from scripts.disks.test_disks_page import SETTINGS as DISK_SETTINGS
         from scripts.lib import conf
         from scripts.lint.memory_test_support import write_config_fixture
-        from scripts.review_links import accounts_page, alerts_page, console, list_page
+        from scripts.review_links import accounts_page, alerts_page, console, list_page, machines_page
         from scripts.review_links import placement_disk, review_link, serve, settings_page
         from scripts.review_links.test_accounts_page import AccountsPageTests, sort_reading
         from scripts.review_links.test_alerts_page import AlertsPageTests
+        from scripts.review_links.test_machines_page import MachinesPageTests
         from scripts.review_links.test_serve import ReviewLinksServerTests
         from scripts.whoami import github_unlock
 
@@ -384,6 +385,12 @@ class SettingControlsTests(unittest.TestCase):
                 case.setUp()
                 return aws_page.publish(case.state, 1_000_000, aws_folder, settings_path=case.settings).read_bytes()
 
+        def render_machines() -> bytes:
+            case = MachinesPageTests()
+            with ExitStack() as stack:
+                _ = stack.callback(case.doCleanups)
+                return machines_page.render(case.fixture())
+
         def console_document(path: str) -> bytes:
             response = fixture.request(path)
             self.assertEqual(response.status, 200, response.body[:500])
@@ -393,6 +400,7 @@ class SettingControlsTests(unittest.TestCase):
         fixture_markers = {
             "placement_disk": b"<h1>Placement disk</h1>",
             "aws_machines": b'<script type="application/json" id="machines-model">',
+            "machines": b'<h1 class="page-title">Machines</h1>',
         }
         documents: list[tuple[str, str]] = []
         with (patch.object(review_link, "review_root", return_value=root),
@@ -408,13 +416,21 @@ class SettingControlsTests(unittest.TestCase):
                 accounts_page.PAGE_PATH: render_accounts,
                 alerts_page.PAGE_PATH: render_alerts,
                 list_page.PAGE_PATH: lambda: list_page.render(root, include_counts=False),
+                machines_page.PAGE_PATH: render_machines,
             }
             published = {"aws": aws_switches, "builds": build_switches, "disks": disk_switches}
-            routes = {path: identity for path, identity in serve.CONSOLE_DOCUMENTS.items() if identity != "machines"}
+            routes = dict(serve.CONSOLE_DOCUMENTS)
             routes["/console/"] = "console"
-            for page in fixture.server.console_pages():
-                if page.identity == "machines":
-                    continue
+            pages = fixture.server.console_pages()
+            settings = conf.read("console")
+            self.assertIn(
+                (console.ConsolePage("machines", "Machines", "server", "Machines", console.AvailablePage("/machines")),
+                 "51505394-82db-43d3-a528-136f4ee38d7a"),
+                [(page, settings.value(f"page.{page.identity}.owner", str, default="")) for page in pages],
+            )
+            identities = [page.identity for page in pages]
+            self.assertEqual(identities[identities.index("builds") + 1], "machines")
+            for page in pages:
                 with self.subTest(page=page.identity):
                     self.assertIsInstance(page.destination, console.AvailablePage)
                     routes[cast(console.AvailablePage, page.destination).path] = page.identity

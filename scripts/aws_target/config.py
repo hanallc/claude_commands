@@ -124,7 +124,7 @@ def gate_spot_policy(values: conf.ConfigRead) -> SpotPolicy:
 
 def trial_spot_policy(values: conf.ConfigRead) -> SpotPolicy:
     cap = values.value('cap.trial', machines.spot_cap, recover_invalid=False)
-    return SpotPolicy(machines.listed('gpu', values, list_name='test_machines'), cap)
+    return SpotPolicy(machines.grant_types(machines.DeploymentGrant.GPU, values), cap)
 
 
 def default_gate_types(values: conf.ConfigRead) -> tuple[str, ...]:

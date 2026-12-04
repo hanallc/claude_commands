@@ -2469,3 +2469,38 @@ A `HanaCommandAdmissionRefused` result prevents another attempt on the target fo
 A pinned call prints the refusal reason and exits with status 2.
 
 The `hana-aws` target handles check and clippy steps.
+
+## Machines page
+
+Open `/machines` in the console. The page shows AWS usage and local repository limits.
+It also shows the `machines` and `test_machines` lists.
+
+- Merge runs use `build_targets.conf:lanes.claude-aws.claude_commands` and
+  `cap.claude-aws.claude_commands`. The switch uses `enabled.claude-aws`.
+- Both AWS Hana rows edit `build_targets.conf:lanes.hana-gpu.hana`.
+  GPU tests also use `lanes.hana-gpu.hana.gpu_tests`.
+  The caps use `cap.hana-gpu.hana` and `cap.hana-gpu.hana.gpu_tests`.
+  The switches use `enabled.hana-aws` and `enabled.hana-gpu`.
+- The natedev controls use `build_targets.conf:lanes.natedev.<repository>` and
+  `lanes.natedev.hana.gpu_tests`. The natedev switch writes `enabled.natedev`.
+  The `targets` setting defines placement order.
+  The Mac columns read `lanes.mac.<repository>` and `lanes.mac-linux.<repository>`.
+  Their switches use `enabled.mac` and `enabled.mac-linux`.
+  A lane value of `0` stops new work on that lane. The value `unlimited` permits any count.
+- The lists use `scripts/aws_target/machines.py` to read and write the ordered rows.
+  Caps, lanes, switches, and list changes use the settings journal.
+  Remove requires at least two rows. Use the switch to disable the last row.
+  Each row uses the lowest current price in `spot-prices.json` from the configured Spot regions.
+  The subtitle shows the latest read time for those prices.
+- The search reads `instance_catalog.json` in the AWS target state directory.
+  At most once every 24 hours, the search requests EC2 instance details and home region offerings.
+  A failed refresh keeps the prior rows and shows a warning.
+- The deploy reads `cloud_gate.conf:machines` and `cloud_gate.conf:test_machines`.
+  In `gate-deployment.json`, `instance_types` grants enabled CPU types from both lists.
+  The `gpu_instance_types` field grants enabled GPU types from `test_machines`.
+  A GPU in `machines` shows **machines accepts only CPU types.**
+  An existing CPU in `test_machines` shows **test_machines accepts only GPU types.**
+  You can switch that CPU off if it has its grant.
+  A type in the correct list without its grant shows **Needs deploy** with its switch disabled.
+  Adding that type uses the New item route to create a Task for bob.
+  `deploy_items.json` stores its draft ID and List number for retries.

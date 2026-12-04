@@ -42,6 +42,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.mac_test import mac_test
+from scripts.review_links import machines_page
 from scripts.build_targets import target_config
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -4787,14 +4788,39 @@ sys.exit(7)
     def test_gate_setup_grants_the_test_machines_in_list_order(self) -> None:
         subject, commands = self.gate_fixture()
         self.configure_gate(
-            'regions=us-east-2\ntest_machines=g6.2xlarge gpu 8, g4dn.2xlarge gpu 8, g4dn.xlarge gpu 4')
-        self.assertTrue(subject.gate_up(approve_resources=True))
-        arguments = next(args for args in commands if 'create-change-set' in args)
-        parameters = ledger.rows({'rows': cast(object, json.loads(arguments[arguments.index('--parameters') + 1]))}, 'rows')
-        applied = next(row['ParameterValue'] for row in parameters if row['ParameterKey'] == 'GateGpuInstanceTypes')
-        expected = ['g6.2xlarge', 'g4dn.2xlarge', 'g4dn.xlarge']
-        self.assertEqual(applied, ','.join(expected))
-        self.assertEqual(remote.read_record(self.state / 'gate-deployment.json')['gpu_instance_types'], expected)
+            'regions=us-east-2\n'
+            + 'machines=m7a.8xlarge cpu 32, g4dn.4xlarge gpu 16, c7a.2xlarge cpu 8 off, '
+            + 'c7a.4xlarge cpu 16, g6.xlarge gpu 4 off\n'
+            + 'test_machines=g6.2xlarge gpu 8, m7a.2xlarge cpu 8, g4dn.2xlarge gpu 8, g4dn.xlarge gpu 4, '
+            + 'm7a.xlarge cpu 4 off, g6.4xlarge gpu 16 off')
+        standard, gpu = machines.DeploymentGrant.STANDARD, machines.DeploymentGrant.GPU
+        changed = {
+            standard: machines.MachineSelection('cpu', frozenset(('test_machines',))),
+            gpu: machines.MachineSelection('gpu', frozenset(('machines',))),
+        }
+        for selectors, cpus, gpus in (
+            (machines.GRANT_SELECTIONS, ['m7a.8xlarge', 'c7a.4xlarge', 'm7a.2xlarge'],
+             ['g6.2xlarge', 'g4dn.2xlarge', 'g4dn.xlarge']),
+            (changed, ['m7a.2xlarge'], ['g4dn.4xlarge']),
+        ):
+            with self.subTest(selectors=selectors), mock.patch.dict(machines.GRANT_SELECTIONS, selectors):
+                commands.clear()
+                self.assertTrue(subject.gate_up(approve_resources=True))
+                arguments = next(args for args in commands if 'create-change-set' in args)
+                raw = cast(object, json.loads(arguments[arguments.index('--parameters') + 1]))
+                parameters = {ledger.text(row, 'ParameterKey'): row['ParameterValue']
+                              for row in ledger.rows({'rows': raw}, 'rows') if 'ParameterValue' in row}
+                manifest = remote.read_record(self.state / 'gate-deployment.json')
+                for field, parameter, expected in (
+                    (standard, 'GateInstanceTypes', cpus), (gpu, 'GateGpuInstanceTypes', gpus),
+                ):
+                    self.assertEqual(parameters[parameter], ','.join(expected))
+                    self.assertEqual(manifest[field], expected)
+                grants = machines_page.assigned_grants(self.state)
+                for key, rows in machines_page.read_machine_lists().items():
+                    for row in rows:
+                        with self.subTest(list_name=key, type=row.name):
+                            self.assertEqual(machines_page.has_grant(grants, key, row), row.name in (*cpus, *gpus))
 
     def test_interrupted_gate_setup_removes_the_previous_pass_before_regional_preparation(self) -> None:
         subject, _commands = self.gate_fixture()
