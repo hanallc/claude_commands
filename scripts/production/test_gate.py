@@ -1488,6 +1488,7 @@ gate.run_gate_suites = fail_suites
         inherited_run.mkdir(parents=True)
         deep_tmpdir = gate_root / "gate-invocation-abcdefghijklmnopqrstuvwxyz"
         deep_tmpdir.mkdir()
+        caller_state = str(self.root / "caller-state")
         for flag in ("--tests-only", "--affected"):
             for inherited in (gate_root, inherited_run, deep_tmpdir):
                 with self.subTest(mode=flag, inherited=inherited):
@@ -1495,10 +1496,12 @@ gate.run_gate_suites = fail_suites
                     job_folders: list[Path] = []
 
                     def prepare_module(root: Path, environment: dict[str, str]) -> dict[str, str]:
+                        self.assertEqual(environment["XDG_STATE_HOME"], caller_state)
                         job_folders.append(root)
                         return prepare(root, environment)
 
-                    environment = {"TMPDIR": str(inherited), "BUILDLOG_PREPARED_COPY": str(self.checkout)}
+                    environment = {"TMPDIR": str(inherited), "XDG_STATE_HOME": caller_state,
+                                   "BUILDLOG_PREPARED_COPY": str(self.checkout)}
                     with (mock.patch.dict(self.environment, environment),
                           mock.patch.object(copies, "take_prepared_gate_handoff", return_value=flag == "--affected"),
                           mock.patch.object(gate, "test_module_environment", side_effect=prepare_module)):
