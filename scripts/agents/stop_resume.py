@@ -3214,10 +3214,15 @@ def _is_request(current: moves.LatestMoveRequest | moves.NoLatestMoveRequest, re
     return isinstance(current, moves.LatestMoveRequest) and current.request_id == request_id
 
 
+def _retry_batch_arguments(reference: str, destination: str | moves.FollowGroupAccount) -> list[str]:
+    return _with_options(moves.batch_move_arguments(reference, destination, user_command=True), "--why", _MOVE_RETRY_REASON)
+
+
 def _move_lock_command(batch: MoveBatch, identity: str, target: str) -> str:
-    # The child of a user command removes its claim at the limit, so a retry finds nothing; it gives the batch command.
     if isinstance(batch.origin, NewMoveRequest) or (batch.user_command and isinstance(batch.origin, DetachedMoveRequest)):
         destination = batch.intent if isinstance(batch.intent, moves.FollowGroupAccount) else target
+        if batch.retrying:
+            return f"{moves.MOVE_COMMAND} {shlex.join(_retry_batch_arguments(identity, destination))}"
         return moves.batch_move_command(identity, destination, user_command=batch.user_command)
     return moves.RETRY_COMMAND
 
@@ -3233,7 +3238,8 @@ def _claim_with_saved_source(batch: MoveBatch, claim: moves.LatestMoveRequest,
                              current: moves.LatestMoveRequest | moves.NoLatestMoveRequest) -> moves.LatestMoveRequest:
     if isinstance(current, moves.LatestMoveRequest) and (
             current.request_id == claim.request_id or isinstance(batch.origin, moves.PendingMoveRequest)
-            or (batch.retrying and current.target == claim.target)):
+            or (batch.user_command and current.target == claim.target
+                and current.explicit_group_scope == claim.explicit_group_scope)):
         return replace(claim, source_account=current.source_account)
     return claim
 
@@ -3298,7 +3304,7 @@ class RowHeld:
 
 
 def _hold_row(session: str, member: ResolvedMoveMember, identity: str, target: str, reason: str, holder: str,
-              blocker: SlotLockHolder | RestartRowHolder | QueueClaim | UnprovedRowHolder
+              blocker: SlotLockHolder | RestartRowHolder | QueueClaim | UnprovedRowHolder, *, row_locked: bool = False
               ) -> RowHeld | moves.MoveSuperseded | moves.MoveStoppedByUser:
     """Claim a held row when the older hand move has finished."""
     batch = _move_batch.get()
@@ -3322,6 +3328,12 @@ def _hold_row(session: str, member: ResolvedMoveMember, identity: str, target: s
                 return moves.MoveSuperseded(identity)
             if _newer_mac_request(batch, identity, current):
                 return moves.MoveSuperseded(identity)
+            if (not row_locked and isinstance(current, moves.LatestMoveRequest)
+                    and current.request_id != claim.request_id
+                    and (current.target == claim.target or isinstance(retry, moves.PendingMoveRequest))):
+                # Keep the saved scope until this move takes the row.
+                # The hand queue transfers the place to a child.
+                return held
             name = retry.member.name if isinstance(retry, moves.PendingMoveRequest) else member.name
             moves.write_latest_request(identity, _claim_with_saved_source(batch, claim, current), name=name)
         batch.claimed.add(identity)
@@ -3353,17 +3365,16 @@ def _restart_held_row(session: str, member: ResolvedMoveMember, identity: str, t
 
 
 def _end_user_claims(held: Mapping[str, RowHeld]) -> None:
-    """End each claim of a user command when the command ends, also when its process lives on.
+    """End each claim when the user command ends.
 
-    The command removes the claim of a row that it never took, so that no other path replays it.
-    A retry keeps that request, because it replaced the pending move.
-    Any other request that the command leaves stays for a retry as a plain request.
+    Remove a new request if the command did not take its row.
+    Clear the owner of every other request so that the user can retry it.
     """
     batch = _move_batch.get()
     untaken = {row.identity for row in held.values()}
     for identity in sorted(batch.claimed):
         try:
-            if identity in untaken and not isinstance(batch.origin, moves.PendingMoveRequest):
+            if identity in untaken:
                 moves.remove_latest_request(identity, batch.request_id)
             else:
                 _ = moves.set_claim_owner(identity, batch.request_id, None)
@@ -3458,7 +3469,7 @@ def _lock_move_row(session: str, target: str, cleanup: ExitStack, admitted: Mapp
                                f"pid {earlier.pid}: hand move", QueueClaim())
             if isinstance(detached, DetachedMoveRequest) and not _owns_detached_request(identity, detached.request_id):
                 claim_result = _hold_row(session, member, identity, target, "the hand move claim is pending", "",
-                                         QueueClaim())
+                                         QueueClaim(), row_locked=True)
                 if not isinstance(claim_result, RowHeld) or identity not in batch.claimed:
                     lock.close()
                     return claim_result
@@ -3944,7 +3955,8 @@ def _claim_move_request(row: LockedMoveRow, batch: MoveBatch, target: str, *, ne
             current = moves.read_latest_request(row.identity)
             retry = batch.origin
             if not new:
-                superseded = current != claim
+                superseded = (current != claim or
+                              (not batch.user_command and moves.hand_move_ahead(row.identity, batch.request_id) is not None))
             elif row.identity in batch.claimed:
                 superseded = not _is_request(current, batch.request_id)
             elif not batch.user_command:
@@ -4508,11 +4520,11 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
 
         units = {session: DeferredUnitMoveFailure(admitted_record.qualified_name(row)) for session, plan in plans.items()
                  if (row := plan.member.staff_row(admitted_record)) is not None and row.kind == "unit"}
-        requests = {attempt.target.identity: attempt.request for attempt in attempts.values()}
 
-        def resume_stopped(identity: str, reporting: ReportMoveFailureNow | DeferredUnitMoveFailure
+        def resume_stopped(identity: str, attempt: MoveStopAttempt,
+                           reporting: ReportMoveFailureNow | DeferredUnitMoveFailure
                            ) -> ResumeResult | MoveTargetNotReached:
-            request = requests.get(identity, MoveRequestNotRecorded())
+            request = attempt.request
             source = "" if isinstance(request, MoveRequestNotRecorded) else request["from"]
             row = admitted_record.by_current_session(identity)
             move = MoveResume(source if isinstance(source, str) and not batch.retrying else "")
@@ -4521,8 +4533,11 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                 if isinstance(current, moves.LatestMoveRequest) and current.request_id == batch.request_id:
                     if current.source_account:
                         move.source_account = current.source_account
-                    elif move.source_account and not moves.record_move_source(identity, batch.request_id, move.source_account):
-                        raise MoveRequestRefused("another request owns the move")
+                    else:
+                        if batch.retrying and isinstance(attempt.target.source, LiveMoveSource):
+                            move.source_account = attempt.target.source.session.account
+                        if move.source_account and not moves.record_move_source(identity, batch.request_id, move.source_account):
+                            raise MoveRequestRefused("another request owns the move")
             token = _move_failure_reporting.set(reporting)
             move_token = _move_resume.set(move)
             try:
@@ -4532,7 +4547,8 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                 _move_resume.reset(move_token)
                 _move_failure_reporting.reset(token)
 
-        resumes = {pool.submit(resume_stopped, result.session_id, units.get(selected[index], _REPORT_MOVE_FAILURE_NOW)):
+        resumes = {pool.submit(resume_stopped, result.session_id, attempts[selected[index]],
+                               units.get(selected[index], _REPORT_MOVE_FAILURE_NOW)):
                    (index, result.session_id)
                    for index, result in enumerate(stopped) if isinstance(result, (Stopped, NotRunning))}
         down: list[ResumePending] = []
@@ -4618,8 +4634,7 @@ def start_console_retry(batch_id: str, reference: str) -> ConsoleRetryStarted | 
                     return ConsoleRetryRefused(reason)
             raise
         return ConsoleRetryStarted()
-    command = _with_options(moves.batch_move_arguments(reference, target, user_command=True), "--why", _MOVE_RETRY_REASON)
-    _ = _detach(command, "move",
+    _ = _detach(_retry_batch_arguments(reference, target), "move",
                 initiator=moves.MoveInitiator.CONSOLE)
     return ConsoleRetryStarted()
 
