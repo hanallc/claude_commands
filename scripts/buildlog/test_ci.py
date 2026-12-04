@@ -18,6 +18,11 @@ from scripts.buildlog import ci, store
 from scripts.buildlog.test_index import point_root_at
 
 
+RUNNER_LOST = ("The self-hosted runner lost communication with the server. Verify the machine is running and has "
+               + "a healthy network connection. Anything in your workflow that terminates the runner process, "
+               + "starves it for CPU/Memory, or blocks its network access can cause this error.")
+
+
 class CiPollTests(unittest.TestCase):
     root: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     gh_calls: int = 0
@@ -28,7 +33,10 @@ class CiPollTests(unittest.TestCase):
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
         self.gh_routes: dict[str, object] = {}
+        self.gh_failures: dict[str, str] = {}
+        self.gh_paths: list[str] = []
         self.reruns: list[list[str]] = []
+        self.refuse_cold_rerun: bool = False
 
     @override
     def setUp(self) -> None:
@@ -48,16 +56,40 @@ class CiPollTests(unittest.TestCase):
         self.assertEqual(options["stdin"], subprocess.DEVNULL)
         if args[:4] == ["gh", "api", "-X", "GET"]:
             self.gh_calls += 1
+            self.gh_paths.append(args[4])
             if self.gh_error is not None:
                 return subprocess.CompletedProcess(args, 1, "", self.gh_error)
+            if args[4] in self.gh_failures:
+                return subprocess.CompletedProcess(args, 1, "", self.gh_failures[args[4]])
             response = self.gh_routes[args[4]] if self.gh_routes else self.gh_response
             return subprocess.CompletedProcess(args, 0, json.dumps(response), "")
         self.assertEqual(args[:3], ["gh", "run", "rerun"])
         self.reruns.append(args)
+        if self.refuse_cold_rerun:
+            self.refuse_cold_rerun = False
+            self.warm_code = 1
+            return subprocess.CompletedProcess(args, 1, "", "To get started with GitHub CLI, please run: gh auth login")
         return subprocess.CompletedProcess(args, 0, "", "")
 
     def stamp(self) -> dict[str, object]:
         return cast(dict[str, object], json.loads((self.root / "ci" / "polled.json").read_text()))
+
+    def runner_loss_run(self, repo: str, run_id: int) -> dict[str, object]:
+        path = f"repos/{repo}/actions/runs/{run_id}"
+        stamp = store.utc_iso(time.time())
+        run: dict[str, object] = {"id": run_id, "run_attempt": 1, "status": "completed", "conclusion": "failure",
+                                  "updated_at": stamp}
+        self.gh_routes[path] = run
+        self.gh_routes[f"{path}/attempts/1/jobs"] = {"jobs": [
+            {"id": run_id, "name": "macOS: Compile and Test", "runner_name": "hana-macos",
+             "status": "completed", "conclusion": "failure", "completed_at": stamp}]}
+        self.gh_routes[f"repos/{repo}/check-runs/{run_id}/annotations"] = [
+            {"annotation_level": "failure", "message": RUNNER_LOST}]
+        return run
+
+    def rerun_records(self) -> list[dict[str, object]]:
+        return [row for path in (self.root / "ci").glob("*.jsonl")
+                for row in store.streamed_rows(path) if row["kind"] == "ci_rerun"]
 
     def test_complete_poll_records_utc_time_and_completion(self) -> None:
         self.assertEqual(ci.ci(), 0)
@@ -110,9 +142,6 @@ class CiPollTests(unittest.TestCase):
         earlier = {**active, "run_attempt": 1, "status": "completed", "conclusion": "success",
                    "name": "CI", "event": "push", "head_branch": "main", "head_sha": "source",
                    "run_started_at": stamp, "updated_at": stamp, "html_url": "https://example.test/run"}
-        runner_lost = ("The self-hosted runner lost communication with the server. Verify the machine is running and has "
-                       + "a healthy network connection. Anything in your workflow that terminates the runner process, "
-                       + "starves it for CPU/Memory, or blocks its network access can cause this error.")
         cut_step = {"name": "Run the macOS-gated tests", "started_at": stamp, "status": "in_progress",
                     "conclusion": None, "completed_at": None}
         mac_job_id = 144414973347
@@ -135,7 +164,7 @@ class CiPollTests(unittest.TestCase):
                 self.gh_routes[path] = run
                 self.gh_routes[f"{path}/attempts/{attempt}/jobs"] = {"jobs": [{**mac_job, "id": job_id}]}
                 self.gh_routes[f"repos/{repo}/check-runs/{job_id}/annotations"] = [
-                    {"annotation_level": "failure", "message": runner_lost}]
+                    {"annotation_level": "failure", "message": RUNNER_LOST}]
                 ci.check_runner_losses()
                 expected_commands = [command]
                 if current_run != run_id:
@@ -147,11 +176,60 @@ class CiPollTests(unittest.TestCase):
                 self.assertEqual((row["repo"], row["run_id"], row["attempt"], row["outcome"]),
                                  (repo, current_run, attempt, expected))
                 self.assertEqual(row["jobs"], [{"job_id": job_id, "name": mac_job["name"]}])
-                self.assertIn(cast(str, row["reason"]), runner_lost)
+                self.assertIn(cast(str, row["reason"]), RUNNER_LOST)
 
         checked = self.gh_calls
         ci.check_runner_losses()
         self.assertEqual(self.gh_calls - checked, 1)
+
+        with self.subTest(finding="F002"):
+            self.check_rerun_target_change(repo, run_id + 2)
+        with self.subTest(finding="F005"):
+            self.check_rerun_log_after_stop(repo, run_id + 4)
+
+    def check_rerun_target_change(self, repo: str, run_id: int) -> None:
+        runs = f"repos/{repo}/actions/runs"
+        prior_requests = list(self.reruns)
+        run = self.runner_loss_run(repo, run_id)
+        self.gh_routes[runs] = {"workflow_runs": [run]}
+        path = f"{runs}/{run_id}"
+        self.gh_routes[path] = {**run, "run_attempt": 2}
+        ci.check_runner_losses()
+        self.assertEqual(self.reruns, prior_requests, "The request reached an unchecked attempt")
+
+        # A later eligible attempt must still be able to request a rerun.
+        next_run = cast(dict[str, object], self.gh_routes[path])
+        self.gh_routes[runs] = {"workflow_runs": [next_run]}
+        self.gh_routes[f"{path}/attempts/2/jobs"] = self.gh_routes[f"{path}/attempts/1/jobs"]
+        ci.check_runner_losses()
+        self.assertEqual(self.reruns, [*prior_requests, ["gh", "run", "rerun", str(run_id), "--failed", "--repo", repo]])
+
+    def check_rerun_log_after_stop(self, repo: str, first_run: int) -> None:
+        runs = f"repos/{repo}/actions/runs"
+        append_line = store.append_line
+        for run_id, append_completed in ((first_run, False), (first_run + 1, True)):
+            with self.subTest(append_completed=append_completed):
+                self.gh_routes[runs] = {"workflow_runs": [self.runner_loss_run(repo, run_id)]}
+                prior_requests = list(self.reruns)
+                prior_rows = self.rerun_records()
+
+                def stop_at_log(path: Path, record: object) -> None:
+                    if append_completed:
+                        append_line(path, record)
+                    raise OSError("Fixture stopped at the log append")
+
+                with mock.patch.object(store, "append_line", new=stop_at_log):
+                    with self.assertRaisesRegex(OSError, "Fixture stopped at the log append"):
+                        ci.check_runner_losses()
+                expected = [*prior_requests, ["gh", "run", "rerun", str(run_id), "--failed", "--repo", repo]]
+                self.assertEqual(self.reruns, expected)
+                self.gh_routes[runs] = {"workflow_runs": []}
+                ci.check_runner_losses()
+                ci.check_runner_losses()
+                events = self.rerun_records()[len(prior_rows):]
+                self.assertEqual([(row["run_id"], row["attempt"], row["outcome"]) for row in events],
+                                 [(run_id, 1, "requested" if append_completed else "unconfirmed")])
+                self.assertEqual(self.reruns, expected)
 
     def test_minute_ignores_other_failures_and_retries_cold_credentials(self) -> None:
         repo = "hanallc/hana"
@@ -190,6 +268,77 @@ class CiPollTests(unittest.TestCase):
         self.assertEqual(self.reruns, [])
         self.assertFalse(any(row["kind"] == "ci_rerun" for path in (self.root / "ci").glob("*.jsonl")
                              for row in store.streamed_rows(path)))
+
+        with self.subTest(finding="F003", case="rejected"):
+            self.gh_paths.clear()
+            ci.check_runner_losses()
+            self.assertEqual(self.gh_paths, [runs])
+
+        with self.subTest(finding="F003", case="retry after GitHub error"):
+            # A run that leaves the listing loses its verdict.
+            self.gh_routes[runs] = {"workflow_runs": []}
+            ci.check_runner_losses()
+            annotations = f"repos/{repo}/check-runs/4/annotations"
+            self.gh_routes[runs] = {"workflow_runs": [completed[3]]}
+            self.gh_failures[annotations] = "Fixture GitHub API error"
+            self.gh_paths.clear()
+            ci.check_runner_losses()
+            self.assertIn(annotations, self.gh_paths)
+            del self.gh_failures[annotations]
+            self.gh_paths.clear()
+            ci.check_runner_losses()
+            self.assertIn(annotations, self.gh_paths)
+            self.assertEqual(self.reruns, [])
+
+        with self.subTest(finding="F006"):
+            self.gh_routes[runs] = {"workflow_runs": [self.runner_loss_run(repo, 6)]}
+            self.refuse_cold_rerun = True
+            ci.check_runner_losses()
+            self.assertEqual(len(self.reruns), 1)
+            self.assertEqual(self.rerun_records(), [])
+            self.warm_code = 0
+            ci.check_runner_losses()
+            ci.check_runner_losses()
+            command = ["gh", "run", "rerun", "6", "--failed", "--repo", repo]
+            self.assertEqual(self.reruns, [command, command])
+            self.assertEqual([(row["run_id"], row["outcome"]) for row in self.rerun_records()], [(6, "requested")])
+
+    def test_minute_budget_stops_a_slow_pass_and_retries_unchecked_attempts(self) -> None:
+        repo = "hanallc/hana"
+        runs = f"repos/{repo}/actions/runs"
+        self.gh_routes[runs] = {"workflow_runs": [self.runner_loss_run(repo, 2), self.runner_loss_run(repo, 1)]}
+        newest_jobs = f"{runs}/2/attempts/1/jobs"
+        older_jobs = f"{runs}/1/attempts/1/jobs"
+        elapsed = 0.0
+        delay = True
+        timeouts: list[float] = []
+
+        def clock() -> float:
+            return elapsed
+
+        def slow_github(args: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            nonlocal elapsed
+            if args[:4] == ["gh", "api", "-X", "GET"]:
+                if args[4] == runs:
+                    elapsed += 1
+                elif args[4] == newest_jobs and delay:
+                    timeout = cast(float, options["timeout"])
+                    timeouts.append(timeout)
+                    elapsed += timeout
+                    raise subprocess.TimeoutExpired(args, timeout)
+            return self.fake_run(args, **options)
+
+        with (mock.patch.object(time, "monotonic", new=clock),
+              mock.patch.object(subprocess, "run", new=slow_github)):
+            ci.check_runner_losses()
+            self.assertEqual(self.gh_paths, [runs])
+            self.assertEqual(timeouts, [19])
+            self.assertEqual(self.reruns, [])
+            delay = False
+            ci.check_runner_losses()
+        self.assertLess(self.gh_paths.index(newest_jobs), self.gh_paths.index(older_jobs))
+        self.assertEqual(self.reruns, [["gh", "run", "rerun", str(run_id), "--failed", "--repo", repo]
+                                      for run_id in (2, 1)])
 
 
 if __name__ == "__main__":

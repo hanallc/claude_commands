@@ -26,12 +26,12 @@ import json
 import os
 import subprocess
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import NotRequired, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 
 from scripts.buildlog import store
 from scripts.lib.atomic_file import write_locked_atomic
@@ -43,6 +43,7 @@ STOP_AGE_S = 3 * 24 * 3600
 GH_TIMEOUT_S = 60
 STATE_NAME = "ci_state.json"
 _RERUN_SECONDS = 5 * 60
+_RERUN_PASS_SECONDS = 20
 _RECENT_RUN_SECONDS = 30 * 60
 _RECENT_RUN_LIMIT = 20
 _RUNNER_LOST = "The self-hosted runner lost communication with the server."
@@ -100,9 +101,25 @@ class RepoState(TypedDict):
     backfill_complete: bool
 
 
+class _RerunJob(TypedDict):
+    job_id: int
+    name: str
+
+
+class _RerunEvidence(TypedDict):
+    attempt: int
+    jobs: list[_RerunJob]
+    at: float
+
+
+_AttemptVerdict = Literal["rejected", "requested"]
+
+
 class _RepoRecovery(TypedDict):
     # Each value is the last attempt with a saved request or a logged loss.
     requested: dict[str, int]
+    verdicts: NotRequired[dict[str, dict[str, _AttemptVerdict]]]
+    unwritten: NotRequired[dict[str, _RerunEvidence]]
 
 
 class _JobAnnotation(TypedDict):
@@ -133,19 +150,27 @@ class GhError(Exception):
 
 
 def warm() -> bool:
+    return _credentials_warm(30)
+
+
+def _credentials_warm(timeout: float) -> bool:
     try:
-        result = subprocess.run(["github-warm-status"], capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+        result = subprocess.run(["github-warm-status"], capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return False
     return result.returncode == 0
 
 
 def gh_get(path: str, fields: dict[str, str]) -> object:
+    return _gh_get(path, fields, GH_TIMEOUT_S)
+
+
+def _gh_get(path: str, fields: dict[str, str], timeout: float) -> object:
     args = ["gh", "api", "-X", "GET", path]
     for name, value in fields.items():
         args += ["-f", f"{name}={value}"]
     try:
-        result = subprocess.run(args, capture_output=True, text=True, timeout=GH_TIMEOUT_S, stdin=subprocess.DEVNULL,
+        result = subprocess.run(args, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
                                 env={**os.environ, "GH_PROMPT_DISABLED": "1"})
     except (OSError, subprocess.SubprocessError) as error:
         raise GhError(f"gh api {path}: {error}") from error
@@ -232,6 +257,18 @@ def epoch(stamp: str) -> float:
     return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
 
 
+def _attempt_jobs(repo: str, run_id: int, attempt: int, get: Callable[[str, dict[str, str]], object]) -> list[GhJob]:
+    jobs: list[GhJob] = []
+    page = 1
+    while True:
+        data = cast(GhJobs, get(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs",
+                                {"per_page": str(PER_PAGE), "page": str(page)}))
+        jobs += data["jobs"]
+        if len(data["jobs"]) < PER_PAGE or len(jobs) >= data["total_count"]:
+            return jobs
+        page += 1
+
+
 class Poll:
     """One poll of one repo, counting its requests against REQUEST_CAP."""
 
@@ -246,21 +283,11 @@ class Poll:
         return self.requests >= REQUEST_CAP
 
     def jobs_of(self, run_id: int, attempt: int) -> list[GhJob]:
-        jobs: list[GhJob] = []
-        page = 1
-        while True:
+        def counted_get(path: str, fields: dict[str, str]) -> object:
             self.requests += 1
-            data = cast(
-                GhJobs,
-                gh_get(
-                    f"repos/{self.repo}/actions/runs/{run_id}/attempts/{attempt}/jobs",
-                    {"per_page": str(PER_PAGE), "page": str(page)},
-                ),
-            )
-            jobs += data["jobs"]
-            if len(data["jobs"]) < PER_PAGE or len(jobs) >= data["total_count"]:
-                return jobs
-            page += 1
+            return gh_get(path, fields)
+
+        return _attempt_jobs(self.repo, run_id, attempt, counted_get)
 
     def write(self, run: GhRun, attempt: int) -> None:
         if attempt != run["run_attempt"]:
@@ -370,98 +397,189 @@ def _locked_recovery(path: Path) -> Generator[dict[str, _RepoRecovery]]:
         yield state
 
 
-def _runner_loss(repo: str, job: GhJob) -> bool:
+class _BudgetExhausted(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class _RerunBudget:
+    deadline: float
+
+    def timeout(self) -> float:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise _BudgetExhausted
+        return min(GH_TIMEOUT_S, remaining)
+
+    def get(self, path: str, fields: dict[str, str]) -> object:
+        return _gh_get(path, fields, self.timeout())
+
+    def warm(self) -> bool:
+        return _credentials_warm(self.timeout())
+
+
+def _runner_loss(repo: str, job: GhJob, budget: _RerunBudget) -> bool:
     if not job["runner_name"] or any(step["conclusion"] is not None and step["conclusion"] not in _SAFE_CONCLUSIONS
                                      for step in job.get("steps", [])):
         return False
-    annotations = cast(list[_JobAnnotation], gh_get(
+    annotations = cast(list[_JobAnnotation], budget.get(
         f"repos/{repo}/check-runs/{job['id']}/annotations", {"per_page": str(PER_PAGE)}))
     failures = [item["message"] for item in annotations if item["annotation_level"] == "failure"]
     # A full page cannot prove that the remaining annotations contain no other failure.
     return bool(failures) and len(annotations) < PER_PAGE and all(message.startswith(_RUNNER_LOST) for message in failures)
 
 
-def _request_rerun(repo: str, run_id: int) -> subprocess.CompletedProcess[str]:
+def _request_rerun(repo: str, run_id: int, timeout: float) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["gh", "run", "rerun", str(run_id), "--failed", "--repo", repo],
-                          timeout=GH_TIMEOUT_S, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          timeout=timeout, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                           env={**os.environ, "GH_PROMPT_DISABLED": "1"})
 
 
-def _log_rerun(repo: str, run: GhRun, jobs: list[GhJob], outcome: str) -> None:
-    at = time.time()
-    store.append_line(store.root() / store.CI_DIR / f"{store.month(at)}.jsonl", {
-        "kind": "ci_rerun", "v": 1, "at": store.utc_iso(at), "repo": repo, "run_id": run["id"],
-        "attempt": run["run_attempt"], "jobs": [{"job_id": job["id"], "name": job["name"]} for job in jobs],
+def _rerun_evidence(attempt: int, jobs: list[GhJob]) -> _RerunEvidence:
+    return {"attempt": attempt, "at": time.time(),
+            "jobs": [{"job_id": job["id"], "name": job["name"]} for job in jobs]}
+
+
+def _rerun_log(evidence: _RerunEvidence) -> Path:
+    return store.root() / store.CI_DIR / f"{store.month(evidence['at'])}.jsonl"
+
+
+def _log_rerun(repo: str, run_id: int, evidence: _RerunEvidence, outcome: str) -> None:
+    store.append_line(_rerun_log(evidence), {
+        "kind": "ci_rerun", "v": 1, "at": store.utc_iso(evidence["at"]), "repo": repo,
+        "run_id": run_id, "attempt": evidence["attempt"], "jobs": evidence["jobs"],
         "reason": _RUNNER_LOST, "outcome": outcome,
     })
 
 
-def _recover_run(poll: Poll, run: GhRun, state: dict[str, _RepoRecovery], path: Path) -> None:
+def _restore_rerun_logs(state: dict[str, _RepoRecovery], path: Path) -> None:
+    for repo, recovery in state.items():
+        unwritten = recovery.get("unwritten", {})
+        if not unwritten:
+            continue
+        for key, evidence in unwritten.items():
+            run_id = int(key)
+            # A stop after the append can leave the request marked as unwritten.
+            if not any(row.get("kind") == "ci_rerun" and row.get("repo") == repo and row.get("run_id") == run_id
+                       and row.get("attempt") == evidence["attempt"] for row in store.streamed_rows(_rerun_log(evidence))):
+                _log_rerun(repo, run_id, evidence, "unconfirmed")
+        unwritten.clear()
+        write_locked_atomic(path, json.dumps(state))
+
+
+def _submit_rerun(repo: str, run_id: int, evidence: _RerunEvidence, budget: _RerunBudget,
+                  state: dict[str, _RepoRecovery], path: Path) -> None:
+    key = str(run_id)
+    recovery = state[repo]
+    requested = recovery["requested"]
+    unwritten = recovery.setdefault("unwritten", {})
+    requested[key] = evidence["attempt"]
+    unwritten[key] = evidence
+    write_locked_atomic(path, json.dumps(state))
+    try:
+        timeout = budget.timeout()
+    except _BudgetExhausted:
+        del requested[key]
+        del unwritten[key]
+        write_locked_atomic(path, json.dumps(state))
+        raise
+    outcome = "unconfirmed"
+    try:
+        result = _request_rerun(repo, run_id, timeout)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"buildlog ci rerun: {repo}/{run_id}: {error}")
+    else:
+        if result.returncode == 0:
+            outcome = "requested"
+        elif "gh auth login" in result.stderr and not budget.warm():
+            del requested[key]
+            del unwritten[key]
+            write_locked_atomic(path, json.dumps(state))
+            return
+        else:
+            print(f"buildlog ci rerun: {repo}/{run_id}: {result.stderr.strip()}")
+    _log_rerun(repo, run_id, evidence, outcome)
+    del unwritten[key]
+    if outcome == "requested":
+        recovery.setdefault("verdicts", {}).setdefault(key, {})[str(evidence["attempt"])] = "requested"
+    write_locked_atomic(path, json.dumps(state))
+
+
+def _jobs_in_rerun_window(jobs: list[GhJob]) -> bool:
+    cutoff = time.time() - _RERUN_SECONDS
+    return all(job["completed_at"] is not None and epoch(job["completed_at"]) >= cutoff for job in jobs)
+
+
+def _recover_run(repo: str, run: GhRun, budget: _RerunBudget, state: dict[str, _RepoRecovery], path: Path) -> None:
     run_id = run["id"]
     key, attempt = str(run_id), run["run_attempt"]
-    requested = state.setdefault(poll.repo, {"requested": {}})["requested"]
-    if requested.get(key, 0) >= attempt:
+    recovery = state[repo]
+    requested = recovery["requested"]
+    verdicts = recovery.setdefault("verdicts", {})
+    if requested.get(key, 0) >= attempt or str(attempt) in verdicts.get(key, {}):
         return
-    jobs = [job for job in poll.jobs_of(run_id, attempt) if job["conclusion"] not in _SAFE_CONCLUSIONS]
-    if not jobs or any(job["status"] != "completed" or job["conclusion"] != "failure" for job in jobs):
-        return
-    if not all(_runner_loss(poll.repo, job) for job in jobs):
+    jobs = [job for job in _attempt_jobs(repo, run_id, attempt, budget.get)
+            if job["conclusion"] not in _SAFE_CONCLUSIONS]
+    if (not jobs or any(job["status"] != "completed" or job["conclusion"] != "failure" for job in jobs)
+            or not all(_runner_loss(repo, job, budget) for job in jobs)):
+        verdicts.setdefault(key, {})[str(attempt)] = "rejected"
+        write_locked_atomic(path, json.dumps(state))
         return
     if key in requested:
         # Check a later attempt only to log its loss.
-        _log_rerun(poll.repo, run, jobs, "already_requested")
+        _log_rerun(repo, run_id, _rerun_evidence(attempt, jobs), "already_requested")
         requested[key] = attempt
-        write_locked_atomic(path, json.dumps(state))
-        return
-    if not warm():
-        return
-    cutoff = time.time() - _RERUN_SECONDS
-    if any(job["completed_at"] is None or epoch(job["completed_at"]) < cutoff for job in jobs):
-        return
-    # Persist the one request before starting gh. A lost reply cannot permit another request.
-    requested[key] = attempt
-    write_locked_atomic(path, json.dumps(state))
-    try:
-        result = _request_rerun(poll.repo, run_id)
-    except (OSError, subprocess.SubprocessError) as error:
-        print(f"buildlog ci rerun: {poll.repo}/{run_id}: {error}")
-        outcome = "unconfirmed"
-    else:
-        if result.returncode != 0 and "gh auth login" in result.stderr and not warm():
-            del requested[key]
-            write_locked_atomic(path, json.dumps(state))
+    elif _jobs_in_rerun_window(jobs):
+        if not budget.warm():
             return
-        outcome = "requested" if result.returncode == 0 else "unconfirmed"
-        if result.returncode != 0:
-            print(f"buildlog ci rerun: {poll.repo}/{run_id}: {result.stderr.strip()}")
-    _log_rerun(poll.repo, run, jobs, outcome)
+        current = cast(GhRun, budget.get(f"repos/{repo}/actions/runs/{run_id}", {}))
+        if current["run_attempt"] == attempt and current["status"] == "completed" and _jobs_in_rerun_window(jobs):
+            _submit_rerun(repo, run_id, _rerun_evidence(attempt, jobs), budget, state, path)
+            return
+    verdicts.setdefault(key, {})[str(attempt)] = "rejected"
+    write_locked_atomic(path, json.dumps(state))
+
+
+def _check_recovery_repo(repo: str, budget: _RerunBudget, state: dict[str, _RepoRecovery], path: Path) -> None:
+    try:
+        runs = cast(GhRuns, budget.get(f"repos/{repo}/actions/runs",
+                                      {"per_page": str(_RECENT_RUN_LIMIT)}))["workflow_runs"]
+    except GhError as error:
+        if budget.warm():
+            print(f"buildlog ci rerun: {repo}: {error}")
+        return
+    recovery = state.setdefault(repo, {"requested": {}})
+    verdicts = recovery.setdefault("verdicts", {})
+    listed = {str(run["id"]) for run in runs}
+    expired = verdicts.keys() - listed
+    if expired:
+        for key in expired:
+            del verdicts[key]
+        write_locked_atomic(path, json.dumps(state))
+    cutoff = time.time() - _RECENT_RUN_SECONDS
+    for run in runs:
+        if (run["status"] != "completed" or run["conclusion"] != "failure"
+                or epoch(run["updated_at"]) < cutoff):
+            continue
+        try:
+            _recover_run(repo, run, budget, state, path)
+        except GhError as error:
+            if budget.warm():
+                print(f"buildlog ci rerun: {repo}: {error}")
 
 
 def check_runner_losses() -> None:
-    """List the newest runs and check recent failures."""
-    if not warm():
-        return
+    """List the newest runs and check recent failures within one time budget."""
+    budget = _RerunBudget(time.monotonic() + _RERUN_PASS_SECONDS)
     path = _recovery_path()
-    with _locked_recovery(path) as state:
-        for repo in REPOS:
-            try:
-                runs = cast(GhRuns, gh_get(f"repos/{repo}/actions/runs",
-                                          {"per_page": str(_RECENT_RUN_LIMIT)}))["workflow_runs"]
-            except GhError as error:
-                if warm():
-                    print(f"buildlog ci rerun: {repo}: {error}")
-                continue
-            poll = Poll(repo, set())
-            cutoff = time.time() - _RECENT_RUN_SECONDS
-            for run in runs:
-                if (run["status"] != "completed" or run["conclusion"] != "failure"
-                        or epoch(run["updated_at"]) < cutoff):
-                    continue
-                try:
-                    _recover_run(poll, run, state, path)
-                except GhError as error:
-                    if warm():
-                        print(f"buildlog ci rerun: {repo}: {error}")
+    try:
+        with _locked_recovery(path) as state:
+            _restore_rerun_logs(state, path)
+            if budget.warm():
+                for repo in REPOS:
+                    _check_recovery_repo(repo, budget, state, path)
+    except _BudgetExhausted:
+        return
 
 
 def ci() -> int:
