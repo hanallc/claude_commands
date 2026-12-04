@@ -276,6 +276,8 @@ class ListPageFirefoxTests(ListPageFixture):
  const heading=()=>step().querySelector('.sequence-parallel').innerText;
  const button=()=>group().querySelector('[data-unlink-item="667"]');
  const card=()=>button()?.closest('li');
+ const state=()=>row().querySelector('.list-row [data-label="State"]');
+ const pills=box=>[...(box?.querySelectorAll('.list-state') ?? [])].map(pill=>pill.textContent).join();
  const notice=()=>document.querySelector('[data-send-undo]');
  const detail=async number=>{
   const query=new URLSearchParams({item:row().dataset.key.replace(/L\d+$/,'L'+number),detail:'1'});
@@ -316,9 +318,17 @@ class ListPageFirefoxTests(ListPageFixture):
   'The server saves the removal once and the page keeps the new heading.');
  check(!(await detail(325)).querySelector('[data-sequence-number="667"]'),
   'The saved unlink is visible from another member.');
+ const sourceBox=()=>group()?.querySelector('[aria-current="true"] .sequence-state');
+ check(pills(state())==='Blocked' && pills(sourceBox())==='Blocked' && state().querySelector('[data-list-waits]'),
+  'The remaining wait shows Blocked in the row and the Sequence.');
+ group().querySelector('[data-unlink-item="325"]').click();
+ await wait(()=>pills(state())==='Working' && pills(sourceBox())==='Working');
+ check(!state().querySelector('[data-list-waits]'),'Removing the last wait clears the wait line.');
 ''', open_number=source.number)
         self.assertEqual(the_list.after_numbers(the_list.load(MORTY.id, closed.id)), ())
-        self.assertEqual(the_list.after_numbers(the_list.load(MORTY.id, source.id)), (before.number,))
+        saved = the_list.load(MORTY.id, source.id)
+        self.assertEqual(the_list.after_numbers(saved), ())
+        self.assertNotIn(the_list.ItemMark.BLOCKED, saved.marks)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_linked_overlay_refreshes_the_sequence_and_shows_a_held_refusal(self) -> None:
@@ -3056,9 +3066,10 @@ const settle=async (done,message)=>{
   await settle(()=>!row.hidden && win.recordIsOpen(row),'The item shows open in Needs me.');
   check(doc.getElementById('filter-show-needs-me').dataset.filterCount==='1' &&
    doc.getElementById('filter-show-question').dataset.filterCount==='0','Needs me alone counts the open Go.');
-  check(Array.from(row.querySelectorAll('.list-state'),pill=>pill.textContent).join()==='Needs me',
-   'The open Go has one Needs me pill.');
   await settle(()=>win.recordDetails(row)?.querySelector('.list-item-fields'),'The item detail loads.');
+  const state=row.querySelector('.list-row [data-label="State"]');
+  check(Array.from(state.querySelectorAll('.list-state'),pill=>pill.textContent).join()==='Needs me',
+   'The State box has one Needs me pill.');
   const box=win.recordDetails(row).querySelector('[data-ask]');
   const button=box?.querySelector('[data-go-form] button');
   const note=button && doc.getElementById(button.getAttribute('aria-describedby'));
@@ -3091,7 +3102,7 @@ const settle=async (done,message)=>{
   await settle(()=>!retry(),'Retry finishes the saved Go delivery.');
   check(draft.value==='Keep the newer words.','Retry keeps the newer words.');
   check(doc.getElementById('filter-show-needs-me').dataset.filterCount==='0','The Needs me count is 0 after Go.');
-  check(row.dataset.state==='Working' && row.querySelector('.list-state').textContent==='Working',
+  check(row.dataset.state==='Working' && row.querySelector('.list-row [data-label="State"] .list-state')?.textContent==='Working',
    'The Go on the last ask sets the waiting row to Working in place.');
  }catch(error){errors.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(errors)});

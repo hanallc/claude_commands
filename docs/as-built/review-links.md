@@ -2636,8 +2636,9 @@ The **Sequence** shows the same linked group in each member's detail (List 2257)
 Each step has a left line and a **Step N** header.
 A step with two or more items adds **In parallel** to its header.
 A box shows the type icon, number, title, state, ETA, and owner.
-Blocked or Paused hides the state pill in a Sequence box (List 2341).
+In every state, a Blocked or Paused mark hides the state pill in a Sequence box (List 2341).
 The box keeps its marks, wait line, and check line.
+The state pill returns when both marks are absent.
 The State box of the List row shows the New answer indicator for unread replies.
 The Sequence box shows the saved New answer mark as a pill.
 The current box shows **This item**.
@@ -3444,7 +3445,8 @@ A missing receipt confirms that the interrupted Mark read did not save.
 A saved receipt clears the unknown outcome message.
 Studio applies the receipt to the open dialog for that item, including a dialog that the user reopened.
 If a new reply arrives, Studio says “A new answer arrived. Read it, then press Mark read again.”
-If the asker tries to close it outside **Working**, the List says “Close a question only from Working state.”
+The asker can close a question in **Working**.
+The asker or the item's producer can also close an unanswered **New** question.
 **Tell** sends to the question owner. **Ask question** sends to the recipient named in the form.
 When the recipients differ, each button names its recipient.
 The browser keeps those words until it receives confirmation of the save.

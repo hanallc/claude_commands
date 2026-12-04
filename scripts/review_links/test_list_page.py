@@ -1038,7 +1038,7 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
                 self.assertEqual(box.findtext("div/span[@class='sequence-state']/span"), "Closed")
                 self.assertIsNone(box.find("div[@class='sequence-start']"))
 
-    def test_sequence_working_boxes_with_blocked_or_paused_keep_their_other_lines(self) -> None:
+    def test_sequence_boxes_with_blocked_or_paused_keep_their_wait_and_check_lines(self) -> None:
         before = self.add("Check the first item")
         overdue = NOW - timedelta(hours=2)
         waiting = self.add("Check the second item", next_check=overdue)
@@ -1046,9 +1046,12 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
         _ = the_list.update(MORTY.id, waiting.id, {"marks": frozenset({the_list.ItemMark.BLOCKED})}, source="morty")
         paused = self.add("Check the third item", next_check=overdue, marks=frozenset({the_list.ItemMark.PAUSED}))
         _ = the_list.update(MORTY.id, paused.id, {"related_to": (waiting.number,)}, source="morty")
+        new = self.add("Check the fourth item", the_list.ItemState.NEW, next_check=overdue)
+        self.add_after(new, before.number)
+        self.assertIs(the_list.load(MORTY.id, new.id).state, the_list.ItemState.NEW)
         sequence = sequence_section(self.render_sequence_detail(before))
-        for item, mark in ((waiting, "Blocked"), (paused, "Paused")):
-            with self.subTest(mark=mark):
+        for item, mark in ((waiting, "Blocked"), (paused, "Paused"), (new, "Blocked")):
+            with self.subTest(item=item.number, mark=mark):
                 box = sequence.find(f"ol/li/ol/li[@data-sequence-number='{item.number}']")
                 assert box is not None
                 self.assertEqual([pill.text for pill in box.findall("div/span[@class='sequence-state']/span")], [mark])

@@ -848,6 +848,10 @@ def state_badge(state: the_list.ItemState) -> str:
     return f'<span class="list-state {STATE_TONES.get(state, "muted")}">{html.escape(state.value)}</span>'
 
 
+def state_pill_hidden(item: the_list.ListItem) -> bool:
+    return not item.marks.isdisjoint(STATE_PILL_HIDING_MARKS)
+
+
 class ItemBadgeLocation(Enum):
     SUMMARY = "summary"
     SEQUENCE = "Sequence"
@@ -856,7 +860,7 @@ class ItemBadgeLocation(Enum):
 def item_state_badges(item: the_list.ListItem, pill: ListChip | None = None, *,
                       show_saved_answer: bool = True, location: ItemBadgeLocation = ItemBadgeLocation.SUMMARY) -> str:
     """Show the marks and omit the state pill for a Blocked or Paused item."""
-    hides_state = not item.marks.isdisjoint(STATE_PILL_HIDING_MARKS)
+    hides_state = state_pill_hidden(item)
     if pill is not None and not hides_state:
         return f'<span class="list-state {QUESTION_PILLS[pill]}">{html.escape(pill.label)}</span>'
     primary = primary_mark(item.state, item.marks)
@@ -2028,7 +2032,7 @@ class SequenceGroup:
     @cached_property
     def checks(self) -> Mapping[int, str]:
         return {number: check_row_html(item, self.today, parked=the_list.parking_active(item.parked_until, self.today))
-                for number, item in self.items.items() if sequence_has_wait_mark(item)}
+                for number, item in self.items.items() if state_pill_hidden(item)}
 
     @cached_property
     def version(self) -> str:
@@ -2037,10 +2041,6 @@ class SequenceGroup:
              item.parked_until, item.start_delay_hours, self.waits[number], self.checks.get(number, ''))
             for number, item in sorted(self.items.items())))
         return hashlib.sha256(repr(fields).encode()).hexdigest()
-
-
-def sequence_has_wait_mark(item: the_list.ListItem) -> bool:
-    return not item.marks.isdisjoint(STATE_PILL_HIDING_MARKS)
 
 
 def sequence_html(entry: ListRecord, sequence: SequenceGroup, members: staff.StaffSnapshot,
@@ -2074,11 +2074,10 @@ def sequence_html(entry: ListRecord, sequence: SequenceGroup, members: staff.Sta
         eta = "—" if the_list.before_done(found) else html.escape(eta_cell_text(found.eta, sequence.today))
         owner = html.escape(owner_name(members, found.owner))
         waiting = sequence.waits[number]
-        show_wait = sequence_has_wait_mark(found)
         if here:
             delay = start_delay_html(found, waiting)
         else:
-            waits = waits_line_html(waiting, found.start_delay_hours) if found.start_delay_hours or show_wait else ''
+            waits = waits_line_html(waiting, found.start_delay_hours) if found.start_delay_hours or state_pill_hidden(found) else ''
             delay = f'<div class="sequence-start">{CLOCK_ICON}{waits}</div>' if waits else ''
         check = sequence.checks.get(number, '')
         return (container + f'<span class="sequence-top">{icon}{link}{you}{remove}</span>'
@@ -3028,7 +3027,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     state = item_state_badges(item, pill, show_saved_answer=False) + waits_html(item, links)
     if reply.chip is ListChip.ANSWERED:
         state += question_path.NEW_ANSWER_HTML
-    if pill is None or not item.marks.isdisjoint(STATE_PILL_HIDING_MARKS):
+    if pill is None or state_pill_hidden(item):
         state += state_note_html(item)
     if stamp := report_state_time(item, today):
         state += '<small data-list-state-time>' + stamp + '</small>'
@@ -4428,8 +4427,7 @@ class ListQuery:
         if self.keys and entry.key not in self.keys:
             return False
         if search:
-            marks = (the_list.ordered_marks(item.marks)
-                     if pill is None or not item.marks.isdisjoint(STATE_PILL_HIDING_MARKS) else ())
+            marks = the_list.ordered_marks(item.marks) if pill is None or state_pill_hidden(item) else ()
             search_values = {"number": str(item.number), "ownerName": text.owner, "title": text.title,
                              "state": STATE_SEARCH_TEXT[shown_state(item, pill)],
                              "marks": " ".join(MARK_SEARCH_TEXT[mark] for mark in marks),
