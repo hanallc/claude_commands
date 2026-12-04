@@ -1092,8 +1092,16 @@ class StaffSnapshot:
         owner = self.review_owners.get(StaffId(session))
         return None if owner is None else self.rows_by_id.get(owner)
 
-    def review_session_ids(self, row: StaffRow) -> tuple[StaffId, ...]:
-        return (row.current_session, *self.review_sessions.get(row.id, ()))
+    def legacy_review_owner(self, session: str) -> StaffId:
+        """Resolve a legacy file to its original staff ID."""
+        if (owner := self.review_owners.get(StaffId(session))) is not None:
+            return owner
+        row = self.by_id(StaffId(session)) or self.by_current_session(session)
+        return StaffId(session) if row is None else row.id
+
+    def legacy_review_sessions(self, row: StaffRow) -> tuple[StaffId, ...]:
+        candidates = (row.current_session, *self.review_sessions.get(row.id, ()), row.id)
+        return tuple(session for session in dict.fromkeys(candidates) if self.legacy_review_owner(session) == row.id)
 
     def resolve_member_reference(self, reference: str) -> StaffRow | UnresolvedStaffName:
         """Resolve a staff ID, current session ID, or unique exact name."""
@@ -2264,9 +2272,9 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
         raise
 
 
-def _migrate_review(owner: StaffRow, previous_session: StaffId) -> None:
-    migrate = cast(Callable[[StaffRow, str], None], import_module("scripts.adhoc_review.handoff").migrate)
-    migrate(owner, previous_session)
+def _migrate_review(owner: StaffRow, previous_session: StaffId, membership: StaffSnapshot) -> None:
+    migrate = cast(Callable[[StaffRow, str, StaffSnapshot], None], import_module("scripts.adhoc_review.handoff").migrate)
+    migrate(owner, previous_session, membership)
 
 
 def _remote_row(arguments: list[str], *, review_handoff: bool = False) -> StaffRow:
@@ -2277,9 +2285,9 @@ def _remote_row(arguments: list[str], *, review_handoff: bool = False) -> StaffR
         except (OSError, ValueError, StaffRefused):
             pass
     row = StaffRow.from_json(_remote(arguments))
-    old = None if previous is None else previous.rows_by_id.get(row.id)
-    if old is not None and old.current_session != row.current_session:
-        _migrate_review(row, old.current_session)
+    if previous is not None and (old := previous.rows_by_id.get(row.id)) is not None:
+        if old.current_session != row.current_session:
+            _migrate_review(row, old.current_session, previous)
     return row
 
 
@@ -2695,18 +2703,14 @@ def _review_handoffs(original: StaffSnapshot, rows: list[StaffRow]) -> tuple[tup
 
 def _retain_review_sessions(original: StaffSnapshot, rows: list[StaffRow],
                             handoffs: tuple[tuple[StaffRow, StaffId], ...]) -> dict[StaffId, tuple[StaffId, ...]]:
-    if not original.review_sessions and not handoffs:
-        return {}
-    current = {identity for row in rows for identity in (row.id, row.current_session)}
-    previous = {row.id: session for row, session in handoffs}
-    retained: dict[StaffId, tuple[StaffId, ...]] = {}
-    for row in rows:
-        sessions = original.review_sessions.get(row.id, ())
-        if (old := previous.get(row.id)) is not None:
-            sessions = (old, *sessions)
-        available = tuple(session for session in dict.fromkeys(sessions) if session not in current)
-        if available:
-            retained[row.id] = available
+    retained = dict(original.review_sessions)
+    live = {row.id for row in rows if not row.awaits_legacy_removal}
+    vacated = [(row, previous) for row, previous in handoffs if previous != row.id]
+    vacated.extend((row, session) for row in original.rows if row.id not in live
+                   for session in dict.fromkeys((row.current_session, row.id)))
+    for row, previous in vacated:
+        if previous not in original.review_owners and original.legacy_review_owner(previous) == row.id:
+            retained[row.id] = (previous, *retained.get(row.id, ()))
     return retained
 
 
@@ -2760,7 +2764,7 @@ def _staff_transaction(
                                                   review_sessions=_retain_review_sessions(original, proposed, handoffs)),
                        before_replace=before_replace)
         for row, session in handoffs:
-            _migrate_review(row, session)
+            _migrate_review(row, session, original)
         return result
     except worker_lifecycle.OperationDeadlineExpired:
         raise

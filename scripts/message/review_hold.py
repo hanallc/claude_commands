@@ -427,39 +427,59 @@ def _is_legacy_review(record: dict[str, object]) -> bool:
     return "typed_at" not in record and "messages" in record
 
 
-def import_legacy_review(key: BatchRecipientKey, session: str, *previous_sessions: str, release_now: bool) -> bool:
-    """Move old review messages to their recipient's fixed batch."""
+def _import_legacy_file(key: BatchRecipientKey, source: Path, state: RecipientBatchState, *,
+                        release_now: bool) -> RecipientBatchState:
+    record = _read_batch_record(source)
+    if not _is_legacy_review(record):
+        return state
+    legacy = _decode_state(source, record)
+    identity = hashlib.sha256((source.stem + json.dumps(record, sort_keys=True)).encode()).hexdigest()
+    if identity not in state.legacy_sources:
+        typed = state.typed_at
+        if isinstance(legacy.typed_at, float):
+            typed = legacy.typed_at if isinstance(typed, NoTypedPrompt) else max(typed, legacy.typed_at)
+        seen = {item.message_id for item in state.saved if item.message_id}
+        messages = tuple(item for item in legacy.messages if not item.message_id or item.message_id not in seen)
+        updated = replace(state, typed_at=typed, messages=(*state.messages, *messages),
+                          legacy_sources=(*state.legacy_sources, identity),
+                          ready=state.ready or release_now, release_legacy=release_now)
+        state = updated if release_now else _schedule_pending(key, updated, time())
+        if state is updated:
+            _write_state(key.state_path, state)
+    elif not release_now:
+        state = _schedule_pending(key, state, time())
+    source.unlink(missing_ok=True)
+    return state
+
+
+def import_legacy_review(key: BatchRecipientKey, *sessions: str, release_now: bool, wait: bool = True) -> bool:
+    """Move available legacy holds to their fixed batch."""
     path = key.state_path
-    identities = (key.value, *(BatchRecipientKey(source).value for source in (session, *previous_sessions)))
-    sources = tuple(_legacy_hold_directory() / (identity + ".json") for identity in dict.fromkeys(identities))
-    if not path.exists() and not any(source.exists() for source in sources):
+    identities = dict.fromkeys(BatchRecipientKey(session).value for session in sessions)
+    sources: list[Path] = []
+    for identity in identities:
+        source = _legacy_hold_directory() / (identity + ".json")
+        try:
+            if source.exists():
+                sources.append(source)
+        except OSError as error:
+            print(f"saved review messages: {source}: {error}", file=sys.stderr)
+    if not sources and not path.exists():
         return False
-    with _locked(path):
+    with ExitStack() as locks:
+        if wait:
+            _ = locks.enter_context(_locked(path))
+        elif not locks.enter_context(_try_file_lock(path.with_suffix(".lock"))):
+            return False
         state = _read_state(path)
         for source in sources:
-            if not source.exists():
-                continue
-            with _locked(source):
-                record = _read_batch_record(source)
-                if not _is_legacy_review(record):
-                    continue
-                legacy = _decode_state(source, record)
-                identity = hashlib.sha256((source.stem + json.dumps(record, sort_keys=True)).encode()).hexdigest()
-                if identity not in state.legacy_sources:
-                    typed = state.typed_at
-                    if isinstance(legacy.typed_at, float):
-                        typed = legacy.typed_at if isinstance(typed, NoTypedPrompt) else max(typed, legacy.typed_at)
-                    seen = {item.message_id for item in state.saved if item.message_id}
-                    messages = tuple(item for item in legacy.messages if not item.message_id or item.message_id not in seen)
-                    updated = replace(state, typed_at=typed, messages=(*state.messages, *messages),
-                                      legacy_sources=(*state.legacy_sources, identity),
-                                      ready=state.ready or release_now, release_legacy=release_now)
-                    state = updated if release_now else _schedule_pending(key, updated, time())
-                    if state is updated:
-                        _write_state(path, state)
-                elif not release_now:
-                    state = _schedule_pending(key, state, time())
-                source.unlink(missing_ok=True)
+            try:
+                with _try_file_lock(source.with_suffix(".lock")) as acquired:
+                    if acquired:
+                        state = _import_legacy_file(key, source, state, release_now=release_now)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                print(f"saved review messages: {source}: {error}", file=sys.stderr)
+                state = _read_state(path)
         return state.release_legacy and bool(state.messages or isinstance(state.releasing, ReservedMessageBatch))
 
 
@@ -478,7 +498,7 @@ def sweep_legacy_reviews(read_staff: Callable[[], StaffSnapshot], *,
     except staff.StaffAbsent:
         return
     for path in paths:
-        row = record.by_review_session(path.stem)
+        row = record.rows_by_id.get(record.legacy_review_owner(path.stem))
         if row is None:
             continue
         try:

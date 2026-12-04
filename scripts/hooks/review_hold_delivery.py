@@ -27,7 +27,8 @@ def migrate_legacy_review(record: staff.StaffSnapshot, session: str, *,
         row = record.by_review_session(previous_session)
     key = review_hold.BatchRecipientKey(session if row is None else str(row.id))
     producer = row is not None and row.kind == "producer"
-    history = () if row is None else record.review_session_ids(row)
-    sources = (*history, previous_session) if previous_session else history
-    if review_hold.import_legacy_review(key, session, *sources, release_now=not producer):
+    history = () if row is None else record.legacy_review_sessions(row)
+    unassigned = tuple(source for source in (session, previous_session) if source
+                       and record.by_member_reference(source) is None and record.legacy_review_owner(source) == source)
+    if review_hold.import_legacy_review(key, *history, *unassigned, release_now=not producer):
         review_hold.start_legacy_review_release(session)

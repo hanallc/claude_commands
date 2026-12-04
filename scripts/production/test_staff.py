@@ -34,12 +34,14 @@ from scripts.agents.stop_results import ClaudeStartState
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.copies import copies
 from scripts.herdr import worker_panes
-from scripts.lib import atomic_file, transcripts, unit_runs
+from scripts.lib import atomic_file, file_lock, transcripts, unit_runs
 from scripts.message import review_hold, sessions, session_records
+from scripts.message.test_review_hold import write_legacy_hold
 from scripts.production.staff_test_support import CHECKOUT, STAFF_SCRIPT, StaffTestCase, foreign_hostname, isolated_staff_file
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
+from scripts.statusline import adhoc_items
 
 
 MISSING_ID = staff.StaffId("s00000000000")
@@ -106,6 +108,35 @@ def concurrent_ensure(
 
 
 class NativeRuntimeIdentityTests(StaffCommandTestCase):
+
+    def test_staff_handoff_publishes_with_busy_review_locks(self) -> None:
+        _, _, worker = self.tree()
+        previous = staff.native_id(fixture_runtime_id("review-locked-session"))
+        current = staff.native_id(fixture_runtime_id("after-review-locked-session"))
+        _ = staff.update_current_session(worker.current_session, previous)
+        count = adhoc_items.count_file(previous)
+        count.parent.mkdir(parents=True, exist_ok=True)
+        _ = count.write_text("67", encoding="utf-8")
+        reports = write_legacy_hold(Path.home(), previous, 10.0)
+        key = review_hold.BatchRecipientKey(worker.id)
+        key.state_path.parent.mkdir(parents=True, exist_ok=True)
+
+        with (file_lock.exclusive(count.parent / adhoc_items.COUNT_LOCK),
+              file_lock.exclusive(key.state_path.with_suffix(".lock")),
+              mock.patch("scripts.production.staff_test_support.TEST_HANG_GUARD_SECS", 10)):
+            _ = self.script(STAFF_SCRIPT, "update-current-session", previous, current)
+            self.assertEqual(staff.by_current_session(current), replace(worker, current_session=current))
+            self.assertTrue(count.exists())
+            self.assertEqual(adhoc_items.row(current), "67 adhoc items")
+            self.assertFalse(key.state_path.exists())
+
+        self.assertEqual(adhoc_items.row(current), "67 adhoc items")
+        self.assertFalse(count.exists())
+        review_hold.sweep_legacy_reviews(staff.local_snapshot)
+        with review_hold.pause_lock(worker.id):
+            batch = review_hold.reserve_producer_batch(key, 15.0, schedule=False)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        self.assertEqual(tuple(message.text for message in batch.messages), reports)
     def test_older_writer_unit_type_on_other_kinds_is_removed(self) -> None:
         runner, _, worker = self.tree()
         producer = fixture_member("producer", name="producer")
@@ -2209,6 +2240,46 @@ class StaffTests(StaffCommandTestCase):
             _ = staff.transfer_producer(staff.native_id(fixture_runtime_id("absent")), session, home, folder)
         back = staff.transfer_producer(morty.id, morty.id, staff.SessionHome(self.root / ".codex2"), folder)
         self.assertEqual(back, replace(morty, home=staff.SessionHome(self.root / ".codex2"), worktree=folder))
+
+    def test_a_reused_session_keeps_legacy_review_files_with_the_original_producer(self) -> None:
+        original = fixture_member("producer", name="original")
+        other = fixture_member("producer", name="other")
+        previous = staff.native_id(fixture_runtime_id("reused-review-session"))
+        current = staff.native_id(fixture_runtime_id("original-current-session"))
+        _ = staff.update_current_session(original.current_session, previous)
+        count = adhoc_items.count_file(previous)
+        count.parent.mkdir(parents=True, exist_ok=True)
+        _ = count.write_text("67", encoding="utf-8")
+        reports = write_legacy_hold(Path.home(), previous, 10.0)
+        with (mock.patch.object(adhoc_items, "migrate_count", return_value=False),
+              mock.patch.object(review_hold, "import_legacy_review", return_value=False)):
+            _ = staff.update_current_session(previous, current)
+        home = staff.SessionHome(self.root / ".claude5")
+        folder = staff.PresentWorktree("natedev", self.root / "launch")
+        _ = staff.transfer_producer(other.id, previous, home, folder)
+        self.assertEqual(adhoc_items.row(previous), "")
+        self.assertTrue(count.exists())
+        _ = staff.update_current_session(previous, other.id)
+        new = fixture_member("producer", name="new", runtime_id=previous)
+        self.assertEqual(new.id, previous)
+        self.assertEqual(adhoc_items.row(previous), "")
+
+        with (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": previous}),
+              mock.patch.object(sys, "argv", ["adhoc_items.py", "2"])):
+            adhoc_items.main()
+        self.assertEqual(adhoc_items.row(previous), "2 adhoc items")
+        self.assertEqual(adhoc_items.row(current), "67 adhoc items")
+        record = staff.local_snapshot()
+        self.assertEqual(record.legacy_review_owner(previous), original.id)
+        with mock.patch.object(review_hold, "_run_timer", return_value=False):
+            review_hold.sweep_legacy_reviews(lambda: record)
+        key = review_hold.BatchRecipientKey(original.id)
+        with review_hold.pause_lock(original.id):
+            batch = review_hold.reserve_producer_batch(key, 15.0, force=True, schedule=False)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        self.assertEqual(tuple(message.text for message in batch.messages), reports)
+        self.assertFalse(review_hold.BatchRecipientKey(other.id).state_path.exists())
+        self.assertFalse(review_hold.BatchRecipientKey(new.id).state_path.exists())
 
     def test_remote_producer_clone_records_the_source_and_launch_in_one_write(self) -> None:
         source = fixture_member("producer", name="morty")

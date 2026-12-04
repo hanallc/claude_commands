@@ -3747,6 +3747,32 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             for report in reports:
                 self.assertEqual(self.batch_text(delivered).count(report), 1)
 
+    def test_an_unreadable_legacy_hold_does_not_block_a_ready_batch(self) -> None:
+        at = self.producer_batch()
+        ready = "Report in the ready batch."
+        self.assertEqual(self.send_producer(ready).outcome, "kept")
+        producer = self.staff_rows["recipient"]
+        old, other = staff.StaffId("unreadable-hold"), staff.StaffId("readable-hold")
+        record = replace(staff.snapshot(), review_sessions={producer.id: (old, other)})
+        _ = write_legacy_hold(self.root, old, at.timestamp())
+        reports = write_legacy_hold(self.root, other, at.timestamp())
+        unreadable = self.root / ".local/state/adhoc_review/.holds" / f"{old}.json"
+        read_text = Path.read_text
+
+        def read(path: Path, *args: str, **kwargs: str) -> str:
+            if path == unreadable:
+                raise PermissionError("legacy hold is unreadable")
+            return read_text(path, *args, **kwargs)
+
+        with (mock.patch.object(staff, "authority_snapshot", return_value=record),
+              mock.patch.object(Path, "read_text", new=read), redirect_stderr(io.StringIO()) as errors):
+            self.release_producer_batch(at + timedelta(seconds=60))
+        self.assertIn("legacy hold is unreadable", errors.getvalue())
+        self.assertTrue(unreadable.exists())
+        delivered, = self.relayed
+        for report in (ready, *reports):
+            self.assertEqual(self.batch_text(delivered).count(report), 1)
+
     def test_producer_batch_recovers_keys_after_acceptance(self) -> None:
         at = self.producer_batch()
         args = ("--key", "producer-acceptance", "--repeat-minutes", "30")

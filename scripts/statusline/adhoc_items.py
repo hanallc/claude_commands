@@ -34,16 +34,29 @@ def count_paths(session: str, record: staff.StaffSnapshot) -> tuple[Path, tuple[
     """Return the count path and the legacy paths in read order."""
     member = record.by_review_session(session)
     if member is None:
-        return count_file(session), ()
-    return count_file(member.id), tuple(count_file(legacy) for legacy in record.review_session_ids(member)
-                                        if legacy != member.id)
+        path = count_file(session)
+        if record.legacy_review_owner(session) != session:
+            path = path.with_name(f".session-{session}")
+        return path, ()
+    path = staff_count_file(member.id, record)
+    old_paths = tuple(count_file(legacy) for legacy in record.legacy_review_sessions(member) if legacy != path.name)
+    return path, old_paths
 
 
-def migrate_count(*, legacy: Path, path: Path) -> None:
-    """Move the legacy count under the same lock that protects count updates."""
+def staff_count_file(identity: staff.StaffId, record: staff.StaffSnapshot) -> Path:
+    path = count_file(identity)
+    if record.legacy_review_owner(identity) != identity:
+        return path.with_name(f".staff-{identity}")
+    return path
+
+
+def migrate_count(*, legacy: Path, path: Path) -> bool:
+    """Move the legacy count if the count lock is free."""
     if legacy == path or not legacy.exists():
-        return
-    with file_lock.exclusive(path.parent / COUNT_LOCK):
+        return True
+    with file_lock.exclusive(path.parent / COUNT_LOCK, wait=False) as lock:
+        if lock is file_lock.LockResult.BUSY:
+            return False
         if path.exists():
             legacy.unlink(missing_ok=True)
         else:
@@ -51,6 +64,7 @@ def migrate_count(*, legacy: Path, path: Path) -> None:
                 _ = legacy.replace(path)
             except FileNotFoundError:
                 pass
+    return True
 
 
 def _local_count_paths(session: str) -> tuple[Path, tuple[Path, ...]]:
@@ -72,15 +86,17 @@ def read_count(path: Path, legacy_files: tuple[Path, ...]) -> str:
     """Migrate the count if possible. Read the old file if migration fails."""
     for legacy in legacy_files:
         try:
-            migrate_count(legacy=legacy, path=path)
+            if migrate_count(legacy=legacy, path=path):
+                continue
         except OSError:
+            pass
+        try:
+            return read_row(path)
+        except FileNotFoundError:
             try:
-                return read_row(path)
+                return read_row(legacy)
             except FileNotFoundError:
-                try:
-                    return read_row(legacy)
-                except FileNotFoundError:
-                    continue
+                continue
     return read_row(path)
 
 
