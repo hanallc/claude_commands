@@ -1043,6 +1043,8 @@ Other assignments show a minus icon.
 One queue read supplies those entries and the upcoming list for the text and JSON status output.
 The first entries are unavailable off the role-map host.
 The dialog reads the target, threshold, and quota measure, or the reset time, from the group's first queued entry.
+With no queued move, the **Percent left** input uses `next_move_percent` from `config/accounts.conf`.
+The default is 0%. The move becomes due when the source account has 0% left.
 Save keeps the hold mode, fallback accounts, and queue position.
 A reset save sets a fixed hold of 0 and removes the fallback accounts.
 A change to the target, percent, or measure gives the rule a new ID.

@@ -46,7 +46,7 @@ from scripts.whoami.account_test_support import create_claude_account, stored_ro
 from scripts.whoami.credit_accounts_test_support import CLAUDE_CREDIT_CASES, hold_credit_accounts
 
 AT = datetime(2026, 11, 15, 15, tzinfo=timezone.utc)
-ACCOUNT_SETTINGS = "next_move_percent=1\nusage_stale_minutes=10\ncodex_credit_accounts=codex2\nclaude_credit_accounts=all\nnote_observation_max_age_hours=5\n"
+ACCOUNT_SETTINGS = "next_move_percent=0\nusage_stale_minutes=10\ncodex_credit_accounts=codex2\nclaude_credit_accounts=all\nnote_observation_max_age_hours=5\n"
 PAGE_STATUS_SETTINGS = (
     "status.round_trip_limit_seconds=1\nstatus.render_limit_seconds=1\n"
     + "status.reading_delay_seconds=1\nstatus.accounts.age_limit_seconds=45\n"
@@ -645,7 +645,7 @@ MOVE_DIALOG_PROBE = '''<script>
   key('Escape');
   check(!dialog.open && document.activeElement===button('units'),'Escape returns focus to the next cell');
   starts('showrunners');
-  check(percent.value==='3' && measure('all-models').checked && target('claude1').checked && when('reset').checked
+  check(percent.value==='0' && measure('all-models').checked && target('claude1').checked && when('reset').checked
    && resetTime.textContent==='Sun 11-15 17:00 UTC','the dialog shows a saved reset entry checked with its time');
   cancel.click();
   check(!dialog.open && saves.length===0 && document.activeElement===button('showrunners'),'Cancel sends no request');
@@ -707,7 +707,7 @@ MOVE_DIALOG_PROBE = '''<script>
   freshPage=EMPTY_PAGE;
   reply(10,true,{state:'saved'});await flush();await flush();
   starts('units');
-  check(percent.value==='3' && measure('all-models').checked && target('').checked && whenSet.disabled,
+  check(percent.value==='0' && measure('all-models').checked && target('').checked && whenSet.disabled,
    'an empty group uses the configured percent and all models');
   const edge=dialog.getBoundingClientRect();
   check(edge.left>=7.5 && edge.top>=7.5 && edge.right<=innerWidth-7.5 && edge.bottom<=innerHeight-7.5,
@@ -4541,7 +4541,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         targets = json.dumps([["claude1", "60.0%", "#af875f", "success", "—", "default",
                                "2026-11-16T15:00:00+00:00", "Mon 11-16 15:00 UTC"],
                               ["claude2", "12.4%", "#b294bb", "warning", "8%", "error", "", ""]])
-        self.assertIn('data-move-percent="1"', markup)
+        self.assertIn('data-move-percent="0"', markup)
         self.assertIn(f'data-move-targets="{html.escape(targets, quote=True)}"', markup)
         settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
         _ = write_config_fixture(settings, "next_move_percent=2.5\n")
@@ -4844,6 +4844,10 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                         status, body = post({**settings, **invalid})
                         self.assertEqual((status, json.loads(body)), (400, {"reason": reason}))
                         self.assertEqual(errors.getvalue().count(reason), 1)
+                self.assertEqual(post({**settings, "percent": "0"})[0], 200)
+                zero, second, third = next_moves.read_next_moves()
+                self.assertEqual(zero, replace(first, id=zero.id, at_percent=0))
+                self.assertEqual((second, third), (later, other))
                 reset = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=1)
                 self.assertEqual(post({"to": "claude3", "reset": reset.isoformat()})[0], 200)
                 first = next_moves.read_next_moves()[0]
@@ -4887,19 +4891,20 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         entry = next_moves.ClaudeGroupMove("unit-fixture", "units", 0, 0, "claude2", AT,
                                          at_reset=next_moves.TargetReset(AT + timedelta(hours=2)))
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=first_moves(entry))
-        _ = write_config_fixture(conf.path("accounts"), "next_move_percent=3\n")
-        for checked_at, saved in ((AT, ["2026-11-15T17:00:00+00:00", "Sun 11-15 17:00 UTC"]),
-                                  (AT + timedelta(hours=3), ["", ""])):
-            with self.subTest(checked_at=checked_at), patch.object(
-                    accounts, "read_status", return_value=replace(reading, checked_at=checked_at)):
-                page = accounts_page.page().decode()
-                self.assertIn('<span class="next-muted" title="Moves when claude2 resets, Sun 11-15 17:00 UTC">'
-                              + "at reset</span>", page)
-                self.assertIn(html.escape(json.dumps({"units": ["3", "all-models", *saved]}), quote=True), page)
+        for configured_percent in ("0", "3"):
+            _ = write_config_fixture(conf.path("accounts"), f"next_move_percent={configured_percent}\n")
+            for checked_at, saved in ((AT, ["2026-11-15T17:00:00+00:00", "Sun 11-15 17:00 UTC"]),
+                                      (AT + timedelta(hours=3), ["", ""])):
+                with self.subTest(percent=configured_percent, checked_at=checked_at), patch.object(
+                        accounts, "read_status", return_value=replace(reading, checked_at=checked_at)):
+                    page = accounts_page.page().decode()
+                    self.assertIn('<span class="next-muted" title="Moves when claude2 resets, Sun 11-15 17:00 UTC">'
+                                  + "at reset</span>", page)
+                    settings = {"units": [configured_percent, "all-models", *saved]}
+                    self.assertIn(html.escape(json.dumps(settings), quote=True), page)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_dialog_edits_each_role_and_contains_the_keyboard_focus(self) -> None:
-        _ = write_config_fixture(conf.path("accounts"), "next_move_percent=3\n")
         rows = (replace(status_row("claude1"), selected_roles=("units",)),
                 replace(status_row("claude2"), roles=("showrunners",), selected_roles=("showrunners",)),
                 replace(status_row("claude3"), weekly_left_percent=accounts.StatusUnavailable("unavailable"),
