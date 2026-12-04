@@ -3297,6 +3297,63 @@ select.select([], [], [], 2)
         self.assertEqual(self.events(), [])
         self.assertTrue(self.claim_file.exists())
 
+    def test_a_direct_busy_result_releases_its_place_before_the_attempt_log_finishes(self) -> None:
+        admission = caller_admission(self, self.root, self.environment)
+        replies: list[wire.Reply] = []
+        waiting: list[str] = []
+        results: list[str] = []
+
+        def write_attempt(request: offload.OffloadRequest, *_: object) -> None:
+            results.append(self.wire_result()["reason"])
+            assert isinstance(request.placement, offload.AssignedOffloadRequest)
+            assignment = request.placement.assignment
+            with admission.loop_turn():
+                server = admission.server
+                submitted = server.placement_requests[assignment.episode]
+                waiting.extend(server.waiters)
+                peer = admission.request()
+                second = replace(submitted, episode=peer.episode, since=peer.since, identity=peer.identity,
+                                 owner=placement.SubmittingOwner(server.host, peer.owner.pid, peer.owner.start_time))
+                key = server.host_evidence_key(second, assignment.destination)
+                server.publish_host_evidence(placement.FreshHostEvidence(
+                    key, admission.clock.now(), "", placement.AllowedHost()))
+                replies.extend(server.handle_request(second))
+                admission.clock.advance(1)
+                server.publish_host_evidence(placement.FreshHostEvidence(
+                    key, admission.clock.now(), "", placement.AllowedHost()))
+                replies.extend(server.handle_request(second))
+
+        busy = offload.BusyMacDecline(offload.UnreadableMacHolder(), 0)
+        with (mock.patch.object(offload, "run_offload", return_value=busy),
+              mock.patch.object(offload, "persist_attempt", side_effect=write_attempt)):
+            result = self.command(runner_options=("--target", "mac"), direct_placement=True)
+        self.assertEqual(result.returncode, 75, result.stdout)
+        self.assertEqual(results, ["busy"])
+        self.assertEqual(waiting, [])
+        before, after = replies
+        self.assertIsInstance(before, wire.PlacementWait)
+        self.assertIsInstance(after, wire.Assignment)
+        assert isinstance(before, wire.PlacementWait) and isinstance(after, wire.Assignment)
+        self.assertEqual(after.assignment.episode, before.episode)
+
+    def test_a_direct_busy_result_write_failure_still_ends_the_episode(self) -> None:
+        admission = caller_admission(self, self.root, self.environment)
+        busy = offload.BusyMacDecline(offload.UnreadableMacHolder(), 0)
+        with (mock.patch.object(offload, "run_offload", return_value=busy),
+              mock.patch.object(offload, "write_result", side_effect=OSError("result write failed"))):
+            result = self.command(runner_options=("--target", "mac"), direct_placement=True)
+
+        self.assertEqual(result.returncode, 75)
+        self.assertIn("result write failed", result.stdout)
+        self.assertFalse(self.result_path.exists())
+        with admission.loop_turn():
+            saved, = admission.server.assignments.values()
+            self.assertEqual(saved.state, placement.ClosedAssignment("cancelled"))
+            self.assertEqual(saved.retry, placement.DoNotRetry("busy"))
+            report = saved.terminal_report
+            assert isinstance(report, placement.TerminalAttemptReport)
+            self.assertEqual(report.outcome, placement.AttemptCancelled("busy"))
+
     def test_changed_decline_prints_normally_and_repeated_blocked_decline_is_silent(self) -> None:
         self.state_directory.mkdir()
         now = datetime.now(timezone.utc)
@@ -3371,6 +3428,8 @@ select.select([], [], [], 2)
                         if isinstance(saved.permission, placement.PermissionConsumed)]
             self.assertTrue(assigned)
             for saved in assigned:
+                if isinstance(saved.state, placement.ClosedAssignment):
+                    continue
                 submitted = admission.server.placement_requests[saved.assignment.episode]
                 key = admission.server.host_evidence_key(submitted, saved.assignment.destination)
                 admission.server.publish_host_evidence(admission.server.host_probe(key))

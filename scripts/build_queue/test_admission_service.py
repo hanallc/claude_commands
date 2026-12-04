@@ -17,6 +17,7 @@ from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdo
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 import hashlib
+import inspect
 import io
 import json
 import math
@@ -4246,6 +4247,47 @@ class LocalHoldPlacementTests(unittest.TestCase):
             self.assertEqual(server.retained_claim_eligibility(request.episode, destination, released, placement.AllowedHost()),
                              placement.AllowedHost())
 
+    def test_a_final_busy_report_lets_the_next_caller_take_over_pending_mac_cleanup(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, assignment_for, placement_request
+        from scripts.mac_test import claim_state
+
+        with PlacementFixture() as fixture:
+            server = fixture.server
+            request, destination, evidence = self.kept_claim_evidence(fixture, process_identity.Gone())
+            claim, = evidence.cleanup_claims
+            reference = claim.reference
+            paths = claim_state.StatePaths(fixture.root / "claims", "mac")
+            identity = claim_state.ClaimIdentity(reference.claim_id, reference.episode, reference.attempt)
+            pending = claim_state.pending_start_path(paths, identity)
+            pending.parent.mkdir()
+            _ = pending.write_text("pending startup\n")
+            next_request = placement_request(fixture, scope=destination.scope)
+
+            def publish_for(submitted: wire.PlacementRequest) -> None:
+                key = server.host_evidence_key(submitted, destination)
+                fresh = replace(evidence, key=key, observed_at=fixture.clock.now())
+                fixture.provider_evidence[key] = fresh
+                server.publish_host_evidence(fresh)
+
+            with mock.patch.object(claim_state, "state_paths", return_value=paths):
+                publish_for(request)
+                taker = assignment_for(fixture, request)
+                status, = server.handle_request(wire.ExecutionReport("final-busy", taker, reference,
+                    execution_identity.ExecutionNotStarted(), placement.AttemptCancelled("busy"),
+                    placement.DispatchPathPending("the old start remains pending")))
+                owner = request.owner
+                fixture.proc.kill(wire.Owner(owner.pid, owner.start_time))
+
+                publish_for(next_request)
+                self.assertIsInstance(server.handle_request(next_request)[0], wire.PlacementWait)
+                fixture.clock.advance(1)
+                publish_for(next_request)
+                self.assertEqual(assignment_for(fixture, next_request).destination, destination)
+                assert isinstance(status, wire.DispatchStatus)
+                self.assertEqual(status.state, placement.ClosedAssignment("cancelled"))
+                self.assertNotIn(request.episode, server.current_assignments)
+                self.assertTrue(pending.exists())
+
     def test_settled_guest_without_start_allows_an_earlier_claim_free_reading(self) -> None:
         from scripts.build_queue.placement_test_support import mac_linux_candidate, placement_request
 
@@ -4269,6 +4311,12 @@ class LocalHoldPlacementTests(unittest.TestCase):
 
             self.assertEqual(server.retained_claim_eligibility(request.episode, destination, evidence, allowed), allowed)
 
+    def test_candidate_eligibility_requires_mac_busy_refusal_times(self) -> None:
+        with AdmissionFixture() as fixture:
+            eligible = fixture.server._candidate_eligibility  # pyright: ignore[reportPrivateUsage]
+            with self.assertRaisesRegex(TypeError, "mac_busy_refusals"):
+                _ = inspect.signature(eligible).bind(None, {})
+
     def test_a_reading_older_than_a_recovered_outage_starts_a_reader(self) -> None:
         from scripts.build_queue.placement_test_support import ManualEvidenceWorker
 
@@ -4286,7 +4334,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
             self.assertEqual(server.host_evidence(key), cached)
             self.assertNotIn(key, server.host_readers)
 
-            candidates, _, _ = server._candidate_eligibility(request, {})  # pyright: ignore[reportPrivateUsage]
+            candidates, _, _ = server._candidate_eligibility(request, {}, {})  # pyright: ignore[reportPrivateUsage]
             self.assertEqual(candidates, (placement.CandidateEligibility(key.destination,
                 placement.EvidenceNeeded("the target reading predates the outage")),))
             self.assertIn(key, server.host_readers, "The outage wait did not start a reader.")
@@ -4297,7 +4345,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
             server.host_probe = lambda _key: refreshed
             self.assertEqual(worker.probe_next(), key)
 
-            candidates, _, _ = server._candidate_eligibility(request, {})  # pyright: ignore[reportPrivateUsage]
+            candidates, _, _ = server._candidate_eligibility(request, {}, {})  # pyright: ignore[reportPrivateUsage]
             self.assertEqual(candidates, (placement.CandidateEligibility(key.destination, placement.AllowedHost()),))
 
     def test_reader_registration_keeps_the_first_probe_answer(self) -> None:
@@ -4338,7 +4386,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
             with mock.patch.object(server, "_request_host_evidence", return_value=cached), \
                  mock.patch.object(server, "_target_retry", return_value=placement.RetryAt(0)), \
                  mock.patch.object(server, "_host_evidence_reader") as reader:
-                candidates, _local, _providers = server._candidate_eligibility(request, {})  # pyright: ignore[reportPrivateUsage]
+                candidates, _local, _providers = server._candidate_eligibility(request, {}, {})  # pyright: ignore[reportPrivateUsage]
             self.assertEqual([candidate.eligibility for candidate in candidates],
                              [placement.EvidenceNeeded("provider evidence predates the retained claim report")])
             reader.assert_called_once_with(cached.key, configuration.waiting_pass_seconds)
@@ -4372,7 +4420,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 self.assertEqual(server.host_evidence(key), cached)
                 self.assertNotIn(key, server.host_readers)
 
-                candidates, _, _ = server._candidate_eligibility(request, {})  # pyright: ignore[reportPrivateUsage]
+                candidates, _, _ = server._candidate_eligibility(request, {}, {})  # pyright: ignore[reportPrivateUsage]
                 self.assertEqual(candidates, (placement.CandidateEligibility(destination,
                     placement.EvidenceNeeded("provider evidence predates the retained claim report")),))
                 self.assertIn(key, server.host_readers)
@@ -4385,7 +4433,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 assert isinstance(configuration, records.MemoryConfig)
                 self.assertLess(admission.clock.now() - cached.observed_at,
                                 configuration.waiting_pass_seconds + reader.timeout)
-                candidates, _, _ = server._candidate_eligibility(request, {})  # pyright: ignore[reportPrivateUsage]
+                candidates, _, _ = server._candidate_eligibility(request, {}, {})  # pyright: ignore[reportPrivateUsage]
                 self.assertEqual(candidates[0].eligibility, placement.AllowedHost())
                 self.assertEqual(server.host_evidence(key), refreshed)
 
