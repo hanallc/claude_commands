@@ -2165,7 +2165,7 @@ class GuestPlacementProbeTests(unittest.TestCase):
                  "mac 12345678-1234-1234-1234-123456789abd\n",
                  (1, "", "The Mac hardware UUID differs from the saved UUID.\n")),
                 ("the legacy row has no Mac identity", {key: value for key, value in saved_arm.items() if key != "mac_hardware_uuid"},
-                 f"mac {uuid}\n", (0, "The end proof rests on Nate's check because this row has no saved Mac identity.\n"
+                 f"mac {uuid}\n", (0, "The end proof rests on your check because this row has no saved Mac identity.\n"
                                      + saved_line, "")),
             ):
                 with self.subTest(name):

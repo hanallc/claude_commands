@@ -87,7 +87,7 @@ from scripts.accounts import outage_alerts
 if TYPE_CHECKING:
     from scripts.aws_target import gate_dispatch
     from scripts.build_targets.build_targets import MacDiskRecoveryRequest, MacDiskRecoveryState
-    from scripts.build_targets.mac_linux import EndProofSaved, GuestCleanupAlert, GuestSshIdentity
+    from scripts.build_targets.mac_linux import EndProofSaved, GuestCleanupAlert, GuestSshIdentity, SavedGuestAttempt
     from scripts.mac_test import eligibility, offload
     from scripts.mac_test.claim_state import ClaimScope, HeldClaim, RemoteJobClaim
     from scripts.production.gate_routes import SuiteMode
@@ -10590,9 +10590,12 @@ def read_state(directory: Path) -> ServiceState:
     return parse_service_state((directory / "state.json").read_text())
 
 
-def saved_guest_attempts(directory: Path) -> tuple[tuple[records.SavedPlacementAssignment, bool], ...]:
+def saved_guest_attempts(directory: Path) -> tuple[SavedGuestAttempt, ...]:
     """Read all saved Mac Linux attempts and whether each holds the guest slot."""
-    return tuple((row, _holds_consumed_guest_slot(row)) for row in read_state(directory).assignments.values()
+    from scripts.build_targets.mac_linux import SavedGuestAttempt
+
+    return tuple(SavedGuestAttempt(attempt=row, holds_slot=_holds_consumed_guest_slot(row))
+                 for row in read_state(directory).assignments.values()
                  if is_mac_linux_guest(row.assignment.destination))
 
 

@@ -2345,13 +2345,19 @@ printf '%s\\n' "$processes" | /usr/bin/awk '
     return isinstance(evidence, LegacyGuestRetirement) and isinstance(evidence.mac_identity, LegacyMacIdentityUnknown)
 
 
+@dataclass(frozen=True)
+class SavedGuestAttempt:
+    attempt: admission_records.SavedPlacementAssignment
+    holds_slot: bool
+
+
 def end_guest(row_id: str) -> int:
     """Save hand proof for the unique held guest with this short ID."""
     from scripts.build_queue.placement import (
         ClaimHolderIdentity, DispatchPathPending, ProviderClaimReference, TerminalAttemptReport, scaler_attempt_number,
     )
     service = import_module('scripts.build_queue.admission_service')
-    saved_guest_attempts = cast(Callable[[Path], tuple[tuple[admission_records.SavedPlacementAssignment, bool], ...]],
+    saved_guest_attempts = cast(Callable[[Path], tuple[SavedGuestAttempt, ...]],
                                 getattr(service, 'saved_guest_attempts'))
 
     def find_guest() -> admission_records.SavedPlacementAssignment:
@@ -2359,13 +2365,15 @@ def end_guest(row_id: str) -> int:
             attempts = saved_guest_attempts(store.root() / 'admission')
         except FileNotFoundError:
             attempts = ()
-        matches = [(saved, held) for saved, held in attempts if guest_row_id(execution_identity.attempt_key(
-            saved.assignment.episode, saved.assignment.attempt)) == row_id]
+        # After pruning, an old row ID can select a held attempt through a 32-bit collision.
+        # The command still requires end proof for the selected attempt.
+        matches = [row for row in attempts if guest_row_id(execution_identity.attempt_key(
+            row.attempt.assignment.episode, row.attempt.assignment.attempt)) == row_id]
         if len(matches) > 1:
             raise GuestEndRefused('More than one Mac Linux guest attempt has that row ID.')
-        if not matches or not matches[0][1]:
+        if not matches or not matches[0].holds_slot:
             raise GuestEndRefused('No held Mac Linux guest has that row ID.')
-        return matches[0][0]
+        return matches[0].attempt
 
     relies_on_mac_check = False
     try:
@@ -2418,7 +2426,7 @@ def end_guest(row_id: str) -> int:
     try:
         paths = claim_state.StatePaths(target_config.ssh_target_state_directory(TARGET), TARGET, platform='linux')
         identity = claim_state.ClaimIdentity(claim.claim_id, claim.episode, claim.attempt)
-        held = [row for row, holds_slot in saved_guest_attempts(store.root() / 'admission') if holds_slot]
+        held = [row.attempt for row in saved_guest_attempts(store.root() / 'admission') if row.holds_slot]
         if not held:
             status = 'The Mac Linux guest slot is free.'
         elif all(row.assignment != assignment for row in held):
@@ -2430,7 +2438,7 @@ def end_guest(row_id: str) -> int:
     except (OSError, ValueError, RecursionError):
         status = 'Cannot confirm the Mac Linux guest slot state.'
     if relies_on_mac_check:
-        print("The end proof rests on Nate's check because this row has no saved Mac identity.")
+        print('The end proof rests on your check because this row has no saved Mac identity.')
     print(f'End proof saved. {status}')
     return 0
 
