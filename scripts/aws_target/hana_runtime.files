@@ -1,5 +1,6 @@
 scripts/accounts/__init__.py
 scripts/accounts/accounts.py
+scripts/accounts/claude_login.py
 scripts/accounts/moves.py
 scripts/accounts/next_moves.py
 scripts/accounts/refusals.py
