@@ -18,11 +18,11 @@ The status line's `For you:` row shows how many efficiency proposals wait on the
 - `counts_line` orders production counts as questions, changes, efficiency, proposals. It omits zero counts. "efficiency" has no plural. Every kind is available through `/next`.
 - The status line `Review:` row shows only the session's adhoc count (List 1096, nate 2026-12-01). Example: `Review: 3 adhoc items`.
 - Rebuild items combine system comparisons with open needs. See [Rebuild needs](rebuild-needs.md#status-line) for the cache and evaluation rules.
-- `scripts/statusline/adhoc_items.py` reads one number from `~/.local/state/adhoc_review/<staff-id>`. Pink text shows the count during `/adhoc_review`. The number is bold. Zero removes the file and the count.
+- `scripts/statusline/adhoc_items.py` reads one number from `~/.local/state/adhoc_review/<staff-id>`. Pink text shows the count during `/adhoc_review`. The number is bold. A zero count stays on disk and hides the row.
 - `scripts/hooks/showrunner_footer.py` and `scripts/statusline/counts_row.py` pass `FooterCounts` through without change.
 - Tests: `scripts/production/test_footer_counts.py` covers the parser, missing and non-UTF-8 ledgers, sources and render order. `scripts/statusline/test_statusline.py` covers the adhoc row end to end in the status line.
 
-Review counts and holds use the staff ID from the current staff record. An unstaffed session uses its session ID. The first reader sweeps legacy files for known session IDs. A clear tries to move the old files before it changes the session ID. If a lock is busy, the next reader uses a local record to retry. When both count files exist, the reader keeps the newer count by file write time. If a move fails, the reader leaves the file and logs the error once. The count can lag by one write after a clear or when a session ID changes owners.
+Review counts and holds use the staff ID from the current staff record. An unstaffed session uses its session ID. Readers sweep legacy files as their staff rows appear. A clear tries to move the old files before it changes the session ID. If a lock is busy, the next reader uses a local record to retry. When both count files exist, the newer file wins by write time, including when it contains zero. If a move fails, the reader leaves the file and logs the error once. The count can lag by one write after a clear or when a session ID changes owners.
 
 ### The study layout (`~/.local/state/nightly-review/token-study/`)
 

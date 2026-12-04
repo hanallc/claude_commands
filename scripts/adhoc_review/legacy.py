@@ -38,8 +38,8 @@ def migrate_count(source: Path, target: Path) -> None:
         try:
             saved = target.stat().st_mtime_ns
         except FileNotFoundError:
-            saved = -1
-        if written >= saved:
+            saved = None
+        if saved is None or written >= saved:
             _ = read_count_value(source)
             _ = source.replace(target)
         else:

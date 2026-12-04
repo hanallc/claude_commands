@@ -336,6 +336,25 @@ class StaffSessionIdentityTests(StaffTestCase):
             assert isinstance(batch, review_hold.ReservedMessageBatch)
             self.assertEqual(tuple(item.text for item in batch.messages), expected)
 
+    def test_deferred_clear_does_not_restore_an_old_count_after_the_review_ends(self) -> None:
+        owner = self.fixture.worker.id
+        previous = staff.native_id(fixture_runtime_id("before-review-ends"))
+        _ = staff.update_current_session(owner, previous)
+        count = adhoc_items.count_file(previous)
+        count.parent.mkdir(parents=True)
+        _ = count.write_text("67", encoding="utf-8")
+        os.utime(count, ns=(1, 1))
+        with file_lock.exclusive(count.parent / ".counts.lock"):
+            self.record_start()
+            self.assertTrue(count.exists())
+        with (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": self.fixture.new_id}),
+              mock.patch("sys.argv", ["adhoc_items.py", "0"])):
+            adhoc_items.main()
+
+        self.assertEqual(adhoc_items.row(self.fixture.new_id), "")
+        self.assertFalse(count.exists())
+        self.assertEqual(adhoc_items.count_file(owner).read_text(encoding="utf-8"), "0")
+
     def test_clearing_a_worker_keeps_its_unit_and_same_folder_siblings_and_other_stores(self) -> None:
         staff_before = self.staff_file.read_bytes()
         before = self.fixture.panes.read_bytes(), self.fixture.parked.read_bytes()

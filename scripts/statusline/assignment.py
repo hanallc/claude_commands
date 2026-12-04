@@ -128,7 +128,7 @@ def read_adhoc(session_id: str, members: staff.StaffSnapshot) -> RenderRead[str]
         if legacy != path:
             sources.watch(legacy)
         try:
-            if not review_hold.sweep_legacy_reviews(lambda: members):
+            if not review_hold.sweep_legacy_reviews(lambda: members, count_path=path):
                 sources.mark_incomplete()
             value = adhoc_items.read_count(path, legacy)
         except FileNotFoundError:

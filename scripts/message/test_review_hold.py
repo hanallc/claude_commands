@@ -255,6 +255,31 @@ class ProducerBatchTests(unittest.TestCase):
         assert isinstance(batch, review_hold.ProducerBatch)
         self.assertEqual(tuple(item.text for item in batch.messages), reports)
 
+    def test_sweep_moves_a_legacy_hold_when_its_member_appears_in_a_later_snapshot(self) -> None:
+        first = staff.StaffRow(STAFF_ID, "producer", "Planner", staff.StaffRoot(),
+                               current_session=staff.StaffId("current-session"))
+        later_id = staff.StaffId("later-fixed")
+        later = staff.StaffRow(later_id, "producer", "Director", staff.StaffRoot(),
+                               current_session=staff.StaffId("later-current"))
+        first_reports = write_legacy_hold(self.root, first.id, FIRST_AT)
+        later_reports = write_legacy_hold(self.root, later.id, FIRST_AT)
+        holds = self.root / ".local/state/adhoc_review/.holds"
+        later_batch_key = review_hold.BatchRecipientKey(later.id)
+
+        _ = review_hold.sweep_legacy_reviews(lambda: staff.StaffSnapshot((first,)))
+        self.assertFalse((holds / f"{first.id}.json").exists())
+        self.assertTrue((holds / f"{later.id}.json").exists())
+        self.assertFalse(later_batch_key.state_path.exists())
+        for _ in range(2):
+            _ = review_hold.sweep_legacy_reviews(lambda: staff.StaffSnapshot((first, later)))
+
+        self.assertFalse((holds / f"{later.id}.json").exists())
+        for key, reports in ((BATCH_KEY, first_reports), (later_batch_key, later_reports)):
+            with review_hold.pause_lock(staff.StaffId(key.value)):
+                batch = review_hold.reserve_producer_batch(key, FIRST_AT, force=True, schedule=False)
+            assert isinstance(batch, review_hold.ReservedMessageBatch)
+            self.assertEqual(tuple(item.text for item in batch.messages), reports)
+
     def test_session_start_requests_release_for_the_current_producer(self) -> None:
         before = staff.StaffRow(STAFF_ID, "producer", "Planner", staff.StaffRoot(),
                                 current_session=staff.StaffId("before-clear"))

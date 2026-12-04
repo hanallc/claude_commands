@@ -29,7 +29,7 @@ from uuid import uuid4
 from scripts.adhoc_review.legacy import READ_ERRORS, count_file, migrate_count, migrate_once
 from scripts.adhoc_review.legacy import review_root as _review_root
 from scripts.lib import conf, file_lock, operation_deadline
-from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.user_zone import user_zone
 
 if TYPE_CHECKING:
@@ -492,10 +492,16 @@ def _move_legacy_review(row: StaffRow, session: str, *, schedule: bool = True) -
         print(f"saved review messages: {error}", file=sys.stderr)
 
 
+def _record_deferred_clear(row: StaffRow, session: str) -> None:
+    receipt = _deferred_clears() / session
+    if not receipt.exists():
+        _ = create_text_atomic(receipt, row.id)
+
+
 def _update_deferred_clear(row: StaffRow, session: str) -> None:
     receipt = _deferred_clears() / session
     if _has_legacy_review(row, session):
-        write_text_atomic(receipt, row.id)
+        _record_deferred_clear(row, session)
     else:
         receipt.unlink(missing_ok=True)
 
@@ -506,7 +512,7 @@ def migrate_legacy_before_clear(row: StaffRow, session: str) -> None:
         if not _has_legacy_review(row, session):
             return
     with suppress(*READ_ERRORS):
-        write_text_atomic(_deferred_clears() / session, row.id)
+        _record_deferred_clear(row, session)
     with suppress(*READ_ERRORS):
         _move_legacy_review(row, session, schedule=False)
     with suppress(*READ_ERRORS):
@@ -514,51 +520,44 @@ def migrate_legacy_before_clear(row: StaffRow, session: str) -> None:
 
 
 def sweep_legacy_reviews(read_staff: Callable[[], StaffSnapshot], *,
-                         message_kind: SessionMessageKind = SessionMessageKind.ORDINARY) -> bool:
-    """Move legacy files for current, fixed, and deferred session IDs."""
+                         message_kind: SessionMessageKind = SessionMessageKind.ORDINARY,
+                         count_path: Path | None = None) -> bool:
+    """Move legacy files. Return true when the requested count needs no retry."""
     if message_kind is SessionMessageKind.USER_ANNOUNCEMENT:
         return True
     root = _review_root()
-    done = root / ".legacy-sweep-v1"
-    deferred = set(_deferred_clears().glob("*"))
-    sessions = {path.name for path in deferred if not path.name.startswith(".")}
-    if not done.exists():
-        sessions.update(path.name for path in root.glob("*") if not path.name.startswith(".") and path.is_file())
-        sessions.update(path.stem for path in _legacy_hold_directory().glob("*.json") if not path.name.startswith("."))
+    deferred = {path.name: path for path in _deferred_clears().glob("[!.]*")}
+    sessions = set(deferred)
+    sessions.update(path.name for path in root.glob("[!.]*") if path.is_file())
+    sessions.update(path.stem for path in _legacy_hold_directory().glob("[!.]*.json"))
     if not sessions:
         return True
     from scripts.production import staff
 
     try:
         record = read_staff()
-        with file_lock.exclusive(root / ".legacy-sweep.lock", wait=False) as acquired:
-            if acquired is file_lock.LockResult.BUSY:
-                return False
-            run_deploy_sweep = not done.exists()
-            matched = False
-            for session in sorted(sessions):
-                try:
-                    receipt = _deferred_clears() / session
-                    if not run_deploy_sweep and receipt not in deferred:
-                        continue
-                    row = record.by_member_reference(session)
-                    if row is None and receipt in deferred:
-                        row = record.rows_by_id.get(staff.StaffId(receipt.read_text(encoding="utf-8")))
-                    if row is not None:
-                        matched = True
-                        if _has_legacy_review(row, session) or receipt in deferred:
-                            _move_legacy_review(row, session)
-                            _update_deferred_clear(row, session)
-                except READ_ERRORS as error:
-                    print(f"saved review messages: {error}", file=sys.stderr)
-            if run_deploy_sweep and matched:
-                done.touch()
-            return not any(_deferred_clears().glob("[!.]*"))
     except staff.StaffAbsent:
         return False
     except READ_ERRORS as error:
         print(f"saved review messages: {error}", file=sys.stderr)
         return False
+    complete = True
+    for session in sorted(sessions):
+        try:
+            receipt = deferred.get(session)
+            row = record.by_member_reference(session)
+            if row is None and receipt is not None:
+                with suppress(FileNotFoundError):
+                    row = record.rows_by_id.get(staff.StaffId(receipt.read_text(encoding="utf-8")))
+            if row is None or (receipt is None and not _has_legacy_review(row, session)):
+                continue
+            _move_legacy_review(row, session)
+            _update_deferred_clear(row, session)
+            if session != row.id and (count_path is None or count_path == count_file(row.id)):
+                complete &= not count_file(session).exists()
+        except READ_ERRORS as error:
+            print(f"saved review messages: {error}", file=sys.stderr)
+    return complete
 
 
 def kept_once(key: str) -> bool:

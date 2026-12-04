@@ -57,18 +57,11 @@ def format_count(remaining: int) -> str:
 
 
 def main() -> None:
-    path, legacy = _session_count_paths(os.environ["CLAUDE_CODE_SESSION_ID"])
-    remaining = int(sys.argv[1])
-    if remaining > 0:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.parent.is_dir():
-        return
+    path, _ = _session_count_paths(os.environ["CLAUDE_CODE_SESSION_ID"])
+    remaining = max(0, int(sys.argv[1]))
+    path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(path.parent / ".counts.lock"):
-        if remaining > 0:
-            write_text_atomic(path, str(remaining))
-        else:
-            legacy.unlink(missing_ok=True)
-            path.unlink(missing_ok=True)
+        write_text_atomic(path, str(remaining))
 
 
 if __name__ == "__main__":
