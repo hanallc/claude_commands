@@ -14,7 +14,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
 from importlib import import_module
@@ -895,7 +895,9 @@ class ImageReplyStore(image_store.ImageQuestionStore):
     @override
     def set_answer(self, item: str, question_id: str, answer: question_record.Answer) -> None:
         console_text.require(answer.text, "reply", identity=f"image/{item}/{question_id}",
-                             refusal=question_record.AnswerRefused)
+                             refusal=question_record.AnswerRefused,
+                             prepare_rewrite=lambda draft: replace(
+                                 draft, text=page_question.prepare_answer_text(draft.text)))
         super().set_answer(item, question_id, answer)
 
 

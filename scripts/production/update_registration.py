@@ -23,6 +23,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from importlib import import_module
 from pathlib import Path
+from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -2249,8 +2250,9 @@ def ask(production: QuestionScope, text: str, parts: QuestionParts, unit: str, r
             if quoted_title == text:
                 quoted_title = f"'{text}'"
             retry = f"\nTo change the title on a retry, pass --revise-title {quoted_title}."
-        raise RegistrationFailure("ask", f"question held for review: {text}: {accepted.refusal.findings}{retry}",
-                                  rewrite_block=accepted.refusal.rewrite_block)
+        refusal = question_review_details(accepted.outcome)
+        raise RegistrationFailure("ask", f"question held for review: {text}: {refusal.findings}{retry}",
+                                  rewrite_block=refusal.rewrite_block)
     now = datetime.now(production.zone)
     entry = OutstandingItem(since=now.strftime("%Y-%m-%dT%H:%M"), text=text, question=question,
                             asked_by=asker.id, parts=parts)
@@ -3041,7 +3043,7 @@ def keep_layout_fields(entry: OutstandingItem, stored: OutstandingItem) -> None:
 
 
 class HeldRegistrationQuestion(NamedTuple):
-    refusal: console_text.ConsoleRefusal
+    outcome: console_text.HeldDraft
 
 
 class ReviewedQuestion(NamedTuple):
@@ -3058,16 +3060,20 @@ class ReviewUnavailableQuestion(NamedTuple):
 AcceptedQuestion = ReviewedQuestion | ReviewUnavailableQuestion
 
 
-def _prepare_state_question_rewrite(draft: review.ConsoleDraft) -> review.ConsoleDraft:
+def _prepare_state_question_rewrite(draft: review.ConsoleDraft, original_title: str, *,
+                                    occupied_titles: set[str], submitted_titles: Counter[str]) -> review.ConsoleDraft:
     checked = check_question_title(draft.title)
     if isinstance(checked, RefusedQuestionTitle):
         raise ValueError(checked.reason)
     _ = _state_question_text(draft.text)
+    title = draft.title.strip()
+    if title in occupied_titles or submitted_titles[title] > int(title == original_title.strip()):
+        raise ValueError("The question title is already in use.")
     return draft
 
 
 def review_open_question(key: review.QuestionKey, item: QuestionForReview, *,
-                         prepare_rewrite: console_text.RewritePreparation = _prepare_state_question_rewrite
+                         prepare_rewrite: console_text.RewritePreparation
                          ) -> AcceptedQuestion | HeldRegistrationQuestion:
     # Import the reviewer only when the command files a full question.
     from scripts.console_text import check as console_text
@@ -3079,7 +3085,7 @@ def review_open_question(key: review.QuestionKey, item: QuestionForReview, *,
         return ReviewedQuestion(item.text, outcome.question)
     if isinstance(outcome, review.QuestionReviewUnavailable):
         return ReviewUnavailableQuestion(item.text, outcome.question, outcome.reason)
-    return HeldRegistrationQuestion(question_review_details(outcome))
+    return HeldRegistrationQuestion(outcome)
 
 
 def question_review_details(outcome: review.QuestionAwaitingFacts | review.QuestionReviewFailed) -> console_text.ConsoleRefusal:
@@ -3141,11 +3147,17 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
     since = now.strftime("%Y-%m-%dT%H:%M")
     entries: list[OutstandingItem] = []
     pending: list[AcceptedQuestion] = []
-    held: list[tuple[str, HeldRegistrationQuestion]] = []
+    held: list[tuple[str, console_text.ConsoleRefusal]] = []
     items_by_text: dict[str, OpenForUserItem] = {}
     for item in replacement.items:
-        if item.text not in items_by_text:
-            items_by_text[item.text] = item
+        first = items_by_text.setdefault(item.text, item)
+        if isinstance(item, QuestionForReview):
+            existing = previous.get(item.text)
+            if existing is not None:
+                if isinstance(existing, OutstandingReminder) or existing.question != item.question:
+                    raise RegistrationFailure("questions", f"{item.text!r} belongs to another open item.")
+            elif not isinstance(first, QuestionForReview) or first.question != item.question:
+                raise RegistrationFailure("questions", f"The submission has conflicting entries for {item.text!r}.")
     # Validate all new object questions before starting any review.
     for item in items_by_text.values():
         if item.text not in previous and isinstance(item, OpenQuestionWithoutText):
@@ -3161,6 +3173,8 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
                 refused.append(f"{text}: {checked.reason}")
     if refused:
         raise RegistrationFailure("questions", "; ".join(refused))
+    occupied_titles = {record.item["text"].strip() for record in records}
+    submitted_titles = Counter(title.strip() for title in items_by_text)
     for item in items_by_text.values():
         entry = OutstandingItem(since=previous[item.text].since.strftime("%Y-%m-%dT%H:%M")
                                 if item.text in previous else since, text=item.text)
@@ -3176,7 +3190,9 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
         elif isinstance(item, QuestionForReview):
             from scripts.notify import review
 
-            accepted = review_open_question(review.QuestionKey(production.name, item.text), item)
+            accepted = review_open_question(review.QuestionKey(production.name, item.text), item,
+                prepare_rewrite=lambda draft: _prepare_state_question_rewrite(
+                    draft, item.text, occupied_titles=occupied_titles, submitted_titles=submitted_titles))
             if isinstance(accepted, ReviewedQuestion):
                 entry["question"], entry["reviewed"] = item.question, accepted.reviewed
                 pending.append(accepted)
@@ -3184,11 +3200,13 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
                 entry["question"], entry["review_unavailable"] = item.question, accepted.reason
                 pending.append(accepted)
             else:
-                held.append((item.text, accepted))
+                if isinstance(accepted.outcome, review.QuestionRewriteSuggested):
+                    occupied_titles.add(accepted.outcome.checked_rewrite.title.strip())
+                held.append((item.text, question_review_details(accepted.outcome)))
         entries.append(entry)
     if held:
-        details = "; ".join(f"{title}: {item.refusal.findings}" for title, item in held)
-        rewrites = "\n\n".join(item.refusal.rewrite_block for _, item in held if item.refusal.rewrite_block)
+        details = "; ".join(f"{title}: {refusal.findings}" for title, refusal in held)
+        rewrites = "\n\n".join(refusal.rewrite_block for _, refusal in held if refusal.rewrite_block)
         raise RegistrationFailure("questions", "question held for review: " + details,
                                   rewrite_block=rewrites)
     for stored in open_entries(production, identities):

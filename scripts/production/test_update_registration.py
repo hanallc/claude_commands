@@ -1132,6 +1132,92 @@ class QuestionIdentityTests(RegistrationFixture):
                     self.assertTrue(runner.prompts[2].endswith(f"\nDraft:\n{edited}"))
                 self.assertIn(indent + copied_body, [row["question"] for row in self.question_rows()])
 
+    def test_questions_holds_rewrites_with_occupied_titles(self) -> None:
+        question_title = "Choose the layout"
+        reminder_title = "Review the labels"
+        self.file_question(question_title, "Keep the current layout?")
+        seeded = self.run_command("questions", "--state", str(self.question_state([reminder_title])))
+        self.assertEqual(seeded.returncode, 0, seeded.stdout + seeded.stderr)
+        rows = self.question_rows()
+        reminders = self.outstanding().read_bytes()
+        notify = self.state / "notify"
+        body = "Both labels fit."
+
+        for title, siblings in ((question_title, []), (reminder_title, []), ("Check the panel", ["Check the panel"])):
+            runner = ConsoleEditingReviewer(({"title": title, "text": body},))
+            with (self.subTest(title=title), mock.patch.dict(self.env, {"NOTIFY_STATE_DIR": str(notify)}),
+                  mock.patch.object(review, "review_question") as reader,
+                  mock.patch.object(review, "GUIDE", self.root),
+                  mock.patch.object(review, "reviewer_environment", return_value=({}, "claude2")),
+                  mock.patch.object(review, "reviewer_binary", return_value=review.ResolvedReviewerBinary(Path("claude"))),
+                  mock.patch.object(review, "run_process", new=runner)):
+                state = self.question_state([{"text": "Open the panel", "question": "Read /tmp/layout.toml."}, *siblings])
+                held = self.run_command("questions", "--state", str(state))
+                self.assertEqual(held.returncode, 2, held.stdout + held.stderr)
+                self.assertIn("omit-file-path: /tmp/layout.toml", held.stdout)
+                self.assertNotIn("The Console check rewrote the draft.", held.stdout)
+                self.assertEqual(len(runner.prompts), 1)
+                reader.assert_not_called()
+                self.assertEqual(self.question_rows(), rows)
+                self.assertEqual(self.outstanding().read_bytes(), reminders)
+                self.assertFalse(list((notify / "question-verdicts").glob("*.json")))
+
+    def test_questions_reserves_the_titles_of_approved_rewrites(self) -> None:
+        title = "Check the panel"
+        body = "Both labels fit."
+        runner = ConsoleEditingReviewer((
+            {"title": title, "text": body},
+            {"verdict": "send", "title": "", "action": None, "body": f"## {title}\n\n{body}",
+             "questions": [], "failed_rules": [], "preserves_original": True},
+            {"title": title, "text": "The left label fits."},
+        ))
+        state = self.question_state([
+            {"text": "Check both labels", "question": "Read /tmp/labels.toml."},
+            {"text": "Check one label", "question": "Read /tmp/label.toml."},
+        ])
+        with (mock.patch.dict(self.env, {"NOTIFY_STATE_DIR": str(self.state / "notify")}),
+              mock.patch.object(review, "review_question") as reader,
+              mock.patch.object(review, "GUIDE", self.root),
+              mock.patch.object(review, "reviewer_environment", return_value=({}, "claude2")),
+              mock.patch.object(review, "reviewer_binary", return_value=review.ResolvedReviewerBinary(Path("claude"))),
+              mock.patch.object(review, "run_process", new=runner)):
+            held = self.run_command("questions", "--state", str(state))
+        self.assertEqual(held.returncode, 2, held.stdout + held.stderr)
+        self.assertIn("omit-file-path: /tmp/label.toml", held.stdout)
+        self.assertEqual(held.stdout.count("The Console check rewrote the draft."), 1)
+        self.assertIn(f"## {title}\n\n{body}", held.stdout)
+        self.assertNotIn("The left label fits.", held.stdout)
+        self.assertEqual(len(runner.prompts), 3)
+        reader.assert_not_called()
+        self.assertEqual(self.question_rows(), [])
+
+    def test_questions_refuses_conflicting_bodies_before_review(self) -> None:
+        title = "Choose the layout"
+        body = "Keep the current layout?"
+        reminder = "Review the labels"
+        self.file_question(title, body)
+        seeded = self.run_command("questions", "--state", str(self.question_state([reminder])))
+        self.assertEqual(seeded.returncode, 0, seeded.stdout + seeded.stderr)
+        rows = self.question_rows()
+        reminders = self.outstanding().read_bytes()
+        with mock.patch.object(review, "review_question") as reader:
+            for entries, reason in (([{"text": title, "question": "Remove the layout?"}], "another open item"),
+                                    ([{"text": reminder, "question": body}], "another open item"),
+                                    ([{"text": "New layout", "question": body},
+                                      {"text": "New layout", "question": "Remove the layout?"}], "conflicting entries")):
+                with self.subTest(reason=reason, entries=entries):
+                    state = self.question_state([*entries])
+                    held = self.run_command("questions", "--state", str(state))
+                    self.assertEqual(held.returncode, 2, held.stdout + held.stderr)
+                    self.assertIn(reason, held.stdout)
+                    self.assertEqual(self.question_rows(), rows)
+                    self.assertEqual(self.outstanding().read_bytes(), reminders)
+            state = self.question_state([title, {"text": title, "question": body}, reminder])
+            resent = self.run_command("questions", "--state", str(state))
+        self.assertEqual(resent.returncode, 0, resent.stdout + resent.stderr)
+        self.assertEqual(self.question_rows(), rows)
+        reader.assert_not_called()
+
     def test_question_review_and_defer_keep_the_fixed_asker(self) -> None:
         held = review.QuestionAwaitingFacts("Keep the layout?", ("Which layout?",))
         with mock.patch.object(review, "review_question", return_value=held):

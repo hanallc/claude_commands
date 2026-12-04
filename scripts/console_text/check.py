@@ -10,6 +10,7 @@ import re
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from io import StringIO
 from pathlib import Path
 from typing import Literal, cast, get_args, override
 
@@ -261,6 +262,11 @@ def require(text: str | Sequence[str], kind: Kind, *, identity: str | review.Que
         raise refusal(f"Revise the {kind} draft. {message}")
 
 
+def _prepare_file_rewrite(draft: review.ConsoleDraft) -> review.ConsoleDraft:
+    with StringIO(draft.text, newline=None) as reader:
+        return replace(draft, text=reader.read())
+
+
 def main(arguments: Sequence[str]) -> int:
     """Check a draft before the filing command writes it."""
     parser = argparse.ArgumentParser(description=main.__doc__)
@@ -269,11 +275,11 @@ def main(arguments: Sequence[str]) -> int:
     args = parser.parse_args(arguments)
     try:
         path = cast(Path, args.file).resolve()
-        draft = path.read_text(encoding="utf-8")
+        draft = path.read_text(encoding="utf-8", newline=None)
         if not draft.strip():
             raise ValueError("The draft is empty.")
         kind = cast(Kind, args.kind)
-        require(draft, kind, identity=review.QuestionKey(kind, str(path)))
+        require(draft, kind, identity=review.QuestionKey(kind, str(path)), prepare_rewrite=_prepare_file_rewrite)
     except (OSError, ValueError) as error:
         print(f"Console text: {error}", file=sys.stderr)
         return 1

@@ -24,7 +24,7 @@ from typing import ClassVar, Literal, cast, override
 from unittest.mock import call, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from scripts.console_text.test_support import accepting_console_text
+from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text
 from scripts.review_links.browser_test_support import Chrome, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib import atomic_file, conf, file_lock, process_start
@@ -2001,6 +2001,39 @@ class ImageQuestionTests(ImagesFixture):
                 images.answer_question(self.root, identity, "Q1", reply)
             reader.assert_called_once_with(review.QuestionKey(f"reply/image/{identity}/Q1", ""), reply, console_kind="reply")
         self.assertEqual(store.questions(identity), before)
+
+    def test_image_question_reply_rewrite_uses_the_answer_fields(self) -> None:
+        record = self.register()
+        self.ask(record)
+        identity = record["id"]
+        store = image_store.ImageQuestionStore(images.images_root(self.root))
+        text = "The panel opens.\n\nBoth labels fit."
+        runner = ConsoleEditingReviewer((
+            {"title": "", "text": f"  {text}  \n"},
+            {"verdict": "send", "title": "", "body": text, "action": None, "questions": [],
+             "failed_rules": [], "preserves_original": True},
+        ))
+        _ = write_config_fixture(self.temporary / "config" / "notify.conf", "review_timeout_seconds=60\n")
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.temporary / "notify")}),
+              patch.object(review, "review_question") as reader,
+              patch.object(review, "GUIDE", self.temporary),
+              patch.object(review, "reviewer_environment", return_value=({}, "claude2")),
+              patch.object(review, "reviewer_binary", return_value=review.ResolvedReviewerBinary(Path("claude"))),
+              patch.object(review, "run_process", new=runner)):
+            with self.assertRaises(question_record.AnswerRefused) as held:
+                images.answer_question(self.root, identity, "Q1", "Open /tmp/layout.toml. Both labels fit.")
+            self.assertIsNone(store.questions(identity)[0].answer)
+            _, _, after_heading = str(held.exception).partition("The Console check rewrote the draft.\n\n")
+            printed, _, _ = after_heading.partition("\n\nSend this text again as written")
+            self.assertEqual(printed, text)
+            self.assertTrue(runner.prompts[1].endswith(f"\nDraft:\n{text}"))
+            images.answer_question(self.root, identity, "Q1", f"  {printed}  \n")
+            reader.assert_not_called()
+        self.assertEqual(len(runner.prompts), 2)
+        saved = store.questions(identity)[0].answer
+        self.assertIsInstance(saved, question_record.Answer)
+        assert saved is not None
+        self.assertEqual(saved.text, text)
 
     def test_feedback_completion_keeps_an_answer_received_during_delivery_visible_and_new(self) -> None:
         for action in ('feedback', 'approved'):

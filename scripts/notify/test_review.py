@@ -1604,6 +1604,31 @@ class LocalReviewTests(unittest.TestCase):
             self.assertTrue(runner.prompts[3].endswith(f"\nDraft:\n{indented.body}"))
             self.assertEqual(len(runner.prompts), 4)
 
+    def test_console_file_rewrite_approval_survives_crlf_resend(self) -> None:
+        from scripts.console_text import check as console_text
+
+        text = "The panel opens.\n\nBoth labels fit."
+        crlf = text.replace("\n", "\r\n")
+        draft = review.Draft("demo", "0", "", NoActionRequired(), text, False)
+        runner = ConsoleEditingReviewer((
+            {"title": "", "text": crlf},
+            verdict(draft) | {"preserves_original": True},
+        ))
+        file = self.root / "reply.md"
+        args = ["--kind", "reply", "--file", str(file)]
+        with (mock.patch.object(review, "review_question") as reader,
+              mock.patch.object(review, "run_process", new=runner), redirect_stderr(io.StringIO()) as errors):
+            _ = file.write_text("Open /tmp/layout.toml. Both labels fit.")
+            self.assertEqual(console_text.main(args), 1)
+            _, _, after_heading = errors.getvalue().partition("The Console check rewrote the draft.\n\n")
+            printed, _, _ = after_heading.partition("\n\nSend this text again as written")
+            self.assertEqual(printed, text)
+            self.assertTrue(runner.prompts[1].endswith(f"\nDraft:\n{text}"))
+            _ = file.write_bytes(printed.replace("\n", "\r\n").encode())
+            self.assertEqual(console_text.main(args), 0)
+            reader.assert_not_called()
+            self.assertEqual(len(runner.prompts), 2)
+
     def test_console_approval_clears_carried_findings_after_a_zone_change(self) -> None:
         from scripts.console_text import check as console_text
 

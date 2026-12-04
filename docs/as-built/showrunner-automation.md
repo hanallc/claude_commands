@@ -1040,6 +1040,8 @@ New answers mark the navigation entry until the user visits the page.
   `OUTSTANDING` is `<SHOWRUNNER_STATE_DIR>/outstanding/<showrunner staff id>.json`.
   A missing `open_for_user` key preserves the existing items.
   A new question requires its full text.
+  A supplied body must match the open question with that title. Conflicting bodies refuse the submission.
+  A rewrite needs a title free of conflicts with open items, sibling entries, and other rewrites in the submission.
   The `questions` command uses the same fast check and model review as `ask`.
 
 - `ask --ask "<one line>" [--context "<why now>"] [--item "<entry>" ...] [--recommend "<choice and why>"] [--choice "<answer>" ...] [--unit <unit>]` files a reviewed question without a reply to the user.
@@ -1069,6 +1071,7 @@ New answers mark the navigation entry until the user visits the page.
   The cache accepts the checked rewrite for the request without a model call for seven days.
   A rewrite with a revised question title uses the key for that title.
   The filing command prepares the rewrite with the same field rules it uses for submitted drafts.
+  Image answers trim outer whitespace. The file checker converts line endings to LF.
   If the command cannot file the prepared fields, it shows the original refusal.
   The approval key uses the exact prepared title and body.
   If a lock or write fails during cleanup, the check reports the error and accepts the approved draft.

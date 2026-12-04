@@ -91,16 +91,21 @@ def ask(store: QuestionStore, target: change_page.QuestionDeliveryTarget,
         return change_page.ready_and_claim_question(status, path, record, saved)
 
 
+def prepare_answer_text(text: str) -> str:
+    return text.strip()
+
+
 def answer(store: QuestionStore, item: str, question_id: str, text: str) -> Answered | AnswerRefused:
     """Write one answer; the store checks the id again under its record lock."""
-    if not text.strip():
+    text = prepare_answer_text(text)
+    if not text:
         return AnswerRefused('Enter an answer first.')
     question = next((question for question in store.questions(item) if question.question_id == question_id), None)
     if question is None:
         return AnswerRefused('Unknown question id.')
     if question.answer is not None:
         return AnswerRefused('This question already has an answer.')
-    response = question_record.Answer(text.strip(), datetime.now(UTC).isoformat())
+    response = question_record.Answer(text, datetime.now(UTC).isoformat())
     try:
         store.set_answer(item, question_id, response)
     except question_record.AnswerRefused as error:
