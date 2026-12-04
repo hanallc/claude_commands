@@ -1979,6 +1979,7 @@ process.stdout.write($("leftover-rows").innerHTML);
                         memory_age: float | None = None, memory_attempt: str = "guest-attempt",
                         vcpus: int | None = None, unit: str = "", what: str = "",
                         owner: unit_labels.UnitLabels | None = None,
+                        cleanup_pid: int | None = None,
                         cpu: BoxCpu | CpuNotReported = FIXTURE_GUEST_CPU_NOT_REPORTED) -> memory_feed.MemoryPage:
         base = captured_reading()
         now = base.explanation.now
@@ -1999,7 +2000,8 @@ process.stdout.write($("leftover-rows").innerHTML);
         pending = replace(guest, pid=8201, started_at=now - unconfirmed_age, mac_placement="",
                           confirmed_guest=None,
                           execution=execution_identity.ExecutionEvidenceUnavailable("guest has no start record", now))
-        running = (guest, pending)
+        running = tuple(replace(step, execution=execution_identity.ExecutionEvidenceUnavailable("cleanup unconfirmed", now))
+                        if step.pid == cleanup_pid else step for step in (guest, pending))
         explained = tuple(admission_records.ExplainedRunningStep(step, admission_records.AdmissionTimeNotRecorded(),
             0, 0, 0, owner=str(step.pid)) for step in running)
         reading = replace(base, view=replace(base.view, running=running),
@@ -2886,6 +2888,14 @@ process.stdout.write($("leftover-rows").innerHTML);
         pending = next(row for row in page["walk"] if row["pid"] == 8201)
         self.assertEqual(pending.get("guest_unconfirmed"), "not confirmed")
         self.assertNotIn("guest_run", pending)
+
+    def test_guest_cleanup_unconfirmed_shows_outside_running(self) -> None:
+        for pid in (8200, 8201):
+            with self.subTest(pid=pid):
+                page = self.guest_gate_page(cleanup_pid=pid, what="devtools: test named")
+                self.assertIn("devtools: test named · cleanup unconfirmed", page["mac_idle_alert"])
+                self.assertFalse(any(row["pid"] in (pid, 8202) for row in page["walk"]))
+                self.assertEqual(sum(memory_feed.shown_in_running_table(row) for row in page["walk"]), 1)
 
     def test_guest_unit_without_a_showrunner_omits_the_showrunner_field(self) -> None:
         for what in ("", "handler"):

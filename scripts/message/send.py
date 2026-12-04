@@ -2081,6 +2081,10 @@ def remote_once_receipt(destination: OnceRemoteDestination, key: str) -> bool:
             and result.header.detail == ONCE_ACCEPTED)
 
 
+def repeat_window_applies(message: Message) -> bool:
+    return message.message_kind is not review_hold.SessionMessageKind.USER_ANNOUNCEMENT
+
+
 def recorded_delivery(message: Message, repeat: timedelta | None, at: datetime, *,
                       live: bool = False, aliases: tuple[str, ...] = (), push: PushIdentity | None = None
                       ) -> ClaimGranted | RepeatAccepted | RepeatPending:
@@ -2095,7 +2099,7 @@ def recorded_delivery(message: Message, repeat: timedelta | None, at: datetime, 
         pending = pending_deliveries(state)
         if codex_pane_unconfirmed(pending, addresses, at, repeat):
             return RepeatCodexPanePending(CODEX_PANE_UNCONFIRMED)
-        if repeat is not None:
+        if repeat is not None and repeat_window_applies(message):
             if push is not None:
                 addresses = (push_slot(state, push),)
             for address in dict.fromkeys(addresses):
@@ -2672,10 +2676,11 @@ def claim(message: Message, recipient: StableRecipient, repeat: timedelta | None
         if repeat is not None and last is not None and at - datetime.fromisoformat(last) < repeat:
             if unaccepted:
                 return RepeatPending(pending_reason)
-            if live:
-                return RepeatAccepted(still_live(message.key, message.sender, datetime.fromisoformat(last), repeat, push=push))
-            minutes = repeat.total_seconds() / 60
-            return RepeatAccepted(key_window_skip_reason(message.key, recipient.value, last, minutes))
+            if repeat_window_applies(message):
+                if live:
+                    return RepeatAccepted(still_live(message.key, message.sender, datetime.fromisoformat(last), repeat, push=push))
+                minutes = repeat.total_seconds() / 60
+                return RepeatAccepted(key_window_skip_reason(message.key, recipient.value, last, minutes))
         attempt = (codex_pane_attempt if codex_pane_attempt is not None
                    else PendingDelivery(started=at.isoformat(), limit_seconds=delivery_limit))
         if isinstance(message.claude_attempt, ClaudeDeliveryAttempt):
@@ -6943,6 +6948,11 @@ def release_reserved_batch(key: review_hold.BatchRecipientKey, selection: Recipi
         review_hold.settle_producer_batch(key, batch, now().timestamp(), settlement)
 
 
+def repeat_guard_protected(message: Message) -> bool:
+    return (message.human or message.sender.casefold() == USER
+            or message.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT)
+
+
 def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableRecipient,
                        attempt: StableRecipient, started: datetime, window: timedelta | None, *,
                        urgent: bool, wait: review_hold.BatchWait = review_hold.BatchWait.GROUP) -> Result:
@@ -6958,7 +6968,7 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
             return Result("pending", prior.reason)
         held = repeat_guard.check(STATE / "repeats", repeat_guard.Attempt(
             message.sender, attempt.value, message.text, machine(), started.timestamp(),
-            message.human or message.sender.casefold() == USER))
+            repeat_guard_protected(message)))
         if held.held:
             return RepeatGuardHeld("held", f"repeat guard: copy {held.copies} held; owner notice queued")
         saved = review_hold.ReviewMessage(message.shown_sender, started.timestamp(),
@@ -7333,7 +7343,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
             and not isinstance(route, (RecipientLookupFailed, RemoteDelivery))):
         guarded = repeat_guard.check(STATE / "repeats", repeat_guard.Attempt(
             sender, attempt_recipient.value,
-            text, machine(), started.timestamp(), options.human or sender.casefold() == USER or options.to == USER))
+            text, machine(), started.timestamp(), repeat_guard_protected(message) or options.to == USER))
 
     new_message_result: Result | None = None
     if refused:

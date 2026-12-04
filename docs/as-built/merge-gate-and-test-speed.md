@@ -1394,7 +1394,7 @@ Fast-track then uses gate recovery to stop any recorded groups that remain.
 An empty helper module can pass discovery. A failed package import stops the check.
 The fast check imports each changed Python module after the tests pass.
 `config/fast_track.conf` supplies the size, file, time, push-attempt, and refused-path limits.
-Imports of refused repository modules also refuse the fix, including indirect imports.
+Fast-track refuses matches against `refused_paths` in the paths named on the command line or changed by the patch.
 
 `GitRunner` is the only place in `fast_track.py` that starts Git.
 It keeps successful reads of objects addressed by full hash for one `reconcile` pass.

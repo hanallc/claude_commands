@@ -4724,6 +4724,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             row["kill_ref"] = reference
 
     guest_placements: set[str] = set()
+    guest_cleanup: list[str] = []
     guest_start_limit_seconds: float | None = None
     memory_now = time.time()
     for entry in explanation.running:
@@ -4801,6 +4802,14 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row["runs_on"] = placed["runs_on"]
                 remote_row["targets"] = placed["targets"]
                 remote_row["because"] = placed.get("because", "")
+            cleanup_unconfirmed = (guest_gate and isinstance(evidence, execution_identity.ExecutionEvidenceUnavailable)
+                                   and evidence.reason == admission_service.GUEST_CLEANUP_UNCONFIRMED)
+            if (guest or cleanup_unconfirmed) and step.mac_placement:
+                guest_placements.add(step.mac_placement)
+            if cleanup_unconfirmed:
+                guest_cleanup.append(f"{named.name} · {admission_service.GUEST_CLEANUP_UNCONFIRMED}")
+                replace_hold_with_remote_row(step.owner_run, remote_row)
+                continue
             if guest:
                 remote_row["guest_run"] = {"target": MAC_LINUX_TARGET, "attempt": guest.attempt}
                 sample = guest.memory
@@ -4810,8 +4819,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     remote_row["read_at"] = sample.read_at
                     if isinstance(sample.cpu, remote_use.BoxCpu):
                         remote_row["cpu_share"] = box_cpu_share(sample.cpu)
-                if step.mac_placement:
-                    guest_placements.add(step.mac_placement)
             elif scaler is not None:
                 remote_row["scaler_run"] = scaler
                 remote_row = {**remote_row, **aws_prices.scaler(step, scaler["target"])}
@@ -5262,6 +5269,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         "mac_idle_alert": "\n".join(text for text in (
             mac_idle.view_alert_line(time.time(), zone,
                 block=mac_idle_alert.BlockText.OMITTED if routes.blocked() else mac_idle_alert.BlockText.SHOWN) or "",
+            *guest_cleanup,
             *(f"Mac unplaced run: pid {run.pid}; {run.command}" for run in mac_reading.unplaced_runs)) if text),
         "targets": target_availability.availability_rows(snapshots, labels, zone),
         "cloud_slots_used": cloud_slots_used, "cloud_slots": cloud_slots,

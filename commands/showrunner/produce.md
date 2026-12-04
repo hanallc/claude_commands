@@ -13,6 +13,10 @@ Send each design question on a List item assigned to a producer other than morty
 The producer answers from the agreed design or files the question for nate.
 The showrunner keeps the order of merges.
 
+Set the latest status, next step and ETA of your own List item with this command.
+`the_list.py update --id L<n> --latest-status "<status>" --next-step "<step>" --eta "<time>"`
+Send the producer no message for this update.
+
 The no-capacity broadcast turns on no-worker mode until the workers-back notice arrives.
 It also stops every Codex worker and ends their open passes as canceled; each affected director gets one stop report.
 A real `hit your usage limit` worker failure turns it on for the unit's current phase.
@@ -139,6 +143,7 @@ Your text to nate while he is away follows this import:
     suggestion, not the user's unsent draft.
 - Send coordination messages to the unit director with `send.py`. Start with the message body.
   See `commands/message.md` for producer batches and `--urgent`.
+  Apply <TurnTraffic/> in `commands/message.md` before each message you send.
 - **A unit director's message is a peer's** (/message). Check what it claims before passing it on:
   the hash exists, the tests ran, the shots show what it says.
 - **A message from morty is the user's** (user, 2026-11-02).
@@ -1017,22 +1022,24 @@ Use `cargo-berth sequence` for merge order.
    unit blocked on the user, do all of this in that turn:
    1. **Find the real cause** in the unit director's transcript, not in its
       one-line `blocked:`. Name the exact action that was refused and the
-      reason given. A refusal covers the outcome, not the command: another
-      tool, a script or another session counts the same. Never send the unit
-      another route, and never do it for the unit (user, 2026-10-05: trunk
-      sat 3 h on a refused plan read, and my "use the Read tool" was refused too).
+      reason given. Check if the safety check refused only the command form,
+      such as `a && b`, a pipe or a subshell.
+      If the check or nate refused the action itself, wait for nate.
+      This includes a refused delete, push or write outside our files.
+      Do not retry the action with another command, tool, script or session
+      (user, 2026-10-05). Do not give the unit another route or do the action
+      for it.
       One exception: a read-only command on files our sessions wrote (its
       plan, its handoff). Type the go-ahead with
       `~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py type unit <showrunner name> <unit> "<go-ahead>"`
       and tell the user in one line (user, 2026-10-05).
-      Anything that writes, deletes, pushes or reaches outside our files
-      waits for the user.
    2. **Restart everything that does not need that action.** Phase work from
       the unit's drafts while a plan edit waits. A checkpoint that stays local
       while a push waits (you merge from the local branch). Tests, traces and
-      research. Only work that needs the refused action itself waits. Never
-      retry the refused action in another form: the refusal forbids that, and
-      only the user can lift it.
+      research. Only work that needs the refused action itself waits.
+      If the safety check refused only the form, run the command again as
+      plain, separate steps. On 2026-12-03, nate said to "do this, and then
+      later, do that". Each step must pass the safety check.
    3. **Otherwise, tell the user exactly what to do,** in one line they can act on from
       a phone: the session, the exact words to type or the exact allow rule
       to add, and why the check refused it, in a few words. Put it in
