@@ -117,9 +117,11 @@ Publication then tries `Change-Review-Item`, the digits in the subject scope, an
 `add --merged` finds the merge that carries a supplied row commit.
 It searches `origin/main` if the production's merge branch lacks the commit.
 With a merge ID, it searches for the row in that merge's own commits.
+It uses the same checkpoint row selection as `list-ready`.
 One List item carries all changes to its work. Publication creates a separate item when no work item resolves.
 A producer can run `change_review.py move-item --row OWNER/C123 --from L456 --item L789` to correct a separate item created in error. The command moves the change to its work item. It refuses a separate item with Nate's answer or verdict.
 Repeat the command after a write failure. Use the reported `--request-id` for an interrupted `add`.
+The retry can finish a saved row after the checkpoint's phase item changes.
 
 ## backfill-items
 

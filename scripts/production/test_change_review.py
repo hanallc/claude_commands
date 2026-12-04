@@ -1939,10 +1939,12 @@ class ReadyListTests(ProducerFixture):
             ("F001-fork", "Change before two checkpoints", "list-ready", ""),
             ("F005", "Add from main when integration lacks the row", "add", work.id),
             ("F006", "Explicit item in the supplied merge", "add", work.id),
+            ("F008", "Replacement row in the supplied merge", "add", work.id),
         ):
             with self.subTest(finding=finding):
                 base = self.git("rev-parse", "HEAD")
-                cell = f" | item {work.id}" if finding in ("F004", "F006") else ""
+                cell = (f" | item {work.id}" if finding in ("F004", "F006")
+                        else f" | item {separate.id}" if finding == "F008" else "")
                 row_commit = commit(pictured_review_lines(
                     f"fix(panel): {title}\n\nChange-Review: {title} | Read | Ready{cell}"), base)
                 phases: list[tuple[str, str]] = []
@@ -1965,13 +1967,18 @@ class ReadyListTests(ProducerFixture):
                     duplicate = commit(pictured_review_lines(
                         f"fix(other): {title}\n\nChange-Review: {title} | Read | Other result | item {separate.id}"), base)
                     tip = commit("Merge another row with the same title", checkpoint, duplicate)
+                elif finding == "F008":
+                    replacement = commit(pictured_review_lines(
+                        f"checkpoint(panel): {title}\n\nChange-Review: {title} | Read | Ready | item {work.id}"), row_commit)
+                    tip = checkpoint = commit("Merge the replacement row", base, replacement)
                 else:
                     tip = checkpoint = commit("Save the phase", row_commit)
                 merge_message = f"Merge {finding} into integration"
                 if finding == "F004":
                     merge_message += f"\n\nChange-Review-Item: {separate.id}"
                 merge = commit(merge_message, base, tip)
-                phases.append((checkpoint, separate.id if finding in ("F001", "F002", "F001-fork", "F006") else work.id))
+                phases.append((checkpoint, separate.id if finding in ("F001", "F002", "F001-fork", "F006", "F008")
+                               else work.id))
                 if finding == "F002":
                     phases.append((merge, work.id))
                 for sha, identity in phases:
@@ -1987,7 +1994,8 @@ class ReadyListTests(ProducerFixture):
                     _ = self.git("fetch", "origin", "main")
                     if finding == "F005":
                         _ = self.git("update-ref", "refs/remotes/origin/integration", base)
-                    merged = row_commit if finding in ("F003", "F005") else checkpoint if finding == "F006" else merge
+                    merged = (row_commit if finding in ("F003", "F005")
+                              else checkpoint if finding in ("F006", "F008") else merge)
                     code, _, warning = run("add", "--production", "top", "--repo", str(self.repo),
                                            "--merged", merged, "--change", title, "--check", "Read",
                                            "--see", "Ready", "--image", image)
@@ -2163,12 +2171,22 @@ class ReadyListTests(ProducerFixture):
         replace_path = os.replace
         work = the_list.add(KEEPER_ID, "Work on the panel", owner=self.unit.id, source="test", changes={})
         work_path = the_list.folder(KEEPER_ID) / f"{work.id}.md"
-        for failure in ("kill", "write error", "intervening List edit", "failed Review restore"):
+        for failure in ("kill", "write error", "intervening List edit", "failed Review restore", "changed phase item"):
             with self.subTest(failure=failure):
-                _ = self.merge_change(f"Change-Review-Item: {work.id}\n"
+                changed_phase = failure == "changed phase item"
+                first_item = (the_list.add(KEEPER_ID, "Earlier phase work", owner=self.unit.id, source="test", changes={})
+                              if changed_phase else work)
+                trailer = "" if changed_phase else f"Change-Review-Item: {work.id}\n"
+                _ = self.merge_change(trailer
                                       + f"Change-Review: First for {failure} | Read | Ready\n"
                                       + f"Change-Review: Second for {failure} | Read | Ready",
                                       branch=failure.replace(" ", "-"))
+                checkpoint = self.git("rev-parse", "HEAD^2")
+                history = Path(os.environ["UNIT_HISTORY_DIR"]) / "runs" / f"{checkpoint}.jsonl"
+                event = cast(dict[str, object], json.loads(history.read_text()))
+                if changed_phase:
+                    event["phase_id"] = first_item.id
+                    _ = history.write_text(json.dumps(event) + "\n")
                 self.promote()
                 before = work_path.read_bytes()
                 prior = the_list.load(KEEPER_ID, work.id).reviews
@@ -2188,7 +2206,7 @@ class ReadyListTests(ProducerFixture):
                     if Path(target) == self.listing:
                         if review_sync_failed:
                             raise OSError("The Review restore failed.")
-                        if any(f"for {failure} |" in line and f"| {work.id} |" in line
+                        if any(f"for {failure} |" in line and f"| {first_item.id} |" in line
                                for line in Path(source).read_text().splitlines()):
                             if failure == "kill":
                                 os.kill(os.getpid(), signal.SIGKILL)
@@ -2212,12 +2230,19 @@ class ReadyListTests(ProducerFixture):
                     with ForkChildren() as children:
                         result = children.start(ready_child).result()
                     self.assertEqual(result.returncode, -signal.SIGKILL, result.stdout + result.stderr)
-                elif failure == "write error":
+                elif failure in ("write error", "changed phase item"):
                     with mock.patch.object(os, "replace", side_effect=interrupt_review_write):
                         _, output, warning = self.ready()
                     self.assertIn("The Review write failed.", output + warning)
                     with self.subTest(check="rollback"):
                         self.assertEqual(work_path.read_bytes(), before)
+                    if changed_phase:
+                        pending = [row for row in change_review.pending(self.listing)
+                                   if row["Change"].endswith(f"for {failure}")]
+                        self.assertEqual([(row["Change"], row[change_review.ITEM]) for row in pending],
+                                         [(f"First for {failure}", ""), (f"Second for {failure}", "")])
+                        event["phase_id"] = work.id
+                        _ = history.write_text(json.dumps(event) + "\n")
                 elif failure == "intervening List edit":
                     with mock.patch.object(os, "replace", side_effect=interrupt_review_write):
                         _, output, warning = self.ready()
@@ -2242,6 +2267,8 @@ class ReadyListTests(ProducerFixture):
                 self.assertEqual(saved.reviews, (*prior, *(f"top/{row['#']}" for row in rows)))
                 if failure == "intervening List edit":
                     self.assertEqual(saved.title, other_words)
+                if changed_phase:
+                    self.assertEqual(the_list.load(KEEPER_ID, first_item.id).reviews, ())
                 after = self.listing.read_bytes(), work_path.read_bytes()
                 self.assertEqual(self.ready(), (0, "", ""))
                 self.assertEqual((self.listing.read_bytes(), work_path.read_bytes()), after)

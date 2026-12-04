@@ -3953,6 +3953,7 @@ An unregistered unit writes an empty cell and one named note.
 A showrunner directory or an unowned directory stores an empty cell.
 A verdict retains the Producer cell in Reviewed.
 Publication saves the row with an empty `Item` cell.
+The publication journal identifies the saved row independently of inferred items.
 Put `| item L123` before `| image` to name the work item for one `Change-Review` row.
 Put `Change-Review-Item: L123` on a checkpoint to set the default for its rows.
 If neither field names an item, use the digits in the commit subject scope, such as `fix(123):`.
@@ -3965,7 +3966,7 @@ For a manual row, pass `change_review.py add --item L123`.
 With `--merged`, `add` finds the merge that carries a supplied row commit.
 It searches `origin/main` if the production's merge branch lacks the commit.
 With a merge ID, it searches for the row in that merge's own commits.
-It uses the same item order for a single matching change row.
+It uses the same checkpoint row selection as `list-ready`.
 Fast-track writes `Change-Review-Item: L123` when its reason names one item.
 Examples include `List 123:`, `List item 123:`, `List 123 rows:`, `List 123 (...)`, and `List 123 part 2:`.
 Publication also reads these forms in older fast-track commits.
