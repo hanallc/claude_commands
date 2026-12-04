@@ -25,7 +25,7 @@ import select
 import subprocess
 import sys
 import tempfile
-from threading import Barrier, Event, Lock, Thread
+from threading import Barrier, current_thread, Event, Lock, main_thread, Thread
 import time
 import tomllib
 from typing import BinaryIO, Literal, cast, final, override
@@ -51,7 +51,7 @@ from scripts.build_queue.admission_client import AdmissionHoldCheck
 from scripts.build_queue.queue_place import RepositoryProgramRow
 from scripts.buildlog import repository
 from scripts.build_targets import build_targets, target_config
-from scripts.lib import conf, process_start
+from scripts.lib import atomic_file, conf, process_start
 from scripts.lib.file_lock import LockResult, exclusive, exclusive_within
 from scripts.lib.process_group import fixture_process_lifeline
 from scripts.lib.shell_test_support import shell_functions
@@ -4930,8 +4930,8 @@ print('\n200', end='')
         self.fake.objects[closure_key] = closure.read_bytes()
         wait_file = self.folder / 'input-wait.json'
 
-        for hold_source in (False, True):
-            with self.subTest(hold_source=hold_source):
+        for hold_source, fail_sync in ((False, False), (True, False), (False, True)):
+            with self.subTest(hold_source=hold_source, fail_sync=fail_sync):
                 self.fake.regional_objects[bucket] = {}
                 online: dict[str, object] = {'trial': self.folder.name, 'bucket': bucket, 'bucket_region': region,
                     'region': region, 'result_bucket': 'fixture-bucket', 'result_bucket_region': self.fake.region,
@@ -4940,6 +4940,15 @@ print('\n200', end='')
                 log = TransferWaitLog({' waits for trial closure-holder ': closure_wait,
                                        ' waits for trial source-holder ': source_wait})
                 source_heads = 0
+
+                sync_folder = atomic_file.sync_folder
+
+                def sync_wait_record(folder: Path) -> None:
+                    if fail_sync and folder == self.folder and not closure_wait.is_set():
+                        self.assertEqual(trial.read_json(wait_file)['key'], closure_key)
+                        closure_wait.set()
+                        raise OSError('fixture wait record sync failed')
+                    sync_folder(folder)
 
                 def check_source(key: str) -> None:
                     nonlocal source_heads
@@ -4957,6 +4966,7 @@ print('\n200', end='')
                         upload_started.set()
 
                 with (ThreadPoolExecutor(max_workers=1) as worker, redirect_stderr(log),
+                      mock.patch.object(atomic_file, 'sync_folder', new=sync_wait_record),
                       mock.patch.object(self.fake, 'on_missing_head', new=check_source),
                       mock.patch.object(self.fake, 'on_copy_start', new=copy_closure),
                       mock.patch.object(self.fake, 'on_put_path', new=upload_source),
@@ -4967,6 +4977,12 @@ print('\n200', end='')
                     with self.book.gpu_input_uploads(region, closure_key, trial='closure-holder', action='copy',
                                                      clock=self.fake.clock):
                         batch = worker.submit(self.worker.artifacts, self.folder, online)
+                        if fail_sync:
+                            with self.assertRaisesRegex(atomic_file.AtomicDurabilityUnconfirmed, 'wait record sync failed'):
+                                batch.result(timeout=TEST_HANG_GUARD_SECS)
+                            with self.assertRaises(FileNotFoundError):
+                                _ = trial.read_json(wait_file)
+                            continue
                         if hold_source:
                             self.assertTrue(source_wait.wait(TEST_HANG_GUARD_SECS), log.getvalue())
                             self.assertEqual(trial.read_json(wait_file)['key'], source_key)
@@ -4991,7 +5007,7 @@ print('\n200', end='')
         source_key = trial.gpu_shared_input_key(source.name, trial.digest(source))
         self.fake.objects[closure_key] = closure.read_bytes()
 
-        for case in ('both fail', 'interrupt during copy', 'interrupt during input wait'):
+        for case in ('both fail', 'interrupt during copy', 'interrupt during input wait', 'interrupt before join'):
             with self.subTest(case=case), ExitStack() as held:
                 self.fake.regional_objects[bucket] = {source_key: source.read_bytes()}
                 online: dict[str, object] = {'trial': self.folder.name, 'bucket': bucket, 'bucket_region': region,
@@ -4999,7 +5015,7 @@ print('\n200', end='')
                     'types': ['g6.2xlarge'], 'lifetime_minutes': 90, 'limit_usd': '6'}
                 copy_ready, upload_ready, release, upload_ended = Event(), Event(), Event(), Event()
                 diagnostics = TransferWaitLog({' waits for trial closure-holder ': copy_ready})
-                if case == 'interrupt during input wait':
+                if case in ('interrupt during input wait', 'interrupt before join'):
                     _ = held.enter_context(self.book.gpu_input_uploads(
                         region, closure_key, trial='closure-holder', action='copy', clock=self.fake.clock))
 
@@ -5022,10 +5038,34 @@ print('\n200', end='')
                     upload_ended.set()
 
                 interrupted_join = False
+                first_interrupt = False
+                set_event = Event.set
 
-                def wait_for_workers(futures: tuple[Future[None], ...], *, return_when: str = ALL_COMPLETED) -> None:
+                def fixture_interrupt(*signal_arguments: object) -> None:
+                    nonlocal first_interrupt
+                    self.assertEqual(signal_arguments[0], signal.SIGINT)
+                    if first_interrupt:
+                        raise KeyboardInterrupt('second interrupt before join')
+                    first_interrupt = True
+                    raise KeyboardInterrupt('first interrupt')
+
+                if case == 'interrupt before join':
+                    previous = signal.signal(signal.SIGINT, fixture_interrupt)
+                    _ = held.callback(signal.signal, signal.SIGINT, previous)
+
+                def interrupt_before_join(event: Event) -> None:
                     nonlocal interrupted_join
-                    if return_when == ALL_COMPLETED:
+                    if (case == 'interrupt before join' and first_interrupt and not interrupted_join
+                            and current_thread() is main_thread()):
+                        interrupted_join = True
+                        self.assertFalse(upload_ended.is_set())
+                        signal.raise_signal(signal.SIGINT)
+                    set_event(event)
+
+                def wait_for_workers(futures: tuple[Future[None], ...], *, timeout: float | None = None,
+                                     return_when: str = ALL_COMPLETED) -> None:
+                    nonlocal interrupted_join
+                    if timeout is None and return_when == ALL_COMPLETED:
                         if case != 'both fail' and not interrupted_join:
                             interrupted_join = True
                             self.assertFalse(upload_ended.is_set())
@@ -5041,6 +5081,9 @@ print('\n200', end='')
                         release.set()
                         self.assertTrue(done)
                         return
+                    if case == 'interrupt before join':
+                        signal.raise_signal(signal.SIGINT)
+                        return
                     raise KeyboardInterrupt('first interrupt')
 
                 expected = (self.assertRaisesRegex(AwsUnavailable, '^fixture upload failed$') if case == 'both fail'
@@ -5049,6 +5092,7 @@ print('\n200', end='')
                 charges = len(self.book.read_snapshot().gpu_closure_copies)
                 with (mock.patch.object(self.fake, 'on_copy_start', new=copy_closure),
                       mock.patch.object(self.fake, 'on_put_path', new=upload_cargo),
+                      mock.patch.object(Event, 'set', new=interrupt_before_join),
                       mock.patch.object(trial, 'wait', new=wait_for_workers),
                       redirect_stderr(diagnostics), expected):
                     self.worker.artifacts(self.folder, online)
@@ -5059,6 +5103,8 @@ print('\n200', end='')
                     self.assertTrue(interrupted_join)
                     self.assertTrue(upload_ended.is_set())
                     self.assertNotIn('also failed', diagnostics.getvalue())
+                if case == 'interrupt before join':
+                    self.assertIs(signal.getsignal(signal.SIGINT), fixture_interrupt)
                 if case == 'interrupt during copy':
                     self.assertIn('abort-multipart-upload', operations)
                 self.assertNotIn('upload-part-copy', operations)

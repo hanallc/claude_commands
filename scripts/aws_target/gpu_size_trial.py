@@ -35,9 +35,10 @@ import subprocess
 import sys
 import tarfile
 from tempfile import mkstemp, TemporaryDirectory
-from threading import Event, Lock, Thread
+from threading import current_thread, Event, Lock, main_thread, Thread
 import time
 import tomllib
+from types import FrameType
 from typing import BinaryIO, cast, final, Literal, Protocol, TypedDict, Unpack
 from urllib.parse import quote
 from uuid import uuid4
@@ -3428,6 +3429,33 @@ class HanaOfferChanged(ValueError):
     """The selected offer became ineligible before launch."""
 
 
+@dataclass(frozen=True)
+class _BatchInputWait:
+    stop_event: Event
+    record_lock: Lock
+
+
+@contextmanager
+def _defer_input_batch_interrupt(record: Callable[[BaseException], None]) -> Generator[None]:
+    previous = signal.getsignal(signal.SIGINT)
+    if current_thread() is not main_thread() or not callable(previous):
+        yield
+        return
+    handler = cast(Callable[[int, FrameType | None], None], previous)
+
+    def record_interrupt(number: int, frame: FrameType | None) -> None:
+        try:
+            handler(number, frame)
+        except BaseException as error:
+            record(error)
+
+    try:
+        _ = signal.signal(signal.SIGINT, record_interrupt)
+        yield
+    finally:
+        _ = signal.signal(signal.SIGINT, previous)
+
+
 @final
 class GpuTrialWorker:
     """Run sequential boxes with durable bookings and shared gate cleanup."""
@@ -4013,48 +4041,46 @@ class GpuTrialWorker:
             copy()
             return
         failures: list[tuple[str, BaseException]] = []
-        failure_lock = Lock()
-
-        def failed(path: str, error: BaseException) -> None:
-            with failure_lock:
-                failures.append((path, error))
+        start_lock = Lock()
 
         def transfer(path: str, operation: Callable[[], None]) -> None:
             # Start only after the executor registers both transfers.
-            with failure_lock:
-                if stop_event.is_set():
+            with start_lock:
+                if failures:
                     return
             try:
                 operation()
             except BaseException as error:
-                failed(path, error)
+                failures.append((path, error))
                 raise
 
-        workers = ThreadPoolExecutor(max_workers=2)
-        futures: tuple[Future[None], ...] = ()
-        try:
-            with failure_lock:
-                try:
-                    copying = workers.submit(transfer, 'copy', copy)
-                    uploading = workers.submit(transfer, 'upload', upload)
-                    futures = (copying, uploading)
-                except BaseException:
-                    stop_event.set()
-                    raise
-            _ = wait(futures, return_when=FIRST_EXCEPTION)
-        except BaseException as error:
-            failed('batch', error)
-        if failures:
-            stop_event.set()
-        while True:
+        with _defer_input_batch_interrupt(lambda error: failures.append(('batch', error))):
+            workers = ThreadPoolExecutor(max_workers=2)
+            futures: tuple[Future[None], ...] = ()
             try:
-                # Wait for the transfer work to end even if an interrupt breaks the thread join.
-                _ = wait(futures)
-                workers.shutdown()
-                break
+                with start_lock:
+                    try:
+                        copying = workers.submit(transfer, 'copy', copy)
+                        uploading = workers.submit(transfer, 'upload', upload)
+                        futures = (copying, uploading)
+                    except BaseException as error:
+                        failures.append(('batch', error))
+                # Check for a recorded interrupt even if both transfers still run.
+                while not failures and any(not future.done() for future in futures):
+                    _ = wait(futures, timeout=1, return_when=FIRST_EXCEPTION)
             except BaseException as error:
-                stop_event.set()
-                failed('batch', error)
+                failures.append(('batch', error))
+            finally:
+                while True:
+                    try:
+                        if failures:
+                            stop_event.set()
+                        # Wait for both transfers even if an interrupt breaks the thread join.
+                        _ = wait(futures)
+                        workers.shutdown()
+                        break
+                    except BaseException as error:
+                        failures.append(('batch', error))
         if failures:
             for path, error in failures[1:]:
                 if path != 'batch' and not isinstance(error, CancelledError):
@@ -4065,11 +4091,9 @@ class GpuTrialWorker:
 
     @contextmanager
     def _lock_input_transfer(self, folder: Path, bucket: GpuTrialBucket, key: str, *, owner: str,
-                             action: Literal['copy', 'upload'], wait_lock: Lock,
-                             stop_event: Event) -> Generator[None]:
+                             action: Literal['copy', 'upload'], wait_policy: _BatchInputWait) -> Generator[None]:
         with self.gates.book.gpu_input_uploads(bucket.region, key, trial=owner, action=action, clock=self.gates.clock,
-                                              wait_file=folder / GPU_INPUT_WAIT_NAME, wait_lock=wait_lock,
-                                              stop_event=stop_event):
+                                              wait_file=folder / GPU_INPUT_WAIT_NAME, wait_policy=wait_policy):
             yield
 
     def _record_input_upload(self, path: Path, online: dict[str, object]) -> None:
@@ -4082,6 +4106,7 @@ class GpuTrialWorker:
         bucket = gpu_input_bucket(online)
         owner = ledger.text(online, 'trial')
         before_upload = partial(self._record_input_upload, folder / 'online.json', online)
+        wait_policy = _BatchInputWait(stop_event, wait_lock)
         for entry in uploads:
             if stop_event.is_set():
                 raise CancelledError()
@@ -4090,7 +4115,7 @@ class GpuTrialWorker:
                 self.log_reused_input(entry, evidence)
                 continue
             with self._lock_input_transfer(folder, bucket, entry.key, owner=owner, action='upload',
-                                           wait_lock=wait_lock, stop_event=stop_event):
+                                           wait_policy=wait_policy):
                 current = self.input_availability(bucket, entry.key)
                 if isinstance(current, GpuInputAvailable) and current.expires_at > last_stop_at:
                     self.log_reused_input(entry, current)
@@ -4149,6 +4174,7 @@ class GpuTrialWorker:
         owner = ledger.text(online, 'trial')
         entry, size = closure.entry, closure.size
         before_upload = partial(self._record_input_upload, folder / 'online.json', online)
+        wait_policy = _BatchInputWait(stop_event, wait_lock)
         if stop_event.is_set():
             raise CancelledError()
         evidence = self.input_availability(bucket, entry.key, verify_checksum=True)
@@ -4157,7 +4183,7 @@ class GpuTrialWorker:
             return
         for can_seed_home in (True, False):
             with self._lock_input_transfer(folder, bucket, entry.key, owner=owner, action='copy',
-                                           wait_lock=wait_lock, stop_event=stop_event):
+                                           wait_policy=wait_policy):
                 evidence = self.input_availability(bucket, entry.key, verify_checksum=True)
                 if isinstance(evidence, GpuInputAvailable) and self.record_regional_closure(
                         folder, online, bucket, entry, evidence, size, last_stop_at):
@@ -4178,7 +4204,7 @@ class GpuTrialWorker:
                     return
             if can_seed_home:
                 with self._lock_input_transfer(folder, origin, entry.key, owner=owner, action='upload',
-                                               wait_lock=wait_lock, stop_event=stop_event):
+                                               wait_policy=wait_policy):
                     if isinstance(self.input_availability(origin, entry.key), GpuInputMissing):
                         if entry.path.stat().st_size != size or digest(entry.path) != entry.checksum:
                             raise ValueError('The prepared GPU closure differs from its saved size or SHA-256')

@@ -22,7 +22,7 @@ from threading import Event, local, Lock
 import time
 from types import MappingProxyType
 from uuid import uuid4
-from typing import Literal, cast, override
+from typing import Literal, Protocol, cast, override
 from zoneinfo import ZoneInfo
 
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
@@ -3046,6 +3046,23 @@ NO_GPU_INPUT_WAIT_RECORD = NoGpuInputWaitRecord()
 
 
 @dataclass(frozen=True)
+class _StandaloneGpuInputWait:
+    pass
+
+
+class _CancellableGpuInputWait(Protocol):
+    @property
+    def stop_event(self) -> Event: ...
+
+    @property
+    def record_lock(self) -> Lock: ...
+
+
+_GpuInputWait = _StandaloneGpuInputWait | _CancellableGpuInputWait
+_STANDALONE_GPU_INPUT_WAIT = _StandaloneGpuInputWait()
+
+
+@dataclass(frozen=True)
 class _GpuInputWaitRecord:
     path: Path
     action: Literal['copy', 'upload', 'setup']
@@ -3069,9 +3086,9 @@ class _GpuInputWaitRecord:
 def _gpu_transfer_lock(path: Path, mode: int, label: str, clock: Callable[[], float],
                        holder: Callable[[], str], *,
                        wait_record: _GpuInputWaitRecord | NoGpuInputWaitRecord = NO_GPU_INPUT_WAIT_RECORD,
-                       stop_event: Event | None = None,
+                       wait_policy: _GpuInputWait = _STANDALONE_GPU_INPUT_WAIT,
                        ) -> Generator[None]:
-    if stop_event is not None and stop_event.is_set():
+    if not isinstance(wait_policy, _StandaloneGpuInputWait) and wait_policy.stop_event.is_set():
         raise CancelledError()
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('a') as lock:
@@ -3080,16 +3097,16 @@ def _gpu_transfer_lock(path: Path, mode: int, label: str, clock: Callable[[], fl
         except BlockingIOError:
             started = time.monotonic()
             now = clock()
-            if isinstance(wait_record, _GpuInputWaitRecord):
-                wait_record.write(int(now))
             try:
+                if isinstance(wait_record, _GpuInputWaitRecord):
+                    wait_record.write(int(now))
                 at = datetime.fromtimestamp(now, UTC)
                 _ = sys.stderr.write(f'{at:%Y-%m-%d %H:%M:%S UTC} {label} waits for {holder()}\n')
                 _ = sys.stderr.flush()
-                if stop_event is None:
+                if isinstance(wait_policy, _StandaloneGpuInputWait):
                     fcntl.flock(lock, mode)
                 else:
-                    while not stop_event.wait(1):
+                    while not wait_policy.stop_event.wait(1):
                         try:
                             fcntl.flock(lock, mode | fcntl.LOCK_NB)
                         except BlockingIOError:
@@ -3104,7 +3121,7 @@ def _gpu_transfer_lock(path: Path, mode: int, label: str, clock: Callable[[], fl
             at = datetime.fromtimestamp(clock(), UTC)
             _ = sys.stderr.write(f'{at:%Y-%m-%d %H:%M:%S UTC} {label} waited {elapsed:.2f} s\n')
             _ = sys.stderr.flush()
-        if stop_event is not None and stop_event.is_set():
+        if not isinstance(wait_policy, _StandaloneGpuInputWait) and wait_policy.stop_event.is_set():
             raise CancelledError()
         yield
 
@@ -3119,10 +3136,10 @@ def _gpu_process_identity() -> dict[str, int | str | None]:
 def _gpu_recorded_lock(path: Path, label: str, clock: Callable[[], float], trial: str,
                        action: Literal['copy', 'upload', 'setup'], region: str, key: str, *,
                        wait_record: _GpuInputWaitRecord | NoGpuInputWaitRecord = NO_GPU_INPUT_WAIT_RECORD,
-                       stop_event: Event | None = None) -> Generator[None]:
+                       wait_policy: _GpuInputWait = _STANDALONE_GPU_INPUT_WAIT) -> Generator[None]:
     record = path.with_suffix('.holder')
     with _gpu_transfer_lock(path, fcntl.LOCK_EX, label, clock, lambda: _gpu_wait_holder(record, region, key),
-                            wait_record=wait_record, stop_event=stop_event):
+                            wait_record=wait_record, wait_policy=wait_policy):
         try:
             row = {'trial': trial, 'action': action, 'region': region, 'key': key, 'since': int(clock()),
                    **_gpu_process_identity()}
@@ -3450,10 +3467,10 @@ class CostLedger:
 
     @contextmanager
     def gpu_bucket_writes(self, label: str, clock: Callable[[], float], *,
-                          stop_event: Event | None = None) -> Generator[None]:
+                          wait_policy: _GpuInputWait = _STANDALONE_GPU_INPUT_WAIT) -> Generator[None]:
         """Keep teardown exclusive while workers write to buckets."""
         with _gpu_transfer_lock(self._gpu_upload_directory / 'controller.lock', fcntl.LOCK_SH, label, clock,
-                                lambda: 'an older worker', stop_event=stop_event):
+                                lambda: 'an older worker', wait_policy=wait_policy):
             yield
 
     @contextmanager
@@ -3469,15 +3486,16 @@ class CostLedger:
     def gpu_input_uploads(self, region: str, key: str, *, trial: str, action: Literal['copy', 'upload'],
                           clock: Callable[[], float],
                           wait_file: Path | NoGpuInputWaitRecord = NO_GPU_INPUT_WAIT_RECORD,
-                          wait_lock: Lock | None = None, stop_event: Event | None = None) -> Generator[None]:
+                          wait_policy: _GpuInputWait = _STANDALONE_GPU_INPUT_WAIT) -> Generator[None]:
         """Hold one input lock before the account lock."""
         path = self._gpu_input_lock_path(region, key)
         label = f'GPU input {key} in {region}'
-        wait_record = (_GpuInputWaitRecord(wait_file, action, region, key, Lock() if wait_lock is None else wait_lock)
+        record_lock = Lock() if isinstance(wait_policy, _StandaloneGpuInputWait) else wait_policy.record_lock
+        wait_record = (_GpuInputWaitRecord(wait_file, action, region, key, record_lock)
                        if isinstance(wait_file, Path) else wait_file)
         with (_gpu_recorded_lock(path, label, clock, trial, action, region, key,
-                                 wait_record=wait_record, stop_event=stop_event),
-              self.gpu_bucket_writes(label + ' controller', clock, stop_event=stop_event)):
+                                 wait_record=wait_record, wait_policy=wait_policy),
+              self.gpu_bucket_writes(label + ' controller', clock, wait_policy=wait_policy)):
             if action == 'copy':
                 with self._locked() as state:
                     if self._settle_abandoned_gpu_closure_copies(state, int(clock()), held=(region, key)):

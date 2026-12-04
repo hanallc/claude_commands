@@ -1942,6 +1942,7 @@ The worker uploads the payload and manifest after both paths succeed.
 A failure or interrupt stops both transfer paths at the next lock check or transfer boundary.
 The copy aborts its multipart upload and settles its reservation if the stop occurs before completion.
 The main thread waits for both paths to end before it removes the staging files.
+The main thread records SIGINT during the batch so a second interrupt cannot interrupt the join.
 The worker reports the first error and logs any other transfer error.
 The worker logs the time and holder before it waits for an input lock.
 It logs the wait duration when it takes the lock.
@@ -2498,6 +2499,7 @@ The fields are `action` (`copy` or `upload`), `region`, `key`, `since` in epoch 
 The `start` field has the process start identity or null if the worker cannot read it.
 Readers can ignore records whose PID and start identity do not match a live process.
 The worker removes the record when the wait ends if the file still names that input.
+It also removes its record if the directory sync fails after publication.
 Each path releases the wait record lock before it waits for its input lock.
 Each blocked transfer checks for a stop at least once a second.
 The stop cleanup tries to remove the file under the controller lock.
