@@ -3194,6 +3194,70 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
         self.assertFalse(review_hold.has_producer_batch(key))
 
+    def test_director_group_releases_after_the_fallback_stops_before_publication(self) -> None:
+        _ = self.director_batch()
+        self.assertEqual(self.send_director("First report.").outcome, "kept")
+        fallback = "Second report."
+        key = review_hold.BatchRecipientKey.director("recipient")
+        sync = atomic_file.sync_folder
+        session, = [row for row in sessions.live_sessions() if row["sessionId"] == "recipient"]
+
+        def fail_hold_sync(folder: Path) -> None:
+            if folder == key.state_path.parent and fallback in key.state_path.read_text():
+                raise OSError("fixture hold sync failure")
+            sync(folder)
+
+        with (mock.patch.object(atomic_file, "sync_folder", side_effect=fail_hold_sync),
+              mock.patch.object(review_hold, "producer_message_is_saved", side_effect=OSError("fixture hold read failure")),
+              mock.patch.object(send, "_postmaster_recipient", return_value=postmaster.RegisteredClaudeRecipient(session))):
+            stop_in_child(lambda: self.send_director(fallback), send, "reserve_postmaster_claim", argument=3, matches=bool)
+        self.assertEqual(self.relayed, [])
+        result = send.release_director_batch("recipient", force=True)
+        self.assertEqual(result.outcome, "sent", result.detail)
+        group, = self.relayed
+        self.assertEqual(group.text.count("First report."), 1)
+        self.assertEqual(group.text.count(fallback), 1)
+        self.assertFalse(review_hold.has_producer_batch(key))
+
+    def test_director_group_releases_after_the_fallback_recipient_refuses(self) -> None:
+        _ = self.director_batch()
+        self.assertEqual(self.send_director("First report.").outcome, "kept")
+        fallback = "Second report."
+        key = review_hold.BatchRecipientKey.director("recipient")
+        sync = atomic_file.sync_folder
+
+        def fail_hold_sync(folder: Path) -> None:
+            if folder == key.state_path.parent and fallback in key.state_path.read_text():
+                raise OSError("fixture hold sync failure")
+            sync(folder)
+
+        def refuse(message: send.Message, *_args: object) -> send.RelayTransportResponse:
+            claim = message.direct_relay_claim
+            assert isinstance(claim, send.DirectRelayClaim)
+            receipt = send.RelayTranscriptReceipt(session="recipient", text=send.relay_batch_receipt_text(claim))
+            _ = send.mark_direct_relay_write(claim, receipt)
+            events = stream(INIT, call(STAND_IN, target=message.to, summary=message.summary),
+                            answer('{"success":false,"message":"Recipient refused the message."}'))
+            return send.RelayTransportResponse(0, events, "", message.to,
+                send.RelayRequestForwarded("t1", send.agent_text(message, via_relay=True)))
+
+        with (mock.patch.object(atomic_file, "sync_folder", side_effect=fail_hold_sync),
+              mock.patch.object(review_hold, "producer_message_is_saved", side_effect=OSError("fixture hold read failure")),
+              mock.patch.object(send, "relay", REAL_RELAY),
+              mock.patch.object(send, "claude_binary", return_value="fixture-claude"),
+              mock.patch.object(send, "_relay_account", return_value=accounts.LegacyHomeLaunch()),
+              mock.patch.object(models_registry, "claude_model", return_value="fixture"),
+              mock.patch("scripts.whoami.mac_fallback_token.prepare_child", return_value=False),
+              mock.patch.object(send, "_bound_relay", side_effect=refuse) as forwarded):
+            self.assertEqual(self.send_director(fallback).outcome, "failed")
+            forwarded.assert_called_once()
+        result = send.release_director_batch("recipient", force=True)
+        self.assertEqual(result.outcome, "sent", result.detail)
+        group, = self.relayed
+        self.assertEqual(group.text.count("First report."), 1)
+        self.assertEqual(group.text.count(fallback), 1)
+        self.assertFalse(review_hold.has_producer_batch(key))
+
     def test_showrunner_group_waits_until_typing_ends(self) -> None:
         at = self.director_batch(showrunner=True)
         self.assertEqual(self.send_director("Wait for the showrunner.").outcome, "kept")
@@ -4080,7 +4144,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         assert notice is not None
         self.assertEqual(Path(notice[1]).read_text().count(report), 1)
 
-    def test_codex_batch_crash_after_the_marker_keeps_the_unproved_group(self) -> None:
+    def test_codex_batch_crash_after_the_marker_retries_with_a_warning_after_the_wait(self) -> None:
         at = self.producer_batch()
         owner = self.daemon_owner()
         owner.socket.parent.mkdir(parents=True)
@@ -4088,6 +4152,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         (self.root / "sessions/recipient.json").unlink()
         key = review_hold.BatchRecipientKey("recipient")
         transport: list[str] = []
+        copies: list[str] = []
+        _ = write_config_fixture(self.root / "config/send.conf", "codex_batch_receipt_wait_seconds=60")
 
         def daemon(connection: socket.socket) -> None:
             reply(connection, receive_frame(connection), {})
@@ -4097,6 +4163,15 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             except EOFError:
                 return
             transport.append(cast(str, request["method"]))
+            if request["method"] == "thread/queue/add":
+                params = cast(dict[str, object], request["params"])
+                item, = cast(list[dict[str, str]], params["input"])
+                copies.append(item["text"])
+                if len(copies) == 1:
+                    send_frame(connection, {"id": request["id"], "error": {"code": -32602, "message": "fixture refusal"}})
+                else:
+                    reply(connection, request, {"result": "accepted", "queueItemId": "fixture-id"})
+                return
             reply(connection, request, {"data": []})
             if request["method"] == "thread/queue/list":
                 history = receive_frame(connection)
@@ -4117,7 +4192,26 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.assertEqual(saved["thread"], "recipient")
                 self.assertEqual(send.release_producer_batch(key).outcome, "pending")
                 self.assertEqual(review_hold.reserved_batch(key), batch)
-            self.assertEqual(transport, ["thread/queue/list", "thread/turns/list"])
+            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=119)):
+                self.assertEqual(send.release_producer_batch(key).outcome, "pending")
+                self.assertEqual(copies, [])
+            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=120)):
+                self.assertEqual(send.release_producer_batch(key).outcome, "failed")
+                self.assertEqual(review_hold.reserved_batch(key), batch)
+            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=121)):
+                result = send.release_producer_batch(key)
+                self.assertEqual(result.outcome, "sent", result.detail)
+                self.assertFalse(review_hold.has_producer_batch(key))
+                self.assertEqual(send.release_producer_batch(key).outcome, "skipped")
+            self.assertEqual(transport, ["thread/queue/list", "thread/turns/list"] * 3 + ["thread/queue/add"] * 2)
+            refused, notice = copies
+            self.assertEqual(refused, notice)
+            self.assertIn("This notice may repeat.", notice.splitlines())
+            location = re.search(r'held messages in ([^\n]+), under "([^"\n]+)"', notice)
+            assert location is not None
+            saved = Path(location[1]).read_text()
+            self.assertEqual(saved.count("First report."), 1)
+            self.assertEqual(saved.count("Second report."), 1)
             self.assertFalse(review_hold.uncertain_batch_log(key.state_path).exists())
 
     def test_codex_batch_recovers_a_legacy_target_after_an_unreadable_receipt(self) -> None:

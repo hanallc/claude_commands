@@ -529,6 +529,8 @@ class KeyState(TypedDict):
     user_question: NotRequired[LegacyQuestionSend]
     codex_batch_queue: NotRequired[CodexBatchQueueTarget]
     codex_batch_pane: NotRequired[CodexBatchPaneTarget]
+    codex_batch_wait_started: NotRequired[float]
+    codex_batch_may_repeat: NotRequired[bool]
     legacy_worker_pane: NotRequired[LegacyWorkerPaneTarget]
     batch_submission: NotRequired[BatchSubmission]
 
@@ -994,11 +996,12 @@ class UncertainBatchDelivery(Result):
 
 
 class CodexBatchPending(Result):
-    """Keep the group reserved until the original Codex thread proves acceptance."""
+    """Keep the group reserved while Codex acceptance is uncertain."""
 
 
 POSTMASTER_UNCONFIRMED = "postmaster delivery is unconfirmed; the message may already have arrived; do not resend it by hand"
 BATCH_SUBMISSION_UNCONFIRMED = "the batch may already have arrived"
+CODEX_BATCH_REPEAT_NOTICE = "This notice may repeat."
 
 
 @dataclass(frozen=True)
@@ -1304,6 +1307,7 @@ class Options(NamedTuple):
     director_release: DirectorGroupRelay | Literal[False] = False
     acceptance: SendAcceptance = OrdinarySendAcceptance()
     review_ask: str = ""
+    codex_batch_may_repeat: bool = False
 
     @property
     def to(self) -> str:
@@ -2072,6 +2076,12 @@ def record_once_locked(keys: Iterable[str]) -> None:
         if "codex_batch_pane" in state:
             del state["codex_batch_pane"]
             changed = True
+        if "codex_batch_wait_started" in state:
+            del state["codex_batch_wait_started"]
+            changed = True
+        if "codex_batch_may_repeat" in state:
+            del state["codex_batch_may_repeat"]
+            changed = True
         if "batch_submission" in state:
             del state["batch_submission"]
             changed = True
@@ -2294,7 +2304,10 @@ def mark_batch_submitting(key: str) -> None:
     if not isinstance(owner, process_start.Started):
         raise ValueError("the batch owner lifetime is unknown")
     with key_states(require_readable=True) as states:
-        start_batch_submission(states[key], pid, owner.start)
+        state = states[key]
+        start_batch_submission(state, pid, owner.start)
+        if "codex_batch_queue" in state or "codex_batch_pane" in state:
+            state["codex_batch_wait_started"] = now().timestamp()
 
 
 def batch_submission_started(key: str) -> bool:
@@ -2378,7 +2391,9 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
         if _owner_released(reservation):
             if reservation["stage"] == "direct-relay" and pending.get("once_per_key"):
                 return RepeatUnconfirmed(POSTMASTER_UNCONFIRMED)
-            if pending.get("once_per_key") and (reservation["stage"] != "direct-relay-ready" or not director_batch):
+            fallback = key.startswith(DIRECTOR_FALLBACK_PREFIX)
+            if pending.get("once_per_key") and not fallback and (
+                    reservation["stage"] != "direct-relay-ready" or not director_batch):
                 state["once_delivery_interrupted"] = True
             release_postmaster_claim(state, recipient, pending)
             return ClaimGranted()
@@ -5355,8 +5370,10 @@ def relay(message: Message, timeout: float) -> Result:
     if mac_announcement:
         observed = replace(observed, tool_output=RelayToolOutput.OMIT)
     login = _relay_token_login(observed) if mac_token_relay else mac_fallback_token.RelayLogin.UNCONFIRMED
+    claim = message.direct_relay_claim
+    fallback = isinstance(claim, DirectRelayClaim) and claim.key.startswith(DIRECTOR_FALLBACK_PREFIX)
     result = read_relay(observed, agent_text(message, via_relay=True), summary=quote_sender_lines(message.summary),
-                        review_delivery=message.review_delivery)
+                        review_delivery=message.review_delivery or fallback)
     if isinstance(result, CheckedRelayAcceptance) and isinstance(message.direct_relay_claim, DirectRelayClaim):
         record_once(message.direct_relay_claim.key)
     if isinstance(token_made, datetime):
@@ -6301,7 +6318,7 @@ def parse(argv: list[str]) -> Options:
     get = {name: attr(args, name) for name in Options._fields
            if name not in {"action", "selection", "scope", "values", "commands", "shown_sender", "sender_origin",
                            "reference", "recipient_identity", "silence_policy", "producer_release", "director_release",
-                           "acceptance"}}
+                           "acceptance", "codex_batch_may_repeat"}}
     recipient_key = optional_str(attr(args, "recipient_key"))
     options = Options(selection=selection, sender=optional_str(get["sender"]), summary=optional_str(get["summary"]),
                       key=optional_str(get["key"]), repeat_minutes=optional_float(get["repeat_minutes"]),
@@ -6611,6 +6628,21 @@ def codex_batch_pane_received(target: CodexBatchPaneTarget) -> bool:
     return False
 
 
+def allow_codex_batch_retry(key: str) -> bool:
+    """Save the repeat warning before another delivery can start."""
+    wait = conf.read_or_repository("send", missing_keys_from_repository=True).number(
+        "codex_batch_receipt_wait_seconds")
+    at = now().timestamp()
+    with key_states(require_readable=True) as states:
+        state = states[key]
+        started = state.setdefault("codex_batch_wait_started", at)
+        if at - started < wait:
+            return False
+        state["codex_batch_may_repeat"] = True
+        state["batch_submission"] = PreparedBatchSubmission(stage="prepared")
+    return True
+
+
 def send_once(options: Options, key: str) -> Result:
     accepted = once_accepted(key) if options.director_release else recover_once(key)
     if accepted:
@@ -6621,13 +6653,19 @@ def send_once(options: Options, key: str) -> Result:
     batch = state.get("batch_submission")
     codex_queue = state.get("codex_batch_queue")
     codex_pane = state.get("codex_batch_pane")
+    may_repeat = state.get("codex_batch_may_repeat", False)
     if (codex_queue is not None or codex_pane is not None) and (batch is None or batch["stage"] == "submitting"):
         received = (codex_batch_pane_received(codex_pane) if codex_pane is not None else
                     codex_queue is not None and codex_batch_queue_received(codex_queue, timeout=options.timeout))
         if received:
             record_once(key)
             return Result("skipped", ONCE_ACCEPTED)
-        return CodexBatchPending("pending", BATCH_SUBMISSION_UNCONFIRMED)
+        if not allow_codex_batch_retry(key):
+            return CodexBatchPending("pending", BATCH_SUBMISSION_UNCONFIRMED)
+        may_repeat = True
+    if batch_release and may_repeat:
+        body = f"{CODEX_BATCH_REPEAT_NOTICE}\n\n{options.text or ''}"
+        options = options._replace(text=body, codex_batch_may_repeat=True)
     if (pane is not None and (batch is None or batch["stage"] == "submitting")
             and legacy_worker_prompt_received(key, pane)):
         record_once(key)
@@ -7548,7 +7586,7 @@ def batch_can_merge_urgent(batch: review_hold.ReservedMessageBatch) -> bool:
             once_relay_status(batch.receipt, require_readable=True), ClaimGranted):
         return False
     state = read_key_states(require_readable=True).get(batch.receipt, {"last": {}})
-    return "once_remote" not in state
+    return "once_remote" not in state and not state.get("codex_batch_may_repeat", False)
 
 
 def release_saved_batch(key: review_hold.BatchRecipientKey, selection: RecipientSelection,
@@ -8040,6 +8078,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                     if isinstance(evidence, RepeatPending):
                         return Result("pending", evidence.reason)
                     if isinstance(producer_release, review_hold.ReservedMessageBatch):
+                        if options.codex_batch_may_repeat:
+                            return Result("retry", f"{director.name} is paused")
                         message.acceptance.start()
                         review_hold.transfer_batch_to_pause(
                             review_hold.BatchRecipientKey(str(director.id)), producer_release, pause_hold, started.timestamp())

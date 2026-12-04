@@ -109,6 +109,12 @@ A director can retire after queue acceptance and leave an unread group in the ma
 
 A transient systemd user timer runs `send.py release-producer-batch`.
 Producer batches use the staff ID. Director batches use the conversation ID and save the staff ID for delivery.
+After an uncertain Codex submission, the release checks for a receipt in the original thread.
+`codex_batch_receipt_wait_seconds` in `config/send.conf` sets the wait after submission starts.
+For an older record without a start time, the wait starts at the first receipt check.
+A positive receipt settles the group.
+If the wait expires without a receipt, the release sends the group with the line "This notice may repeat."
+The warning stays with the group until delivery succeeds.
 An early timer schedules the current release time when necessary.
 If a director group timer cannot start, the new message uses normal delivery.
 Typed input and session start update batches by staff ID. Director groups use separate keys.
